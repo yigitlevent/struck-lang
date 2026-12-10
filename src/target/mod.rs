@@ -20,7 +20,7 @@ pub struct Target {
 }
 
 /// Every supported target; the first is the default.
-pub const TARGETS: &[Target] = &[Target {
+pub static TARGETS: &[Target] = &[Target {
     // SysV AMD64: 64-bit pointers, little-endian.
     triple: "x86_64-unknown-linux-gnu",
     pointer_size: 8,
