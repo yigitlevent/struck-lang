@@ -191,7 +191,7 @@ impl Width {
         }
         let whole = value.trunc();
         if self.held_as_bits() {
-            return (whole >= 0.0 && whole < u128::MAX as f64).then(|| whole as u128 as i128);
+            return (whole >= 0.0 && whole < u128::MAX as f64).then_some(whole as u128 as i128);
         }
         (whole >= self.min() as f64 && whole <= self.max() as f64)
             .then_some(whole as i128)

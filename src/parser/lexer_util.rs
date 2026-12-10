@@ -208,7 +208,7 @@ impl<'a> Parser<'a> {
         let range = self.source.range(written);
         self.error(
             "P0001",
-            &format!("expected {expected}, found `{found}`"),
+            format!("expected {expected}, found `{found}`"),
             range,
         );
     }

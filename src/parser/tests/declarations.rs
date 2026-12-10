@@ -568,14 +568,13 @@ fn rejects_a_from_clause_on_a_function_result() {
 // yet, so they get P0002 instead of a generic parse error.
 #[test]
 fn rejects_unbuilt_keyword_constructs() {
-    for source in ["const LIMIT: i32 = 1;"] {
-        let output = parse_code(source);
-        assert!(
-            output.diagnostics.iter().any(|d| d.code == "P0002"),
-            "{source}: {:?}",
-            output.diagnostics
-        );
-    }
+    let source = "const LIMIT: i32 = 1;";
+    let output = parse_code(source);
+    assert!(
+        output.diagnostics.iter().any(|d| d.code == "P0002"),
+        "{source}: {:?}",
+        output.diagnostics
+    );
 }
 
 // `@effects(...)` on a function, an `.srd` method

@@ -187,7 +187,7 @@ fn parsing_corpus() -> Vec<(String, String)> {
 /// author spaced them.
 #[test]
 fn accepts_any_spacing_of_a_file_with_one_layout() {
-    let mut rng = Rng::from_env(0xf0_4a7_5eed);
+    let mut rng = Rng::from_env(0xf_04a7_5eed);
     let mut failures = Vec::new();
     for (name, text) in parsing_corpus() {
         let mut gap = || [" ", "\n", "   ", "\n        "][rng.below(4)].to_owned();

@@ -485,7 +485,7 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
         };
         // A test module reads the private fields of the module it mirrors
         // (05 §13.08).
-        let mirrored = crate::project::mirrored_module(&self.module_path)
+        let mirrored = crate::project::mirrored_module(self.module_path)
             .is_some_and(|mirror| key.module == mirror);
         if record.fields[index].2 || key.module == self.module_path || mirrored {
             return;

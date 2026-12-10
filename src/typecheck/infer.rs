@@ -1212,20 +1212,15 @@ impl<'a> TypeChecker<'a> {
                 self.expect_call_result(&ty, expected, module.source.range(span));
                 return Err(ty);
             }
-            ExpressionKind::Field { value, name } => {
-                match self.infer_method_callee(
-                    module_index,
-                    call,
-                    callee,
-                    value,
-                    name,
-                    explicit,
-                    arguments,
-                ) {
-                    Ok(ty) => ty,
-                    Err(result) => return Err(result),
-                }
-            }
+            ExpressionKind::Field { value, name } => self.infer_method_callee(
+                module_index,
+                call,
+                callee,
+                value,
+                name,
+                explicit,
+                arguments,
+            )?,
             _ => self.infer_expression(module_index, callee, None),
         };
         Ok(ty)
@@ -1528,21 +1523,16 @@ impl<'a> TypeChecker<'a> {
                     Vec::new()
                 };
                 match candidates.len() {
-                    0 if !blanket.is_empty() => {
-                        match self.generic_impl_callee(
-                            module_index,
-                            call,
-                            callee,
-                            name,
-                            &receiver,
-                            blanket,
-                            explicit,
-                            arguments,
-                        ) {
-                            Ok(ty) => ty,
-                            Err(ty) => return Err(ty),
-                        }
-                    }
+                    0 if !blanket.is_empty() => self.generic_impl_callee(
+                        module_index,
+                        call,
+                        callee,
+                        name,
+                        &receiver,
+                        blanket,
+                        explicit,
+                        arguments,
+                    )?,
                     0 => {
                         self.report_missing_bound_method(parameter, name, range);
                         for argument in arguments {
@@ -1599,7 +1589,7 @@ impl<'a> TypeChecker<'a> {
                 // A generic impl or method, a blanket impl, or impls
                 // told apart by the receiver. A box's
                 // method is its value's.
-                match self.generic_impl_callee(
+                self.generic_impl_callee(
                     module_index,
                     call,
                     callee,
@@ -1608,10 +1598,7 @@ impl<'a> TypeChecker<'a> {
                     methods,
                     explicit,
                     arguments,
-                ) {
-                    Ok(ty) => ty,
-                    Err(ty) => return Err(ty),
-                }
+                )?
             } else if explicit.is_some() {
                 self.error(
                     "T0035",

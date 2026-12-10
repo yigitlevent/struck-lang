@@ -2,6 +2,10 @@
 
 use super::*;
 
+/// One impl that gives a type a method: the trait as written, the method,
+/// its receiver and the trait's arguments.
+pub(super) type MethodOverload = (String, NodeKey, Option<ReceiverMode>, Vec<Type>);
+
 /// What the project declares: its symbols, types, traits, impls and their
 /// bounds. The passes that run before any function body fill it; checking
 /// a body only reads it.
@@ -41,8 +45,7 @@ pub(super) struct Declarations {
     /// The impls of one generic trait that each give a type a method:
     /// the trait as written, the method, its receiver and the trait's
     /// arguments.
-    pub(super) method_overloads:
-        BTreeMap<SymbolKey, Vec<(String, NodeKey, Option<ReceiverMode>, Vec<Type>)>>,
+    pub(super) method_overloads: BTreeMap<SymbolKey, Vec<MethodOverload>>,
     /// How each method takes `this`, under the name `global_types` uses.
     pub(super) method_receivers: BTreeMap<SymbolKey, ReceiverMode>,
     pub(super) impl_patterns: BTreeMap<NodeKey, (Type, Vec<NodeKey>)>,

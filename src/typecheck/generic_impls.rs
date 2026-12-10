@@ -94,10 +94,10 @@ pub(crate) fn impl_fits(
                     })
             })
     });
-    match (target_fits, trait_fits) {
-        (Some(false), _) | (_, Some(false)) | (None, None) => false,
-        _ => true,
-    }
+    !matches!(
+        (target_fits, trait_fits),
+        (Some(false), _) | (_, Some(false)) | (None, None)
+    )
 }
 
 /// Whether `ty` is an instance of `pattern`, whose type parameters in

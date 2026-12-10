@@ -80,10 +80,9 @@ fn accepts_string_literals_as_borrowed_text() {
         let diagnostics = check_source("", source);
         assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
     }
-    for source in ["let f(move s: str) { }"] {
-        let diagnostics = check_source("", source);
-        assert_eq!(codes(&diagnostics), ["T0061"], "{source}: {diagnostics:?}");
-    }
+    let source = "let f(move s: str) { }";
+    let diagnostics = check_source("", source);
+    assert_eq!(codes(&diagnostics), ["T0061"], "{source}: {diagnostics:?}");
     let diagnostics = check_source("", "let main() { let n: i32 = \"x\"; }");
     assert!(
         diagnostics

@@ -580,6 +580,7 @@ impl Server {
                 continue;
             }
             for repair in &proven {
+                #[allow(clippy::mutable_key_type)]
                 let mut changes: std::collections::HashMap<
                     lsp_types::Uri,
                     Vec<lsp_types::TextEdit>,

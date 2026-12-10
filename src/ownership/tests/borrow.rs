@@ -1140,17 +1140,14 @@ fn accepts_a_block_local_borrowed_only_inside_its_block() {
 // later in a loop counts.
 #[test]
 fn rejects_returning_a_local_that_may_hold_a_foreign_borrow() {
-    for source in [
-        "let f(a: P): View<P> { let q = P { x: 1; }; let mut r = a; let mut i = 0; \
-         while (i < 2) { if (i == 1) { return r; } r = q; i = i + 1; } return a; }",
-    ] {
-        let diagnostics = check_source(P, source);
-        assert_eq!(
-            count_code(&diagnostics, "O0005"),
-            1,
-            "{source} {diagnostics:?}"
-        );
-    }
+    let source = "let f(a: P): View<P> { let q = P { x: 1; }; let mut r = a; let mut i = 0; \
+         while (i < 2) { if (i == 1) { return r; } r = q; i = i + 1; } return a; }";
+    let diagnostics = check_source(P, source);
+    assert_eq!(
+        count_code(&diagnostics, "O0005"),
+        1,
+        "{source} {diagnostics:?}"
+    );
 }
 
 #[test]

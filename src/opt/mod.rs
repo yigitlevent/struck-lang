@@ -735,7 +735,7 @@ fn thread_jumps(function: &mut Function) -> bool {
     };
     let count = function.blocks.len();
     let mut forward: Vec<u32> = (0..count as u32).collect();
-    for start in 0..count {
+    for (start, slot) in forward.iter_mut().enumerate() {
         let mut at = start as u32;
         let mut steps = 0;
         // A loop of empty blocks runs forever; leave it as it is.
@@ -747,7 +747,7 @@ fn thread_jumps(function: &mut Function) -> bool {
             }
             at = next;
         }
-        forward[start] = at;
+        *slot = at;
     }
     if forward
         .iter()

@@ -359,16 +359,16 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
             Some(Type::Reference {
                 mutable: true,
                 target,
-            }) => format!("mut {name}: {}", source(&target)),
+            }) => format!("mut {name}: {}", source(target)),
             Some(ty @ Type::Reference { target, .. }) => {
-                let written = source(&ty);
+                let written = source(ty);
                 if written.starts_with("View<") {
-                    format!("{name}: {}", source(&target))
+                    format!("{name}: {}", source(target))
                 } else {
                     format!("{name}: {written}")
                 }
             }
-            Some(ty) => format!("{name}: {}", source(&ty)),
+            Some(ty) => format!("{name}: {}", source(ty)),
             None => name.clone(),
         };
         self.error(

@@ -467,18 +467,18 @@ impl<'a> Builder<'a> {
     /// An identifier, a literal, `this`, `Self`, `$` or `_`: what a call's
     /// `(` follows directly.
     fn word(&self, at: usize) -> bool {
-        match &self.tokens[at].kind {
+        matches!(
+            &self.tokens[at].kind,
             TokenKind::Identifier
-            | TokenKind::IntegerLiteral { .. }
-            | TokenKind::FloatLiteral { .. }
-            | TokenKind::StringLiteral(_)
-            | TokenKind::InterpolatedString(_)
-            | TokenKind::CharacterLiteral(_)
-            | TokenKind::BooleanLiteral(_) => true,
-            TokenKind::Keyword(Keyword::This | Keyword::Self_) => true,
-            TokenKind::Symbol(Symbol::Dollar | Symbol::Underscore) => true,
-            _ => false,
-        }
+                | TokenKind::IntegerLiteral { .. }
+                | TokenKind::FloatLiteral { .. }
+                | TokenKind::StringLiteral(_)
+                | TokenKind::InterpolatedString(_)
+                | TokenKind::CharacterLiteral(_)
+                | TokenKind::BooleanLiteral(_)
+                | TokenKind::Keyword(Keyword::This | Keyword::Self_)
+                | TokenKind::Symbol(Symbol::Dollar | Symbol::Underscore)
+        )
     }
 
     fn wanted_space(&self, previous: usize, next: usize) -> bool {

@@ -567,10 +567,10 @@ fn accepts_rc_new_and_arc_new_as_allocations_in_the_report() {
 }
 
 /// The bounds checks of a facts section on `line` of `src/main.sr`.
-fn bounds_checks_on<'r>(
-    report: &'r crate::native::PerformanceReport,
+fn bounds_checks_on(
+    report: &crate::native::PerformanceReport,
     line: u32,
-) -> Vec<&'r crate::native::Fact> {
+) -> Vec<&crate::native::Fact> {
     report
         .guaranteed
         .iter()
