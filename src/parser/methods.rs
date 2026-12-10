@@ -1750,7 +1750,8 @@ impl<'a> Parser<'a> {
         } else {
             Capabilities::default()
         };
-        let effects = if self.at_symbol(Symbol::At) {
+        let effects_stated = self.at_symbol(Symbol::At);
+        let effects = if effects_stated {
             self.parse_type_effects("only `@effects(...)` may follow a `dyn Fn` type")?
         } else {
             EffectSet::EMPTY
@@ -1761,6 +1762,7 @@ impl<'a> Parser<'a> {
                 modes,
                 result,
                 effects,
+                effects_stated,
             },
             capabilities,
         ))

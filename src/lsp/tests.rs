@@ -436,7 +436,7 @@ fn rejects_hover_outside_symbol_returns_null() {
     assert!(definition.is_null(), "nothing at a literal {definition}");
 }
 
-const DOC_SOURCE: &str = "// Says hello.\n// Twice, in fact.\n@effects(io)\nlet greet(): unit { print(\"hi\"); print(\"hi\"); }\n@effects(io)\nlet main(): i32 {\n    // How many greetings.\n    let count = 2;\n    greet();\n    return count;\n}\n";
+const DOC_SOURCE: &str = "// Says hello.\n// Twice, in fact.\nlet greet(): unit { print(\"hi\"); print(\"hi\"); }\nlet main(): i32 {\n    // How many greetings.\n    let count = 2;\n    greet();\n    return count;\n}\n";
 
 fn hover_text(server: &mut Server, uri: &str, needle: &str) -> String {
     let offset = DOC_SOURCE.find(needle).expect("needle");
@@ -460,7 +460,7 @@ fn accepts_hover_shows_effects_and_comments() {
     open(&mut server, &uri, DOC_SOURCE);
     let greet = hover_text(&mut server, &uri, "greet();");
     assert!(
-        greet.contains("@effects(io)\nlet greet(): unit")
+        greet.contains("@effects(io) // computed\nlet greet(): unit")
             && greet.contains("Says hello.\nTwice, in fact."),
         "the function's effects and its comment {greet:?}"
     );
@@ -484,8 +484,34 @@ fn accepts_hover_on_a_prelude_function_shows_its_signature() {
     open(&mut server, &uri, DOC_SOURCE);
     let print = hover_text(&mut server, &uri, "print(");
     assert!(
-        print.contains("let print(message: str): unit") && print.contains("@effects(io)"),
+        print.contains("let print(message: str): unit")
+            && print.contains("@effects(io)")
+            && !print.contains("computed"),
         "the prelude's signature {print:?}"
+    );
+}
+
+#[test]
+fn accepts_hover_on_an_extern_shows_its_stated_effects() {
+    // 03 §09.03.01: an `extern`'s `@effects` is stated, not computed.
+    let source = "extern \"C\" {\n    @effects(io)\n    import let emit(x: i32): i32;\n}\nlet main(): i32 { unsafe { emit(1); } return 0; }\n";
+    let project = TempProject::with_source("lsp-hover-extern", source);
+    let uri = main_uri(&project);
+    let mut server = Server::new(Encoding::Utf16);
+    open(&mut server, &uri, source);
+    let offset = source.find("emit(1)").unwrap();
+    let response = server.request(Request::new(
+        RequestId::from(8),
+        "textDocument/hover".to_owned(),
+        json!({ "textDocument": { "uri": uri }, "position": position_of(source, offset, Encoding::Utf16) }),
+    ));
+    let text = response.result.unwrap_or(Value::Null)["contents"]["value"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        text.contains("@effects(") && !text.contains("computed"),
+        "the stated set, unmarked {text:?}"
     );
 }
 
@@ -1096,40 +1122,40 @@ fn publishes(server: &mut Server, uri: &str, code: &str) -> bool {
         .any(|diagnostic| diagnostic["code"] == json!(code))
 }
 
-const UNDECLARED: &str = "// Prints.\nlet main(): i32 { print(\"hi\"); return 0; }\n";
+const REDUNDANT: &str = "// Prints.\n@effects(io) let main(): i32 { print(\"hi\"); return 0; }\n";
 
 #[test]
 fn accepts_a_code_action_for_a_proven_repair() {
-    let project = TempProject::with_source("lsp-action", UNDECLARED);
+    let project = TempProject::with_source("lsp-action", REDUNDANT);
     let uri = main_uri(&project);
     let mut server = Server::new(Encoding::Utf16);
-    open(&mut server, &uri, UNDECLARED);
+    open(&mut server, &uri, REDUNDANT);
     assert!(
-        publishes(&mut server, &uri, "O0014"),
-        "the effect is undeclared"
+        publishes(&mut server, &uri, "W0006"),
+        "`@effects` on a body is redundant"
     );
-    let actions = code_actions(&mut server, &uri, [1, 20, 1, 20]);
+    let actions = code_actions(&mut server, &uri, [1, 5, 1, 5]);
     assert!(
         actions.len() == 1
             && actions[0]["kind"] == json!("quickfix")
             && actions[0]["isPreferred"] == json!(true)
-            && actions[0]["diagnostics"][0]["code"] == json!("O0014"),
-        "one preferred quick fix for O0014 {actions:?}"
+            && actions[0]["diagnostics"][0]["code"] == json!("W0006"),
+        "one preferred quick fix for W0006 {actions:?}"
     );
-    let fixed = applied(UNDECLARED, &actions[0], &uri, Encoding::Utf16);
+    let fixed = applied(REDUNDANT, &actions[0], &uri, Encoding::Utf16);
     change(&mut server, &uri, 2, &fixed);
     assert!(
-        !publishes(&mut server, &uri, "O0014"),
-        "the fixed text declares the effect: {fixed}"
+        !publishes(&mut server, &uri, "W0006"),
+        "the fixed text has no `@effects`: {fixed}"
     );
 }
 
 #[test]
 fn accepts_no_code_action_outside_the_diagnostic_range() {
-    let project = TempProject::with_source("lsp-action-outside", UNDECLARED);
+    let project = TempProject::with_source("lsp-action-outside", REDUNDANT);
     let uri = main_uri(&project);
     let mut server = Server::new(Encoding::Utf16);
-    open(&mut server, &uri, UNDECLARED);
+    open(&mut server, &uri, REDUNDANT);
     let actions = code_actions(&mut server, &uri, [0, 0, 0, 5]);
     assert!(
         actions.is_empty(),
@@ -1158,28 +1184,28 @@ fn accepts_no_code_action_for_a_suggested_repair() {
 #[test]
 fn accepts_a_code_action_in_utf16_positions() {
     let source =
-        "let greet(): i32 { let s = \"h\u{e9}\u{1f600}\"; return 0; } let main(): i32 { print(\"hi\"); return greet(); }\n";
+        "let greet(): i32 { let s = \"h\u{e9}\u{1f600}\"; return 0; } @effects(io) let main(): i32 { print(\"hi\"); return greet(); }\n";
     let project = TempProject::with_source("lsp-action-utf16", source);
     let uri = main_uri(&project);
     let mut server = Server::new(Encoding::Utf16);
     open(&mut server, &uri, source);
-    let main = source.find("let main").unwrap();
+    let main = source.find("@effects").unwrap();
     let column = position_of(source, main, Encoding::Utf16).character;
     assert!(
         column < main as u32,
-        "the line has wide characters before `main`"
+        "the line has wide characters before `@effects`"
     );
-    let actions = code_actions(&mut server, &uri, [0, column + 20, 0, column + 20]);
+    let actions = code_actions(&mut server, &uri, [0, column + 3, 0, column + 3]);
     let edit = &actions
         .first()
         .unwrap_or_else(|| panic!("a fix {actions:?}"))["edit"]["changes"][&uri][0];
     assert!(
         edit["range"]["start"]["character"] == json!(column),
-        "the insertion is at `main` in UTF-16 units {edit}"
+        "the removal starts at `@effects` in UTF-16 units {edit}"
     );
     let fixed = applied(source, &actions[0], &uri, Encoding::Utf16);
     change(&mut server, &uri, 2, &fixed);
-    assert!(!publishes(&mut server, &uri, "O0014"), "{fixed}");
+    assert!(!publishes(&mut server, &uri, "W0006"), "{fixed}");
 }
 
 #[test]

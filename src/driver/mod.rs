@@ -62,6 +62,8 @@ pub struct Analysis {
     /// Each function's effects, where they are known; `symbol.inspect`
     /// reports the rest as unknown.
     pub effects: std::collections::BTreeMap<crate::resolver::SymbolKey, crate::effect::EffectSet>,
+    /// The functions whose set was computed from a body, not stated.
+    pub computed_effects: std::collections::BTreeSet<crate::resolver::SymbolKey>,
     /// Each lambda's effects, where they are known, keyed by the lambda.
     pub closure_effects:
         std::collections::BTreeMap<crate::resolver::NodeKey, crate::effect::EffectSet>,
@@ -86,6 +88,7 @@ impl Analysis {
         crate::semantic::Checked {
             types: &self.types,
             effects: &self.effects,
+            computed_effects: &self.computed_effects,
             result_sources: &self.result_sources,
             safety_facts: &self.safety_facts,
             diagnostics: &self.diagnostics,
@@ -161,6 +164,7 @@ pub fn analyze_for(
         types,
         safety_facts: safety.facts,
         effects: effects.known,
+        computed_effects: effects.computed,
         closure_effects: effects.closures,
         pipelines: effects.pipelines,
         thread_sites: effects.thread_sites,

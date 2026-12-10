@@ -622,7 +622,7 @@ fn accepts_a_suffixed_literal_converted_from_its_own_type() {
 fn rejects_an_interpolated_literal_where_a_str_is_expected() {
     let diagnostics = check_source(
         "",
-        "@effects(alloc, io) let main(): i32 { let x = 1; print(\"{x} done\"); return 0; }",
+        "let main(): i32 { let x = 1; print(\"{x} done\"); return 0; }",
     );
     assert!(codes(&diagnostics) == ["T0002"], "{diagnostics:?}");
     let message = &diagnostics[0].message;
@@ -676,7 +676,7 @@ fn accepts_a_literal_from_a_closure_fixed_by_a_later_call() {
 fn accepts_a_literal_from_a_spawned_closure_fixed_by_its_join() {
     let diagnostics = check_source(
         "",
-        "@effects(alloc, io, panic, block) let main(): i64 {\
+        "let main(): i64 {\
            let h = Thread.spawn(move () => { return 41; });\
            return JoinHandle.join(move h);\
          }",

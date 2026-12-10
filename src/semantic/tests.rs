@@ -287,7 +287,7 @@ fn accepts_the_same_canonical_types_in_diagnostics_and_the_semantic_model() {
          let id<T>(move x: T): T { return x; }\
          let apply(f: dyn Fn(i32) -> i32, x: i32): i32 { return f(x); }\
          let count(n: usize): bool { let i = 0; return i < n; }\
-         @effects(alloc) let main(): i32 {\
+         let main(): i32 {\
              let p = Pair { left: 'a'; right: 'b'; };\
              let m = Maybe.Some { value: 1u8 };\
              let b = Box.new(() => { return 1; });\
@@ -348,8 +348,8 @@ fn accepts_the_same_canonical_types_in_diagnostics_and_the_semantic_model() {
 #[test]
 fn accepts_known_effects_in_symbol_inspect_and_never_a_false_pure() {
     let model = checked_model(
-        "type File = { fd: i32; } impl File = { @effects(io) let drop(mut this): unit; }",
-        "@effects(io) let log(n: i32): i32 { return n; }\
+        "type File = { fd: i32; } impl File = { let drop(mut this): unit; }",
+        "let log(n: i32): i32 { print(\"log\"); return n; }\
          impl File = { let drop(mut this) { let n = log(this.fd); } }\
          let pure(n: i32): i32 { return n; }\
          let twice<T>(n: i32): i32 { return log(n); }\
@@ -408,7 +408,7 @@ fn accepts_the_panic_effect_of_unwrap_in_symbol_inspect() {
 fn accepts_the_drop_effects_of_a_dyn_in_symbol_inspect() {
     let model = checked_model(
         "@dyn trait Echo = { let echo(this): i32; }",
-        "@effects(io) let take(move s: Box<dyn Echo @effects(io)>): unit { }",
+        "let take(move s: Box<dyn Echo @effects(io)>): unit { }",
     );
     let symbol = model
         .symbols
@@ -430,7 +430,7 @@ fn accepts_the_drop_effects_of_a_dyn_a_generic_made_in_symbol_inspect() {
          type Plain = { n: i32; } impl Echo for Plain = { let echo(this): i32; }",
         "impl Echo for Plain = { let echo(this) { return this.n; } }\
          let loud<T: Echo>(move x: T): Box<dyn Echo @effects(io)> { return Box.new(move x); }\
-         @effects(alloc, io) let main(): unit { let s = loud(Plain { n: 1; }); }",
+         let main(): unit { let s = loud(Plain { n: 1; }); }",
     );
     let symbol = model
         .symbols

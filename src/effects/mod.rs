@@ -1,23 +1,27 @@
-//! The effects pass: declared effects (03 §09.03) and guaranteed fusion
+//! The effects pass: computed effects (03 §09.03) and guaranteed fusion
 //! (03 §09.04, [`fusion`]). The driver runs it after the ownership pass,
 //! with the shared [`Lookups`](crate::ownership::Lookups) and the values
 //! each function drops ([`Drops`]), which the ownership pass finds: a drop
 //! runs a destructor, and a destructor has effects.
 //!
-//! Declared effects: a non-generic function's body may have only
-//! the effects its `@effects(...)` declares (O0014), and a generic function
-//! declares none (O0015). Callers use the declaration, so each body is
-//! checked on its own. `panic` is computed but never required.
+//! Every function with a body has the effects of that body, computed
+//! bottom-up with a union fixpoint over the whole project, so recursion is
+//! solved. `@effects` on a body is W0006; it is written where there is no
+//! body to read: a trait method, an `Fn` bound, a function type, an
+//! `extern` item and a compiler-implemented prelude operation (03 §09.03.01
+//! "Where `@effects` is written"). A trait's default body is checked
+//! against its stated set (O0014).
 //!
 //! The sources are a call's effects, `unsafe` for a foreign call or foreign
-//! data, `alloc` for `Box.new`, and a function value's declared effects
-//! where it is taken. A call to a generic function has the effects of its
-//! body, computed bottom-up with a union fixpoint so that recursion is
-//! solved. A lambda's body counts where the closure is called, not where
-//! it is written. A call through an `Fn` bound, a `dyn Fn`, a trait bound
-//! or a `dyn Trait` has the effects that the bound, type or trait method
-//! states; what is passed for it is checked against them (O0016, O0017),
-//! and so is a trait impl's method (O0018).
+//! data, `alloc` for `Box.new`, and a function value's effects where it is
+//! taken. A lambda's body counts where the closure is called, not where
+//! it is written. A function passed for an `Fn` bound counts at the call
+//! that passes it. A call through a `dyn Fn`, a trait bound or a
+//! `dyn Trait` has the effects that the type or trait method states. The
+//! places that limit effects check them: a destructor (O0008), a stated
+//! `Fn` bound (O0016), a `dyn Fn` (O0017), a trait impl's method (O0018),
+//! a `dyn`'s drop (O0019), and a sequence with effectful steps leaving its
+//! function (O0023, [`sequences`]).
 
 mod drops;
 mod generics;
@@ -46,7 +50,9 @@ use calls::{is_destructor, nested_function_declarations};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod calls;
+mod chains;
 mod fusion;
+mod sequences;
 mod threads;
 pub use fusion::Pipeline;
 pub use threads::ThreadSiteCall;
@@ -83,8 +89,9 @@ struct Analysis<'c, 'a> {
     panics: BTreeSet<SymbolKey>,
     /// Lambdas and partial applications, keyed by the expression.
     closures: BTreeMap<NodeKey, EffectSet>,
-    /// The `@effects` of each type parameter's `Fn` bound.
-    fn_bounds: BTreeMap<NodeKey, EffectSet>,
+    /// The `@effects` of each type parameter's `Fn` bound, `None` where
+    /// the bound states none and so takes any function.
+    fn_bounds: BTreeMap<NodeKey, Option<EffectSet>>,
     /// The traits each type parameter is bounded by.
     trait_bounds: BTreeMap<NodeKey, Vec<SymbolKey>>,
     /// Each trait's methods with their declared effects.
@@ -158,6 +165,9 @@ struct DropSet {
 pub(crate) struct EffectsResult {
     pub(crate) diagnostics: Vec<Diagnostic>,
     pub(crate) known: BTreeMap<SymbolKey, EffectSet>,
+    /// The functions in `known` whose set the pass computed from a body;
+    /// the rest have the set an `@effects` states (03 §09.03.01).
+    pub(crate) computed: BTreeSet<SymbolKey>,
     /// Each lambda's and partial application's effects, where known;
     /// `symbol.inspect` shows the lambdas'.
     pub(crate) closures: BTreeMap<NodeKey, EffectSet>,
@@ -203,6 +213,9 @@ pub(crate) fn check_effects<'c, 'a>(context: &'c Context<'a>, drops: &'c Drops) 
     };
     let mut generic_bodies: Vec<(SymbolKey, ModuleId, &Function)> = Vec::new();
     let mut plain_bodies: Vec<(SymbolKey, ModuleId, &Function)> = Vec::new();
+    // Compiler-implemented operations: no computed set, but the element
+    // drops of those that drop elements.
+    let mut built_ins: Vec<(SymbolKey, ModuleId, &Function)> = Vec::new();
     let mut closures: Vec<Closure> = Vec::new();
     let mut bindings: Vec<(ModuleId, NodeId, &Expression)> = Vec::new();
     for module in &project.modules {
@@ -229,14 +242,22 @@ pub(crate) fn check_effects<'c, 'a>(context: &'c Context<'a>, drops: &'c Drops) 
                     .entry(member.key.clone())
                     .or_insert((module.id, member.function));
             }
-            if member.generic {
-                if member.function.body.is_some() {
+            // Every body's effects are computed (03 §09.03.01); a trait's
+            // default body is checked against its signature instead. A
+            // compiler-implemented operation's body is a placeholder: its
+            // effects are the stated ones.
+            let built_in = built_in(module, member.function);
+            if built_in {
+                built_ins.push((member.key.clone(), module.id, member.function));
+            }
+            if member.function.body.is_some() && !built_in {
+                if member.default {
+                    plain_bodies.push((member.key.clone(), module.id, member.function));
+                } else {
                     generic_bodies.push((member.key.clone(), module.id, member.function));
                 }
-            } else {
-                if member.function.body.is_some() {
-                    plain_bodies.push((member.key.clone(), module.id, member.function));
-                }
+            }
+            if !member.generic || built_in {
                 analysis
                     .declared
                     .entry(member.key)
@@ -282,7 +303,7 @@ pub(crate) fn check_effects<'c, 'a>(context: &'c Context<'a>, drops: &'c Drops) 
         );
     }
     analysis.index_drops();
-    analysis.solve(&generic_bodies, &plain_bodies, &closures);
+    analysis.solve(&generic_bodies, &plain_bodies, &built_ins, &closures);
     // Fusion reads destructor effects, which never hold `alloc` (O0008),
     // so solving again with fused steps exempt doesn't change it.
     let fusion = analysis.fusion();
@@ -297,7 +318,7 @@ pub(crate) fn check_effects<'c, 'a>(context: &'c Context<'a>, drops: &'c Drops) 
         analysis.closure_projection_drops.clear();
         analysis.parameter_calls.clear();
         analysis.closure_parameter_calls.clear();
-        analysis.solve(&generic_bodies, &plain_bodies, &closures);
+        analysis.solve(&generic_bodies, &plain_bodies, &built_ins, &closures);
     }
     analysis.solve_parameter_dyn_effects();
     let (uncertain, uncertain_closures) =
@@ -327,17 +348,15 @@ pub(crate) fn check_effects<'c, 'a>(context: &'c Context<'a>, drops: &'c Drops) 
                 continue;
             }
             analysis.check_fn_bound_arguments(module, body, &mut diagnostics);
-            if let Some(diagnostic) = analysis.check_trait_method(project, module, &member) {
+            analysis.check_escaping_sequences(module, &member.key.name, body, &mut diagnostics);
+            if let Some(diagnostic) = analysis.check_trait_method(module, &member) {
                 diagnostics.push(diagnostic);
             }
             let destructor = is_destructor(context, &member.key);
             if destructor {
-                analysis.check_destructor(project, module, &member, &mut diagnostics);
+                analysis.check_destructor(module, &member, &mut diagnostics);
             }
-            if member.generic {
-                if let Some(effects) = &member.function.effects {
-                    diagnostics.push(on_generic(project, module, member.function, effects));
-                }
+            if !member.default {
                 // Dropping a `T` runs what the type passed for it runs, so
                 // the set isn't known here: never report a false "pure".
                 if analysis
@@ -365,6 +384,7 @@ pub(crate) fn check_effects<'c, 'a>(context: &'c Context<'a>, drops: &'c Drops) 
                 }
                 continue;
             }
+            // A trait's default body: checked against its signature.
             let own = effect_set(member.function.effects.as_ref());
             let sources = analysis.body_sources(module_id, member.function);
             let mut effects = own;
@@ -392,6 +412,12 @@ pub(crate) fn check_effects<'c, 'a>(context: &'c Context<'a>, drops: &'c Drops) 
     for (key, function) in inherited {
         known.insert(key, effect_set(function.effects.as_ref()));
     }
+    let computed = known
+        .keys()
+        .filter(|key| analysis.computed.contains_key(*key))
+        .cloned()
+        .collect();
+    redundant_declarations(context, &analysis, &mut diagnostics);
     analysis.check_dynamic_coercions(&mut diagnostics);
     analysis.check_drop_coercions(&mut diagnostics);
     analysis.check_dyn_instantiations(&mut diagnostics);
@@ -427,6 +453,7 @@ pub(crate) fn check_effects<'c, 'a>(context: &'c Context<'a>, drops: &'c Drops) 
     EffectsResult {
         diagnostics,
         known,
+        computed,
         closures: known_closures,
         pipelines: fusion.pipelines,
         thread_sites: threads::thread_sites(context, &analysis.nested),
@@ -630,6 +657,9 @@ struct Source {
     /// The enclosing generic's type parameters it calls through a bound,
     /// so whether it panics depends on the types passed for them.
     called: BTreeSet<NodeKey>,
+    /// The closures a call passes for `Fn` bounds: a callback is a link
+    /// of the chain an error names (03 §09.03.05).
+    passed: Vec<NodeKey>,
 }
 
 impl<'a> Analysis<'_, 'a> {
@@ -641,9 +671,11 @@ impl<'a> Analysis<'_, 'a> {
         &mut self,
         generic_bodies: &[(SymbolKey, ModuleId, &Function)],
         plain_bodies: &[(SymbolKey, ModuleId, &Function)],
+        built_ins: &[(SymbolKey, ModuleId, &Function)],
         closures: &[Closure],
     ) {
         self.seed_element_drops(generic_bodies);
+        self.seed_element_drops(built_ins);
         loop {
             let mut changed = false;
             for (key, module_id, function) in plain_bodies {
@@ -825,6 +857,7 @@ impl<'ast> Visitor<'ast> for Values<'_, '_, '_> {
                 parameters: BTreeSet::new(),
                 projections: BTreeSet::new(),
                 called: BTreeSet::new(),
+                passed: Vec::new(),
             });
         }
         crate::ast::walk_statement(self, statement);
@@ -864,6 +897,7 @@ impl<'ast> Visitor<'ast> for Values<'_, '_, '_> {
                         parameters: BTreeSet::new(),
                         projections: BTreeSet::new(),
                         called: BTreeSet::new(),
+                        passed: Vec::new(),
                     });
                 }
                 return;
@@ -885,18 +919,17 @@ impl<'ast> Visitor<'ast> for Values<'_, '_, '_> {
                             parameters: BTreeSet::new(),
                             projections: BTreeSet::new(),
                             called: BTreeSet::new(),
+                            passed: Vec::new(),
                         });
                     } else if target.kind == SymbolKind::Function {
                         let arguments = self.analysis.written_arguments(self.module_id, expression);
                         let (dropped, parameters, projections) =
                             self.analysis.instantiation_drops(target, &arguments);
-                        let (panics, called) =
+                        let (passed, called) =
                             self.analysis.instantiation_calls(target, &arguments);
                         let mut effects = self.analysis.function_effects(target);
                         effects.extend(dropped);
-                        if panics {
-                            effects.insert(Effect::Panic);
-                        }
+                        effects.extend(passed);
                         self.found.push(Source {
                             span: expression.span,
                             what: format!("takes function `{name}`"),
@@ -907,6 +940,7 @@ impl<'ast> Visitor<'ast> for Values<'_, '_, '_> {
                             parameters,
                             projections,
                             called,
+                            passed: Vec::new(),
                         });
                     }
                 }
@@ -1041,23 +1075,57 @@ fn undeclared(
     diagnostic
 }
 
-fn on_generic(
-    project: &ResolvedProject,
-    module: &ResolvedModule,
-    function: &Function,
-    effects: &Effects,
-) -> Diagnostic {
-    let file = effects_file(project, module, function);
+/// W0006: `@effects` on a function that has a body, wherever the attribute
+/// is written: its own declaration or its `.srd` signature (03 §09.03.01).
+/// Whether `function` is a prelude operation the compiler implements: its
+/// body only calls itself (04 §11.02), so its `@effects` is where its effects
+/// are written (03 §09.03.01 "Where `@effects` is written").
+fn built_in(module: &ResolvedModule, function: &Function) -> bool {
+    module
+        .module_path
+        .first()
+        .is_some_and(|name| name == crate::project::PRELUDE_MODULE)
+        && crate::project::is_placeholder_body(function)
+}
+
+fn redundant_declarations(
+    context: &Context,
+    analysis: &Analysis,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for module in &context.project.modules {
+        if context.types.broken.file(&module.source_path) {
+            continue;
+        }
+        for member in members(context, module) {
+            let Some(effects) = &member.function.effects else {
+                continue;
+            };
+            if member.default
+                || built_in(module, member.function)
+                || !analysis.bodies.contains_key(&member.key)
+            {
+                continue;
+            }
+            // A body's `@effects` may be copied from its `.srd` signature.
+            let file = effects_file(context.project, module, member.function);
+            diagnostics.push(redundant(file, &member.key, effects));
+        }
+    }
+}
+
+fn redundant(module: &ResolvedModule, key: &SymbolKey, effects: &Effects) -> Diagnostic {
     let mut diagnostic = Diagnostic::error(
-        "O0015",
+        "W0006",
         format!(
-            "generic function `{}` cannot declare `@effects`; its effects are computed from its body",
-            function.name
+            "`{}` has a body, so its effects are computed; `@effects` here is not needed",
+            key.name
         ),
-        file.source.range(effects.span),
+        module.source.range(effects.span),
     );
+    diagnostic.severity = crate::diagnostic::Severity::Warning;
     // Remove the attribute and the space after it.
-    let text = file.source.text().as_bytes();
+    let text = module.source.text().as_bytes();
     let mut end = effects.span.end as usize;
     while text.get(end).is_some_and(u8::is_ascii_whitespace) {
         end += 1;
@@ -1066,7 +1134,7 @@ fn on_generic(
         label: "remove `@effects`".to_owned(),
         certainty: RepairCertainty::Proven,
         edits: vec![TextEdit {
-            range: file.source.range(Span {
+            range: module.source.range(Span {
                 start: effects.span.start,
                 end: end as u32,
             }),

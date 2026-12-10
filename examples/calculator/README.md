@@ -14,6 +14,7 @@ examples/calculator/
 ├── .gitignore          ignores `.out/`, where `struck build` writes
 ├── types/              every type lives here (.srd)
 │   ├── token.srd       Token, TokenKind, Symbol
+│   ├── lexer.srd       Lexing, Pending: the lexer's fold state
 │   ├── ast.srd         Expr, BinOp, Builtin, Statement
 │   ├── error.srd       CalcError
 │   ├── arith.srd       trait Arith; impl for i64        ↔ src/arith.sr
@@ -41,9 +42,10 @@ examples/calculator/
 | `max`, `min`, `abs` | `Ordering`, arity checks |
 | `Symbol` | A payload-free union compared through its numeric codes (`Symbol.toRepr`) |
 | Summary | A `table` with column slices (`Slice.sum(&history.value)`), `Sequence` pipelines, `Table.sortBy` |
-| Lexer and parser | Recursion with the position passed by value, `try` through tuples |
+| Lexer | A `Vec.fold` over the line's enumerated bytes whose step pushes tokens: a step's function may allocate |
+| Parser | Recursion with the position passed by value, `try` through tuples |
 | Output lines | String literals with parts (`"{count} results, sum {total}, …"`), each part shown through the prelude's `Show` |
-| Everywhere | `Result` errors with byte offsets, `@effects(alloc, io)` |
+| Everywhere | `Result` errors with byte offsets; effects computed from each body, `@effects(alloc)` stated only on the `Arith` trait's `format` |
 
 ## Expected output
 

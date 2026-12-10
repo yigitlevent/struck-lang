@@ -8,7 +8,7 @@ fn accepts_boxes_read_written_and_moved_out_of() {
     let got = returns(
         "type Bin = { value: i32; } impl Bin = { let get(this): i32; }",
         "impl Bin = { let get(this) { return this.value; } }\
-         @effects(alloc) let main(): i32 {\
+         let main(): i32 {\
            let mut b = Box.new(1);\
            b = b + 1;\
            let mut c = Box.new(Bin { value: 10; });\
@@ -28,7 +28,7 @@ fn accepts_boxes_read_written_and_moved_out_of() {
 fn accepts_boxed_values_destroyed_with_their_box() {
     let (outcome, log) = drops(
         "",
-        "@effects(alloc) let main(): i32 {\
+        "let main(): i32 {\
            let arena = Arena.new();\
            let a = Box.new(Guard { id: 1; });\
            let b = Box.newIn(Guard { id: 2; }, arena);\
@@ -51,8 +51,8 @@ fn accepts_boxed_values_destroyed_with_their_box() {
 fn accepts_dereferencing_a_temporary_box() {
     let got = returns(
         "type Bin = { value: i32; }",
-        "@effects(alloc) let make(): Box<i32> { return Box.new(3); }\
-         @effects(alloc) let main(): i32 {\
+        "let make(): Box<i32> { return Box.new(3); }\
+         let main(): i32 {\
            let v: i32 = Box.new(5);\
            let x = Box.new(Bin { value: 1; }).value;\
            return v + x + make();\
@@ -62,7 +62,7 @@ fn accepts_dereferencing_a_temporary_box() {
     // Each temporary is freed before the next statement allocates.
     let freed = run_with_budget(
         "",
-        "@effects(alloc) let main(): i32 { let v: i32 = Box.new(5); let w: i32 = Box.new(6); return v + w; }",
+        "let main(): i32 { let v: i32 = Box.new(5); let w: i32 = Box.new(6); return v + w; }",
         1,
     );
     assert_eq!(freed.outcome, Outcome::Returned("11".into()), "{freed:?}");
@@ -72,7 +72,7 @@ fn accepts_dereferencing_a_temporary_box() {
 fn accepts_equality_of_boxes_and_vectors() {
     let got = returns(
         "",
-        "@effects(alloc) let main(): i32 { \
+        "let main(): i32 { \
              let a = Box.new(3); let b = Box.new(3); let c = Box.new(4); \
              let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1); Vec.push(mut v, 2); \
              let mut w: Vec<i32> = Vec.new(); Vec.push(mut w, 1); Vec.push(mut w, 2); \

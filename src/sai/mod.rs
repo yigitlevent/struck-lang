@@ -327,6 +327,10 @@ pub struct SymbolInspectResult {
     pub signature: Option<Signature>,
     pub ownership: crate::semantic::OwnershipInfo,
     pub effects: crate::semantic::EffectInfo,
+    /// Whether an `@effects` states the known effects, or the compiler
+    /// computed them from a body (1.21.0; 03 §09.03.01).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effects_declared: Option<bool>,
     pub constraints: Vec<String>,
     pub declaration: Option<crate::source::SourceRange>,
     /// The trait whose default body an impl inherits for this method

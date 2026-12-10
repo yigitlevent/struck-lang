@@ -78,9 +78,15 @@ pub fn hover(target: &SymbolAt, texts: &mut Texts, encoding: Encoding) -> Hover 
                 }
             }),
     };
-    // Effects the declaration doesn't spell, such as inferred ones.
+    // Effects the declaration doesn't spell: computed ones are marked
+    // (03 §09.03.01).
     let code = if target.effects.is_empty() || code.contains("@effects") {
         code
+    } else if target.effects_computed {
+        format!(
+            "@effects({}) // computed\n{code}",
+            target.effects.join(", ")
+        )
     } else {
         format!("@effects({})\n{code}", target.effects.join(", "))
     };

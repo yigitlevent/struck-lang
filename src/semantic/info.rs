@@ -81,6 +81,7 @@ pub(super) fn symbol_info(
                 names: Vec::new(),
             },
         },
+        effects_computed: analysis.computed_effects.contains(&symbol.key),
         constraints: constraints_for(resolved, &symbol.key),
         declaration: symbol.declaration.clone(),
         inherited_from: inherited.map(|inherited| SymbolRef {

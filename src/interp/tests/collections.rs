@@ -5,9 +5,9 @@ use super::*;
 fn accepts_collection_operations_indexing_and_loops() {
     let got = returns(
         "type P = { x: i32; }",
-        "@effects(alloc) let total(s: Slice<i32>): i32 {\
+        "let total(s: Slice<i32>): i32 {\
            let mut sum = 0; for (let x in s) { sum = sum + x; } return sum; }\
-         @effects(alloc) let main(): i32 {\
+         let main(): i32 {\
            let mut v: Vec<i32> = Vec.new();\
            for (let mut k = 0; k < 5; k = k + 1) { Vec.push(mut v, k * 10); }\
            Vec.insert(mut v, 0, 7);\
@@ -53,7 +53,7 @@ fn accepts_an_index_past_the_end_as_an_abort() {
             "index 0, length 0",
         ),
     ] {
-        let (abort, got) = aborts("", &format!("@effects(alloc) let main() {{ {body} }}"));
+        let (abort, got) = aborts("", &format!("let main() {{ {body} }}"));
         assert!(
             matches!(abort, Abort::OutOfBounds { .. }),
             "{body}: {abort:?}"
@@ -72,7 +72,7 @@ fn accepts_an_index_past_the_end_as_an_abort() {
 fn accepts_collections_destroying_elements_in_reverse_index_order() {
     let (outcome, log) = drops(
         "",
-        "@effects(alloc) let main(): i32 {\
+        "let main(): i32 {\
            let mut v: Vec<Guard> = Vec.new();\
            for (let mut k = 0; k < 3; k = k + 1) { Vec.push(mut v, Guard { id: k; }); }\
            let mut w: Vec<Guard> = Vec.new();\
@@ -103,7 +103,7 @@ fn accepts_an_index_that_changes_its_vec_as_an_abort() {
     let (abort, got) = aborts(
         "",
         "let reset(mut v: Vec<i32>): usize { Vec.clear(v); return 0; } \
-         @effects(alloc) let main(): i32 { let mut v: Vec<i32> = Vec.new(); \
+         let main(): i32 { let mut v: Vec<i32> = Vec.new(); \
          Vec.push(mut v, 1); return v[reset(mut v)]; }",
     );
     assert!(matches!(abort, Abort::OutOfBounds { .. }), "{abort:?}");
@@ -149,7 +149,7 @@ fn accepts_get_past_the_end_as_none() {
     let got = returns(
         "",
         "let at(s: Slice<i32>, i: usize): i32 { return match (Slice.get(s, i)) { Some { value: r } => { r } None => { -1 } }; } \
-         @effects(alloc) let main(): i32 { let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 4); Vec.push(mut v, 5); \
+         let main(): i32 { let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 4); Vec.push(mut v, 5); \
          let a: i32 = match (Vec.get(v, 9)) { Some { value: r } => { r } None => { 10 } }; \
          let b: i32 = match (Vec.get(v, 1)) { Some { value: r } => { r } None => { 0 } }; \
          return a + b + at(v[1..2], 0) + at(v, 2); }",
@@ -165,7 +165,7 @@ fn accepts_the_slice_transformations() {
         "",
         "let double(x: i32): i32 { return x * 2; }\
          let big(x: i32): bool { return x > 2; }\
-         @effects(alloc) let main(): i32 {\
+         let main(): i32 {\
            let mut v: Vec<i32> = Vec.new();\
            Vec.push(mut v, 1); Vec.push(mut v, 2); Vec.push(mut v, 3); Vec.push(mut v, 4);\
            let m: Vec<i32> = Slice.map(v, double);\
@@ -193,9 +193,9 @@ fn accepts_the_slice_transformations() {
 fn accepts_the_vec_transformations() {
     let got = returns(
         "",
-        "@effects(alloc) let make(): Vec<i32> { let mut v: Vec<i32> = Vec.new();\
+        "let make(): Vec<i32> { let mut v: Vec<i32> = Vec.new();\
            Vec.push(mut v, 1); Vec.push(mut v, 2); Vec.push(mut v, 3); Vec.push(mut v, 4); return v; }\
-         @effects(alloc) let main(): i32 {\
+         let main(): i32 {\
            let m: Vec<i32> = Vec.map(make(), (x: i32) => { return x * 2; });\
            let f: Vec<i32> = Vec.filter(make(), (x: i32) => { return x % 2 == 0; });\
            let z: Vec<(i32, i32)> = Vec.zip(make(), move f);\
@@ -220,13 +220,13 @@ fn accepts_the_vec_transformations() {
 fn accepts_a_text_sub_slice_on_character_boundaries_only() {
     let got = returns(
         "",
-        "@effects(alloc) let main(): usize { let s = String.from(\"héllo\"); let t: str = s[0..3];\
+        "let main(): usize { let s = String.from(\"héllo\"); let t: str = s[0..3];\
            return String.len(t) * 10 + (String.chars(t) |> Sequence.count()); }",
     );
     assert_eq!(got, "32", "`hé` is 3 bytes, 2 chars: {got}");
     let (abort, _) = aborts(
         "",
-        "@effects(alloc) let main(): usize { let s = String.from(\"héllo\"); let t: str = s[0..2]; return String.len(t); }",
+        "let main(): usize { let s = String.from(\"héllo\"); let t: str = s[0..2]; return String.len(t); }",
     );
     assert!(matches!(abort, Abort::Panic { .. }), "{abort:?}");
 }

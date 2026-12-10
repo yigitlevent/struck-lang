@@ -71,10 +71,10 @@ examples/orrery/
 | `nameOf` | A returned borrow with two sources, `from registry, fallback` |
 | `report` | A partial application, `cell($, 9)`; closures that capture; string literals with parts (`"tick {world.tick}: {stars}, …"`) |
 | `describe`, `Census`, `hitBy` | `Sequence` pipelines: `filter`, `find`, `count` |
-| `Journal` | A private field, `this: &mut Self` methods, a destructor with `@effects(io)` |
+| `Journal` | A private field, `this: &mut Self` methods, a destructor that prints (`io`) |
 | `host.sr`, `Summary` | `extern "C"`, `@link_name`, a `@repr(C)` record passed by reference, `unsafe` blocks behind wrappers |
 | `BodyKind` | A union with numeric codes (`@repr(u8)`), used as a sort key |
-| Everywhere | `@effects`: none on the kernels, `alloc` on the parser, `io` on reports, `unsafe` where `sqrt` is reached |
+| Everywhere | Effects computed from each body: none on the kernels, `alloc` on the parser, `io` on reports, `unsafe` where `sqrt` is reached; `@effects` only on the `extern` items |
 
 ## Output
 

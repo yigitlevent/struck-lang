@@ -241,7 +241,7 @@ fn rejects_blessing_a_fixture_the_manifest_does_not_list() {
 /// an impl block with methods, bindings, generics and a loop.
 fn sample_source() -> String {
     [
-        "@effects(alloc) let make(value: i32): i32 {",
+        "let make(value: i32): i32 {",
         "    let held = Box.new(value);",
         "    return value;",
         "};",

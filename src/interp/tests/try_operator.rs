@@ -111,7 +111,7 @@ fn accepts_a_try_after_a_consuming_receiver_or_piped_value_that_destroys_it() {
 fn accepts_a_failed_try_allocation_returning_the_value() {
     let run = run_with_budget(
         "type Bin = { value: i32; }",
-        "@effects(alloc) let main(): i32 {\
+        "let main(): i32 {\
            let held = Box.new(1);\
            let arena = Arena.new();\
            let a = match (Box.tryNew(Bin { value: 7; })) { Ok ok => { 0 } Err err => { err.error.value.value } };\

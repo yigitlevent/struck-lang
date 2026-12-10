@@ -294,6 +294,10 @@ pub struct CallableType {
     pub result: TypeExpression,
     /// The effects in `@effects(...)`; the effects stage checks them.
     pub effects: EffectSet,
+    /// Whether `@effects(...)` is written. An `Fn` bound without it takes
+    /// any function; a `dyn Fn` or function type without it has none
+    /// (03 §09.03.03).
+    pub effects_stated: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

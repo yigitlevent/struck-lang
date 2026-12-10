@@ -81,7 +81,7 @@ fn rejects_a_use_after_move_following_try() {
 fn accepts_an_undeclared_panic() {
     let diagnostics = check_source(
         "",
-        "@effects(panic) let fail(n: i32) { }\
+        "let fail(n: i32) { panic(\"no\"); }\
          let caller(n: i32) { fail(n); }",
     );
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -111,7 +111,7 @@ fn rejects_mutating_a_value_while_a_stage_result_borrows_it() {
 fn rejects_an_arena_collection_escaping_inside_a_result() {
     let diagnostics = check_source(
         "",
-        "@effects(alloc) let f(): Result<String<Arena>, Vec<u8, Arena>> { \
+        "let f(): Result<String<Arena>, Vec<u8, Arena>> { \
          let a = Arena.new(); let v: Vec<u8, Arena> = Vec.newIn(a); \
          return String.fromUtf8(move v); }",
     );
@@ -123,13 +123,13 @@ fn rejects_an_arena_collection_escaping_inside_a_result() {
 fn rejects_a_box_matched_out_of_try_new_in_outliving_its_arena() {
     for (source, code) in [
         (
-            "@effects(alloc) let f(): Box<i32, Arena> { let arena = Arena.new(); \
+            "let f(): Box<i32, Arena> { let arena = Arena.new(); \
              return match (Box.tryNewIn(1, arena)) { Ok { value: b } => { b } Err { error: e } => { panic(\"no\") } }; }",
             "O0005",
         ),
         (
             "let consume(move a: Arena) { } \
-             @effects(alloc) let f(): i32 { let arena = Arena.new(); let r = Box.tryNewIn(1, arena); \
+             let f(): i32 { let arena = Arena.new(); let r = Box.tryNewIn(1, arena); \
              return match (r) { Ok { value: b } => { consume(move arena); b } Err { error: e } => { 0 } }; }",
             "O0004",
         ),

@@ -68,7 +68,7 @@ fn accepts_string_literals_as_borrowed_text() {
         "let name(): str { return \"struck\"; }\
          let same(a: str, b: str): bool { return a == b; }\
          let again(a: str): str { return a; }\
-         @effects(panic) let main(): i32 { let s: str = \"hi\"; let o = Option.Some { value: 1; }; \
+         let main(): i32 { let s: str = \"hi\"; let o = Option.Some { value: 1; }; \
            if (same(s, name())) { panic(\"x\"); } return o |> Option.expect(\"none\"); }",
     );
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -131,7 +131,7 @@ fn accepts_vectors_and_arrays_as_slices_and_strings_as_str() {
 fn accepts_indexing_slicing_and_iterating_collections() {
     let diagnostics = check_source(
         "",
-        "@effects(alloc) let main(): i32 {\
+        "let main(): i32 {\
            let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1);\
            v[0] = 5;\
            let a: Array<i32, 3> = Array.filled(2);\
@@ -154,7 +154,7 @@ fn accepts_indexing_slicing_and_iterating_collections() {
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     let body = |text: &str| {
         format!(
-            "@effects(alloc) let main() {{ let mut v: Vec<i32> = Vec.new(); \
+            "let main() {{ let mut v: Vec<i32> = Vec.new(); \
              let w: Vec<i32> = Vec.new(); let n: i32 = 3; {text} }}"
         )
     };
@@ -177,7 +177,7 @@ fn accepts_indexing_slicing_and_iterating_collections() {
 fn accepts_the_collection_operations_with_their_types() {
     let diagnostics = check_source(
         "type P = { x: i32; }",
-        "@effects(alloc) let main(): usize {\
+        "let main(): usize {\
            let mut v: Vec<P> = Vec.new();\
            Vec.push(mut v, P { x: 1; });\
            Vec.insert(mut v, 0, P { x: 2; });\
@@ -271,7 +271,7 @@ fn rejects_a_vec_callback_where_a_slice_callback_is_expected() {
 fn rejects_string_ordered_against_str() {
     let diagnostics = check_source(
         "",
-        "@effects(alloc) let main(): bool { let s = String.from(\"a\"); return s < \"b\"; }",
+        "let main(): bool { let s = String.from(\"a\"); return s < \"b\"; }",
     );
     assert!(has_code(&diagnostics, "T0002"), "{diagnostics:?}");
 }
@@ -280,7 +280,7 @@ fn rejects_string_ordered_against_str() {
 fn accepts_string_and_str_in_equality_only() {
     let diagnostics = check_source(
         "",
-        "@effects(alloc) let main(): bool { let s = String.from(\"a\"); return s == \"a\" && \"b\" != s; }",
+        "let main(): bool { let s = String.from(\"a\"); return s == \"a\" && \"b\" != s; }",
     );
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }

@@ -261,7 +261,7 @@ fn accepts_a_fused_chain_that_allocates_nothing() {
         "let pick(v: Slice<i32>): Option<i32> {\
            return v |> Slice.map((x: i32) => { return x * 2; }) |> Vec.filter((x: i32) => { return x > 2; }) |> Vec.find((x: i32) => { return x > 4; });\
          }\
-         @effects(alloc) let main(): i32 {\
+         let main(): i32 {\
            let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1); Vec.push(mut v, 3);\
            return match (pick(v)) { Some { value: x } => { x } None => { 0 } };\
          }",
@@ -504,7 +504,7 @@ fn accepts_every_placeholder_sample_lowered() {
                 "type Item = { n: i64; } impl Clone for Item = { let clone(this): Self; }",
                 &format!(
                     "impl Clone for Item = {{ let clone(this) {{ return Item {{ n: this.n; }}; }} }}\
-                     @effects(alloc) let main(): i64 {{\
+                     let main(): i64 {{\
                        let mut v: Vec<i64> = Vec.new(); Vec.push(mut v, 1); Vec.push(mut v, 2);\
                        let mut w: Vec<i64> = Vec.new(); Vec.push(mut w, 3);\
                        let mut b: Vec<u8> = Vec.new(); Vec.push(mut b, 65);\
@@ -652,7 +652,7 @@ fn accepts_the_header_of_a_table_of_a_union() {
         &TempProject::with_files(
             "lower",
             "table Shape | Circle { radius: i32; } | Rect { width: i32; height: i32; } | Dot;",
-            "@effects(alloc) let main(): usize { let t: Table<Shape> = Table.new(); return Table.len(t); }",
+            "let main(): usize { let t: Table<Shape> = Table.new(); return Table.len(t); }",
         ),
         "main",
     )

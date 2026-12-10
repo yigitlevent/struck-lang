@@ -137,7 +137,7 @@ fn accepts_a_function_reading_a_copy_value_where_a_bound_reads_it_through_a_refe
         "",
         "let isAlive(h: f32): bool { return h > 0.0; }\
          let double(n: i64): i64 { return n * 2; }\
-         @effects(alloc) let main(): i64 { let mut v: Vec<f32> = Vec.new(); \
+         let main(): i64 { let mut v: Vec<f32> = Vec.new(); \
            Vec.push(mut v, 1.0); Vec.push(mut v, -1.0); Vec.push(mut v, 2.0); \
            let mut w: Vec<i64> = Vec.new(); Vec.push(mut w, 20); \
            let alive = Slice.filter(v, isAlive) |> Vec.count(); \
@@ -150,7 +150,7 @@ fn accepts_a_function_reading_a_copy_value_where_a_bound_reads_it_through_a_refe
 fn accepts_a_lambda_reading_a_copy_value_through_two_references_natively() {
     returns_project(
         "",
-        "@effects(alloc) let main(): i64 { let mut v: Vec<i64> = Vec.new(); \
+        "let main(): i64 { let mut v: Vec<i64> = Vec.new(); \
            Vec.push(mut v, 20); Vec.push(mut v, 1); Vec.push(mut v, 30); \
            let big = Slice.sequence(v) |> Sequence.filter((x: i64) => { return x > 10 && x % 2 == 0; }) |> Sequence.count(); \
            return i64.fromLossy(big); }",

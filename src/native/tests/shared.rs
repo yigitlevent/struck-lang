@@ -13,7 +13,7 @@ fn accepts_rc_clone_and_drop_in_any_order_with(shared: &dyn Fn(&str) -> String) 
         "",
         &shared(
             "let release(move r: Rc<Guard>) { }\
-         @effects(alloc) let main(): usize {\
+         let main(): usize {\
            let a = Rc.new(Guard { id: 1; });\
            let b = a.clone();\
            let c = b.clone();\
@@ -44,7 +44,7 @@ fn accepts_weak_upgrade_before_and_after_the_last_owner_is_dropped_with(
          let alive(w: Weak<Guard>): bool {\
            return match (Weak.upgrade(w)) { Option.Some some => { true } Option.None => { false } };\
          }\
-         @effects(alloc) let main(): i32 {\
+         let main(): i32 {\
            let a = Rc.new(Guard { id: 7; });\
            let w = Rc.downgrade(a);\
            let before = alive(w);\
@@ -71,7 +71,7 @@ fn accepts_rc_get_mut_only_with_one_owner_with(shared: &dyn Fn(&str) -> String) 
          let read(move r: Rc<i32>): i32 {\
            return match (Rc.tryUnwrap(move r)) { Result.Ok ok => { ok.value } Result.Err err => { -1 } };\
          }\
-         @effects(alloc) let main(): i32 {\
+         let main(): i32 {\
            let mut a = Rc.new(1);\
            let b = a.clone();\
            let shared = set(mut a, 5);\
@@ -100,13 +100,13 @@ fn accepts_rc_blocks_freed_when_their_owners_go_with(shared: &dyn Fn(&str) -> St
     let project = TempProject::with_source(
         "native",
         &shared(
-            "@effects(alloc) let make(n: i32): usize {\
+            "let make(n: i32): usize {\
            let a = Rc.new(n);\
            let w = Rc.downgrade(a);\
            let b = a.clone();\
            return Rc.strongCount(b);\
          }\
-         @effects(alloc) let main(): usize {\
+         let main(): usize {\
            let mut total: usize = 0;\
            for (let mut i = 0; i < 5; i = i + 1) { total = total + make(i); }\
            return total;\
@@ -133,7 +133,7 @@ fn accepts_reading_a_field_and_calling_a_method_through_rc_with(shared: &dyn Fn(
         &shared(
             "impl Point = { let sum(this) { return this.x + this.y; } }\
          let through(r: Rc<Point>): i32 { return r.x + r.sum(); }\
-         @effects(alloc) let main(): i32 {\
+         let main(): i32 {\
            let p = Rc.new(Point { x: 3; y: 4; });\
            let q = p.clone();\
            let whole: Point = q;\
@@ -154,7 +154,9 @@ fn accepts_a_graph_whose_parent_links_are_weak_with(shared: &dyn Fn(&str) -> Str
     // allocations; a block a round leaves behind runs the next one out.
     let project = TempProject::with_files(
         "native",
-        &shared(&format!("{GUARD_SCHEMA} type Child = {{ id: i32; parent: Weak<Guard>; }}")),
+        &shared(&format!(
+            "{GUARD_SCHEMA} type Child = {{ id: i32; parent: Weak<Guard>; }}"
+        )),
         &shared(&format!(
             "{GUARD_SOURCE}\
              let parentOf(c: Rc<Child>): i32 {{\
@@ -163,7 +165,7 @@ fn accepts_a_graph_whose_parent_links_are_weak_with(shared: &dyn Fn(&str) -> Str
                  Option.None => {{ -1 }}\
                }};\
              }}\
-             @effects(alloc) let round(n: i32): i32 {{\
+             let round(n: i32): i32 {{\
                let root = Rc.new(Guard {{ id: n; }});\
                let mut kids: Vec<Rc<Child>> = Vec.new();\
                for (let mut i = 0; i < 3; i = i + 1) {{\
@@ -175,7 +177,7 @@ fn accepts_a_graph_whose_parent_links_are_weak_with(shared: &dyn Fn(&str) -> Str
                }}\
                return total;\
              }}\
-             @effects(alloc) let main(): i32 {{ return round(1) + round(2) * 100 + round(3) * 10000; }}"
+             let main(): i32 {{ return round(1) + round(2) * 100 + round(3) * 10000; }}"
         )),
     );
     if let Some((did, destroyed)) = compare_within(&project, Some(5)) {
@@ -261,8 +263,8 @@ fn accepts_rc_try_new_giving_the_value_back_out_of_memory_with(shared: &dyn Fn(&
     let project = TempProject::with_source(
         "native",
         &shared(
-            "@effects(alloc) let tried(n: i32): Result<Rc<i32>, AllocError<i32>> { return Rc.tryNew(n); }\
-             @effects(alloc) let main(): i32 {\
+            "let tried(n: i32): Result<Rc<i32>, AllocError<i32>> { return Rc.tryNew(n); }\
+             let main(): i32 {\
                let first = tried(3);\
                let second = tried(4);\
                let mut total = 0;\

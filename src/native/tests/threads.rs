@@ -5,7 +5,7 @@ use super::*;
 #[test]
 fn accepts_a_spawned_thread_and_its_joined_result() {
     returns(
-        "@effects(alloc, block) let main(): i64 {\
+        "let main(): i64 {\
            let n: i64 = 20;\
            let h = Thread.spawn(move () => { return n * 2 + 1; });\
            let k = Thread.spawn(move () => { let mut total: i64 = 0; for (let mut i: i64 = 0; i < 100; i = i + 1) { total = total + i; } return total; });\
@@ -18,7 +18,7 @@ fn accepts_a_spawned_thread_and_its_joined_result() {
 #[test]
 fn accepts_a_thread_that_owns_a_vec_and_gives_it_back() {
     returns(
-        "@effects(alloc, block) let main(): usize {\
+        "let main(): usize {\
            let mut v: Vec<i32> = Vec.new();\
            Vec.push(mut v, 1);\
            let h = Thread.spawn(move () => { let mut w = v; Vec.push(mut w, 2); return w; });\
@@ -50,7 +50,7 @@ fn accepts_the_same_interpreter_run_twice() {
     // its end when it is spawned, so their additions come in one order.
     let project = TempProject::with_source(
         "native",
-        "@effects(alloc, block, io) let main(): i32 {\
+        "let main(): i32 {\
            let counter = Arc.new(AtomicI32.new(0));\
            let a = counter.clone();\
            let b = counter.clone();\
@@ -86,18 +86,18 @@ fn accepts_thread_programs_without_data_races() {
         return;
     }
     let programs = [
-        "@effects(alloc, block) let main(): i64 {\
+        "let main(): i64 {\
            let h = Thread.spawn(move () => { let n: i64 = 41; return n; });\
            return JoinHandle.join(move h);\
          }",
-        "@effects(alloc, block) let main(): usize {\
+        "let main(): usize {\
            let mut v: Vec<i32> = Vec.new();\
            Vec.push(mut v, 1);\
            let h = Thread.spawn(move () => { let mut w = v; Vec.push(mut w, 2); return w; });\
            let k = Thread.spawn(move () => { let mut x: Vec<i32> = Vec.new(); Vec.push(mut x, 3); return x; });\
            let a = JoinHandle.join(move h); let b = JoinHandle.join(move k); return Vec.len(a) + Vec.len(b);\
          }",
-        "@effects(alloc, block, io) let main(): i32 {\
+        "let main(): i32 {\
            let counter = Arc.new(AtomicI32.new(0));\
            let a = counter.clone();\
            let b = counter.clone();\
@@ -106,7 +106,7 @@ fn accepts_thread_programs_without_data_races() {
            let done = JoinHandle.join(move h) + JoinHandle.join(move k);\
            return counter.load() + done;\
          }",
-        "@effects(alloc, block, io, panic) let main(): i64 {\
+        "let main(): i64 {\
            let zero: i64 = 0;\
            let m = Mutex.new(zero);\
            Thread.scope((s) => {\
@@ -116,7 +116,7 @@ fn accepts_thread_programs_without_data_races() {
            let g = m.lock();\
            return *g;\
          }",
-        "@effects(alloc, block, io, panic) let main(): i64 {\
+        "let main(): i64 {\
            let start: i64 = 5;\
            let l = RwLock.new(start);\
            let seen = AtomicI64.new(0);\
@@ -128,7 +128,7 @@ fn accepts_thread_programs_without_data_races() {
            let r = l.read();\
            return *r;\
          }",
-        "@effects(alloc, block) let main(): i64 {\
+        "let main(): i64 {\
            let mut out: Vec<i64> = Vec.new();\
            let mut k = 0;\
            while (k < 4096) { Vec.push(mut out, 1); k = k + 1; }\
@@ -188,7 +188,7 @@ fn thread_sanitizer_available() -> bool {
 #[test]
 fn accepts_two_scoped_threads_that_read_one_local() {
     returns(
-        "@effects(alloc, block, io, panic) let main(): i64 {\
+        "let main(): i64 {\
            let n: i64 = 20;\
            let a = AtomicI64.new(0);\
            Thread.scope((s) => {\
@@ -204,7 +204,7 @@ fn accepts_two_scoped_threads_that_read_one_local() {
 #[test]
 fn accepts_scoped_threads_that_write_the_two_halves_of_a_split_slice() {
     returns(
-        "@effects(alloc, block, io, panic) let main(): i64 {\
+        "let main(): i64 {\
            let mut v: Vec<i64> = Vec.new();\
            Vec.push(mut v, 1);\
            Vec.push(mut v, 2);\
@@ -222,7 +222,7 @@ fn accepts_scoped_threads_that_write_the_two_halves_of_a_split_slice() {
 #[test]
 fn accepts_a_local_used_again_after_the_scope() {
     returns(
-        "@effects(alloc, block, io, panic) let main(): usize {\
+        "let main(): usize {\
            let mut v: Vec<i64> = Vec.new();\
            Vec.push(mut v, 1);\
            let a = AtomicUsize.new(0);\
@@ -240,7 +240,7 @@ fn accepts_a_local_used_again_after_the_scope() {
 fn accepts_a_counter_behind_a_mutex_from_four_threads() {
     returns_project(
         "type Count = { v: i64; }",
-        "@effects(alloc, block, io, panic) let main(): i64 {\
+        "let main(): i64 {\
            let m = Mutex.new(Count { v: 0; });\
            Thread.scope((s) => {\
              s.spawn(() => { let mut i: i64 = 0; while (i < 1000) { let mut g = m.lock(); g.v = g.v + 1; i = i + 1; } });\
@@ -258,7 +258,7 @@ fn accepts_a_counter_behind_a_mutex_from_four_threads() {
 #[test]
 fn accepts_try_lock_as_none_while_the_lock_is_held() {
     returns(
-        "@effects(alloc, block, panic) let main(): i64 {\
+        "let main(): i64 {\
            let one: i64 = 1;\
            let m = Mutex.new(one);\
            let mut found: i64 = 0;\
@@ -279,7 +279,7 @@ fn accepts_try_lock_as_none_while_the_lock_is_held() {
 fn accepts_many_readers_and_one_writer() {
     returns_project(
         "type Count = { v: i64; }",
-        "@effects(alloc, block, io, panic) let main(): i64 {\
+        "let main(): i64 {\
            let l = RwLock.new(Count { v: 5; });\
            let seen = AtomicI64.new(0);\
            Thread.scope((s) => {\

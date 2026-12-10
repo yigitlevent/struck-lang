@@ -6,7 +6,7 @@ use super::*;
 fn accepts_a_for_loop_over_a_chain_with_a_tuple_pattern() {
     let got = returns(
         "",
-        "@effects(alloc) let main(): usize {\
+        "let main(): usize {\
            let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 5); Vec.push(mut v, 7);\
            let mut w: Vec<i32> = Vec.new(); Vec.push(mut w, 1); Vec.push(mut w, 2);\
            let mut total: usize = 0;\
@@ -25,9 +25,9 @@ fn accepts_a_for_loop_over_a_chain_with_a_tuple_pattern() {
 fn accepts_a_fused_find_that_never_maps_later_elements() {
     let got = returns(
         "",
-        "@effects(alloc) let make(): Vec<i32> { let mut v: Vec<i32> = Vec.new();\
+        "let make(): Vec<i32> { let mut v: Vec<i32> = Vec.new();\
            Vec.push(mut v, 1); Vec.push(mut v, 2); Vec.push(mut v, 3); return v; }\
-         @effects(alloc) let main(): i32 {\
+         let main(): i32 {\
            let v = make();\
            let found = match (Slice.map(v, (x: i32) => { return 10 / (x - 3); }) |> Vec.find((y: i32) => { return y < 0; })) {\
              Some { value: r } => { r } None => { 0 } };\
@@ -47,9 +47,9 @@ fn accepts_a_fused_find_that_never_maps_later_elements() {
 fn accepts_a_fused_chain_dropping_elements_as_it_reaches_them() {
     let (outcome, log) = drops(
         "",
-        "@effects(alloc) let make(): Vec<Guard> { let mut v: Vec<Guard> = Vec.new();\
+        "let make(): Vec<Guard> { let mut v: Vec<Guard> = Vec.new();\
            for (let mut k = 0; k < 4; k = k + 1) { Vec.push(mut v, Guard { id: k; }); } return v; }\
-         @effects(alloc) let main(): i32 {\
+         let main(): i32 {\
            let chain = make() |> Vec.filter((g: Guard) => { return g.id != 1; }) |> Vec.find((g: Guard) => { return g.id == 2; });\
            return match (chain) { Some { value: g } => { g.id } None => { 9 } }; }",
     );
@@ -70,7 +70,7 @@ fn accepts_a_fused_chain_dropping_elements_as_it_reaches_them() {
 fn accepts_a_fused_chain_without_allocating() {
     let source = |body: &str| {
         format!(
-            "@effects(alloc) let main(): i32 {{ let mut v: Vec<i32> = Vec.new();\
+            "let main(): i32 {{ let mut v: Vec<i32> = Vec.new();\
                Vec.push(mut v, 2); Vec.push(mut v, 3); {body} }}"
         )
     };
@@ -108,9 +108,9 @@ fn accepts_a_fused_chain_without_allocating() {
 fn accepts_a_fused_zip_and_an_early_return_from_a_fused_for() {
     let (outcome, log) = drops(
         "",
-        "@effects(alloc) let make(low: i32, high: i32): Vec<Guard> { let mut v: Vec<Guard> = Vec.new();\
+        "let make(low: i32, high: i32): Vec<Guard> { let mut v: Vec<Guard> = Vec.new();\
            for (let mut k = low; k < high; k = k + 1) { Vec.push(mut v, Guard { id: k; }); } return v; }\
-         @effects(alloc) let main(): i32 {\
+         let main(): i32 {\
            let pairs: i32 = (make(0, 4) |> Vec.zip(make(10, 12)) |> Vec.count()) == 2 ? 200 : 0;\
            for (let (i, g) in make(20, 24) |> Vec.enumerate()) { if (i == 1) { return g.id + pairs; } }\
            return 9; }",
@@ -143,7 +143,7 @@ fn accepts_a_sequence_whose_stages_run_at_consumption() {
     let (outcome, log) = drops(
         "",
         "let mark() { let m = Guard { id: 99; }; }\
-         @effects(alloc) let main(): i32 { let mut v: Vec<Guard> = Vec.new();\
+         let main(): i32 { let mut v: Vec<Guard> = Vec.new();\
            Vec.push(mut v, Guard { id: 0; }); Vec.push(mut v, Guard { id: 1; });\
            let q = Vec.drain(mut v) |> Sequence.map((move g: Guard) => { return g.id + 5; });\
            mark();\
@@ -160,7 +160,7 @@ fn accepts_a_sequence_whose_stages_run_at_consumption() {
 fn accepts_an_unconsumed_drain_destroying_its_elements_in_order() {
     let (outcome, log) = drops(
         "",
-        "@effects(alloc) let main(): i32 { let mut v: Vec<Guard> = Vec.new();\
+        "let main(): i32 { let mut v: Vec<Guard> = Vec.new();\
            for (let mut k = 0; k < 3; k = k + 1) { Vec.push(mut v, Guard { id: k; }); }\
            let q = Vec.drain(mut v) |> Sequence.map((move g: Guard) => { return g.id / 0; });\
            return 7; }",
@@ -178,7 +178,7 @@ fn accepts_an_unconsumed_drain_destroying_its_elements_in_order() {
 fn accepts_the_sequence_operations() {
     let got = returns(
         "",
-        "@effects(alloc) let main(): usize { let mut v: Vec<usize> = Vec.new();\
+        "let main(): usize { let mut v: Vec<usize> = Vec.new();\
            Vec.push(mut v, 1); Vec.push(mut v, 2); Vec.push(mut v, 3); Vec.push(mut v, 4);\
            let a: usize = Slice.sequence(v) |> Sequence.map((x: usize) => { return x; }) |> Sequence.sum();\
            let mut b: usize = 0; for (let c in Slice.chunks(v, 2)) { b = b + c[0]; }\
@@ -204,7 +204,7 @@ fn accepts_the_sequence_operations() {
 fn accepts_a_fused_chain_destroying_its_step_functions() {
     let (outcome, log) = drops(
         "",
-        "@effects(alloc) let main(): i32 { let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1);\
+        "let main(): i32 { let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1);\
            let g = Guard { id: 7; };\
            return v |> Vec.map(move (x: i32) => { return x + g.id; }) |> Vec.sum(); }",
     );

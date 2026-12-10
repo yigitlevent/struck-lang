@@ -929,7 +929,7 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         code: "O0008",
         summary: "Destructor effect not permitted",
         rule: "ownership.destructor_effect",
-        cause: "A destructor may not allocate or block: its `@effects` may not declare `alloc` or `block`, and nothing it calls may have them. The message names the chain of calls that has the effect. Panicking is allowed.",
+        cause: "A destructor may not allocate or block: nothing its body does or calls may have `alloc` or `block`. The message names the chain of calls that has the effect. Panicking is allowed.",
     },
     DiagnosticCode {
         code: "O0009",
@@ -951,21 +951,21 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
     },
     DiagnosticCode {
         code: "O0014",
-        summary: "Undeclared effect",
+        summary: "Default method body exceeds its signature's effects",
         rule: "effects.undeclared",
-        cause: "A non-generic function's body has an effect its `@effects(...)` leaves out: a call to a function that declares it, a foreign call or foreign data (`unsafe`), an `extern` item without `@effects` (every effect), or `Box.new` (`alloc`). `panic` never needs declaring. The proven repair adds the missing effects.",
+        cause: "A trait's default method body has an effect its signature's `@effects(...)` leaves out. Every impl that inherits the body has the signature's effects, so the body may not add any (03 §09.03.03). Every other function's effects are computed from its body. `panic` never needs stating. The proven repair adds the missing effects to the signature.",
     },
     DiagnosticCode {
         code: "O0015",
-        summary: "`@effects` on a generic function",
+        summary: "`@effects` on a generic function (not reported)",
         rule: "effects.on_generic",
-        cause: "A generic function's effects are computed from its body, with calls through its bounds having the bounds' effects, so it declares none. The proven repair removes the attribute.",
+        cause: "Not reported. `@effects` on a generic function is W0006, as on any function with a body (03 §09.03.01). The code stays reserved so it never returns with another meaning.",
     },
     DiagnosticCode {
         code: "O0016",
         summary: "Callable exceeds its `Fn` bound's effects",
         rule: "effects.exceeds_fn_bound",
-        cause: "A function, closure or partial application passed for a type parameter bounded by `Fn(...)` has an effect the bound's `@effects(...)` does not state. A bound without `@effects` takes only effect-free callables, because a call through it has exactly the stated effects.",
+        cause: "A function, closure or partial application passed for a type parameter bounded by `Fn(...)` has an effect the bound's `@effects(...)` does not state. A bound that states `@effects(...)` is a limit; one without it takes any function, and the call of the generic has that function's effects (03 §09.03.03).",
     },
     DiagnosticCode {
         code: "O0017",
@@ -1002,6 +1002,12 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         summary: "`$` stands for a view parameter",
         rule: "ownership.placeholder_reference",
         cause: "A partial application such as `padLeft($, 9)` makes a closure that holds its other arguments; it can't borrow the argument it is called with for each call. A lambda can: `(text: str) => { return padLeft(text, 9); }` (06 §15.04).",
+    },
+    DiagnosticCode {
+        code: "O0023",
+        summary: "A sequence with effectful steps leaves the function that writes them",
+        rule: "effects.escaping_sequence",
+        cause: "A lazy step's function has its effects where the step is written, though it runs where the sequence is consumed (03 §09.04.04). `Sequence<T>` doesn't name its steps, so a consumer elsewhere couldn't see them. A sequence whose steps' functions have effects other than `panic` may be passed only to `Sequence` steps and consumers: consume it where it is made, or `collect` it first.",
     },
     DiagnosticCode {
         code: "U0001",
@@ -1103,7 +1109,7 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         code: "W0001",
         summary: "Pipeline builds an intermediate collection",
         rule: "performance.unfused_pipeline",
-        cause: "A chain of `map`, `filter`, `zip` and `enumerate` steps that ends in a consumer or a `for` loop is fused into one pass with no intermediate collection when its steps, and destroying the elements it drops, have no effect but `panic`, and no intermediate is bound to a name (03 §09.04). This chain misses one of those conditions, so a step builds its whole result and allocates. The program is valid; this warning names the condition that failed.",
+        cause: "A chain of `map`, `filter`, `zip` and `enumerate` steps that ends in a consumer or a `for` loop is fused into one pass with no intermediate collection when its steps, and destroying the elements it drops, have no effect but `panic` (and the step functions none but `panic` and `alloc`), and no intermediate is bound to a name (03 §09.04). This chain misses one of those conditions, so a step builds its whole result and allocates. The program is valid; this warning names the condition that failed.",
     },
     DiagnosticCode {
         code: "W0002",
@@ -1116,6 +1122,12 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         summary: "Blocks nested deeply",
         rule: "lint.nesting_depth",
         cause: "A function's blocks nest more than 2 levels deep (06 §15.17). Each block of an `if`, an `else`, a loop, an `unsafe`, a `match` arm, a lambda or a nested function that holds a statement is one level. Move the inner part into a function, or return early; past 4 levels it is the error P0027.",
+    },
+    DiagnosticCode {
+        code: "W0006",
+        summary: "`@effects` on a function with a body",
+        rule: "effects.redundant_declaration",
+        cause: "A function with a body has its effects computed from that body (03 §09.03.01), so the written set is neither checked nor kept: it adds nothing. `@effects` is written only where there is no body to read: a trait's method, an `Fn` bound or function type, an `extern` item, a built-in operation. The proven repair removes the attribute; `struck format` removes it from a `.sr` file.",
     },
     DiagnosticCode {
         code: "project.invalid_source_path",

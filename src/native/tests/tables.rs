@@ -9,7 +9,7 @@ const POINTS: &str = "table Point { x: i32; big: i64; tag: u8; }";
 fn accepts_table_pushes_columns_and_rows_natively() {
     returns_project(
         POINTS,
-        "@effects(alloc) let main(): i64 {\
+        "let main(): i64 {\
            let mut t: Table<Point> = Table.new();\
            for (let mut k: i32 = 0; k < 9; k = k + 1) {\
              Table.push(mut t, Point { x: k; big: 100 + i64.from(k); tag: 7; });\
@@ -45,7 +45,7 @@ fn accepts_table_mutation_keeping_rows_and_handles_together_natively() {
         PLAYERS,
         &format!(
             "{PLAYER_IDS}\
-             @effects(alloc) let main(): i64 {{\
+             let main(): i64 {{\
                let mut t: Table<Player> = Table.new();\
                let a = Table.pushHandle(mut t, make(1));\
                let b = Table.pushHandle(mut t, make(2));\
@@ -86,7 +86,7 @@ fn accepts_handles_shown_and_held_in_an_option_natively() {
         PLAYERS,
         &format!(
             "{PLAYER_IDS}\
-             @effects(alloc) let main(): i32 {{\
+             let main(): i32 {{\
                let mut t: Table<Player> = Table.new();\
                let a = Table.pushHandle(mut t, make(1));\
                let mut kept: Option<Handle<Player>> = Option.None;\
@@ -110,7 +110,7 @@ fn accepts_table_rows_destroyed_in_the_interpreters_order_natively() {
         "let g(n: i32): Guard { return Guard { id: n; }; }\
          let take(mut t: Table<Pack>) { let r = Table.remove(t, 0); }\
          let swap(mut t: Table<Pack>) { let r = Table.swapRemove(t, 0); }\
-         @effects(alloc) let main(): i32 {\
+         let main(): i32 {\
            let mut t: Table<Pack> = Table.new();\
            for (let mut k = 0; k < 4; k = k + 1) {\
              Table.push(mut t, Pack { last: g(k * 2 + 2); first: g(k * 2 + 1); });\
@@ -151,7 +151,7 @@ fn accepts_tables_in_an_arena_and_try_forms_past_the_budget_natively() {
         PLAYERS,
         &format!(
             "{PLAYER_IDS}\
-             @effects(alloc) let main(): i32 {{\
+             let main(): i32 {{\
                let arena = Arena.new();\
                let mut t: Table<Player, Arena> = Table.newIn(arena);\
                let mut handles: Vec<Handle<Player>> = Vec.new();\
@@ -170,7 +170,7 @@ fn accepts_tables_in_an_arena_and_try_forms_past_the_budget_natively() {
         PLAYERS,
         &format!(
             "{PLAYER_IDS}\
-             @effects(alloc) let main(): i32 {{\
+             let main(): i32 {{\
                let mut t: Table<Player> = Table.new();\
                let a = match (Table.tryPush(mut t, make(1))) {{ Result.Ok ok => {{ 0 }} Result.Err err => {{ err.error.value.id }} }};\
                let b = match (Table.tryPushHandle(mut t, make(2))) {{ Result.Ok ok => {{ 0 }} Result.Err err => {{ err.error.value.id }} }};\
@@ -193,7 +193,7 @@ fn accepts_tables_in_an_arena_and_try_forms_past_the_budget_natively() {
         PLAYERS,
         &format!(
             "{PLAYER_IDS}\
-             @effects(alloc) let main(): i32 {{\
+             let main(): i32 {{\
                let mut t: Table<Player> = Table.new();\
                let mut o: Table<Player> = Table.new();\
                let a = Table.pushHandle(mut o, make(1));\
@@ -229,7 +229,7 @@ fn accepts_table_indexes_past_the_end_as_aborts_natively() {
             "native",
             PLAYERS,
             &format!(
-                "{PLAYER_IDS} @effects(alloc) let main() {{ let mut t: Table<Player> = Table.new(); \
+                "{PLAYER_IDS} let main() {{ let mut t: Table<Player> = Table.new(); \
                  Table.push(mut t, make(1)); {body} }}"
             ),
         );
@@ -251,7 +251,7 @@ fn accepts_a_row_cloned_out_of_its_table_natively() {
          impl Clone for Unit = { let clone(this): Unit; }",
         "impl Clone for Guard = { let clone(this) { return Guard { id: this.id + 100; }; } }\
          impl Clone for Unit = { let clone(this) { return Unit { guard: this.guard.clone(); hp: this.hp * 2; }; } }\
-         @effects(alloc) let main(): i32 {\
+         let main(): i32 {\
            let mut t: Table<Unit> = Table.new();\
            Table.push(mut t, Unit { guard: Guard { id: 1; }; hp: 5; });\
            Table.push(mut t, Unit { guard: Guard { id: 2; }; hp: 7; });\
@@ -274,7 +274,7 @@ fn accepts_a_table_with_a_flattened_field_natively() {
     logs(
         "type Pair = { g: Guard; k: i32; } \
          table Item { id: i32; @flatten pair: Pair; tail: Guard; }",
-        "@effects(alloc) let main(): i32 { \
+        "let main(): i32 { \
              let mut t: Table<Item> = Table.new(); \
              for (let mut n = 1; n < 5; n = n + 1) { \
                  Table.push(mut t, Item { id: n; pair: Pair { g: Guard { id: 10 + n; }; k: 5 - n; }; tail: Guard { id: 20 + n; }; }); \
@@ -313,7 +313,7 @@ fn accepts_whole_flattened_elements_read_and_written_natively() {
     returns_project(
         "@align(16) type Pair = { a: i32; b: i32; } impl Copy for Pair = {} \
          table Span { @flatten ends: Pair; weight: i64; }",
-        "@effects(alloc) let main(): (i64, Table<Span>) { \
+        "let main(): (i64, Table<Span>) { \
              let mut s: Table<Span> = Table.new(); \
              Table.push(mut s, Span { ends: Pair { a: 1; b: 2; }; weight: 3; }); \
              Table.push(mut s, Span { ends: Pair { a: 4; b: 5; }; weight: 6; }); \
@@ -336,7 +336,7 @@ fn accepts_whole_flattened_elements_read_and_written_natively() {
 fn accepts_a_field_of_a_returned_row_view_natively() {
     returns_project(
         POINTS,
-        "@effects(alloc) let main(): i64 {\
+        "let main(): i64 {\
            let mut t: Table<Point> = Table.new();\
            for (let mut k: i32 = 0; k < 5; k = k + 1) {\
              Table.push(mut t, Point { x: k; big: 100 + i64.from(k); tag: 7; });\
@@ -374,7 +374,7 @@ fn accepts_sub_tables_of_a_union_natively() {
         "type Vec2 = { x: i32; y: i32; }\
          type schema Square = { side: i32; }\
          table Shape | Circle { @flatten centre: Vec2; radius: i32; } | Square | Dot;",
-        "@effects(alloc) let main(): i32 {\
+        "let main(): i32 {\
            let mut shapes: Table<Shape> = Table.new();\
            Table.push(mut shapes, Shape.Circle { centre: Vec2 { x: 1; y: 2; }; radius: 3; });\
            Table.push(mut shapes, Shape.Square { side: 4; });\
@@ -402,7 +402,7 @@ fn accepts_sub_tables_of_a_union_natively() {
 fn accepts_sub_tables_of_a_union_destroyed_in_order_natively() {
     logs(
         "table Held | First { a: Guard; b: Guard; } | Second { c: Guard; }",
-        "@effects(alloc) let main(): i32 {\
+        "let main(): i32 {\
            let mut t: Table<Held> = Table.new();\
            Table.push(mut t, Held.First { a: Guard { id: 1; }; b: Guard { id: 2; }; });\
            Table.push(mut t, Held.Second { c: Guard { id: 3; }; });\

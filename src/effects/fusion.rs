@@ -1,11 +1,12 @@
 //! Guaranteed fusion (03 §09.04). A chain of `map`,
 //! `filter`, `zip` and `enumerate` steps that ends in a consumer or a `for`
 //! loop runs as one pass with no intermediate collection when its steps and
-//! the destruction of what it drops have no effect but `panic`, and no
-//! intermediate is bound to a name. Standard step bounds state no effects
-//! (O0016 rejects any other callback), so only destructors can break the
-//! second condition. The decision reads only the source: a fused step
-//! doesn't allocate, and an unfused chain gets the W0001 lint.
+//! the destruction of what it drops have no effect but `alloc` and `panic`,
+//! and no intermediate is bound to a name. A step's function has its
+//! computed effects (03 §09.03.05); one passed for an unstated bound has
+//! the caller's, so the chain is unfused. The decision reads only the
+//! source: a fused step doesn't build an intermediate, and an unfused
+//! chain gets the W0001 lint.
 
 use super::*;
 use crate::ast::UnaryOperator;
@@ -188,9 +189,14 @@ impl Analysis<'_, '_> {
         if let End::For(iterable) = end {
             dropping.push((consumer.clone(), iterable));
         }
-        let reason = dropping
+        let reason = stages
             .iter()
-            .find_map(|(stage, source)| self.drop_reason(module_id, stage, source));
+            .find_map(|stage| self.callback_reason(module_id, stage))
+            .or_else(|| {
+                dropping
+                    .iter()
+                    .find_map(|(stage, source)| self.drop_reason(module_id, stage, source))
+            });
         let fused = reason.is_none();
         if fused {
             for step in &steps {
@@ -270,6 +276,40 @@ impl Analysis<'_, '_> {
         });
     }
 
+    /// Why the function `stage` is given breaks fusion: it has an effect
+    /// other than `alloc` or `panic` (03 §09.04.02 condition 2), or it is
+    /// the function passed for an unstated bound, which the caller picks.
+    fn callback_reason(&self, module_id: ModuleId, stage: &Stage) -> Option<String> {
+        let name = stage.name();
+        for argument in &stage.arguments {
+            let ty = referent(self.context.expression_type(module_id, argument));
+            if let Some(Type::Parameter {
+                node,
+                name: parameter,
+                ..
+            }) = ty
+            {
+                if let Some(None) = self.fn_bounds.get(node) {
+                    return Some(format!(
+                        "`{name}`'s function is the one passed for `{parameter}`, and its effects depend on the caller"
+                    ));
+                }
+            }
+            let Some(mut effects) = self.value_effects(module_id, argument) else {
+                continue;
+            };
+            effects.remove(Effect::Panic);
+            effects.remove(Effect::Alloc);
+            if !effects.is_empty() {
+                return Some(format!(
+                    "`{name}`'s function has `{}`, which must run in the order written",
+                    listed(&effects)
+                ));
+            }
+        }
+        None
+    }
+
     /// Why `stage` dropping the elements of `source` breaks fusion: their
     /// destructor has an effect other than `panic`, or isn't known.
     fn drop_reason(&self, module_id: ModuleId, stage: &str, source: &Expression) -> Option<String> {
@@ -290,6 +330,7 @@ impl Analysis<'_, '_> {
             effects.extend(self.function_effects(&drop_method(ty)));
         }
         effects.remove(Effect::Panic);
+        effects.remove(Effect::Alloc);
         (!effects.is_empty()).then(|| {
             format!(
                 "`{stage}` drops `{shown}` elements, and dropping one has `{}`",

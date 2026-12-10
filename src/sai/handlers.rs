@@ -164,6 +164,9 @@ pub(crate) fn symbol_inspect(
     if !closures.is_empty() {
         result["closures"] = json!(closures);
     }
+    if info.effects.status == crate::semantic::EffectStatus::Known && session.at_least("1.21.0") {
+        result["effects_declared"] = json!(!info.effects_computed);
+    }
     if let Some(inherited_from) = info
         .inherited_from
         .as_ref()

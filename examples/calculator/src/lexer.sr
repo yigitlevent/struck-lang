@@ -1,6 +1,6 @@
-// The lexer: a line → tokens, as a recursion over byte offsets. Struck
-// strings are UTF-8 without integer indexing, so the bytes are collected
-// once and read with `Vec.get`, which gives `None` past the end.
+// The lexer: a line → tokens, as a `fold` over the line's bytes and their
+// offsets. Each step may push a token, so it allocates: a step's function
+// may have effects.
 
 import list(pushed);
 
@@ -61,62 +61,113 @@ let appendDigit(number: i64, digit: u8, at: usize): Result<i64, CalcError> {
     |> Option.okOr($, overflow);
 }
 
-// The number starting at `at`, and the offset just past it.
-let rec scanNumber(bytes: Vec<u8>, at: usize, number: i64): Result<(i64, usize), CalcError> {
-  return match (Vec.get(bytes, at) |> Option.andThen($, digitOf)) {
-    Option.Some { value } => { scanNumber(bytes, at + 1, try appendDigit(number, value, at)) }
-    Option.None           => { Result.Ok { value: (number, at) } }
-  };
-}
-
-// The offset just past the name starting at `at`.
-let rec scanName(bytes: Vec<u8>, at: usize): usize {
-  return match (Vec.get(bytes, at)) {
-    Option.Some { value } => { isLetter(value) ? scanName(bytes, at + 1) : at }
-    Option.None           => { at }
-  };
-}
-
 let tokenAt(kind: TokenKind, at: usize): Token { return Token { kind: kind; at: at }; }
 
-@effects(alloc)
-let rec lexFrom(bytes: Vec<u8>, at: usize, move tokens: Vec<Token>): Result<Vec<Token>, CalcError> {
-  return match (Vec.get(bytes, at)) {
-    Option.Some { value } => {
-      lexByte(bytes, at, value, move tokens)
+let state(move tokens: Vec<Token>, pending: Pending): Lexing {
+  return Lexing { tokens: tokens; pending: pending; error: Option.None };
+}
+
+let failed(move tokens: Vec<Token>, error: CalcError): Lexing {
+  return Lexing { tokens: tokens; pending: Pending.Nothing; error: Option.Some { value: error } };
+}
+
+// `tokens` with the pending token, which ends at `end`, added.
+let flushed(move tokens: Vec<Token>, pending: Pending, end: usize): Vec<Token> {
+  return match (pending) {
+    Pending.Nothing => {
+      tokens
     }
-    Option.None => {
-      Result.Ok { value: tokens |> pushed($, tokenAt(TokenKind.Symbol { symbol: Symbol.End }, at)) }
+    Pending.Number { value, start } => {
+      tokens |> pushed($, tokenAt(TokenKind.Number { value: value }, start))
+    }
+    Pending.Name { start } => {
+      tokens |> pushed($, tokenAt(TokenKind.Name { len: end - start }, start))
     }
   };
 }
 
-@effects(alloc)
-let rec lexByte(bytes: Vec<u8>, at: usize, b: u8, move tokens: Vec<Token>): Result<Vec<Token>, CalcError> {
+// The byte `b` at `at` with no token pending: it starts one, or is one.
+let started(move tokens: Vec<Token>, at: usize, b: u8): Lexing {
   if (b == SPACE) {
-    return lexFrom(bytes, at + 1, move tokens);
+    return state(move tokens, Pending.Nothing);
   }
 
   if (isLetter(b)) {
-    let end = scanName(bytes, at);
-    return lexFrom(bytes, end, tokens |> pushed($, tokenAt(TokenKind.Name { len: end - at }, at)));
+    return state(move tokens, Pending.Name { start: at });
   }
 
   return match (digitOf(b)) {
     Option.Some { value } => {
-      let (number, next) = try scanNumber(bytes, at, 0);
-      lexFrom(bytes, next, tokens |> pushed($, tokenAt(TokenKind.Number { value: number }, at)))
+      state(move tokens, Pending.Number { value: i64.from(value); start: at })
     }
     Option.None => {
-      let unknown: CalcError = CalcError.UnexpectedByte { at: at };
-      let symbol = try (symbolOf(b) |> Option.okOr($, unknown));
-      lexFrom(bytes, at + 1, tokens |> pushed($, tokenAt(TokenKind.Symbol { symbol: symbol }, at)))
+      match (symbolOf(b)) {
+        Option.Some { value } => {
+          state(tokens
+            |> pushed($, tokenAt(TokenKind.Symbol { symbol: value }, at)), Pending.Nothing)
+        }
+        Option.None => {
+          failed(move tokens, CalcError.UnexpectedByte { at: at })
+        }
+      }
     }
   };
 }
 
-@effects(alloc)
+// The byte `b` at `at`: it continues the pending token, or ends it.
+let continued(move tokens: Vec<Token>, pending: Pending, at: usize, b: u8): Lexing {
+  match (pending) {
+    Pending.Number { value, start } => {
+      match (digitOf(b)) {
+        Option.Some { value: digit } => {
+          return match (appendDigit(value, digit, at)) {
+            Result.Ok { value: number } => {
+              state(move tokens, Pending.Number { value: number; start: start })
+            }
+            Result.Err { error } => {
+              failed(move tokens, error)
+            }
+          };
+        }
+        Option.None => {}
+      };
+    }
+    Pending.Name { start } => {
+      if (isLetter(b)) {
+        return state(move tokens, pending);
+      }
+    }
+    Pending.Nothing => {}
+  };
+
+  return started(flushed(move tokens, pending, at), at, b);
+}
+
+let step(move lexing: Lexing, move item: (usize, u8)): Lexing {
+  let (at, b) = item;
+
+  return match (lexing.error) {
+    Option.Some { value } => { lexing }
+    Option.None           => { continued(move lexing.tokens, lexing.pending, at, b) }
+  };
+}
+
 export let lex(text: str): Result<Vec<Token>, CalcError> {
-  let bytes = String.bytes(text) |> Sequence.collect();
-  return lexFrom(bytes, 0, Vec.new());
+  let end = String.len(text);
+
+  let bytes: Vec<u8> = String.bytes(text) |> Sequence.collect();
+  let lexing = bytes |> Vec.enumerate() |> Vec.fold($, state(Vec.new(), Pending.Nothing), step);
+
+  return match (lexing.error) {
+    Option.Some { value } => {
+      Result.Err { error: value }
+    }
+    Option.None => {
+      let tokens = flushed(move lexing.tokens, lexing.pending, end);
+
+      Result.Ok {
+        value: tokens |> pushed($, tokenAt(TokenKind.Symbol { symbol: Symbol.End }, end));
+      }
+    }
+  };
 }

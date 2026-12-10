@@ -56,6 +56,10 @@ pub struct SymbolAt {
     /// absent when it has none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub effects: Vec<String>,
+    /// The effects were computed from a body, not stated (03 §09.03.01):
+    /// the hover marks them.
+    #[serde(skip)]
+    pub effects_computed: bool,
     /// How a local holds its value (02 §06.01.04, 02 §06.01.06; 1.20.0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding: Option<LocalBinding>,
@@ -248,6 +252,7 @@ impl Finder<'_> {
                 r#type: self.local_type(node).or(ty),
                 declarations: vec![declaration.clone()],
                 effects: Vec::new(),
+                effects_computed: false,
                 binding: None,
                 mode: None,
             }),
@@ -293,6 +298,7 @@ impl Finder<'_> {
                 r#type: None,
                 declarations: Vec::new(),
                 effects: Vec::new(),
+                effects_computed: false,
                 binding: None,
                 mode: None,
             },
@@ -344,6 +350,7 @@ impl Finder<'_> {
             r#type: access.r#type.clone(),
             declarations: declaration.into_iter().collect(),
             effects: Vec::new(),
+            effects_computed: false,
             binding: None,
             mode: None,
         })
@@ -441,6 +448,7 @@ impl Finder<'_> {
             r#type: Some(ty),
             declarations: Vec::new(),
             effects: Vec::new(),
+            effects_computed: false,
             binding: None,
             mode: None,
         })
@@ -497,6 +505,7 @@ impl Finder<'_> {
                 r#type: None,
                 declarations: vec![field],
                 effects: Vec::new(),
+                effects_computed: false,
                 binding: None,
                 mode: None,
             });
@@ -519,6 +528,7 @@ impl Finder<'_> {
                         r#type: self.local_type(node),
                         declarations: vec![declaration.clone()],
                         effects: Vec::new(),
+                        effects_computed: false,
                         binding: None,
                         mode: None,
                     })
@@ -560,13 +570,13 @@ impl Finder<'_> {
             name: key.name.clone(),
             kind,
         };
-        let effects = self
+        let (effects, effects_computed) = self
             .checked
             .model
             .symbols
             .iter()
             .find(|info| info.symbol == symbol)
-            .map(|info| info.effects.names.clone())
+            .map(|info| (info.effects.names.clone(), info.effects_computed))
             .unwrap_or_default();
         SymbolAt {
             name: word.to_owned(),
@@ -587,6 +597,7 @@ impl Finder<'_> {
             },
             declarations,
             effects,
+            effects_computed,
             binding: None,
             mode: None,
         }

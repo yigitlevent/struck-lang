@@ -112,7 +112,7 @@ fn accepts_records_with_an_alignment_natively() {
     returns_project(
         "@align(16) type Wide = { a: i32; b: u8; } impl Copy for Wide = {} \
          type Holder = { tag: u8; wide: Wide; last: i64; }",
-        "@effects(alloc) let main(): i64 { \
+        "let main(): i64 { \
              let mut v: Vec<Wide> = Vec.new(); \
              for (let mut k = 0; k < 5; k = k + 1) { Vec.push(mut v, Wide { a: k * 3; b: u8.fromLossy(k); }); } \
              let h = Holder { tag: 7; wide: v[3]; last: 40; }; \
@@ -130,7 +130,7 @@ fn rejects_a_link_without_an_imported_symbol_or_library() {
     let project = TempProject::with_source(
         "native",
         "extern \"C\" { @effects() import let cMissing(x: i32): i32; }
-        @effects(unsafe) let main(): i32 { unsafe { return cMissing(1); } return 0; }",
+        let main(): i32 { unsafe { return cMissing(1); } return 0; }",
     );
     if let Some(ran) = linked(&project, |_| Link::default()) {
         let Err(NativeError::Link(error)) = ran else {
@@ -168,7 +168,7 @@ fn accepts_builds_that_give_the_same_bytes() {
     }
     let project = TempProject::with_source(
         "native",
-        "@effects(alloc, io) let main(): i32 {\
+        "let main(): i32 {\
            let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 4); Vec.push(mut v, 5);\
            print(\"built\");\
            let f = (x: i32) => { return x * 3; };\

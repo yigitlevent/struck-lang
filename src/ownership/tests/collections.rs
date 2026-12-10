@@ -5,7 +5,7 @@ use super::*;
 fn rejects_a_slice_held_across_a_push() {
     let diagnostics = check_source(
         "",
-        "@effects(alloc) let main(): usize { let mut v: Vec<i32> = Vec.new(); \
+        "let main(): usize { let mut v: Vec<i32> = Vec.new(); \
          let s: Slice<i32> = v; Vec.push(mut v, 1); return Slice.len(s); }",
     );
     assert_eq!(count_code(&diagnostics, "O0004"), 1, "{diagnostics:?}");
@@ -18,7 +18,7 @@ fn rejects_changing_a_collection_while_iterating_or_holding_an_element() {
     let types = "type P = { x: i32; }";
     let body = |text: &str| {
         format!(
-            "@effects(alloc) let main() {{ let mut v: Vec<P> = Vec.new(); \
+            "let main() {{ let mut v: Vec<P> = Vec.new(); \
              Vec.push(mut v, P {{ x: 1; }}); {text} }}"
         )
     };
@@ -74,7 +74,7 @@ fn rejects_changing_a_collection_while_iterating_a_returned_view() {
     let diagnostics = check_source(
         "",
         "let view(v: Vec<i32>): View<Vec<i32>> { return v; } \
-         @effects(alloc) let main() { let mut v: Vec<i32> = Vec.new(); \
+         let main() { let mut v: Vec<i32> = Vec.new(); \
          for (let x in view(v)) { Vec.push(mut v, 1); } }",
     );
     assert_eq!(count_code(&diagnostics, "O0004"), 1, "{diagnostics:?}");
@@ -104,7 +104,7 @@ fn accepts_changing_a_collection_after_iterating_a_reference_or_view() {
     for source in [
         "let f(mut r: Vec<i32>): unit { for (let x in r) { x = 2; } Vec.clear(r); }",
         "let view(v: Vec<i32>): View<Vec<i32>> { return v; } \
-         @effects(alloc) let main() { let mut v: Vec<i32> = Vec.new(); \
+         let main() { let mut v: Vec<i32> = Vec.new(); \
          for (let x in view(v)) { let y: i32 = x; } Vec.push(mut v, 1); }",
     ] {
         let diagnostics = check_source("", source);
@@ -115,7 +115,7 @@ fn accepts_changing_a_collection_after_iterating_a_reference_or_view() {
 // Text sub-slices (02 §07.03): `&s[a..b]` is a `&str` borrowing `s`.
 #[test]
 fn rejects_pushing_to_a_string_while_a_sub_slice_is_live() {
-    let source = "@effects(alloc) let f(): usize { let mut s = String.from(\"héllo\"); let t: str = s[0..1];\
+    let source = "let f(): usize { let mut s = String.from(\"héllo\"); let t: str = s[0..1];\
            String.push(mut s, \"x\"); return String.len(t); }";
     let diagnostics = check_source("", source);
     assert_eq!(count_code(&diagnostics, "O0004"), 1, "{diagnostics:?}");
@@ -123,7 +123,7 @@ fn rejects_pushing_to_a_string_while_a_sub_slice_is_live() {
 
 #[test]
 fn accepts_text_sub_slices_of_a_string_and_a_str() {
-    let source = "@effects(alloc) let f(): usize { let mut s = String.from(\"héllo\"); let t: str = s[0..3];\
+    let source = "let f(): usize { let mut s = String.from(\"héllo\"); let t: str = s[0..3];\
            let u: str = t[1..3]; let n = String.len(u) + String.len(t); String.push(mut s, \"x\"); return n; }";
     let diagnostics = check_source("", source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");

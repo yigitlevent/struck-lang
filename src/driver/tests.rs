@@ -26,14 +26,14 @@ pub(crate) fn sized_project(label: &str, modules: usize) -> TempProject {
                  \x20   }}\n\
                  \x20   return total;\n\
                  }}\n\
-                 @effects(alloc) let build{k}(n: i64): Vec<P{i}> {{\n\
+                 let build{k}(n: i64): Vec<P{i}> {{\n\
                  \x20   let mut v: Vec<P{i}> = Vec.new();\n\
                  \x20   for (let mut j = 0i64; j < n; j = j + 1) {{\n\
                  \x20       Vec.push(mut v, P{i} {{ x: j; y: j * 2; }});\n\
                  \x20   }}\n\
                  \x20   return v;\n\
                  }}\n\
-                 @effects(alloc) let total{k}(n: i64): i64 {{\n\
+                 let total{k}(n: i64): i64 {{\n\
                  \x20   let v = build{k}(n);\n\
                  \x20   let doubled = v |> Slice.map((p: P{i}) => {{ return p.x + p.y; }});\n\
                  \x20   let kept = doubled |> Vec.filter((x: i64) => {{ return x > 3; }});\n\

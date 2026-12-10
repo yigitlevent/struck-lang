@@ -87,12 +87,10 @@ impl<'a> Analysis<'_, 'a> {
             Callee::Known(key) => {
                 let arguments = self.call_arguments(module, &key, call);
                 let (dropped, parameters, projections) = self.instantiation_drops(&key, &arguments);
-                let (panics, called) = self.instantiation_calls(&key, &arguments);
+                let (passed, called) = self.instantiation_calls(&key, &arguments);
                 let mut effects = self.function_effects(&key);
                 effects.extend(dropped);
-                if panics {
-                    effects.insert(Effect::Panic);
-                }
+                effects.extend(passed);
                 let span = call.span();
                 if self.fused_calls.contains(&(module, span.start, span.end)) {
                     effects.remove(Effect::Alloc);
@@ -107,6 +105,7 @@ impl<'a> Analysis<'_, 'a> {
                     parameters,
                     projections,
                     called,
+                    passed: self.passed_closures(&arguments),
                 });
             }
             Callee::Nested | Callee::Builtin => return None,
@@ -148,6 +147,7 @@ impl<'a> Analysis<'_, 'a> {
             parameters,
             projections,
             called,
+            passed: Vec::new(),
         })
     }
 

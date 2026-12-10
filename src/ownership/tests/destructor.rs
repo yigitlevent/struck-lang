@@ -213,7 +213,7 @@ fn accepts_arithmetic_and_local_helpers_in_destructors() {
 fn accepts_foreign_teardown_calls_inside_unsafe_in_destructors() {
     let diagnostics = check_source(
         "type Bin = { value: i32; }\
-     impl Bin = { @effects(unsafe) let drop(mut this): unit; }",
+     impl Bin = { let drop(mut this): unit; }",
         "extern \"C\" { @effects() import let release(handle: i32): i32; }\
      impl Bin = { let drop(mut this) { unsafe { release(this.value); } } }",
     );
@@ -247,7 +247,7 @@ fn rejects_a_local_dropped_while_an_outer_holder_borrows_it() {
     for source in [
         "let main(flag: bool): i32 { let p = P { x: 1; }; let mut r: View<P> = p; \
          if (flag) { let q = P { x: 2; }; r = q; } return r.x; }",
-        "@effects(alloc) let main(flag: bool): i32 { let mut v: Vec<View<P>> = Vec.new(); \
+        "let main(flag: bool): i32 { let mut v: Vec<View<P>> = Vec.new(); \
          if (flag) { let q = P { x: 1; }; Vec.push(mut v, q); } let n = Vec.len(v); return 0; }",
         "let main(flag: bool): i32 { let p = P { x: 1; }; let rp: View<P> = p; let mut o = Option.Some { value: rp }; \
          if (flag) { let q = P { x: 2; }; o = Option.Some { value: q }; } \

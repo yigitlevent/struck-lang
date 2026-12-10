@@ -507,3 +507,24 @@ fn accepts_inspecting_an_inherited_method() {
         "a written method isn't inherited {own}"
     );
 }
+
+#[test]
+fn accepts_inspecting_an_inherited_method_as_declared_and_an_impl_method_as_computed() {
+    // 03 §09.03.01: a trait states its methods' effects; an impl's body is
+    // computed.
+    let project = temp_project(INHERITED_TYPES, INHERITED_SOURCE);
+    let sai = sai(&project);
+    initialize_at(&sai, "1.21.0");
+    for (name, declared) in [("Square.doubled", true), ("Square.area", false)] {
+        let inspected = call(
+            &sai,
+            "symbol.inspect",
+            json!({ "symbol": { "module": "main", "name": name, "kind": "method" } }),
+        );
+        assert_eq!(
+            inspected["effects_declared"],
+            json!(declared),
+            "`{name}`: {inspected}"
+        );
+    }
+}

@@ -154,7 +154,7 @@ fn rejects_a_false_pure_on_a_caller_of_a_panicking_function() {
         "let positive(n: i32): i32 { if (n < 0) { panic(\"negative\"); } return n; }\
          let middle<T>(value: T, n: i32): i32 where T: Copy { return positive(n); }\
          let outer(n: i32): i32 { return middle(true, n); }\
-         @effects() let main(): i32 { return positive(1) + outer(2); }",
+         let main(): i32 { return positive(1) + outer(2); }",
     );
     let sai = sai(&project);
     for name in ["positive", "middle", "outer", "main"] {

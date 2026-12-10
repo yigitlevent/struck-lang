@@ -538,6 +538,7 @@ fn anchored(ty: &TypeExpression, anchor: Span, copies: &mut Copies) -> TypeExpre
                 modes: callable.modes.clone(),
                 result: anchored(&callable.result, anchor, copies),
                 effects: callable.effects,
+                effects_stated: callable.effects_stated,
             })
         }),
         dynamic: ty.dynamic,

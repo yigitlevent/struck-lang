@@ -51,7 +51,7 @@ fn accepts_indexing_a_user_type_through_its_impls() {
 fn accepts_print_logging_each_message_in_call_order() {
     let run = run_main(
         "",
-        "@effects(alloc, io) let main(): i32 { print(\"one\"); let s = String.from(\"two\"); print(s); return 3; }",
+        "let main(): i32 { print(\"one\"); let s = String.from(\"two\"); print(s); return 3; }",
     );
     assert_eq!(run.outcome, Outcome::Returned("3".to_owned()), "{run:?}");
     assert_eq!(run.printed, ["one", "two"], "{run:?}");
@@ -59,7 +59,7 @@ fn accepts_print_logging_each_message_in_call_order() {
     let run = run_main(
         "",
         "let bump(x: u8): u8 { return x + 1; }\
-         @effects(io) let main(): u8 { print(\"before\"); let y = bump(255); print(\"after\"); return y; }",
+         let main(): u8 { print(\"before\"); let y = bump(255); print(\"after\"); return y; }",
     );
     assert_eq!(run.printed, ["before"], "{run:?}");
     assert!(
@@ -76,8 +76,8 @@ fn accepts_print_logging_each_message_in_call_order() {
 fn accepts_a_call_through_a_box_of_dyn_fn() {
     let got = returns(
         "",
-        "@effects(alloc) let make(n: i32): Box<dyn Fn(i32) -> i32> { return Box.new(move (k: i32) => { return n * k; }); }\
-         @effects(alloc) let main(): i32 { let f = make(3); return f(2) * 10 + f(1); }",
+        "let make(n: i32): Box<dyn Fn(i32) -> i32> { return Box.new(move (k: i32) => { return n * k; }); }\
+         let main(): i32 { let f = make(3); return f(2) * 10 + f(1); }",
     );
     assert_eq!(got, "63", "a boxed closure is called twice: {got}");
 }

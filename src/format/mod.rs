@@ -27,7 +27,6 @@ pub enum FormatError {
 
 /// The file's text in the canonical layout.
 pub fn format(source: &SourceFile) -> Result<String, FormatError> {
-    let lexed = lexer::lex(source);
     let parsed = parser::parse(source);
     let errors: Vec<Diagnostic> = parsed
         .diagnostics
@@ -38,9 +37,72 @@ pub fn format(source: &SourceFile) -> Result<String, FormatError> {
     if !errors.is_empty() {
         return Err(FormatError::Syntax(errors));
     }
+    // A redundant `@effects` goes first; the rest is laid out from the
+    // text without it, and checked against that text's tree.
+    let stripped = without_redundant_effects(source, &parsed.module);
+    let (source, parsed) = match &stripped {
+        Some(text) => {
+            let file = SourceFile::new(source.path(), text)
+                .map_err(|_| FormatError::Mismatch("the file is too large".to_owned()))?;
+            let parsed = parser::parse(&file);
+            (std::borrow::Cow::Owned(file), parsed)
+        }
+        None => (std::borrow::Cow::Borrowed(source), parsed),
+    };
+    let lexed = lexer::lex(&source);
     let text = layout(source.text(), &lexed, &parsed.module);
-    verify(source, &lexed, &parsed.module, &text)?;
+    verify(&source, &lexed, &parsed.module, &text)?;
     Ok(text)
+}
+
+/// The text of a `.sr` file without the `@effects` its functions with a
+/// body state (06 §15.15 rule 3): their effects are computed (03
+/// §09.03.01). A trait's methods, `extern` items and every `.srd`
+/// signature keep theirs, and so does a placeholder body, whose stated set
+/// is the only one (04 §11.02). The space after each removed attribute
+/// goes with it, as the W0006 repair removes it.
+fn without_redundant_effects(source: &SourceFile, module: &Module) -> Option<String> {
+    if !source.path().ends_with(".sr") {
+        return None;
+    }
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let text = source.text();
+    let mut remove = |function: &crate::ast::Function| {
+        let Some(effects) = &function.effects else {
+            return;
+        };
+        if function.body.is_none() || crate::project::is_placeholder_body(function) {
+            return;
+        }
+        let start = effects.span.start as usize;
+        let mut end = effects.span.end as usize;
+        while text
+            .as_bytes()
+            .get(end)
+            .is_some_and(u8::is_ascii_whitespace)
+        {
+            end += 1;
+        }
+        spans.push((start, end));
+    };
+    // A method body states none: its effects are the `.srd` signature's.
+    for declaration in &module.declarations {
+        if let DeclarationKind::Function(function) = &declaration.kind {
+            remove(function);
+        }
+    }
+    if spans.is_empty() {
+        return None;
+    }
+    spans.sort_unstable();
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for (start, end) in spans {
+        out.push_str(&text[at..start]);
+        at = end;
+    }
+    out.push_str(&text[at..]);
+    Some(out)
 }
 
 fn layout(text: &str, lexed: &LexOutput, module: &Module) -> String {

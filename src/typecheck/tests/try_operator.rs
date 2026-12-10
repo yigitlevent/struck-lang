@@ -159,21 +159,21 @@ fn rejects_misuse_of_the_prelude_option_api() {
 fn accepts_panic_as_a_value_of_any_type() {
     let diagnostics = check_source(
         "",
-        "@effects(panic) let get(o: Option<i32>): i32 {\
+        "let get(o: Option<i32>): i32 {\
             return match (o) { Option.Some s => { s.value } Option.None => { panic(\"none\") } };\
          }\
-         @effects(panic) let fail(message: str): never { return panic(message); }\
-         @effects(panic) let first(o: Option<bool>): bool {\
+         let fail(message: str): never { return panic(message); }\
+         let first(o: Option<bool>): bool {\
             return match (o) { Option.None => { fail(\"none\") } Option.Some s => { s.value } };\
          }\
-         @effects(panic) let stop(): i32 { panic(\"stop\"); }",
+         let stop(): i32 { panic(\"stop\"); }",
     );
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
 #[test]
 fn rejects_panic_with_a_non_string_message() {
-    let diagnostics = check_source("", "@effects(panic) let f(): i32 { return panic(1); }");
+    let diagnostics = check_source("", "let f(): i32 { return panic(1); }");
     assert!(
         diagnostics.iter().any(|d| d.code == "T0002"),
         "{diagnostics:?}"
@@ -185,7 +185,7 @@ fn rejects_panic_with_a_non_string_message() {
 fn accepts_unwrap_and_expect_typed_as_the_value() {
     let diagnostics = check_source(
         "",
-        "@effects(panic) let main(n: i32): i32 {\
+        "let main(n: i32): i32 {\
             let a: i32 = Option.unwrap(Option.Some { value: n; });\
             let b: i32 = Option.Some { value: n; } |> Option.expect(\"no value\");\
             let r: Result<i32, bool> = Result.Ok { value: n; };\

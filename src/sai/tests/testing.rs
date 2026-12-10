@@ -1,7 +1,7 @@
 use super::*;
 
 const TESTED_SOURCE: &str = "let double(n: i32): i32 {\n    return n * 2;\n}\n";
-const TESTS: &str = "test \"doubles\" {\n    assert(double(2) == 4);\n}\n\n@effects(alloc)\ntest \"doubles zero\" {\n    assert(double(0) == 0);\n}\n";
+const TESTS: &str = "test \"doubles\" {\n    assert(double(2) == 4);\n}\n\n@effects(alloc)\ntest \"doubles zero\" {\n    let held = Box.new(0);\n    assert(double(0) == 0);\n}\n";
 
 fn tested_project() -> TempProject {
     let project = TempProject::with_source("sai-testing", TESTED_SOURCE);

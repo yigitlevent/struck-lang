@@ -994,16 +994,16 @@ fn rejects_writing_a_source_a_container_still_borrows() {
          let main(): i32 { let mut p = P { x: 1; }; let o = pick(p); p.x = 2; \
          return match (o) { Some { value: r } => { r.x } None => { 0 } }; }",
         // A `Vec<&P>` the reference was pushed into.
-        "@effects(alloc) let main(): i32 { let mut p = P { x: 1; }; let mut v: Vec<View<P>> = Vec.new(); \
+        "let main(): i32 { let mut p = P { x: 1; }; let mut v: Vec<View<P>> = Vec.new(); \
          Vec.push(mut v, p); p.x = 2; let n = Vec.len(v); return 0; }",
         // A box holding `&p`.
-        "@effects(alloc) let main(): i32 { let mut p = P { x: 1; }; let rp: View<P> = p; let b = Box.new(rp); p.x = 2; return b.x; }",
+        "let main(): i32 { let mut p = P { x: 1; }; let rp: View<P> = p; let b = Box.new(rp); p.x = 2; return b.x; }",
         // `Vec.get`'s `Some` reference held across a push.
-        "@effects(alloc) let main(): i32 { let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1); \
+        "let main(): i32 { let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1); \
          let o = Vec.get(v, 0); Vec.push(mut v, 2); \
          return match (o) { Some { value: r } => { r } None => { 0 } }; }",
         // A reference matched out of the `Option` keeps the borrow.
-        "@effects(alloc) let main(): i32 { let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1); \
+        "let main(): i32 { let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1); \
          return match (Vec.get(v, 0)) { Some { value: r } => { Vec.push(mut v, 2); r } None => { 0 } }; }",
     ] {
         let diagnostics = check_source(P, source);
@@ -1019,9 +1019,9 @@ fn accepts_containers_of_references_used_within_their_sources_borrows() {
          let n = match (o) { Some { value: r } => { r.x } None => { 0 } }; p.x = 2; return n; }",
         "let first(o: Option<View<P>>): i32 { return match (o) { Some { value: r } => { r.x } None => { 0 } }; } \
          let main(): i32 { let mut p = P { x: 1; }; let n = first(Option.Some { value: p }); p.x = 2; return n; }",
-        "@effects(alloc) let main(): i32 { let p = P { x: 1; }; let q = P { x: 2; }; \
+        "let main(): i32 { let p = P { x: 1; }; let q = P { x: 2; }; \
          let mut v: Vec<View<P>> = Vec.new(); Vec.push(mut v, p); Vec.push(mut v, q); let n = Vec.len(v); return 0; }",
-        "@effects(alloc) let main(): i32 { let p = P { x: 1; }; let q = P { x: 2; }; \
+        "let main(): i32 { let p = P { x: 1; }; let q = P { x: 2; }; \
          let mut b: Box<View<P>> = Box.new(p); b = q; return b.x; }",
         "let main(): i32 { let p = P { x: 1; }; let rp: View<P> = p; let (a, b) = (rp, rp); return a.x + b.x; }",
     ] {
@@ -1058,9 +1058,9 @@ fn rejects_returning_a_container_of_a_local_borrow() {
 #[test]
 fn rejects_storing_a_borrow_into_a_received_container() {
     for source in [
-        "@effects(alloc) let keep(mut v: Vec<View<P>>, p: P) { Vec.push(v, p); }",
+        "let keep(mut v: Vec<View<P>>, p: P) { Vec.push(v, p); }",
         "let keep(mut o: Option<View<P>>, p: P) { o = Option.Some { value: p }; }",
-        "@effects(alloc) let keep(mut v: Vec<View<P>>) { let p = P { x: 1; }; Vec.push(v, p); }",
+        "let keep(mut v: Vec<View<P>>) { let p = P { x: 1; }; Vec.push(v, p); }",
     ] {
         let diagnostics = check_source(P, source);
         assert_eq!(
@@ -1091,12 +1091,12 @@ fn rejects_a_borrowed_argument_under_a_live_mutable_borrow_once() {
 fn accepts_container_writes_and_returns_that_keep_no_foreign_borrow() {
     for source in [
         "let keep(mut o: Option<View<P>>, p: P) { o = Option.None; }",
-        "@effects(alloc) let keep(mut v: Vec<Option<View<P>>>) { Vec.push(v, Option.None); }",
+        "let keep(mut v: Vec<Option<View<P>>>) { Vec.push(v, Option.None); }",
         "let f(o: Option<View<P>>): View<P> { return match (o) { Some { value: r } => { r } None => { panic(\"x\") } }; }",
         "let f(o: Option<View<P>>): Option<View<P>> { \
          return match (o) { Some { value: r } => { Option.Some { value: r } } None => { Option.None } }; }",
         "let f(t: (View<P>, i32)): View<P> { let (r, _) = t; return r; }",
-        "@effects(alloc) let main(): i32 { let p = P { x: 1; }; let q = P { x: 2; }; let mut v: Vec<View<P>> = Vec.new(); \
+        "let main(): i32 { let p = P { x: 1; }; let q = P { x: 2; }; let mut v: Vec<View<P>> = Vec.new(); \
          Vec.push(mut v, q); v[0] = p; return v[0].x; }",
     ] {
         let diagnostics = check_source(P, source);
@@ -1110,7 +1110,7 @@ fn accepts_container_writes_and_returns_that_keep_no_foreign_borrow() {
 fn rejects_element_writes_that_break_a_containers_borrow() {
     for (source, code) in [
         (
-            "@effects(alloc) let main(): i32 { let mut p = P { x: 1; }; let q = P { x: 2; }; \
+            "let main(): i32 { let mut p = P { x: 1; }; let q = P { x: 2; }; \
              let mut v: Vec<View<P>> = Vec.new(); Vec.push(mut v, q); v[0] = p; p.x = 3; return v[0].x; }",
             "O0004",
         ),
@@ -1155,7 +1155,7 @@ fn rejects_a_split_half_used_after_its_parent_is_borrowed_again() {
     for source in [
         "let f(mut v: Vec<f32>) { let (a, b) = Slice.splitAtMut(v, 1); v[0] = 1.0; a[0] = 2.0; }",
         "let f(mut v: Vec<f32>) { let (a, b) = Slice.splitAtMut(v, 1); let n = v[0]; b[0] = n; }",
-        "@effects(alloc) let f(mut v: Vec<f32>) { let (a, b) = Slice.splitAt(v, 1); Vec.push(v, 1.0); let n = a[0]; }",
+        "let f(mut v: Vec<f32>) { let (a, b) = Slice.splitAt(v, 1); Vec.push(v, 1.0); let n = a[0]; }",
         "let f(mut t: Table<Player>) { let (a, _) = Slice.splitAtMut(mut t.health, 1); \
          let (c, _) = Slice.splitAtMut(mut t.health, 1); a[0] = c[0]; }",
         "let f(mut v: Vec<f32>) { let (a, b) = Slice.splitAtMut(v, 1); let (c, d) = Slice.splitAtMut(b, 1); \
@@ -1171,10 +1171,10 @@ fn rejects_a_split_half_used_after_its_parent_is_borrowed_again() {
 // still a conflict (02 §07.04).
 #[test]
 fn accepts_split_halves_lent_to_one_call() {
-    let source = "@effects(alloc) let f(mut v: Vec<i32>) {\
+    let source = "let f(mut v: Vec<i32>) {\
            let (lo, hi) = Slice.splitAtMut(v, 1);\
            for (let (mut x, y) in Slice.zipMut(mut lo, hi)) { x = y; } }\
-         @effects(alloc) let g(mut t: Table<Player>) {\
+         let g(mut t: Table<Player>) {\
            let (lo, hi) = Slice.splitAtMut(mut t.health, 1);\
            let pairs = Slice.zipMut(hi, lo); }";
     let diagnostics = check_source(TABLES, source);
@@ -1184,9 +1184,9 @@ fn accepts_split_halves_lent_to_one_call() {
 #[test]
 fn rejects_a_split_half_lent_with_itself_or_its_parent() {
     for source in [
-        "@effects(alloc) let f(mut v: Vec<i32>) { let (lo, hi) = Slice.splitAtMut(v, 1); let p = Slice.zipMut(lo, lo); }",
-        "@effects(alloc) let f(mut v: Vec<i32>) { let (lo, hi) = Slice.splitAtMut(v, 1); let p = Slice.zipMut(lo, v); hi[0] = 1; }",
-        "@effects(alloc) let f(mut v: Vec<i32>) { let (lo, hi) = Slice.splitAtMut(v, 1); \
+        "let f(mut v: Vec<i32>) { let (lo, hi) = Slice.splitAtMut(v, 1); let p = Slice.zipMut(lo, lo); }",
+        "let f(mut v: Vec<i32>) { let (lo, hi) = Slice.splitAtMut(v, 1); let p = Slice.zipMut(lo, v); hi[0] = 1; }",
+        "let f(mut v: Vec<i32>) { let (lo, hi) = Slice.splitAtMut(v, 1); \
          let (a, b) = Slice.splitAtMut(lo, 1); let p = Slice.zipMut(a, lo); b[0] = 1; }",
     ] {
         let diagnostics = check_source(TABLES, source);
@@ -1201,7 +1201,7 @@ fn rejects_a_split_half_lent_with_itself_or_its_parent() {
 fn rejects_a_callback_keeping_its_reference() {
     for (source, code) in [
         (
-            "@effects(alloc) let f(v: Vec<String>): usize { let m = Slice.map(v, (x: String) => { return x; }); return Vec.len(m); }",
+            "let f(v: Vec<String>): usize { let m = Slice.map(v, (x: String) => { return x; }); return Vec.len(m); }",
             "O0005",
         ),
         (
@@ -1211,7 +1211,7 @@ fn rejects_a_callback_keeping_its_reference() {
         ),
         (
             "let pass(x: i32): View<i32> { return x; } \
-             @effects(alloc) let f(v: Vec<i32>): usize { let m = Slice.map(v, pass); return Vec.len(m); }",
+             let f(v: Vec<i32>): usize { let m = Slice.map(v, pass); return Vec.len(m); }",
             "O0005",
         ),
         // Piped, the same.
@@ -1225,9 +1225,20 @@ fn rejects_a_callback_keeping_its_reference() {
             "O0005",
         ),
         (
-            "@effects(alloc) let f(v: Vec<i32>): bool { let mut kept: Vec<View<i32>> = Vec.new(); \
+            "let f(v: Vec<i32>): bool { let mut kept: Vec<View<i32>> = Vec.new(); \
              return Slice.any(v, (x: i32) => { Vec.push(mut kept, x); return true; }); }",
-            "O0016",
+            "O0005",
+        ),
+        // Called directly, the same: the view of `x` ends with the call.
+        (
+            "let f(): usize { let mut kept: Vec<View<i32>> = Vec.new(); \
+             let keep = (x: i32) => { Vec.push(mut kept, x); }; keep(3); return Vec.len(kept); }",
+            "O0005",
+        ),
+        (
+            "let f(): usize { let mut kept: Vec<View<i32>> = Vec.new(); \
+             let keep = (x: i32) => { let y = x; Vec.push(mut kept, y); }; keep(3); return Vec.len(kept); }",
+            "O0005",
         ),
         (
             "let f(v: Vec<i32>): i32 { let zero = 0; let mut last: View<i32> = zero; \
@@ -1246,12 +1257,12 @@ fn accepts_a_callback_returning_what_it_does_not_borrow_from_its_argument() {
            let m = Slice.map(v, (x: i32) => { return x + y; }); \
            let k = Slice.fold(v, 0, (acc: i32, x: i32) => { return acc + x; }); \
            return Vec.len(m) + Slice.count(w); }";
-    let diagnostics = check_source("", &format!("@effects(alloc) {source}"));
+    let diagnostics = check_source("", source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     // Only a step's or consumer's function is a callback: a function value
     // stored with `Vec.push` is just an element.
     let stored = "let pass(x: i32): View<i32> { return x; }\
-         @effects(alloc) let keep(): usize { let mut fs = Vec.new(); Vec.push(mut fs, pass); return Vec.len(fs); }";
+         let keep(): usize { let mut fs = Vec.new(); Vec.push(mut fs, pass); return Vec.len(fs); }";
     let diagnostics = check_source("", stored);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
@@ -1309,8 +1320,8 @@ fn rejects_a_move_out_of_a_borrowed_global() {
     let diagnostics = check_source(
         "",
         "let greeting = String.from(\"hi\");\
-         @effects(alloc) let take(move s: String): unit { }\
-         @effects(alloc, io) let main(): unit { let r: View<String> = greeting; take(greeting); print(r); }",
+         let take(move s: String): unit { }\
+         let main(): unit { let r: View<String> = greeting; take(greeting); print(r); }",
     );
     assert!(
         diagnostics

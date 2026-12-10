@@ -35,12 +35,12 @@ fn rejects_overlapping_column_and_row_borrows() {
         ),
         // A row view kept across `Table.push`.
         (
-            "@effects(alloc) let f(mut t: Table<Player>, move p: Player): f32 { let r = Table.row(t, 0); \
+            "let f(mut t: Table<Player>, move p: Player): f32 { let r = Table.row(t, 0); \
              Table.push(t, move p); return r.health; }",
             "O0004",
         ),
         (
-            "@effects(alloc) let f(move p: Player, move q: Player): f32 { let mut t: Table<Player> = Table.new(); \
+            "let f(move p: Player, move q: Player): f32 { let mut t: Table<Player> = Table.new(); \
              Table.push(mut t, move p); let r = Table.row(t, 0); Table.push(mut t, move q); return r.health; }",
             "O0004",
         ),
@@ -100,7 +100,7 @@ fn rejects_overlapping_column_and_row_borrows() {
         // A field borrowed out of a row view keeps the view's borrow of
         // the table.
         (
-            "@effects(alloc) let f(mut t: Table<Player>, move p: Player) { let r = Table.rowMut(t, 0); \
+            "let f(mut t: Table<Player>, move p: Player) { let r = Table.rowMut(t, 0); \
              let h: ViewMut<f32> = r.health; Table.push(t, move p); h = 1.0; }",
             "O0004",
         ),

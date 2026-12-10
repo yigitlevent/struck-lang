@@ -61,7 +61,7 @@ let area(shape: Shape): i32 {
 
 - Passing a value by value moves it: the caller can't use it afterward (O0001). Types that are `Copy`, such as `i32`, are copied instead.
 - `&value` lends the value for reading, `&mut value` for changing it; the value must be declared `let mut`. While it is lent mutably, nothing else may use it (O0004).
-- A function that allocates (`Vec.push`, `Box.new`, …) declares it with `@effects(alloc)`; `print` needs `@effects(io)`.
+- A function's effects (`alloc`, `io`, …) are computed from its body: don't write `@effects` on a function or test with a body (W0006). It is written only where there is no body to read: a trait method, an `Fn` bound, an `extern` item.
 - Collection operations are called through their type: `Vec.push(&mut values, 4)`, or piped: `values |> Vec.len()`.
 
 ```struck
@@ -80,7 +80,7 @@ let firstOr(values: &Vec<i32>, fallback: i32): i32 {
     };
 }
 
-@effects(alloc) let example(): i32 {
+let example(): i32 {
     let mut point: Point = Point { x: 1; y: 2 };
     point.moveBy(3);
     let seen = inspect(&point);

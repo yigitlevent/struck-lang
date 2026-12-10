@@ -11,7 +11,7 @@ fn accepts_boxes_natively() {
         "impl Counter = { let get(this) { return this.n; } }\
          impl Holder = { let drop(this) { } }\
          let unbox(move b: Box<Guard>): Guard { return b; }\
-         @effects(alloc) let main(): i32 {\
+         let main(): i32 {\
            let mut count = Box.new(1);\
            count = count + 1;\
            let mut first = Box.new(Guard { id: 10; });\
@@ -50,7 +50,7 @@ fn accepts_a_recursive_type_through_a_box_natively() {
              let viewed: View<List> = this; return match (viewed) { Nil => { 0 } Cons { head: head, tail: tail } => { head.id + tail.total() } };\
            }\
          }\
-         @effects(alloc) let main(): i32 {\
+         let main(): i32 {\
            let mut list: List = List.Nil;\
            let mut i = 1;\
            while (i < 4) { list = List.Cons { head: Guard { id: i; }; tail: Box.new(move list); }; i = i + 1; }\
@@ -76,7 +76,7 @@ fn accepts_a_box_behind_a_reference_natively() {
     returns(
         "let get(t: Box<i32>): i32 { let r: View<i32> = t; return r; }\
          let set(mut t: Box<i32>, v: i32): unit { t = v; }\
-         @effects(alloc) let main(): i32 { let mut b = Box.new(5); set(mut b, 7); return get(b) * 10 + b; }",
+         let main(): i32 { let mut b = Box.new(5); set(mut b, 7); return get(b) * 10 + b; }",
         "77",
     );
 }
@@ -89,7 +89,7 @@ fn accepts_a_field_moved_out_of_a_box_natively() {
     logs(
         "type Pair = { a: Guard; b: Guard; }",
         "let consume(move g: Guard) { }\
-         @effects(alloc) let main(): i32 {\
+         let main(): i32 {\
            let p = Box.new(Pair { a: Guard { id: 1; }; b: Guard { id: 2; }; });\
            consume(move p.a);\
            let q = Box.new(Box.new(Pair { a: Guard { id: 3; }; b: Guard { id: 4; }; }));\
@@ -121,7 +121,7 @@ fn accepts_a_field_moved_out_of_a_box_natively() {
 fn accepts_boxes_in_an_arena_natively() {
     logs(
         "",
-        "@effects(alloc) let main(): i32 {\
+        "let main(): i32 {\
            let arena = Arena.new();\
            let first = Box.newIn(Guard { id: 1; }, arena);\
            let mut second = Box.newIn(Guard { id: 2; }, arena);\
@@ -145,7 +145,7 @@ fn accepts_boxes_in_an_arena_natively() {
 fn accepts_vectors_and_strings_in_an_arena_natively() {
     logs(
         "",
-        "@effects(alloc) let main(): usize {\
+        "let main(): usize {\
            let arena = Arena.new();\
            let mut v: Vec<usize, Arena> = Vec.newIn(arena);\
            for (let mut k: usize = 0; k < 3000; k = k + 1) { Vec.push(mut v, k); }\
@@ -165,7 +165,7 @@ fn accepts_vectors_and_strings_in_an_arena_natively() {
 #[test]
 fn accepts_equality_of_boxes_and_vectors_natively() {
     returns(
-        "@effects(alloc) let main(): i32 { \
+        "let main(): i32 { \
              let a = Box.new(3); let b = Box.new(3); let c = Box.new(4); \
              let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1); Vec.push(mut v, 2); \
              let mut w: Vec<i32> = Vec.new(); Vec.push(mut w, 1); Vec.push(mut w, 2); \
@@ -322,7 +322,7 @@ fn accepts_a_local_box_whose_destructor_still_runs() {
     let schema = format!("{GUARD_SCHEMA} type Pair = {{ a: Guard; b: Guard; }}");
     let source = format!(
         "{GUARD_SOURCE}\
-         @effects(alloc, io) let main(): i32 {{\
+         let main(): i32 {{\
            let first = Box.new(Guard {{ id: 1; }});\
            let pair = Box.new(Pair {{ a: Guard {{ id: 2; }}; b: Guard {{ id: 3; }}; }});\
            print(\"made\");\
@@ -354,7 +354,7 @@ fn accepts_a_box_of_dyn_kept_when_it_leaves() {
         "{GUARD_SOURCE}\
          impl Shape for Guard = {{ let area(this) {{ return this.id; }} }}\
          let total(s: dyn Shape): i32 {{ return s.area(); }}\
-         @effects(alloc) let main(): i32 {{\
+         let main(): i32 {{\
            let shape: Box<dyn Shape> = Box.new(Guard {{ id: 5; }});\
            let plain = Box.new(Guard {{ id: 6; }});\
            return total(shape) * 10 + plain.id;\

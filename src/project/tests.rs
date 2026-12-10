@@ -232,7 +232,7 @@ fn diagnostics_of(project: &TempProject) -> Vec<crate::diagnostic::Diagnostic> {
     crate::driver::check_project(loaded).analysis.diagnostics
 }
 
-const LAYERED_MAIN: &str = "@effects(alloc, io) let main() {\n\
+const LAYERED_MAIN: &str = "let main() {\n\
        let b = Box.new(1);\n\
        let mut v: Vec<i32> = Vec.new();\n\
        Vec.push(mut v, 2);\n\
@@ -503,7 +503,7 @@ fn assert_same_set(before: &[&str], holds: impl Fn(&crate::project::Known) -> bo
 fn rejects_thread_spawn_without_the_concurrent_layer() {
     let project = TempProject::with_source(
         "layers-concurrent",
-        "@effects(alloc, block) let main(): i64 {\n\
+        "let main(): i64 {\n\
            let h = Thread.spawn(move () => { let n: i64 = 1; return n; });\n\
            let zero: i64 = 0;\n\
            let m = Mutex.new(zero);\n\
@@ -533,7 +533,7 @@ fn rejects_thread_spawn_without_the_concurrent_layer() {
 
 #[test]
 fn rejects_parallel_for_without_the_concurrent_layer() {
-    let source = "@effects(alloc, block) let fill(mut out: Vec<i64>, n: usize) {\n\
+    let source = "let fill(mut out: Vec<i64>, n: usize) {\n\
                     parallel for (let i in 0..n) { out[i] = 1; }\n\
                   }\n\
                   let main(): i32 { return 0; }";

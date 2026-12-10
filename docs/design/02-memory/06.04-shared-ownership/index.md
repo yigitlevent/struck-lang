@@ -5,7 +5,7 @@
 Exclusive ownership and borrowing are preferred. Reference counting is never implicit. Shared mutable state always goes through one of the types below. Locks are not poisoned, because a panic aborts the process ([03 §09.05](../../03-functional/09.05-error-handling-and-panic-model.md)).
 
 ```struck
-@effects(alloc) let main(): i32 {
+let main(): i32 {
   let shared = Rc.new(Cell.new(1));
   let other = shared.clone();
   Cell.set(other, 5);

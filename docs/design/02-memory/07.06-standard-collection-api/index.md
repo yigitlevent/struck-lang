@@ -5,7 +5,7 @@
 These pages give the signatures the `alloc` and `collections` layers declare, in `.srd` form, one page per type family. An operation that is not listed here does not exist.
 
 ```struck
-@effects(alloc) let main(): i32 {
+let main(): i32 {
   let mut v: Vec<i32> = Vec.new();
   Vec.push(mut v, 1);
   Vec.push(mut v, 2);
@@ -24,7 +24,7 @@ These pages give the signatures the `alloc` and `collections` layers declare, in
 3. `F: Fn(…)` parameters are call-scoped callbacks ([§07.03 "Callbacks"](../07.03-collection-and-view-types/index.md)).
 4. Operations marked *aborts* abort when their stated condition fails ([03 §09.05](../../03-functional/09.05-error-handling-and-panic-model.md)).
 5. An allocating operation also has a `try` form returning `Result<…, AllocError<V>>`, where `AllocError<V> = { pub value: V; }` gives back what could not be stored and the container is unchanged.
-6. In the tables, the Effects column names `alloc` for an operation that allocates, and "`drop` effects" for one that destroys elements it is given: it has the effects of their `drop` at the call (O0014 without them). "none" means neither.
+6. In the tables, the Effects column names `alloc` for an operation that allocates, and "`drop` effects" for one that destroys elements it is given: it has the effects of their `drop` at the call. "none" means neither.
 
 ## Pages
 

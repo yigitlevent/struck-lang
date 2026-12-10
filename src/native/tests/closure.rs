@@ -27,7 +27,7 @@ fn accepts_closures_and_their_environments_natively() {
 fn accepts_a_tuple_typed_lambda_parameter_and_destructuring_an_owned_for_element_natively() {
     logs(
         "",
-        "@effects(alloc) let main(): i32 {\
+        "let main(): i32 {\
            let first = (move p: (Guard, i32)) => { let (g, k) = p; return g.id * 10 + k; };\
            let mut q: Vec<(Guard, i32)> = Vec.new();\
            Vec.push(mut q, (Guard { id: 1; }, 2)); Vec.push(mut q, (Guard { id: 3; }, 4));\
@@ -72,7 +72,7 @@ fn accepts_recording_the_capture_copy_costs() {
     let copy_program = |elements: usize, operations: usize| {
         format!(
             "let size(): usize {{ return {operations}; }}
-            @effects(alloc) let main(): i64 {{
+            let main(): i64 {{
                 let mut source: Array<i64, {elements}> = Array.filled(1);
                 let mut ring: Vec<Array<i64, {elements}>> = Vec.new();
                 for (let j in 0..16) {{ Vec.push(&mut ring, source); }}
@@ -89,7 +89,7 @@ fn accepts_recording_the_capture_copy_costs() {
     let box_program = |operations: usize| {
         format!(
             "let size(): usize {{ return {operations}; }}
-            @effects(alloc) let main(): i64 {{
+            let main(): i64 {{
                 let zero: i64 = 0;
                 let mut ring: Vec<Box<i64>> = Vec.new();
                 for (let j in 0..16) {{ Vec.push(&mut ring, Box.new(zero)); }}
@@ -279,7 +279,7 @@ fn accepts_method_values_natively() {
 #[test]
 fn accepts_a_closure_called_once_that_moves_a_capture_out() {
     returns(
-        "@effects(alloc) let main(): usize {\
+        "let main(): usize {\
            let mut v: Vec<i32> = Vec.new();\
            Vec.push(mut v, 1);\
            let mut kept: Vec<i32> = Vec.new();\
@@ -296,13 +296,13 @@ fn accepts_a_closure_called_once_that_moves_a_capture_out() {
 #[test]
 fn accepts_a_returned_closure_that_moves_a_local_natively() {
     returns(
-        "@effects(alloc) let make(): Box<dyn Fn() -> usize> {\
+        "let make(): Box<dyn Fn() -> usize> {\
            let mut v: Vec<i32> = Vec.new();\
            Vec.push(mut v, 4);\
            Vec.push(mut v, 5);\
            return Box.new(() => { return Vec.len(v); });\
          }\
-         @effects(alloc) let main(): usize { let f = make(); return f(); }",
+         let main(): usize { let f = make(); return f(); }",
         "2",
     );
 }

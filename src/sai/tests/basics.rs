@@ -192,10 +192,10 @@ const PUTS: &str = "extern \"C\" { @effects(io) import let puts(n: i32): i32; }"
 // `code.fix` writes every proven repair to disk and
 // reports what it fixed, what is left and the new snapshot.
 #[test]
-fn accepts_fixing_a_missing_effects_on_disk() {
+fn accepts_fixing_a_redundant_effects_on_disk() {
     let source = format!(
         "{PUTS}\
-         @effects(io, unsafe) let log(n: i32) {{ unsafe {{ puts(n); }} }}\
+         @effects(unsafe) let log(n: i32) {{ unsafe {{ puts(n); }} }}\
          let shout(n: i32) {{ log(n); }}"
     );
     let project = TempProject::with_source("sai", &source);
@@ -203,7 +203,7 @@ fn accepts_fixing_a_missing_effects_on_disk() {
     let fixed = call(&sai, "code.fix", json!({}));
     let on_disk = fs::read_to_string(project.path().join("src/main.sr")).unwrap();
     assert!(
-        on_disk.contains("@effects(io, unsafe) let shout"),
+        !on_disk.contains("@effects(unsafe) let log") && on_disk.contains("let log"),
         "{on_disk}"
     );
     assert_eq!(fixed["edits"].as_array().unwrap().len(), 1, "{fixed}");
@@ -213,7 +213,7 @@ fn accepts_fixing_a_missing_effects_on_disk() {
         .iter()
         .map(|diagnostic| diagnostic["code"].as_str().unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(codes, ["O0014"], "{fixed}");
+    assert_eq!(codes, ["W0006"], "{fixed}");
     assert_eq!(fixed["diagnostics"], json!([]), "{fixed}");
     let snapshot = fixed["snapshot"].as_str().unwrap().to_owned();
     assert!(!snapshot.is_empty(), "{fixed}");
@@ -252,7 +252,7 @@ fn accepts_code_fix_leaves_a_diagnostic_without_a_proven_repair() {
 fn accepts_inspecting_the_effects_of_each_lambda() {
     let project = temp_project(
         "",
-        "@effects(alloc) let main(): i32 {\
+        "let main(): i32 {\
             let boxed = () => { let b = Box.new(1); return 1; };\
             let pure = (x: i32) => { return x + 1; };\
             return boxed() + pure(1);\
@@ -321,7 +321,7 @@ fn accepts_reporting_only_the_diagnostics_that_changed_since_a_snapshot() {
 fn accepts_inspecting_each_allocation_site() {
     let project = temp_project(
         "type Bin = { value: i32; }",
-        "@effects(alloc) let build(): i32 {\
+        "let build(): i32 {\
             let arena = Arena.new();\
             let a = Box.new(Bin { value: 1; });\
             let b = Box.newIn(2, arena);\
@@ -377,7 +377,7 @@ fn accepts_inspecting_each_pipeline_and_whether_it_fuses() {
     let project = temp_project(
         "",
         "let double(x: i32): i32 { return x * 2; }\
-         @effects(alloc) let totals(move v: Vec<i32>, move w: Vec<i32>): i32 {\
+         let totals(move v: Vec<i32>, move w: Vec<i32>): i32 {\
             let fused = v |> Vec.map(double) |> Vec.sum();\
             let kept: Vec<i32> = Vec.map(move w, double);\
             return fused + Vec.sum(move kept);\

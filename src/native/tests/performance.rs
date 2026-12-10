@@ -448,11 +448,11 @@ fn accepts_a_vectorized_loop_with_one_overflow_check() {
 /// are read once, before them (04 §11.04).
 #[test]
 fn accepts_the_vectorizer_remarks_of_the_table_benchmark() {
-    // Line 21 is the `rowsMut` loop, 26 the column loop; 35 and 41 sum in
+    // Line 20 is the `rowsMut` loop, 25 the column loop; 34 and 40 sum in
     // `f64`, which LLVM keeps in order, as it does for Rust's twin.
     assert_vectorized(
         "table-iteration",
-        &[(21, true), (26, true), (35, false), (41, false)],
+        &[(20, true), (25, true), (34, false), (40, false)],
     );
 }
 
@@ -595,8 +595,8 @@ fn accepts_the_column_loop_bounds_checks_as_tested_once() {
         project.write(entry, &std::fs::read_to_string(root.join(entry)).unwrap());
     }
     let report = performance_of(&project, "-O2");
-    // Lines 27 and 28 are the column loop's body.
-    let checks: Vec<_> = [27, 28]
+    // Lines 26 and 27 are the column loop's body.
+    let checks: Vec<_> = [26, 27]
         .into_iter()
         .flat_map(|line| bounds_checks_on(&report, line))
         .collect();

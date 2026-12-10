@@ -46,7 +46,8 @@ pub struct Test {
     pub name: String,
     /// The written name's range, quotes included.
     pub range: crate::source::SourceRange,
-    /// Its declared effects; a test with none is pure.
+    /// Its computed effects; a test with none but `panic` is pure
+    /// (05 §13.08).
     pub effects: crate::effect::EffectSet,
 }
 
@@ -72,11 +73,17 @@ pub fn tests(checked: &CheckedProject) -> Vec<Test> {
                 },
                 name: name.clone(),
                 range: module.source.range(*span),
-                effects: function
+                // A test whose effects aren't known is never pure.
+                effects: checked
+                    .analysis
                     .effects
-                    .as_ref()
-                    .map(|effects| effects.set)
-                    .unwrap_or_default(),
+                    .get(&SymbolKey {
+                        module: module.module_path.clone(),
+                        name: function.name.clone(),
+                        kind: SymbolKind::Function,
+                    })
+                    .copied()
+                    .unwrap_or(crate::effect::EffectSet::ALL),
             });
         }
     }
@@ -100,7 +107,9 @@ pub(crate) fn run_pure_tests(checked: &mut CheckedProject) {
     let mut failures = Vec::new();
     let mut runner = Runner::new(checked);
     for test in tests(checked) {
-        if !test.effects.is_empty() {
+        let mut effects = test.effects;
+        effects.remove(crate::effect::Effect::Panic);
+        if !effects.is_empty() {
             continue;
         }
         if steps_left == 0 {

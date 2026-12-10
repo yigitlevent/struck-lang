@@ -1031,7 +1031,7 @@ fn rejects_a_tuple_copy_only_when_every_element_is() {
     assert!(accepted.is_empty(), "{accepted:?}");
     let diagnostics = check_source(
         "",
-        "@effects(alloc) let main(): i32 { let v: Vec<i32> = Vec.new(); let t = (1, v); \
+        "let main(): i32 { let v: Vec<i32> = Vec.new(); let t = (1, v); \
          let u = t; let (a, _) = t; return a; }",
     );
     assert!(has_code(&diagnostics, "O0001"), "{diagnostics:?}");
@@ -1260,7 +1260,7 @@ fn rejects_two_reference_impls_that_overlap() {
 fn rejects_string_with_for_a_type_without_show() {
     let codes = check_codes(
         "type Point = { x: i32; }",
-        "@effects(alloc) let main() { let p = Point { x: 1; }; let s = String.with(String.new(), p); }",
+        "let main() { let p = Point { x: 1; }; let s = String.with(String.new(), p); }",
     );
     assert_eq!(codes, ["T0037"], "{codes:?}");
 }

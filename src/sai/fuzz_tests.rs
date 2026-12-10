@@ -82,10 +82,10 @@ const SEEDS: &[(&str, &str)] = &[
     ),
     (
         "",
-        "@effects(alloc) let boxed(value: i32): i32 { let held = Box.new(value); return value; }\
-         @effects(alloc) let apply(f: dyn Fn(i32) -> i32 @effects(alloc), x: i32): i32 { return f(x); }\
+        "let boxed(value: i32): i32 { let held = Box.new(value); return value; }\
+         let apply(f: dyn Fn(i32) -> i32 @effects(alloc), x: i32): i32 { return f(x); }\
          let add(a: i32, b: i32): i32 { return a + b; }\
-         @effects(alloc) let main(): i32 { let step = (v: i32) => { return boxed(v); }; \
+         let main(): i32 { let step = (v: i32) => { return boxed(v); }; \
          return apply(step, 1 |> boxed) + (2 |> add($, 3)); }",
     ),
     (
@@ -105,7 +105,7 @@ const SEEDS: &[(&str, &str)] = &[
          table Particle { @flatten position: Vec2; mass: i32; }",
         "let top(t: Table<Player>): Row<Player> { let mut best = Table.row(t, 0); \
          for (let r in Table.rows(t)) { if (r.health > best.health) { best = r; } } return best; }\
-         @effects(alloc) let main(): i32 { let mut t: Table<Player> = Table.new(); \
+         let main(): i32 { let mut t: Table<Player> = Table.new(); \
          let h = Table.pushHandle(mut t, Player { id: 1; position: Vec2 { x: 1; y: 2; }; health: 10; }); \
          for (let r in Table.rowsMut(mut t)) { r.health = r.health + r.position.x; } \
          let (lo, hi) = Slice.splitAtMut(mut t.health, 1); lo[0] = Slice.len(hi) == 0 ? 1 : hi[0]; \
@@ -119,7 +119,7 @@ const SEEDS: &[(&str, &str)] = &[
     (
         "type Bin = { value: i32; }",
         "let tail(s: Slice<i32>, start: usize): Slice<i32> { return s[start..Slice.len(s)]; }\
-         @effects(alloc) let main(): i32 { let mut v: Vec<i32> = Vec.new(); \
+         let main(): i32 { let mut v: Vec<i32> = Vec.new(); \
          for (let i in 0..8) { Vec.push(mut v, 1); } \
          let mut total = 0; let middle: Slice<i32> = v[2..5]; for (let x in middle) { total = total + x; } \
          let front: ViewMut<Slice<i32>> = v[0..2]; for (let mut x in front) { x = total; } \
@@ -132,7 +132,7 @@ const SEEDS: &[(&str, &str)] = &[
     // `parallel for`: index writes and shared reads (03 §10.02).
     (
         "type Bin = { value: i64; }",
-        "@effects(alloc, block) let main(): i64 { let mut src: Vec<i64> = Vec.new(); \
+        "let main(): i64 { let mut src: Vec<i64> = Vec.new(); \
          let mut out: Vec<i64> = Vec.new(); let mut k: i64 = 0; \
          while (k < 6) { Vec.push(mut src, k); Vec.push(mut out, 0); k = k + 1; } \
          parallel for (let i in 0..5) { out[i] = src[i] + src[i + 1] + k; } \

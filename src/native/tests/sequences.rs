@@ -5,7 +5,7 @@ use super::*;
 #[test]
 fn accepts_float_sums_folds_and_loops_over_chains_natively() {
     returns(
-        "@effects(alloc) let main(): i64 {\
+        "let main(): i64 {\
            let mut v: Vec<f64> = Vec.new();\
            for (let mut k = 0; k < 7; k = k + 1) { Vec.push(mut v, 0.1 * f64.fromLossy(k)); }\
            let s = v |> Slice.sum();\
@@ -25,7 +25,7 @@ fn accepts_float_sums_folds_and_loops_over_chains_natively() {
 #[test]
 fn accepts_text_sequences_chunks_and_zips_natively() {
     returns(
-        "@effects(alloc) let main(): i32 {\
+        "let main(): i32 {\
            let text = \"h\u{e9}llo\u{20ac}x\";\
            let n = String.chars(text) |> Sequence.count();\
            let b = String.bytes(text) |> Sequence.map((x: u8) => { return i32.from(x); }) |> Sequence.sum();\
@@ -49,9 +49,9 @@ fn accepts_text_sequences_chunks_and_zips_natively() {
 fn accepts_owned_elements_through_chains_and_sequences_natively() {
     logs(
         "",
-        "@effects(alloc) let make(n: i32): Vec<Guard> { let mut v: Vec<Guard> = Vec.new(); for (let mut k = 0; k < n; k = k + 1) { Vec.push(mut v, Guard { id: k; }); } return v; }\
+        "let make(n: i32): Vec<Guard> { let mut v: Vec<Guard> = Vec.new(); for (let mut k = 0; k < n; k = k + 1) { Vec.push(mut v, Guard { id: k; }); } return v; }\
          let pick(move p: (Guard, i32)): i32 { let (g, k) = p; return g.id * k; }\
-         @effects(alloc) let main(): i32 {\
+         let main(): i32 {\
            let mut total = 0;\
            for (let g in Vec.map(make(3), (move g: Guard) => { return Guard { id: g.id + 10; }; })) { total = total * 100 + g.id; }\
            let mut v = make(4);\
@@ -112,13 +112,13 @@ fn accepts_a_return_out_of_a_loop_over_owned_chain_elements_natively() {
              } \
              return 0; \
          } \
-         @effects(alloc) let drained(wanted: i32): i32 { \
+         let drained(wanted: i32): i32 { \
              let mut v: Vec<Guard> = Vec.new(); \
              Vec.push(mut v, Guard { id: 1; }); Vec.push(mut v, Guard { id: 2; }); Vec.push(mut v, Guard { id: 3; }); \
              for (let g in Vec.drain(mut v)) { if (g.id == wanted) { return g.id * 1000; } } \
              return 0; \
          } \
-         @effects(alloc) let main(): i32 { \
+         let main(): i32 { \
              let mut v: Vec<Guard> = Vec.new(); \
              Vec.push(mut v, Guard { id: 1; }); Vec.push(mut v, Guard { id: 2; }); Vec.push(mut v, Guard { id: 3; }); \
              return pick(move v, 12) + drained(2); \
@@ -150,7 +150,7 @@ fn accepts_sequences_made_elsewhere_and_passed_as_values_natively() {
          } \
          let total(move q: Sequence<i32>): i32 { return q |> Sequence.sum(); } \
          let take(mut v: Vec<Guard>): Sequence<Guard> { return Vec.drain(v); } \
-         @effects(alloc) let main(): i32 { \
+         let main(): i32 { \
              let mut v: Vec<i32> = Vec.new(); \
              Vec.push(mut v, 1); Vec.push(mut v, 2); Vec.push(mut v, 3); Vec.push(mut v, 4); \
              let a = i32.fromLossy(walk(v) |> Sequence.count()); \

@@ -389,7 +389,7 @@ fn elide_remarks(remarks: &[Remark]) -> Vec<(bool, String)> {
 #[test]
 fn accepts_a_local_box_moved_to_the_frame() {
     let (module, remarks) = elided(
-        "@effects(alloc) let main(): i32 {\
+        "let main(): i32 {\
            let b = Box.new(4);\
            let mut n = Box.new(1);\
            n = n + b;\
@@ -412,8 +412,8 @@ fn accepts_a_local_box_moved_to_the_frame() {
 #[test]
 fn accepts_a_kept_box_that_is_returned() {
     let (module, remarks) = elided(
-        "@effects(alloc) let make(): Box<i32> { return Box.new(1); }\
-         @effects(alloc) let main(): i32 { let b = make(); return b; }",
+        "let make(): Box<i32> { return Box.new(1); }\
+         let main(): i32 { let b = make(); return b; }",
     );
     assert_eq!(boxes_made(function(&module, "make")), 1, "the box stays");
     assert!(
@@ -427,7 +427,7 @@ fn accepts_a_kept_box_that_is_returned() {
 #[test]
 fn accepts_a_kept_try_box() {
     let (module, remarks) = elided(
-        "@effects(alloc) let main(): i32 {\
+        "let main(): i32 {\
            let b = Box.tryNew(3);\
            return match (b) { Ok ok => { ok.value } Err err => { 0 } };\
          }",
@@ -448,7 +448,7 @@ fn accepts_a_kept_try_box() {
 #[test]
 fn accepts_a_kept_box_made_in_a_loop() {
     let (module, remarks) = elided(
-        "@effects(alloc) let main(): i32 {\
+        "let main(): i32 {\
            let mut sum = 0;\
            for (let i in 0..3) { let b = Box.new(2); sum = sum + b; }\
            return sum;\
@@ -544,7 +544,7 @@ fn loop_remarks(remarks: &[Remark]) -> Vec<&Remark> {
         .collect()
 }
 
-const TWO_VECTORS: &str = "@effects(alloc) let main(): i32 {\
+const TWO_VECTORS: &str = "let main(): i32 {\
        let mut x: Vec<i32> = Vec.new();\
        let mut y: Vec<i32> = Vec.new();\
        for (let k in 0..4) { Vec.push(mut x, 1); Vec.push(mut y, 2); }\
@@ -627,7 +627,7 @@ fn accepts_a_loop_left_alone_with_a_call() {
 fn accepts_a_loop_left_alone_over_the_size_limit() {
     let body = "y[i] = y[i] + 1; ".repeat(16);
     let source = format!(
-        "@effects(alloc) let main(): i32 {{\
+        "let main(): i32 {{\
            let mut y: Vec<i32> = Vec.new();\
            Vec.push(mut y, 0);\
            for (let i in 0..Vec.len(y)) {{ {body} }}\
@@ -673,7 +673,7 @@ fn accepts_a_delayed_overflow_check_in_the_loop_copy() {
 #[test]
 fn accepts_kept_overflow_checks_when_a_result_is_a_divisor() {
     let (_, remarks) = looped(
-        "@effects(alloc) let main(): i32 {\
+        "let main(): i32 {\
            let mut x: Vec<i32> = Vec.new();\
            let mut y: Vec<i32> = Vec.new();\
            for (let k in 0..4) { Vec.push(mut x, 1); Vec.push(mut y, 2); }\
@@ -693,7 +693,7 @@ fn accepts_kept_overflow_checks_when_a_result_is_a_divisor() {
 #[test]
 fn accepts_kept_overflow_checks_when_there_are_two() {
     let (_, remarks) = looped(
-        "@effects(alloc) let main(): i32 {\
+        "let main(): i32 {\
            let mut x: Vec<i32> = Vec.new();\
            let mut y: Vec<i32> = Vec.new();\
            for (let k in 0..4) { Vec.push(mut x, 1); Vec.push(mut y, 2); }\
@@ -714,7 +714,7 @@ fn accepts_kept_overflow_checks_when_there_are_two() {
 #[test]
 fn accepts_kept_overflow_checks_of_a_running_sum() {
     let (_, remarks) = looped(
-        "@effects(alloc) let main(): i32 {\
+        "let main(): i32 {\
            let mut x: Vec<i32> = Vec.new();\
            for (let k in 0..4) { Vec.push(mut x, 1); }\
            let mut total: i32 = 0;\
@@ -736,7 +736,7 @@ const BODIES: &str = "type Vec2 = { x: f32; y: f32; }\n\
      impl Copy for Vec2 = {}\n\
      table Body { position: Vec2; velocity: Vec2; mass: f32; }\n";
 
-const ROWS_LOOP: &str = "@effects(alloc) let main(): i32 {\
+const ROWS_LOOP: &str = "let main(): i32 {\
        let mut bodies: Table<Body> = Table.new();\
        for (let k in 0..4) {\
          let v = Vec2 { x: 1.0; y: 2.0; };\
@@ -833,7 +833,7 @@ fn accepts_a_rows_loop_with_its_columns_moved_before_it() {
 fn accepts_a_record_store_in_a_copied_loop() {
     let (_, remarks) = looped_with(
         "type Vec2 = { x: f32; y: f32; }\nimpl Copy for Vec2 = {}\n",
-        "@effects(alloc) let main(): i32 {\
+        "let main(): i32 {\
            let mut v: Vec<Vec2> = Vec.new();\
            for (let k in 0..4) { Vec.push(mut v, Vec2 { x: 1.0; y: 2.0; }); }\
            for (let i in 0..Vec.len(v)) { v[i] = Vec2 { x: v[i].y; y: v[i].x; }; }\

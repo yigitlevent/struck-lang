@@ -924,7 +924,8 @@ pub fn test_only(name: &str) -> bool {
 pub const HELD_BY_REFERENCE: &str = "Allocator";
 
 /// Whether a prelude body only calls itself (`let map(v, f) { return
-/// Vec.map(v, f); };`): a placeholder, written so the declaration checks.
+/// Vec.map(v, f); };`, `let panic(message) { return panic(message); }`): a
+/// placeholder, written so the declaration checks.
 /// The compiler implements the operation: the interpreter runs it in
 /// Rust, and lowering builds it at the call. Any other prelude body runs
 /// in both (04 §11.02).
@@ -956,8 +957,14 @@ pub fn is_placeholder_body(function: &crate::ast::Function) -> bool {
             matches!(unmarked(argument), ExpressionKind::Name(name) if *name == parameter.name)
         });
     forwards
-        && matches!(&callee.kind, ExpressionKind::Field { value: owner, name: called }
-            if *called == function.name && matches!(owner.kind, ExpressionKind::Name(_)))
+        && match &callee.kind {
+            ExpressionKind::Field {
+                value: owner,
+                name: called,
+            } => *called == function.name && matches!(owner.kind, ExpressionKind::Name(_)),
+            ExpressionKind::Name(called) => *called == function.name,
+            _ => false,
+        }
 }
 
 /// The expression a mark (`mut v`, `move f`) applies to, or `argument`.

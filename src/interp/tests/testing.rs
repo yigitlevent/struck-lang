@@ -71,7 +71,7 @@ fn accepts_an_assert_on_a_plain_bool_with_no_sides() {
 #[test]
 fn accepts_each_side_evaluated_once() {
     let run = run_test(
-        "@effects(io) let noisy(x: i32): i32 {\n    print(\"side\");\n    return x;\n}\n",
+        "let noisy(x: i32): i32 {\n    print(\"side\");\n    return x;\n}\n",
         "@effects(io) test \"once\" {\n    assert(noisy(1) == noisy(1));\n    assert(noisy(2) != noisy(3));\n}\n",
     );
     assert!(

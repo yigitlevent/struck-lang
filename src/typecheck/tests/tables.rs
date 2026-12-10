@@ -20,7 +20,7 @@ fn check_table(code: &str) -> Vec<Diagnostic> {
 #[test]
 fn accepts_table_columns_rows_and_handles() {
     let diagnostics = check_table(
-        "@effects(alloc) let main(): f32 {\
+        "let main(): f32 {\
            let mut t: Table<Player> = Table.new();\
            let v = Vec2 { x: 1.0; y: 2.0; };\
            Table.push(mut t, Player { id: 1; position: v; velocity: v; health: 10.0; });\
@@ -45,7 +45,7 @@ fn accepts_table_columns_rows_and_handles() {
            for (let mut row in t) { row.health = 0.0; }\
            return read;\
          }\
-         @effects(alloc) let flat(): f32 {\
+         let flat(): f32 {\
            let mut t: Table<Particle> = Table.new();\
            Table.push(mut t, Particle { position: Vec2 { x: 1.0; y: 2.0; }; mass: 1.0; });\
            let p: Vec2 = t.position[0];\
@@ -73,7 +73,7 @@ fn rejects_a_table_row_that_is_not_a_record() {
         ("", "let f(r: Row<bool>) { }"),
         (
             "",
-            "@effects(alloc) let main() { let mut t = Table.new(); Table.push(mut t, 5); }",
+            "let main() { let mut t = Table.new(); Table.push(mut t, 5); }",
         ),
     ] {
         let diagnostics = check_source(types, code);
@@ -128,7 +128,7 @@ fn rejects_a_reference_to_a_whole_flattened_element() {
         ("let a = Table.pushHandle(mut t, Particle { position: Vec2 { x: 1.0; y: 1.0; }; mass: 1.0; });", "T0068"),
     ] {
         let diagnostics = check_table(&format!(
-            "@effects(alloc) let main() {{ let mut t: Table<Particle> = Table.new(); \
+            "let main() {{ let mut t: Table<Particle> = Table.new(); \
              let mut b: Table<Bag> = Table.new(); {code} }}"
         ));
         assert_eq!(codes(&diagnostics), [expected], "{code}: {diagnostics:?}");
@@ -146,7 +146,7 @@ fn rejects_handle_operations_on_a_table_without_handles() {
         "Table.tryPushHandle(t, move p)",
     ] {
         let diagnostics = check_table(&format!(
-            "@effects(alloc) let f(mut t: Table<Particle>, h: Handle<Particle>, move p: Particle) {{ let a = {call}; }}"
+            "let f(mut t: Table<Particle>, h: Handle<Particle>, move p: Particle) {{ let a = {call}; }}"
         ));
         assert_eq!(codes(&diagnostics), ["T0068"], "{call}: {diagnostics:?}");
     }
@@ -186,7 +186,7 @@ fn rejects_a_table_operation_value_with_a_non_record_row() {
 #[test]
 fn accepts_table_mutation_operations() {
     let diagnostics = check_table(
-        "@effects(alloc) let f(mut t: Table<Player>, move other: Table<Player>, move rows: Vec<Player>, move p: Player, move q: Player, move r: Player, move s: Player): unit {\
+        "let f(mut t: Table<Player>, move other: Table<Player>, move rows: Vec<Player>, move p: Player, move q: Player, move r: Player, move s: Player): unit {\
            Table.insert(t, 0, move p);\
            Table.reserve(t, 4);\
            let a: Player = Table.remove(t, 0);\
@@ -225,10 +225,7 @@ const SHAPE_TABLE: &str = "type schema Square = { side: f32; }\
 
 #[test]
 fn accepts_a_table_declaration_of_a_union() {
-    let diagnostics = check_source(
-        SHAPE_TABLE,
-        "@effects(alloc) let f(): Table<Shape> { return Table.new(); }",
-    );
+    let diagnostics = check_source(SHAPE_TABLE, "let f(): Table<Shape> { return Table.new(); }");
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
@@ -236,7 +233,7 @@ fn accepts_a_table_declaration_of_a_union() {
 fn accepts_a_union_type_as_a_row_type() {
     let diagnostics = check_source(
         "type Shape = | Circle { radius: f32; } | Dot;",
-        "@effects(alloc) let f(): Table<Shape> { return Table.new(); }",
+        "let f(): Table<Shape> { return Table.new(); }",
     );
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
@@ -266,7 +263,7 @@ fn rejects_a_table_of_a_union_with_an_anonymous_variant() {
         assert_eq!(codes(&diagnostics), ["T0063"], "{union}: {diagnostics:?}");
         let diagnostics = check_source(
             &format!("type Shape = {union}"),
-            "@effects(alloc) let f(): Table<Shape> { return Table.new(); }",
+            "let f(): Table<Shape> { return Table.new(); }",
         );
         assert_eq!(codes(&diagnostics), ["T0063"], "{union}: {diagnostics:?}");
     }
@@ -285,7 +282,7 @@ fn rejects_a_flattened_variant_field_that_is_not_a_record() {
 fn accepts_a_table_of_a_union_of_unit_variants_with_codes() {
     let diagnostics = check_source(
         "table Status | Ready = 1 | Busy = 4;",
-        "@effects(alloc) let f(): Table<Status> { return Table.new(); }",
+        "let f(): Table<Status> { return Table.new(); }",
     );
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
@@ -321,7 +318,7 @@ const SHAPES: &str =
 fn accepts_a_sub_table_named_by_its_variant() {
     let found = check_codes(
         SHAPES,
-        "@effects(alloc) let main(): i32 {
+        "let main(): i32 {
              let mut shapes: Table<Shape> = Table.new();
              Table.push(mut shapes, Shape.Circle { radius: 2 });
              let circles: View<Table<Shape.Circle>> = shapes.Circle;
@@ -336,7 +333,7 @@ fn accepts_a_sub_table_named_by_its_variant() {
 fn accepts_mutable_borrows_of_two_sub_tables_at_once() {
     let found = check_codes(
         SHAPES,
-        "@effects(alloc) let main(): i32 {
+        "let main(): i32 {
              let mut shapes: Table<Shape> = Table.new();
              let circles: ViewMut<Table<Shape.Circle, Global>> = shapes.Circle;
              let rects: ViewMut<Table<Shape.Rect, Global>> = shapes.Rect;
@@ -352,7 +349,7 @@ fn accepts_mutable_borrows_of_two_sub_tables_at_once() {
 fn rejects_two_mutable_borrows_of_one_sub_table() {
     let found = check_codes(
         SHAPES,
-        "@effects(alloc) let main(): i32 {
+        "let main(): i32 {
              let mut shapes: Table<Shape> = Table.new();
              let a: ViewMut<Table<Shape.Circle>> = shapes.Circle;
              let b: ViewMut<Table<Shape.Circle>> = shapes.Circle;
@@ -371,7 +368,7 @@ fn rejects_two_mutable_borrows_of_one_sub_table() {
 fn rejects_rows_of_a_whole_union_table() {
     let diagnostics = check_source(
         SHAPES,
-        "@effects(alloc) let main(): i32 {
+        "let main(): i32 {
              let mut shapes: Table<Shape> = Table.new();
              Table.push(mut shapes, Shape.Dot);
              let r = Table.row(shapes, 0);
@@ -389,7 +386,7 @@ fn rejects_rows_of_a_whole_union_table() {
 fn accepts_a_push_of_any_variant() {
     let found = check_codes(
         SHAPES,
-        "@effects(alloc) let main(): usize {
+        "let main(): usize {
              let mut shapes: Table<Shape> = Table.new();
              Table.push(mut shapes, Shape.Circle { radius: 2 });
              Table.push(mut shapes, Shape.Rect { width: 1; height: 3 });

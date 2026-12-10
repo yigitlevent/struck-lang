@@ -6,7 +6,7 @@ use super::*;
 fn accepts_split_halves_written_together_nested_and_on_columns() {
     let got = returns(
         TABLES,
-        "@effects(alloc) let main(): i32 {\
+        "let main(): i32 {\
            let mut v: Vec<i32> = Vec.new();\
            Vec.push(mut v, 1); Vec.push(mut v, 2); Vec.push(mut v, 3); Vec.push(mut v, 4);\
            let (a, b) = Slice.splitAtMut(mut v, 2);\
@@ -34,7 +34,7 @@ fn accepts_split_halves_written_together_nested_and_on_columns() {
 fn accepts_a_split_past_the_end_as_an_abort() {
     let (abort, _) = aborts(
         "",
-        "@effects(alloc) let main(): usize {\
+        "let main(): usize {\
            let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1);\
            let (a, b) = Slice.splitAt(v, 2);\
            return Slice.len(a) + Slice.len(b);\
@@ -57,7 +57,7 @@ fn accepts_a_split_past_the_end_as_an_abort() {
 fn accepts_table_columns_rows_and_flattened_fields() {
     let got = returns(
         TABLES,
-        "@effects(alloc) let main(): i32 {\
+        "let main(): i32 {\
            let mut t: Table<Player> = Table.new();\
            Table.push(mut t, Player { id: 1; position: Vec2 { x: 1; y: 2; }; health: 10; });\
            Table.push(mut t, Player { health: 20; id: 2; position: Vec2 { x: 3; y: 4; }; });\
@@ -91,7 +91,7 @@ fn accepts_a_stale_handle_as_none_also_after_its_slot_is_reused() {
         "let id(found: Option<Row<Player>>): i32 {\
            return match (found) { Some { value: r } => { r.id } None => { 0 } };\
          }\
-         @effects(alloc) let main(): i32 {\
+         let main(): i32 {\
            let mut t: Table<Player> = Table.new();\
            let v = Vec2 { x: 0; y: 0; };\
            let a = Table.pushHandle(mut t, Player { id: 1; position: v; health: 1; });\
@@ -118,7 +118,7 @@ fn accepts_a_stale_handle_as_none_also_after_its_slot_is_reused() {
 fn accepts_a_row_past_the_end_as_an_abort() {
     let (abort, _) = aborts(
         TABLES,
-        "@effects(alloc) let main(): i32 {\
+        "let main(): i32 {\
            let t: Table<Player> = Table.new();\
            let r = Table.row(t, 0);\
            return r.id;\
@@ -132,7 +132,7 @@ fn accepts_row_to_owned_as_a_clone() {
     let got = returns(
         "type Item = { n: i32; } impl Clone for Item = { let clone(this): Self; }",
         "impl Clone for Item = { let clone(this) { return Item { n: this.n + 100; }; } }\
-         @effects(alloc) let main(): i32 {\
+         let main(): i32 {\
            let mut t: Table<Item> = Table.new();\
            Table.push(mut t, Item { n: 1; });\
            let own: Item = Row.toOwned(Table.row(t, 0));\
@@ -149,7 +149,7 @@ fn accepts_a_table_destroyed_column_by_column() {
     let (outcome, log) = drops(
         "type Two = { a: Guard; b: Guard; }\
          table Pack { first: Guard; @flatten pair: Two; last: Guard; }",
-        "@effects(alloc) let main(): i32 {\
+        "let main(): i32 {\
            let mut t: Table<Pack> = Table.new();\
            for (let mut k = 0; k < 2; k = k + 1) {\
              let g = (n: i32) => { return Guard { id: k * 4 + n; }; };\
@@ -194,7 +194,7 @@ fn accepts_table_mutation_keeping_rows_and_handles_together() {
         TABLES,
         &format!(
             "{TABLE_IDS}\
-             @effects(alloc) let main(): i32 {{\
+             let main(): i32 {{\
                let mut t: Table<Player> = Table.new();\
                let a = Table.pushHandle(mut t, make(1));\
                let b = Table.pushHandle(mut t, make(2));\
@@ -236,7 +236,7 @@ fn accepts_table_rows_destroyed_in_declaration_order() {
         "let g(n: i32): Guard { return Guard { id: n; }; }\
          let take(mut t: Table<Pack>) { let r = Table.remove(t, 0); }\
          let swap(mut t: Table<Pack>) { let r = Table.swapRemove(t, 0); }\
-         @effects(alloc) let main(): i32 {\
+         let main(): i32 {\
            let mut t: Table<Pack> = Table.new();\
            for (let mut k = 0; k < 4; k = k + 1) {\
              Table.push(mut t, Pack { last: g(k * 2 + 2); first: g(k * 2 + 1); });\
@@ -265,7 +265,7 @@ fn accepts_a_table_index_past_the_end_as_an_abort() {
         let (abort, got) = aborts(
             TABLES,
             &format!(
-                "{TABLE_IDS} @effects(alloc) let main() {{ let mut t: Table<Player> = Table.new(); \
+                "{TABLE_IDS} let main() {{ let mut t: Table<Player> = Table.new(); \
                  Table.push(mut t, make(1)); {body} }}"
             ),
         );
@@ -285,7 +285,7 @@ fn accepts_a_failed_try_extend_giving_the_table_back_with_its_handles() {
         TABLES,
         &format!(
             "{TABLE_IDS}\
-             @effects(alloc) let main(): i32 {{\
+             let main(): i32 {{\
                let mut t: Table<Player> = Table.new();\
                let mut o: Table<Player> = Table.new();\
                let a = Table.pushHandle(mut o, make(1));\
@@ -314,7 +314,7 @@ fn accepts_a_failed_try_extend_giving_the_table_back_with_its_handles() {
 fn accepts_a_drain_leaving_the_vec_empty_and_table_rows() {
     let got = returns(
         "table Cask { v: usize; }",
-        "@effects(alloc) let main(): usize { let mut v: Vec<usize> = Vec.new(); Vec.push(mut v, 4); Vec.push(mut v, 5);\
+        "let main(): usize { let mut v: Vec<usize> = Vec.new(); Vec.push(mut v, 4); Vec.push(mut v, 5);\
            let drained: Vec<usize> = Vec.drain(mut v) |> Sequence.collect();\
            let mut t: Table<Cask> = Table.new(); Table.push(mut t, Cask { v: 2; }); Table.push(mut t, Cask { v: 3; });\
            for (let r in Table.rowsMut(mut t)) { r.v = r.v * 10; }\
@@ -342,7 +342,7 @@ fn accepts_a_table_of_a_union_run_per_variant() {
         "type Vec2 = { x: i32; y: i32; }\
          type schema Square = { side: i32; }\
          table Shape | Circle { @flatten centre: Vec2; radius: i32; } | Square | Dot;",
-        "@effects(alloc) let main(): i32 {\
+        "let main(): i32 {\
            let mut shapes: Table<Shape> = Table.new();\
            Table.push(mut shapes, Shape.Circle { centre: Vec2 { x: 1; y: 2; }; radius: 3; });\
            Table.push(mut shapes, Shape.Square { side: 4; });\
@@ -368,7 +368,7 @@ fn accepts_a_table_of_a_union_run_per_variant() {
 fn accepts_a_table_of_a_union_destroyed_sub_table_by_sub_table() {
     let (outcome, log) = drops(
         "table Held | First { a: Guard; b: Guard; } | Second { c: Guard; }",
-        "@effects(alloc) let main(): i32 {\
+        "let main(): i32 {\
            let mut t: Table<Held> = Table.new();\
            Table.push(mut t, Held.First { a: Guard { id: 1; }; b: Guard { id: 2; }; });\
            Table.push(mut t, Held.Second { c: Guard { id: 3; }; });\

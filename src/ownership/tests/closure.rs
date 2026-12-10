@@ -334,7 +334,7 @@ fn rejects_writing_a_parameter_a_returned_box_captured() {
         ),
     ] {
         let source = format!(
-            "@effects(alloc) {reader} @effects(alloc) let main() {{ let mut x = Bin {{ value: 1; }}; \
+            "@effects(alloc) {reader} let main() {{ let mut x = Bin {{ value: 1; }}; \
              let mut y = Bin {{ value: 2; }}; let r = reader(x, y); {written}.value = 3; r(); }}"
         );
         let diagnostics = checked(&source);
@@ -351,17 +351,17 @@ fn rejects_writing_a_parameter_a_returned_box_captured() {
 // captures.
 #[test]
 fn rejects_a_returned_box_keeping_a_borrow_through_a_call_branch_or_capture() {
-    let mk = "@effects(alloc) let mk(b: Bin): Box<dyn Fn() -> i32> { return Box.new(() => { return b.value; }); }";
+    let mk = "let mk(b: Bin): Box<dyn Fn() -> i32> { return Box.new(() => { return b.value; }); }";
     for (body, code) in [
-        ("@effects(alloc) let f(): Box<dyn Fn() -> i32> { let l = Bin { value: 1; }; return mk(l); }", "O0005"),
+        ("let f(): Box<dyn Fn() -> i32> { let l = Bin { value: 1; }; return mk(l); }", "O0005"),
         (
-            "@effects(alloc) let f(c: bool, a: Bin): Box<dyn Fn() -> i32> { let l = Bin { value: 1; };\
+            "let f(c: bool, a: Bin): Box<dyn Fn() -> i32> { let l = Bin { value: 1; };\
                  let x: Box<dyn Fn() -> i32> = Box.new(() => { return a.value; });\
                  let y: Box<dyn Fn() -> i32> = Box.new(() => { return l.value; }); return c ? x : y; }",
             "O0005",
         ),
         (
-            "@effects(alloc) let f(): Box<dyn Fn() -> i32> { let l = Bin { value: 1; };\
+            "let f(): Box<dyn Fn() -> i32> { let l = Bin { value: 1; };\
                  let x = Box.new(() => { return l.value; }); return Box.new(move () => { return x(); }); }",
             "O0005",
         ),
@@ -370,24 +370,24 @@ fn rejects_a_returned_box_keeping_a_borrow_through_a_call_branch_or_capture() {
         assert_eq!(count_code(&diagnostics, code), 1, "{body}: {diagnostics:?}");
     }
     let method = check_source(
-        "type Bin = { value: i32; } impl Bin = { @effects(alloc) let reader(this): Box<dyn Fn() -> i32>; }",
+        "type Bin = { value: i32; } impl Bin = { let reader(this): Box<dyn Fn() -> i32>; }",
  "impl Bin = { let reader(this): Box<dyn Fn() -> i32> { return Box.new(() => { return this.value; }); } }\
-         @effects(alloc) let f(): Box<dyn Fn() -> i32> { let l = Bin { value: 1; }; return l.reader(); }\
-         @effects(alloc) let main() { let mut l = Bin { value: 1; }; let r = l.reader(); l.value = 2; r(); }",
+         let f(): Box<dyn Fn() -> i32> { let l = Bin { value: 1; }; return l.reader(); }\
+         let main() { let mut l = Bin { value: 1; }; let r = l.reader(); l.value = 2; r(); }",
     );
     assert_eq!(count_code(&method, "O0005"), 1, "{method:?}");
     assert_eq!(count_code(&method, "O0004"), 1, "{method:?}");
     let bound = check_source(
-        "type Bin = { value: i32; } impl Bin = { @effects(alloc) let reader(this): Box<dyn Fn() -> i32>; }",
+        "type Bin = { value: i32; } impl Bin = { let reader(this): Box<dyn Fn() -> i32>; }",
  "impl Bin = { let reader(this): Box<dyn Fn() -> i32> { let f = Box.new(() => { return this.value; }); return f; } }",
     );
     assert!(bound.is_empty(), "{bound:?}");
     for through in [
-        "@effects(alloc) let f(a: Bin): Box<dyn Fn() -> i32> { return mk(a); }",
-        "@effects(alloc) let f(c: bool, a: Bin, b: Bin): Box<dyn Fn() -> i32> {\
+        "let f(a: Bin): Box<dyn Fn() -> i32> { return mk(a); }",
+        "let f(c: bool, a: Bin, b: Bin): Box<dyn Fn() -> i32> {\
              let x: Box<dyn Fn() -> i32> = Box.new(() => { return a.value; });\
              let y: Box<dyn Fn() -> i32> = Box.new(() => { return b.value; }); return c ? x : y; }",
-        "@effects(alloc) let f(a: Bin): Box<dyn Fn() -> i32> {\
+        "let f(a: Bin): Box<dyn Fn() -> i32> {\
              let x = Box.new(() => { return a.value; }); return Box.new(move () => { return x(); }); }",
     ] {
         let diagnostics = checked(&format!("{mk} {through}"));
@@ -473,7 +473,7 @@ fn accepts_closures_under_the_capture_copy_threshold_or_borrowing() {
 fn rejects_a_move_closure_moving_256_bytes_with_a_warning() {
     let diagnostics = check_source(
         "type Big = { a: Array<i64, 30>; name: String; }",
-        "@effects(alloc) let main(): i64 {\
+        "let main(): i64 {\
          let big = Big { a: Array.filled(2); name: String.new(); };\
          let read = move (i: usize) => { return big.a[i]; };\
          return read(1);\
@@ -515,7 +515,7 @@ fn rejects_a_spawned_closure_that_borrows_a_local() {
         let diagnostics = check_source(
             "",
             &format!(
-                "@effects(alloc, block) let main(): usize {{ {body} return JoinHandle.join(move h); }}"
+                "let main(): usize {{ {body} return JoinHandle.join(move h); }}"
             ),
         );
         assert_eq!(
@@ -536,7 +536,7 @@ fn rejects_a_spawned_closure_that_borrows_a_local() {
 fn rejects_two_scoped_threads_that_write_one_local() {
     let diagnostics = check_source(
         "",
-        "@effects(alloc, block, io, panic) let main(): i64 {\
+        "let main(): i64 {\
            let mut n: i64 = 0;\
            Thread.scope((s) => {\
              s.spawn(() => { n = 1; });\
@@ -552,7 +552,7 @@ fn rejects_two_scoped_threads_that_write_one_local() {
 fn rejects_a_move_of_a_borrowed_local_inside_the_scope() {
     let diagnostics = check_source(
         "",
-        "@effects(alloc, block, io, panic) let main(): usize {\
+        "let main(): usize {\
            let a = AtomicUsize.new(0);\
            Thread.scope((s) => {\
              let v: Vec<i64> = Vec.new();\
@@ -574,7 +574,7 @@ fn rejects_a_move_of_a_borrowed_local_inside_the_scope() {
 fn rejects_a_write_after_a_scoped_spawn_that_borrows_the_local() {
     let diagnostics = check_source(
         "",
-        "@effects(alloc, block, io, panic) let main(): i64 {\
+        "let main(): i64 {\
            let mut v: Vec<i64> = Vec.new();\
            let a = AtomicUsize.new(0);\
            Thread.scope((s) => {\
@@ -591,7 +591,7 @@ fn rejects_a_write_after_a_scoped_spawn_that_borrows_the_local() {
 fn rejects_a_scoped_thread_that_borrows_what_the_scope_moved_in() {
     let diagnostics = check_source(
         "",
-        "@effects(alloc, block, io, panic) let main(): usize {\
+        "let main(): usize {\
            let v: Vec<i64> = Vec.new();\
            let a = AtomicUsize.new(0);\
            Thread.scope(move (s) => {\

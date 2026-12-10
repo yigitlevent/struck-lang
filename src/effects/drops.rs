@@ -2,15 +2,15 @@
 //! instantiation runs, and the check of a destructor's own effects.
 
 use super::{
-    drop_method, effect_set, effects_file, listed, method_owner_name, referent, without, Analysis,
-    DropSet, Member, Source, DESTRUCTOR_FORBIDDEN,
+    drop_method, listed, method_owner_name, referent, without, Analysis, DropSet, Member, Source,
+    DESTRUCTOR_FORBIDDEN,
 };
 use crate::ast::{ExpressionKind, Function};
 use crate::diagnostic::Diagnostic;
 use crate::effect::{Effect, EffectSet};
 use crate::ownership::Dropped;
 use crate::project::PRELUDE_MODULE;
-use crate::resolver::{ModuleId, NodeKey, ResolvedModule, ResolvedProject, SymbolKey, SymbolKind};
+use crate::resolver::{ModuleId, NodeKey, ResolvedModule, SymbolKey, SymbolKind};
 use crate::source::{SourceRange, Span};
 use crate::typecheck::Type;
 use std::collections::{BTreeMap, BTreeSet};
@@ -86,6 +86,7 @@ impl<'a> Analysis<'_, 'a> {
                     parameters: BTreeSet::new(),
                     projections: BTreeSet::new(),
                     called: BTreeSet::new(),
+                    passed: Vec::new(),
                 })
             })
             .collect();
@@ -101,6 +102,7 @@ impl<'a> Analysis<'_, 'a> {
                 parameters: BTreeSet::new(),
                 projections: BTreeSet::new(),
                 called: BTreeSet::new(),
+                passed: Vec::new(),
             });
         }
         if !set.parameters.is_empty() || !set.projections.is_empty() {
@@ -114,6 +116,7 @@ impl<'a> Analysis<'_, 'a> {
                 parameters: set.parameters,
                 projections: set.projections,
                 called: BTreeSet::new(),
+                passed: Vec::new(),
             });
         }
         found
@@ -231,14 +234,30 @@ impl<'a> Analysis<'_, 'a> {
         (effects, set.parameters, set.projections)
     }
 
-    /// Whether calling a value of `ty`, passed for the type parameter
-    /// `parameter`, through its bound may panic: a closure's body, a `dyn`
-    /// always, and the methods of its bounds' traits for a named type.
-    /// A type parameter of the caller goes into `called` instead.
-    pub(super) fn type_panics(
+    /// What calling a value of `ty`, passed for the type parameter
+    /// `parameter`, adds at the call of the generic: a closure's body's
+    /// effects, a `dyn Fn`'s stated ones, and `panic` for any `dyn` and for
+    /// the methods of its bounds' traits on a named type, which a stated set
+    /// can't say. A type parameter of the caller goes into `called` instead.
+    pub(super) fn passed_effects(
         &self,
         parameter: &NodeKey,
         ty: &Type,
+        effects: &mut EffectSet,
+        called: &mut BTreeSet<NodeKey>,
+    ) {
+        let mut panics = false;
+        self.passed_effects_into(parameter, ty, effects, &mut panics, called);
+        if panics {
+            effects.insert(Effect::Panic);
+        }
+    }
+
+    fn passed_effects_into(
+        &self,
+        parameter: &NodeKey,
+        ty: &Type,
+        effects: &mut EffectSet,
         panics: &mut bool,
         called: &mut BTreeSet<NodeKey>,
     ) {
@@ -250,10 +269,7 @@ impl<'a> Analysis<'_, 'a> {
                 called.insert(*node);
             }
             Type::Closure { lambda, .. } => {
-                *panics |= self
-                    .closures
-                    .get(lambda)
-                    .is_some_and(|effects| effects.contains(Effect::Panic));
+                effects.extend(self.closures.get(lambda).into_iter().flatten());
                 called.extend(
                     self.closure_parameter_calls
                         .get(lambda)
@@ -261,10 +277,14 @@ impl<'a> Analysis<'_, 'a> {
                         .flatten(),
                 );
             }
-            // An associated type hides its impl, as a `dyn` does.
-            Type::DynamicFunction { .. } | Type::DynamicTrait { .. } | Type::Projection { .. } => {
-                *panics = true
+            Type::DynamicFunction {
+                effects: stated, ..
+            } => {
+                effects.extend(*stated);
+                *panics = true;
             }
+            // An associated type hides its impl, as a `dyn` does.
+            Type::DynamicTrait { .. } | Type::Projection { .. } => *panics = true,
             // A named function's effects count where it is taken.
             Type::Function(..) => {}
             _ => {
@@ -356,77 +376,37 @@ impl<'a> Analysis<'_, 'a> {
     /// chain of calls that has the effect.
     pub(super) fn check_destructor(
         &self,
-        project: &ResolvedProject,
         module: &ResolvedModule,
         member: &Member,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         let module_id = module.id;
-        if let Some(effects) = &member.function.effects {
-            let declared: EffectSet = effect_set(Some(effects))
-                .into_iter()
-                .filter(|effect| DESTRUCTOR_FORBIDDEN.contains(effect))
-                .collect();
-            if !declared.is_empty() {
-                let file = effects_file(project, module, member.function);
-                diagnostics.push(Diagnostic::error(
-                    "O0008",
-                    format!("a destructor cannot declare {}", listed(&declared)),
-                    file.source.range(effects.span),
-                ));
-            }
-        }
         for source in self.body_sources(module_id, member.function) {
-            let chains: Vec<String> = DESTRUCTOR_FORBIDDEN
-                .into_iter()
-                .filter(|effect| source.effects.contains(*effect))
-                .map(|effect| {
-                    let mut links = vec![member.key.name.clone(), source.name.clone()];
-                    let mut visited: BTreeSet<SymbolKey> = [member.key.clone()].into();
-                    let mut seen: BTreeSet<NodeKey> = BTreeSet::new();
-                    let mut next = (source.callee.clone(), source.closure);
-                    loop {
-                        let inner = match next {
-                            (Some(key), _) => {
-                                visited.insert(key.clone());
-                                let Some((module_id, function)) = self.bodies.get(&key) else {
-                                    break;
-                                };
-                                self.body_sources(*module_id, function)
-                            }
-                            (None, Some(node)) if seen.insert(node) => {
-                                let Some((module_id, expression)) = self.lambdas.get(&node) else {
-                                    break;
-                                };
-                                self.closure_sources(*module_id, expression)
-                            }
-                            _ => break,
-                        };
-                        // A recursive call adds no new link.
-                        let Some(inner) = inner.into_iter().find(|inner| {
-                            inner.effects.contains(effect)
-                                && inner.callee.as_ref().is_none_or(|k| !visited.contains(k))
-                                && inner.closure.is_none_or(|node| !seen.contains(&node))
-                        }) else {
-                            break;
-                        };
-                        links.push(inner.name);
-                        next = (inner.callee, inner.closure);
-                    }
-                    format!("{} ({effect})", links.join(" → "))
-                })
-                .collect();
-            if chains.is_empty() {
+            let mut names = Vec::new();
+            let mut related = Vec::new();
+            for effect in DESTRUCTOR_FORBIDDEN {
+                if !source.effects.contains(effect) {
+                    continue;
+                }
+                let links = self.chain(module_id, &source, effect, Some(&member.key));
+                let mut chain = vec![member.key.name.clone()];
+                chain.extend(links.iter().map(|link| link.name.clone()));
+                names.push(format!("{} ({effect})", chain.join(" → ")));
+                related.extend(links.into_iter().map(|link| link.related));
+            }
+            if names.is_empty() {
                 continue;
             }
-            diagnostics.push(Diagnostic::error(
+            let mut diagnostic = Diagnostic::error(
                 "O0008",
                 format!(
                     "a destructor cannot allocate or block: {}",
-                    chains.join("; ")
+                    names.join("; ")
                 ),
                 module.source.range(source.span),
-            ));
+            );
+            diagnostic.related = related;
+            diagnostics.push(diagnostic);
         }
     }
 

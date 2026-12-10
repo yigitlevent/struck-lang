@@ -92,11 +92,11 @@ fn accepts_boxes_of_dyn_destroyed_through_their_vtables_natively() {
          impl Shape for Pair = { let area(this): i32; }",
         "impl Shape for Guard = { let area(this) { return this.id; } }
         impl Shape for Pair = { let area(this) { return this.a.id * this.b.id; } }
-        @effects(alloc) let make(n: i32): Box<dyn Shape> {
+        let make(n: i32): Box<dyn Shape> {
             return n > 5 ? Box.new(Pair { a: Guard { id: n; }; b: Guard { id: n + 1; }; }) : Box.new(Guard { id: n; });
         }
         let total(s: dyn Shape): i32 { return s.area(); }
-        @effects(alloc) let main(): i32 {
+        let main(): i32 {
             let mut one: Box<dyn Shape> = Box.new(Guard { id: 1; });
             let two = make(7);
             let first = total(one) + total(two) * 10;
@@ -304,7 +304,7 @@ const PROJECTION_SOURCE: &str = "impl Stream for Counter = { let next(this) {\
         return match (next) { Option.Some some => { some.value } Option.None => { fallback } };\
      }\
      let sum<T: Add>(move a: T, move b: T): T.Output { return a + b; }\
-     @effects(alloc) let main(): i32 {\
+     let main(): i32 {\
         let mut counter = Counter { count: 10; };\
         let mut flag = Flag { value: true; };\
         let mut loud = Loud { inner: Counter { count: 100; }; };\
@@ -354,7 +354,7 @@ fn accepts_a_project_impl_for_a_str_reference() {
             "{TEXT_TRAIT} impl Text for View<str> = {{ @effects(alloc) let text(this, mut out: String): unit; }}"
         ),
         "impl Text for View<str> = { let text(this, out) { String.push(out, this); } }
-        @effects(alloc) let main(): usize {
+        let main(): usize {
             let mut out = String.new();
             let word: str = \"abcd\";
             word.text(mut out);
@@ -370,7 +370,7 @@ fn accepts_a_project_impl_for_a_slice_reference() {
     returns_project(
         "trait Tally = { let tally(this): usize; } impl Tally for View<Slice<i32>> = { let tally(this): usize; }",
         "impl Tally for View<Slice<i32>> = { let tally(this) { return Slice.len(this) * 10; } }
-        @effects(alloc) let main(): usize {
+        let main(): usize {
             let mut v: Vec<i32> = Vec.new();
             Vec.push(mut v, 1);
             Vec.push(mut v, 2);
@@ -395,7 +395,7 @@ fn accepts_a_text_chain_with_every_kind_of_part() {
             if (this >= 10) { (this / 10).text(out); }
             pushDigit(out, this % 10);
         } }
-        @effects(alloc) let pushDigit(mut out: String, d: i32): unit {
+        let pushDigit(mut out: String, d: i32): unit {
             if (d == 0) { String.push(out, \"0\"); }
             if (d == 1) { String.push(out, \"1\"); }
             if (d == 2) { String.push(out, \"2\"); }
@@ -415,12 +415,12 @@ fn accepts_a_text_chain_with_every_kind_of_part() {
             value.text(mut out);
             return out;
         }
-        @effects(alloc) let withText(move text: String, more: str): String {
+        let withText(move text: String, more: str): String {
             let mut out = text;
             String.push(mut out, more);
             return out;
         }
-        @effects(alloc, io) let main(): usize {
+        let main(): usize {
             let n = 42;
             let word: str = \"ab\";
             let owned = String.from(\"cd\");

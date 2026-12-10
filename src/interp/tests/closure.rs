@@ -107,7 +107,7 @@ fn accepts_a_record_update_that_destroys_replaced_fields_in_reverse_base_order()
 fn accepts_a_tuple_typed_lambda_parameter_and_destructuring_an_owned_for_element() {
     let (outcome, log) = drops(
         "",
-        "@effects(alloc) let main(): i32 {\
+        "let main(): i32 {\
            let first = (move p: (Guard, i32)) => { let (g, k) = p; return g.id * 10 + k; };\
            let mut q: Vec<(Guard, i32)> = Vec.new();\
            Vec.push(mut q, (Guard { id: 1; }, 2)); Vec.push(mut q, (Guard { id: 3; }, 4));\
