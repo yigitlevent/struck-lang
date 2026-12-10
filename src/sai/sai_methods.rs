@@ -1,0 +1,162 @@
+use super::*;
+use crate::sai::handlers::{
+    code_check, code_explain, code_fix, decode_params, initialize, layout_inspect, symbol_inspect,
+    symbol_resolve, type_inspect,
+};
+use crate::sai::helpers::{internal_error, session_root};
+
+impl Sai {
+    pub fn new(project_root: impl Into<PathBuf>) -> Self {
+        Self {
+            project_root: std::sync::RwLock::new(project_root.into()),
+            schema_version: std::sync::RwLock::new(crate::semantic::SCHEMA_VERSION),
+            cache: CheckCache::default(),
+            history: History::default(),
+        }
+    }
+
+    /// A session at the newest schema, for a client in this process (the
+    /// language server).
+    pub fn newest(project_root: impl Into<PathBuf>) -> Self {
+        let sai = Self::new(project_root);
+        *sai.schema_version
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            crate::semantic::SUPPORTED_SCHEMA_VERSIONS[0];
+        sai
+    }
+
+    fn project_root(&self) -> PathBuf {
+        self.project_root
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// The JSON adapter over [`Sai::call`]: decodes the parameters, calls the
+    /// typed handler and encodes its result.
+    pub fn dispatch(&self, method: &str, params: Value) -> Result<Value, SaiCallError> {
+        let request = match method {
+            "sai.initialize" => SaiRequest::Initialize(decode_params(params)?),
+            "symbol.resolve" => SaiRequest::SymbolResolve(decode_params(params)?),
+            "symbol.inspect" => SaiRequest::SymbolInspect(decode_params(params)?),
+            "type.inspect" => SaiRequest::TypeInspect(decode_params(params)?),
+            "layout.inspect" => SaiRequest::LayoutInspect(decode_params(params)?),
+            "code.check" => SaiRequest::CodeCheck(decode_params(params)?),
+            "code.explain" => SaiRequest::CodeExplain(decode_params(params)?),
+            "code.fix" => SaiRequest::CodeFix(decode_params(params)?),
+            "code.format" => SaiRequest::CodeFormat(decode_params(params)?),
+            "refactor.rename" => SaiRequest::Rename(decode_params(params)?),
+            "symbol.at" => SaiRequest::SymbolAt(decode_params(params)?),
+            "symbol.references" => SaiRequest::SymbolReferences(decode_params(params)?),
+            "scope.names" => SaiRequest::ScopeNames(decode_params(params)?),
+            "symbol.outline" => SaiRequest::SymbolOutline(decode_params(params)?),
+            "signature.help" => SaiRequest::SignatureHelp(decode_params(params)?),
+            _ => return Err(SaiCallError::MethodNotFound),
+        };
+        let result = match self.call(request)? {
+            SaiResponse::Initialize(result) => serde_json::to_value(result),
+            SaiResponse::SymbolResolve(result) => serde_json::to_value(result),
+            SaiResponse::SymbolInspect(result) => serde_json::to_value(result),
+            SaiResponse::TypeInspect(result) => serde_json::to_value(result),
+            SaiResponse::LayoutInspect(result) => serde_json::to_value(result),
+            SaiResponse::CodeCheck(result) => serde_json::to_value(result),
+            SaiResponse::CodeExplain(result) => serde_json::to_value(result),
+            SaiResponse::CodeFix(result) => serde_json::to_value(result),
+            SaiResponse::CodeFormat(result) => serde_json::to_value(result),
+            SaiResponse::Rename(result) => serde_json::to_value(result),
+            SaiResponse::SymbolAt(result) => serde_json::to_value(result),
+            SaiResponse::SymbolReferences(result) => serde_json::to_value(result),
+            SaiResponse::ScopeNames(result) => serde_json::to_value(result),
+            SaiResponse::SymbolOutline(result) => serde_json::to_value(result),
+            SaiResponse::SignatureHelp(result) => serde_json::to_value(result),
+        };
+        result.map_err(internal_error)
+    }
+
+    /// The SAI API: runs one typed request, on a large stack (see
+    /// [`crate::driver::on_large_stack`]).
+    pub fn call(&self, request: SaiRequest) -> Result<SaiResponse, SaiCallError> {
+        crate::driver::on_large_stack(|| self.call_here(request))
+    }
+
+    fn session(&self) -> Session<'_> {
+        let version = *self
+            .schema_version
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Session::new(self.project_root(), version, &self.cache, &self.history)
+    }
+
+    fn call_here(&self, request: SaiRequest) -> Result<SaiResponse, SaiCallError> {
+        let session = self.session();
+        let session = &session;
+        Ok(match request {
+            SaiRequest::Initialize(params) => {
+                let root = params
+                    .project_root
+                    .as_deref()
+                    .map(session_root)
+                    .transpose()?;
+                let expected = params.expected_snapshot.clone();
+                let mut result = initialize(params)?;
+                let version = SUPPORTED_SCHEMA_VERSIONS
+                    .iter()
+                    .find(|version| **version == result.schema_version)
+                    .copied()
+                    .unwrap_or(session.version);
+                let root = root.unwrap_or_else(|| session.root().to_path_buf());
+                // The session changes only once the request has succeeded.
+                let next = Session::new(root.clone(), version, &self.cache, &self.history);
+                result.meta.snapshot = next.current(expected.as_deref())?;
+                *self
+                    .project_root
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = root;
+                *self
+                    .schema_version
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = version;
+                SaiResponse::Initialize(result)
+            }
+            SaiRequest::SymbolResolve(params) => {
+                SaiResponse::SymbolResolve(symbol_resolve(session, params)?)
+            }
+            SaiRequest::SymbolInspect(params) => {
+                SaiResponse::SymbolInspect(Box::new(symbol_inspect(session, params)?))
+            }
+            SaiRequest::TypeInspect(params) => {
+                SaiResponse::TypeInspect(type_inspect(session, params)?)
+            }
+            SaiRequest::LayoutInspect(params) => {
+                SaiResponse::LayoutInspect(layout_inspect(session, params)?)
+            }
+            SaiRequest::CodeCheck(params) => SaiResponse::CodeCheck(code_check(session, params)?),
+            SaiRequest::CodeExplain(params) => {
+                SaiResponse::CodeExplain(code_explain(session, params)?)
+            }
+            SaiRequest::CodeFix(params) => SaiResponse::CodeFix(code_fix(session, params)?),
+            SaiRequest::CodeFormat(params) => {
+                SaiResponse::CodeFormat(crate::sai::format::code_format(session, params)?)
+            }
+            SaiRequest::Rename(params) => {
+                SaiResponse::Rename(crate::sai::rename::refactor_rename(session, params)?)
+            }
+            SaiRequest::SymbolAt(params) => {
+                SaiResponse::SymbolAt(crate::sai::at::symbol_at(session, params)?)
+            }
+            SaiRequest::SymbolReferences(params) => SaiResponse::SymbolReferences(
+                crate::sai::references::symbol_references(session, params)?,
+            ),
+            SaiRequest::ScopeNames(params) => {
+                SaiResponse::ScopeNames(crate::sai::scope::scope_names(session, params)?)
+            }
+            SaiRequest::SymbolOutline(params) => {
+                SaiResponse::SymbolOutline(crate::sai::outline::symbol_outline(session, params)?)
+            }
+            SaiRequest::SignatureHelp(params) => {
+                SaiResponse::SignatureHelp(crate::sai::signature::signature_help(session, params)?)
+            }
+        })
+    }
+}

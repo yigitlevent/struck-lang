@@ -1,0 +1,808 @@
+// The `collections` layer of the standard library (02 §08.02): the bodies of the
+// methods `types/core/collections.srd` declares.
+
+// `RawBuffer`'s operations are compiler-known: native code lowers each to
+// IR buffer operations, the interpreter runs each. These bodies never run.
+impl<T> RawBuffer<T> = {
+  let empty() { return RawBuffer.empty(); }
+  let scratch(n) { return RawBuffer.scratch(n); }
+  let freeScratch(b, n) { return RawBuffer.freeScratch(b, n); }
+}
+
+impl<T, A: Allocator> RawBuffer<T, A> = {
+  let emptyIn(a) { return RawBuffer.emptyIn(a); }
+  let emptyLike<U>(b) { return RawBuffer.emptyLike(b); }
+  let resize(b, old, new) { return RawBuffer.resize(b, old, new); }
+  let tryResize(b, old, new) { return RawBuffer.tryResize(b, old, new); }
+  let free(b, n) { return RawBuffer.free(b, n); }
+  let read(b, i) { return RawBuffer.read(b, i); }
+  let write(b, i, x) { return RawBuffer.write(b, i, move x); }
+  let shift(b, source, target, n) { return RawBuffer.shift(b, source, target, n); }
+  let writeText(b, at, text) { return RawBuffer.writeText(b, at, text); }
+  let writeFloat(b, at, x, bits) { return RawBuffer.writeFloat(b, at, x, bits); }
+  let at(b, i) { return RawBuffer.at(b, i); }
+  let atMut(b, i) { return RawBuffer.atMut(b, i); }
+  let slice(b, n) { return RawBuffer.slice(b, n); }
+  let sliceMut(b, n) { return RawBuffer.sliceMut(b, n); }
+}
+
+// The capacity a collection grows to when it must hold `needed` elements:
+// at least double, at least `least`, at least `needed`. It is the
+// prelude's own: it isn't exported, so no program can name it.
+let growth(capacity: usize, needed: usize, least: usize): usize {
+  let mut next: usize = capacity * 2;
+
+  if (next < needed) {
+    next = needed;
+  }
+
+  if (next < least) {
+    next = least;
+  }
+
+  return next;
+}
+
+// The collection operations (02 §07.06). A body that does the work runs in
+// native code and in the interpreter alike. One that only calls itself is
+// a compiler-known operation's: it never runs (04 §11.02).
+impl<T> Vec<T> = {
+  let new() { return Vec { items: RawBuffer.empty(); count: 0; capacity: 0 }; }
+
+  let withCapacity(n) {
+    let mut v: Vec<T> = Vec.new();
+    Vec.reserve(mut v, n);
+    return v;
+  }
+}
+
+impl<T, A: Allocator> Vec<T, A> = {
+  let newIn(a) { return Vec { items: RawBuffer.emptyIn(a); count: 0; capacity: 0 }; }
+  let len(v) { return v.count; }
+
+  let get(v, i) {
+    if (i < v.count) {
+      return Option.Some { value: RawBuffer.at(v.items, i) };
+    }
+
+    return Option.None;
+  }
+
+  let push(v, x) {
+    Vec.reserve(v, 1);
+    RawBuffer.write(mut v.items, v.count, move x);
+    v.count = v.count + 1;
+  }
+
+  // A `try` form reserves first and gives the value back if it can't.
+  let tryPush(v, x) {
+    return match (Vec.tryReserve(v, 1)) {
+      Ok ok   => { Result.Ok { value: Vec.push(v, move x) } }
+      Err err => { Result.Err { error: AllocError { value: x } } }
+    };
+  }
+
+  // The call checks `i` (`insert`: at most the length; `remove`: below
+  // it), so an abort names the caller's line, as the interpreter's does.
+  let insert(v, i, x) {
+    Vec.reserve(v, 1);
+    RawBuffer.shift(mut v.items, i, i + 1, v.count - i);
+    RawBuffer.write(mut v.items, i, move x);
+    v.count = v.count + 1;
+  }
+
+  let tryInsert(v, i, x) {
+    return match (Vec.tryReserve(v, 1)) {
+      Ok ok   => { Result.Ok { value: Vec.insert(v, i, move x) } }
+      Err err => { Result.Err { error: AllocError { value: x } } }
+    };
+  }
+
+  // Room for `n` more: at least double, and at least 4.
+  let reserve(v, n) {
+    if (n > 0 && v.capacity - v.count < n) {
+      let grown = growth(v.capacity, v.count + n, 4);
+      RawBuffer.resize(mut v.items, v.capacity, grown);
+      v.capacity = grown;
+    }
+  }
+
+  // `reserve`'s growth; `Vec.reserve(v, 0)` does nothing and is the
+  // `unit` each result holds.
+  let tryReserve(v, n) {
+    if (n > 0 && v.capacity - v.count < n) {
+      let grown = growth(v.capacity, v.count + n, 4);
+
+      if (!RawBuffer.tryResize(mut v.items, v.capacity, grown)) {
+        return Result.Err { error: AllocError { value: Vec.reserve(v, 0) } };
+      }
+
+      v.capacity = grown;
+    }
+
+    return Result.Ok { value: Vec.reserve(v, 0) };
+  }
+
+  let remove(v, i) {
+    let x = RawBuffer.read(v.items, i);
+    RawBuffer.shift(mut v.items, i + 1, i, v.count - i - 1);
+    v.count = v.count - 1;
+    return x;
+  }
+
+  let swapRemove(v, i) {
+    let x = RawBuffer.read(v.items, i);
+    v.count = v.count - 1;
+
+    if (i < v.count) {
+      RawBuffer.write(mut v.items, i, RawBuffer.read(v.items, v.count));
+    }
+
+    return x;
+  }
+
+  // Stable (02 §07.06): each key is computed once, in index order; the
+  // elements move so that slot `i` holds the one `order` names, each
+  // cycle followed once (an element already in place is a cycle of one,
+  // read and written back); the keys are destroyed last first.
+  let sortBy<K, F>(v, key) {
+    let n = v.count;
+    let mut keys: RawBuffer<K> = RawBuffer.scratch(n);
+
+    for (let mut i: usize = 0; i < n; i = i + 1) {
+      RawBuffer.write(mut keys, i, key(RawBuffer.at(v.items, i)));
+    }
+
+    let mut order = sortedOrder(keys, n);
+
+    for (let mut i: usize = 0; i < n; i = i + 1) {
+      let first = RawBuffer.read(order, i);
+      let held = RawBuffer.read(v.items, i);
+      let mut target = i;
+
+      for (let mut source = first; source != i; source = RawBuffer.read(order, target)) {
+        RawBuffer.write(mut v.items, target, RawBuffer.read(v.items, source));
+        RawBuffer.write(mut order, target, target);
+        target = source;
+      }
+
+      RawBuffer.write(mut order, target, target);
+      RawBuffer.write(mut v.items, target, move held);
+    }
+
+    for (let mut i = n; i > 0; i = i - 1) {
+      let gone = RawBuffer.read(keys, i - 1);
+    }
+
+    RawBuffer.freeScratch(mut keys, n);
+    RawBuffer.freeScratch(mut order, n);
+  }
+
+  // One pass: a kept element moves down over the slots the dropped ones
+  // left, and a dropped one is destroyed as soon as `keep` rejects it.
+  let retain<F>(v, keep) {
+    let mut kept: usize = 0;
+
+    for (let mut i: usize = 0; i < v.count; i = i + 1) {
+      let keeps = keep(RawBuffer.at(v.items, i));
+
+      if (keeps && kept != i) {
+        RawBuffer.shift(mut v.items, i, kept, 1);
+      }
+
+      if (keeps) {
+        kept = kept + 1;
+      }
+      else {
+        let gone = RawBuffer.read(v.items, i);
+      }
+    }
+
+    v.count = kept;
+  }
+
+  let extend<B>(v, other) {
+    let mut rest = other;
+    Vec.reserve(v, rest.count);
+
+    for (let mut k: usize = 0; k < rest.count; k = k + 1) {
+      RawBuffer.write(mut v.items, v.count, RawBuffer.read(rest.items, k));
+      v.count = v.count + 1;
+    }
+
+    rest.count = 0;
+  }
+
+  let tryExtend<B>(v, other) {
+    return match (Vec.tryReserve(v, other.count)) {
+      Ok ok   => { Result.Ok { value: Vec.extend(v, move other) } }
+      Err err => { Result.Err { error: AllocError { value: other } } }
+    };
+  }
+
+  // Destroys the elements last index first.
+  let clear(v) {
+    let held = v.count;
+    v.count = 0;
+
+    for (let mut k = held; k > 0; k = k - 1) {
+      let gone = RawBuffer.read(v.items, k - 1);
+    }
+  }
+
+  // A step that changes the element type builds a new `Vec` in `v`'s
+  // allocator: one allocation, none when it is empty.
+  let map<U, F>(v, f) {
+    let mut rest = v;
+    let n = rest.count;
+
+    let mut out: Vec<U, A> = Vec { items: RawBuffer.emptyLike(rest.items); count: 0; capacity: 0 };
+
+    if (n > 0) {
+      RawBuffer.resize(mut out.items, 0, n);
+      out.capacity = n;
+    }
+
+    rest.count = 0;
+
+    for (let mut i: usize = 0; i < n; i = i + 1) {
+      RawBuffer.write(mut out.items, i, f(RawBuffer.read(rest.items, i)));
+      out.count = i + 1;
+    }
+
+    return out;
+  }
+
+  // The consuming forms (03 §09.04) take the elements out of `rest` by
+  // index and leave it empty, so its end frees the buffer alone.
+  let filter<F>(v, keep) {
+    let mut rest = v;
+    Vec.retain(mut rest, move keep);
+    return rest;
+  }
+
+  // The longer input's other elements are destroyed in index order,
+  // `v`'s first.
+  let zip<U, B>(v, other) {
+    let mut rest = v;
+    let mut others = other;
+    let held = rest.count;
+    let otherHeld = others.count;
+    let mut n = held;
+
+    if (otherHeld < n) {
+      n = otherHeld;
+    }
+
+    let mut out: Vec<(T, U), A> = Vec {
+      items: RawBuffer.emptyLike(rest.items);
+      count: 0;
+      capacity: 0;
+    };
+
+    if (n > 0) {
+      RawBuffer.resize(mut out.items, 0, n);
+      out.capacity = n;
+    }
+
+    rest.count = 0;
+    others.count = 0;
+
+    for (let mut i: usize = 0; i < n; i = i + 1) {
+      RawBuffer.write(mut out.items, i, (RawBuffer.read(rest.items, i), RawBuffer.read(others.items, i)));
+      out.count = i + 1;
+    }
+
+    for (let mut i: usize = n; i < held; i = i + 1) {
+      let gone = RawBuffer.read(rest.items, i);
+    }
+
+    for (let mut i: usize = n; i < otherHeld; i = i + 1) {
+      let gone = RawBuffer.read(others.items, i);
+    }
+
+    return out;
+  }
+
+  let enumerate(v) {
+    let mut rest = v;
+    let n = rest.count;
+
+    let mut out: Vec<(usize, T), A> = Vec {
+      items: RawBuffer.emptyLike(rest.items);
+      count: 0;
+      capacity: 0;
+    };
+
+    if (n > 0) {
+      RawBuffer.resize(mut out.items, 0, n);
+      out.capacity = n;
+    }
+
+    rest.count = 0;
+
+    for (let mut i: usize = 0; i < n; i = i + 1) {
+      RawBuffer.write(mut out.items, i, (i, RawBuffer.read(rest.items, i)));
+      out.count = i + 1;
+    }
+
+    return out;
+  }
+
+  let fold<Acc, F>(v, init, f) {
+    let mut rest = v;
+    let mut acc = init;
+    let held = rest.count;
+    rest.count = 0;
+
+    for (let mut i: usize = 0; i < held; i = i + 1) {
+      acc = f(move acc, RawBuffer.read(rest.items, i));
+    }
+
+    return acc;
+  }
+
+  // The tests stop at the first element that passes; the others are
+  // then destroyed in index order.
+  let find<F>(v, keep) {
+    let mut rest = v;
+    let held = rest.count;
+    let mut at = held;
+
+    for (let mut i: usize = 0; i < held && at == held; i = i + 1) {
+      if (keep(RawBuffer.at(rest.items, i))) {
+        at = i;
+      }
+    }
+
+    rest.count = 0;
+    let mut found: Option<T> = Option.None;
+
+    for (let mut i: usize = 0; i < held; i = i + 1) {
+      if (i == at) {
+        found = Option.Some { value: RawBuffer.read(rest.items, i) };
+      }
+      else {
+        let gone = RawBuffer.read(rest.items, i);
+      }
+    }
+
+    return found;
+  }
+
+  let any<F>(v, keep) {
+    let mut found = false;
+
+    for (let mut i: usize = 0; i < v.count && !found; i = i + 1) {
+      if (keep(RawBuffer.at(v.items, i))) {
+        found = true;
+      }
+    }
+
+    let held = Vec.count(move v);
+    return found;
+  }
+
+  let all<F>(v, keep) {
+    let mut failed = false;
+
+    for (let mut i: usize = 0; i < v.count && !failed; i = i + 1) {
+      if (!keep(RawBuffer.at(v.items, i))) {
+        failed = true;
+      }
+    }
+
+    let held = Vec.count(move v);
+    return !failed;
+  }
+
+  // Destroys the elements in index order.
+  let count(v) {
+    let mut rest = v;
+    let held = rest.count;
+    rest.count = 0;
+
+    for (let mut i: usize = 0; i < held; i = i + 1) {
+      let gone = RawBuffer.read(rest.items, i);
+    }
+
+    return held;
+  }
+
+  let collect(v) { return v; }
+  let drain(v) { return Vec.drain(v); }
+}
+
+impl<T: Number, A: Allocator> Vec<T, A> = {
+  let sum(v) { return Vec.sum(move v); }
+}
+
+impl<T, A: Allocator> Index<usize> for Vec<T, A> = {
+  let index(this, at) { return this[at]; }
+}
+
+impl<T, A: Allocator> IndexMut<usize> for Vec<T, A> = {
+  let indexMut(this, at) { return this[at]; }
+}
+
+impl<T, N> Index<usize> for Array<T, N> = {
+  let index(this, at) { return this[at]; }
+}
+
+impl<T, N> IndexMut<usize> for Array<T, N> = {
+  let indexMut(this, at) { return this[at]; }
+}
+
+impl<T: Copy, N> Array<T, N> = {
+  let filled(x) { return Array.filled(x); }
+}
+
+impl<T, N> Array<T, N> = {
+  let len(a) { return Array.len(a); }
+}
+
+impl String = {
+  let new() { return String { bytes: RawBuffer.empty(); count: 0; capacity: 0 }; }
+
+  let from (s) {
+    let mut text = String.new();
+    String.push(mut text, s);
+    return text;
+  }
+
+  let len(s) { return String.len(s); }
+  let fromUtf8Lossy(b) { return String.fromUtf8Lossy(b); }
+  let bytes(s) { return String.bytes(s); }
+  let chars(s) { return String.chars(s); }
+
+  let of<T>(value) {
+    let mut out = String.new();
+    value.show(mut out);
+    return out;
+  }
+
+  let with<T>(text, value) {
+    let mut out = text;
+    value.show(mut out);
+    return out;
+  }
+
+  let withText(text, more) {
+    let mut out = text;
+    String.push(mut out, more);
+    return out;
+  }
+}
+
+impl<A: Allocator> String<A> = {
+  let newIn(a) { return String { bytes: RawBuffer.emptyIn(a); count: 0; capacity: 0 }; }
+
+  let push(s, text) {
+    let n = String.len(text);
+
+    if (n > 0 && s.capacity - s.count < n) {
+      let grown = growth(s.capacity, s.count + n, 8);
+      RawBuffer.resize(mut s.bytes, s.capacity, grown);
+      s.capacity = grown;
+    }
+
+    RawBuffer.writeText(mut s.bytes, s.count, text);
+    s.count = s.count + n;
+  }
+
+  // `push`'s growth; `String.push(s, "")` does nothing and is the `unit`
+  // each result holds.
+  let tryPush(s, text) {
+    let n = String.len(text);
+
+    if (n > 0 && s.capacity - s.count < n) {
+      let grown = growth(s.capacity, s.count + n, 8);
+
+      if (!RawBuffer.tryResize(mut s.bytes, s.capacity, grown)) {
+        return Result.Err { error: AllocError { value: String.push(s, "") } };
+      }
+
+      s.capacity = grown;
+    }
+
+    return Result.Ok { value: String.push(s, text) };
+  }
+
+  let fromUtf8(b) { return String.fromUtf8(move b); }
+}
+
+impl<A: Allocator> Show for String<A> = {
+  let show(this, out) {
+    String.push(out, this);
+  }
+}
+
+impl<T> Eq for Handle<T> = {
+  let eq(this, other) { return this.slot == other.slot && this.generation == other.generation; }
+}
+
+// The table primitives are compiler-known: native code lowers each to IR
+// column places and the runtime, the interpreter runs each. They never run.
+impl<T> RawTable<T> = {
+  let read<A>(t, i) { return RawTable.read(t, i); }
+  let write<A>(t, i, row) { return RawTable.write(t, i, move row); }
+  let shift<A>(t, source, target, n) { return RawTable.shift(t, source, target, n); }
+  let resize<A>(t, new) { return RawTable.resize(t, new); }
+  let tryResize<A>(t, new) { return RawTable.tryResize(t, new); }
+  let destroy<A>(t, n) { return RawTable.destroy(t, n); }
+}
+
+impl<T> RawHandles<T> = {
+  let empty() { return RawHandles.empty(); }
+  let push(h, at) { return RawHandles.push(h, at); }
+  let issue(h, at) { return RawHandles.issue(h, at); }
+  let find(h, x) { return RawHandles.find(h, x); }
+  let insertAt(h, at, count) { return RawHandles.insertAt(h, at, count); }
+  let removeAt(h, at, count) { return RawHandles.removeAt(h, at, count); }
+  let permute(h, order, count) { return RawHandles.permute(h, order, count); }
+  let swapRemoveAt(h, at, count) { return RawHandles.swapRemoveAt(h, at, count); }
+  let clear(h, count) { return RawHandles.clear(h, count); }
+}
+
+// A table is Struck over its columns, as `Vec` is over its buffer (02
+// §07.04): every operation moves whole rows through `RawTable`, and keeps the
+// handles in step through `RawHandles`. `Table.row` and `Table.rowMut`
+// build a view at the call, and the call checks each index, so an abort
+// names the caller's line, as the interpreter's does.
+impl<T> Table<T> = {
+  let new() {
+    return Table { columns: RawBuffer.empty(); count: 0; capacity: 0; handles: RawHandles.empty() };
+  }
+}
+
+impl<T, A: Allocator> Table<T, A> = {
+  let newIn(a) {
+    return Table {
+      columns: RawBuffer.emptyIn(a);
+      count: 0;
+      capacity: 0;
+      handles: RawHandles.empty();
+    };
+  }
+
+  let len(t) { return t.count; }
+  let row(t, i) { return Table.row(t, i); }
+  let rowMut(t, i) { return Table.rowMut(t, i); }
+
+  let push(t, row) {
+    Table.reserve(t, 1);
+    let n = t.count;
+    RawTable.write(t, n, move row);
+    RawHandles.push(mut t.handles, n);
+    t.count = n + 1;
+  }
+
+  let pushHandle(t, row) {
+    Table.reserve(t, 1);
+    let n = t.count;
+    RawTable.write(t, n, move row);
+    let h = RawHandles.issue(mut t.handles, n);
+    t.count = n + 1;
+    return h;
+  }
+
+  let get(t, h) {
+    let at = RawHandles.find(t.handles, h);
+
+    if (at < t.count) {
+      return Option.Some { value: Table.row(t, at) };
+    }
+
+    return Option.None;
+  }
+
+  let getMut(t, h) {
+    let at = RawHandles.find(t.handles, h);
+
+    if (at < t.count) {
+      return Option.Some { value: Table.rowMut(t, at) };
+    }
+
+    return Option.None;
+  }
+
+  let removeHandle(t, h) {
+    let at = RawHandles.find(t.handles, h);
+
+    if (at < t.count) {
+      return Option.Some { value: Table.swapRemove(t, at) };
+    }
+
+    return Option.None;
+  }
+
+  // A `try` form reserves first and gives the row back if it can't.
+  let tryPush(t, row) {
+    return match (Table.tryReserve(t, 1)) {
+      Ok ok   => { Result.Ok { value: Table.push(t, move row) } }
+      Err err => { Result.Err { error: AllocError { value: row } } }
+    };
+  }
+
+  let tryPushHandle(t, row) {
+    return match (Table.tryReserve(t, 1)) {
+      Ok ok   => { Result.Ok { value: Table.pushHandle(t, move row) } }
+      Err err => { Result.Err { error: AllocError { value: row } } }
+    };
+  }
+
+  let insert(t, i, row) {
+    Table.reserve(t, 1);
+    let n = t.count;
+    RawTable.shift(t, i, i + 1, n - i);
+    RawTable.write(t, i, move row);
+    RawHandles.insertAt(mut t.handles, i, n);
+    t.count = n + 1;
+  }
+
+  let tryInsert(t, i, row) {
+    return match (Table.tryReserve(t, 1)) {
+      Ok ok   => { Result.Ok { value: Table.insert(t, i, move row) } }
+      Err err => { Result.Err { error: AllocError { value: row } } }
+    };
+  }
+
+  // Room for `n` more: at least double, and at least 4, as `Vec`.
+  let reserve(t, n) {
+    if (n > 0 && t.capacity - t.count < n) {
+      let grown = growth(t.capacity, t.count + n, 4);
+      RawTable.resize(t, grown);
+      t.capacity = grown;
+    }
+  }
+
+  // `Table.reserve(t, 0)` does nothing and is the `unit` each result holds.
+  let tryReserve(t, n) {
+    if (n > 0 && t.capacity - t.count < n) {
+      let grown = growth(t.capacity, t.count + n, 4);
+
+      if (!RawTable.tryResize(t, grown)) {
+        return Result.Err { error: AllocError { value: Table.reserve(t, 0) } };
+      }
+
+      t.capacity = grown;
+    }
+
+    return Result.Ok { value: Table.reserve(t, 0) };
+  }
+
+  let remove(t, i) {
+    let n = t.count;
+    let row = RawTable.read(t, i);
+    RawTable.shift(t, i + 1, i, n - i - 1);
+    RawHandles.removeAt(mut t.handles, i, n);
+    t.count = n - 1;
+    return row;
+  }
+
+  let swapRemove(t, i) {
+    let n = t.count;
+    let row = RawTable.read(t, i);
+
+    if (i < n - 1) {
+      let last = RawTable.read(t, n - 1);
+      RawTable.write(t, i, move last);
+    }
+
+    RawHandles.swapRemoveAt(mut t.handles, i, n);
+    t.count = n - 1;
+    return row;
+  }
+
+  // `Vec.sortBy` over whole rows; the handles follow their rows. A row
+  // already in place is read and written back.
+  let sortBy<K, F>(t, key) {
+    let n = t.count;
+    let mut keys: RawBuffer<K> = RawBuffer.scratch(n);
+
+    for (let mut i: usize = 0; i < n; i = i + 1) {
+      RawBuffer.write(mut keys, i, key(Table.row(t, i)));
+    }
+
+    let mut order = sortedOrder(keys, n);
+    RawHandles.permute(mut t.handles, order, n);
+
+    for (let mut i: usize = 0; i < n; i = i + 1) {
+      let first = RawBuffer.read(order, i);
+      let held = RawTable.read(t, i);
+      let mut target = i;
+
+      for (let mut source = first; source != i; source = RawBuffer.read(order, target)) {
+        let row = RawTable.read(t, source);
+        RawTable.write(t, target, move row);
+        RawBuffer.write(mut order, target, target);
+        target = source;
+      }
+
+      RawBuffer.write(mut order, target, target);
+      RawTable.write(t, target, move held);
+    }
+
+    for (let mut i = n; i > 0; i = i - 1) {
+      let gone = RawBuffer.read(keys, i - 1);
+    }
+
+    RawBuffer.freeScratch(mut keys, n);
+    RawBuffer.freeScratch(mut order, n);
+  }
+
+  // Each row is seen once, in index order; a dropped one is removed at
+  // once, as `remove` does, so its handle goes stale and it is destroyed.
+  let retain<F>(t, keep) {
+    let mut i: usize = 0;
+
+    for (let mut left = t.count; left > 0; left = left - 1) {
+      if (keep(Table.row(t, i))) {
+        i = i + 1;
+      }
+      else {
+        let gone = Table.remove(t, i);
+      }
+    }
+  }
+
+  // The rows move over; `other` is left empty, and dropping it frees its
+  // memory.
+  let extend<B>(t, other) {
+    let mut rest = other;
+    let added = rest.count;
+    Table.reserve(t, added);
+
+    for (let mut k: usize = 0; k < added; k = k + 1) {
+      let n = t.count;
+      RawTable.write(t, n, RawTable.read(mut rest, k));
+      RawHandles.push(mut t.handles, n);
+      t.count = n + 1;
+    }
+
+    rest.count = 0;
+  }
+
+  let tryExtend<B>(t, other) {
+    return match (Table.tryReserve(t, other.count)) {
+      Ok ok   => { Result.Ok { value: Table.extend(t, move other) } }
+      Err err => { Result.Err { error: AllocError { value: other } } }
+    };
+  }
+
+  let extendRows<B>(t, rows) {
+    let mut rest = rows;
+    let added = rest.count;
+    Table.reserve(t, added);
+
+    for (let mut k: usize = 0; k < added; k = k + 1) {
+      let n = t.count;
+      RawTable.write(t, n, RawBuffer.read(rest.items, k));
+      RawHandles.push(mut t.handles, n);
+      t.count = n + 1;
+    }
+
+    rest.count = 0;
+  }
+
+  let tryExtendRows<B>(t, rows) {
+    return match (Table.tryReserve(t, rows.count)) {
+      Ok ok   => { Result.Ok { value: Table.extendRows(t, move rows) } }
+      Err err => { Result.Err { error: AllocError { value: rows } } }
+    };
+  }
+
+  let clear(t) {
+    let n = t.count;
+    RawHandles.clear(mut t.handles, n);
+    t.count = 0;
+    RawTable.destroy(t, n);
+  }
+
+  let rows(t) { return Table.rows(t); }
+  let rowsMut(t) { return Table.rowsMut(t); }
+}
+
+impl<T: Clone> Row<T> = {
+  let toOwned(r) { return Row.toOwned(r); }
+}

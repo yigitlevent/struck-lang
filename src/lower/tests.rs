@@ -1,0 +1,691 @@
+//! Lowering tests: IR goldens from source (`tests/fixtures/ir/source/`),
+//! which must verify and round-trip, and the errors for constructs of
+//! later slices.
+
+use super::*;
+use crate::driver::{check_project, on_large_stack};
+use crate::project::load_project;
+use crate::test_support::TempProject;
+
+/// Checks a one-module project and lowers its `entry`.
+fn lower_source(source: &str, entry: &str) -> Lowered<Program> {
+    lower_project(&TempProject::with_source("lower", source), entry)
+}
+
+/// Checks a project and lowers its `entry`.
+fn lower_project(project: &TempProject, entry: &str) -> Lowered<Program> {
+    let loaded = load_project(project.path()).unwrap();
+    let entry = entry.to_owned();
+    on_large_stack(move || {
+        let checked = check_project(loaded);
+        let errors: Vec<_> = checked
+            .analysis
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == crate::diagnostic::Severity::Error)
+            .collect();
+        assert!(errors.is_empty(), "the program must check: {errors:?}");
+        lower(&checked, &entry)
+    })
+}
+
+fn golden_dir() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ir/source")
+}
+
+/// Each `name.sr`, with the schema in `name.srd` if there is one, lowers
+/// to the IR in `name.ir`, which verifies and round-trips.
+/// `STRUCK_BLESS=1` rewrites the goldens.
+#[test]
+fn accepts_source_programs_that_lower_to_their_ir_goldens() {
+    let bless = std::env::var("STRUCK_BLESS").ok().as_deref() == Some("1");
+    let mut sources: Vec<_> = std::fs::read_dir(golden_dir())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "sr"))
+        .collect();
+    sources.sort();
+    assert!(sources.len() >= 4, "the goldens are missing: {sources:?}");
+    for source in sources {
+        let text = std::fs::read_to_string(&source).unwrap();
+        let program = match std::fs::read_to_string(source.with_extension("srd")) {
+            Ok(schema) => lower_project(&TempProject::with_files("lower", &schema, &text), "main"),
+            Err(_) => lower_source(&text, "main"),
+        }
+        .unwrap_or_else(|error| panic!("{}: {error}", source.display()));
+        if let Err(errors) = crate::ir::verify(&program.module) {
+            panic!(
+                "{}: the lowered IR doesn't verify: {errors:?}",
+                source.display()
+            );
+        }
+        let printed = crate::ir::print_module(&program.module);
+        let reparsed = crate::ir::parse_module(&printed).unwrap();
+        assert_eq!(
+            reparsed,
+            program.module,
+            "{}: the IR must round-trip",
+            source.display()
+        );
+        let golden = source.with_extension("ir");
+        if bless {
+            std::fs::write(&golden, &printed).unwrap();
+            continue;
+        }
+        let expected = std::fs::read_to_string(&golden)
+            .unwrap_or_else(|_| panic!("{} has no golden; bless it", source.display()));
+        assert_eq!(printed, expected, "{}: the IR changed", source.display());
+    }
+}
+
+/// The goldens between them lower every construct listed here.
+#[test]
+fn accepts_goldens_that_cover_every_slice_3_1_construct() {
+    let mut text = String::new();
+    for entry in std::fs::read_dir(golden_dir()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "ir") {
+            text.push_str(&std::fs::read_to_string(path).unwrap());
+        }
+    }
+    for construct in [
+        "checked add",
+        "checked sub",
+        "checked mul",
+        " div ",
+        " rem ",
+        "abort overflow",
+        "abort divide_by_zero",
+        "abort panic",
+        "branch ",
+        "goto ",
+        "call @",
+        "cast int_to_int",
+        "cast int_to_float",
+        "cast float_to_int",
+        "cast float_to_float",
+        "global ",
+        "$_S.",
+        " lt ",
+        " eq ",
+        " not ",
+        " neg ",
+        "const str",
+        "const char",
+        "const f32",
+        "const f64",
+        "_S.main.main.",
+    ] {
+        assert!(text.contains(construct), "no golden lowers `{construct}`");
+    }
+}
+
+/// The goldens between them lower every construct listed here: data,
+/// references, patterns, methods, and drops kept, opened and guarded.
+#[test]
+fn accepts_goldens_that_cover_every_slice_3_2_construct() {
+    let mut text = String::new();
+    for entry in std::fs::read_dir(golden_dir()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "ir") {
+            text.push_str(&std::fs::read_to_string(path).unwrap());
+        }
+    }
+    for construct in [
+        "record %",
+        "variant %",
+        "tuple(",
+        "discriminant ",
+        "switch ",
+        "ref mut ",
+        ".*",
+        "move _",
+        " drop @",
+        "drop _",
+        "_S.main.Point.sum",
+    ] {
+        assert!(text.contains(construct), "no golden lowers `{construct}`");
+    }
+    // A drop of a value moved on one branch only is guarded by a flag; a
+    // drop of a value with a field moved out drops its other fields.
+    assert!(
+        text.contains("drop _5.0"),
+        "drops.ir opens the partly moved pair"
+    );
+}
+
+/// The goldens between them lower every construct listed here:
+/// generic functions, types, methods and destructors once per list of
+/// type arguments.
+#[test]
+fn accepts_goldens_that_cover_every_slice_3_3_construct() {
+    let mut text = String::new();
+    for entry in std::fs::read_dir(golden_dir()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "ir") {
+            text.push_str(&std::fs::read_to_string(path).unwrap());
+        }
+    }
+    for construct in [
+        "instance \"main.id\" [i16]",
+        "instance \"main.id\" [i32]",
+        "instance \"main.Holder.swap\" [i32, bool]",
+        "drop @\"_S.main.Holder.drop<bool>\"",
+        "@\"_S.main.wrap<i32>.keep\"",
+        "vtable 0 = !\"dyn Shape\" for %main.Square",
+        "make_dyn",
+        "call dyn 0(",
+        "fn @_S.main.lambda.",
+        "@\"_S.core.Option.unwrapOr<i32>\"",
+    ] {
+        assert!(text.contains(construct), "no golden lowers `{construct}`");
+    }
+}
+
+/// The goldens between them lower every construct listed here: boxes
+/// (allocate, move out, free, drop), `print` and text equality.
+#[test]
+fn accepts_goldens_that_cover_every_slice_4_1_construct() {
+    let mut text = String::new();
+    for entry in std::fs::read_dir(golden_dir()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "ir") {
+            text.push_str(&std::fs::read_to_string(path).unwrap());
+        }
+    }
+    for construct in [
+        "box %main.Guard",
+        "box i32",
+        "box(",
+        "free ",
+        "@struck_print",
+        "eq copy _22, const str \"PUT\"",
+    ] {
+        assert!(text.contains(construct), "no golden lowers `{construct}`");
+    }
+}
+
+/// The `collections` golden lowers every construct listed here: `Vec`
+/// and `String` over buffers (grown, filled, shifted), index bounds
+/// checks, slice and text views, lengths, and text boundary checks.
+#[test]
+fn accepts_goldens_that_cover_every_slice_4_2_construct() {
+    let text = std::fs::read_to_string(golden_dir().join("collections.ir")).unwrap();
+    for construct in [
+        "collection list",
+        "collection text",
+        "buffer i32",
+        "empty i32",
+        "resize ",
+        "move_slots ",
+        "= slice ",
+        "= str ",
+        "= length ",
+        "abort bounds",
+        "abort boundary",
+    ] {
+        assert!(
+            text.contains(construct),
+            "the golden doesn't lower `{construct}`"
+        );
+    }
+}
+
+/// The `arena` golden lowers arenas, boxes and
+/// buffers in them, and the `try` forms' reserve and `try_resize`.
+#[test]
+fn accepts_goldens_that_cover_every_slice_4_3_construct() {
+    let text = std::fs::read_to_string(golden_dir().join("arena.ir")).unwrap();
+    for construct in [
+        "collection arena",
+        "arena_box i32",
+        "arena_buffer i32",
+        "empty i32 in ",
+        "= reserve i32",
+        "= reserve i32 in ",
+        "try_resize ",
+        "%\"core.AllocError<i32>\"",
+    ] {
+        assert!(
+            text.contains(construct),
+            "the golden doesn't lower `{construct}`"
+        );
+    }
+}
+
+/// A fused chain lowers to one loop with no intermediate allocation: its
+/// function calls no `Vec` operation and resizes no buffer.
+#[test]
+fn accepts_a_fused_chain_that_allocates_nothing() {
+    let program = lower_source(
+        "let pick(v: Slice<i32>): Option<i32> {\
+           return v |> Slice.map((x: i32) => { return x * 2; }) |> Vec.filter((x: i32) => { return x > 2; }) |> Vec.find((x: i32) => { return x > 4; });\
+         }\
+         @effects(alloc) let main(): i32 {\
+           let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1); Vec.push(mut v, 3);\
+           return match (pick(v)) { Some { value: x } => { x } None => { 0 } };\
+         }",
+        "main",
+    )
+    .unwrap();
+    let text = crate::ir::print_module(&program.module);
+    let start = text.find("fn @_S.main.pick(").expect("`pick` is lowered");
+    let body = &text[start..start + text[start..].find("\n}\n").unwrap()];
+    for allocation in ["resize", "Vec.new", "Vec.push", "struck_alloc"] {
+        assert!(
+            !body.contains(allocation),
+            "the fused chain allocates through `{allocation}`: {body}"
+        );
+    }
+}
+
+/// The goldens between them lower every construct listed here.
+#[test]
+fn accepts_goldens_that_cover_every_slice_4_5_construct() {
+    let text = std::fs::read_to_string(golden_dir().join("chains.ir")).unwrap();
+    for construct in [
+        "@struck_char_next(",
+        "@struck_utf8_valid(",
+        "box dyn",
+        "_S.core.drop",
+    ] {
+        assert!(
+            text.contains(construct),
+            "the golden doesn't lower `{construct}`"
+        );
+    }
+}
+
+/// The goldens between them lower every construct listed here.
+#[test]
+fn accepts_goldens_that_cover_every_slice_4_4_construct() {
+    let text = std::fs::read_to_string(golden_dir().join("tables.ir")).unwrap();
+    for construct in [
+        "collection table %main.Point",
+        "collection handles",
+        "collection handle",
+        "table_resize %main.Point ",
+        "= column %main.Point 1, ",
+        "@struck_handles_issue(",
+        "@struck_handles_find(",
+        "%\"core.Row<Point>\"",
+    ] {
+        assert!(
+            text.contains(construct),
+            "the golden doesn't lower `{construct}`"
+        );
+    }
+}
+
+#[test]
+fn rejects_an_entry_function_that_takes_parameters() {
+    let error = lower_source("let main(x: i32): i32 { return x; }", "main").unwrap_err();
+    assert!(error.message.contains("takes parameters"), "{error:?}");
+}
+
+#[test]
+fn rejects_a_missing_entry_function() {
+    let error = lower_source("let start(): i32 { return 1; }", "main").unwrap_err();
+    assert!(error.message.contains("no function `main`"), "{error:?}");
+}
+
+/// A global whose initializer isn't a constant starts zeroed; a function
+/// guarded by a flag stores its value on first use.
+#[test]
+fn accepts_a_global_whose_initializer_runs_on_first_use() {
+    let program = lower_source(
+        "let f(): i32 { return 2; }\nlet G: i32 = f();\nlet main(): i32 { return G; }",
+        "main",
+    )
+    .unwrap();
+    let module = &program.module;
+    let global = module.globals.iter().find(|g| g.symbol == "_S.main.G");
+    assert!(
+        global.is_some_and(|g| g.mutable && g.init.is_none()),
+        "{global:?}"
+    );
+    let flag = module
+        .globals
+        .iter()
+        .find(|g| g.symbol == "_S.main.G.ready");
+    assert!(
+        flag.is_some_and(|g| g.init == Some(Constant::Bool(false))),
+        "{flag:?}"
+    );
+    let symbols: Vec<_> = module.functions.iter().map(|f| f.symbol.as_str()).collect();
+    assert!(symbols.contains(&"_S.main.G.init"), "{symbols:?}");
+    assert!(
+        crate::ir::verify(module).is_ok(),
+        "{:?}",
+        crate::ir::verify(module)
+    );
+}
+
+#[test]
+fn accepts_only_the_functions_the_entry_reaches() {
+    let program = lower_source(
+        "let used(): i32 { return 1; }\nlet unused(): i32 { return 2; }\nlet main(): i32 { return used(); }",
+        "main",
+    )
+    .unwrap();
+    let symbols: Vec<_> = program
+        .module
+        .functions
+        .iter()
+        .map(|function| function.symbol.as_str())
+        .collect();
+    assert_eq!(symbols, ["_S.main.main", "_S.main.used"], "{symbols:?}");
+    assert_eq!(program.entry.as_deref(), Some("_S.main.main"));
+}
+
+#[test]
+fn accepts_two_nested_functions_of_one_name_under_distinct_symbols() {
+    let program = lower_source(
+        "let main(): i32 {\
+           let a = if (true) { let f(): i32 { return 1; } f() } else { 0 };\
+           let b = if (true) { let f(): i32 { return 2; } f() } else { 0 };\
+           return a + b;\
+         }",
+        "main",
+    )
+    .unwrap();
+    let symbols: Vec<_> = program
+        .module
+        .functions
+        .iter()
+        .map(|function| function.symbol.as_str())
+        .collect();
+    assert_eq!(
+        symbols,
+        ["_S.main.main", "_S.main.main.f", "_S.main.main.f.1"],
+        "{symbols:?}"
+    );
+}
+
+/// One call of each operation the compiler implements itself, as statements
+/// of a `main` that has `v` and `w` (`Vec<i64>`, two elements and one), `b`
+/// (`Vec<u8>`) and `t` (`Table<Item>`, one row).
+const PLACEHOLDER_SAMPLES: &[(&str, &str, &str)] = &[
+    ("Vec", "drain", "let m = Vec.drain(mut v) |> Sequence.count();"),
+    ("Vec", "sum", "let m = Vec.sum(move v);"),
+    ("Array", "filled", "let a: Array<i64, 3> = Array.filled(2);"),
+    ("Array", "len", "let a: Array<i64, 3> = Array.filled(2); let m = Array.len(a);"),
+    ("Slice", "len", "let m = Slice.len(v);"),
+    ("Slice", "splitAt", "let (lo, hi) = Slice.splitAt(v, 1);"),
+    ("Slice", "splitAtMut", "let (lo, hi) = Slice.splitAtMut(mut v, 1);"),
+    ("Slice", "zipMut", "for (let (x, y) in Slice.zipMut(mut v, w)) { x = x + y; }"),
+    ("Slice", "sequence", "let m = Slice.sequence(v) |> Sequence.count();"),
+    ("Slice", "sequenceMut", "for (let x in Slice.sequenceMut(mut v)) { x = x + 1; }"),
+    ("Slice", "chunks", "for (let c in Slice.chunks(v, 2)) { let m = c[0]; }"),
+    ("Slice", "chunksMut", "for (let c in Slice.chunksMut(mut v, 2)) { c[0] = 0; }"),
+    ("Slice", "sum", "let m = Slice.sum(v);"),
+    ("String", "len", "let m = String.len(\"abc\");"),
+    ("String", "fromUtf8Lossy", "let m = String.fromUtf8Lossy(b);"),
+    ("String", "bytes", "let m = String.bytes(\"ab\") |> Sequence.count();"),
+    ("String", "chars", "let m = String.chars(\"ab\") |> Sequence.count();"),
+    ("String", "fromUtf8", "let m = String.fromUtf8(move b);"),
+    ("Table", "row", "let m = Table.row(t, 0).n;"),
+    ("Table", "rowMut", "let m = Table.rowMut(mut t, 0);"),
+    ("Table", "rows", "let m = Table.rows(t) |> Sequence.count();"),
+    ("Table", "rowsMut", "let m = Table.rowsMut(mut t) |> Sequence.count();"),
+    ("Row", "toOwned", "let m: Item = Row.toOwned(Table.row(t, 0));"),
+    ("Sequence", "map", "let m = Vec.drain(mut v) |> Sequence.map((x: i64) => { return x + 1; }) |> Sequence.sum();"),
+    ("Sequence", "filter", "let m = Vec.drain(mut v) |> Sequence.filter((x: i64) => { return x > 1; }) |> Sequence.count();"),
+    ("Sequence", "zip", "let m = Vec.drain(mut v) |> Sequence.zip(Vec.drain(mut w)) |> Sequence.count();"),
+    ("Sequence", "enumerate", "let m = Vec.drain(mut v) |> Sequence.enumerate() |> Sequence.count();"),
+    ("Sequence", "fold", "let m = Vec.drain(mut v) |> Sequence.fold(0i64, (a: i64, x: i64) => { return a + x; });"),
+    ("Sequence", "find", "let m = Vec.drain(mut v) |> Sequence.find((x: i64) => { return x > 1; });"),
+    ("Sequence", "any", "let m = Vec.drain(mut v) |> Sequence.any((x: i64) => { return x > 1; });"),
+    ("Sequence", "all", "let m = Vec.drain(mut v) |> Sequence.all((x: i64) => { return x > 1; });"),
+    ("Sequence", "count", "let m = Vec.drain(mut v) |> Sequence.count();"),
+    ("Sequence", "collect", "let m: Vec<i64> = Vec.drain(mut v) |> Sequence.collect();"),
+    ("Sequence", "sum", "let m = Vec.drain(mut v) |> Sequence.sum();"),
+];
+
+/// The types whose placeholder bodies only the prelude's own bodies call:
+/// the memory under the collections, the shared types and threads. The
+/// samples reach them through `Vec`, `String`, `Table`, `Rc`, `Cell` and
+/// `Thread`.
+const INTERNAL_TYPES: [&str; 6] = [
+    "RawBuffer",
+    "RawTable",
+    "RawHandles",
+    "RawShared",
+    "RawCell",
+    "RawThread",
+];
+
+// A prelude body that only calls itself stands for an
+// operation the compiler implements. Each one a program can call has a
+// sample here, so a new placeholder can't be added without a native form.
+#[test]
+fn accepts_a_sample_for_every_placeholder_body_of_the_prelude() {
+    let placeholders: Vec<(String, String)> =
+        crate::project::prelude_methods(crate::project::PRELUDE_CODE_PATH)
+            .into_iter()
+            .filter(|(ty, method)| {
+                !INTERNAL_TYPES.contains(&ty.as_str())
+                    && crate::project::is_placeholder_body(method)
+            })
+            .map(|(ty, method)| (ty, method.name))
+            .collect();
+    assert!(placeholders.len() > 20, "found {placeholders:?}");
+    let has = |ty: &str, name: &str| PLACEHOLDER_SAMPLES.iter().any(|s| s.0 == ty && s.1 == name);
+    let missing: Vec<_> = placeholders
+        .iter()
+        .filter(|(ty, name)| !has(ty, name))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "a placeholder has no sample {missing:?}"
+    );
+    let stale: Vec<_> = PLACEHOLDER_SAMPLES
+        .iter()
+        .filter(|sample| {
+            !placeholders
+                .iter()
+                .any(|(ty, name)| ty == sample.0 && name == sample.1)
+        })
+        .map(|sample| format!("{}.{}", sample.0, sample.1))
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "a sample's body is no placeholder now {stale:?}"
+    );
+}
+
+#[test]
+fn accepts_every_placeholder_sample_lowered() {
+    let failed: Vec<String> = PLACEHOLDER_SAMPLES
+        .iter()
+        .filter_map(|(ty, name, sample)| {
+            let project = TempProject::with_files(
+                "placeholder",
+                "type Item = { n: i64; } impl Clone for Item = { let clone(this): Self; }",
+                &format!(
+                    "impl Clone for Item = {{ let clone(this) {{ return Item {{ n: this.n; }}; }} }}\
+                     @effects(alloc) let main(): i64 {{\
+                       let mut v: Vec<i64> = Vec.new(); Vec.push(mut v, 1); Vec.push(mut v, 2);\
+                       let mut w: Vec<i64> = Vec.new(); Vec.push(mut w, 3);\
+                       let mut b: Vec<u8> = Vec.new(); Vec.push(mut b, 65);\
+                       let mut t: Table<Item> = Table.new(); Table.push(mut t, Item {{ n: 1; }});\
+                       {sample}\
+                       return 0;\
+                     }}"
+                ),
+            );
+            lower_project(&project, "main")
+                .err()
+                .map(|error| format!("{ty}.{name}: {error}"))
+        })
+        .collect();
+    assert!(failed.is_empty(), "each sample lowers {failed:#?}");
+}
+
+// 04 §11.02 "Two move analyses": the ownership pass and drop elaboration
+// agree on every named local both drop.
+
+fn drop_differences(schema: &str, source: &str) -> Vec<crosscheck::Disagreement> {
+    let project = TempProject::with_files("crosscheck", schema, source);
+    crosscheck::project_drop_disagreements(project.path()).expect("the program checks and lowers")
+}
+
+const GUARD: &str = "type Guard = { id: i32; } impl Guard = { let drop(mut this): unit; } type Pair = { a: Guard; b: Guard; }";
+const GUARD_DROP: &str =
+    "impl Guard = { let drop(this) { } } let take(move g: Guard): i32 { return g.id; }";
+
+#[test]
+fn accepts_move_analyses_that_agree_on_whole_moved_and_partly_moved_locals() {
+    let differences = drop_differences(
+        GUARD,
+        &format!(
+            "{GUARD_DROP} let main(): i32 {{ \
+                 let kept = Guard {{ id: 1; }}; \
+                 let given = Guard {{ id: 2; }}; \
+                 let sometimes = Guard {{ id: 3; }}; \
+                 let pair = Pair {{ a: Guard {{ id: 4; }}; b: Guard {{ id: 5; }}; }}; \
+                 let mut total = take(move given) + take(move pair.a); \
+                 if (total > 100) {{ total = total + take(move sometimes); }} \
+                 return total + kept.id; \
+             }}"
+        ),
+    );
+    assert!(differences.is_empty(), "{differences:#?}");
+}
+
+// A partial application that holds an owned value is called once: its
+// call moves it for both passes (03 §09.01). The comparison found that the
+// ownership pass didn't record this move.
+#[test]
+fn accepts_move_analyses_that_agree_on_a_closure_its_call_consumes() {
+    let differences = drop_differences(
+        GUARD,
+        &format!(
+            "{GUARD_DROP} let keep(move g: Guard, n: i32): i32 {{ return g.id + n; }} \
+             let main(): i32 {{ let held = keep(Guard {{ id: 3; }}, $); return held(4); }}"
+        ),
+    );
+    assert!(differences.is_empty(), "{differences:#?}");
+}
+
+#[test]
+fn accepts_move_analyses_that_agree_on_every_valid_fixture() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let mut sources = Vec::new();
+    let mut folders = vec![root.join("conformance"), root.join("benchmarks")];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path.ends_with("src/main.sr") && !path.to_string_lossy().contains("/invalid/")
+            {
+                sources.push(path);
+            }
+        }
+    }
+    sources.sort();
+    let mut compared = 0;
+    for source in sources {
+        let project = source.parent().unwrap().parent().unwrap();
+        let Some(differences) = crosscheck::project_drop_disagreements(project) else {
+            continue;
+        };
+        compared += 1;
+        assert!(
+            differences.is_empty(),
+            "{}: {differences:#?}",
+            source.display()
+        );
+    }
+    assert!(compared > 20, "only {compared} fixtures were compared");
+}
+
+// An operation named as a value is one function per type argument list,
+// reused by every value of that list (04 §11.02).
+#[test]
+fn accepts_one_function_per_instance_of_an_operation_value() {
+    let project = TempProject::with_files(
+        "lower",
+        "type Pair<T> = { first: T; } impl<T> Pair<T> = { let pick<U>(this, move u: U): U; }",
+        "impl<T> Pair<T> = { let pick<U>(this, move u: U): U { return u; } }\
+         let main(): i32 {\
+           let p = Pair { first: 0; };\
+           let f = Pair.pick::<i32>; let g = Pair.pick::<i32>; let h = Pair.pick::<bool>;\
+           let flag = h(p, true);\
+           return f(p, 1) + g(p, 2);\
+         }",
+    );
+    let program = lower_project(&project, "main").unwrap();
+    let picks: Vec<_> = program
+        .module
+        .functions
+        .iter()
+        .map(|function| function.symbol.as_str())
+        .filter(|symbol| symbol.contains("pick"))
+        .collect();
+    assert_eq!(picks.len(), 2, "{picks:?}");
+}
+
+// An operation the compiler expands where it is called has no function
+// to name (04 §11.02).
+#[test]
+fn rejects_a_compiler_expanded_operation_as_a_value() {
+    let error = lower_source(
+        "let count<F: Fn(str) -> usize>(move f: F, s: str): usize { return f(s); }\
+         let main(): i32 { let n = count(String.len, \"ab\"); return 0; }",
+        "main",
+    )
+    .unwrap_err();
+    assert!(
+        error.message.contains("`String.len` as a value"),
+        "{error:?}"
+    );
+}
+
+// A table of a union is one table header per variant, in declaration
+// order: 24 bytes each on a 64-bit target, as `layout.inspect` reports
+// (02 §07.01), and the module verifies.
+#[test]
+fn accepts_the_header_of_a_table_of_a_union() {
+    let program = lower_project(
+        &TempProject::with_files(
+            "lower",
+            "table Shape | Circle { radius: i32; } | Rect { width: i32; height: i32; } | Dot;",
+            "@effects(alloc) let main(): usize { let t: Table<Shape> = Table.new(); return Table.len(t); }",
+        ),
+        "main",
+    )
+    .unwrap();
+    crate::ir::verify(&program.module).unwrap();
+    let (index, header) = program
+        .module
+        .types
+        .iter()
+        .enumerate()
+        .find(|(_, ty)| ty.name == "core.Table<Shape, Global>")
+        .expect("the table's header type");
+    let crate::ir::TypeDefKind::Record(fields) = &header.kind else {
+        panic!("a record of sub-tables {header:?}");
+    };
+    let names: Vec<&str> = fields.iter().map(|field| field.name.as_str()).collect();
+    assert_eq!(names, ["Circle", "Rect", "Dot"], "{names:?}");
+    let layout = crate::ir::layout::layout(&program.module, &IrType::Named(index as u32)).unwrap();
+    assert_eq!((layout.size, layout.align), (72, 8), "{layout:?}");
+}
+
+#[test]
+fn accepts_a_build_that_emits_nothing_from_tests() {
+    let project = TempProject::new("lower-tests-tree");
+    project.write("src/main.sr", "let main(): i32 {\n    return 0;\n}\n");
+    project.write(
+        "tests/main.tests.sr",
+        "let helper(): i32 {\n    return main() + 1;\n}\n\ntest \"main\" {\n    let x = helper();\n}\n",
+    );
+    let program = lower_project(&project, "main").unwrap();
+    let text = crate::ir::print_module(&program.module);
+    assert!(
+        !text.contains("test") && !text.contains("helper"),
+        "nothing from `tests/` reaches the IR {text}"
+    );
+}

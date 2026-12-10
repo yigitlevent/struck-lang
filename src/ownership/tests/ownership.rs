@@ -1,0 +1,516 @@
+use super::*;
+
+#[test]
+fn rejects_use_after_move_but_allows_copying_scalar_values() {
+    let diagnostics = check_source(
+        "type Bin = { value: i32; }",
+        "let consume(move value: Bin) { }\
+     let main(move value: Bin, scalar: i32): i32 {\
+         consume(move value);\
+         consume(move value);\
+         let scalarCopy = scalar;\
+         return scalar + scalarCopy;\
+     }",
+    );
+    assert_eq!(
+        diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == "O0001")
+            .count(),
+        1,
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn rejects_reinitializing_a_moved_mutable_value() {
+    let diagnostics = check_source(
+        "type Bin = { value: i32; }",
+        "let consume(move value: Bin) { }\
+     let main(move value: Bin) {\
+         let mut owned: Bin = value;\
+         consume(move owned);\
+         owned = Bin { value: 2; };\
+         consume(move owned);\
+     }",
+    );
+    assert!(
+        !diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "O0001"),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn rejects_tracking_partial_moves_of_record_fields() {
+    let diagnostics = check_source(
+        "type Bin = { value: i32; }\
+    type Pair = { left: Bin; right: Bin; }",
+        "let consumeBox(move value: Bin) { }\
+     let consumePair(move value: Pair) { }\
+     let main(move value: Pair) {\
+         consumeBox(move value.left);\
+         consumeBox(move value.right);\
+         consumePair(move value);\
+     }",
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "O0001"),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn rejects_conservatively_merges_moves_across_conditional_branches() {
+    let diagnostics = check_source(
+        "type Bin = { value: i32; }",
+        "let consume(move value: Bin) { }\
+     let main(flag: bool, move value: Bin) {\
+         if (flag) { consume(move value); }\
+         consume(move value);\
+     }",
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "O0001"),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn rejects_record_construction_consumes_field_values() {
+    let diagnostics = check_source(
+        "type Bin = { value: i32; }\
+     type Pair = { left: Bin; right: Bin; }",
+        "let useRef(value: Bin) { }\
+     let main(move left: Bin, move right: Bin) {\
+         let pair = Pair { left: left; right: right };\
+         useRef(left);\
+     }",
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "O0004"),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn accepts_moving_a_consuming_receiver_into_helpers() {
+    let allowed = check_source(
+        "type Bin = { value: i32; }\
+     impl Bin = { let eat(move this: Self): unit; }",
+        "let take(move value: Bin) { }\
+     impl Bin = { let eat(move this: Self) { take(move this); } }\
+     let main() { let b: Bin = Bin { value: 1 }; b.eat(); }",
+    );
+    assert!(allowed.is_empty(), "{:?}", allowed);
+}
+
+#[test]
+fn rejects_consuming_method_calls_move_the_receiver_at_the_call_site() {
+    let diagnostics = check_source(
+        "type Bin = { value: i32; }\
+     impl Bin = { let eat(move this: Self): unit; let look(move this: Self): unit; }",
+        "let peek(move value: Bin) { }\
+     impl Bin = {\
+         let eat(move this: Self) { }\
+         let look(move this: Self) { peek(move this); }\
+     }\
+     let main() {\
+         let mut b: Bin = Bin { value: 1 };\
+         b.eat();\
+         b.look();\
+         b.eat();\
+     }",
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "O0001"),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn accepts_transferring_destruction_obligation_when_value_moves() {
+    let project = temp_project(
+        "type Bin = { value: i32; }\
+     impl Bin = { let drop(mut this): unit; }",
+        "impl Bin = { let drop(mut this) { } }\
+     let consume(move value: Bin) { }\
+     let main(move value: Bin) {\
+         let b: Bin = value;\
+         consume(move b);\
+     }",
+    );
+    let output = project.output();
+    assert!(
+        !output.safety_facts.iter().any(|fact| fact.operation
+            == crate::safety::SafetyOperation::Destroy
+            && fact.place.as_ref().is_some_and(|place| matches!(
+                &place.root,
+                crate::safety::PlaceRoot::Local { name, .. } if name == "b"
+            ))),
+        "moved value `b` must not be destroyed again: {:?}",
+        output
+            .safety_facts
+            .iter()
+            .filter(|fact| fact.operation == crate::safety::SafetyOperation::Destroy)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn accepts_skipping_moved_fields_when_destroying_partially_moved_records() {
+    let project = temp_project(
+        "type Bin = { value: i32; }\
+     type Pair = { left: Bin; right: Bin; }\
+     impl Bin = { let drop(mut this): unit; }",
+        "impl Bin = { let drop(mut this) { } }\
+     let useBox(move value: Bin) { }\
+     let main() {\
+         let pair: Pair = Pair { left: Bin { value: 1 }; right: Bin { value: 2 }; };\
+         useBox(move pair.left);\
+     }",
+    );
+    let output = project.output();
+    let is_field = |fact: &crate::safety::SafetyFact, name: &str| {
+        fact.operation == crate::safety::SafetyOperation::Destroy
+            && fact.place.as_ref().is_some_and(|place| {
+                matches!(&place.root,
+                crate::safety::PlaceRoot::Local { name: root, .. }
+                if root == "pair")
+                    && matches!(
+                        &place.projections[..],
+                        [crate::safety::PlaceProjection::Field {
+                            name: field
+                        }] if field == name
+                    )
+            })
+    };
+    assert!(
+        output.safety_facts.iter().any(|fact| {
+            fact.operation == crate::safety::SafetyOperation::Destroy
+                && fact.place.as_ref().is_some_and(|place| {
+                    matches!(&place.root,
+                    crate::safety::PlaceRoot::Local { name, .. } if name == "pair")
+                        && place.projections.is_empty()
+                })
+                && fact.state == crate::safety::OwnershipState::PartiallyMoved
+        }),
+        "root of `pair` must be recorded as partially moved: {:?}",
+        output
+            .safety_facts
+            .iter()
+            .filter(|fact| fact.operation == crate::safety::SafetyOperation::Destroy)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        output
+            .safety_facts
+            .iter()
+            .any(|fact| is_field(fact, "right")),
+        "unmoved field `pair.right` must still be destroyed: {:?}",
+        output
+            .safety_facts
+            .iter()
+            .filter(|fact| fact.operation == crate::safety::SafetyOperation::Destroy)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        !output
+            .safety_facts
+            .iter()
+            .any(|fact| is_field(fact, "left")),
+        "moved field `pair.left` must not be destroyed twice: {:?}",
+        output
+            .safety_facts
+            .iter()
+            .filter(|fact| fact.operation == crate::safety::SafetyOperation::Destroy)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn accepts_bare_this_defaulting_to_shared_receiver() {
+    let project = check_source(
+        "type Bin = { value: i32; }\
+     impl Bin = { let read(this) : i32; }",
+        "impl Bin = { let read(this): i32 { return this.value; } }\
+     let main(move b: Bin): i32 { return b.read(); }",
+    );
+    assert!(project.is_empty(), "{:?}", project);
+}
+
+// A move in a loop body is a use-after-move on the next
+// iteration.
+#[test]
+fn rejects_moves_repeated_by_while_loops() {
+    let diagnostics = check_source(
+        "type Bin = { value: i32; }",
+        "let consume(move value: Bin) { }\
+     let main(move value: Bin, count: i32) {\
+         let mut index = 0;\
+         while (index < count) { consume(move value); index = index + 1; }\
+     }",
+    );
+    assert_eq!(count_code(&diagnostics, "O0001"), 1, "{diagnostics:?}");
+    let diagnostic = diagnostics.iter().find(|d| d.code == "O0001").unwrap();
+    assert_eq!(diagnostic.related.len(), 1, "{diagnostic:?}");
+}
+
+#[test]
+fn rejects_moves_repeated_by_c_style_for_loops() {
+    let diagnostics = check_source(
+        "type Bin = { value: i32; }",
+        "let consume(move value: Bin) { }\
+     let main(move value: Bin) {\
+         for (let mut index = 0; index < 3; index = index + 1) { consume(move value); }\
+     }",
+    );
+    assert_eq!(count_code(&diagnostics, "O0001"), 1, "{diagnostics:?}");
+}
+
+#[test]
+fn accepts_loops_that_reinitialize_a_moved_value() {
+    let diagnostics = check_source(
+        "type Bin = { value: i32; }",
+ "let consume(move value: Bin) { }\
+     let main(move value: Bin, count: i32) {\
+         let mut owned: Bin = value;\
+         let mut index = 0;\
+         while (index < count) { consume(move owned); owned = Bin { value: index; }; index = index + 1; }\
+     }",
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn rejects_loop_moves_once_for_nested_loops() {
+    let diagnostics = check_source(
+        "type Bin = { value: i32; }",
+        "let consume(move value: Bin) { }\
+     let main(move value: Bin, count: i32) {\
+         let mut outer = 0;\
+         while (outer < count) {\
+             let mut inner = 0;\
+             while (inner < count) { consume(move value); inner = inner + 1; }\
+             outer = outer + 1;\
+         }\
+     }",
+    );
+    assert_eq!(count_code(&diagnostics, "O0001"), 1, "{diagnostics:?}");
+}
+
+// A type parameter is `Copy` only through its bound.
+#[test]
+fn rejects_using_a_moved_value_of_a_type_parameter() {
+    let diagnostics = check_source(
+        "",
+        "let keep<T>(move value: T): T { return value; }\
+         let twice<T>(move value: T): T { let first = keep(move value); return keep(move value); }",
+    );
+    let codes: Vec<&str> = diagnostics.iter().map(|d| d.code.as_str()).collect();
+    assert_eq!(codes, ["O0001"], "{diagnostics:?}");
+}
+
+#[test]
+fn accepts_comparing_user_values_without_moving_them() {
+    let codes = operator_codes(
+        "let main(move v: Version, move w: Version, move rows: Rows): f32 {\
+            let same = v == w;\
+            let older = v < w;\
+            let again = v != w && w >= v;\
+            let first: View<Vec2> = rows[0];\
+            let x = rows[0].x;\
+            return first.x + x;\
+         }",
+    );
+    assert!(codes.is_empty(), "{codes:?}");
+}
+
+#[test]
+fn rejects_moving_a_value_out_of_an_index() {
+    assert_eq!(
+        operator_codes("let main(move rows: Rows): Vec2 { let taken = rows[0]; return taken; }"),
+        ["O0010"]
+    );
+}
+
+// 03 §09.04: the stage input is evaluated before the call's other arguments,
+// so `b |> f(b.value, $)` moves `b` before reading `b.value`.
+#[test]
+fn rejects_reading_a_stage_input_after_the_stage_moved_it() {
+    let diagnostics = checked(
+        "let f(n: i32, move b: Bin): i32 { return n; }\
+         let main() { let b = Bin { value: 1; }; let n = b |> f(b.value, $); }",
+    );
+    assert_eq!(count_code(&diagnostics, "O0001"), 1, "{diagnostics:?}");
+}
+
+// An index in an assignment target is evaluated: a move in it counts (02 §07.03).
+#[test]
+fn rejects_using_a_value_moved_in_an_assignment_index() {
+    let diagnostics = check_source(
+        "",
+        "let take(move v: Vec<usize>): usize { return 0; } \
+         @effects(alloc) let main(): usize { let mut v: Vec<usize> = Vec.new(); \
+         Vec.push(mut v, 1); let w: Vec<usize> = Vec.new(); \
+         v[take(move w)] = 2; return take(move w); }",
+    );
+    assert_eq!(count_code(&diagnostics, "O0001"), 1, "{diagnostics:?}");
+}
+
+// Every index in a place is evaluated, not only the outermost one.
+#[test]
+fn rejects_using_a_value_moved_in_a_nested_index() {
+    let types = "type P = { x: i32; }";
+    for text in [
+        "let n = v[take(move w)].x;",
+        "let r: View<i32> = v[take(move w)].x;",
+        "v[take(move w)].x = 2;",
+        "v[take(move w)].x += 2;",
+    ] {
+        let diagnostics = TempProject::with_files(
+            "nested-index-move",
+            types,
+            &format!(
+                "let take(move v: Vec<usize>): usize {{ return 0; }} \
+                 @effects(alloc) let main(): usize {{ let mut v: Vec<P> = Vec.new(); \
+                 Vec.push(mut v, P {{ x: 1; }}); let w: Vec<usize> = Vec.new(); \
+                 {text} return take(move w); }}"
+            ),
+        )
+        .diagnostics();
+        assert_eq!(
+            count_code(&diagnostics, "O0001"),
+            1,
+            "{text} {diagnostics:?}"
+        );
+    }
+}
+
+// A tuple moves what it is built from.
+#[test]
+fn rejects_using_a_value_moved_into_a_tuple() {
+    let diagnostics = check_source(
+        "type P = { x: i32; }",
+        "let main(): i32 { let p = P { x: 1; }; let t = (p, 2); let q = p; return 0; }",
+    );
+    assert_eq!(count_code(&diagnostics, "O0001"), 1, "{diagnostics:?}");
+}
+
+// 04 §11.01 "What an error switches off": an error switches the later
+// passes off for the function it is in, not for the file.
+
+#[test]
+fn rejects_a_move_error_in_a_function_beside_one_with_a_type_error() {
+    let diagnostics = check_source(
+        "type Bin = { value: i32; }",
+        "let consume(move value: Bin) { }\
+         let wrong(): i32 { return true; }\
+         let main(move value: Bin): i32 { consume(move value); consume(move value); return 0; }",
+    );
+    assert_eq!(count_code(&diagnostics, "T0002"), 1, "{diagnostics:?}");
+    assert_eq!(count_code(&diagnostics, "O0001"), 1, "{diagnostics:?}");
+}
+
+#[test]
+fn accepts_no_move_error_in_the_function_that_has_the_type_error() {
+    let diagnostics = check_source(
+        "type Bin = { value: i32; }",
+        "let consume(move value: Bin) { }\
+         let main(move value: Bin): i32 { consume(move value); consume(move value); return true; }",
+    );
+    assert_eq!(count_code(&diagnostics, "T0002"), 1, "{diagnostics:?}");
+    assert_eq!(count_code(&diagnostics, "O0001"), 0, "{diagnostics:?}");
+}
+
+#[test]
+fn accepts_no_move_error_in_a_caller_of_a_function_with_a_broken_signature() {
+    let project = temp_project(
+        "type Bin = { value: i32; }",
+        "let consume(value: Missing): Bin { return Bin { value: 1 }; }\
+         let main(move value: Bin): i32 { let made = consume(value); consume(value); return 0; }\
+         let other(move value: Bin): i32 { let kept = value; let again = value; return 0; }",
+    );
+    // The resolver reports `Missing`, so this is the whole pipeline.
+    let mut resolved = resolve_project(&load_project(project.path()).unwrap());
+    let diagnostics = analyze(&mut resolved).diagnostics;
+    assert_eq!(count_code(&diagnostics, "R0007"), 1, "{diagnostics:?}");
+    // `main` calls what the checker couldn't type; `other` doesn't.
+    assert_eq!(count_code(&diagnostics, "O0001"), 1, "{diagnostics:?}");
+}
+
+#[test]
+fn accepts_no_later_pass_in_a_file_with_an_error_outside_every_function() {
+    let diagnostics = check_source(
+        "type Bin = { value: i32; }",
+        "let limit: i32 = true;\
+         let consume(move value: Bin) { }\
+         let main(move value: Bin): i32 { consume(move value); consume(move value); return 0; }",
+    );
+    assert_eq!(count_code(&diagnostics, "O0001"), 0, "{diagnostics:?}");
+}
+
+// `Option<T>` and `Result<T, E>` are `Copy` when their payloads are
+// (02 §06.01).
+#[test]
+fn accepts_an_option_of_a_copy_payload_used_twice() {
+    let diagnostics = check_source(
+        "",
+        "let main(): i64 {\
+           let o: Option<i64> = Option.Some { value: 4 };\
+           let p = o;\
+           let q = o;\
+           return match (p) { Some { value: v } => { v } None => { 0 } };\
+         }",
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn accepts_a_result_of_copy_payloads_used_twice() {
+    let diagnostics = check_source(
+        "",
+        "let main(): i64 {\
+           let r: Result<i64, bool> = Result.Ok { value: 4 };\
+           let p = r;\
+           let q = r;\
+           return match (q) { Ok { value: v } => { v } Err { error: e } => { 0 } };\
+         }",
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn rejects_use_after_move_of_an_option_of_string() {
+    let diagnostics = check_source(
+        "",
+        "@effects(alloc) let main(): usize {\
+           let o: Option<String> = Option.Some { value: String.from(\"a\") };\
+           let p = o;\
+           let q = o;\
+           return 0;\
+         }",
+    );
+    assert_eq!(count_code(&diagnostics, "O0001"), 1, "{diagnostics:?}");
+}
+
+#[test]
+fn accepts_array_filled_with_option_none() {
+    let diagnostics = check_source(
+        "",
+        "let main(): usize {\
+           let slots: Array<Option<i64>, 26> = Array.filled(Option.None);\
+           return 26;\
+         }",
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}

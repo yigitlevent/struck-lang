@@ -1,0 +1,319 @@
+use super::{format, FormatError};
+use crate::source::SourceFile;
+use crate::test_support::Rng;
+use std::path::{Path, PathBuf};
+
+fn formatted(path: &str, text: &str) -> Result<String, FormatError> {
+    let source = SourceFile::new(path, text).expect("a small file");
+    format(&source)
+}
+
+fn sources(root: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    let mut entries: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            sources(&path, out);
+        } else if matches!(
+            path.extension().and_then(|ext| ext.to_str()),
+            Some("sr" | "srd")
+        ) {
+            out.push(path);
+        }
+    }
+}
+
+fn corpus() -> Vec<PathBuf> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut out = Vec::new();
+    for folder in ["tests/fixtures", "examples", "src"] {
+        sources(&root.join(folder), &mut out);
+    }
+    out
+}
+
+/// 06 §15.15: the output parses to the same tree, keeps every
+/// comment, and formatting it again changes nothing.
+#[test]
+fn accepts_every_file_that_parses_with_the_three_guarantees() {
+    let mut failures = Vec::new();
+    let mut formatted_files = 0;
+    for path in corpus() {
+        let text = std::fs::read_to_string(&path).expect("readable source");
+        let name = path.display().to_string();
+        match formatted(&name, &text) {
+            Ok(first) => {
+                formatted_files += 1;
+                match formatted(&name, &first) {
+                    Ok(second) if second == first => {}
+                    Ok(second) => failures.push(format!(
+                        "{name}: not idempotent\n--- first\n{first}\n--- second\n{second}"
+                    )),
+                    Err(error) => failures.push(format!("{name}: second pass {error:?}")),
+                }
+            }
+            Err(FormatError::Syntax(_)) => {}
+            Err(FormatError::Mismatch(message)) => failures.push(format!("{name}: {message}")),
+        }
+    }
+    assert!(
+        formatted_files > 100,
+        "too few files formatted {formatted_files:?}"
+    );
+    assert!(
+        failures.is_empty(),
+        "{} of {formatted_files} files fail:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+fn expect_formatted(input: &str, want: &str) {
+    let got = formatted("src/main.sr", input);
+    assert!(got.as_deref() == Ok(want), "want\n{want}\ngot\n{got:#?}");
+    let again = formatted("src/main.sr", want);
+    assert!(again.as_deref() == Ok(want), "not idempotent {again:#?}");
+}
+
+#[test]
+fn accepts_a_comment_after_code_on_its_line() {
+    expect_formatted(
+        "let main(): i32 {\n    let a = 1;   // one\n    return a; // two\n}\n",
+        "let main(): i32 {\n  let a = 1; // one\n  return a; // two\n}\n",
+    );
+}
+
+#[test]
+fn accepts_a_comment_at_the_end_of_a_block() {
+    expect_formatted(
+        "let main(): i32 {\n    return 0;\n    // done\n}\n",
+        "let main(): i32 {\n  return 0;\n  // done\n}\n",
+    );
+}
+
+#[test]
+fn accepts_a_comment_between_two_arguments() {
+    let input = "let f(a: i32, b: i32): i32 { return a; }\n\nlet main(): i32 {\n    return f(1, // first\n        2);\n}\n";
+    let got = formatted("src/main.sr", input).expect("formats");
+    assert!(got.contains("// first\n"), "comment kept on its line {got}");
+    let again = formatted("src/main.sr", &got);
+    assert!(
+        again.as_deref() == Ok(got.as_str()),
+        "idempotent {again:#?}"
+    );
+}
+
+#[test]
+fn accepts_comments_in_a_match_and_a_record() {
+    let input = "let main(): i32 {\n    let p = P { x: 1; // x\n        y: 2 };\n    return match (p.x == 1) {\n        // yes\n        true => { 0 } // zero\n        false => { 1 }\n    };\n}\n";
+    let got = formatted("src/main.sr", input).expect("formats");
+    let again = formatted("src/main.sr", &got);
+    assert!(
+        again.as_deref() == Ok(got.as_str()),
+        "idempotent {got}\n{again:#?}"
+    );
+}
+
+#[test]
+fn accepts_written_parentheses_kept() {
+    expect_formatted(
+        "let main(): bool {\n    return (true || false) && (true);\n}\n",
+        "let main(): bool { return (true || false) && (true); }\n",
+    );
+}
+
+#[test]
+fn accepts_a_union_with_one_variant_per_line() {
+    let got = formatted(
+        "types/main.srd",
+        "type E = | A { x: i32; y: i32; } | B;\ntype R = { a: i32; }\n",
+    );
+    let want = "type E =\n  | A { x: i32; y: i32 }\n  | B;\n\ntype R = {\n  a: i32;\n}\n";
+    assert!(got.as_deref() == Ok(want), "want\n{want}\ngot\n{got:#?}");
+}
+
+#[test]
+fn accepts_else_on_its_own_line() {
+    expect_formatted(
+        "let main(): i32 {\n    if (true) { return 1; } else { return 2; }\n}\n",
+        "let main(): i32 {\n  if (true) {\n    return 1;\n  }\n  else {\n    return 2;\n  }\n}\n",
+    );
+}
+
+#[test]
+fn rejects_a_file_with_a_parse_error() {
+    let got = formatted("src/main.sr", "let main(): i32 { return 0 }\n");
+    assert!(
+        matches!(got, Err(FormatError::Syntax(_))),
+        "skipped {got:?}"
+    );
+}
+
+/// The file's tokens joined by `gap`, which is asked for each space between
+/// two tokens; comments are dropped.
+fn respaced(text: &str, mut gap: impl FnMut() -> String) -> String {
+    let source = SourceFile::new("respace.sr", text).expect("a small file");
+    let lexed = crate::lexer::lex(&source);
+    let mut out = String::new();
+    for token in &lexed.tokens {
+        if token.span.end == token.span.start {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str(&gap());
+        }
+        out.push_str(&text[token.span.start as usize..token.span.end as usize]);
+    }
+    out.push('\n');
+    out
+}
+
+fn parsing_corpus() -> Vec<(String, String)> {
+    corpus()
+        .into_iter()
+        .filter_map(|path| {
+            let text = std::fs::read_to_string(&path).ok()?;
+            let name = path.display().to_string();
+            formatted(&name, &text).ok()?;
+            Some((name, text))
+        })
+        .collect()
+}
+
+/// 06 §15.15: the layout depends on the tokens alone, not on how the
+/// author spaced them.
+#[test]
+fn accepts_any_spacing_of_a_file_with_one_layout() {
+    let mut rng = Rng::from_env(0xf0_4a7_5eed);
+    let mut failures = Vec::new();
+    for (name, text) in parsing_corpus() {
+        let mut gap = || [" ", "\n", "   ", "\n        "][rng.below(4)].to_owned();
+        let first = respaced(&text, &mut gap);
+        let second = respaced(&text, &mut gap);
+        match (formatted(&name, &first), formatted(&name, &second)) {
+            (Ok(a), Ok(b)) if a == b => {}
+            (a, b) => failures.push(format!("{name}:\n{a:?}\n{b:?}")),
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} files differ:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// 06 §15.15 "Comments": a comment anywhere between two tokens is kept, and the
+/// result formats to itself.
+#[test]
+fn accepts_comments_between_any_two_tokens() {
+    let mut rng = Rng::from_env(0xc0_33e7_5eed);
+    let mut failures = Vec::new();
+    for (name, text) in parsing_corpus() {
+        let mut gap = || match rng.below(12) {
+            0 => " // note\n".to_owned(),
+            1 => " /* note */ ".to_owned(),
+            2 => "\n// note\n".to_owned(),
+            3 => "\n\n".to_owned(),
+            _ => " ".to_owned(),
+        };
+        let input = respaced(&text, &mut gap);
+        match formatted(&name, &input) {
+            Ok(first) => match formatted(&name, &first) {
+                Ok(second) if second == first => {}
+                other => failures.push(format!("{name}: not idempotent\n{first}\n{other:?}")),
+            },
+            Err(FormatError::Syntax(_)) => {}
+            Err(error) => failures.push(format!("{name}: {error:?}\n{input}")),
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} files fail:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// Each folder under `tests/fixtures/format` holds an `input` and the
+/// `expected` text the formatter makes of it, for `.sr` and `.srd`.
+#[test]
+fn accepts_the_format_goldens() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/format");
+    let mut checked = 0;
+    let mut folders: Vec<PathBuf> = std::fs::read_dir(&root)
+        .expect("the goldens folder")
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    folders.sort();
+    for folder in folders {
+        for extension in ["sr", "srd"] {
+            let input = folder.join(format!("input.{extension}"));
+            let Ok(text) = std::fs::read_to_string(&input) else {
+                continue;
+            };
+            let want = std::fs::read_to_string(folder.join(format!("expected.{extension}")))
+                .expect("an expected file beside the input");
+            let name = format!("main.{extension}");
+            let got = formatted(&name, &text);
+            assert!(
+                got.as_deref() == Ok(want.as_str()),
+                "{input:?}\nwant\n{want}\ngot\n{}",
+                got.as_deref().unwrap_or("error")
+            );
+            let again = formatted(&name, &want);
+            assert!(
+                again.as_deref() == Ok(want.as_str()),
+                "{input:?} expected is not stable {again:#?}"
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked >= 2, "too few goldens {checked:?}");
+}
+
+// 06 §15.15 "Width": two spaces of indent.
+#[test]
+fn accepts_two_spaces_of_indent() {
+    expect_formatted(
+        "let f(): i32 { let a = 1; if (a == 1) { return a; } return 0; }\n",
+        "let f(): i32 {\n  let a = 1;\n\n  if (a == 1) {\n    return a;\n  }\n\n  return 0;\n}\n",
+    );
+}
+
+// 06 §15.15 "Pipelines and `?:`": a broken pipeline after `=` or `return`
+// starts on its own line, its head level with each `|>`.
+#[test]
+fn accepts_a_broken_pipeline_with_its_head_level_with_the_pipes() {
+    expect_formatted(
+        "let f(history: Vec<i32>): usize { let agreeing = Vec.iter(history) |> Sequence.filter((r: i32) => { return r > 1000000; }) |> Sequence.count(); return agreeing; }\n",
+        "let f(history: Vec<i32>): usize {\n  let agreeing =\n    Vec.iter(history)\n    |> Sequence.filter((r: i32) => { return r > 1000000; })\n    |> Sequence.count();\n\n  return agreeing;\n}\n",
+    );
+    expect_formatted(
+        "let g(values: Vec<i32>): i32 { return values |> Vec.filter($, (v: i32) => { return v > 0; }) |> Vec.map($, (v: i32) => { return v * 2; }) |> Vec.sum; }\n",
+        "let g(values: Vec<i32>): i32 {\n  return\n    values\n    |> Vec.filter($, (v: i32) => { return v > 0; })\n    |> Vec.map($, (v: i32) => { return v * 2; })\n    |> Vec.sum;\n}\n",
+    );
+}
+
+#[test]
+fn accepts_a_pipeline_that_fits_on_one_line() {
+    expect_formatted(
+        "let g(values: Vec<i32>): i32 { return values |> Vec.sum; }\n",
+        "let g(values: Vec<i32>): i32 { return values |> Vec.sum; }\n",
+    );
+}
+
+// 06 §15.15 "Pipelines and `?:`": a broken `?:` puts each `?` and `:` on
+// its own line, level with each other; after `return`, the first condition
+// too.
+#[test]
+fn accepts_a_broken_conditional_with_question_and_colon_level() {
+    expect_formatted(
+        "let h(name: str): Option<i32> { return name == \"maximum value\" ? Option.Some { value: 1000000000 } : name == \"minimum value\" ? Option.Some { value: 0 } : Option.None; }\n",
+        "let h(name: str): Option<i32> {\n  return\n    name == \"maximum value\"\n    ? Option.Some { value: 1000000000 }\n    : name == \"minimum value\"\n    ? Option.Some { value: 0 }\n    : Option.None;\n}\n",
+    );
+}

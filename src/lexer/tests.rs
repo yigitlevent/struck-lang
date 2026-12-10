@@ -1,0 +1,444 @@
+use super::test_helpers::*;
+use super::*;
+
+#[test]
+fn accepts_keywords_identifiers_and_symbols_with_byte_spans() {
+    let output = scan("let item = true; // note\n");
+    assert!(output.diagnostics.is_empty());
+    assert!(matches!(
+        output.tokens[0].kind,
+        TokenKind::Keyword(Keyword::Let)
+    ));
+    assert_eq!(output.tokens[1].kind, TokenKind::Identifier);
+    assert_eq!(output.tokens[2].kind, TokenKind::Symbol(Symbol::Assign));
+    assert_eq!(output.tokens[3].kind, TokenKind::BooleanLiteral(true));
+    assert_eq!(output.tokens[4].kind, TokenKind::Symbol(Symbol::Semicolon));
+    assert_eq!(output.tokens[5].kind, TokenKind::Eof);
+}
+
+#[test]
+fn accepts_integer_bases_separators_and_suffixes() {
+    let output = scan("12 1_000 0b1010u8 0o77 0xCA_FEusize");
+    assert!(output.diagnostics.is_empty(), "{:?}", codes(&output));
+    assert!(matches!(
+        &output.tokens[2].kind,
+        TokenKind::IntegerLiteral { suffix: Some(suffix) } if suffix == "u8"
+    ));
+    assert!(matches!(
+        &output.tokens[4].kind,
+        TokenKind::IntegerLiteral { suffix: Some(suffix) } if suffix == "usize"
+    ));
+}
+
+#[test]
+fn accepts_decimal_floats_and_rejects_bad_suffixes_and_exponents() {
+    let output = scan("1.25 2e-3f64 1f32 1__2 1e+ 4i7");
+    assert!(matches!(
+        output.tokens[0].kind,
+        TokenKind::FloatLiteral { suffix: None }
+    ));
+    assert!(matches!(
+        &output.tokens[1].kind,
+        TokenKind::FloatLiteral { suffix: Some(suffix) } if suffix == "f64"
+    ));
+    assert!(matches!(
+        &output.tokens[2].kind,
+        TokenKind::FloatLiteral { suffix: Some(suffix) } if suffix == "f32"
+    ));
+    assert_eq!(codes(&output), vec!["L0006", "L0004", "L0005"]);
+}
+
+#[test]
+fn accepts_numeric_boundaries_with_the_same_tokens_each_time() {
+    let valid = [
+        "0",
+        "0b0",
+        "0o77",
+        "0xCA_FEusize",
+        "1_000u32",
+        "1.25",
+        "2e-3f64",
+    ];
+    for text in valid {
+        let first = scan(text);
+        assert!(
+            first.diagnostics.is_empty(),
+            "{text:?}: {:?}",
+            first.diagnostics
+        );
+        assert_eq!(first, scan(text));
+    }
+
+    let invalid = [
+        ("0b", "L0003"),
+        ("0o8", "L0003"),
+        ("1_", "L0006"),
+        ("1e+", "L0004"),
+        ("1f16", "L0005"),
+        ("1.", "L0012"),
+        (".5", "L0012"),
+    ];
+    for (text, expected) in invalid {
+        let output = scan(text);
+        assert!(
+            output
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == expected),
+            "{text:?}: {:?}",
+            output.diagnostics
+        );
+    }
+}
+
+#[test]
+fn accepts_string_and_character_escapes() {
+    let output = scan(r#""a\n\u{1F642}" '\u{41}'"#);
+    assert!(output.diagnostics.is_empty(), "{:?}", codes(&output));
+    assert_eq!(
+        output.tokens[0].kind,
+        TokenKind::StringLiteral("a\n🙂".to_owned())
+    );
+    assert_eq!(
+        output.tokens[1].kind,
+        TokenKind::CharacterLiteral("A".to_owned())
+    );
+}
+
+#[test]
+fn rejects_invalid_unicode_escapes_and_character_cardinality() {
+    let output = scan(r#""\u{D800}" 'ab' '\q'"#);
+    assert!(codes(&output).contains(&"L0010"));
+    assert!(codes(&output).contains(&"L0009"));
+}
+
+#[test]
+fn accepts_nested_comments_and_rejects_unterminated_comments() {
+    let valid = scan("a /* outer /* nested */ done */ b");
+    assert!(valid.diagnostics.is_empty());
+    assert_eq!(valid.tokens.len(), 3);
+
+    let invalid = scan("a /* never closed");
+    assert_eq!(codes(&invalid), vec!["L0002"]);
+}
+
+#[test]
+fn rejects_non_ascii_identifiers_with_source_ranges_in_bytes() {
+    let output = scan("é");
+    assert_eq!(codes(&output), vec!["L0001"]);
+    assert_eq!(output.diagnostics[0].primary.start_byte, 0);
+    assert_eq!(output.diagnostics[0].primary.end_byte, 2);
+}
+
+#[test]
+fn rejects_each_lexical_error_with_a_precise_nonempty_range() {
+    let cases = [
+        ("é", "L0001"),
+        ("/*", "L0002"),
+        ("0x", "L0003"),
+        ("1e+", "L0004"),
+        ("1i7", "L0005"),
+        ("1__2", "L0006"),
+        ("\"a\nb\"", "L0007"),
+        ("\"unterminated", "L0008"),
+        ("''", "L0009"),
+        (r"'\q'", "L0010"),
+        (r"'\u{D800}'", "L0011"),
+        ("1.", "L0012"),
+        ("_name", "L0013"),
+    ];
+    for (text, expected_code) in cases {
+        let output = scan(text);
+        let diagnostic = output
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code == expected_code)
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected {expected_code} for {text:?}: {:?}",
+                    output.diagnostics
+                )
+            });
+        assert_eq!(diagnostic.primary.path, "test.sr");
+        assert!(diagnostic.primary.start_byte < diagnostic.primary.end_byte);
+        assert!(diagnostic.primary.end_byte <= text.len() as u32);
+    }
+}
+
+#[test]
+fn accepts_all_simple_string_escapes() {
+    let output = scan(r#""\0\t\r\\\"\'""#);
+    assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    assert_eq!(
+        output.tokens[0].kind,
+        TokenKind::StringLiteral("\0\t\r\\\"'".to_owned())
+    );
+}
+
+// `_name` is not an identifier; `_` alone is the ignore token.
+#[test]
+fn rejects_identifiers_that_start_with_an_underscore() {
+    let output = scan("_count");
+    assert_eq!(codes(&output), vec!["L0013"]);
+    let repair = &output.diagnostics[0].repairs[0];
+    assert_eq!(repair.edits[0].replacement, "count");
+    assert!(scan("_ snake_case x_1").diagnostics.is_empty());
+}
+
+#[test]
+fn rejects_a_line_break_in_a_literal_with_one_diagnostic() {
+    let output = scan("let s = \"open\nlet t = 1;");
+    assert_eq!(codes(&output), vec!["L0007"]);
+    // The literal still becomes a token, ending at the line break.
+    assert!(output
+        .tokens
+        .iter()
+        .any(|token| token.kind == TokenKind::StringLiteral("open".to_owned())));
+}
+
+#[test]
+fn rejects_an_invalid_escape_in_a_character_literal_with_one_diagnostic() {
+    assert_eq!(codes(&scan(r"'\q'")), vec!["L0010"]);
+    assert_eq!(codes(&scan(r"'\u{D800}'")), vec!["L0011"]);
+    // A character literal that is too long is still reported.
+    assert_eq!(codes(&scan(r"'\nx'")), vec!["L0009"]);
+}
+
+// The lexer reserves exactly the spec's keywords.
+#[test]
+fn accepts_a_keyword_list_that_equals_the_spec() {
+    let syntax = include_str!("../../docs/design/06-syntax/15.16-formal-grammar.md");
+    let sentence = syntax
+        .split("Keywords are ")
+        .nth(1)
+        .and_then(|rest| rest.split('.').next())
+        .expect("06 §15.16 lists the keywords in a `Keywords are ....` sentence");
+    let mut spec: Vec<&str> = sentence.split('`').skip(1).step_by(2).collect();
+    spec.sort_unstable();
+    let mut lexer: Vec<&str> = KEYWORDS.iter().map(|(text, _)| *text).collect();
+    lexer.sort_unstable();
+    assert_eq!(lexer, spec);
+}
+
+#[test]
+fn accepts_trait_try_where_and_the_words_after_them_as_keywords() {
+    for word in [
+        "trait", "try", "where", "from", "const", "table", "parallel",
+    ] {
+        let output = scan(word);
+        assert!(
+            matches!(output.tokens[0].kind, TokenKind::Keyword(_)),
+            "`{word}` should be a keyword: {:?}",
+            output.tokens
+        );
+        assert!(is_reserved_word(word));
+    }
+}
+
+/// The VS Code grammar must highlight every keyword the lexer knows, so a new
+/// keyword in `helpers.rs` can't silently go unhighlighted.
+#[test]
+fn accepts_every_keyword_in_vscode_grammar() {
+    let text = include_str!("../../editors/vscode/syntaxes/struck.tmLanguage.json");
+    let grammar: serde_json::Value = serde_json::from_str(text).expect("grammar is valid JSON");
+    let patterns = grammar["repository"]["keywords"]["patterns"]
+        .as_array()
+        .expect("grammar has repository.keywords.patterns");
+    let mut words = Vec::new();
+    for pattern in patterns {
+        let regex = pattern["match"].as_str().unwrap_or_default();
+        let inner = regex.trim_start_matches("\\b(").trim_end_matches(")\\b");
+        words.extend(inner.split('|').map(str::to_owned));
+    }
+    for (spelling, _) in helpers::KEYWORDS {
+        assert!(
+            words.iter().any(|word| word == spelling),
+            "keyword `{spelling}` missing from editors/vscode grammar; got {words:?}"
+        );
+    }
+    for word in &words {
+        assert!(
+            is_reserved_word(word),
+            "grammar highlights `{word}` as a keyword but the lexer doesn't reserve it"
+        );
+    }
+}
+
+// `..` is a half-open range (06 §15.10); an integer
+// before it stays an integer.
+#[test]
+fn accepts_ranges_between_integers() {
+    let output = scan("0..n 1..2 1.5 a...b");
+    assert!(output.diagnostics.is_empty(), "{:?}", codes(&output));
+    let kinds: Vec<&TokenKind> = output.tokens.iter().map(|token| &token.kind).collect();
+    assert!(
+        matches!(kinds[0], TokenKind::IntegerLiteral { .. }),
+        "{kinds:?}"
+    );
+    assert_eq!(kinds[1], &TokenKind::Symbol(Symbol::DotDot), "{kinds:?}");
+    assert_eq!(kinds[2], &TokenKind::Identifier, "{kinds:?}");
+    assert!(
+        matches!(kinds[3], TokenKind::IntegerLiteral { .. }),
+        "{kinds:?}"
+    );
+    assert_eq!(kinds[4], &TokenKind::Symbol(Symbol::DotDot), "{kinds:?}");
+    assert!(
+        matches!(kinds[5], TokenKind::IntegerLiteral { .. }),
+        "{kinds:?}"
+    );
+    assert!(
+        matches!(kinds[6], TokenKind::FloatLiteral { .. }),
+        "{kinds:?}"
+    );
+    assert_eq!(kinds[8], &TokenKind::Symbol(Symbol::Ellipsis), "{kinds:?}");
+}
+
+#[test]
+fn accepts_line_and_block_comments_with_their_spans() {
+    let text = "let a = 1; // one\n/* two */ let b = 2;";
+    let output = scan(text);
+    assert!(output.diagnostics.is_empty(), "{:?}", codes(&output));
+    let found: Vec<(&str, bool)> = output
+        .comments
+        .iter()
+        .map(|comment| {
+            let span = comment.span;
+            (&text[span.start as usize..span.end as usize], comment.block)
+        })
+        .collect();
+    assert!(
+        found == [("// one", false), ("/* two */", true)],
+        "both comments, in order {found:?}"
+    );
+    assert!(
+        output.tokens.len() == 11,
+        "comments add no tokens {:?}",
+        output.tokens
+    );
+}
+
+#[test]
+fn accepts_a_nested_block_comment_as_one_comment() {
+    let text = "/* a /* b */ c */ let x = 1;";
+    let output = scan(text);
+    assert!(output.diagnostics.is_empty(), "{:?}", codes(&output));
+    assert!(
+        output.comments.len() == 1 && output.comments[0].span.end == 17,
+        "one comment to the outer `*/` {:?}",
+        output.comments
+    );
+}
+
+// A string literal with parts (06 §15.16): its pieces in order,
+// each part with the span of the text inside its braces.
+#[test]
+fn accepts_a_string_with_parts() {
+    let part = |start: u32, end: u32| StringPiece::Part(Span::new(start, end).unwrap());
+    let text = |t: &str| StringPiece::Text(t.to_owned());
+    for (source, pieces) in [
+        ("\"{a}\"", vec![part(2, 3)]),
+        (
+            "\"x{a}y{b.c}\"",
+            vec![text("x"), part(3, 4), text("y"), part(7, 10)],
+        ),
+        ("\"{a}{b}\"", vec![part(2, 3), part(5, 6)]),
+        ("\"{this.position.x}!\"", vec![part(2, 17), text("!")]),
+    ] {
+        let output = scan(source);
+        assert!(
+            output.diagnostics.is_empty(),
+            "{source}: {:?}",
+            output.diagnostics
+        );
+        assert_eq!(
+            output.tokens[0].kind,
+            TokenKind::InterpolatedString(pieces),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn accepts_an_escaped_brace() {
+    let output = scan(r#""\{a}" '\{'"#);
+    assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    assert_eq!(
+        output.tokens[0].kind,
+        TokenKind::StringLiteral("{a}".to_owned())
+    );
+    assert_eq!(
+        output.tokens[1].kind,
+        TokenKind::CharacterLiteral("{".to_owned())
+    );
+}
+
+#[test]
+fn accepts_a_closing_brace_alone() {
+    let output = scan(r#""a}b" '}'"#);
+    assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    assert_eq!(
+        output.tokens[0].kind,
+        TokenKind::StringLiteral("a}b".to_owned())
+    );
+}
+
+#[test]
+fn rejects_an_unclosed_part() {
+    let output = scan("\"abc {name\"");
+    assert_eq!(codes(&output), vec!["L0014"]);
+    let diagnostic = &output.diagnostics[0];
+    assert_eq!(
+        (diagnostic.primary.start_byte, diagnostic.primary.end_byte),
+        (5, 10),
+        "{diagnostic:?}"
+    );
+    assert_eq!(diagnostic.repairs[0].edits[0].replacement, "\\{");
+}
+
+#[test]
+fn rejects_a_part_that_is_not_a_path() {
+    for source in [
+        "\"{}\"",
+        "\"{a + b}\"",
+        "\"{f()}\"",
+        "\"{ a }\"",
+        "\"{a.}\"",
+        "\"{type}\"",
+    ] {
+        let output = scan(source);
+        assert_eq!(codes(&output), vec!["L0015"], "{source}");
+        assert!(
+            output.diagnostics[0].message.contains("local"),
+            "{source}: {:?}",
+            output.diagnostics[0].message
+        );
+    }
+}
+
+// The VS Code grammar knows a string literal's parts (06 "Formal grammar
+// draft"): `\{` is an escape, and `{name}` or `{a.b}` holds a name.
+#[test]
+fn accepts_string_parts_in_vscode_grammar() {
+    let text = include_str!("../../editors/vscode/syntaxes/struck.tmLanguage.json");
+    let grammar: serde_json::Value = serde_json::from_str(text).expect("grammar is valid JSON");
+    let escapes = grammar["repository"]["escapes"]["patterns"].to_string();
+    assert!(
+        escapes.contains(r#"[\\\\\"'nrt0{]"#),
+        "`\\{{` is an escape: {escapes}"
+    );
+    let strings = grammar["repository"]["strings"]["patterns"]
+        .as_array()
+        .expect("grammar has repository.strings.patterns");
+    let part = strings
+        .iter()
+        .find(|pattern| pattern["name"] == "meta.interpolation.struck")
+        .expect("a pattern for a part");
+    assert!(
+        part["match"] == r"(\{)([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*)(\})",
+        "a part is a name or a field path between braces: {part}"
+    );
+    assert!(
+        part["captures"]["2"]["name"] == "variable.other.struck",
+        "the part's text is a name: {part}"
+    );
+}

@@ -1,0 +1,178 @@
+//! Sequences (03 §09.04, 02 §07.06). A sequence is a chain
+//! waiting to be consumed: its source's elements (views into the source,
+//! or the elements a `drain` moved out) and its steps, each with its
+//! function. Nothing runs until a consumer or a `for` loop takes it; then
+//! it runs as a fused chain does, one element at a time. A sequence
+//! destroyed unconsumed runs no step and destroys the elements it owns in
+//! index order.
+
+use super::fused::{Chain, Pull};
+use super::*;
+
+/// A sequence's chain, taken once by whatever consumes it.
+pub(crate) struct Lazy<'a>(RefCell<Option<Chain<'a>>>);
+
+impl fmt::Debug for Lazy<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Sequence")
+    }
+}
+
+/// Whether `ty.name` makes a sequence or takes one.
+pub(super) fn is_sequence_operation(ty: &str, name: &str) -> bool {
+    ty == "Sequence" || crate::project::chain_role(ty, name) == crate::project::Chain::Source
+}
+
+fn sequence<'a>(items: Vec<Value<'a>>, owned: bool) -> Value<'a> {
+    let chain = Chain {
+        items: items.into_iter(),
+        owned,
+        buffer: None,
+        steps: Vec::new(),
+    };
+    Value::Sequence(Rc::new(Lazy(RefCell::new(Some(chain)))))
+}
+
+impl<'a> Interpreter<'a> {
+    /// `ty.name` for a name [`is_sequence_operation`] accepts, on argument
+    /// values already evaluated.
+    pub(super) fn sequence_operation(
+        &mut self,
+        call: &'a Expression,
+        ty: &str,
+        name: &str,
+        values: Vec<Value<'a>>,
+        range: SourceRange,
+    ) -> Eval<'a, Value<'a>> {
+        let mut values = values.into_iter();
+        let Some(first) = values.next() else {
+            return fault(format!("`{ty}.{name}` is missing an argument"));
+        };
+        let mut next = || {
+            values.next().map_or_else(
+                || fault(format!("`{ty}.{name}` is missing an argument")),
+                Ok,
+            )
+        };
+        match (ty, name) {
+            ("Slice", "sequence" | "sequenceMut") => {
+                Ok(sequence(self.element_references(&first)?, false))
+            }
+            // Each chunk is a sub-slice of `size` elements, the last one
+            // shorter; a size of 0 aborts (02 §07.06).
+            ("Slice", "chunks" | "chunksMut") => {
+                let (container, start, end) = self.extent(&self.target(&first)?)?;
+                let size = match next()? {
+                    Value::Int(size, _) => usize::try_from(size).unwrap_or(0),
+                    other => return fault(format!("a chunk size `{other}`")),
+                };
+                if size == 0 {
+                    return Err(Flow::Abort(Abort::Panic {
+                        message: "a chunk size of 0".to_owned(),
+                        range,
+                    }));
+                }
+                let chunks = (start..end)
+                    .step_by(size)
+                    .map(|low| Value::Ref(container.step(Step::Slice(low, (low + size).min(end)))))
+                    .collect();
+                Ok(sequence(chunks, false))
+            }
+            ("String", "bytes") => {
+                let byte = IntType::of(&Type::Integer {
+                    signed: false,
+                    bits: 8,
+                })
+                .expect("u8");
+                let text = self.text_of(&first)?;
+                Ok(sequence(
+                    text.bytes()
+                        .map(|b| Value::Int(i128::from(b), byte))
+                        .collect(),
+                    false,
+                ))
+            }
+            ("String", "chars") => {
+                let text = self.text_of(&first)?;
+                Ok(sequence(text.chars().map(Value::Char).collect(), false))
+            }
+            ("Table", "rows" | "rowsMut") => {
+                let place = self.target(&first)?;
+                let length = self.with_table(&place, |rows, _, _| rows.len())?;
+                Ok(sequence(
+                    (0..length)
+                        .map(|at| Value::Ref(place.step(Step::Index(at))))
+                        .collect(),
+                    false,
+                ))
+            }
+            // The elements move out now and the `Vec` keeps its buffer,
+            // empty (02 §07.04).
+            ("Vec", "drain") => {
+                let place = self.target(&first)?;
+                let items = self.with_items(&place, |items, _| std::mem::take(items))?;
+                Ok(sequence(items, true))
+            }
+            ("Sequence", "map" | "filter" | "zip" | "enumerate") => {
+                let mut chain = self.take_sequence(first)?;
+                let pull = match name {
+                    "map" => Pull::Map(next()?),
+                    // A predicate gets `&T` (03 §09.04).
+                    "filter" => Pull::Filter(next()?, false),
+                    "zip" => Pull::ZipSequence(Box::new(self.take_sequence(next()?)?)),
+                    _ => Pull::Enumerate,
+                };
+                chain.steps.push((pull, 0));
+                Ok(Value::Sequence(Rc::new(Lazy(RefCell::new(Some(chain))))))
+            }
+            ("Sequence", consumer) => {
+                let chain = self.take_sequence(first)?;
+                let rest: Vec<Value<'a>> = values.collect();
+                self.consume(chain, consumer, rest, call, range)
+            }
+            (ty, name) => fault(format!("`{ty}.{name}` is not a sequence operation")),
+        }
+    }
+
+    /// The chain of the sequence `value`, which no one has consumed yet.
+    pub(super) fn take_sequence(&mut self, value: Value<'a>) -> Eval<'a, Chain<'a>> {
+        match value {
+            Value::Sequence(lazy) => lazy
+                .0
+                .borrow_mut()
+                .take()
+                .map_or_else(|| fault("a sequence consumed twice"), Ok),
+            other => fault(format!("`{other}` is not a sequence")),
+        }
+    }
+
+    /// Runs `pass` on each element of the sequence `value`: `for` over a
+    /// sequence (02 §07.04).
+    pub(super) fn for_each_of_sequence(
+        &mut self,
+        value: Value<'a>,
+        range: &SourceRange,
+        pass: &dyn Fn(&mut Self, Value<'a>) -> Eval<'a, ()>,
+    ) -> Eval<'a, ()> {
+        let mut chain = self.take_sequence(value)?;
+        self.pull(&mut chain, range, &mut |this, value, _| {
+            pass(this, value)?;
+            Ok(true)
+        })
+    }
+
+    /// Destroys a sequence no one consumed: its owned elements in index
+    /// order, then its steps' functions. No step runs.
+    pub(super) fn release_sequence(&mut self, lazy: Rc<Lazy<'a>>) -> Eval<'a, ()> {
+        let Ok(lazy) = Rc::try_unwrap(lazy) else {
+            return Ok(());
+        };
+        match lazy.0.into_inner() {
+            Some(chain) => {
+                let rest = self.close_chain(chain);
+                self.release_in_order(rest)
+            }
+            None => Ok(()),
+        }
+    }
+}

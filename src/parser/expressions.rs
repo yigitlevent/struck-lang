@@ -1,0 +1,749 @@
+use super::*;
+
+impl<'a> Parser<'a> {
+    pub(crate) fn parse_expression(&mut self) -> Option<Expression> {
+        self.nested(Self::parse_conditional)
+    }
+
+    /// `|>` binds tighter than `? :` and looser than `||` (06 §15.11), so
+    /// `c ? a : b |> f` pipes `b` alone.
+    pub(crate) fn parse_pipeline(&mut self) -> Option<Expression> {
+        let mut expression = self.parse_logical_or()?;
+        let mut levels = 0;
+        while self.take_symbol(Symbol::Pipeline).is_some() {
+            levels += 1;
+            if !self.enter() {
+                self.leave(levels);
+                return None;
+            }
+            let Some(mut right) = self.parse_logical_or() else {
+                self.leave(levels);
+                return None;
+            };
+            // `x |> f(mut $)` marks the piped value: it is `(mut x) |> f($)`,
+            // so the call sees `f(mut x)` (03 §09.04.01).
+            if let ExpressionKind::Call { arguments, .. } = &mut right.kind {
+                for argument in arguments.iter_mut() {
+                    let ExpressionKind::Unary { operator, operand } = &mut argument.kind else {
+                        continue;
+                    };
+                    if !matches!(operand.kind, ExpressionKind::Placeholder)
+                        || !matches!(operator, UnaryOperator::Mut | UnaryOperator::Move)
+                    {
+                        continue;
+                    }
+                    let operator = *operator;
+                    let placeholder = std::mem::replace(
+                        operand.as_mut(),
+                        Expression {
+                            id: argument.id,
+                            kind: ExpressionKind::Placeholder,
+                            span: argument.span,
+                        },
+                    );
+                    *argument = placeholder;
+                    let span = expression.span;
+                    expression = Expression {
+                        id: self.node_id(),
+                        kind: ExpressionKind::Unary {
+                            operator,
+                            operand: Box::new(expression),
+                        },
+                        span,
+                    };
+                    break;
+                }
+            }
+            // `x |> f(a, $)` fills the one `$` with `x` (03 §09.04).
+            if let ExpressionKind::Call { arguments, .. } = &right.kind {
+                for extra in arguments
+                    .iter()
+                    .filter(|argument| matches!(argument.kind, ExpressionKind::Placeholder))
+                    .skip(1)
+                {
+                    self.error(
+                        "P0011",
+                        "a pipeline stage takes exactly one `$`; the piped value fills it",
+                        self.source.range(extra.span),
+                    );
+                }
+            }
+            expression = self.binary(BinaryOperator::Pipeline, expression, right);
+        }
+        self.leave(levels);
+        Some(expression)
+    }
+
+    pub(crate) fn parse_conditional(&mut self) -> Option<Expression> {
+        let condition = self.parse_pipeline()?;
+        if self.take_symbol(Symbol::Question).is_none() {
+            return Some(condition);
+        }
+        let then_value = self.parse_expression()?;
+        self.expect_symbol(Symbol::Colon, "expected `:` in conditional expression");
+        let else_value = self.nested(Self::parse_conditional)?;
+        let span = Span {
+            start: condition.span.start,
+            end: else_value.span.end,
+        };
+        Some(Expression {
+            id: self.node_id(),
+            kind: ExpressionKind::Conditional {
+                condition: Box::new(condition),
+                then_value: Box::new(then_value),
+                else_value: Box::new(else_value),
+            },
+            span,
+        })
+    }
+
+    pub(crate) fn parse_logical_or(&mut self) -> Option<Expression> {
+        self.parse_left_associative(
+            Self::parse_logical_and,
+            &[(Symbol::OrOr, BinaryOperator::Or)],
+        )
+    }
+
+    pub(crate) fn parse_logical_and(&mut self) -> Option<Expression> {
+        self.parse_left_associative(
+            Self::parse_equality,
+            &[(Symbol::AndAnd, BinaryOperator::And)],
+        )
+    }
+
+    pub(crate) fn parse_equality(&mut self) -> Option<Expression> {
+        let mut expression = self.parse_relational()?;
+        let operator = if self.take_symbol(Symbol::Equal).is_some() {
+            Some(BinaryOperator::Equal)
+        } else if self.take_symbol(Symbol::NotEqual).is_some() {
+            Some(BinaryOperator::NotEqual)
+        } else {
+            None
+        };
+        if let Some(operator) = operator {
+            let right = self.parse_relational()?;
+            expression = self.binary(operator, expression, right);
+            if self.at_symbol(Symbol::Equal) || self.at_symbol(Symbol::NotEqual) {
+                self.unexpected("equality comparisons cannot be chained");
+            }
+        }
+        Some(expression)
+    }
+
+    pub(crate) fn parse_relational(&mut self) -> Option<Expression> {
+        let mut expression = self.parse_additive()?;
+        let operator = if self.take_symbol(Symbol::Less).is_some() {
+            Some(BinaryOperator::Less)
+        } else if self.take_symbol(Symbol::LessEqual).is_some() {
+            Some(BinaryOperator::LessEqual)
+        } else if self.take_symbol(Symbol::Greater).is_some() {
+            Some(BinaryOperator::Greater)
+        } else if self.take_symbol(Symbol::GreaterEqual).is_some() {
+            Some(BinaryOperator::GreaterEqual)
+        } else {
+            None
+        };
+        if let Some(operator) = operator {
+            let right = self.parse_additive()?;
+            expression = self.binary(operator, expression, right);
+            if self.at_symbol(Symbol::Less)
+                || self.at_symbol(Symbol::LessEqual)
+                || self.at_symbol(Symbol::Greater)
+                || self.at_symbol(Symbol::GreaterEqual)
+            {
+                self.unexpected("relational comparisons cannot be chained");
+            }
+        }
+        Some(expression)
+    }
+
+    pub(crate) fn parse_additive(&mut self) -> Option<Expression> {
+        self.parse_left_associative(
+            Self::parse_multiplicative,
+            &[
+                (Symbol::Plus, BinaryOperator::Add),
+                (Symbol::Minus, BinaryOperator::Subtract),
+            ],
+        )
+    }
+
+    pub(crate) fn parse_multiplicative(&mut self) -> Option<Expression> {
+        self.parse_left_associative(
+            Self::parse_unary,
+            &[
+                (Symbol::Star, BinaryOperator::Multiply),
+                (Symbol::Slash, BinaryOperator::Divide),
+                (Symbol::Percent, BinaryOperator::Remainder),
+            ],
+        )
+    }
+
+    pub(crate) fn parse_left_associative(
+        &mut self,
+        next: fn(&mut Self) -> Option<Expression>,
+        operators: &[(Symbol, BinaryOperator)],
+    ) -> Option<Expression> {
+        let mut expression = next(self)?;
+        // Each operator wraps the chain so far one level deeper.
+        let mut levels = 0;
+        while let Some((_, operator)) = operators
+            .iter()
+            .find(|(symbol, _)| self.at_symbol(*symbol))
+            .copied()
+        {
+            self.bump();
+            levels += 1;
+            if !self.enter() {
+                self.leave(levels);
+                return None;
+            }
+            let Some(right) = next(self) else {
+                self.leave(levels);
+                return None;
+            };
+            expression = self.binary(operator, expression, right);
+        }
+        self.leave(levels);
+        Some(expression)
+    }
+
+    pub(crate) fn parse_unary(&mut self) -> Option<Expression> {
+        // `&x`, `&mut x` and `*x` are no expressions (02 §06.01.07): each
+        // is a syntax error, and the operand is read as if unwritten.
+        while let TokenKind::Symbol(symbol @ (Symbol::Ampersand | Symbol::Star)) =
+            self.current().kind
+        {
+            let written = self.bump().span;
+            let found = if symbol == Symbol::Star { "*" } else { "&" };
+            self.old_form(written, "an expression", found);
+            if symbol == Symbol::Ampersand {
+                self.take_keyword(Keyword::Mut);
+            }
+        }
+        let (operator, start) = match self.current().kind {
+            TokenKind::Symbol(Symbol::Bang) => (Some(UnaryOperator::Not), self.bump().span.start),
+            TokenKind::Symbol(Symbol::Plus) => {
+                (Some(UnaryOperator::Positive), self.bump().span.start)
+            }
+            TokenKind::Symbol(Symbol::Minus) => {
+                (Some(UnaryOperator::Negative), self.bump().span.start)
+            }
+            TokenKind::Keyword(Keyword::Try) => (Some(UnaryOperator::Try), self.bump().span.start),
+            _ => (None, self.current().span.start),
+        };
+        if let Some(operator) = operator {
+            let operand = self.nested(Self::parse_unary)?;
+            let span = Span {
+                start,
+                end: operand.span.end,
+            };
+            Some(Expression {
+                id: self.node_id(),
+                kind: ExpressionKind::Unary {
+                    operator,
+                    operand: Box::new(operand),
+                },
+                span,
+            })
+        } else {
+            self.parse_postfix()
+        }
+    }
+
+    /// One call argument: `[mut | move] ($ | expression)` (06 §15.16
+    /// `argument`). `move` followed by a lambda is a `move` lambda.
+    fn parse_argument(&mut self) -> Option<Expression> {
+        let mark = match self.current().kind {
+            TokenKind::Keyword(Keyword::Mut) => Some(UnaryOperator::Mut),
+            TokenKind::Keyword(Keyword::Move) if !self.move_starts_lambda() => {
+                Some(UnaryOperator::Move)
+            }
+            _ => None,
+        };
+        let start = self.current().span.start;
+        if mark.is_some() {
+            self.bump();
+        }
+        let operand = if self.at_symbol(Symbol::Dollar) {
+            let span = self.bump().span;
+            Expression {
+                id: self.node_id(),
+                kind: ExpressionKind::Placeholder,
+                span,
+            }
+        } else {
+            self.parse_expression()?
+        };
+        let Some(operator) = mark else {
+            return Some(operand);
+        };
+        let span = Span {
+            start,
+            end: operand.span.end,
+        };
+        Some(Expression {
+            id: self.node_id(),
+            kind: ExpressionKind::Unary {
+                operator,
+                operand: Box::new(operand),
+            },
+            span,
+        })
+    }
+
+    /// Whether the `move` at the cursor starts a `move` lambda.
+    fn move_starts_lambda(&self) -> bool {
+        self.looks_like_lambda_after(1)
+    }
+
+    pub(crate) fn parse_postfix(&mut self) -> Option<Expression> {
+        let expression = self.parse_primary()?;
+        // Each call, field or index wraps the chain so far one level deeper.
+        let mut levels = 0;
+        let result = self.parse_postfix_chain(expression, &mut levels);
+        self.leave(levels);
+        result
+    }
+
+    fn parse_postfix_chain(
+        &mut self,
+        mut expression: Expression,
+        levels: &mut usize,
+    ) -> Option<Expression> {
+        loop {
+            if self.at_symbol(Symbol::LeftParen)
+                || self.at_symbol(Symbol::Dot)
+                || self.at_symbol(Symbol::LeftBracket)
+            {
+                *levels += 1;
+                if !self.enter() {
+                    return None;
+                }
+            }
+            if self.take_symbol(Symbol::LeftParen).is_some() {
+                let mut arguments = Vec::new();
+                while !self.at_eof() && !self.at_symbol(Symbol::RightParen) {
+                    if self.at_symbol(Symbol::Underscore) {
+                        self.unexpected(
+                            "`_` is not a placeholder; use `$` for partial application, as in `f($, 1)`",
+                        );
+                        self.bump();
+                    } else {
+                        arguments.push(self.parse_argument()?);
+                    }
+                    if self.take_symbol(Symbol::Comma).is_none() {
+                        break;
+                    }
+                }
+                self.expect_symbol(Symbol::RightParen, "expected `)` after arguments");
+                let span = Span {
+                    start: expression.span.start,
+                    end: self.previous().span.end,
+                };
+                expression = Expression {
+                    id: self.node_id(),
+                    kind: ExpressionKind::Call {
+                        callee: Box::new(expression),
+                        arguments,
+                    },
+                    span,
+                };
+            } else if self.take_symbol(Symbol::Dot).is_some() {
+                let (name, name_span) =
+                    self.expect_member_name("expected a field name after `.`")?;
+                expression = Expression {
+                    id: self.node_id(),
+                    span: Span {
+                        start: expression.span.start,
+                        end: name_span.end,
+                    },
+                    kind: ExpressionKind::Field {
+                        value: Box::new(expression),
+                        name,
+                    },
+                };
+            } else if self.at_symbol(Symbol::Colon)
+                && self.peek_n(1).kind == TokenKind::Symbol(Symbol::Colon)
+            {
+                expression = self.parse_turbofish(expression)?;
+            } else if self.take_symbol(Symbol::LeftBracket).is_some() {
+                let index = self.parse_range_or_expression()?;
+                self.expect_symbol(Symbol::RightBracket, "expected `]` after index");
+                expression = Expression {
+                    id: self.node_id(),
+                    span: Span {
+                        start: expression.span.start,
+                        end: self.previous().span.end,
+                    },
+                    kind: ExpressionKind::Index {
+                        value: Box::new(expression),
+                        index: Box::new(index),
+                    },
+                };
+            } else {
+                break;
+            }
+        }
+        Some(expression)
+    }
+
+    /// An index or a `for` loop's iterable: an expression, or a range
+    /// `a..b` of two additive expressions (06 §15.10).
+    pub(crate) fn parse_range_or_expression(&mut self) -> Option<Expression> {
+        // A range's start is additive; anything else is a whole expression,
+        // so `a < b..c` leaves `..` unparsed (P0001).
+        let saved = (
+            self.position,
+            self.diagnostics.len(),
+            self.next_id,
+            self.reported_too_deep,
+        );
+        let expression = self.parse_additive();
+        if expression.is_none() || !self.at_symbol(Symbol::DotDot) {
+            self.position = saved.0;
+            self.diagnostics.truncate(saved.1);
+            self.next_id = saved.2;
+            self.reported_too_deep = saved.3;
+            return self.parse_expression();
+        }
+        let expression = expression?;
+        self.bump();
+        let end = self.parse_additive()?;
+        Some(Expression {
+            id: self.node_id(),
+            span: Span {
+                start: expression.span.start,
+                end: end.span.end,
+            },
+            kind: ExpressionKind::Range {
+                start: Box::new(expression),
+                end: Box::new(end),
+            },
+        })
+    }
+
+    /// `value::<A, B>` after a name or a field (06 §15.08 "Function calls").
+    fn parse_turbofish(&mut self, value: Expression) -> Option<Expression> {
+        self.bump();
+        self.bump();
+        if !matches!(
+            value.kind,
+            ExpressionKind::Name(_) | ExpressionKind::Field { .. }
+        ) {
+            self.unexpected("`::<...>` follows a function or method name");
+            return None;
+        }
+        if !self.at_symbol(Symbol::Less) {
+            self.unexpected("expected `<` after `::`, as in `sizeOf::<Vec3>()`");
+            return None;
+        }
+        let (arguments, _) = self.parse_type_arguments(false)?;
+        Some(Expression {
+            id: self.node_id(),
+            span: Span {
+                start: value.span.start,
+                end: self.previous().span.end,
+            },
+            kind: ExpressionKind::Turbofish {
+                value: Box::new(value),
+                arguments,
+            },
+        })
+    }
+
+    pub(crate) fn parse_primary(&mut self) -> Option<Expression> {
+        let token = self.current().clone();
+        match token.kind {
+            TokenKind::IntegerLiteral { .. }
+            | TokenKind::FloatLiteral { .. }
+            | TokenKind::StringLiteral(_)
+            | TokenKind::CharacterLiteral(_)
+            | TokenKind::BooleanLiteral(_) => {
+                let literal = self.parse_literal()?;
+                Some(Expression {
+                    id: self.node_id(),
+                    kind: ExpressionKind::Literal(literal),
+                    span: token.span,
+                })
+            }
+            TokenKind::InterpolatedString(pieces) => {
+                self.bump();
+                Some(self.interpolated_string(&pieces, token.span))
+            }
+            TokenKind::Identifier if self.looks_like_typed_record() => {
+                let type_path = self.parse_path()?;
+                self.parse_record_expression(token.span.start, Some(type_path))
+            }
+            TokenKind::Identifier => {
+                let name = self.take_identifier()?;
+                Some(Expression {
+                    id: self.node_id(),
+                    kind: ExpressionKind::Name(name),
+                    span: token.span,
+                })
+            }
+            // `this` is valid as an expression — it's the receiver parameter (type: &Self).
+            TokenKind::Keyword(Keyword::This) => {
+                let span = self.bump().span;
+                Some(Expression {
+                    id: self.node_id(),
+                    kind: ExpressionKind::Name("this".to_owned()),
+                    span,
+                })
+            }
+            TokenKind::Keyword(Keyword::Move) => {
+                let start = self.bump().span.start;
+                if !self.looks_like_lambda() {
+                    self.unexpected("expected a lambda after `move`");
+                    return None;
+                }
+                self.parse_lambda(true, start)
+            }
+            TokenKind::Symbol(Symbol::LeftParen) => {
+                if self.looks_like_lambda() {
+                    return self.parse_lambda(false, token.span.start);
+                }
+                self.bump();
+                let expression = self.parse_expression()?;
+                // `(a, b, …)` is a tuple (06 §15.16 `tuple_expression`).
+                if self.take_symbol(Symbol::Comma).is_some() {
+                    let mut elements = vec![expression];
+                    while !self.at_eof() && !self.at_symbol(Symbol::RightParen) {
+                        elements.push(self.parse_expression()?);
+                        if self.take_symbol(Symbol::Comma).is_none() {
+                            break;
+                        }
+                    }
+                    self.expect_symbol(Symbol::RightParen, "expected `,` or `)` in a tuple");
+                    let span = Span {
+                        start: token.span.start,
+                        end: self.previous().span.end,
+                    };
+                    if elements.len() < 2
+                        || self
+                            .source
+                            .slice(span)
+                            .is_some_and(|text| text.ends_with(",)"))
+                    {
+                        self.error(
+                            "P0014",
+                            "a tuple has two or more elements, as in `(1, true)`, and no trailing `,`",
+                            self.source.range(span),
+                        );
+                    }
+                    return Some(Expression {
+                        id: self.node_id(),
+                        kind: ExpressionKind::Tuple(elements),
+                        span,
+                    });
+                }
+                self.expect_symbol(Symbol::RightParen, "expected `)` after expression");
+                Some(Expression {
+                    id: self.node_id(),
+                    span: Span {
+                        start: token.span.start,
+                        end: self.previous().span.end,
+                    },
+                    ..expression
+                })
+            }
+            TokenKind::Symbol(Symbol::LeftBrace) => {
+                self.parse_record_expression(token.span.start, None)
+            }
+            TokenKind::Keyword(Keyword::If) => self.parse_if_expression(),
+            TokenKind::Keyword(Keyword::Match) => self.parse_match_expression(),
+            TokenKind::Symbol(Symbol::Dollar) => {
+                self.unexpected("`$` is a placeholder only as a call argument, as in `f($, 1)`");
+                self.bump();
+                None
+            }
+            TokenKind::Symbol(Symbol::Underscore) => {
+                let span = self.current().span;
+                self.bump();
+                self.error(
+                    "P0001",
+                    "`_` is a pattern wildcard only; use `_` in a match arm, not as a standalone expression".to_string(),
+                    self.source.range(span),
+                );
+                None
+            }
+            _ => {
+                self.unexpected("expected an expression");
+                None
+            }
+        }
+    }
+
+    pub(crate) fn parse_if_expression(&mut self) -> Option<Expression> {
+        let start = self.bump().span.start;
+        self.expect_symbol(Symbol::LeftParen, "expected `(` after `if`");
+        let condition = self.parse_expression()?;
+        self.expect_symbol(Symbol::RightParen, "expected `)` after condition");
+        let then_block = self.parse_block(true)?;
+        if !self.take_keyword(Keyword::Else) {
+            self.unexpected("value-producing `if` expressions require `else`");
+            return None;
+        }
+        let else_block = self.parse_block(true)?;
+        Some(Expression {
+            id: self.node_id(),
+            kind: ExpressionKind::If {
+                condition: Box::new(condition),
+                then_block,
+                else_block,
+            },
+            span: Span {
+                start,
+                end: self.previous().span.end,
+            },
+        })
+    }
+
+    pub(crate) fn parse_match_expression(&mut self) -> Option<Expression> {
+        let start = self.bump().span.start;
+        self.expect_symbol(Symbol::LeftParen, "expected `(` after `match`");
+        let scrutinee = self.parse_expression()?;
+        self.expect_symbol(Symbol::RightParen, "expected `)` after scrutinee");
+        self.expect_symbol(Symbol::LeftBrace, "expected `{` before match arms");
+        let mut arms = Vec::new();
+        loop {
+            if self.at_symbol(Symbol::RightBrace) || self.at_eof() {
+                break;
+            }
+            let arm_span_start = self.current().span.start;
+            let pattern = self.parse_pattern()?;
+            self.expect_symbol(Symbol::FatArrow, "expected `=>` between pattern and body");
+            let block = self.parse_block(true)?;
+            self.no_semicolon_after_brace();
+            arms.push(MatchArm {
+                pattern,
+                block,
+                span: Span {
+                    start: arm_span_start,
+                    end: self.previous().span.end,
+                },
+            });
+        }
+        self.expect_symbol(Symbol::RightBrace, "expected `}` after match arms");
+        Some(Expression {
+            id: self.node_id(),
+            kind: ExpressionKind::Match {
+                scrutinee: Box::new(scrutinee),
+                arms,
+            },
+            span: Span {
+                start,
+                end: self.previous().span.end,
+            },
+        })
+    }
+
+    /// A string literal with parts as the chain of `String.new`,
+    /// `String.with` and `String.withText` calls, in written order (06
+    /// §15.09). A call and a text piece have the literal's
+    /// range, a part's borrow the part with its braces, and its names and
+    /// fields the text inside them. A part's `String.with` callee has the
+    /// part's range, so an error about its type argument (T0037) points at
+    /// the part. Empty text pieces add no call.
+    fn interpolated_string(&mut self, pieces: &[StringPiece], literal: Span) -> Expression {
+        let mut chain = self.string_call("new", Vec::new(), literal, literal);
+        for piece in pieces {
+            let (method, argument) = match piece {
+                StringPiece::Text(text) if text.is_empty() => continue,
+                StringPiece::Text(text) => (
+                    "withText",
+                    Expression {
+                        id: self.node_id(),
+                        kind: ExpressionKind::Literal(Literal::String(text.clone())),
+                        span: literal,
+                    },
+                ),
+                StringPiece::Part(part) => ("with", self.interpolated_part(*part)),
+            };
+            let callee = if method == "with" {
+                argument.span
+            } else {
+                literal
+            };
+            chain = self.string_call(method, vec![chain, argument], callee, literal);
+        }
+        chain
+    }
+
+    /// `&a.b.c` for the part whose inner text is at `part`: each name and
+    /// field has the range of its own text, the borrow the braces too.
+    fn interpolated_part(&mut self, part: Span) -> Expression {
+        let text = self.source.slice(part).unwrap_or_default().to_owned();
+        let mut start = part.start;
+        let mut path: Option<Expression> = None;
+        for segment in text.split('.') {
+            let end = start + segment.len() as u32;
+            let (kind, span) = match path.take() {
+                None => (
+                    ExpressionKind::Name(segment.to_owned()),
+                    Span { start, end },
+                ),
+                Some(value) => (
+                    ExpressionKind::Field {
+                        value: Box::new(value),
+                        name: segment.to_owned(),
+                    },
+                    Span {
+                        start: part.start,
+                        end,
+                    },
+                ),
+            };
+            path = Some(Expression {
+                id: self.node_id(),
+                kind,
+                span,
+            });
+            start = end + 1;
+        }
+        let operand = path.expect("a part has at least one name");
+        Expression {
+            id: self.node_id(),
+            kind: ExpressionKind::Unary {
+                operator: UnaryOperator::BorrowShared,
+                operand: Box::new(operand),
+            },
+            span: Span {
+                start: part.start - 1,
+                end: part.end + 1,
+            },
+        }
+    }
+
+    /// `String.<method>(arguments)`: the call and `String` have the range
+    /// `span`, the callee `callee`.
+    fn string_call(
+        &mut self,
+        method: &str,
+        arguments: Vec<Expression>,
+        callee: Span,
+        span: Span,
+    ) -> Expression {
+        let type_name = Expression {
+            id: self.node_id(),
+            kind: ExpressionKind::Name("String".to_owned()),
+            span,
+        };
+        let callee = Expression {
+            id: self.node_id(),
+            kind: ExpressionKind::Field {
+                value: Box::new(type_name),
+                name: method.to_owned(),
+            },
+            span: callee,
+        };
+        Expression {
+            id: self.node_id(),
+            kind: ExpressionKind::Call {
+                callee: Box::new(callee),
+                arguments,
+            },
+            span,
+        }
+    }
+}

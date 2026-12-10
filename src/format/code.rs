@@ -1,0 +1,487 @@
+//! Blocks, statements and expressions (06 §15.15).
+
+use super::build::{Blanks, Builder};
+use super::doc::{render, Arm, Doc, Fit};
+use crate::ast::*;
+use crate::lexer::{Keyword, Symbol};
+use crate::source::Span;
+
+/// What a one-line block holds.
+enum Content<'t> {
+    Statement(&'t Statement),
+    Tail(&'t Expression),
+}
+
+fn statement_span(statement: &Statement) -> Span {
+    match statement {
+        Statement::Binding(binding) => binding.span,
+        Statement::Function(function) => function.span,
+        Statement::ForC(statement) => statement.span,
+        Statement::Return { span, .. }
+        | Statement::Assignment { span, .. }
+        | Statement::CompoundAssignment { span, .. }
+        | Statement::Expression { span, .. }
+        | Statement::Unsafe { span, .. }
+        | Statement::If { span, .. }
+        | Statement::ForEach { span, .. }
+        | Statement::Destructure { span, .. }
+        | Statement::While { span, .. } => *span,
+    }
+}
+
+/// The one statement or value of a block that may print on one line.
+fn single(block: &Block) -> Option<Content<'_>> {
+    match (block.statements.as_slice(), &block.tail) {
+        ([statement], None) => Some(Content::Statement(statement)),
+        ([], Some(tail)) => Some(Content::Tail(tail)),
+        _ => None,
+    }
+}
+
+impl Builder<'_> {
+    /// A function's body: on the signature's line when it is a single
+    /// `return` and fits, otherwise one statement per line.
+    pub(super) fn function_body(&mut self, body: &Block, out: &mut Vec<Doc>) {
+        let returns = matches!(
+            single(body),
+            Some(Content::Statement(Statement::Return { .. }))
+        );
+        if returns && !self.has_comment_in(body.span) {
+            let docs = self.short_block(body);
+            out.push(Doc::group(docs, Fit::Width));
+        } else {
+            self.block(body, out);
+        }
+    }
+
+    /// `{ content }`, which the enclosing group or `match` prints on one
+    /// line or breaks.
+    fn short_block(&mut self, block: &Block) -> Vec<Doc> {
+        let (open, end) = self.range(block.span);
+        let close = end - 1;
+        let mut docs = Vec::new();
+        self.to(open, &mut docs);
+        self.emit(open, &mut docs);
+        let content = single(block);
+        let inner = self.indented(|builder, docs| {
+            builder.line(Doc::Line, docs);
+            match content {
+                Some(Content::Statement(statement)) => builder.statement(statement, docs),
+                Some(Content::Tail(tail)) => builder.expression(tail, docs),
+                None => {}
+            }
+            builder.to(close, docs);
+        });
+        docs.push(inner);
+        self.line(Doc::Line, &mut docs);
+        self.emit(close, &mut docs);
+        docs
+    }
+
+    /// A block, always one statement per line; `{}` when empty.
+    pub(super) fn block(&mut self, block: &Block, out: &mut Vec<Doc>) {
+        let (open, end) = self.range(block.span);
+        let close = end - 1;
+        self.to(open, out);
+        self.emit(open, out);
+        // A `for` over a pattern starts its body with a statement the parser
+        // made from the header: it is not written inside the braces.
+        let inside_start = self.tokens[open].span.end;
+        let statements: Vec<&Statement> = block
+            .statements
+            .iter()
+            .filter(|statement| statement_span(statement).start >= inside_start)
+            .collect();
+        let empty = statements.is_empty() && block.tail.is_none();
+        let inside = Span {
+            start: self.tokens[open].span.end,
+            end: self.tokens[close].span.start,
+        };
+        if empty && !self.has_comment_in(inside) {
+            self.to(close, out);
+            self.emit(close, out);
+            return;
+        }
+        let inner = self.indented(|builder, docs| {
+            builder.line(Doc::Hard, docs);
+            let mut spans: Vec<Span> = statements.iter().map(|s| statement_span(s)).collect();
+            if let Some(tail) = &block.tail {
+                spans.push(tail.span);
+            }
+            let ends = builder.ends(&spans, close);
+            let count = statements.len();
+            let pieces = ends
+                .into_iter()
+                .enumerate()
+                .map(|(index, end)| {
+                    builder.piece(end, |builder, docs| {
+                        if index < count {
+                            builder.statement(statements[index], docs);
+                        } else if let Some(tail) = &block.tail {
+                            builder.child(tail, docs);
+                        }
+                    })
+                })
+                .collect();
+            docs.extend(Builder::join(pieces, Blanks::Kept));
+            builder.end_comments(close, docs);
+        });
+        out.push(inner);
+        self.line(Doc::Hard, out);
+        self.emit(close, out);
+    }
+
+    pub(super) fn statement(&mut self, statement: &Statement, out: &mut Vec<Doc>) {
+        match statement {
+            Statement::Binding(binding) => self.child(&binding.value, out),
+            Statement::Function(function) => self.function(function, None, out),
+            Statement::Return { value, .. } => {
+                if let Some(value) = value {
+                    self.child(value, out);
+                }
+            }
+            Statement::Assignment { target, value, .. }
+            | Statement::CompoundAssignment { target, value, .. } => {
+                self.child(target, out);
+                self.child(value, out);
+            }
+            Statement::Expression { expression, .. } => self.child(expression, out),
+            Statement::Unsafe { block, .. } => self.block(block, out),
+            Statement::If {
+                condition,
+                then_block,
+                else_block,
+                ..
+            } => self.if_else(condition, then_block, else_block.as_deref(), out),
+            Statement::ForEach { iterable, body, .. } => {
+                self.child(iterable, out);
+                self.block(body, out);
+            }
+            Statement::ForC(statement) => {
+                self.child(&statement.binding.value, out);
+                self.child(&statement.condition, out);
+                self.child(&statement.update_target, out);
+                self.child(&statement.update_value, out);
+                self.block(&statement.body, out);
+            }
+            Statement::Destructure { value, .. } => self.child(value, out),
+            Statement::While {
+                condition, body, ..
+            } => {
+                self.child(condition, out);
+                self.block(body, out);
+            }
+        }
+    }
+
+    /// `if`, and `else` on its own line after the `}`.
+    fn if_else(
+        &mut self,
+        condition: &Expression,
+        then_block: &Block,
+        else_block: Option<&Block>,
+        out: &mut Vec<Doc>,
+    ) {
+        self.child(condition, out);
+        self.block(then_block, out);
+        if let Some(else_block) = else_block {
+            self.line(Doc::Hard, out);
+            self.block(else_block, out);
+        }
+    }
+
+    /// The tokens before `expression`, then the expression.
+    pub(super) fn child(&mut self, expression: &Expression, out: &mut Vec<Doc>) {
+        let start = self.first(expression.span.start);
+        self.to(start, out);
+        self.expression(expression, out);
+    }
+
+    pub(super) fn expression(&mut self, expression: &Expression, out: &mut Vec<Doc>) {
+        match &expression.kind {
+            ExpressionKind::Record { fields, .. } => self.record(expression, fields, out),
+            ExpressionKind::Lambda { body, .. } => {
+                let returns = matches!(
+                    single(body),
+                    Some(Content::Statement(Statement::Return { .. }))
+                );
+                if returns && !self.has_comment_in(body.span) {
+                    let docs = self.short_block(body);
+                    out.push(Doc::group(docs, Fit::Width));
+                } else {
+                    self.block(body, out);
+                }
+            }
+            ExpressionKind::Match { scrutinee, arms } => {
+                self.match_expression(expression, scrutinee, arms, out)
+            }
+            ExpressionKind::If {
+                condition,
+                then_block,
+                else_block,
+            } => self.if_else(condition, then_block, Some(else_block), out),
+            ExpressionKind::Conditional { .. } => self.conditional(expression, out),
+            ExpressionKind::Binary {
+                operator: BinaryOperator::Pipeline,
+                ..
+            } => self.pipeline(expression, out),
+            ExpressionKind::Unary { operand, .. } => self.child(operand, out),
+            ExpressionKind::Binary { left, right, .. } => {
+                self.child(left, out);
+                self.child(right, out);
+            }
+            ExpressionKind::Call { callee, arguments } => {
+                self.child(callee, out);
+                for argument in arguments {
+                    self.child(argument, out);
+                }
+            }
+            ExpressionKind::Field { value, .. } | ExpressionKind::Turbofish { value, .. } => {
+                self.child(value, out)
+            }
+            ExpressionKind::Index { value, index } => {
+                self.child(value, out);
+                self.child(index, out);
+            }
+            ExpressionKind::Range { start, end } => {
+                self.child(start, out);
+                self.child(end, out);
+            }
+            ExpressionKind::Tuple(elements) => {
+                for element in elements {
+                    self.child(element, out);
+                }
+            }
+            ExpressionKind::Literal(_) | ExpressionKind::Name(_) | ExpressionKind::Placeholder => {}
+        }
+        let (_, end) = self.range(expression.span);
+        self.to(end, out);
+    }
+
+    /// A record literal: on one line without the last field's `;` when it
+    /// fits, otherwise one field per line, each ending in `;`.
+    fn record(
+        &mut self,
+        expression: &Expression,
+        fields: &[RecordInitializer],
+        out: &mut Vec<Doc>,
+    ) {
+        let (_, end) = self.range(expression.span);
+        let Some(open) = self.find(Symbol::LeftBrace, end) else {
+            return;
+        };
+        let close = self.matching(open);
+        self.to(open, out);
+        if fields.is_empty() {
+            self.emit(open, out);
+            self.to(close + 1, out);
+            return;
+        }
+        let mut group = Vec::new();
+        self.emit(open, &mut group);
+        let inner = self.indented(|builder, docs| {
+            builder.line(Doc::Line, docs);
+            for (index, field) in fields.iter().enumerate() {
+                let value = match field {
+                    RecordInitializer::Field { value, .. } | RecordInitializer::Update(value) => {
+                        value
+                    }
+                };
+                builder.child(value, docs);
+                let last = index + 1 == fields.len();
+                let separator = builder.first(value.span.end);
+                let has_separator = separator < close && builder.is(separator, Symbol::Semicolon);
+                if last {
+                    builder.to(separator, docs);
+                    if has_separator {
+                        builder.drop_token(separator);
+                    }
+                    if matches!(field, RecordInitializer::Field { .. }) {
+                        docs.push(Doc::IfBreak(
+                            Box::new(Doc::Text(";".to_owned())),
+                            Box::new(Doc::Text(String::new())),
+                        ));
+                    }
+                } else {
+                    if has_separator {
+                        builder.to(separator + 1, docs);
+                    }
+                    builder.line(Doc::Line, docs);
+                }
+            }
+            builder.to(close, docs);
+        });
+        group.push(inner);
+        self.line(Doc::Line, &mut group);
+        self.emit(close, &mut group);
+        out.push(Doc::group(group, Fit::Width));
+    }
+
+    fn match_expression(
+        &mut self,
+        expression: &Expression,
+        scrutinee: &Expression,
+        arms: &[MatchArm],
+        out: &mut Vec<Doc>,
+    ) {
+        self.child(scrutinee, out);
+        let (_, end) = self.range(expression.span);
+        let Some(open) = self.find(Symbol::LeftBrace, end) else {
+            return;
+        };
+        let close = self.matching(open);
+        self.to(open, out);
+        self.emit(open, out);
+        let inner = self.indented(|builder, docs| {
+            builder.line(Doc::Hard, docs);
+            let spans: Vec<Span> = arms.iter().map(|arm| arm.span).collect();
+            let ends = builder.ends(&spans, close);
+            let mut built = Vec::new();
+            for (arm, end) in arms.iter().zip(ends) {
+                let (lead, _) = builder.lead(builder.cursor);
+                builder.last = super::build::Last::Start;
+                let mut pattern = Vec::new();
+                let (_, pattern_end) = builder.range(arm.pattern.span);
+                builder.to(pattern_end, &mut pattern);
+                let rendered = render(&pattern, 0);
+                let width = (!rendered.contains('\n')).then(|| rendered.chars().count());
+                let mut body = Vec::new();
+                let (block_open, _) = builder.range(arm.block.span);
+                builder.to(block_open, &mut body);
+                if single(&arm.block).is_some() && !builder.has_comment_in(arm.block.span) {
+                    let short = builder.short_block(&arm.block);
+                    body.extend(short);
+                } else {
+                    builder.block(&arm.block, &mut body);
+                }
+                builder.to(end, &mut body);
+                let trail = builder.trail();
+                built.push((lead, pattern, width, body, trail));
+            }
+            let widest = built
+                .iter()
+                .filter_map(|(_, _, width, _, _)| *width)
+                .max()
+                .unwrap_or(0);
+            let arms = built
+                .into_iter()
+                .map(|(lead, mut pattern, width, body, trail)| {
+                    let pad = widest - width.unwrap_or(widest);
+                    pattern.push(Doc::IfBreak(
+                        Box::new(Doc::Text(String::new())),
+                        Box::new(Doc::Text(" ".repeat(pad))),
+                    ));
+                    pattern.extend(body);
+                    Arm {
+                        lead,
+                        body: pattern,
+                        trail,
+                    }
+                })
+                .collect();
+            docs.push(Doc::arms(arms));
+            builder.end_comments(close, docs);
+        });
+        out.push(inner);
+        self.line(Doc::Hard, out);
+        self.emit(close, out);
+    }
+
+    /// Whether `expression` follows `=` or `return`: broken, its first
+    /// operand starts a line too (06 §15.15 "Pipelines and `?:`").
+    fn leads(&self, expression: &Expression) -> bool {
+        let head = self.first(expression.span.start);
+        head > 0
+            && (self.is_keyword(head - 1, Keyword::Return) || self.is(head - 1, Symbol::Assign))
+    }
+
+    /// `a ? b : c ? d : e`: when it doesn't fit, each `? …` and `: …` on
+    /// its own line, level with each other, and after `=` or `return` the
+    /// first condition too (06 §15.15 "Pipelines and `?:`").
+    fn conditional(&mut self, expression: &Expression, out: &mut Vec<Doc>) {
+        let mut links = Vec::new();
+        let mut current = expression;
+        while let ExpressionKind::Conditional {
+            condition,
+            then_value,
+            else_value,
+        } = &current.kind
+        {
+            links.push((condition.as_ref(), then_value.as_ref()));
+            current = else_value;
+            if self.is(self.first(current.span.start), Symbol::LeftParen) {
+                break;
+            }
+        }
+        let last = current;
+        let mut group = Vec::new();
+        let (condition, then_value) = links[0];
+        let lead = self.leads(expression);
+        if !lead {
+            self.child(condition, &mut group);
+        }
+        let inner = self.indented(|builder, docs| {
+            if lead {
+                builder.line(Doc::Line, docs);
+                builder.child(condition, docs);
+            }
+            builder.line(Doc::Line, docs);
+            builder.child(then_value, docs);
+            for (condition, then_value) in &links[1..] {
+                builder.line(Doc::Line, docs);
+                builder.child(condition, docs);
+                builder.line(Doc::Line, docs);
+                builder.child(then_value, docs);
+            }
+            builder.line(Doc::Line, docs);
+            builder.child(last, docs);
+        });
+        group.push(inner);
+        out.push(Doc::group(group, Fit::Width));
+    }
+
+    /// `a |> f |> g`: when it doesn't fit, each `|>` starts a line, and
+    /// after `=` or `return` the head too (06 §15.15 "Pipelines and `?:`").
+    fn pipeline(&mut self, expression: &Expression, out: &mut Vec<Doc>) {
+        let mut stages = Vec::new();
+        let mut current = expression;
+        while let ExpressionKind::Binary {
+            operator: BinaryOperator::Pipeline,
+            left,
+            right,
+        } = &current.kind
+        {
+            stages.push(right.as_ref());
+            current = left;
+            let nested = matches!(
+                current.kind,
+                ExpressionKind::Binary {
+                    operator: BinaryOperator::Pipeline,
+                    ..
+                }
+            );
+            if nested && self.is(self.first(current.span.start), Symbol::LeftParen) {
+                break;
+            }
+        }
+        stages.push(current);
+        stages.reverse();
+        let lead = self.leads(expression);
+        let mut group = Vec::new();
+        if !lead {
+            self.child(stages[0], &mut group);
+        }
+        let inner = self.indented(|builder, docs| {
+            if lead {
+                builder.line(Doc::Line, docs);
+                builder.child(stages[0], docs);
+            }
+            for stage in &stages[1..] {
+                builder.line(Doc::Line, docs);
+                builder.child(stage, docs);
+            }
+        });
+        group.push(inner);
+        out.push(Doc::group(group, Fit::Width));
+    }
+}

@@ -1,0 +1,813 @@
+use super::*;
+use crate::ast::ParameterMode;
+
+pub(super) fn symbol_info(
+    resolved: &ResolvedProject,
+    analysis: Checked<'_>,
+    symbol: &Symbol,
+) -> SymbolInfo {
+    let checked = analysis.types;
+    let effects = analysis.effects;
+    let symbol_type = checked.symbol_types.get(&symbol.key);
+    // A method an impl inherits has the trait's default as its function.
+    let written = function_for_symbol(resolved, &symbol.key);
+    let inherited = written
+        .is_none()
+        .then(|| resolved.inherited_method(&symbol.key))
+        .flatten();
+    let function = written.or(inherited.as_ref().map(|inherited| inherited.method));
+    let mut signature =
+        function.and_then(|function| signature_for_function(checked, function, symbol_type?));
+    if let (Some(signature), Some(function), Some(sources)) = (
+        signature.as_mut(),
+        function,
+        analysis.result_sources.get(&symbol.key),
+    ) {
+        signature.views = sources
+            .iter()
+            .filter_map(|index| function.parameters.get(*index))
+            .map(|parameter| parameter.name.clone())
+            .collect();
+    }
+    let parameters = signature
+        .as_ref()
+        .map(|signature| {
+            signature
+                .parameters
+                .iter()
+                .map(|parameter| OwnershipParameter {
+                    name: parameter.name.clone(),
+                    mode: parameter.passing,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let result_mode = match signature.as_ref() {
+        Some(signature) if !signature.views.is_empty() => ResultMode::Borrowed,
+        Some(Signature {
+            result: TypeExpr::Primitive { name },
+            ..
+        }) if name == "unit" => ResultMode::Unit,
+        Some(Signature {
+            result: TypeExpr::Reference { .. },
+            ..
+        }) => ResultMode::Borrowed,
+        Some(_) => ResultMode::Owned,
+        None => ResultMode::Unknown,
+    };
+
+    SymbolInfo {
+        symbol: SymbolRef {
+            module: symbol.key.module.join(":"),
+            name: symbol.key.name.clone(),
+            kind: symbol_kind(symbol.key.kind),
+        },
+        exported: symbol.exported,
+        type_expr: symbol_type.and_then(|ty| type_expr_from_type(checked, ty)),
+        signature,
+        ownership: OwnershipInfo {
+            parameters,
+            result_mode,
+        },
+        // Known only where the effect analysis computed the set, so an
+        // unknown set is never reported as "pure".
+        effects: match effects.get(&symbol.key) {
+            Some(names) => EffectInfo {
+                status: EffectStatus::Known,
+                names: names.names(),
+            },
+            None => EffectInfo {
+                status: EffectStatus::Unknown,
+                names: Vec::new(),
+            },
+        },
+        constraints: constraints_for(resolved, &symbol.key),
+        declaration: symbol.declaration.clone(),
+        inherited_from: inherited.map(|inherited| SymbolRef {
+            module: inherited.trait_key.module.join(":"),
+            name: inherited.trait_key.name.clone(),
+            kind: symbol_kind(inherited.trait_key.kind),
+        }),
+    }
+}
+
+/// A generic declaration's bounds, one per parameter and bound in written
+/// order: `S: Sequence<Item = E>`, `E: Copy`. A
+/// function's, a type's and a trait's, and a method's: its impl's, then
+/// its own.
+fn constraints_for(resolved: &ResolvedProject, key: &SymbolKey) -> Vec<String> {
+    let method = key.split_member();
+    // A method's impl may be in another module than its type.
+    for module in &resolved.modules {
+        if module.module_path != key.module && key.kind != SymbolKind::Method {
+            continue;
+        }
+        for declaration in &module.ast.declarations {
+            match (&declaration.kind, key.kind) {
+                (DeclarationKind::Function(function), SymbolKind::Function)
+                    if function.name == key.name =>
+                {
+                    return bounds_text(
+                        resolved,
+                        module,
+                        &function.type_parameters,
+                        &function.where_clause,
+                    );
+                }
+                (DeclarationKind::Type(declaration), SymbolKind::Type)
+                    if declaration.name == key.name =>
+                {
+                    return bounds_text(resolved, module, &declaration.type_parameters, &[]);
+                }
+                (DeclarationKind::Trait(declaration), SymbolKind::Trait)
+                    if declaration.name == key.name =>
+                {
+                    return bounds_text(resolved, module, &declaration.type_parameters, &[]);
+                }
+                (DeclarationKind::Impl(implementation), SymbolKind::Method) => {
+                    let Some((owner, name)) = method else {
+                        continue;
+                    };
+                    // The impl's target as resolved; a builtin type, which
+                    // resolves to nothing, by its written name.
+                    let resolved_target = resolved
+                        .reference_index
+                        .get(&module.key(implementation.target.id));
+                    let target = match resolved_target {
+                        Some(ReferenceTarget::Global(target)) => {
+                            target.module == key.module && target.name == owner
+                        }
+                        Some(_) => false,
+                        None => {
+                            module.module_path == key.module
+                                && implementation.target.written() == owner
+                        }
+                    };
+                    let Some(function) = implementation
+                        .methods
+                        .iter()
+                        .find(|function| function.name == name)
+                        .filter(|_| target)
+                    else {
+                        continue;
+                    };
+                    let mut constraints =
+                        bounds_text(resolved, module, &implementation.type_parameters, &[]);
+                    constraints.extend(bounds_text(
+                        resolved,
+                        module,
+                        &function.type_parameters,
+                        &function.where_clause,
+                    ));
+                    return constraints;
+                }
+                _ => {}
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// The bounds of `parameters` and the `where` predicates, as written.
+fn bounds_text(
+    resolved: &ResolvedProject,
+    module: &crate::resolver::ResolvedModule,
+    parameters: &[crate::ast::TypeParameter],
+    where_clause: &[crate::ast::WherePredicate],
+) -> Vec<String> {
+    let mut constraints = Vec::new();
+    for parameter in parameters {
+        let Some(info) = resolved.type_parameters.get(&module.key(parameter.id)) else {
+            continue;
+        };
+        // Written order: the parameter's list, then `where`.
+        let mut written: Vec<String> = parameter
+            .bounds
+            .iter()
+            .chain(
+                where_clause
+                    .iter()
+                    .filter(|predicate| predicate.ty.path == [parameter.name.clone()])
+                    .flat_map(|predicate| &predicate.bounds),
+            )
+            .map(crate::ast::TypeExpression::written)
+            .filter(|bound| info.bounds.contains(bound))
+            .collect();
+        let mut seen = std::collections::BTreeSet::new();
+        written.retain(|bound| seen.insert(bound.clone()));
+        constraints.extend(
+            written
+                .into_iter()
+                .map(|bound| format!("{}: {bound}", info.name)),
+        );
+    }
+    // Predicates on other types (`Pair<T>: Show`), in written order.
+    for predicate in where_clause {
+        let bare = parameters
+            .iter()
+            .any(|parameter| predicate.ty.path == [parameter.name.clone()]);
+        if bare || predicate.bounds.is_empty() {
+            continue;
+        }
+        let bounds: Vec<String> = predicate
+            .bounds
+            .iter()
+            .map(crate::ast::TypeExpression::written)
+            .collect();
+        constraints.push(format!(
+            "{}: {}",
+            predicate.ty.written(),
+            bounds.join(" + ")
+        ));
+    }
+    constraints
+}
+
+pub(super) fn signature_for_function(
+    checked: &TypeCheckOutput,
+    function: &Function,
+    ty: &Type,
+) -> Option<Signature> {
+    let Type::Function(parameter_types, result_type) = ty else {
+        return None;
+    };
+    let skip_receiver = usize::from(function.declared_receiver().is_some());
+    let expected_params = function.parameters.len().saturating_sub(skip_receiver);
+    if parameter_types.len() != expected_params {
+        return None;
+    }
+    let parameters = function
+        .parameters
+        .iter()
+        .skip(skip_receiver)
+        .zip(parameter_types)
+        .map(|(parameter, ty)| {
+            let passing = match parameter.mode {
+                ParameterMode::Read => PassingMode::SharedBorrow,
+                ParameterMode::Mut => PassingMode::MutableBorrow,
+                ParameterMode::Move => PassingMode::Value,
+            };
+            Some(SignatureParameter {
+                name: parameter.name.clone(),
+                r#type: type_expr_from_type(checked, ty)?,
+                passing,
+                mode: Some(parameter.mode.into()),
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(Signature {
+        parameters,
+        result: type_expr_from_type(checked, result_type)?,
+        views: Vec::new(),
+    })
+}
+
+pub(super) fn function_for_symbol<'a>(
+    resolved: &'a ResolvedProject,
+    key: &SymbolKey,
+) -> Option<&'a Function> {
+    for module in &resolved.modules {
+        for declaration in &module.ast.declarations {
+            match &declaration.kind {
+                DeclarationKind::Function(function)
+                    if key.kind == SymbolKind::Function
+                        && module.module_path == key.module
+                        && key.name == function.name =>
+                {
+                    return Some(function);
+                }
+                DeclarationKind::Impl(implementation) => {
+                    let target = resolved
+                        .reference_index
+                        .get(&module.key(implementation.target.id));
+                    let Some(ReferenceTarget::Global(target)) = target else {
+                        continue;
+                    };
+                    for method in &implementation.methods {
+                        if key.kind == SymbolKind::Method
+                            && target.module == key.module
+                            && SymbolKey::member_name(&target.name, &method.name) == key.name
+                        {
+                            return Some(method);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn symbol_kind(kind: SymbolKind) -> SemanticSymbolKind {
+    match kind {
+        SymbolKind::Type => SemanticSymbolKind::Type,
+        SymbolKind::Function => SemanticSymbolKind::Function,
+        SymbolKind::Value => SemanticSymbolKind::Value,
+        SymbolKind::Method => SemanticSymbolKind::Method,
+        SymbolKind::Variant => SemanticSymbolKind::Variant,
+        SymbolKind::Trait => SemanticSymbolKind::Trait,
+    }
+}
+
+/// `ty` as the semantic model writes it; `None` for an unknown or an error.
+/// `checked` gives each closure's lambda its range.
+pub(super) fn type_expr_from_type(checked: &TypeCheckOutput, ty: &Type) -> Option<TypeExpr> {
+    let convert = |ty: &Type| type_expr_from_type(checked, ty);
+    Some(match ty {
+        Type::Unit => TypeExpr::Primitive {
+            name: "unit".to_owned(),
+        },
+        Type::Never => TypeExpr::Primitive {
+            name: "never".to_owned(),
+        },
+        Type::Bool => TypeExpr::Primitive {
+            name: "bool".to_owned(),
+        },
+        Type::Char => TypeExpr::Primitive {
+            name: "char".to_owned(),
+        },
+        Type::Str => TypeExpr::Primitive {
+            name: "str".to_owned(),
+        },
+        // A length stands only as `Array`'s argument, written there.
+        Type::Length(_) => return None,
+        Type::Integer { signed, bits } => TypeExpr::Primitive {
+            name: format!("{}{bits}", if *signed { "i" } else { "u" }),
+        },
+        Type::Isize => TypeExpr::Primitive {
+            name: "isize".to_owned(),
+        },
+        Type::Usize => TypeExpr::Primitive {
+            name: "usize".to_owned(),
+        },
+        Type::Float { bits } => TypeExpr::Primitive {
+            name: format!("f{bits}"),
+        },
+        Type::Named(key, arguments) => {
+            let mut named = type_expr_from_key(key);
+            if let TypeExpr::Named {
+                arguments: named_arguments,
+                ..
+            } = &mut named
+            {
+                *named_arguments = arguments
+                    .iter()
+                    .map(|argument| match argument {
+                        Type::Length(length) => Some(TypeArgument::IntegerConstant {
+                            integer_constant: length.to_string(),
+                        }),
+                        argument => convert(argument).map(TypeArgument::Type),
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+            }
+            named
+        }
+        Type::Parameter { name, .. } => TypeExpr::Parameter { name: name.clone() },
+        Type::Projection {
+            base,
+            trait_key,
+            arguments,
+            associated,
+        } => TypeExpr::Projection {
+            base: Box::new(convert(base)?),
+            module: trait_key.module.join(":"),
+            name: trait_key.name.clone(),
+            arguments: arguments
+                .iter()
+                .map(|argument| convert(argument).map(TypeArgument::Type))
+                .collect::<Option<Vec<_>>>()?,
+            associated: associated.clone(),
+        },
+        Type::Reference { mutable, target } => TypeExpr::Reference {
+            mutable: *mutable,
+            target: Box::new(convert(target)?),
+        },
+        Type::Closure {
+            lambda,
+            parameters,
+            result,
+            ..
+        } => TypeExpr::Closure {
+            lambda: checked
+                .expressions
+                .iter()
+                .find(|expression| expression.node == *lambda)?
+                .range
+                .clone(),
+            parameters: parameters.iter().map(convert).collect::<Option<Vec<_>>>()?,
+            result: Box::new(convert(result)?),
+        },
+        Type::Tuple(elements) => TypeExpr::Tuple {
+            elements: elements.iter().map(convert).collect::<Option<Vec<_>>>()?,
+        },
+        Type::Function(parameters, result) => TypeExpr::Function {
+            parameters: parameters.iter().map(convert).collect::<Option<Vec<_>>>()?,
+            result: Box::new(convert(result)?),
+        },
+        Type::DynamicFunction {
+            parameters,
+            result,
+            effects,
+            capabilities,
+        } => TypeExpr::DynamicFunction {
+            parameters: parameters.iter().map(convert).collect::<Option<Vec<_>>>()?,
+            result: Box::new(convert(result)?),
+            effects: effects.names(),
+            capabilities: capabilities
+                .names()
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        },
+        Type::DynamicTrait {
+            trait_key,
+            arguments,
+            associated,
+            effects,
+            capabilities,
+        } => TypeExpr::DynamicTrait {
+            module: trait_key.module.join(":"),
+            name: trait_key.name.clone(),
+            arguments: arguments
+                .iter()
+                .map(|argument| convert(argument).map(TypeArgument::Type))
+                .collect::<Option<Vec<_>>>()?,
+            associated: associated
+                .iter()
+                .map(|(name, ty)| Some((name.clone(), convert(ty)?)))
+                .collect::<Option<_>>()?,
+            effects: effects.names(),
+            capabilities: capabilities
+                .names()
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        },
+        Type::Variable(_) | Type::Error => return None,
+    })
+}
+
+pub(super) fn type_expr_from_key(key: &SymbolKey) -> TypeExpr {
+    if key.module == ["builtin"] {
+        TypeExpr::Primitive {
+            name: key.name.clone(),
+        }
+    } else {
+        TypeExpr::Named {
+            module: key.module.join(":"),
+            name: key.name.clone(),
+            arguments: Vec::new(),
+        }
+    }
+}
+
+pub(super) fn type_infos_for_module(
+    resolved: &ResolvedProject,
+    module: &crate::resolver::ResolvedModule,
+) -> Vec<TypeInfo> {
+    if resolved.diagnostics.iter().any(|diagnostic| {
+        diagnostic.primary.path == module.source_path && diagnostic.severity == Severity::Error
+    }) {
+        return Vec::new();
+    }
+    module
+        .ast
+        .declarations
+        .iter()
+        .filter_map(|declaration| {
+            if let DeclarationKind::Trait(trait_decl) = &declaration.kind {
+                return Some(TypeInfo {
+                    r#type: TypeRef {
+                        module: module.module_path.join(":"),
+                        name: trait_decl.name.clone(),
+                    },
+                    type_parameters: trait_decl
+                        .type_parameters
+                        .iter()
+                        .map(|parameter| parameter.name.clone())
+                        .collect(),
+                    kind: TypeDefinitionKind::Trait,
+                    fields: Vec::new(),
+                    variants: Vec::new(),
+                    thread_safety: None,
+                    associated_types: trait_decl
+                        .associated_types
+                        .iter()
+                        .map(|associated| associated.name.clone())
+                        .collect(),
+                    traits: Vec::new(),
+                    table: None,
+                });
+            }
+            let DeclarationKind::Type(type_declaration) = &declaration.kind else {
+                return None;
+            };
+            let (kind, fields, variants) = match &type_declaration.definition {
+                TypeDefinition::Record(fields) => (
+                    TypeDefinitionKind::Record,
+                    field_infos(resolved, module, fields),
+                    Vec::new(),
+                ),
+                TypeDefinition::Union(variants) => {
+                    let variants = variants
+                        .iter()
+                        .map(|variant| {
+                            let literal_value =
+                                variant.constant.as_ref().map(literal_value_from_ast);
+                            let (payload_kind, fields) = if literal_value.is_some() {
+                                (PayloadKind::Literal, Vec::new())
+                            } else if let Some(fields) = &variant.fields {
+                                (PayloadKind::Struct, field_infos(resolved, module, fields))
+                            } else if let Some(record_fields) =
+                                record_fields_for_variant(module, &variant.name)
+                            {
+                                (
+                                    PayloadKind::Record,
+                                    field_infos(resolved, module, record_fields),
+                                )
+                            } else {
+                                (PayloadKind::Unit, Vec::new())
+                            };
+                            VariantInfo {
+                                name: variant.name.clone(),
+                                payload_kind,
+                                fields,
+                                literal_value,
+                                code: None,
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    (TypeDefinitionKind::Union, Vec::new(), variants)
+                }
+                TypeDefinition::Schema(fields) => (
+                    TypeDefinitionKind::Schema,
+                    field_infos(resolved, module, fields),
+                    Vec::new(),
+                ),
+            };
+            let mut fields = fields;
+            fields.sort_by(|left, right| left.name.cmp(&right.name));
+            let mut variants = variants;
+            variants.sort_by(|left, right| left.name.cmp(&right.name));
+            for variant in &mut variants {
+                variant
+                    .fields
+                    .sort_by(|left, right| left.name.cmp(&right.name));
+            }
+            Some(TypeInfo {
+                r#type: TypeRef {
+                    module: module.module_path.join(":"),
+                    name: type_declaration.name.clone(),
+                },
+                type_parameters: type_declaration
+                    .type_parameters
+                    .iter()
+                    .map(|parameter| parameter.name.clone())
+                    .collect(),
+                kind,
+                fields,
+                variants,
+                associated_types: Vec::new(),
+                traits: Vec::new(),
+                table: type_declaration.table.map(|options| TableInfo {
+                    handles: options.handles,
+                    storage: (kind == TypeDefinitionKind::Union)
+                        .then(|| "soa-per-variant".to_owned()),
+                }),
+                thread_safety: None,
+            })
+        })
+        .collect()
+}
+
+pub(super) fn field_infos(
+    resolved: &ResolvedProject,
+    module: &crate::resolver::ResolvedModule,
+    fields: &[crate::ast::FieldDeclaration],
+) -> Vec<FieldInfo> {
+    fields
+        .iter()
+        .map(|field| FieldInfo {
+            name: field.name.clone(),
+            r#type: type_expr_for_expression(resolved, module, &field.ty),
+            flatten: field.flatten,
+        })
+        .collect()
+}
+
+/// The `+ Send + Sync` a written `dyn` type states (03 §10.01).
+fn written_capabilities(expression: &crate::ast::TypeExpression) -> Vec<String> {
+    expression
+        .capabilities
+        .names()
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
+pub(super) fn type_expr_for_expression(
+    resolved: &ResolvedProject,
+    module: &crate::resolver::ResolvedModule,
+    expression: &crate::ast::TypeExpression,
+) -> Option<TypeExpr> {
+    let base = if let Some(callable) = &expression.callable {
+        let effects = callable.effects.names();
+        TypeExpr::DynamicFunction {
+            parameters: callable
+                .parameters
+                .iter()
+                .map(|parameter| type_expr_for_expression(resolved, module, parameter))
+                .collect::<Option<_>>()?,
+            result: Box::new(type_expr_for_expression(
+                resolved,
+                module,
+                &callable.result,
+            )?),
+            effects,
+            capabilities: written_capabilities(expression),
+        }
+    } else {
+        let target = resolved.reference_index.get(&module.key(expression.id))?;
+        match target {
+            ReferenceTarget::Global(key) if expression.dynamic => TypeExpr::DynamicTrait {
+                module: key.module.join(":"),
+                name: key.name.clone(),
+                arguments: expression
+                    .arguments
+                    .iter()
+                    .map(|argument| {
+                        type_expr_for_expression(resolved, module, argument).map(TypeArgument::Type)
+                    })
+                    .collect::<Option<_>>()?,
+                associated: expression
+                    .associated
+                    .iter()
+                    .map(|argument| {
+                        Some((
+                            argument.name.clone(),
+                            type_expr_for_expression(resolved, module, &argument.ty)?,
+                        ))
+                    })
+                    .collect::<Option<_>>()?,
+                effects: expression.effects.names(),
+                capabilities: written_capabilities(expression),
+            },
+            ReferenceTarget::Global(key) => match type_expr_from_key(key) {
+                TypeExpr::Named {
+                    module: path, name, ..
+                } => TypeExpr::Named {
+                    module: path,
+                    name,
+                    arguments: expression
+                        .arguments
+                        .iter()
+                        .map(|argument| match argument.constant {
+                            Some(length) => Some(TypeArgument::IntegerConstant {
+                                integer_constant: length.to_string(),
+                            }),
+                            None => type_expr_for_expression(resolved, module, argument)
+                                .map(TypeArgument::Type),
+                        })
+                        .collect::<Option<_>>()?,
+                },
+                primitive => primitive,
+            },
+            ReferenceTarget::Local { node, .. } => {
+                let base = TypeExpr::Parameter {
+                    name: resolved.type_parameters.get(node)?.name.clone(),
+                };
+                match resolved.projections.get(&module.key(expression.id)) {
+                    Some((parameter, associated)) => {
+                        projection_expr(resolved, base, *parameter, associated)?
+                    }
+                    None => base,
+                }
+            }
+            ReferenceTarget::GlobalVariant(_, _) => return None,
+        }
+    };
+    // `&mut &T`: the first marker is the outermost reference.
+    Some(
+        expression
+            .references
+            .iter()
+            .rev()
+            .fold(base, |target, reference| TypeExpr::Reference {
+                mutable: *reference == crate::ast::ReferenceKind::Mutable,
+                target: Box::new(target),
+            }),
+    )
+}
+
+/// `S.Item` as written: the first bound of `S` whose trait declares
+/// `Item`, with the bound's arguments (01 §05.06). `None` when no bound
+/// declares it (T0074).
+fn projection_expr(
+    resolved: &ResolvedProject,
+    base: TypeExpr,
+    parameter: crate::resolver::NodeKey,
+    associated: &str,
+) -> Option<TypeExpr> {
+    let module = resolved
+        .modules
+        .iter()
+        .find(|module| module.id == parameter.module)?;
+    resolved
+        .trait_bounds
+        .get(&parameter)?
+        .iter()
+        .find_map(|bound| {
+            let Some(ReferenceTarget::Global(key)) =
+                resolved.reference_index.get(&module.key(bound.id))
+            else {
+                return None;
+            };
+            let declares = resolved.modules.iter().any(|candidate| {
+                candidate.module_path == key.module
+                    && candidate.ast.declarations.iter().any(|declaration| {
+                        matches!(&declaration.kind, DeclarationKind::Trait(declared)
+                            if declared.name == key.name
+                                && declared.associated_types.iter().any(|item| item.name == associated))
+                    })
+            });
+            declares.then(|| {
+                Some(TypeExpr::Projection {
+                    base: Box::new(base.clone()),
+                    module: key.module.join(":"),
+                    name: key.name.clone(),
+                    arguments: bound
+                        .arguments
+                        .iter()
+                        .map(|argument| {
+                            type_expr_for_expression(resolved, module, argument)
+                                .map(TypeArgument::Type)
+                        })
+                        .collect::<Option<_>>()?,
+                    associated: associated.to_owned(),
+                })
+            })?
+        })
+}
+
+pub(super) fn record_fields_for_variant<'a>(
+    module: &'a crate::resolver::ResolvedModule,
+    variant_name: &str,
+) -> Option<&'a [crate::ast::FieldDeclaration]> {
+    module.ast.declarations.iter().find_map(|declaration| {
+        let DeclarationKind::Type(type_declaration) = &declaration.kind else {
+            return None;
+        };
+        if type_declaration.name != variant_name {
+            return None;
+        }
+        let TypeDefinition::Record(fields) = &type_declaration.definition else {
+            return None;
+        };
+        Some(fields.as_slice())
+    })
+}
+
+pub(super) fn literal_value_from_ast(literal: &Literal) -> LiteralValue {
+    match literal {
+        Literal::Integer(raw) => {
+            let (value, suffix) = split_numeric_suffix(raw, integer_suffix(raw));
+            LiteralValue::Integer { value, suffix }
+        }
+        Literal::Float(raw) => {
+            let (value, suffix) = split_numeric_suffix(raw, float_suffix(raw));
+            LiteralValue::Float { value, suffix }
+        }
+        Literal::String(value) => LiteralValue::String {
+            value: value.clone(),
+        },
+        Literal::Character(value) => LiteralValue::Character {
+            value: value.clone(),
+        },
+        Literal::Boolean(value) => LiteralValue::Boolean { value: *value },
+    }
+}
+
+pub(super) fn split_numeric_suffix(raw: &str, suffix: Option<&str>) -> (String, Option<String>) {
+    match suffix {
+        Some(suffix) => (
+            raw[..raw.len() - suffix.len()].to_owned(),
+            Some(suffix.to_owned()),
+        ),
+        None => (raw.to_owned(), None),
+    }
+}
+
+pub(super) fn integer_suffix(raw: &str) -> Option<&str> {
+    [
+        "isize", "usize", "i128", "u128", "i64", "u64", "i32", "u32", "i16", "u16", "i8", "u8",
+    ]
+    .into_iter()
+    .find(|suffix| raw.ends_with(suffix))
+}
+
+pub(super) fn float_suffix(raw: &str) -> Option<&str> {
+    ["f32", "f64"]
+        .into_iter()
+        .find(|suffix| raw.ends_with(suffix))
+}

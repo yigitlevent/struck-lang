@@ -1,0 +1,302 @@
+// The `collections` layer of the standard library (02 §08.02): vectors, strings, arrays and tables.
+
+// Memory for the standard library's own code (04 §11.01): `T` slots that
+// hold nothing until written. It is compiler-known, owns nothing and has no
+// destructor: the collection that holds one frees it. Only `core` names it
+// (R0023); 1.0 has no raw pointers (08).
+// One in `Arena` takes its memory from the arena and frees nothing.
+type RawBuffer<T, A: Allocator = Global> = {}
+
+impl<T> RawBuffer<T> = {
+  // No slots: allocates nothing.
+  let empty(): RawBuffer<T>;
+  // `n` slots of working memory for one operation (`sortBy`'s keys). It
+  // is not an allocation the program sees: no budget counts it, and the
+  // operation frees it with `freeScratch` before it returns.
+  let scratch(n: usize): RawBuffer<T>;
+  let freeScratch(mut b: Self, n: usize): unit;
+}
+
+// Its operations do no checks: the collection keeps the length and the
+// capacity and checks indexes. A slot is read once after it is written.
+impl<T, A: Allocator> RawBuffer<T, A> = {
+  // No slots in `a`: allocates nothing.
+  let emptyIn(a: A): RawBuffer<T, A>;
+  // No slots, in the allocator `b` is in: allocates nothing.
+  let emptyLike<U>(b: Self): RawBuffer<U, A>;
+  // From `old` slots to `new`, keeping the first of them; out of memory
+  // aborts (`alloc`). `new` 0 frees the memory.
+  let resize(mut b: Self, old: usize, new: usize): unit;
+  // `resize`, but `false`, with `b` unchanged, out of memory.
+  let tryResize(mut b: Self, old: usize, new: usize): bool;
+  // Frees the memory of `n` slots; it destroys nothing.
+  let free(mut b: Self, n: usize): unit;
+  // Moves the value out of slot `i`.
+  let read(b: Self, i: usize): T;
+  // Moves `x` into slot `i`, which holds nothing.
+  let write(mut b: Self, i: usize, move x: T): unit;
+  // Moves the values of `n` slots from `source` to `target`; the ranges may
+  // overlap, and the slots left behind hold nothing.
+  let shift(mut b: Self, source: usize, target: usize, n: usize): unit;
+  // Copies `text`'s bytes into the slots from `at` (`RawBuffer<u8>`).
+  let writeText(mut b: Self, at: usize, text: str): unit;
+  // Writes the text of `x`, a float of `bits` bits (02 §07.06), into the
+  // slots from `at`, which have room for 32 bytes (`RawBuffer<u8>`), and
+  // gives its length in bytes.
+  let writeFloat(mut b: Self, at: usize, x: f64, bits: u8): usize;
+  let at(b: Self, i: usize): View<T>;
+  let atMut(mut b: Self, i: usize): ViewMut<T>;
+  // The first `n` slots.
+  let slice(b: Self, n: usize): Slice<T>;
+  let sliceMut(mut b: Self, n: usize): ViewMut<Slice<T>>;
+}
+
+// Collections (02 §07.03, §07.06). Each is compiler-known: built by its own
+// functions, never by a record literal. `Slice<T>` is unsized, so only a
+// reference to one is a value; `N` in `Array<T, N>` is a `usize` literal.
+type Vec<T, A: Allocator = Global> = {
+  items: RawBuffer<T, A>;
+  count: usize;
+  capacity: usize;
+}
+
+type String<A: Allocator = Global> = {
+  bytes: RawBuffer<u8, A>;
+  count: usize;
+  capacity: usize;
+}
+
+type Array<T, N> = {}
+
+// The operations of 02 §07.06, each called qualified (`Vec.push(mut v, x)`).
+// They are compiler-known: the allocating ones are the `alloc` effect, an
+// index past the end aborts, and the `try` forms give the value back in
+// `AllocError` when there is no memory for it.
+impl<T> Vec<T> = {
+  let new(): Vec<T>;
+  let withCapacity(n: usize): Vec<T>;
+}
+
+impl<T, A: Allocator> Vec<T, A> = {
+  // Holds `a`'s borrow, as `Box.newIn` does: compiler-known (02 §06.03).
+  let newIn(a: A): Vec<T, A>;
+  let len(v: Self): usize;
+  // `None` past the end; the reference borrows `v`.
+  let get(v: Self, i: usize): Option<View<T>>;
+  let push(mut v: Self, move x: T): unit;
+  let tryPush(mut v: Self, move x: T): Result<unit, AllocError<T>>;
+  let insert(mut v: Self, i: usize, move x: T): unit;
+  let tryInsert(mut v: Self, i: usize, move x: T): Result<unit, AllocError<T>>;
+  let reserve(mut v: Self, n: usize): unit;
+  let tryReserve(mut v: Self, n: usize): Result<unit, AllocError<unit>>;
+  let remove(mut v: Self, i: usize): T;
+  let swapRemove(mut v: Self, i: usize): T;
+  let sortBy<K: Ord, F: Fn(T) -> K>(mut v: Self, move key: F): unit;
+  let retain<F: Fn(T) -> bool>(mut v: Self, move keep: F): unit;
+  let extend<B: Allocator>(mut v: Self, move other: Vec<T, B>): unit;
+  let tryExtend<B: Allocator>(mut v: Self, move other: Vec<T, B>): Result<unit, AllocError<Vec<T, B>>>;
+  let clear(mut v: Self): unit;
+  // The eager transformations (03 §09.04): they consume
+  // `v`. `map` and `fold` get each `T`, a predicate gets `&T`; `filter`
+  // keeps the elements in place, and a step destroys the elements it
+  // drops in index order. A new `Vec` is in `v`'s allocator.
+  let map<U, F: Fn(move T) -> U>(move v: Self, move f: F): Vec<U, A>;
+  let filter<F: Fn(T) -> bool>(move v: Self, move keep: F): Vec<T, A>;
+  let zip<U, B: Allocator>(move v: Self, move other: Vec<U, B>): Vec<(T, U), A>;
+  let enumerate(move v: Self): Vec<(usize, T), A>;
+  let fold<Acc, F: Fn(move Acc, move T) -> Acc>(move v: Self, move init: Acc, move f: F): Acc;
+  let find<F: Fn(T) -> bool>(move v: Self, move keep: F): Option<T>;
+  let any<F: Fn(T) -> bool>(move v: Self, move keep: F): bool;
+  let all<F: Fn(T) -> bool>(move v: Self, move keep: F): bool;
+  let count(move v: Self): usize;
+  let collect(move v: Self): Vec<T, A>;
+  // Moves every element out in index order and leaves `v` empty at once;
+  // the ones a consumer never reaches are destroyed with the sequence
+  // (02 §07.04).
+  let drain(mut v: Self): Sequence<T>;
+}
+
+impl<T: Number, A: Allocator> Vec<T, A> = {
+  let sum(move v: Self): T;
+}
+
+// `v[i]` aborts when `i >= len`; `v[a..b]` is compiler-known.
+impl<T, A: Allocator> Index<usize> for Vec<T, A> = {
+  type Output = T;
+  let index(this, at: usize): View<T>;
+}
+
+impl<T, A: Allocator> IndexMut<usize> for Vec<T, A> = {
+  type Output = T;
+  let indexMut(mut this, at: usize): ViewMut<T>;
+}
+
+impl<T, N> Index<usize> for Array<T, N> = {
+  type Output = T;
+  let index(this, at: usize): View<T>;
+}
+
+impl<T, N> IndexMut<usize> for Array<T, N> = {
+  type Output = T;
+  let indexMut(mut this, at: usize): ViewMut<T>;
+}
+
+impl<T: Copy, N> Array<T, N> = {
+  let filled(x: T): Array<T, N>;
+}
+
+impl<T: Copy, N> Copy for Array<T, N> = {}
+
+impl<T, N> Array<T, N> = {
+  let len(a: Self): usize;
+}
+
+impl String = {
+  let new(): String;
+  @effects(alloc)
+  let from (s: str): String;
+  let len(s: str): usize;
+  @effects(alloc)
+  let fromUtf8Lossy(b: Slice<u8>): String;
+  let bytes(s: str): Sequence<u8>;
+  let chars(s: str): Sequence<char>;
+  // A text from pieces (02 §07.06): `value`'s text, `text` followed by
+  // `value`'s, and `text` followed by `more`. `of` and `with` have the
+  // effects of `Show.show`.
+  let of<T: Show>(value: T): String;
+  let with<T: Show>(move text: String, value: T): String;
+  @effects(alloc)
+  let withText(move text: String, more: str): String;
+}
+
+impl<A: Allocator> String<A> = {
+  let newIn(a: A): String<A>;
+  let push(mut s: Self, text: str): unit;
+  let tryPush(mut s: Self, text: str): Result<unit, AllocError<unit>>;
+  let fromUtf8(move b: Vec<u8, A>): Result<String<A>, Vec<u8, A>>;
+}
+
+impl<A: Allocator> Show for String<A> = {
+  let show(this, mut out: String): unit;
+}
+
+// Tables (02 §07.01, §07.02). `table Player { … };` declares the row record;
+// its collection is `Table<Player>`, one column per field. The row type is
+// a record without `drop`. `t.f` is the column of `f`, a `Slice<F>` place;
+// a row is reached through a view that borrows the whole table. The
+// operations are Struck bodies over `RawTable` and `RawHandles`, and the
+// handle ones need a `@handles` table. Outside `core`, `t.f` is a column;
+// inside, a table's fields are its header: the memory of every column, the
+// row count, the capacity and the handle bookkeeping.
+type Table<T, A: Allocator = Global> = {
+  columns: RawBuffer<u8, A>;
+  count: usize;
+  capacity: usize;
+  handles: RawHandles<T>;
+}
+
+type Row<T> = {}
+type RowMut<T> = {}
+
+// A row slot and its generation, which starts at 1 and is never 0.
+type Handle<T> = {
+  slot: u32;
+  generation: u32;
+}
+
+// A table's columns (04 §11.02): compiler-known, and only `core` names it
+// (R0023). Column `j` of `t.columns` starts where column `j - 1`'s
+// `t.capacity` slots end, rounded up to its alignment. The functions do no
+// checks: the table keeps the count and the capacity.
+type RawTable<T> = {}
+
+impl<T> RawTable<T> = {
+  // Moves row `i` out of every column.
+  let read<A: Allocator>(mut t: Table<T, A>, i: usize): T;
+  // Moves `row`'s fields into row `i` of their columns, which hold nothing.
+  let write<A: Allocator>(mut t: Table<T, A>, i: usize, move row: T): unit;
+  // Moves `n` rows from `source` to `target` in every column; the ranges
+  // may overlap, and the rows left behind hold nothing.
+  let shift<A: Allocator>(mut t: Table<T, A>, source: usize, target: usize, n: usize): unit;
+  // From `t.capacity` rows to `new`, keeping the first `t.count`; out of
+  // memory aborts (`alloc`). `new` 0 frees the memory.
+  let resize<A: Allocator>(mut t: Table<T, A>, new: usize): unit;
+  // `resize`, but `false`, with `t` unchanged, out of memory.
+  let tryResize<A: Allocator>(mut t: Table<T, A>, new: usize): bool;
+  // Destroys the first `n` rows, as a whole table is: columns last first,
+  // rows last first within each.
+  let destroy<A: Allocator>(mut t: Table<T, A>, n: usize): unit;
+}
+
+// A table's handle bookkeeping (02 §07.02): compiler-known, and only `core`
+// names it. For a row type without `@handles` it is nothing and its
+// functions do nothing. `count` is the table's row count before the change.
+type RawHandles<T> = {}
+
+impl<T> RawHandles<T> = {
+  // No handles.
+  let empty(): RawHandles<T>;
+  // Row `at`, appended, has no handle.
+  let push(mut h: Self, at: usize): unit;
+  // Row `at`, appended, gets a handle: a free slot, or a new one.
+  let issue(mut h: Self, at: usize): Handle<T>;
+  // The handle's row, or `usize` past every row once it is stale.
+  let find(h: Self, x: Handle<T>): usize;
+  // A row inserted at `at` without a handle: later rows move up.
+  let insertAt(mut h: Self, at: usize, count: usize): unit;
+  // Row `at` removed, later rows moving down: its handle goes stale.
+  let removeAt(mut h: Self, at: usize, count: usize): unit;
+  // Row `at` removed, the last row taking its place.
+  let swapRemoveAt(mut h: Self, at: usize, count: usize): unit;
+  // The rows reordered: row `i` is the old row `order[i]`.
+  let permute(mut h: Self, order: RawBuffer<usize>, count: usize): unit;
+  // Every row removed: every handle goes stale.
+  let clear(mut h: Self, count: usize): unit;
+}
+
+impl<T> Copy for Row<T> = {}
+impl<T> Copy for Handle<T> = {}
+
+impl<T> Eq for Handle<T> = {
+  let eq(this, other: Self): bool;
+}
+
+impl<T> Table<T> = {
+  let new(): Table<T>;
+}
+
+impl<T, A: Allocator> Table<T, A> = {
+  // Holds `a`'s borrow, as `Vec.newIn` does.
+  let newIn(a: A): Table<T, A>;
+  let len(t: Self): usize;
+  let row(t: Self, i: usize): Row<T>;
+  let rowMut(mut t: Self, i: usize): RowMut<T>;
+  let push(mut t: Self, move row: T): unit;
+  let pushHandle(mut t: Self, move row: T): Handle<T>;
+  let get(t: Self, h: Handle<T>): Option<Row<T>>;
+  let getMut(mut t: Self, h: Handle<T>): Option<RowMut<T>>;
+  let removeHandle(mut t: Self, h: Handle<T>): Option<T>;
+  // As `Vec`, on every column together (02 §07.04).
+  let tryPush(mut t: Self, move row: T): Result<unit, AllocError<T>>;
+  let tryPushHandle(mut t: Self, move row: T): Result<Handle<T>, AllocError<T>>;
+  let insert(mut t: Self, i: usize, move row: T): unit;
+  let tryInsert(mut t: Self, i: usize, move row: T): Result<unit, AllocError<T>>;
+  let reserve(mut t: Self, n: usize): unit;
+  let tryReserve(mut t: Self, n: usize): Result<unit, AllocError<unit>>;
+  let remove(mut t: Self, i: usize): T;
+  let swapRemove(mut t: Self, i: usize): T;
+  let sortBy<K: Ord, F: Fn(Row<T>) -> K>(mut t: Self, move key: F): unit;
+  let retain<F: Fn(Row<T>) -> bool>(mut t: Self, move keep: F): unit;
+  let extend<B: Allocator>(mut t: Self, move other: Table<T, B>): unit;
+  let tryExtend<B: Allocator>(mut t: Self, move other: Table<T, B>): Result<unit, AllocError<Table<T, B>>>;
+  let extendRows<B: Allocator>(mut t: Self, move rows: Vec<T, B>): unit;
+  let tryExtendRows<B: Allocator>(mut t: Self, move rows: Vec<T, B>): Result<unit, AllocError<Vec<T, B>>>;
+  let clear(mut t: Self): unit;
+  let rows(t: Self): Sequence<Row<T>>;
+  let rowsMut(mut t: Self): Sequence<RowMut<T>>;
+}
+
+// The only copy of a whole row: `T`'s `clone` on the gathered fields.
+impl<T: Clone> Row<T> = {
+  let toOwned(r: Self): T;
+}

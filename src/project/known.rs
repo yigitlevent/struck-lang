@@ -1,0 +1,1004 @@
+//! The prelude operations the compiler knows by name: one table of what
+//! each does that its signature doesn't say. The checker reads it for the
+//! `alloc` effect, the effect pass for the destructors a call may run, and
+//! the chain code of every stage for sources, steps and consumers.
+//!
+//! A test checks the table against the prelude's declarations, so an entry
+//! can't name an operation the prelude doesn't declare, and a chain operation the prelude
+//! declares can't be left out.
+
+/// An operation's place in a transformation chain (03 §09.04).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Chain {
+    /// Not part of a chain.
+    None,
+    /// Makes a `Sequence` from a collection or text.
+    Source,
+    /// Gives a new collection, or sequence, of the elements.
+    Step,
+    /// Ends a chain.
+    Consumer,
+}
+
+/// The check a call makes of its index argument before the operation's
+/// body runs, so an abort names the caller's line (04 §11.02).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IndexCheck {
+    /// The operation takes no index, or checks nothing.
+    None,
+    /// The index is at most the length: `insert` may append.
+    AtMostLength,
+    /// The index is below the length.
+    BelowLength,
+}
+
+/// A call `symbol.inspect` lists for a function as a thread's start or
+/// a lock's acquisition (03 §10.01).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ThreadSite {
+    None,
+    Spawn,
+    Lock,
+}
+
+/// One compiler-known operation, `ty.name`.
+#[derive(Clone, Copy, Debug)]
+pub struct Known {
+    pub ty: &'static str,
+    pub name: &'static str,
+    /// The call has the `alloc` effect (02 §07.06).
+    pub allocates: bool,
+    /// The call has the `block` effect: it may wait (03 §09.03).
+    pub blocks: bool,
+    /// The call runs its first argument, a closure, on another thread,
+    /// which may outlive the caller: the closure holds no borrow (03 §10.01).
+    pub on_a_thread: bool,
+    /// The call calls its function argument once, so a closure that can
+    /// be called only once may be passed for its `Fn` bound (03 §09.02).
+    pub calls_once: bool,
+    /// The call keeps its other arguments in its receiver, which holds
+    /// their borrows until the function that has the receiver ends
+    /// (`Scope.spawn`, 03 §10.01).
+    pub stores_into_receiver: bool,
+    /// The call may destroy elements of the collection it is passed, so a
+    /// destructor of the element type runs in it.
+    pub drops_elements: bool,
+    pub site: ThreadSite,
+    /// A `parallel for` may iterate over its result: its length is known
+    /// before the loop (03 §10.02).
+    pub parallel_source: bool,
+    pub chain: Chain,
+    /// What the call checks of the index, its second argument.
+    pub index: IndexCheck,
+    /// Whether `prelude.srd` declares it. `Box`'s constructors are built
+    /// into the checker instead (02 §07.06).
+    pub declared: bool,
+    /// A `Table` operation that acts on a whole table of a union, picking
+    /// or visiting its sub-tables itself (02 §07.01).
+    pub whole_union: bool,
+}
+
+impl Known {
+    const fn alloc(mut self) -> Self {
+        self.allocates = true;
+        self
+    }
+
+    const fn thread(mut self) -> Self {
+        self.on_a_thread = true;
+        self.calls_once = true;
+        self.site = ThreadSite::Spawn;
+        self
+    }
+
+    const fn once(mut self) -> Self {
+        self.calls_once = true;
+        self
+    }
+
+    /// A scoped thread's start: called once, kept in the scope.
+    const fn scoped(mut self) -> Self {
+        self.calls_once = true;
+        self.stores_into_receiver = true;
+        self.site = ThreadSite::Spawn;
+        self
+    }
+
+    /// A lock's acquisition; `block` unless it is a `try` form.
+    const fn locks(mut self, waits: bool) -> Self {
+        self.blocks = waits;
+        self.site = ThreadSite::Lock;
+        self
+    }
+
+    const fn parallel(mut self) -> Self {
+        self.parallel_source = true;
+        self
+    }
+
+    const fn block(mut self) -> Self {
+        self.blocks = true;
+        self
+    }
+
+    const fn drops(mut self) -> Self {
+        self.drops_elements = true;
+        self
+    }
+
+    const fn source(mut self) -> Self {
+        self.chain = Chain::Source;
+        self
+    }
+
+    const fn step(mut self) -> Self {
+        self.chain = Chain::Step;
+        self
+    }
+
+    const fn consumer(mut self) -> Self {
+        self.chain = Chain::Consumer;
+        self
+    }
+
+    const fn index_at_most(mut self) -> Self {
+        self.index = IndexCheck::AtMostLength;
+        self
+    }
+
+    const fn index_below(mut self) -> Self {
+        self.index = IndexCheck::BelowLength;
+        self
+    }
+
+    const fn built_in(mut self) -> Self {
+        self.declared = false;
+        self
+    }
+
+    const fn whole_union(mut self) -> Self {
+        self.whole_union = true;
+        self
+    }
+}
+
+const fn op(ty: &'static str, name: &'static str) -> Known {
+    Known {
+        ty,
+        name,
+        allocates: false,
+        blocks: false,
+        on_a_thread: false,
+        calls_once: false,
+        stores_into_receiver: false,
+        drops_elements: false,
+        site: ThreadSite::None,
+        parallel_source: false,
+        chain: Chain::None,
+        index: IndexCheck::None,
+        declared: true,
+        whole_union: false,
+    }
+}
+
+/// Every operation the compiler knows something about, by type.
+///
+/// A step of `Slice` or `Vec` allocates because it builds a collection; a
+/// fused chain's steps don't (`effects::fusion`).
+/// `Vec.filter` keeps its elements in place. A `Sequence` step is lazy.
+pub const KNOWN: &[Known] = &[
+    // The only ways to build a box.
+    op("Box", "new").alloc().built_in(),
+    op("Box", "newIn").alloc().built_in(),
+    op("Box", "tryNew").alloc().built_in(),
+    op("Box", "tryNewIn").alloc().built_in(),
+    // The standard library's own memory.
+    op("RawBuffer", "resize").alloc(),
+    op("RawShared", "new").alloc(),
+    op("Rc", "new").alloc(),
+    op("Arc", "new").alloc(),
+    op("RawShared", "tryAllocate").alloc(),
+    op("Rc", "tryNew").alloc(),
+    op("Arc", "tryNew").alloc(),
+    op("Thread", "spawn").thread(),
+    op("Thread", "scope").once(),
+    op("Scope", "spawn").scoped(),
+    op("RawThread", "new").alloc(),
+    op("RawThread", "join").block(),
+    op("RawCell", "wait").block(),
+    op("Mutex", "lock").locks(true),
+    op("Mutex", "tryLock").locks(false),
+    op("RwLock", "read").locks(true),
+    op("RwLock", "write").locks(true),
+    op("RwLock", "tryRead").locks(false),
+    op("RwLock", "tryWrite").locks(false),
+    op("RawShared", "destroy").drops(),
+    op("Slice", "map").alloc().step(),
+    op("Slice", "filter").alloc().step(),
+    op("Slice", "zip").alloc().step(),
+    op("Slice", "zipMut").alloc().step(),
+    op("Slice", "enumerate").alloc().step(),
+    op("Slice", "fold").consumer(),
+    op("Slice", "find").consumer(),
+    op("Slice", "any").consumer(),
+    op("Slice", "all").consumer(),
+    op("Slice", "count").consumer(),
+    op("Slice", "sum").consumer(),
+    op("Slice", "sequence").source().parallel(),
+    op("Slice", "sequenceMut").source().parallel(),
+    op("Slice", "chunks").source().parallel(),
+    op("Slice", "chunksMut").source().parallel(),
+    op("Vec", "withCapacity").alloc(),
+    op("Vec", "push").alloc(),
+    op("Vec", "tryPush").alloc(),
+    op("Vec", "insert").alloc().index_at_most(),
+    op("Vec", "tryInsert").alloc().index_at_most(),
+    op("Vec", "remove").index_below(),
+    op("Vec", "swapRemove").index_below(),
+    op("Vec", "reserve").alloc(),
+    op("Vec", "tryReserve").alloc(),
+    op("Vec", "extend").alloc(),
+    op("Vec", "tryExtend").alloc(),
+    op("Vec", "clear").drops(),
+    op("Vec", "retain").drops(),
+    op("Vec", "map").alloc().step(),
+    op("Vec", "filter").drops().step(),
+    op("Vec", "zip").alloc().drops().step(),
+    op("Vec", "enumerate").alloc().step(),
+    op("Vec", "fold").consumer(),
+    op("Vec", "find").drops().consumer(),
+    op("Vec", "any").drops().consumer(),
+    op("Vec", "all").drops().consumer(),
+    op("Vec", "count").drops().consumer(),
+    op("Vec", "sum").consumer(),
+    op("Vec", "collect").alloc().consumer(),
+    op("Vec", "drain").source(),
+    op("String", "from").alloc(),
+    op("String", "push").alloc(),
+    op("String", "tryPush").alloc(),
+    op("String", "fromUtf8Lossy").alloc(),
+    op("String", "bytes").source(),
+    op("String", "chars").source(),
+    op("Table", "new").whole_union(),
+    op("Table", "len").whole_union(),
+    op("Table", "clear").whole_union(),
+    op("Table", "push").alloc().whole_union(),
+    op("Table", "pushHandle").alloc(),
+    op("Table", "tryPush").alloc().whole_union(),
+    op("Table", "tryPushHandle").alloc(),
+    op("Table", "insert").alloc().index_at_most(),
+    op("Table", "tryInsert").alloc().index_at_most(),
+    op("Table", "remove").index_below(),
+    op("Table", "swapRemove").index_below(),
+    op("Table", "reserve").alloc(),
+    op("Table", "tryReserve").alloc(),
+    op("Table", "extend").alloc(),
+    op("Table", "tryExtend").alloc(),
+    op("Table", "extendRows").alloc(),
+    op("Table", "tryExtendRows").alloc(),
+    op("Table", "rows").source().parallel(),
+    op("Table", "rowsMut").source().parallel(),
+    op("Sequence", "map").step(),
+    op("Sequence", "filter").drops().step(),
+    op("Sequence", "zip").drops().step(),
+    op("Sequence", "enumerate").step(),
+    op("Sequence", "fold").consumer(),
+    op("Sequence", "find").drops().consumer(),
+    op("Sequence", "any").drops().consumer(),
+    op("Sequence", "all").drops().consumer(),
+    op("Sequence", "count").drops().consumer(),
+    op("Sequence", "sum").consumer(),
+    op("Sequence", "collect").consumer(),
+];
+
+/// Whether `Table.name` acts on a whole table of a union (02 §07.01).
+pub fn acts_on_whole_union_table(name: &str) -> bool {
+    known("Table", name).is_some_and(|known| known.whole_union)
+}
+
+/// The entry of `ty.name`, if the compiler knows the operation.
+pub fn known(ty: &str, name: &str) -> Option<&'static Known> {
+    KNOWN
+        .iter()
+        .find(|known| known.ty == ty && known.name == name)
+}
+
+/// The entry of an operation written `Vec.push`, as a method's symbol is.
+pub fn known_qualified(qualified: &str) -> Option<&'static Known> {
+    let (ty, name) = qualified.split_once('.')?;
+    known(ty, name)
+}
+
+/// The place of `ty.name` in a chain; `Chain::None` for any other name.
+pub fn chain_role(ty: &str, name: &str) -> Chain {
+    known(ty, name).map_or(Chain::None, |known| known.chain)
+}
+
+/// What a call of `ty.name` checks of its index before the body runs.
+pub fn index_check(ty: &str, name: &str) -> IndexCheck {
+    known(ty, name).map_or(IndexCheck::None, |known| known.index)
+}
+
+/// An operation of `RawBuffer`: the standard library's own memory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BufferOp {
+    Empty,
+    EmptyIn,
+    EmptyLike,
+    Scratch,
+    FreeScratch,
+    Resize,
+    TryResize,
+    Free,
+    Read,
+    Write,
+    WriteText,
+    WriteFloat,
+    Shift,
+    At,
+    AtMut,
+    Slice,
+    SliceMut,
+}
+
+/// An operation of `RawTable`: whole rows in a table's columns.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TableOp {
+    Read,
+    Write,
+    Shift,
+    Resize,
+    TryResize,
+    Destroy,
+}
+
+/// An operation of `RawHandles`: a table's handle bookkeeping.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HandlesOp {
+    Empty,
+    Push,
+    Issue,
+    Find,
+    InsertAt,
+    RemoveAt,
+    SwapRemoveAt,
+    Permute,
+    Clear,
+}
+
+/// An operation of `RawShared`: the block a shared owner holds, with its
+/// strong count, its weak count and its value (02 §06.04). The `add` and
+/// `sub` forms and `compareStrong` are atomic and give the old count; the
+/// reads are atomic too, the `set` forms are plain stores.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SharedOp {
+    New,
+    Get,
+    GetMut,
+    Strong,
+    Weak,
+    SetStrong,
+    SetWeak,
+    AddStrong,
+    SubStrong,
+    AddWeak,
+    SubWeak,
+    CompareStrong,
+    Take,
+    Destroy,
+    Free,
+    Empty,
+    TryAllocate,
+    Init,
+}
+
+/// `RawCell`'s operations (02 §06.04): its value is reached through `&Self`
+/// for reading and writing alike.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CellOp {
+    New,
+    Get,
+    GetMut,
+    GetMutThrough,
+    Through,
+    Replace,
+    Load,
+    Store,
+    Swap,
+    CompareSwap,
+    FetchAdd,
+    FetchSub,
+    FetchAnd,
+    FetchOr,
+    Wait,
+    Wake,
+}
+
+/// `RawThread`'s operations (03 §10.01): a thread's result block, the
+/// thread's start, its result stored, and the wait for it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ThreadOp {
+    New,
+    Start,
+    Put,
+    Join,
+}
+
+/// An operation the prelude declares and the compiler implements: the
+/// prelude's bodies are written over these (04 §11.02). The interpreter and
+/// lowering each `match` on it, so a new one is handled in both.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Primitive {
+    Buffer(BufferOp),
+    Table(TableOp),
+    Handles(HandlesOp),
+    Shared(SharedOp),
+    Cell(CellOp),
+    Thread(ThreadOp),
+}
+
+/// Every primitive, with the type and the name the prelude declares it by.
+pub const PRIMITIVES: &[(&str, &str, Primitive)] = &[
+    ("RawBuffer", "empty", Primitive::Buffer(BufferOp::Empty)),
+    ("RawBuffer", "emptyIn", Primitive::Buffer(BufferOp::EmptyIn)),
+    (
+        "RawBuffer",
+        "emptyLike",
+        Primitive::Buffer(BufferOp::EmptyLike),
+    ),
+    ("RawBuffer", "scratch", Primitive::Buffer(BufferOp::Scratch)),
+    (
+        "RawBuffer",
+        "freeScratch",
+        Primitive::Buffer(BufferOp::FreeScratch),
+    ),
+    ("RawBuffer", "resize", Primitive::Buffer(BufferOp::Resize)),
+    (
+        "RawBuffer",
+        "tryResize",
+        Primitive::Buffer(BufferOp::TryResize),
+    ),
+    ("RawBuffer", "free", Primitive::Buffer(BufferOp::Free)),
+    ("RawBuffer", "read", Primitive::Buffer(BufferOp::Read)),
+    ("RawBuffer", "write", Primitive::Buffer(BufferOp::Write)),
+    (
+        "RawBuffer",
+        "writeText",
+        Primitive::Buffer(BufferOp::WriteText),
+    ),
+    (
+        "RawBuffer",
+        "writeFloat",
+        Primitive::Buffer(BufferOp::WriteFloat),
+    ),
+    ("RawBuffer", "shift", Primitive::Buffer(BufferOp::Shift)),
+    ("RawBuffer", "at", Primitive::Buffer(BufferOp::At)),
+    ("RawBuffer", "atMut", Primitive::Buffer(BufferOp::AtMut)),
+    ("RawBuffer", "slice", Primitive::Buffer(BufferOp::Slice)),
+    (
+        "RawBuffer",
+        "sliceMut",
+        Primitive::Buffer(BufferOp::SliceMut),
+    ),
+    ("RawTable", "read", Primitive::Table(TableOp::Read)),
+    ("RawTable", "write", Primitive::Table(TableOp::Write)),
+    ("RawTable", "shift", Primitive::Table(TableOp::Shift)),
+    ("RawTable", "resize", Primitive::Table(TableOp::Resize)),
+    (
+        "RawTable",
+        "tryResize",
+        Primitive::Table(TableOp::TryResize),
+    ),
+    ("RawTable", "destroy", Primitive::Table(TableOp::Destroy)),
+    ("RawHandles", "empty", Primitive::Handles(HandlesOp::Empty)),
+    ("RawHandles", "push", Primitive::Handles(HandlesOp::Push)),
+    ("RawHandles", "issue", Primitive::Handles(HandlesOp::Issue)),
+    ("RawHandles", "find", Primitive::Handles(HandlesOp::Find)),
+    (
+        "RawHandles",
+        "insertAt",
+        Primitive::Handles(HandlesOp::InsertAt),
+    ),
+    (
+        "RawHandles",
+        "removeAt",
+        Primitive::Handles(HandlesOp::RemoveAt),
+    ),
+    (
+        "RawHandles",
+        "swapRemoveAt",
+        Primitive::Handles(HandlesOp::SwapRemoveAt),
+    ),
+    (
+        "RawHandles",
+        "permute",
+        Primitive::Handles(HandlesOp::Permute),
+    ),
+    ("RawHandles", "clear", Primitive::Handles(HandlesOp::Clear)),
+    ("RawShared", "new", Primitive::Shared(SharedOp::New)),
+    ("RawShared", "get", Primitive::Shared(SharedOp::Get)),
+    ("RawShared", "getMut", Primitive::Shared(SharedOp::GetMut)),
+    ("RawShared", "strong", Primitive::Shared(SharedOp::Strong)),
+    ("RawShared", "weak", Primitive::Shared(SharedOp::Weak)),
+    (
+        "RawShared",
+        "setStrong",
+        Primitive::Shared(SharedOp::SetStrong),
+    ),
+    ("RawShared", "setWeak", Primitive::Shared(SharedOp::SetWeak)),
+    (
+        "RawShared",
+        "addStrong",
+        Primitive::Shared(SharedOp::AddStrong),
+    ),
+    (
+        "RawShared",
+        "subStrong",
+        Primitive::Shared(SharedOp::SubStrong),
+    ),
+    ("RawShared", "addWeak", Primitive::Shared(SharedOp::AddWeak)),
+    ("RawShared", "subWeak", Primitive::Shared(SharedOp::SubWeak)),
+    (
+        "RawShared",
+        "compareStrong",
+        Primitive::Shared(SharedOp::CompareStrong),
+    ),
+    ("RawShared", "take", Primitive::Shared(SharedOp::Take)),
+    ("RawShared", "destroy", Primitive::Shared(SharedOp::Destroy)),
+    ("RawShared", "free", Primitive::Shared(SharedOp::Free)),
+    ("RawShared", "empty", Primitive::Shared(SharedOp::Empty)),
+    (
+        "RawShared",
+        "tryAllocate",
+        Primitive::Shared(SharedOp::TryAllocate),
+    ),
+    ("RawShared", "init", Primitive::Shared(SharedOp::Init)),
+    ("RawThread", "new", Primitive::Thread(ThreadOp::New)),
+    ("RawThread", "start", Primitive::Thread(ThreadOp::Start)),
+    ("RawThread", "put", Primitive::Thread(ThreadOp::Put)),
+    ("RawThread", "join", Primitive::Thread(ThreadOp::Join)),
+    ("RawCell", "new", Primitive::Cell(CellOp::New)),
+    ("RawCell", "get", Primitive::Cell(CellOp::Get)),
+    ("RawCell", "getMut", Primitive::Cell(CellOp::GetMut)),
+    (
+        "RawCell",
+        "getMutThrough",
+        Primitive::Cell(CellOp::GetMutThrough),
+    ),
+    ("RawCell", "through", Primitive::Cell(CellOp::Through)),
+    ("RawCell", "replace", Primitive::Cell(CellOp::Replace)),
+    ("RawCell", "load", Primitive::Cell(CellOp::Load)),
+    ("RawCell", "store", Primitive::Cell(CellOp::Store)),
+    ("RawCell", "swap", Primitive::Cell(CellOp::Swap)),
+    (
+        "RawCell",
+        "compareSwap",
+        Primitive::Cell(CellOp::CompareSwap),
+    ),
+    ("RawCell", "fetchAdd", Primitive::Cell(CellOp::FetchAdd)),
+    ("RawCell", "fetchSub", Primitive::Cell(CellOp::FetchSub)),
+    ("RawCell", "fetchAnd", Primitive::Cell(CellOp::FetchAnd)),
+    ("RawCell", "fetchOr", Primitive::Cell(CellOp::FetchOr)),
+    ("RawCell", "wait", Primitive::Cell(CellOp::Wait)),
+    ("RawCell", "wake", Primitive::Cell(CellOp::Wake)),
+];
+
+/// The primitive `ty.name` of the prelude, if it is one.
+pub fn primitive(ty: &str, name: &str) -> Option<Primitive> {
+    PRIMITIVES
+        .iter()
+        .find(|(owner, operation, _)| *owner == ty && *operation == name)
+        .map(|(_, _, primitive)| *primitive)
+}
+
+/// A prelude type whose thread capabilities are not what its fields
+/// suggest (03 §10.01).
+#[derive(Clone, Copy, Debug)]
+pub struct ThreadFact {
+    pub ty: &'static str,
+    pub send: Grant,
+    pub sync: Grant,
+    /// Why it lacks a capability, for the message.
+    pub why: &'static str,
+}
+
+/// Whether a prelude type has a thread capability (03 §10.01).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Grant {
+    Yes,
+    No,
+    /// When every type argument is `Send` (if `send`) and `Sync` (if
+    /// `sync`).
+    IfArgs {
+        send: bool,
+        sync: bool,
+    },
+}
+
+/// The prelude types the thread rules take from this table instead of
+/// their fields (03 §10.01).
+pub const THREAD_FACTS: &[ThreadFact] = &[
+    ThreadFact {
+        ty: "Arena",
+        send: Grant::Yes,
+        sync: Grant::No,
+        why: "allocating from an arena changes it through a read of it",
+    },
+    ThreadFact {
+        ty: "Global",
+        send: Grant::Yes,
+        sync: Grant::Yes,
+        why: "",
+    },
+    ThreadFact {
+        ty: "Rc",
+        send: Grant::No,
+        sync: Grant::No,
+        why: "its owners count without atomics; share across threads with `Arc`",
+    },
+    ThreadFact {
+        ty: "Arc",
+        send: Grant::IfArgs {
+            send: true,
+            sync: true,
+        },
+        sync: Grant::IfArgs {
+            send: true,
+            sync: true,
+        },
+        why: "",
+    },
+    ThreadFact {
+        ty: "WeakArc",
+        send: Grant::IfArgs {
+            send: true,
+            sync: true,
+        },
+        sync: Grant::IfArgs {
+            send: true,
+            sync: true,
+        },
+        why: "",
+    },
+    ThreadFact {
+        ty: "AtomicBool",
+        send: Grant::Yes,
+        sync: Grant::Yes,
+        why: "",
+    },
+    ThreadFact {
+        ty: "AtomicI32",
+        send: Grant::Yes,
+        sync: Grant::Yes,
+        why: "",
+    },
+    ThreadFact {
+        ty: "AtomicU32",
+        send: Grant::Yes,
+        sync: Grant::Yes,
+        why: "",
+    },
+    ThreadFact {
+        ty: "AtomicI64",
+        send: Grant::Yes,
+        sync: Grant::Yes,
+        why: "",
+    },
+    ThreadFact {
+        ty: "AtomicU64",
+        send: Grant::Yes,
+        sync: Grant::Yes,
+        why: "",
+    },
+    ThreadFact {
+        ty: "AtomicUsize",
+        send: Grant::Yes,
+        sync: Grant::Yes,
+        why: "",
+    },
+    ThreadFact {
+        ty: "RawCell",
+        send: Grant::IfArgs {
+            send: true,
+            sync: false,
+        },
+        sync: Grant::No,
+        why: "it changes its value through a read of it without a lock",
+    },
+    ThreadFact {
+        ty: "Cell",
+        send: Grant::IfArgs {
+            send: true,
+            sync: false,
+        },
+        sync: Grant::No,
+        why: "it changes its value through a read of the `Cell` without a lock; share it across threads in a `Mutex` or as an atomic",
+    },
+    ThreadFact {
+        ty: "RefCell",
+        send: Grant::IfArgs {
+            send: true,
+            sync: false,
+        },
+        sync: Grant::No,
+        why: "its borrow flag changes without atomics; share it across threads in a `Mutex` or `RwLock`",
+    },
+    ThreadFact {
+        ty: "Ref",
+        send: Grant::No,
+        sync: Grant::No,
+        why: "it changes its `RefCell`'s borrow flag without atomics when it is dropped",
+    },
+    ThreadFact {
+        ty: "RefMut",
+        send: Grant::No,
+        sync: Grant::No,
+        why: "it changes its `RefCell`'s borrow flag without atomics when it is dropped",
+    },
+    ThreadFact {
+        ty: "Mutex",
+        send: Grant::IfArgs {
+            send: true,
+            sync: false,
+        },
+        sync: Grant::IfArgs {
+            send: true,
+            sync: false,
+        },
+        why: "it holds a value that is not `Send`",
+    },
+    ThreadFact {
+        ty: "RwLock",
+        send: Grant::IfArgs {
+            send: true,
+            sync: false,
+        },
+        sync: Grant::IfArgs {
+            send: true,
+            sync: true,
+        },
+        why: "its readers share the value, which must be `Send` and `Sync`",
+    },
+    ThreadFact {
+        ty: "MutexGuard",
+        send: Grant::No,
+        sync: Grant::No,
+        why: "it unlocks its lock when it is dropped, on the thread that locked it",
+    },
+    ThreadFact {
+        ty: "ReadGuard",
+        send: Grant::No,
+        sync: Grant::No,
+        why: "it unlocks its lock when it is dropped, on the thread that locked it",
+    },
+    ThreadFact {
+        ty: "WriteGuard",
+        send: Grant::No,
+        sync: Grant::No,
+        why: "it unlocks its lock when it is dropped, on the thread that locked it",
+    },
+    ThreadFact {
+        ty: "Weak",
+        send: Grant::No,
+        sync: Grant::No,
+        why: "its owners count without atomics; share across threads with `WeakArc`",
+    },
+];
+
+/// The prelude types only the standard library may name (R0023): its own
+/// way to reach memory (04 §11.01).
+pub const PRIVATE_TYPES: &[&str] = &[
+    "RawBuffer",
+    "RawTable",
+    "RawHandles",
+    "RawShared",
+    "RawCell",
+    "RawThread",
+    "ThreadJob",
+];
+
+/// The standard-library layer of each prelude name outside `core`
+/// (02 §08.02).
+pub const LAYERS: &[(&str, crate::project::manifest::StlLayer)] = {
+    use crate::project::manifest::StlLayer::{Alloc, Collections, Concurrent, Io};
+    &[
+        ("Box", Alloc),
+        ("Arena", Alloc),
+        ("Allocator", Alloc),
+        ("Global", Alloc),
+        ("AllocError", Alloc),
+        ("RawShared", Alloc),
+        ("Rc", Alloc),
+        ("Arc", Alloc),
+        ("WeakArc", Alloc),
+        ("RefCell", Alloc),
+        ("Ref", Alloc),
+        ("RefMut", Alloc),
+        ("Weak", Alloc),
+        ("Vec", Collections),
+        ("String", Collections),
+        ("Array", Collections),
+        ("Table", Collections),
+        ("Row", Collections),
+        ("RowMut", Collections),
+        ("Handle", Collections),
+        ("RawBuffer", Collections),
+        ("RawTable", Collections),
+        ("RawHandles", Collections),
+        ("print", Io),
+        ("AtomicBool", Concurrent),
+        ("AtomicI32", Concurrent),
+        ("AtomicU32", Concurrent),
+        ("AtomicI64", Concurrent),
+        ("AtomicU64", Concurrent),
+        ("AtomicUsize", Concurrent),
+        ("Thread", Concurrent),
+        ("JoinHandle", Concurrent),
+        ("Scope", Concurrent),
+        ("Mutex", Concurrent),
+        ("MutexGuard", Concurrent),
+        ("RwLock", Concurrent),
+        ("ReadGuard", Concurrent),
+        ("WriteGuard", Concurrent),
+    ]
+};
+
+/// The layer of a prelude name; `None` for `core`, which is always on.
+pub fn layer_of(name: &str) -> Option<crate::project::manifest::StlLayer> {
+    LAYERS
+        .iter()
+        .find(|(owner, _)| *owner == name)
+        .map(|(_, layer)| *layer)
+}
+
+/// A prelude type that reads through to the value it reaches (02 §06.04,
+/// 02 §07.06): `*p`, `p.field` and a method call on `p` reach the value,
+/// unless the type has a field or method of that name itself.
+#[derive(Clone, Copy, Debug)]
+pub struct ReadThrough {
+    pub ty: &'static str,
+    /// Whether the value can be written through it. Through `Rc` or `Ref`
+    /// it is shared, so it reads as through `&T`.
+    pub writable: bool,
+    /// Whether it owns the value, so `*p` can be moved out of as `*b` of
+    /// a box can. A guard only borrows its value.
+    pub owns: bool,
+}
+
+pub const READ_THROUGH: &[ReadThrough] = &[
+    ReadThrough {
+        ty: "Box",
+        writable: true,
+        owns: true,
+    },
+    ReadThrough {
+        ty: "Rc",
+        writable: false,
+        owns: false,
+    },
+    ReadThrough {
+        ty: "Arc",
+        writable: false,
+        owns: false,
+    },
+    ReadThrough {
+        ty: "Ref",
+        writable: false,
+        owns: false,
+    },
+    ReadThrough {
+        ty: "RefMut",
+        writable: true,
+        owns: false,
+    },
+    ReadThrough {
+        ty: "MutexGuard",
+        writable: true,
+        owns: false,
+    },
+    ReadThrough {
+        ty: "ReadGuard",
+        writable: false,
+        owns: false,
+    },
+    ReadThrough {
+        ty: "WriteGuard",
+        writable: true,
+        owns: false,
+    },
+];
+
+/// The prelude type `name`'s read-through entry.
+pub fn read_through(name: &str) -> Option<&'static ReadThrough> {
+    READ_THROUGH.iter().find(|entry| entry.ty == name)
+}
+
+/// Whether the prelude function `name` is in scope only in a test module
+/// (05 §13.08): `assert`.
+pub fn test_only(name: &str) -> bool {
+    name == "assert"
+}
+
+/// The trait whose implementors a type holds by reference: a collection
+/// or box in an allocator `A` holds `&A` (03 §10.01).
+pub const HELD_BY_REFERENCE: &str = "Allocator";
+
+/// Whether a prelude body only calls itself (`let map(v, f) { return
+/// Vec.map(v, f); };`): a placeholder, written so the declaration checks.
+/// The compiler implements the operation: the interpreter runs it in
+/// Rust, and lowering builds it at the call. Any other prelude body runs
+/// in both (04 §11.02).
+pub fn is_placeholder_body(function: &crate::ast::Function) -> bool {
+    use crate::ast::{ExpressionKind, Statement};
+    let Some(body) = &function.body else {
+        return false;
+    };
+    let value = match (body.statements.as_slice(), &body.tail) {
+        (
+            [Statement::Return {
+                value: Some(value), ..
+            }],
+            None,
+        ) => value,
+        ([], Some(value)) => value,
+        _ => return false,
+    };
+    // `Slice.len(s)`: the type by name, not a field's method of the same
+    // name (`this.value.cmp(&other.value)`), and the parameters passed on
+    // unchanged, not a call of another type's operation of the same name
+    // (`RawCell.load(&this.cell)`).
+    let ExpressionKind::Call { callee, arguments } = &value.kind else {
+        return false;
+    };
+    // A mark (`mut v`, `move f`) still passes the parameter on.
+    let forwards = arguments.len() == function.parameters.len()
+        && arguments.iter().zip(&function.parameters).all(|(argument, parameter)| {
+            matches!(unmarked(argument), ExpressionKind::Name(name) if *name == parameter.name)
+        });
+    forwards
+        && matches!(&callee.kind, ExpressionKind::Field { value: owner, name: called }
+            if *called == function.name && matches!(owner.kind, ExpressionKind::Name(_)))
+}
+
+/// The expression a mark (`mut v`, `move f`) applies to, or `argument`.
+fn unmarked(argument: &crate::ast::Expression) -> &crate::ast::ExpressionKind {
+    use crate::ast::{ExpressionKind, UnaryOperator};
+    match &argument.kind {
+        ExpressionKind::Unary {
+            operator: UnaryOperator::Mut | UnaryOperator::Move,
+            operand,
+        } => &operand.kind,
+        kind => kind,
+    }
+}
+
+/// The inherent methods of the prelude file at `path` (`PRELUDE_PATH` for
+/// the signatures, `PRELUDE_CODE_PATH` for the bodies), each with its type's
+/// name, read with the parser.
+#[cfg(test)]
+pub(crate) fn prelude_methods(path: &str) -> Vec<(String, crate::ast::Function)> {
+    let text = super::prelude_text(path).expect("a prelude path");
+    let source =
+        crate::source::SourceFile::new(path, text.to_owned()).expect("the prelude is small");
+    let parsed = crate::parser::parse(&source);
+    assert!(
+        parsed.diagnostics.is_empty(),
+        "the prelude parses {:?}",
+        parsed.diagnostics
+    );
+    let mut methods = Vec::new();
+    for declaration in parsed.module.declarations {
+        let crate::ast::DeclarationKind::Impl(block) = declaration.kind else {
+            continue;
+        };
+        if block.trait_ref.is_some() {
+            continue;
+        }
+        let ty = block.target.path.last().cloned().unwrap_or_default();
+        for method in block.methods {
+            methods.push((ty.clone(), method));
+        }
+    }
+    assert!(methods.len() > 100, "the scan finds the methods");
+    methods
+}

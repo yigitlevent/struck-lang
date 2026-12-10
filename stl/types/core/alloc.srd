@@ -1,0 +1,184 @@
+// The `alloc` layer of the standard library (02 §08.02): boxes, arenas, shared pointers and cells.
+
+// Allocators (02 §06.03). `Allocator` is sealed: only `Global` and `Arena`
+// implement it, and it has no methods until raw pointers exist.
+trait Allocator = {}
+type Global = {}
+impl Allocator for Global = {}
+
+// A growable bump allocator: allocating borrows it, a box in it frees
+// nothing when dropped, and the arena frees everything when destroyed. Its
+// fields are the native runtime's: the newest chunk of memory, the bytes of
+// it used, its size, and how many allocations it holds (04 §11.02).
+type Arena = {
+  chunk: RawBuffer<u8>;
+  used: usize;
+  size: usize;
+  count: usize;
+}
+
+impl Allocator for Arena = {}
+
+impl Arena = {
+  let new(): Arena;
+}
+
+// What a `try` allocation gives back when there is no memory for it.
+type AllocError<V> = {
+  pub value: V;
+}
+
+// The block a shared owner holds (02 §06.04): one heap allocation with a
+// strong count, a weak count and the value. It is compiler-known, owns
+// nothing and is copied freely: `Rc` and `Arc` count its owners. Only `core`
+// names it (R0023). The counts change through `&Self`; the `add` and `sub`
+// forms and `compareStrong` are atomic and give the old count.
+type RawShared<T> = {}
+impl<T> Copy for RawShared<T> = {}
+
+impl<T> RawShared<T> = {
+  // A new block holding `value`, both counts 1 (`alloc`).
+  let new(move value: T): RawShared<T>;
+  let get(s: Self): View<T>;
+  let getMut(mut s: Self): ViewMut<T>;
+  let strong(s: Self): usize;
+  let weak(s: Self): usize;
+  let setStrong(s: Self, n: usize): unit;
+  let setWeak(s: Self, n: usize): unit;
+  let addStrong(s: Self, n: usize): usize;
+  let subStrong(s: Self, n: usize): usize;
+  let addWeak(s: Self, n: usize): usize;
+  let subWeak(s: Self, n: usize): usize;
+  // Sets the strong count to `new` if it is `expected`; whether it did.
+  let compareStrong(s: Self, expected: usize, new: usize): bool;
+  // Moves the value out: the block holds nothing after.
+  let take(s: Self): T;
+  // Destroys the value in place: the block holds nothing after.
+  let destroy(s: Self): unit;
+  // Frees the block, which holds no value.
+  let free(move s: Self): unit;
+  // A block not allocated yet, for `tryAllocate` and then `init`.
+  let empty(): RawShared<T>;
+  // Allocates an `empty` block (`alloc`); `false` when there is no memory.
+  let tryAllocate(mut s: Self): bool;
+  // Moves `value` into an allocated block and sets both counts to 1.
+  let init(s: Self, move value: T): unit;
+}
+
+// Shared ownership in one thread (02 §06.04): one value with many owners,
+// destroyed when the last one goes. `*rc`, `rc.field` and a method call on
+// `rc` read the value; nothing writes through an `Rc`. Neither type is
+// `Send` or `Sync` (03 §10.01). A cycle of `Rc` is never destroyed: a
+// `Weak` handle, which doesn't keep the value, breaks one.
+type Rc<T> = {
+  block: RawShared<T>;
+}
+
+type Weak<T> = {
+  block: RawShared<T>;
+}
+
+impl<T> Rc<T> = {
+  let new(move value: T): Rc<T>;
+  // As `new`, or `value` back when there is no memory for the block.
+  let tryNew(move value: T): Result<Rc<T>, AllocError<T>>;
+  let downgrade(rc: Self): Weak<T>;
+  let strongCount(rc: Self): usize;
+  // The value, when this is its only owner and no `Weak` handle is left.
+  let getMut(mut rc: Self): Option<ViewMut<T>>;
+  // The value, when this is its only owner; else `rc` back.
+  let tryUnwrap(move rc: Self): Result<T, Rc<T>>;
+  let drop(mut this): unit;
+}
+
+impl<T> Clone for Rc<T> = {
+  let clone(this): Self;
+}
+
+impl<T> Weak<T> = {
+  // An owner of the value, while it has one.
+  let upgrade(w: Self): Option<Rc<T>>;
+  let drop(mut this): unit;
+}
+
+impl<T> Clone for Weak<T> = {
+  let clone(this): Self;
+}
+
+// Shared ownership across threads (02 §06.04): `Rc` with atomic counts.
+// `Send` and `Sync` when `T` is both (03 §10.01); the last owner, on
+// whichever thread drops it, destroys the value.
+type Arc<T> = {
+  block: RawShared<T>;
+}
+
+type WeakArc<T> = {
+  block: RawShared<T>;
+}
+
+impl<T> Arc<T> = {
+  let new(move value: T): Arc<T>;
+  // As `new`, or `value` back when there is no memory for the block.
+  let tryNew(move value: T): Result<Arc<T>, AllocError<T>>;
+  let downgrade(arc: Self): WeakArc<T>;
+  let strongCount(arc: Self): usize;
+  // The value, when this is its only owner and no `WeakArc` is left.
+  let getMut(mut arc: Self): Option<ViewMut<T>>;
+  // The value, when this is its only owner; else `arc` back.
+  let tryUnwrap(move arc: Self): Result<T, Arc<T>>;
+  let drop(mut this): unit;
+}
+
+impl<T> Clone for Arc<T> = {
+  let clone(this): Self;
+}
+
+impl<T> WeakArc<T> = {
+  // An owner of the value, while it has one.
+  let upgrade(w: Self): Option<Arc<T>>;
+  let drop(mut this): unit;
+}
+
+impl<T> Clone for WeakArc<T> = {
+  let clone(this): Self;
+}
+
+// A value borrowed through `&RefCell` with its borrows counted at run time
+// (02 §06.04): any number of `Ref` guards or one `RefMut`. A borrow that
+// conflicts with a live guard panics; the `try` forms give `None`
+// instead. A guard reads through to the value (`RefMut` writes too) and
+// ends its borrow when it is dropped. `Send` when `T` is, never `Sync`.
+type RefCell<T> = {
+  flag: RawCell<isize>;
+  cell: RawCell<T>;
+}
+
+type Ref<T> = {
+  borrowed: View<T>;
+  flag: View<RawCell<isize>>;
+}
+
+type RefMut<T> = {
+  borrowed: ViewMut<T>;
+  flag: View<RawCell<isize>>;
+}
+
+impl<T> RefCell<T> = {
+  let new(move value: T): RefCell<T>;
+  let borrow(c: Self): Ref<T>;
+  let borrowMut(c: Self): RefMut<T>;
+  let tryBorrow(c: Self): Option<Ref<T>>;
+  let tryBorrowMut(c: Self): Option<RefMut<T>>;
+}
+
+impl<T> Ref<T> = {
+  let drop(mut this): unit;
+}
+
+impl<T> RefMut<T> = {
+  let drop(mut this): unit;
+}
+
+impl<T: Show, A: Allocator> Show for Box<T, A> = {
+  let show(this, mut out: String): unit;
+}

@@ -1,0 +1,227 @@
+// Tokens → syntax tree, by recursive descent. Grammar, lowest precedence
+// first:
+//
+//     line    := name "=" expr | expr
+//     expr    := term (("+" | "-") term)*
+//     term    := unary (("*" | "/" | "%") unary)*
+//     unary   := "-" unary | primary
+//     primary := number | name | name "(" expr ("," expr)* ")" | "(" expr ")"
+//
+// Every parse function takes the position by value and returns the tree it
+// read with the position after it, `(expr, next)`. The `*` repetitions are
+// tail recursions (`exprRest`, `termRest`, `parseArgs`).
+
+import list(pushed);
+
+
+let peek(tokens: Vec<Token>, pos: usize): Token {
+  // `lex` always ends the list with `End`, so `pos` never runs past it.
+  return tokens[pos];
+}
+
+let isSymbol(kind: TokenKind, expected: Symbol): bool {
+  return match (kind) {
+    TokenKind.Symbol { symbol } => { Symbol.toRepr(symbol) == Symbol.toRepr(expected) }
+    TokenKind.Number { value }  => { false }
+    TokenKind.Name { len }      => { false }
+  };
+}
+
+let isName(kind: TokenKind): bool {
+  return match (kind) {
+    TokenKind.Name { len }      => { true }
+    TokenKind.Number { value }  => { false }
+    TokenKind.Symbol { symbol } => { false }
+  };
+}
+
+// The text of a name token; empty for any other token.
+let nameOf(text: str, token: Token): str {
+  let len: usize = match (token.kind) {
+    TokenKind.Name { len }      => { len }
+    TokenKind.Number { value }  => { 0 }
+    TokenKind.Symbol { symbol } => { 0 }
+  };
+
+  return text[token.at..token.at + len];
+}
+
+let addOp(kind: TokenKind): Option<BinOp> {
+  return
+    isSymbol(kind, Symbol.Plus)
+    ? Option.Some { value: BinOp.Add }
+    : isSymbol(kind, Symbol.Minus)
+    ? Option.Some { value: BinOp.Sub }
+    : Option.None;
+}
+
+let mulOp(kind: TokenKind): Option<BinOp> {
+  return
+    isSymbol(kind, Symbol.Star)
+    ? Option.Some { value: BinOp.Mul }
+    : isSymbol(kind, Symbol.Slash)
+    ? Option.Some { value: BinOp.Div }
+    : isSymbol(kind, Symbol.Percent)
+    ? Option.Some { value: BinOp.Rem }
+    : Option.None;
+}
+
+let builtin(name: str): Option<Builtin> {
+  return
+    name == "max"
+    ? Option.Some { value: Builtin.Max }
+    : name == "min"
+    ? Option.Some { value: Builtin.Min }
+    : name == "abs"
+    ? Option.Some { value: Builtin.Abs }
+    : Option.None;
+}
+
+let unexpected(token: Token): CalcError { return CalcError.UnexpectedToken { at: token.at }; }
+
+@effects(alloc)
+let binary(op: BinOp, move lhs: Expr, move rhs: Expr, at: usize): Expr {
+  return Expr.Binary { op: op; lhs: Box.new(move lhs); rhs: Box.new(move rhs); at: at };
+}
+
+// The arguments after a call's "(", up to and past its ")".
+@effects(alloc)
+let rec parseArgs(text: str, tokens: Vec<Token>, pos: usize, move args: Vec<Expr>): Result<(Vec<Expr>, usize), CalcError> {
+  let (arg, next) = try parseExpr(text, tokens, pos);
+  let more = args |> pushed($, move arg);
+  let after = peek(tokens, next);
+  let missing: CalcError = CalcError.MissingRightParen { at: after.at };
+
+  return
+    isSymbol(after.kind, Symbol.Comma)
+    ? parseArgs(text, tokens, next + 1, move more)
+    : isSymbol(after.kind, Symbol.RightParen)
+    ? Result.Ok { value: (more, next + 1) }
+    : Result.Err { error: missing };
+}
+
+// A variable, or a call when "(" follows the name.
+@effects(alloc)
+let rec parseName(text: str, tokens: Vec<Token>, pos: usize): Result<(Expr, usize), CalcError> {
+  let token = peek(tokens, pos);
+  let name = nameOf(text, token);
+
+  if (!isSymbol(peek(tokens, pos + 1).kind, Symbol.LeftParen)) {
+    return Result.Ok { value: (Expr.Var { name: String.from(name); at: token.at }, pos + 1) };
+  }
+
+  let unknown: CalcError = CalcError.UnknownFunction { at: token.at };
+  let function = try (builtin(name) |> Option.okOr($, unknown));
+  let (args, next) = try parseArgs(text, tokens, pos + 2, Vec.new());
+  return Result.Ok { value: (Expr.Call { function: function; args: args; at: token.at }, next) };
+}
+
+// "(" expr ")", with `pos` just past the "(".
+@effects(alloc)
+let rec parseGroup(text: str, tokens: Vec<Token>, pos: usize): Result<(Expr, usize), CalcError> {
+  let (inner, next) = try parseExpr(text, tokens, pos);
+  let close = peek(tokens, next);
+  let missing: CalcError = CalcError.MissingRightParen { at: close.at };
+
+  return
+    isSymbol(close.kind, Symbol.RightParen)
+    ? Result.Ok { value: (inner, next + 1) }
+    : Result.Err { error: missing };
+}
+
+@effects(alloc)
+let rec parsePrimary(text: str, tokens: Vec<Token>, pos: usize): Result<(Expr, usize), CalcError> {
+  let token = peek(tokens, pos);
+
+  return match (token.kind) {
+    TokenKind.Number { value } => {
+      Result.Ok { value: (Expr.Number { value: value }, pos + 1) }
+    }
+    TokenKind.Name { len } => {
+      parseName(text, tokens, pos)
+    }
+    TokenKind.Symbol { symbol } => {
+      isSymbol(token.kind, Symbol.LeftParen)
+        ? parseGroup(text, tokens, pos + 1)
+        : Result.Err { error: unexpected(token) }
+    }
+  };
+}
+
+@effects(alloc)
+let rec parseUnary(text: str, tokens: Vec<Token>, pos: usize): Result<(Expr, usize), CalcError> {
+  let token = peek(tokens, pos);
+
+  if (!isSymbol(token.kind, Symbol.Minus)) {
+    return parsePrimary(text, tokens, pos);
+  }
+
+  let (inner, next) = try parseUnary(text, tokens, pos + 1);
+  return Result.Ok { value: (Expr.Neg { inner: Box.new(move inner); at: token.at }, next) };
+}
+
+// The `(("*" | "/" | "%") unary)*` after a term's first operand `lhs`.
+@effects(alloc)
+let rec termRest(text: str, tokens: Vec<Token>, move lhs: Expr, pos: usize): Result<(Expr, usize), CalcError> {
+  let token = peek(tokens, pos);
+
+  return match (mulOp(token.kind)) {
+    Option.Some { value } => {
+      let (rhs, next) = try parseUnary(text, tokens, pos + 1);
+      termRest(text, tokens, binary(value, move lhs, move rhs, token.at), next)
+    }
+    Option.None => {
+      Result.Ok { value: (lhs, pos) }
+    }
+  };
+}
+
+@effects(alloc)
+let rec parseTerm(text: str, tokens: Vec<Token>, pos: usize): Result<(Expr, usize), CalcError> {
+  let (lhs, next) = try parseUnary(text, tokens, pos);
+  return termRest(text, tokens, move lhs, next);
+}
+
+// The `(("+" | "-") term)*` after an expression's first term `lhs`.
+@effects(alloc)
+let rec exprRest(text: str, tokens: Vec<Token>, move lhs: Expr, pos: usize): Result<(Expr, usize), CalcError> {
+  let token = peek(tokens, pos);
+
+  return match (addOp(token.kind)) {
+    Option.Some { value } => {
+      let (rhs, next) = try parseTerm(text, tokens, pos + 1);
+      exprRest(text, tokens, binary(value, move lhs, move rhs, token.at), next)
+    }
+    Option.None => {
+      Result.Ok { value: (lhs, pos) }
+    }
+  };
+}
+
+@effects(alloc)
+let rec parseExpr(text: str, tokens: Vec<Token>, pos: usize): Result<(Expr, usize), CalcError> {
+  let (lhs, next) = try parseTerm(text, tokens, pos);
+  return exprRest(text, tokens, move lhs, next);
+}
+
+// A whole line. Anything left after the expression is an error: "1 2" is
+// not a line.
+@effects(alloc)
+export let parse(text: str, move tokens: Vec<Token>): Result<Statement, CalcError> {
+  let first = peek(tokens, 0);
+  // `&&` stops at a non-name, so `peek(&tokens, 1)` exists: a name is
+  // always followed by at least `End`.
+  let assigns = isName(first.kind) && isSymbol(peek(tokens, 1).kind, Symbol.Equals);
+  let start: usize = assigns ? 2 : 0;
+  let (value, next) = try parseExpr(text, tokens, start);
+  let rest = peek(tokens, next);
+
+  if (!isSymbol(rest.kind, Symbol.End)) {
+    return Result.Err { error: unexpected(rest) };
+  }
+
+  return
+    assigns
+    ? Result.Ok { value: Statement.Assign { name: String.from(nameOf(text, first)); value: value } }
+    : Result.Ok { value: Statement.Eval { value: value } };
+}

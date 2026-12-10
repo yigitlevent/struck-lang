@@ -1,0 +1,43 @@
+# §07.06 Standard collection API
+
+[02 Memory](../index.md) · [Design documents](../../00-intro.md)
+
+These pages give the signatures the `alloc` and `collections` layers declare, in `.srd` form, one page per type family. An operation that is not listed here does not exist.
+
+```struck
+@effects(alloc) let main(): i32 {
+  let mut v: Vec<i32> = Vec.new();
+  Vec.push(mut v, 1);
+  Vec.push(mut v, 2);
+  let doubled = Slice.map(v, (x: i32) => { return x * 2; });
+  let mut text = String.from("ab");
+  String.push(mut text, "c");
+  let past = Vec.get(v, 5);
+  return Option.isSome(past) ? 0 : doubled[1];
+}
+```
+
+## Conventions
+
+1. Every function is called qualified (`Vec.push(mut v, x)`) and pipes.
+2. A result that views an argument is inferred from the function's body ([§06.01.07](../06.01-ownership-and-borrowing/06.01.07-views.md)), as for any function.
+3. `F: Fn(…)` parameters are call-scoped callbacks ([§07.03 "Callbacks"](../07.03-collection-and-view-types/index.md)).
+4. Operations marked *aborts* abort when their stated condition fails ([03 §09.05](../../03-functional/09.05-error-handling-and-panic-model.md)).
+5. An allocating operation also has a `try` form returning `Result<…, AllocError<V>>`, where `AllocError<V> = { pub value: V; }` gives back what could not be stored and the container is unchanged.
+6. In the tables, the Effects column names `alloc` for an operation that allocates, and "`drop` effects" for one that destroys elements it is given: it has the effects of their `drop` at the call (O0014 without them). "none" means neither.
+
+## Pages
+
+1. [Memory types](./07.06.01-memory-types.md): the private `RawBuffer`, `RawTable` and `RawHandles`, and the fields of `Vec`, `String` and `Table`.
+2. [Allocators and `Box`](./07.06.02-allocators-and-box.md): `Allocator`, `Global`, `Arena`, `AllocError` and the `Box` constructors.
+3. [`Vec` and `Array`](./07.06.03-vec-and-array.md): the `Vec` operations, `Array` and indexing.
+4. [`Slice` and `Sequence`](./07.06.04-slice-and-sequence.md): slice access, splitting and the sequence creators.
+5. [`String`, `str` and `Show`](./07.06.05-string-str-and-show.md): text operations, the `Show` trait and string literals with parts.
+6. [`Table`](./07.06.06-table.md): the table operations, handles and union tables.
+7. [Transformations](./07.06.07-transformations.md): `map`, `filter`, `zip` and the other eager steps, for `Slice` and `Vec`.
+
+## See also
+
+- [§07.04 Safety requirements](../07.04-safety-requirements/index.md): what each length- or order-changing operation does to indices, handles and destruction
+- [§08.02 Standard library layers](../08.02-standard-library-layers.md): the layer of each prelude name, and `Option` and `Result`
+- [03 §09.04 Pipelines and transformations](../../03-functional/09.04-pipelines-and-transformations/index.md)

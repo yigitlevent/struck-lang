@@ -1,0 +1,73 @@
+name: Publish VS Code extension
+
+# A push to `main` that changes editors/vscode/ packages the extension and
+# publishes it to the VS Code Marketplace and Open VSX. The stores accept each
+# version once: bump "version" in editors/vscode/package.json to release.
+# A push that keeps the published version still packages, then skips publish.
+# Run it by hand from the Actions tab to build the .vsix without publishing.
+
+# Publishing is off: only the manual run is left, which packages without
+# publishing. Restore the `push` trigger below to publish again.
+on:
+  # push:
+  #   branches:
+  #     - main
+  #   paths:
+  #     - "editors/vscode/**"
+  #     - ".github/workflows/publish-vscode-ext.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-vscode
+  cancel-in-progress: false
+
+jobs:
+  package:
+    name: Package
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: editors/vscode
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install dependencies
+        run: npm ci
+      # `vsce package` runs the `vscode:prepublish` script: typecheck, then
+      # bundle src/extension.ts into out/extension.js.
+      - name: Package .vsix
+        run: npx --yes @vscode/vsce@3 package --out struck.vsix
+      - uses: actions/upload-artifact@v4
+        with:
+          name: struck-vsix
+          path: editors/vscode/struck.vsix
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    needs: package
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    # Holds the VSCE_PAT and OVSX_PAT secrets; add required reviewers to it
+    # in the repo settings to approve each release by hand.
+    environment: vscode-marketplace
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: actions/download-artifact@v4
+        with:
+          name: struck-vsix
+      - name: Publish to VS Code Marketplace
+        run: npx --yes @vscode/vsce@3 publish --packagePath struck.vsix --skip-duplicate
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+      - name: Publish to Open VSX
+        run: npx --yes ovsx publish struck.vsix --skip-duplicate
+        env:
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}

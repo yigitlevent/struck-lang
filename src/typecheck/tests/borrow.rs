@@ -1,0 +1,111 @@
+use super::*;
+
+#[test]
+fn rejects_records_that_refer_to_themselves_through_a_reference() {
+    let diagnostics = check_source("type L = { v: i32; next: View<L>; }", "");
+    assert_eq!(codes(&diagnostics), ["T0024"], "{diagnostics:?}");
+}
+
+#[test]
+fn accepts_records_that_only_use_a_cyclic_record() {
+    let diagnostics = check_source("type L = { next: L; } type User = { list: L; }", "");
+    assert_eq!(codes(&diagnostics), ["T0030"], "{diagnostics:?}");
+}
+
+#[test]
+fn accepts_writing_a_field_through_a_mutable_reference_parameter() {
+    let diagnostics = check_source(BOX_TYPE, "let f(mut x: Bin): i32 { x.v = 2; return 0; }");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn accepts_writing_a_field_through_a_mutable_reference_local() {
+    // `x`'s borrow ends at its last use, so `b` can be read after it.
+    let diagnostics = check_source(
+        BOX_TYPE,
+        "let g(): i32 { let mut b = Bin { v: 1; }; let x: ViewMut<Bin> = b; x.v = 2; return b.v; }",
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn rejects_writing_a_field_through_a_shared_reference() {
+    let diagnostics = check_source(BOX_TYPE, "let f(x: Bin): i32 { x.v = 2; return 0; }");
+    assert_eq!(codes(&diagnostics), ["T0013"], "{diagnostics:?}");
+    assert!(
+        diagnostics[0].message.contains("`x` is a shared reference"),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn rejects_naming_the_binding_that_is_not_declared_mut() {
+    let diagnostics = check_source(
+        BOX_TYPE,
+        "let f(): i32 { let b = Bin { v: 1; }; b.v = 2; return b.v; }",
+    );
+    assert_eq!(codes(&diagnostics), ["T0013"], "{diagnostics:?}");
+    assert!(
+        diagnostics[0].message.contains("`b` is not declared `mut`"),
+        "{diagnostics:?}"
+    );
+}
+
+// A reference in a record field and a module-level
+// borrow are rules of the language (02 §06.01), not missing features: the
+// message says the rule.
+#[test]
+fn rejects_a_reference_field_or_module_level_borrow_by_its_rule() {
+    let cases = [
+        (
+            "type Holder = { item: View<i32>; }",
+            "",
+            "a record field or a table column cannot hold a view",
+        ),
+        (
+            "",
+            "let base = 1; let shared: View<i32> = base;",
+            "a module-level binding cannot hold a view",
+        ),
+    ];
+    for (types, source, message) in cases {
+        let diagnostics = TempProject::with_files("typecheck", types, source)
+            .check()
+            .diagnostics;
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.code == "T0024" && d.message.starts_with(message)),
+            "{message}: {diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn rejects_a_borrow_of_a_mutable_global() {
+    let diagnostics = check_source(
+        "",
+        "let mut count = 1; let read(n: i32): i32 { return n; } let main(): i32 { let r: View<i32> = count; return read(r); }",
+    );
+    assert!(has_code(&diagnostics, "T0073"), "{diagnostics:?}");
+}
+
+#[test]
+fn rejects_a_mutable_borrow_of_a_global() {
+    let diagnostics = check_source(
+        "",
+        "let count = 1; let bump(mut n: i32): unit { n = n + 1; } let main(): unit { let r: ViewMut<i32> = count; bump(mut r); }",
+    );
+    assert!(has_code(&diagnostics, "T0073"), "{diagnostics:?}");
+}
+
+// A global may be borrowed inside a function, but a module-level binding
+// still can't hold the borrow (02 §06.01.01).
+#[test]
+fn rejects_a_module_level_binding_that_borrows_a_global() {
+    let diagnostics = check_source(
+        "",
+        "let x = 5; let r: View<i32> = x; let main(): i32 { return r; }",
+    );
+    assert!(has_code(&diagnostics, "T0024"), "{diagnostics:?}");
+}

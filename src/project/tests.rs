@@ -1,0 +1,596 @@
+use crate::test_support::TempProject;
+
+/// The project root maps normalized paths to their module path components.
+#[test]
+fn accepts_normalized_paths_as_case_sensitive_module_paths() {
+    let project = TempProject::new("project");
+    project.write("types/user.srd", "type User = { name: String; }");
+    project.write("src/user.sr", "import types/user; fn main() {}");
+    let project = crate::project::load_project(&project.0).unwrap();
+    assert!(project
+        .modules
+        .iter()
+        .any(|m| m.module_path == vec!["user"]));
+}
+
+/// Rejects paths that start with `/` or contain `\`.
+#[test]
+fn rejects_absolute_traversal_and_invalid_module_segments() {
+    // Create a setup where path validation matters
+    assert!(crate::project::normalize_source_path("").is_err());
+    assert!(crate::project::normalize_source_path("/foo").is_err());
+    assert!(crate::project::normalize_source_path(r"foo\bar").is_err());
+    assert!(crate::project::normalize_source_path("..").is_err());
+    assert!(crate::project::normalize_source_path("./").is_err());
+}
+
+/// A module segment can't be a word the lexer reserves, and can be any other
+/// identifier.
+#[test]
+fn rejects_module_segments_that_are_lexer_keywords() {
+    use crate::project::normalize_source_path;
+    for reserved in [
+        "this", "Self", "pub", "move", "copy", "ref", "unsafe", "true",
+    ] {
+        let path = format!("src/{reserved}.sr");
+        assert!(
+            normalize_source_path(&path).is_err(),
+            "{path} should be rejected"
+        );
+    }
+    // `priv` is no longer a keyword.
+    assert!(normalize_source_path("src/priv.sr").is_ok());
+}
+
+/// Content problems are diagnostics, so loading succeeds on any readable files.
+#[test]
+fn accepts_projects_whose_sources_have_errors() {
+    let project = TempProject::new("project");
+    project.write("types/a.srd", "type User = { name: i32; }");
+    project.write("types/b.srd", "type User = { name: i32; }");
+    project.write("types/broken.srd", "type L = { v: i32 ");
+    let loaded = crate::project::load_project(&project.0).unwrap();
+    assert_eq!(loaded.modules.len(), 3);
+}
+
+/// `src/<p>.sr` and `types/<p>.srd` share the module path `<p>`.
+#[test]
+fn accepts_module_kind_and_path_from_the_source_location() {
+    use crate::project::{ModuleKind, ModuleSource};
+    let code = ModuleSource::new("src/geo/shape.sr", String::new()).unwrap();
+    assert_eq!(
+        (code.kind, code.module_path.clone()),
+        (ModuleKind::Code, vec!["geo".to_owned(), "shape".to_owned()])
+    );
+    let schema = ModuleSource::new("types/geo/shape.srd", String::new()).unwrap();
+    assert_eq!(
+        (schema.kind, schema.module_path),
+        (ModuleKind::Schema, code.module_path)
+    );
+    for invalid in [
+        "main.sr",
+        "src/main.srd",
+        "types/main.sr",
+        "lib/main.sr",
+        "src/1bad.sr",
+    ] {
+        assert!(
+            ModuleSource::new(invalid, String::new()).is_err(),
+            "{invalid}"
+        );
+    }
+}
+
+/// Rejects using reserved keywords as module identifiers.
+#[test]
+fn rejects_builtin_as_a_project_module() {
+    assert!(crate::project::module_path_for_source("import.sr").is_err());
+    assert!(crate::project::module_path_for_source("type.sr").is_err());
+}
+
+/// Sources are loaded deterministically.
+#[test]
+fn accepts_source_files_in_deterministic_order_without_build_metadata() {
+    let project = TempProject::new("project");
+    project.write("src/dir/a.sr", "fn main() {}");
+    project.write("src/dir/b.sr", "fn main() {}");
+    let project = crate::project::load_project(&project.0).unwrap();
+    // Deterministic ordering: a.sr before b.sr
+    assert_eq!(project.modules[0].source_path, "src/dir/a.sr");
+    assert_eq!(project.modules[1].source_path, "src/dir/b.sr");
+}
+
+// `load_project` reads `struck.json`.
+
+/// The codes of a checked project's diagnostics.
+fn codes_of(project: &TempProject) -> Vec<String> {
+    let loaded = crate::project::load_project(&project.0).expect("the project loads");
+    crate::driver::check_project(loaded)
+        .analysis
+        .diagnostics
+        .iter()
+        .map(|diagnostic| diagnostic.code.clone())
+        .collect()
+}
+
+const MANIFEST: &str = r#"{ "name": "demo", "version": "0.1.0" }"#;
+
+#[test]
+fn accepts_a_project_without_a_manifest_as_before() {
+    let project = TempProject::with_source("no-manifest", "let helper() { }");
+    let loaded = crate::project::load_project(&project.0).expect("loads");
+    assert!(loaded.manifest.is_none(), "no manifest file {loaded:?}");
+    assert!(
+        codes_of(&project).is_empty(),
+        "no `main` needed without a manifest"
+    );
+}
+
+#[test]
+fn accepts_a_manifest_read_and_validated_with_the_project() {
+    let project = TempProject::with_source("manifest", "let main() { }");
+    project.write("struck.json", MANIFEST);
+    let loaded = crate::project::load_project(&project.0).expect("loads");
+    assert_eq!(
+        loaded.manifest.as_ref().map(|file| file.text()),
+        Some(MANIFEST),
+        "the manifest is loaded"
+    );
+    let checked = crate::driver::check_project(loaded);
+    assert!(
+        checked.analysis.diagnostics.is_empty(),
+        "{:?}",
+        checked.analysis.diagnostics
+    );
+    assert_eq!(
+        checked
+            .resolved
+            .manifest
+            .as_ref()
+            .map(|manifest| manifest.name.as_str()),
+        Some("demo"),
+        "the parsed manifest is kept"
+    );
+}
+
+#[test]
+fn rejects_an_invalid_manifest_with_its_diagnostics() {
+    let project = TempProject::with_source("bad-manifest", "let main() { }");
+    project.write(
+        "struck.json",
+        r#"{ "name": "demo", "version": "0.1.0", "colour": 1 }"#,
+    );
+    let loaded = crate::project::load_project(&project.0).expect("loads");
+    let checked = crate::driver::check_project(loaded);
+    let found: Vec<_> = checked
+        .analysis
+        .diagnostics
+        .iter()
+        .map(|diagnostic| (diagnostic.code.as_str(), diagnostic.primary.path.as_str()))
+        .collect();
+    assert_eq!(found, vec![("M0002", "struck.json")], "{found:?}");
+}
+
+#[test]
+fn rejects_a_binary_without_main() {
+    let project = TempProject::with_source("binary", "let helper() { }");
+    project.write("struck.json", MANIFEST);
+    assert_eq!(codes_of(&project), vec!["M0006"], "a binary needs `main`");
+    project.write("src/main.sr", "let main(): i32 { return 0; }");
+    assert!(codes_of(&project).is_empty(), "`main` in src/main.sr");
+    project.write("src/main.sr", "let helper() { }");
+    project.write("src/other.sr", "let main() { }");
+    assert_eq!(
+        codes_of(&project),
+        vec!["M0006"],
+        "`main` must be in src/main.sr"
+    );
+}
+
+#[test]
+fn accepts_a_library_without_main() {
+    let project = TempProject::with_source("library", "let helper() { }");
+    project.write(
+        "struck.json",
+        r#"{ "name": "demo", "version": "0.1.0", "kind": "library" }"#,
+    );
+    assert!(codes_of(&project).is_empty(), "a library needs no `main`");
+}
+
+#[test]
+fn accepts_a_manifest_change_seen_by_sai() {
+    let project = TempProject::with_source("sai-manifest", "let main() { }");
+    project.write("struck.json", MANIFEST);
+    let sai = crate::sai::Sai::new(&project.0);
+    let check = || {
+        sai.dispatch("code.check", serde_json::json!({}))
+            .expect("code.check answers")
+    };
+    let first = check();
+    assert_eq!(first["diagnostics"], serde_json::json!([]), "{first}");
+    assert!(
+        first["checked_files"]
+            .as_array()
+            .is_some_and(|files| files.iter().any(|file| file == "struck.json")),
+        "the manifest is a checked file {first}"
+    );
+    project.write("struck.json", r#"{ "name": "demo" }"#);
+    let second = check();
+    assert_eq!(
+        second["diagnostics"][0]["code"], "M0003",
+        "not the cached result {second}"
+    );
+    assert_ne!(
+        first["meta"]["snapshot"], second["meta"]["snapshot"],
+        "a new snapshot"
+    );
+}
+
+/// The diagnostics of a project, with their messages.
+fn diagnostics_of(project: &TempProject) -> Vec<crate::diagnostic::Diagnostic> {
+    let loaded = crate::project::load_project(&project.0).expect("the project loads");
+    crate::driver::check_project(loaded).analysis.diagnostics
+}
+
+const LAYERED_MAIN: &str = "@effects(alloc, io) let main() {\n\
+       let b = Box.new(1);\n\
+       let mut v: Vec<i32> = Vec.new();\n\
+       Vec.push(mut v, 2);\n\
+       print(\"hi\");\n\
+       let o: Option<i32> = Option.None;\n\
+     }";
+
+#[test]
+fn rejects_each_use_of_a_standard_library_layer_the_manifest_does_not_enable() {
+    let project = TempProject::with_source("layers-core", LAYERED_MAIN);
+    project.write(
+        "struck.json",
+        r#"{ "name": "demo", "version": "0.1.0", "stl": ["core"] }"#,
+    );
+    let diagnostics = diagnostics_of(&project);
+    let found: Vec<(&str, &str)> = diagnostics
+        .iter()
+        .map(|diagnostic| (diagnostic.code.as_str(), diagnostic.message.as_str()))
+        .collect();
+    let named = |name: &str, layer: &str| {
+        found.iter().any(|(code, message)| {
+            *code == "M0007"
+                && message.contains(&format!("`{name}`"))
+                && message.contains(&format!("`{layer}`"))
+        })
+    };
+    assert!(named("Box", "alloc"), "{found:?}");
+    assert!(named("Vec", "collections"), "{found:?}");
+    assert!(named("print", "io"), "{found:?}");
+    assert!(
+        !found
+            .iter()
+            .any(|(_, message)| message.contains("`Option`")),
+        "`Option` is core {found:?}"
+    );
+    assert_eq!(
+        found.iter().filter(|(code, _)| *code == "M0007").count(),
+        5,
+        "one per use: Box, Vec twice in the type and calls ({found:?})"
+    );
+    let vec_use = diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.message.contains("`Vec`"))
+        .unwrap();
+    assert_eq!(vec_use.primary.path, "src/main.sr", "{vec_use:?}");
+    assert_eq!(vec_use.rule, "manifest.layer_disabled");
+}
+
+#[test]
+fn accepts_the_layers_the_manifest_enables_or_no_manifest() {
+    let project = TempProject::with_source("layers-all", LAYERED_MAIN);
+    project.write(
+        "struck.json",
+        r#"{ "name": "demo", "version": "0.1.0", "stl": ["alloc", "collections", "io"] }"#,
+    );
+    assert_eq!(codes_of(&project), Vec::<String>::new());
+    project.write(
+        "struck.json",
+        r#"{ "name": "demo", "version": "0.1.0", "stl": "default" }"#,
+    );
+    assert_eq!(codes_of(&project), Vec::<String>::new());
+    let unmanaged = TempProject::with_source("layers-none", LAYERED_MAIN);
+    assert_eq!(codes_of(&unmanaged), Vec::<String>::new());
+}
+
+/// The inherent methods `prelude.srd` declares, as `(type, name)`.
+fn prelude_operations() -> Vec<(String, String)> {
+    crate::project::prelude_methods(crate::project::PRELUDE_PATH)
+        .into_iter()
+        .map(|(ty, method)| (ty, method.name))
+        .collect()
+}
+
+// An entry names an operation the prelude declares, or is
+// marked as built into the checker and the prelude doesn't declare it.
+#[test]
+fn accepts_every_known_operation_declared_in_the_prelude() {
+    let declared = prelude_operations();
+    let wrong: Vec<String> = crate::project::KNOWN
+        .iter()
+        .filter(|known| {
+            let found = declared
+                .iter()
+                .any(|(ty, name)| ty == known.ty && name == known.name);
+            found != known.declared
+        })
+        .map(|known| format!("{}.{}", known.ty, known.name))
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "each entry is declared exactly when it says so {wrong:?}"
+    );
+}
+
+// The primitives are exactly the operations the prelude declares on its
+// three raw types (04 §11.02).
+#[test]
+fn accepts_the_operations_of_the_raw_types_as_the_primitives() {
+    let mut declared: Vec<(String, String)> = prelude_operations()
+        .into_iter()
+        .filter(|(ty, _)| ty.starts_with("Raw"))
+        .collect();
+    declared.sort();
+    let mut listed: Vec<(String, String)> = crate::project::PRIMITIVES
+        .iter()
+        .map(|(ty, name, _)| ((*ty).to_owned(), (*name).to_owned()))
+        .collect();
+    listed.sort();
+    assert_eq!(declared, listed);
+    assert!(
+        crate::project::primitive("RawBuffer", "resize").is_some()
+            && crate::project::primitive("Vec", "push").is_none(),
+        "a primitive is found by its type and name"
+    );
+}
+
+#[test]
+fn rejects_a_duplicate_known_operation() {
+    let mut names: Vec<String> = crate::project::KNOWN
+        .iter()
+        .map(|known| format!("{}.{}", known.ty, known.name))
+        .collect();
+    let count = names.len();
+    names.sort();
+    names.dedup();
+    assert!(names.len() == count, "an operation has one entry {names:?}");
+}
+
+// The direction that catches a new operation left out of the table: every
+// chain operation the prelude declares has an entry with its role.
+#[test]
+fn accepts_every_prelude_step_and_consumer_as_known() {
+    use crate::project::Chain;
+    let steps = ["map", "filter", "zip", "zipMut", "enumerate"];
+    let consumers = ["fold", "sum", "count", "any", "all", "find", "collect"];
+    let mut seen = 0;
+    for (ty, name) in prelude_operations() {
+        if !["Slice", "Vec", "Sequence"].contains(&ty.as_str()) {
+            continue;
+        }
+        let expected = if steps.contains(&name.as_str()) {
+            Chain::Step
+        } else if consumers.contains(&name.as_str()) {
+            Chain::Consumer
+        } else {
+            continue;
+        };
+        seen += 1;
+        let role = crate::project::chain_role(&ty, &name);
+        assert!(role == expected, "`{ty}.{name}` is {role:?}");
+    }
+    assert!(
+        seen >= 30,
+        "the prelude declares the chain operations {seen}"
+    );
+}
+
+// The table states what the lists it replaced stated.
+#[test]
+fn accepts_the_same_allocating_operations_as_before() {
+    let before = [
+        "Box.new",
+        "Box.newIn",
+        "Box.tryNew",
+        "Box.tryNewIn",
+        "RawBuffer.resize",
+        "RawShared.new",
+        "Rc.new",
+        "Arc.new",
+        "RawShared.tryAllocate",
+        "RawThread.new",
+        "Rc.tryNew",
+        "Arc.tryNew",
+        "Slice.map",
+        "Slice.filter",
+        "Slice.zip",
+        "Slice.zipMut",
+        "Slice.enumerate",
+        "Vec.map",
+        "Vec.zip",
+        "Vec.enumerate",
+        "Vec.collect",
+        "Vec.withCapacity",
+        "Vec.push",
+        "Vec.tryPush",
+        "Vec.insert",
+        "Vec.tryInsert",
+        "Vec.reserve",
+        "Vec.tryReserve",
+        "Vec.extend",
+        "Vec.tryExtend",
+        "String.from",
+        "String.push",
+        "String.tryPush",
+        "String.fromUtf8Lossy",
+        "Table.push",
+        "Table.pushHandle",
+        "Table.tryPush",
+        "Table.tryPushHandle",
+        "Table.insert",
+        "Table.tryInsert",
+        "Table.reserve",
+        "Table.tryReserve",
+        "Table.extend",
+        "Table.tryExtend",
+        "Table.extendRows",
+        "Table.tryExtendRows",
+    ];
+    assert_same_set(&before, |known| known.allocates);
+}
+
+#[test]
+fn accepts_the_same_element_dropping_operations_as_before() {
+    let before = [
+        "Vec.filter",
+        "Vec.find",
+        "Vec.any",
+        "Vec.all",
+        "Vec.count",
+        "Vec.zip",
+        "Vec.clear",
+        "Vec.retain",
+        "RawShared.destroy",
+        "Sequence.filter",
+        "Sequence.find",
+        "Sequence.any",
+        "Sequence.all",
+        "Sequence.count",
+        "Sequence.zip",
+    ];
+    assert_same_set(&before, |known| known.drops_elements);
+}
+
+#[test]
+fn accepts_the_same_sequence_sources_as_before() {
+    let before = [
+        "Slice.sequence",
+        "Slice.sequenceMut",
+        "Slice.chunks",
+        "Slice.chunksMut",
+        "String.bytes",
+        "String.chars",
+        "Table.rows",
+        "Table.rowsMut",
+        "Vec.drain",
+    ];
+    assert_same_set(&before, |known| {
+        known.chain == crate::project::Chain::Source
+    });
+}
+
+fn assert_same_set(before: &[&str], holds: impl Fn(&crate::project::Known) -> bool) {
+    let mut before: Vec<String> = before.iter().map(|name| (*name).to_owned()).collect();
+    let mut now: Vec<String> = crate::project::KNOWN
+        .iter()
+        .filter(|known| holds(known))
+        .map(|known| format!("{}.{}", known.ty, known.name))
+        .collect();
+    before.sort();
+    now.sort();
+    assert!(
+        before == now,
+        "the table has {now:?}, the lists had {before:?}"
+    );
+}
+
+#[test]
+fn rejects_thread_spawn_without_the_concurrent_layer() {
+    let project = TempProject::with_source(
+        "layers-concurrent",
+        "@effects(alloc, block) let main(): i64 {\n\
+           let h = Thread.spawn(move () => { let n: i64 = 1; return n; });\n\
+           let zero: i64 = 0;\n\
+           let m = Mutex.new(zero);\n\
+           return JoinHandle.join(move h);\n\
+         }",
+    );
+    project.write(
+        "struck.json",
+        r#"{ "name": "demo", "version": "0.1.0", "stl": ["alloc"] }"#,
+    );
+    let diagnostics = diagnostics_of(&project);
+    let layered: Vec<&str> = diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == "M0007")
+        .map(|diagnostic| diagnostic.message.as_str())
+        .collect();
+    for name in ["Thread", "Mutex", "JoinHandle"] {
+        assert!(
+            layered
+                .iter()
+                .any(|message| message.contains(&format!("`{name}`"))
+                    && message.contains("`concurrent`")),
+            "{name}: {layered:?}"
+        );
+    }
+}
+
+#[test]
+fn rejects_parallel_for_without_the_concurrent_layer() {
+    let source = "@effects(alloc, block) let fill(mut out: Vec<i64>, n: usize) {\n\
+                    parallel for (let i in 0..n) { out[i] = 1; }\n\
+                  }\n\
+                  let main(): i32 { return 0; }";
+    let project = TempProject::with_source("layers-parallel", source);
+    project.write(
+        "struck.json",
+        r#"{ "name": "demo", "version": "0.1.0", "stl": ["alloc", "collections"] }"#,
+    );
+    let diagnostics = diagnostics_of(&project);
+    let layered: Vec<_> = diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == "M0007")
+        .collect();
+    assert_eq!(layered.len(), 1, "{diagnostics:?}");
+    assert!(
+        layered[0].message.contains("`parallel for`")
+            && layered[0].message.contains("`concurrent`"),
+        "{layered:?}"
+    );
+    let start = layered[0].primary.start_byte as usize;
+    assert_eq!(
+        &source[start..layered[0].primary.end_byte as usize],
+        "parallel"
+    );
+    project.write(
+        "struck.json",
+        r#"{ "name": "demo", "version": "0.1.0", "stl": ["alloc", "collections", "concurrent"] }"#,
+    );
+    let diagnostics = diagnostics_of(&project);
+    assert!(
+        diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code != "M0007"),
+        "{diagnostics:?}"
+    );
+}
+
+// A string literal with parts builds a `String` (02 §08.02): without the
+// `collections` layer it is one M0007 at the literal, not one per piece.
+#[test]
+fn rejects_an_interpolated_literal_without_the_collections_layer_once() {
+    let source =
+        "let main(): i32 {\n    let n = 1;\n    let s = \"{n} and {n}!\";\n    return 0;\n}";
+    let project = TempProject::with_source("layers-interpolated", source);
+    project.write(
+        "struck.json",
+        r#"{ "name": "demo", "version": "0.1.0", "stl": ["io"] }"#,
+    );
+    let diagnostics = diagnostics_of(&project);
+    let layered: Vec<_> = diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == "M0007")
+        .collect();
+    assert!(layered.len() == 1, "one report {diagnostics:?}");
+    let range = &layered[0].primary;
+    assert!(
+        &source[range.start_byte as usize..range.end_byte as usize] == "\"{n} and {n}!\"",
+        "at the literal {range:?}"
+    );
+}

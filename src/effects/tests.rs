@@ -1,0 +1,1724 @@
+use super::*;
+use crate::driver::analyze;
+use crate::driver::test_helpers::{check_codes, check_source};
+use crate::ownership::test_helpers::*;
+use crate::project::load_project;
+use crate::resolver::resolve_project;
+use crate::test_support::TempProject;
+
+#[test]
+fn rejects_destructor_bodies_calling_recursive_allocating_helpers() {
+    let self_recursive = temp_project(
+        "type Bin = { value: i32; }\
+     impl Bin = { let drop(mut this): unit; }",
+        "@effects(alloc) let rec spin(value: i32) { spin(value); }\
+     impl Bin = { let drop(mut this) { spin(this.value); } }",
+    );
+    assert!(
+        self_recursive
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code == "O0008"),
+        "{:?}",
+        self_recursive.diagnostics()
+    );
+
+    let mutually_recursive = temp_project(
+        "type Bin = { value: i32; }\
+     impl Bin = { let drop(mut this): unit; }",
+        "@effects(alloc) let ping(value: i32) { pong(value); }\
+     @effects(alloc) let pong(value: i32) { ping(value); }\
+     impl Bin = { let drop(mut this) { ping(this.value); } }",
+    );
+    assert!(
+        mutually_recursive
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code == "O0008"),
+        "{:?}",
+        mutually_recursive.diagnostics()
+    );
+}
+
+#[test]
+fn accepts_foreign_data_access_in_an_unsafe_block_of_a_drop() {
+    let diags = check_source(
+        "type Box4 = { value: i32; }\
+     impl Box4 = { @effects(unsafe) let drop(mut this): unit; }",
+        "extern \"C\" { import let global_counter: i32; }\
+     impl Box4 = { let drop(mut this) { unsafe { let val = global_counter; } } }",
+    );
+    let all_str: Vec<_> = diags
+        .iter()
+        .map(|d| format!("{}: {}", d.code, d.message))
+        .collect();
+    eprintln!("drop_allows_unsafe diagnostics: {:?}", all_str);
+    let reported = diags
+        .iter()
+        .filter(|d| d.code == "O0008")
+        .collect::<Vec<_>>();
+    assert!(
+        reported.is_empty(),
+        "foreign data in unsafe inside drop must be allowed; all={:?}",
+        all_str
+    );
+}
+
+#[test]
+fn rejects_foreign_data_access_outside_unsafe_in_a_drop() {
+    let diagnostics = check_source(
+        "type Box5 = { value: i32; }\
+     impl Box5 = { let drop(mut this): unit; }",
+        "extern \"C\" { import let leaked_int: i32; }\
+     impl Box5 = { let drop(mut this) { let val = leaked_int; } }",
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.code == "O0008" || d.code == "U0001"),
+        "{diagnostics:?}"
+    );
+}
+
+// Destructor effects.
+#[test]
+fn rejects_destructor_calls_to_an_allocating_closure() {
+    let diagnostics = check_source(
+        "type Bin = { value: i32; }\
+     impl Bin = { let drop(mut this): unit; }",
+ "impl Bin = { let drop(mut this) { let callback = () => { let b = Box.new(1); return 1; }; callback(); } }",
+    );
+    assert_eq!(count_code(&diagnostics, "O0008"), 1, "{diagnostics:?}");
+}
+
+#[test]
+fn rejects_destructor_helpers_whose_closures_allocate() {
+    let diagnostics = check_source(
+        "type Bin = { value: i32; }\
+     impl Bin = { let drop(mut this): unit; }",
+ "@effects(alloc) let helper(value: i32) { let callback = () => { let b = Box.new(1); return 1; }; callback(); }\
+     impl Bin = { let drop(mut this) { helper(this.value); } }",
+    );
+    assert_eq!(count_code(&diagnostics, "O0008"), 1, "{diagnostics:?}");
+}
+
+#[test]
+fn rejects_a_destructor_whose_operator_calls_a_blocking_impl() {
+    let types = |effects: &str| {
+        format!(
+            "type Bin = {{ value: i32; }} type Num = {{ n: i32; }}\
+             impl Bin = {{ let drop(mut this): unit; }}\
+             impl Add for Num = {{ type Output = Num; {effects} let add(move this: Self, move other: Self): Num; }}"
+        )
+    };
+    let spin = "@effects(block) let rec spin(value: i32): i32 { return spin(value); }";
+    // `Add.add` declares no effects, so the blocking impl is also O0018;
+    // the operator in `drop` still counts as a call of it.
+    let diagnostics = check_source(&types("@effects(block)"), &format!(
+        "{spin}\
+         impl Add for Num = {{ let add(this, other) {{ return Num {{ n: spin(this.n); }}; }} }}\
+         impl Bin = {{ let drop(mut this) {{ let total = Num {{ n: 1; }} + Num {{ n: this.value; }}; }} }}"
+    ));
+    let destructor: Vec<&Diagnostic> = diagnostics.iter().filter(|d| d.code == "O0008").collect();
+    assert!(
+        destructor.len() == 1
+            && destructor[0]
+                .message
+                .contains("Bin.drop → Num.add → spin (block)"),
+        "{diagnostics:?}"
+    );
+
+    let builtin = check_source(&types(""), &format!(
+        "{spin}\
+         impl Add for Num = {{ let add(this, other) {{ return Num {{ n: this.n + other.n; }}; }} }}\
+         impl Bin = {{ let drop(mut this) {{ let total = Num {{ n: 1; }} + Num {{ n: this.value + 1; }}; }} }}"
+    ));
+    let codes: Vec<String> = builtin.into_iter().map(|d| d.code).collect();
+    assert!(codes.is_empty(), "{codes:?}");
+}
+
+/// The one proven edit of the one `code` diagnostic.
+fn only_edit(diagnostics: &[Diagnostic], code: &str) -> crate::diagnostic::TextEdit {
+    let [diagnostic] = diagnostics else {
+        panic!("{diagnostics:?}");
+    };
+    assert_eq!(diagnostic.code, code, "{diagnostic:?}");
+    let [repair] = &diagnostic.repairs[..] else {
+        panic!("{diagnostic:?}");
+    };
+    assert_eq!(repair.certainty, crate::diagnostic::RepairCertainty::Proven);
+    let [edit] = &repair.edits[..] else {
+        panic!("{repair:?}");
+    };
+    edit.clone()
+}
+
+#[test]
+fn rejects_an_undeclared_effect_with_a_proven_repair() {
+    let source = format!(
+        "{PUTS}\
+         @effects(io, unsafe) let log(n: i32) {{ unsafe {{ puts(n); }} }}\
+         let shout(n: i32) {{ log(n); }}"
+    );
+    let project = check_source("", &source);
+    let edit = only_edit(&project, "O0014");
+    assert_eq!(edit.replacement, "@effects(io, unsafe) ");
+    assert_eq!(
+        edit.range.start_byte as usize,
+        source.find("let shout").unwrap()
+    );
+    assert_eq!(edit.range.start_byte, edit.range.end_byte);
+
+    let source = format!(
+        "{PUTS}\
+         @effects(io, unsafe) let log(n: i32) {{ unsafe {{ puts(n); }} }}\
+         @effects(unsafe) let shout(n: i32) {{ log(n); }}"
+    );
+    let project = check_source("", &source);
+    let edit = only_edit(&project, "O0014");
+    assert_eq!(edit.replacement, "@effects(io, unsafe)");
+    let attribute = source.find("@effects(unsafe)").unwrap();
+    assert_eq!(edit.range.start_byte as usize, attribute);
+    assert_eq!(
+        edit.range.end_byte as usize,
+        attribute + "@effects(unsafe)".len()
+    );
+}
+
+#[test]
+fn rejects_calling_an_extern_item_without_effects_unless_every_effect_is_declared() {
+    let partial = check_source(
+        "",
+        "extern \"C\" { import let raw(n: i32): i32; }\
+         @effects(io, unsafe) let call(n: i32) { unsafe { raw(n); } }",
+    );
+    let edit = only_edit(&partial, "O0014");
+    assert_eq!(
+        edit.replacement,
+        "@effects(alloc, io, state, block, unsafe)"
+    );
+
+    let diagnostics = check_source(
+        "",
+        "extern \"C\" { import let raw(n: i32): i32; }\
+         @effects(alloc, io, state, block, unsafe) let call(n: i32) { unsafe { raw(n); } }",
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+// Every table operation that may grow the storage is
+// `alloc`, its `try` form too.
+#[test]
+fn rejects_growing_a_table_without_alloc() {
+    for call in [
+        "Table.insert(t, 0, move p)",
+        "Table.reserve(t, 1)",
+        "Table.extend(t, move other)",
+        "Table.extendRows(t, move rows)",
+        "Table.tryInsert(t, 0, move p)",
+        "Table.tryPush(t, move p)",
+        "Table.tryPushHandle(t, move p)",
+        "Table.tryReserve(t, 1)",
+        "Table.tryExtend(t, move other)",
+        "Table.tryExtendRows(t, move rows)",
+    ] {
+        let project = check_source(
+            TABLES,
+            &format!(
+                "let f(mut t: Table<Player>, move p: Player, move other: Table<Player>, move rows: Vec<Player>) {{ let a = {call}; }}"
+            ),
+        );
+        let edit = only_edit(&project, "O0014");
+        assert_eq!(edit.replacement, "@effects(alloc) ", "{call}");
+    }
+}
+
+#[test]
+fn rejects_allocating_without_alloc() {
+    let project = check_source("", "let make(): Box<i32> { return Box.new(1); }");
+    let edit = only_edit(&project, "O0014");
+    assert_eq!(edit.replacement, "@effects(alloc) ");
+}
+
+#[test]
+fn rejects_a_method_body_with_an_effect_its_schema_signature_lacks() {
+    let schema = "type Logger = { level: i32; }\
+         impl Logger = { @effects(io, unsafe) let write(this): unit; let quiet(this): unit; }";
+    let source = format!(
+        "{PUTS}\
+         impl Logger = {{\
+            let write(this) {{ unsafe {{ puts(this.level); }} }}\
+            let quiet(this) {{ this.write(); }}\
+         }}"
+    );
+    let project = check_source(schema, &source);
+    let edit = only_edit(&project, "O0014");
+    assert_eq!(edit.replacement, "@effects(io, unsafe) ");
+    assert!(edit.range.path.ends_with("main.srd"), "{edit:?}");
+    assert_eq!(
+        edit.range.start_byte as usize,
+        schema.find("let quiet").unwrap()
+    );
+}
+
+#[test]
+fn rejects_effects_on_a_generic_function() {
+    let project = check_source(
+        "",
+        "@effects(io) let id<T>(move value: T): T { return value; }",
+    );
+    let edit = only_edit(&project, "O0015");
+    assert_eq!(edit.replacement, "");
+}
+
+#[test]
+fn rejects_an_undeclared_effect_of_a_bare_pipeline_stage() {
+    let project = check_source(
+        "",
+        "@effects(io) let log(n: i32): i32 { return n; }\
+         let main(): i32 { return 1 |> log; }",
+    );
+    let edit = only_edit(&project, "O0014");
+    assert_eq!(edit.replacement, "@effects(io) ");
+}
+
+#[test]
+fn rejects_an_unknown_effect_in_a_schema_without_an_undeclared_effect() {
+    let project = TempProject::with_files(
+        "ownership",
+        "type Logger = { level: i32; }\
+         impl Logger = { @effects(network) let write(this): unit; }",
+        "impl Logger = { let write(this) { } }",
+    );
+    let project = load_project(project.path()).unwrap();
+    let mut resolved = resolve_project(&project);
+    let analysis = analyze(&mut resolved);
+    let codes: Vec<&str> = analysis
+        .diagnostics
+        .iter()
+        .chain(&resolved.diagnostics)
+        .map(|diagnostic| diagnostic.code.as_str())
+        .collect();
+    // A parse error in the schema stops the checks, so no O0014 follows.
+    assert!(
+        codes.contains(&"P0012") && !codes.contains(&"O0014"),
+        "{codes:?}"
+    );
+}
+
+// Effects of generic functions, closures, `Fn`
+// bounds, `dyn Fn` and trait methods.
+const LOG: &str = "@effects(io) let log(n: i32): i32 { return n; }";
+
+#[test]
+fn rejects_passing_an_effectful_closure_for_an_effect_free_fn_bound() {
+    let codes = check_codes(
+        "",
+        &format!(
+            "{LOG}\
+         let apply<F: Fn(i32) -> i32>(move f: F, x: i32): i32 {{ return f(x); }}\
+         @effects(io) let main(): i32 {{ return apply((y: i32) => {{ return log(y); }}, 1); }}"
+        ),
+    );
+    assert_eq!(codes, ["O0016"]);
+}
+
+#[test]
+fn accepts_an_effectful_closure_for_an_fn_bound_that_states_its_effects() {
+    let codes = check_codes(
+        "",
+        &format!(
+            "{LOG}\
+         let apply<F: Fn(i32) -> i32 @effects(io)>(move f: F, x: i32): i32 {{ return f(x); }}\
+         @effects(io) let main(): i32 {{ return apply((y: i32) => {{ return log(y); }}, 1); }}"
+        ),
+    );
+    assert!(codes.is_empty(), "{codes:?}");
+}
+
+#[test]
+fn rejects_calling_a_generic_function_without_the_effects_of_its_body() {
+    let project = check_source(
+        "",
+        &format!(
+            "{LOG}\
+         let applyAll<F: Fn(i32) -> i32 @effects(io)>(move f: F, x: i32): i32 {{ return f(f(x)); }}\
+         @effects(io) let logDouble(x: i32): i32 {{ return log(x * 2); }}\
+         let main(): i32 {{ return applyAll(logDouble, 1); }}"
+        ),
+    );
+    let edit = only_edit(&project, "O0014");
+    assert_eq!(edit.replacement, "@effects(io) ");
+}
+
+#[test]
+fn rejects_calling_a_recursive_generic_pair_without_their_effects() {
+    let project = check_source("", &format!("{LOG}\
+         let ping<T>(move x: T, n: i32): i32 {{ if (n > 0) {{ return pong(move x, n - 1); }} return log(n); }}\
+         let pong<T>(move x: T, n: i32): i32 {{ return ping(move x, n); }}\
+         let main(): i32 {{ return pong(true, 3); }}"
+    ));
+    let edit = only_edit(&project, "O0014");
+    assert_eq!(edit.replacement, "@effects(io) ");
+}
+
+#[test]
+fn rejects_calling_a_closure_local_without_the_effects_of_its_body() {
+    let project = check_source(
+        "",
+        &format!(
+            "{LOG}\
+         let main(): i32 {{ let f = (y: i32) => {{ return log(y); }}; return f(1); }}"
+        ),
+    );
+    let edit = only_edit(&project, "O0014");
+    assert_eq!(edit.replacement, "@effects(io) ");
+}
+
+#[test]
+fn accepts_returning_an_io_lambda_without_declaring_io() {
+    let codes = check_codes(
+        "",
+        &format!(
+            "{LOG}\
+         @effects(alloc) let make(): Box<dyn Fn(i32) -> i32 @effects(io)> {{\
+            return Box.new((x: i32) => {{ return log(x); }});\
+         }}"
+        ),
+    );
+    assert!(codes.is_empty(), "{codes:?}");
+}
+
+#[test]
+fn rejects_calling_through_a_dyn_fn_without_its_stated_effects() {
+    let project = check_source(
+        "",
+        "let apply(f: dyn Fn(i32) -> i32 @effects(io), x: i32): i32 { return f(x); }",
+    );
+    let edit = only_edit(&project, "O0014");
+    assert_eq!(edit.replacement, "@effects(io) ");
+}
+
+#[test]
+fn rejects_coercing_an_effectful_callable_to_a_dyn_fn_that_does_not_state_its_effects() {
+    let lambda = check_codes(
+        "",
+        &format!(
+            "{LOG}\
+         let apply(f: dyn Fn(i32) -> i32, x: i32): i32 {{ return f(x); }}\
+         @effects(io) let main(): i32 {{ return apply((y: i32) => {{ return log(y); }}, 1); }}"
+        ),
+    );
+    assert_eq!(lambda, ["O0017"]);
+    let function = check_codes(
+        "",
+        &format!(
+            "{LOG}\
+         @effects(alloc, io) let make(): Box<dyn Fn(i32) -> i32> {{ return Box.new(log); }}"
+        ),
+    );
+    assert_eq!(function, ["O0017"]);
+}
+
+#[test]
+fn rejects_an_impl_method_declaring_an_effect_its_trait_method_does_not() {
+    let codes = check_codes(
+        "type P = { v: i32; }\
+         trait Echo = { let echo(this): i32; }\
+         impl Echo for P = { @effects(io) let echo(this): i32; }",
+        &format!(
+            "{LOG}\
+         impl Echo for P = {{ let echo(this) {{ return log(this.v); }} }}"
+        ),
+    );
+    assert_eq!(codes, ["O0018"]);
+}
+
+#[test]
+fn rejects_calling_through_a_trait_bound_without_the_trait_method_effects() {
+    let project = check_source(
+        "type P = { v: i32; }\
+         trait Echo = { @effects(io) let echo(this): i32; }\
+         impl Echo for P = { @effects(io) let echo(this): i32; }",
+        &format!(
+            "{LOG}\
+         impl Echo for P = {{ let echo(this) {{ return log(this.v); }} }}\
+         let display<T: Echo>(move x: T): i32 {{ return x.echo(); }}\
+         let main(move p: P): i32 {{ return display(move p); }}"
+        ),
+    );
+    let edit = only_edit(&project, "O0014");
+    assert_eq!(edit.replacement, "@effects(io) ");
+}
+
+#[test]
+fn accepts_boxing_a_function_as_a_dyn_fn_that_states_its_effects() {
+    let codes = check_codes("", &format!("{LOG}\
+         let double(x: i32): i32 {{ return x * 2; }}\
+         @effects(alloc) let pure(): Box<dyn Fn(i32) -> i32> {{ return Box.new(double); }}\
+         @effects(alloc, io) let logged(): Box<dyn Fn(i32) -> i32 @effects(io)> {{ return Box.new(log); }}"
+    ));
+    assert!(codes.is_empty(), "{codes:?}");
+}
+
+#[test]
+fn rejects_calling_a_boxed_callable_without_its_effects() {
+    for body in [
+        "let g: Box<dyn Fn(i32) -> i32 @effects(io)> = Box.new(log); return g(2);",
+        "let local = Box.new((x: i32) => { return log(x); }); return local(3);",
+        "let arena = Arena.new(); let local = Box.newIn((x: i32) => { return log(x); }, arena); return local(3);",
+    ] {
+        let project = check_source(
+            "",
+            &format!(
+                "{LOG}\
+             @effects(alloc) let main(): i32 {{ {body} }}"
+            ),
+        );
+        let edit = only_edit(&project, "O0014");
+        assert_eq!(edit.replacement, "@effects(alloc, io)", "{body}");
+    }
+}
+
+#[test]
+fn rejects_calling_through_a_dyn_trait_without_the_trait_method_effects() {
+    let project = check_source(
+        "type P = { v: i32; }\
+         @dyn trait Echo = { @effects(io) let echo(this): i32; }\
+         impl Echo for P = { @effects(io) let echo(this): i32; }",
+        &format!(
+            "{LOG}\
+         impl Echo for P = {{ let echo(this) {{ return log(this.v); }} }}\
+         let main(move p: P): i32 {{ let s: View<dyn Echo> = p; return s.echo(); }}"
+        ),
+    );
+    let edit = only_edit(&project, "O0014");
+    assert_eq!(edit.replacement, "@effects(io) ");
+}
+
+#[test]
+fn rejects_a_callable_with_an_effect_its_own_fn_bound_lacks() {
+    let program = |first: &str, second: &str| {
+        check_codes("", &format!("{LOG}\
+             let quiet(x: i32): i32 {{ return x; }}\
+             let both<F: Fn(i32) -> i32, G: Fn(i32) -> i32 @effects(io)>(move f: F, move g: G): i32 {{ return f(1) + g(2); }}\
+             @effects(io) let main(): i32 {{ return both({first}, {second}); }}"
+        ))
+    };
+    assert!(
+        program("quiet", "log").is_empty(),
+        "{:?}",
+        program("quiet", "log")
+    );
+    assert_eq!(program("log", "quiet"), ["O0016"]);
+}
+
+#[test]
+fn rejects_a_trait_impl_for_a_builtin_type_with_an_undeclared_effect() {
+    let impl_for = |trait_effects: &str| {
+        check_source(
+            &format!(
+                "trait Echo = {{ {trait_effects} let echo(this): i32; }}\
+             impl Echo for i32 = {{ @effects(io) let echo(this): i32; }}"
+            ),
+            &format!(
+                "{LOG}\
+             impl Echo for i32 = {{ let echo(this) {{ return log(this); }} }}\
+             let main(): i32 {{ let n: i32 = 1; return n.echo(); }}"
+            ),
+        )
+    };
+    let edit = only_edit(&impl_for("@effects(io)"), "O0014");
+    assert_eq!(edit.replacement, "@effects(io) ");
+    let codes: Vec<String> = impl_for("").iter().map(|d| d.code.clone()).collect();
+    assert_eq!(codes, ["O0018"]);
+}
+
+// The destructor gate is the effect analysis,
+// restricted to `alloc` and `block`.
+const BIN: &str = "type Bin = { value: i32; } impl Bin = { let drop(mut this): unit; }";
+
+#[test]
+fn rejects_a_destructor_calling_an_alloc_function_with_the_chain() {
+    let diagnostics = check_source(
+        BIN,
+        "@effects(alloc) let make(): i32 { let b = Box.new(1); return 1; }\
+         @effects(alloc) let step(): i32 { return make(); }\
+         impl Bin = { let drop(mut this) { let n = step(); } }",
+    );
+    let codes: Vec<&str> = diagnostics.iter().map(|d| d.code.as_str()).collect();
+    assert_eq!(codes, ["O0008"], "{diagnostics:?}");
+    assert!(
+        diagnostics[0]
+            .message
+            .contains("Bin.drop → step → make → Box.new (alloc)"),
+        "the message names the chain: {:?}",
+        diagnostics[0].message
+    );
+}
+
+#[test]
+fn rejects_a_destructor_calling_a_function_that_declares_block() {
+    let diagnostics = check_source(
+        BIN,
+        "@effects(block) let wait() { }\
+         impl Bin = { let drop(mut this) { wait(); } }",
+    );
+    let codes: Vec<&str> = diagnostics.iter().map(|d| d.code.as_str()).collect();
+    assert_eq!(codes, ["O0008"], "{diagnostics:?}");
+    assert!(
+        diagnostics[0].message.contains("Bin.drop → wait (block)"),
+        "{:?}",
+        diagnostics[0].message
+    );
+}
+
+#[test]
+fn rejects_a_destructor_declaring_alloc() {
+    let codes = check_codes(
+        "type Bin = { value: i32; } impl Bin = { @effects(alloc) let drop(mut this): unit; }",
+        "impl Bin = { let drop(mut this) { let b = Box.new(1); } }",
+    );
+    // One at the declaration, one at the allocation.
+    assert_eq!(codes, ["O0008", "O0008"]);
+}
+
+#[test]
+fn accepts_a_destructor_with_io_it_declares() {
+    let codes = check_codes(
+        "type Bin = { value: i32; } impl Bin = { @effects(io) let drop(mut this): unit; }",
+        &format!(
+            "{LOG}\
+         impl Bin = {{ let drop(mut this) {{ let n = log(this.value); }} }}"
+        ),
+    );
+    assert!(codes.is_empty(), "{codes:?}");
+}
+
+#[test]
+fn accepts_effect_free_recursion_and_closures_in_a_destructor() {
+    let codes = check_codes(
+        BIN,
+        "let rec spin(value: i32): i32 { return spin(value); }\
+         impl Bin = { let drop(mut this) {\
+             let n = spin(this.value);\
+             let callback = () => { return 1; };\
+             let m = callback();\
+         } }",
+    );
+    assert!(codes.is_empty(), "{codes:?}");
+}
+
+#[test]
+fn accepts_a_destructor_building_a_variant_and_converting_a_number() {
+    let codes = check_codes(
+        &format!("{BIN} type Shape = | Circle {{ radius: i32 }} | Empty;"),
+        "impl Bin = { let drop(mut this) {\
+             let s = Shape.Circle { radius: this.value; };\
+             let wide = i64.from(this.value);\
+         } }",
+    );
+    assert!(codes.is_empty(), "{codes:?}");
+}
+
+#[test]
+fn rejects_holding_a_value_whose_destructor_has_io_without_io() {
+    let types = "type File = { fd: i32; } impl File = { @effects(io) let drop(mut this): unit; }";
+    let source = |main: &str| {
+        format!(
+            "{LOG}\
+             impl File = {{ let drop(mut this) {{ let n = log(this.fd); }} }}\
+             {main}"
+        )
+    };
+    let held = check_codes(
+        types,
+        &source("let main(): i32 { let f = File { fd: 1; }; return f.fd; }"),
+    );
+    assert_eq!(held, ["O0014"]);
+    let declared = check_codes(
+        types,
+        &source("@effects(io) let main(): i32 { let f = File { fd: 1; }; return f.fd; }"),
+    );
+    assert!(declared.is_empty(), "{declared:?}");
+    // A value moved out is dropped by its new owner.
+    let returned = check_codes(
+        types,
+        &source("let open(): File { return File { fd: 1; }; }"),
+    );
+    assert!(returned.is_empty(), "{returned:?}");
+}
+
+#[test]
+fn accepts_boxing_a_function_value_stored_in_a_local() {
+    let codes = check_codes("", &format!("{LOG}\
+         @effects(alloc, io) let make(): Box<dyn Fn(i32) -> i32 @effects(io)> {{ let h = log; return Box.new(h); }}"
+    ));
+    assert!(codes.is_empty(), "{codes:?}");
+}
+
+#[test]
+fn rejects_a_foreign_call_outside_unsafe_in_a_destructor() {
+    let codes = check_codes(
+        "type Bin = { value: i32; } impl Bin = { @effects(unsafe) let drop(mut this): unit; }",
+        "extern \"C\" { @effects() import let release(handle: i32): i32; }\
+         impl Bin = { let drop(mut this) { let n = release(this.value); } }",
+    );
+    assert_eq!(codes, ["U0001"]);
+}
+
+#[test]
+fn rejects_a_lambdas_drops_where_it_is_called() {
+    let types = "type File = { fd: i32; } impl File = { @effects(io) let drop(mut this): unit; }";
+    let source = |main: &str| {
+        format!(
+            "{LOG}\
+             impl File = {{ let drop(mut this) {{ let n = log(this.fd); }} }}\
+             {main}"
+        )
+    };
+    let written = check_codes(
+        types,
+        &source(
+            "let main(): i32 { let g = () => { let f = File { fd: 1; }; return 0; }; return 0; }",
+        ),
+    );
+    assert!(written.is_empty(), "{written:?}");
+    let called = check_codes(
+        types,
+        &source(
+            "let main(): i32 { let g = () => { let f = File { fd: 1; }; return 0; }; return g(); }",
+        ),
+    );
+    assert_eq!(called, ["O0014"]);
+}
+
+#[test]
+fn rejects_a_destructor_naming_the_chain_through_a_closure() {
+    let diagnostics = check_source(
+        BIN,
+        "@effects(alloc) let make(): i32 { let b = Box.new(1); return 1; }\
+         impl Bin = { let drop(mut this) { let f = () => { return make(); }; let n = f(); } }",
+    );
+    let messages: Vec<&str> = diagnostics.iter().map(|d| d.message.as_str()).collect();
+    assert!(
+        messages.len() == 1 && messages[0].contains("Bin.drop → f → make → Box.new (alloc)"),
+        "{messages:?}"
+    );
+}
+
+const FILE_TYPES: &str =
+    "type File = { fd: i32; } impl File = { @effects(io) let drop(mut this): unit; }";
+
+fn with_file(main: &str) -> String {
+    format!(
+        "{LOG}\
+         impl File = {{ let drop(mut this) {{ let n = log(this.fd); }} }}\
+         {main}"
+    )
+}
+
+#[test]
+fn rejects_calling_a_generic_that_drops_a_value_without_its_destructor_effects() {
+    let generics = "let consume<T>(move x: T): unit { } let keep<T>(move x: T): T { return x; }\
+                    let pass<T>(move x: T): unit { consume(move x); }";
+    let direct = check_codes(
+        FILE_TYPES,
+        &with_file(&format!(
+            "{generics} let main(): unit {{ consume(File {{ fd: 1; }}); }}"
+        )),
+    );
+    assert_eq!(direct, ["O0014"], "consume<File> drops a File");
+    let declared = check_codes(
+        FILE_TYPES,
+        &with_file(&format!(
+            "{generics} @effects(io) let main(): unit {{ consume(File {{ fd: 1; }}); }}"
+        )),
+    );
+    assert!(declared.is_empty(), "{declared:?}");
+    let through = check_codes(
+        FILE_TYPES,
+        &with_file(&format!(
+            "{generics} let main(): unit {{ pass(File {{ fd: 1; }}); }}"
+        )),
+    );
+    assert_eq!(through, ["O0014"], "pass<File> drops it through consume");
+    // A generic that returns its value drops nothing.
+    let kept = check_codes(
+        FILE_TYPES,
+        &with_file(&format!(
+            "{generics} let open(): File {{ return keep(File {{ fd: 1; }}); }}"
+        )),
+    );
+    assert!(kept.is_empty(), "{kept:?}");
+    let plain = check_codes(
+        FILE_TYPES,
+        &with_file(&format!("{generics} let main(): unit {{ consume(1); }}")),
+    );
+    assert!(plain.is_empty(), "{plain:?}");
+}
+
+#[test]
+fn rejects_dropping_a_container_of_a_value_with_a_destructor_without_its_effects() {
+    let boxed = check_codes(
+        FILE_TYPES,
+        &with_file(
+            "@effects(alloc) let main(): i32 { let b = Box.new(File { fd: 1; }); return 0; }",
+        ),
+    );
+    assert_eq!(boxed, ["O0014"], "dropping a Box<File> runs File.drop");
+    let optional = check_codes(
+        FILE_TYPES,
+        &with_file(
+            "let main(): i32 { let o = Option.Some { value: File { fd: 1; }; }; return 0; }",
+        ),
+    );
+    assert_eq!(
+        optional,
+        ["O0014"],
+        "dropping an Option<File> runs File.drop"
+    );
+    let field = check_codes(&format!("{FILE_TYPES} type Holder = {{ f: Box<File>; }}"), &format!("{LOG}\
+         impl File = {{ let drop(mut this) {{ let n = log(this.fd); }} }}\
+         @effects(alloc) let main(): i32 {{ let h = Holder {{ f: Box.new(File {{ fd: 1; }}); }}; return 0; }}"
+    ));
+    assert_eq!(
+        field,
+        ["O0014"],
+        "a Box<File> field is dropped with its record"
+    );
+    let declared = check_codes(
+        FILE_TYPES,
+        &with_file(
+            "@effects(alloc, io) let main(): i32 { let b = Box.new(File { fd: 1; }); return 0; }",
+        ),
+    );
+    assert!(declared.is_empty(), "{declared:?}");
+    let plain = check_codes(
+        FILE_TYPES,
+        &with_file("@effects(alloc) let main(): i32 { let b = Box.new(1); return 0; }"),
+    );
+    assert!(plain.is_empty(), "{plain:?}");
+}
+
+#[test]
+fn rejects_projecting_a_temporary_with_a_destructor_without_its_effects() {
+    let make = "let mk(): File { return File { fd: 1; }; }";
+    let projected = check_codes(
+        FILE_TYPES,
+        &with_file(&format!(
+            "{make} let main(): i32 {{ let n = mk().fd; return n; }}"
+        )),
+    );
+    assert_eq!(projected, ["O0014"], "the temporary mk() is dropped");
+    let declared = check_codes(
+        FILE_TYPES,
+        &with_file(&format!(
+            "{make} @effects(io) let main(): i32 {{ let n = mk().fd; return n; }}"
+        )),
+    );
+    assert!(declared.is_empty(), "{declared:?}");
+}
+
+#[test]
+fn rejects_dropping_a_closure_that_moved_a_value_with_a_destructor_without_its_effects() {
+    let held = check_codes(FILE_TYPES, &with_file(
+        "let main(): i32 { let f = File { fd: 1; }; let g = move () => { return f.fd; }; return 0; }",
+    ));
+    assert_eq!(held, ["O0014"], "dropping g drops the File it moved in");
+    let borrowed = check_codes(FILE_TYPES, &with_file(
+        "@effects(io) let main(): i32 { let f = File { fd: 1; }; let g = () => { return f.fd; }; return g(); }",
+    ));
+    assert!(borrowed.is_empty(), "{borrowed:?}");
+}
+
+#[test]
+fn accepts_a_reference_local_without_its_targets_destructor_effects() {
+    let codes = check_codes(
+        FILE_TYPES,
+        &with_file("let peek(f: File): i32 { let r = f; return r.fd; }"),
+    );
+    assert!(codes.is_empty(), "a reference drops nothing: {codes:?}");
+}
+
+#[test]
+fn rejects_matching_an_owned_option_of_a_value_with_a_destructor_without_its_effects() {
+    let codes = check_codes(FILE_TYPES, &with_file(
+        "let take(move o: Option<File>): i32 { return match (o) { Option.Some s => { 0 } Option.None => { 1 } }; }",
+    ));
+    assert_eq!(codes, ["O0014"], "{codes:?}");
+}
+
+#[test]
+fn rejects_a_value_moved_on_one_path_only_without_its_destructor_effects() {
+    let codes = check_codes(
+        FILE_TYPES,
+        &with_file(
+            "let sink(move f: File): unit { } @effects(io) let wrap(move f: File): unit { sink(move f); }\
+         let main(flag: bool): i32 { let f = File { fd: 1; }; if (flag) { sink(move f); } return 0; }",
+        ),
+    );
+    assert_eq!(codes, ["O0014"], "the other path drops f: {codes:?}");
+}
+
+#[test]
+fn accepts_a_static_call_on_a_type_with_a_destructor() {
+    let codes = check_codes(&format!("{FILE_TYPES} impl File = {{ let make(): File; }}"), &format!("{LOG}\
+         impl File = {{ let drop(mut this) {{ let n = log(this.fd); }} let make(): File {{ return File {{ fd: 1; }}; }} }}\
+         let open(): File {{ return File.make(); }}"
+    ));
+    assert!(codes.is_empty(), "the type name is no temporary: {codes:?}");
+}
+
+#[test]
+fn rejects_a_consuming_method_of_a_generic_impl_dropping_its_value() {
+    let codes = check_codes(&format!("{FILE_TYPES} type Holder<T> = {{ item: T; }} impl<T> Holder<T> = {{ let eat(move this: Self): unit; }}"), &format!("{LOG}\
+         impl File = {{ let drop(mut this) {{ let n = log(this.fd); }} }}\
+         impl<T> Holder<T> = {{ let eat(move this: Self) {{ }} }}\
+         let main(): unit {{ let h = Holder {{ item: File {{ fd: 1; }}; }}; h.eat(); }}"
+    ));
+    assert_eq!(codes, ["O0014"], "eat drops a Holder<File>: {codes:?}");
+}
+
+#[test]
+fn rejects_a_turbofish_stage_into_a_generic_that_drops_its_value() {
+    let codes = check_codes(
+        FILE_TYPES,
+        &with_file(
+            "let consume<T>(move x: T): unit { }\
+         let main(): unit { File { fd: 1; } |> consume::<File>; }",
+        ),
+    );
+    assert_eq!(codes, ["O0014"], "{codes:?}");
+}
+
+#[test]
+fn rejects_replacing_or_matching_a_value_with_a_destructor_without_its_effects() {
+    let make = "let mo(): Option<File> { return Option.None; }";
+    let replaced = check_codes(
+        FILE_TYPES,
+        &with_file(
+            "let open(): File { let mut g = File { fd: 1; }; g = File { fd: 2; }; return g; }",
+        ),
+    );
+    assert_eq!(replaced, ["O0014"], "the assignment drops the old File");
+    let matched = check_codes(FILE_TYPES, &with_file(&format!(
+        "{make} let main(): i32 {{ return match (mo()) {{ Option.Some s => {{ 0 }} Option.None => {{ 1 }} }}; }}"
+    )));
+    assert_eq!(matched, ["O0014"], "the matched temporary is dropped");
+}
+
+// `panic`, `unwrap` and `expect` have the `panic`
+// effect, which a destructor may have (03 §09.05).
+// `panic` is computed, never required (03 §09.03).
+#[test]
+fn accepts_unwrap_and_panic_without_declaring_panic() {
+    let codes = check_codes(
+        "",
+        "let get(o: Option<i32>): i32 { return Option.unwrap(o); }\
+         let stop(): i32 { return panic(\"stop\"); }",
+    );
+    assert!(codes.is_empty(), "{codes:?}");
+}
+
+#[test]
+fn accepts_a_destructor_calling_unwrap() {
+    let codes = check_codes(
+        "type Slot = { value: i32; } impl Slot = { @effects(panic) let drop(mut this): unit; }",
+ "impl Slot = { let drop(mut this) { let n = Option.unwrap(Option.Some { value: this.value; }); } }",
+    );
+    assert!(codes.is_empty(), "{codes:?}");
+}
+
+// 03 §09.05: a panic aborts without running destructors, so a value alive at
+// `panic(…)` is not dropped there; it still is on every other path.
+#[test]
+fn accepts_a_panic_path_without_its_values_destructor_effects() {
+    let codes = check_codes(FILE_TYPES, &with_file(
+        "let stop(): i32 { let f = File { fd: 1; }; panic(\"stop\"); }\
+         let pick(o: Option<i32>): i32 { let f = File { fd: 1; }; return match (o) { Option.Some s => { s.value } Option.None => { panic(\"none\") } }; }",
+    ));
+    assert_eq!(
+        codes,
+        ["O0014"],
+        "only `pick`'s `Some` path drops `f`: {codes:?}"
+    );
+}
+
+// A `$` stage is the call it stands for, not a partial application.
+#[test]
+fn rejects_an_undeclared_effect_of_a_placeholder_stage() {
+    let codes = check_codes(
+        "",
+        "@effects(io) let log2(a: i32, n: i32): i32 { return n; }\
+         let main(): i32 { return 1 |> log2(2, $); }",
+    );
+    assert_eq!(codes, ["O0014"], "{codes:?}");
+}
+
+// A `dyn` hides whose destructor runs, so it
+// states the effects that drop may have (03 §09.03, 01 §05.04).
+fn show_types() -> String {
+    format!(
+        "{FILE_TYPES} @dyn trait Echo = {{ let echo(this): i32; }}\
+         impl Echo for File = {{ let echo(this): i32; }}"
+    )
+}
+
+fn with_show(main: &str) -> String {
+    format!(
+        "{LOG}\
+         impl File = {{ let drop(mut this) {{ let n = log(this.fd); }} }}\
+         impl Echo for File = {{ let echo(this) {{ return this.fd; }} }}\
+         {main}"
+    )
+}
+
+#[test]
+fn rejects_coercing_a_value_whose_drop_has_effects_to_a_dyn_without_them() {
+    let codes = check_codes(&show_types(), &with_show(
+        "@effects(alloc, io) let main(): unit { let s: Box<dyn Echo> = Box.new(File { fd: 1; }); }",
+    ));
+    assert_eq!(codes, ["O0019"], "{codes:?}");
+    let closure = check_codes(
+        FILE_TYPES,
+        &with_file(
+            "@effects(alloc, io) let main(): unit { let f = File { fd: 1; };\
+         let g: Box<dyn Fn() -> i32> = Box.new(move () => { return f.fd; }); }",
+        ),
+    );
+    assert_eq!(
+        closure,
+        ["O0019"],
+        "a moved `File` is dropped with the closure: {closure:?}"
+    );
+}
+
+#[test]
+fn accepts_a_dyn_that_states_the_drop_effects_of_what_it_holds() {
+    let codes = check_codes(&show_types(), &with_show(
+        "@effects(alloc, io) let main(): unit { let s: Box<dyn Echo @effects(io)> = Box.new(File { fd: 1; }); }\
+         @effects(alloc, io) let other(): unit { let f = File { fd: 1; };\
+         let g: Box<dyn Fn() -> i32 @effects(io)> = Box.new(move () => { return f.fd; }); }",
+    ));
+    assert!(codes.is_empty(), "{codes:?}");
+}
+
+#[test]
+fn rejects_dropping_a_dyn_without_its_stated_drop_effects() {
+    let codes = check_codes(
+        &show_types(),
+        &with_show("let take(move s: Box<dyn Echo @effects(io)>): unit { }"),
+    );
+    assert_eq!(
+        codes,
+        ["O0014"],
+        "dropping `s` may run a `File`'s destructor: {codes:?}"
+    );
+    let declared = check_codes(
+        &show_types(),
+        &with_show("@effects(io) let take(move s: Box<dyn Echo @effects(io)>): unit { }"),
+    );
+    assert!(declared.is_empty(), "{declared:?}");
+}
+
+#[test]
+fn rejects_a_consuming_generic_operator_dropping_a_value_without_its_effects() {
+    let types = format!(
+        "{FILE_TYPES} type Wrap<T> = {{ value: T; }}\
+         impl<T> Add for Wrap<T> = {{ type Output = Wrap<T>; let add(move this: Self, move other: Self): Wrap<T>; }}"
+    );
+    let source = |effects: &str| {
+        format!(
+            "{LOG}\
+             impl File = {{ let drop(mut this) {{ let n = log(this.fd); }} }}\
+             impl<T> Add for Wrap<T> = {{ let add(this, other) {{ return this; }} }}\
+             {effects} let main(move a: Wrap<File>, move b: Wrap<File>): Wrap<File> {{ return a + b; }}"
+        )
+    };
+    let codes = check_codes(&types, &source(""));
+    assert_eq!(
+        codes,
+        ["O0014"],
+        "`add` drops `other`, a `Wrap<File>`: {codes:?}"
+    );
+    let declared = check_codes(&types, &source("@effects(io)"));
+    assert!(declared.is_empty(), "{declared:?}");
+}
+
+// A lambda borrowed in place as `&dyn Fn` is dropped by its owner, not
+// through the `dyn`; a `dyn` owned inside its body is still checked.
+#[test]
+fn accepts_a_move_lambda_borrowed_in_place_as_a_dyn_fn() {
+    let codes = check_codes(
+        &show_types(),
+        &with_show(
+            "let take(s: dyn Fn() -> i32): i32 { return s(); }\
+         @effects(io) let mk(): i32 { let f = File { fd: 1; };\
+         return take((move () => { return f.fd; })); }",
+        ),
+    );
+    assert!(codes.is_empty(), "{codes:?}");
+    let inner = check_codes(&show_types(), &with_show(
+        "@effects(alloc, io) let take(s: dyn Fn() -> i32 @effects(alloc, io)): i32 { return s(); }\
+         @effects(alloc, io) let mk(): i32 { return take(() => {\
+         let s: Box<dyn Echo> = Box.new(File { fd: 1; }); return 1; }); }",
+    ));
+    assert_eq!(inner, ["O0019"], "{inner:?}");
+}
+
+#[test]
+fn rejects_storing_a_value_in_a_dyn_field_without_its_drop_effects() {
+    let types = |effects: &str| {
+        format!(
+            "{FILE_TYPES} type H = {{ s: Box<dyn Echo{effects}>; }}\
+             @dyn trait Echo = {{ let echo(this): i32; }}\
+             impl Echo for File = {{ let echo(this): i32; }}"
+        )
+    };
+    let source = format!(
+        "{LOG}\
+             impl File = {{ let drop(mut this) {{ let n = log(this.fd); }} }}\
+             impl Echo for File = {{ let echo(this) {{ return this.fd; }} }}\
+             @effects(alloc) let mk(): H {{ return H {{ s: Box.new(File {{ fd: 1; }}); }}; }}"
+    );
+    let codes = check_codes(&types(""), &source);
+    assert_eq!(codes, ["O0019"], "{codes:?}");
+    let stated = check_codes(&types(" @effects(io)"), &source);
+    assert!(stated.is_empty(), "{stated:?}");
+}
+
+// A type parameter's value made a `dyn` is
+// checked where the generic is instantiated.
+#[test]
+fn rejects_instantiating_a_generic_that_makes_a_dyn_of_a_value_without_its_drop_effects() {
+    let generics = "let boxed<T: Echo>(move x: T): Box<dyn Echo> { return Box.new(move x); }\
+                    let forward<U: Echo>(move x: U): Box<dyn Echo> { return boxed(move x); }";
+    let codes = check_codes(
+        &show_types(),
+        &with_show(&format!(
+        "{generics} @effects(alloc, io) let main(): unit {{ let s = boxed(File {{ fd: 1; }}); }}"
+    )),
+    );
+    assert_eq!(codes, ["O0019"], "{codes:?}");
+    let codes = check_codes(
+        &show_types(),
+        &with_show(&format!(
+        "{generics} @effects(alloc, io) let main(): unit {{ let s = forward(File {{ fd: 1; }}); }}"
+    )),
+    );
+    assert_eq!(codes, ["O0019"], "through a forwarding generic: {codes:?}");
+    // The generic used as a value takes its `T` where it is named.
+    let codes = check_codes(&show_types(), &with_show(&format!(
+        "{generics} @effects(alloc, io) let main(): unit {{ let f = boxed; let s = f(File {{ fd: 1; }}); }}"
+    )));
+    assert_eq!(codes, ["O0019"], "a generic bound to a local: {codes:?}");
+    let codes = check_codes(
+        &show_types(),
+        &with_show(&format!(
+            "{generics} let pass<V: Echo>(move x: V): Box<dyn Echo> {{ let f = boxed; return f(move x); }}\
+         @effects(alloc, io) let main(): unit {{ let s = pass(File {{ fd: 1; }}); }}"
+        )),
+    );
+    assert_eq!(codes, ["O0019"], "forwarded through a local: {codes:?}");
+}
+
+#[test]
+fn accepts_instantiating_a_generic_that_makes_a_dyn_of_a_value_its_effects_cover() {
+    let source = with_show(
+        "impl Echo for Plain = { let echo(this) { return this.n; } }\
+         let boxed<T: Echo>(move x: T): Box<dyn Echo> { return Box.new(move x); }\
+         let loud<T: Echo>(move x: T): Box<dyn Echo @effects(io)> { return Box.new(move x); }\
+         @effects(alloc) let main(): unit { let s = boxed(Plain { n: 1; }); }\
+         @effects(alloc, io) let other(): unit { let s = loud(File { fd: 1; }); }",
+    );
+    let types = format!(
+        "{} type Plain = {{ n: i32; }} impl Echo for Plain = {{ let echo(this): i32; }}",
+        show_types()
+    );
+    let codes = check_codes(&types, &source);
+    assert!(codes.is_empty(), "{codes:?}");
+}
+
+// Allocating is the `alloc` effect, for every constructor; freeing is not,
+// so a destructor may free a box but not make one (02 §06.03, 03 §09.03).
+#[test]
+fn rejects_allocating_without_alloc_but_frees_boxes_anywhere() {
+    let types = "type Bin = { value: i32; }\
+                 type Holder = { inner: Box<Bin>; }\
+                 impl Holder = { let drop(mut this): unit; }";
+    for body in [
+        "let main() { let b = Box.tryNew(1); }",
+        "let main() { let arena = Arena.new(); let b = Box.newIn(1, arena); }",
+        "let main() { let arena = Arena.new(); let b = Box.tryNewIn(1, arena); }",
+    ] {
+        let diagnostics = check_source(
+            types,
+            &format!("impl Holder = {{ let drop(mut this) {{ }} }} {body}"),
+        );
+        assert_eq!(
+            count_code(&diagnostics, "O0014"),
+            1,
+            "{body}: {diagnostics:?}"
+        );
+    }
+    let destructor = check_source(
+        types,
+        "impl Holder = { let drop(mut this) { let b = Box.tryNew(this.inner.value); } }",
+    );
+    assert_eq!(count_code(&destructor, "O0008"), 1, "{destructor:?}");
+    let frees = check_source(
+        types,
+        "impl Holder = { let drop(mut this) { this.inner.value = 0; } }\
+         let release(move b: Box<Bin>) { }\
+         let discard(move h: Holder) { }",
+    );
+    assert!(frees.is_empty(), "{frees:?}");
+}
+
+// The `Vec` and `String` forms of the allocation
+// rules (02 §06.03, §07.06). Growing one is the `alloc` effect; `Vec.newIn`
+// holds the arena's borrow as an arena box does.
+#[test]
+fn rejects_growing_a_collection_without_alloc() {
+    for body in [
+        "let main() { let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1); }",
+        "let main() { let mut v: Vec<i32> = Vec.new(); let r = Vec.tryPush(mut v, 1); }",
+        "let main() { let mut v: Vec<i32> = Vec.new(); Vec.insert(mut v, 0, 1); }",
+        "let main() { let mut v: Vec<i32> = Vec.new(); Vec.reserve(mut v, 4); }",
+        "let main() { let v: Vec<i32> = Vec.withCapacity(4); }",
+        "let main() { let mut v: Vec<i32> = Vec.new(); let w: Vec<i32> = Vec.new(); Vec.extend(mut v, move w); }",
+        "let main() { let s = String.from(\"a\"); }",
+        "let main() { let mut s = String.new(); String.push(mut s, \"a\"); }",
+        "let main() { let arena = Arena.new(); let mut v: Vec<i32, Arena> = Vec.newIn(arena); Vec.push(mut v, 1); }",
+        // Through a generic helper, too.
+        "let grow<T>(mut v: Vec<T>, move x: T): unit { Vec.push(v, move x); } let main() { let mut v: Vec<i32> = Vec.new(); grow(mut v, 1); }",
+    ] {
+        let diagnostics = check_source("", body);
+        assert_eq!(count_code(&diagnostics, "O0014"), 1, "{body}: {diagnostics:?}");
+    }
+    let reads = check_source(
+        "",
+        "let main(): usize { let mut v: Vec<i32> = Vec.new(); let n = Vec.len(v); \
+         let s = String.new(); Vec.clear(mut v); return n + String.len(s); }",
+    );
+    assert!(reads.is_empty(), "{reads:?}");
+}
+
+// Guaranteed fusion (03 §09.04). The decision depends only
+// on the source: steps then a consumer or a `for`, nothing but `panic` in
+// the steps and in destroying what a consuming step drops, and no
+// intermediate bound to a name.
+fn pipelines(project: &TempProject) -> (Vec<Pipeline>, Vec<Diagnostic>) {
+    let output = project.output();
+    (output.pipelines, output.diagnostics)
+}
+
+const PLAYER: &str = "type Player = { alive: bool; score: i32; }";
+
+const PLAYER_FUNCTIONS: &str = "let isAlive(p: Player): bool { return p.alive; }\
+     let calculateScore(move p: Player): i32 { return p.score; }\
+     let scoreOf(p: Player): i32 { return p.score; }";
+
+#[test]
+fn accepts_the_guaranteed_fusion_example_as_fused_in_both_namespaces() {
+    let project = temp_project(
+        PLAYER,
+        &format!(
+            "{PLAYER_FUNCTIONS}\
+             let total(move players: Vec<Player>): i32 {{\
+                 return players |> Vec.filter(isAlive) |> Vec.map(calculateScore) |> Vec.sum(); }}\
+             let borrowed(players: Vec<Player>): i32 {{\
+                 return Vec.sum(Slice.map(players, scoreOf)); }}\
+             let pairs(a: Vec<i32>, b: Vec<i32>): usize {{\
+                 return Slice.zip(a, b) |> Vec.enumerate() |> Vec.count(); }}"
+        ),
+    );
+    let (pipelines, diagnostics) = pipelines(&project);
+    assert!(diagnostics.is_empty(), "no alloc needed: {diagnostics:?}");
+    let shapes: Vec<(Vec<String>, String, bool)> = pipelines
+        .iter()
+        .map(|p| (p.steps.clone(), p.consumer.clone(), p.fused))
+        .collect();
+    assert_eq!(
+        shapes,
+        [
+            (
+                vec!["Vec.filter".to_owned(), "Vec.map".to_owned()],
+                "Vec.sum".to_owned(),
+                true
+            ),
+            (vec!["Slice.map".to_owned()], "Vec.sum".to_owned(), true),
+            (
+                vec!["Slice.zip".to_owned(), "Vec.enumerate".to_owned()],
+                "Vec.count".to_owned(),
+                true
+            ),
+        ],
+        "{pipelines:?}"
+    );
+}
+
+#[test]
+fn accepts_a_for_loop_over_zip_mut_as_fused() {
+    let project = temp_project(
+        "",
+        "let addAll(mut w: Vec<i32>, v: Vec<i32>) {\
+             for (let (a, b) in Slice.zipMut(w, v)) { a = a + b; } }",
+    );
+    let (pipelines, diagnostics) = pipelines(&project);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert!(
+        matches!(&pipelines[..], [p] if p.fused && p.consumer == "for" && p.steps == ["Slice.zipMut"]),
+        "{pipelines:?}"
+    );
+}
+
+#[test]
+fn rejects_fusing_a_chain_with_a_named_intermediate() {
+    let source = |effects: &str| {
+        format!(
+            "{effects} let double(move v: Vec<i32>): i32 {{\
+                 let m: Vec<i32> = Vec.map(move v, (x: i32) => {{ return x * 2; }});\
+                 return Vec.sum(move m); }}"
+        )
+    };
+    let project = temp_project("", &source("@effects(alloc)"));
+    let (pipelines, diagnostics) = pipelines(&project);
+    assert!(
+        matches!(&pipelines[..], [p] if !p.fused && p.steps == ["Vec.map"]
+            && p.reason.as_deref().is_some_and(|reason| reason.contains("`m`"))),
+        "{pipelines:?}"
+    );
+    assert!(
+        matches!(&diagnostics[..], [d] if d.code == "W0001"
+            && d.severity == crate::diagnostic::Severity::Warning
+            && d.message.contains("`m`")),
+        "the lint names why: {diagnostics:?}"
+    );
+    // The step allocates, so a function without `alloc` is O0014.
+    let codes: Vec<String> = check_source("", &source(""))
+        .into_iter()
+        .map(|d| d.code)
+        .collect();
+    assert_eq!(codes, ["O0014", "W0001"], "{codes:?}");
+}
+
+#[test]
+fn rejects_fusing_a_chain_that_drops_elements_with_io() {
+    let project = temp_project(
+        "type File = { fd: i32; } impl File = { @effects(io) let drop(mut this): unit; }",
+        "impl File = { let drop(this) { } }\
+         let fdOf(f: File): i32 { return f.fd; }\
+         @effects(io, alloc) let open(move files: Vec<File>): usize {\
+             return files |> Vec.filter((f: File) => { return f.fd > 2; }) |> Vec.count(); }\
+         let borrowed(files: Vec<File>): i32 { return Vec.sum(Slice.map(files, fdOf)); }",
+    );
+    let (pipelines, diagnostics) = pipelines(&project);
+    let fused: Vec<bool> = pipelines.iter().map(|p| p.fused).collect();
+    assert_eq!(
+        fused,
+        [false, true],
+        "borrowed elements are never dropped: {pipelines:?}"
+    );
+    assert!(
+        pipelines[0]
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("File`") && reason.contains("io")),
+        "{pipelines:?}"
+    );
+    let codes: Vec<&str> = diagnostics.iter().map(|d| d.code.as_str()).collect();
+    assert_eq!(codes, ["W0001"], "{diagnostics:?}");
+}
+
+// A `for` may leave early, which destroys the elements its chain built and
+// the loop never reached: their drop counts too.
+#[test]
+fn rejects_fusing_a_for_loop_whose_elements_drop_with_io() {
+    let project = temp_project(
+        "type File = { fd: i32; } impl File = { @effects(io) let drop(mut this): unit; }",
+        "impl File = { let drop(this) { } }\
+         let open(fd: i32): File { return File { fd: fd; }; }\
+         @effects(io, alloc) let first(fds: Vec<i32>): i32 {\
+             for (let f in Slice.map(fds, open)) { return f.fd; } return 0; }",
+    );
+    let (pipelines, diagnostics) = pipelines(&project);
+    assert!(
+        matches!(&pipelines[..], [p] if !p.fused && p.consumer == "for"),
+        "{pipelines:?}"
+    );
+    let codes: Vec<&str> = diagnostics.iter().map(|d| d.code.as_str()).collect();
+    assert_eq!(codes, ["W0001"], "{diagnostics:?}");
+}
+
+// One warning for a bound intermediate however many consumers read it, and
+// a turbofish stage is a stage.
+#[test]
+fn accepts_one_lint_per_bound_intermediate_and_turbofish_stages() {
+    let project = temp_project(
+        "",
+        "@effects(alloc) let twice(v: Vec<i32>): usize {\
+             let m: Vec<i32> = Slice.map(v, (x: i32) => { return x; });\
+             return Slice.count(m) + Slice.count(m); }\
+         let typed(move v: Vec<i32>, move w: Vec<i32>): usize { return Vec.zip::<i32, Global>(move v, move w) |> Vec.count(); }",
+    );
+    let (pipelines, diagnostics) = pipelines(&project);
+    let codes: Vec<&str> = diagnostics.iter().map(|d| d.code.as_str()).collect();
+    assert_eq!(codes, ["W0001"], "{diagnostics:?}");
+    let fused: Vec<bool> = pipelines.iter().map(|p| p.fused).collect();
+    assert_eq!(fused, [false, true], "{pipelines:?}");
+}
+
+// A step's function states no effects, as in `Slice` and `Vec` (O0016).
+// An operation that destroys elements runs their `drop` where it is called
+// (03 §09.03): a dropping consumer of a `Vec` or a sequence, `Vec.clear`, and
+// a `drain` sequence destroyed unconsumed.
+#[test]
+fn rejects_sequence_and_element_drop_effects_the_function_does_not_declare() {
+    let diagnostics = check_source(
+        "type File = { fd: i32; } impl File = { @effects(io) let drop(mut this): unit; }",
+        "impl File = { let drop(this) { } }\
+         @effects(io) let say(x: i32): i32 { return x; }\
+         let loud(v: Vec<i32>): usize { return Slice.sequence(v) |> Sequence.map(say) |> Sequence.count(); }\
+         let close(mut files: Vec<File>): usize { return Vec.drain(files) |> Sequence.count(); }\
+         let leave(mut files: Vec<File>) { let q = Vec.drain(files); }\
+         let count(move files: Vec<File>): usize { return Vec.count(move files); }\
+         let clear(mut files: Vec<File>) { Vec.clear(files); }\
+         let borrowed(files: Vec<File>): usize { return Slice.sequence(files) |> Sequence.count(); }",
+    );
+    let undeclared: Vec<&str> = diagnostics
+        .iter()
+        .filter(|d| d.code == "O0014")
+        .filter_map(|d| d.message.split('`').nth(1))
+        .collect();
+    assert_eq!(
+        undeclared,
+        ["loud", "close", "leave", "count", "clear"],
+        "{diagnostics:?}"
+    );
+    assert_eq!(count_code(&diagnostics, "O0016"), 1, "{diagnostics:?}");
+}
+
+// `print` is `io`. A function or destructor that calls it
+// and leaves `io` out of its `@effects` is O0014; a destructor may declare
+// `io` (03 §09.03), only `alloc` and `block` are O0008 there.
+#[test]
+fn rejects_print_where_io_is_left_out_and_accepts_it_declared() {
+    let quiet = check_source("", "@effects() let quiet() { print(\"x\"); }");
+    let codes: Vec<_> = quiet.iter().map(|d| d.code.clone()).collect();
+    assert_eq!(codes, ["O0014"], "{:?}", quiet);
+
+    let types = "type Log = { n: i32; } impl Log = { let drop(mut this): unit; }";
+    let silent = temp_project(types, "impl Log = { let drop(this) { print(\"bye\"); } }");
+    let codes: Vec<_> = silent
+        .diagnostics()
+        .iter()
+        .map(|d| d.code.clone())
+        .collect();
+    assert_eq!(codes, ["O0014"], "{:?}", silent.diagnostics());
+
+    let types = "type Log = { n: i32; } impl Log = { @effects(io) let drop(mut this): unit; }";
+    let declared = check_source(
+        types,
+        "impl Log = { let drop(this) { print(\"bye\"); } }\
+         @effects(io) let loud() { print(\"x\"); }",
+    );
+    assert!(declared.is_empty(), "{:?}", declared);
+}
+
+// A default body is checked against its signature's
+// `@effects` once, in the trait.
+#[test]
+fn rejects_a_default_body_with_an_undeclared_effect() {
+    let schema = "trait Make = {\
+            let size(this): i32;\
+            let boxed(this): Box<i32> { return Box.new(this.size()); }\
+         }";
+    let diagnostics = check_source(schema, "");
+    let edit = only_edit(&diagnostics, "O0014");
+    assert_eq!(edit.replacement, "@effects(alloc) ");
+    assert!(edit.range.path.ends_with("main.srd"), "{edit:?}");
+    assert_eq!(
+        edit.range.start_byte as usize,
+        schema.find("let boxed").unwrap()
+    );
+}
+
+// An impl that inherits a method has the effects its trait declares.
+#[test]
+fn accepts_the_effects_of_an_inherited_method() {
+    let schema = "type Bin = { v: i32; }\
+         trait Make = {\
+            let size(this): i32;\
+            @effects(alloc) let boxed(this): Box<i32> { return Box.new(this.size()); }\
+         }\
+         impl Make for Bin = { let size(this): i32; }";
+    let project = temp_project(
+        schema,
+        "impl Make for Bin = { let size(this) { return this.v; } }\
+         @effects(alloc) let main(): i32 { let b: Bin = { v: 1; }; let x = b.boxed(); return x; }",
+    );
+    let output = project.output();
+    assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    let key = crate::resolver::SymbolKey {
+        module: vec!["main".to_owned()],
+        name: "Bin.boxed".to_owned(),
+        kind: crate::resolver::SymbolKind::Method,
+    };
+    let effects = output.effects.get(&key);
+    assert!(
+        effects.is_some_and(|set| set.contains(crate::effect::Effect::Alloc)),
+        "{:?}",
+        output.effects
+    );
+}
+
+#[test]
+fn rejects_calling_a_generic_that_drops_an_associated_type_without_its_destructor_effects() {
+    let types = format!(
+        "{FILE_TYPES}\
+         trait Source = {{ type Item; let take(mut this): Self.Item; }}\
+         type Files = {{ n: i32; }}\
+         impl Source for Files = {{ type Item = File; let take(mut this): File; }}\
+         type Numbers = {{ n: i32; }}\
+         impl Source for Numbers = {{ type Item = i32; let take(mut this): i32; }}"
+    );
+    let source = |main: &str| {
+        with_file(&format!(
+            "impl Source for Files = {{ let take(this) {{ return File {{ fd: this.n; }}; }} }}\
+             impl Source for Numbers = {{ let take(this) {{ return this.n; }} }}\
+             let drain<S: Source>(mut s: S): unit {{ let item: S.Item = s.take(); }}\
+             {main}"
+        ))
+    };
+    let files = check_codes(
+        &types,
+        &source("let main(): unit { let mut s = Files { n: 1; }; drain(mut s); }"),
+    );
+    assert_eq!(files, ["O0014"], "drain<Files> drops a File");
+    let through = check_codes(
+        &types,
+        &source(
+            "let outer<S: Source>(mut s: S): unit { drain(s); }\
+             let main(): unit { let mut s = Files { n: 1; }; outer(mut s); }",
+        ),
+    );
+    assert_eq!(
+        through,
+        ["O0014"],
+        "outer<Files> drops a File through drain"
+    );
+    let numbers = check_codes(
+        &types,
+        &source("let main(): unit { let mut s = Numbers { n: 1; }; drain(mut s); }"),
+    );
+    assert!(numbers.is_empty(), "{numbers:?}");
+}
+
+#[test]
+fn rejects_instantiating_a_generic_that_makes_a_dyn_of_an_associated_type_without_its_drop_effects()
+{
+    let types = format!(
+        "{} trait Source = {{ type Item: Echo; let take(mut this): Self.Item; }}\
+         type Files = {{ n: i32; }}\
+         impl Source for Files = {{ type Item = File; let take(mut this): File; }}\
+         type Numbers = {{ n: i32; }}\
+         impl Echo for Numbers = {{ let echo(this): i32; }}\
+         impl Source for Numbers = {{ type Item = Numbers; let take(mut this): Numbers; }}",
+        show_types()
+    );
+    let source = |main: &str| {
+        with_show(&format!(
+            "impl Source for Files = {{ let take(this) {{ return File {{ fd: this.n; }}; }} }}\
+             impl Echo for Numbers = {{ let echo(this) {{ return this.n; }} }}\
+             impl Source for Numbers = {{ let take(this) {{ return Numbers {{ n: this.n; }}; }} }}\
+             let boxed<S: Source>(mut s: S): Box<dyn Echo> {{ return Box.new(s.take()); }}\
+             let wrap<T: Echo>(move x: T): Box<dyn Echo> {{ return Box.new(move x); }}\
+             let forward<S: Source>(mut s: S): Box<dyn Echo> {{ return wrap(s.take()); }}\
+             {main}"
+        ))
+    };
+    let files = check_codes(
+        &types,
+        &source("@effects(alloc, io) let main(): unit { let mut s = Files { n: 1; }; let b = boxed(mut s); }"),
+    );
+    assert_eq!(files, ["O0019"], "boxed<Files> makes a dyn of a File");
+    let forwarded = check_codes(
+        &types,
+        &source("@effects(alloc, io) let main(): unit { let mut s = Files { n: 1; }; let b = forward(mut s); }"),
+    );
+    assert_eq!(forwarded, ["O0019"], "through wrap: {forwarded:?}");
+    let numbers = check_codes(
+        &types,
+        &source("@effects(alloc, io) let main(): unit { let mut s = Numbers { n: 1; }; let b = boxed(mut s); }"),
+    );
+    assert!(numbers.is_empty(), "{numbers:?}");
+}
+
+// A method named as a value has its declared effects where it is named
+// (03 §09.01, §09.03).
+#[test]
+fn rejects_an_allocating_operation_value_in_an_effect_free_function() {
+    let codes = check_codes(
+        "",
+        "let fill(mut v: Vec<i32>): unit { let push = Vec.push; push(v, 1); }",
+    );
+    assert_eq!(codes, ["O0014"]);
+    let codes = check_codes(
+        "",
+        "let apply<F: Fn(mut Vec<i32>, i32) -> unit>(move f: F, mut v: Vec<i32>): unit { f(v, 1); }\
+         @effects(alloc) let fill(mut v: Vec<i32>): unit { apply(Vec.push, v); }",
+    );
+    assert_eq!(codes, ["O0016"]);
+}
+
+#[test]
+fn accepts_a_method_value_coerced_to_dyn_fn_with_its_effects() {
+    let types =
+        "type P = { v: i32; } impl P = { let get(this): i32; @effects(io) let echo(this): i32; }";
+    let codes = check_codes(
+        types,
+        &format!(
+            "{LOG}\
+         impl P = {{ let get(this) {{ return this.v; }} let echo(this) {{ return log(this.v); }} }}\
+         @effects(alloc) let pure(): Box<dyn Fn(P) -> i32> {{ return Box.new(P.get); }}\
+         @effects(alloc, io) let logged(): Box<dyn Fn(P) -> i32 @effects(io)> {{ return Box.new(P.echo); }}"
+        ),
+    );
+    assert!(codes.is_empty(), "{codes:?}");
+    let codes = check_codes(
+        types,
+        &format!(
+            "{LOG}\
+         impl P = {{ let get(this) {{ return this.v; }} let echo(this) {{ return log(this.v); }} }}\
+         @effects(alloc, io) let wrong(): Box<dyn Fn(P) -> i32> {{ return Box.new(P.echo); }}"
+        ),
+    );
+    assert_eq!(codes, ["O0017"]);
+}
+
+// Dropping the last owner of an `Rc<T>` destroys the `T`, so dropping an
+// `Rc<T>` has `T`'s drop effects, as dropping a `Box<T>` does (02 §06.04).
+#[test]
+fn accepts_the_drop_effects_of_the_value_at_an_rc_drop() {
+    let types = "type File = { fd: i32; } impl File = { @effects(io) let drop(mut this): unit; }";
+    let file = "impl File = { let drop(this) { } }";
+    let quiet = check_source(
+        types,
+        &format!("{file} @effects(alloc) let main(): i32 {{ let f = Rc.new(File {{ fd: 1; }}); return f.fd; }}"),
+    );
+    assert!(
+        quiet
+            .iter()
+            .any(|d| d.code == "O0014" && d.message.contains("io")),
+        "an `Rc<File>` drop is `io`: {quiet:?}"
+    );
+    let declared = check_source(
+        types,
+        &format!("{file} @effects(alloc, io) let main(): i32 {{ let f = Rc.new(File {{ fd: 1; }}); let g = f.clone(); return g.fd; }}"),
+    );
+    assert!(declared.is_empty(), "{declared:?}");
+}
+
+// Atomic operations never wait, so they are no effect (02 §06.04, 03 §09.03).
+#[test]
+fn accepts_atomic_operations_in_a_function_without_effects() {
+    let diagnostics = check_source(
+        "",
+        "@effects() let bump(a: AtomicU64): u64 {\
+           a.store(a.load());\
+           let old = a.swap(5);\
+           let found = match (a.compareExchange(5, 6)) { Result.Ok ok => { ok.value } Result.Err err => { err.error } };\
+           let added = a.fetchAdd(1);\
+           let taken = a.fetchSub(1);\
+           let anded = a.fetchAnd(3);\
+           return a.fetchOr(4);\
+         }\
+         let main(): u64 { let a = AtomicU64.new(0); return bump(a); }",
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+// Waiting for a thread is `block` (03 §09.03); starting one is `alloc`.
+#[test]
+fn rejects_join_in_a_function_without_block() {
+    let diagnostics = check_source(
+        "",
+        "@effects(alloc) let main(): i32 {\
+           let h = Thread.spawn(move () => { return 1; });\
+           return JoinHandle.join(move h);\
+         }",
+    );
+    let found: Vec<_> = diagnostics
+        .iter()
+        .filter(|d| d.code == "O0014")
+        .map(|d| d.message.clone())
+        .collect();
+    assert!(
+        found.len() == 1 && found[0].contains("block") && !found[0].contains("alloc"),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn rejects_lock_in_a_function_without_block() {
+    for call in ["m.lock()", "l.read()", "l.write()"] {
+        let codes = check_codes(
+            "",
+            &format!(
+                "@effects(alloc) let main() {{ let one: i64 = 1; let m = Mutex.new(one); let l = RwLock.new(one); let g = {call}; }}"
+            ),
+        );
+        assert_eq!(codes, ["O0014"], "{call}: {codes:?}");
+    }
+    let codes = check_codes(
+        "",
+        "@effects(alloc) let main() { let one: i64 = 1; let m = Mutex.new(one); let g = m.tryLock(); }",
+    );
+    assert!(codes.is_empty(), "`tryLock` never waits: {codes:?}");
+}
+
+#[test]
+fn rejects_lock_inside_drop() {
+    let codes = check_codes(
+        "type Bin = { m: Mutex<i32>; }\
+         impl Bin = { let drop(mut this): unit; }",
+        "impl Bin = { let drop(mut this) { let g = this.m.lock(); } }",
+    );
+    assert!(codes.contains(&"O0008".to_owned()), "{codes:?}");
+}
+
+#[test]
+fn rejects_parallel_for_in_a_function_without_the_block_effect() {
+    for effects in ["@effects(alloc) ", "@effects(block) ", ""] {
+        let codes = check_codes(
+            "",
+            &format!(
+                "{effects}let fill(mut out: Vec<i64>, n: usize) {{ parallel for (let i in 0..n) {{ out[i] = 1; }} }}"
+            ),
+        );
+        assert_eq!(codes, ["O0014"], "{effects}: {codes:?}");
+    }
+    let codes = check_codes(
+        "",
+        "@effects(alloc, block) let fill(mut out: Vec<i64>, n: usize) { parallel for (let i in 0..n) { out[i] = 1; } }",
+    );
+    assert!(codes.is_empty(), "{codes:?}");
+}
+
+// `String.of` and `with` have the `alloc` of `show` (02 §07.06): a function
+// that calls them declares it.
+#[test]
+fn accepts_string_with_inside_a_function_that_declares_alloc() {
+    let codes = check_codes(
+        "",
+        "@effects(alloc) let label(n: i32): String { return String.withText(String.with(String.new(), n), \"!\"); }",
+    );
+    assert!(codes.is_empty(), "{codes:?}");
+    let codes = check_codes(
+        "",
+        "let label(n: i32): String { return String.with(String.new(), n); }",
+    );
+    assert_eq!(codes, ["O0014"], "{codes:?}");
+}

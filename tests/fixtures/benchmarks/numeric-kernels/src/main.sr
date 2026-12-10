@@ -1,0 +1,64 @@
+// Workload 1 (07 "Struck-versus-Rust suite"): numeric kernels. A dot
+// product, a prefix sum and a 3-point stencil over `size()` elements. Plan
+// 004 raises `size()` and `steps()` (the stencil's) and times `main`; the
+// checksum stays the check.
+let size(): usize { return 64; }
+let steps(): usize { return 8; }
+
+@effects(alloc)
+let filled(n: usize, scale: f64): Vec<f64> {
+  let mut v: Vec<f64> = Vec.new();
+
+  for (let i in 0..n) {
+    Vec.push(mut v, f64.fromLossy(i) * scale);
+  }
+
+  return v;
+}
+
+let dot(a: Slice<f64>, b: Slice<f64>): f64 {
+  let mut total = 0.0;
+
+  for (let i in 0..Slice.len(a)) {
+    total = total + a[i] * b[i];
+  }
+
+  return total;
+}
+
+let prefix(mut v: Slice<i64>) {
+  for (let i in 1..Slice.len(v)) {
+    v[i] = v[i] + v[i - 1];
+  }
+}
+
+// One step of a 3-point stencil: each inner cell becomes the mean of its
+// neighbours, read from `source` and written to `target`.
+let stencil(source: Slice<f64>, mut target: Slice<f64>) {
+  for (let i in 1..Slice.len(source) - 1) {
+    target[i] = (source[i - 1] + source[i] + source[i + 1]) / 3.0;
+  }
+}
+
+@effects(alloc)
+let main(): i64 {
+  let n = size();
+  let a = filled(n, 0.5);
+  let b = filled(n, 2.0);
+  let mut sums: Vec<i64> = Vec.new();
+
+  for (let i in 0..n) {
+    Vec.push(mut sums, i64.fromLossy(i));
+  }
+
+  prefix(mut sums);
+  let mut grid = filled(n, 1.0);
+  let mut next = filled(n, 0.0);
+
+  for (let step in 0..steps()) {
+    stencil(grid, mut next);
+    stencil(next, mut grid);
+  }
+
+  return i64.fromLossy(dot(a, b)) + sums[n - 1] + i64.fromLossy(Slice.sum(grid));
+}

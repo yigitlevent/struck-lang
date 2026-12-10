@@ -1,0 +1,45 @@
+//! The interface between compiled code and the C runtime
+//! (`runtime/struck_rt.c`): the runtime's source, the codes and kind
+//! bytes both sides agree on, and the one symbol lowering and a backend
+//! share. It depends on no stage, so lowering, each backend and the
+//! build can all read it.
+
+/// The C runtime every native program links.
+pub const RUNTIME: &str = include_str!("../runtime/struck_rt.c");
+
+/// The function `panic` used as a value lowers to (a backend records
+/// call sites when a module has it).
+pub const PANIC_VALUE: &str = "struck.panic.value";
+
+/// The runtime's thread calls (03 §10.01): start a thread that runs
+/// `entry(job)`, keeping its handle in a thread block's header, and wait
+/// for it to end.
+pub const THREAD_START: &str = "struck_thread_start";
+pub const THREAD_JOIN: &str = "struck_thread_join";
+/// Writes a float's text (02 §07.06) and gives its length in bytes.
+pub const FLOAT_TEXT: &str = "struck_float_text";
+/// Wait while the `u32` at an address is the expected value (it may
+/// return early), and wake up to `count` threads waiting on an address.
+pub const WAIT: &str = "struck_wait";
+pub const WAKE: &str = "struck_wake";
+/// Runs a `parallel for`'s body function over `0..n` on the workers
+/// (03 §10.02).
+pub const PARALLEL_FOR: &str = "struck_parallel_for";
+
+/// The report hook's code for each abort kind; the runtime names them.
+pub const ABORT_OVERFLOW: u32 = 0;
+pub const ABORT_DIVIDE_BY_ZERO: u32 = 1;
+pub const ABORT_BOUNDS: u32 = 2;
+pub const ABORT_PANIC: u32 = 3;
+pub const ABORT_UNREACHABLE: u32 = 4;
+/// `struck_alloc` reports this one itself, when `malloc` fails.
+pub const ABORT_OUT_OF_MEMORY: u32 = 5;
+/// A panic whose message the runtime writes: the offset is `index`.
+pub const ABORT_BOUNDARY: u32 = 6;
+
+/// What the runtime's writer starts an entry with: a result or a
+/// destroyed value (see `runtime/struck_rt.c`).
+pub const ENTRY_RESULT: u8 = b'R';
+pub const ENTRY_DROP: u8 = b'D';
+/// The kind byte of a `print` message's entry.
+pub const ENTRY_PRINT: u8 = b'P';

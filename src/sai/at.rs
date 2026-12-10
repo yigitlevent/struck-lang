@@ -1,0 +1,753 @@
+//! `symbol.at`: the symbol under a cursor, for editors.
+//!
+//! The answer comes from the checker's records: a resolved name, a method
+//! call's callee, a field access's type, or a declaration's own name. It
+//! never guesses from the text alone; the text only finds the word under
+//! the cursor and matches it to a record.
+
+use super::*;
+use crate::resolver::{ReferenceTarget, SymbolKey};
+use crate::semantic::{SemanticSymbolKind, TypeArgument};
+use crate::source::SourceRange;
+use crate::typecheck::TypeCheckOutput;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SymbolAtParams {
+    /// The file, relative to the project root (`src/main.sr`).
+    pub path: String,
+    /// A byte offset into the file's text; the end of a word counts as in it.
+    pub offset: u32,
+    /// Text that replaces files on disk, as in `code.check`.
+    #[serde(default)]
+    pub sources: Option<Vec<SourceOverlay>>,
+    /// Fails with `snapshot.mismatch` unless the project is in this state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_snapshot: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SymbolAtResult {
+    /// What is at the offset; `null` for whitespace, a literal, a keyword
+    /// or a name the checker didn't resolve.
+    pub target: Option<SymbolAt>,
+    pub meta: ResultMeta,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SymbolAt {
+    /// The name as written at the offset: its last segment (`sum` in `p.sum`).
+    pub name: String,
+    pub kind: SymbolAtKind,
+    /// Where the name is written.
+    pub range: SourceRange,
+    /// The project symbol; `null` for a local, a field, or a method a
+    /// trait bound or a `dyn` value gives.
+    pub symbol: Option<SymbolRef>,
+    /// The value's type at the offset; `null` for a type or a trait, or
+    /// when source errors hide it.
+    pub r#type: Option<TypeExpr>,
+    /// Where it is declared: a `.srd` declaration first, then the `.sr`
+    /// body; one range for a local (its `let` or parameter) or a field.
+    pub declarations: Vec<SourceRange>,
+    /// A function's or method's `@effects`, declared or inferred, sorted;
+    /// absent when it has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effects: Vec<String>,
+    /// How a local holds its value (02 §06.01.04, 02 §06.01.06; 1.20.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<LocalBinding>,
+    /// A parameter's mode as written (1.20.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<crate::semantic::ParameterModeName>,
+}
+
+/// How a local holds its value.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalBinding {
+    /// A `let` that views its place: it reads the place, never moves it.
+    View,
+    /// A `let` that holds its own value: moved, copied or made.
+    Value,
+    /// A function's or lambda's parameter, with its `mode`.
+    Parameter,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SymbolAtKind {
+    Type,
+    Function,
+    Value,
+    Method,
+    Variant,
+    Trait,
+    Local,
+    Field,
+    /// A `test "name" { … }` block (05 §13.08), by its written name.
+    Test,
+}
+
+pub(crate) fn symbol_at(
+    session: &Session,
+    params: SymbolAtParams,
+) -> Result<SymbolAtResult, SaiCallError> {
+    let (_, snapshot, target) = target_at(session, params)?;
+    Ok(SymbolAtResult {
+        target,
+        meta: ResultMeta {
+            truncated: false,
+            continuation: None,
+            snapshot: session.meta_snapshot(&snapshot),
+        },
+    })
+}
+
+/// Checks the project with the overlays and finds what is at the offset;
+/// returns the check and its snapshot with it.
+pub(super) fn target_at(
+    session: &Session,
+    params: SymbolAtParams,
+) -> Result<(std::sync::Arc<CheckedProject>, String, Option<SymbolAt>), SaiCallError> {
+    let mut project = session.load_project()?;
+    if let Some(overlays) = params.sources {
+        super::handlers::apply_overlays(&mut project, overlays)?;
+    }
+    let (checked, snapshot) =
+        session.check_unrecorded(project, params.expected_snapshot.as_deref())?;
+    let path = normalize_source_path(&params.path).unwrap_or(params.path.clone());
+    let Some(module) = checked
+        .resolved
+        .modules
+        .iter()
+        .find(|module| module.source_path == path)
+    else {
+        return Err(SaiCallError::Operation(SaiError::not_found(
+            "file.not_found",
+            "path",
+            params.path,
+        )));
+    };
+    let finder = Finder {
+        checked: &checked,
+        path: &path,
+        text: module.source.text(),
+    };
+    let target = finder
+        .at(params.offset as usize)
+        .map(|target| finder.with_binding(target, session.at_least("1.20.0")));
+    Ok((checked.clone(), snapshot, target))
+}
+
+pub(super) struct Finder<'a> {
+    pub(super) checked: &'a CheckedProject,
+    pub(super) path: &'a str,
+    pub(super) text: &'a str,
+}
+
+impl Finder<'_> {
+    pub(super) fn at(&self, offset: usize) -> Option<SymbolAt> {
+        if let Some(test) = self.test_name(offset) {
+            return Some(test);
+        }
+        let (start, end) = word_at(self.text, offset)?;
+        let word = &self.text[start..end];
+        let range = SourceRange {
+            path: self.path.to_owned(),
+            start_byte: start as u32,
+            end_byte: end as u32,
+        };
+        self.reference(start, end, word, &range)
+            .or_else(|| self.method_call(start, end, word, &range))
+            .or_else(|| self.field_access(start, end, word, &range))
+            .or_else(|| self.builtin_path(start, end, word, &range))
+            .or_else(|| self.declared_here(start, end, word, &range))
+    }
+
+    /// The written name of a `test "name" { … }` block (05 §13.08): the
+    /// test, with its effects; its function's own name is never shown.
+    fn test_name(&self, offset: usize) -> Option<SymbolAt> {
+        let module = self
+            .checked
+            .resolved
+            .modules
+            .iter()
+            .find(|module| module.source_path == self.path)?;
+        module
+            .ast
+            .declarations
+            .iter()
+            .find_map(|declaration| match &declaration.kind {
+                crate::ast::DeclarationKind::Function(function) => {
+                    let (name, span) = function.test.as_ref()?;
+                    let holds = span.start as usize <= offset && offset < span.end as usize;
+                    holds.then(|| {
+                        let key = SymbolKey {
+                            module: module.module_path.clone(),
+                            name: function.name.clone(),
+                            kind: crate::resolver::SymbolKind::Function,
+                        };
+                        let range = SourceRange {
+                            path: self.path.to_owned(),
+                            start_byte: span.start,
+                            end_byte: span.end,
+                        };
+                        SymbolAt {
+                            name: name.clone(),
+                            kind: SymbolAtKind::Test,
+                            symbol: None,
+                            ..self.global(&key, name, &range, None)
+                        }
+                    })
+                }
+                _ => None,
+            })
+    }
+
+    /// A name the resolver resolved: the smallest reference holding the
+    /// word as one of its segments.
+    fn reference(
+        &self,
+        start: usize,
+        end: usize,
+        word: &str,
+        range: &SourceRange,
+    ) -> Option<SymbolAt> {
+        let reference = self
+            .checked
+            .resolved
+            .references
+            .iter()
+            .filter(|reference| {
+                self.holds(&reference.range, start, end)
+                    && reference.name.split('.').any(|segment| segment == word)
+            })
+            .min_by_key(|reference| reference.range.end_byte - reference.range.start_byte)?;
+        let ty = self.expression_type(&reference.range);
+        match &reference.target {
+            ReferenceTarget::Global(key) => Some(self.global(key, word, range, ty)),
+            ReferenceTarget::GlobalVariant(ty_name, variant) => {
+                let name = SymbolKey::member_name(ty_name, variant);
+                let symbol = self.checked.resolved.symbols.iter().find(|symbol| {
+                    symbol.key.kind == SymbolKind::Variant && symbol.key.name == name
+                })?;
+                Some(self.global(&symbol.key, word, range, ty))
+            }
+            ReferenceTarget::Local {
+                name,
+                declaration,
+                node,
+            } => Some(SymbolAt {
+                name: name.clone(),
+                kind: SymbolAtKind::Local,
+                range: range.clone(),
+                symbol: None,
+                r#type: self.local_type(node).or(ty),
+                declarations: vec![declaration.clone()],
+                effects: Vec::new(),
+                binding: None,
+                mode: None,
+            }),
+        }
+    }
+
+    /// The name of a method call, `sum` in `p.sum()`: the method of the
+    /// receiver's type.
+    fn method_call(
+        &self,
+        start: usize,
+        end: usize,
+        word: &str,
+        range: &SourceRange,
+    ) -> Option<SymbolAt> {
+        let call = self.types().method_calls.values().find(|call| {
+            call.range.path == self.path && call.range.end_byte as usize == end && call.name == word
+        })?;
+        let receiver = SourceRange {
+            path: self.path.to_owned(),
+            start_byte: call.range.start_byte,
+            end_byte: (start - 1) as u32,
+        };
+        let owner = self.expression_type(&receiver).and_then(named);
+        let symbol = owner.and_then(|(module, owner)| {
+            let name = SymbolKey::member_name(&owner, word);
+            let symbols = || {
+                self.checked.resolved.symbols.iter().filter(|symbol| {
+                    symbol.key.kind == SymbolKind::Method && symbol.key.name == name
+                })
+            };
+            symbols()
+                .find(|symbol| symbol.key.module.join(":") == module)
+                .or_else(|| symbols().next())
+        });
+        Some(match symbol {
+            Some(symbol) => self.global(&symbol.key, word, range, None),
+            None => SymbolAt {
+                name: word.to_owned(),
+                kind: SymbolAtKind::Method,
+                range: range.clone(),
+                symbol: None,
+                r#type: None,
+                declarations: Vec::new(),
+                effects: Vec::new(),
+                binding: None,
+                mode: None,
+            },
+        })
+    }
+
+    /// A field read, `x` in `p.x`: the field the receiver's record declares.
+    fn field_access(
+        &self,
+        start: usize,
+        end: usize,
+        word: &str,
+        range: &SourceRange,
+    ) -> Option<SymbolAt> {
+        if start == 0 || self.text.as_bytes()[start - 1] != b'.' {
+            return None;
+        }
+        // `s + p.x` ends where `p.x` does: the access is the one whose
+        // receiver, before the `.`, is a typed expression.
+        let (access, module, owner) =
+            self.checked
+                .model
+                .expressions
+                .iter()
+                .find_map(|expression| {
+                    if expression.range.path != self.path
+                        || expression.range.end_byte as usize != end
+                        || (expression.range.start_byte as usize) + 1 >= start
+                    {
+                        return None;
+                    }
+                    let receiver = SourceRange {
+                        path: self.path.to_owned(),
+                        start_byte: expression.range.start_byte,
+                        end_byte: (start - 1) as u32,
+                    };
+                    let (module, owner) = self.expression_type(&receiver).and_then(named)?;
+                    Some((expression, module, owner))
+                })?;
+        if let Some(variant) = self.sub_table_variant(access.r#type.as_ref(), word) {
+            return Some(self.global(&variant, word, range, access.r#type.clone()));
+        }
+        let declaration = self.field_declaration(&module, &owner, word);
+        Some(SymbolAt {
+            name: word.to_owned(),
+            kind: SymbolAtKind::Field,
+            range: range.clone(),
+            symbol: None,
+            r#type: access.r#type.clone(),
+            declarations: declaration.into_iter().collect(),
+            effects: Vec::new(),
+            binding: None,
+            mode: None,
+        })
+    }
+
+    /// The variant a sub-table names, `Circle` in `shapes.Circle` of type
+    /// `Table<Shape.Circle>` (02 §07.02).
+    fn sub_table_variant(&self, ty: Option<&TypeExpr>, word: &str) -> Option<SymbolKey> {
+        let Some(TypeExpr::Named {
+            name, arguments, ..
+        }) = ty
+        else {
+            return None;
+        };
+        if name != "Table" {
+            return None;
+        }
+        let Some(TypeArgument::Type(TypeExpr::Named {
+            module: row_module,
+            name: row,
+            ..
+        })) = arguments.first()
+        else {
+            return None;
+        };
+        self.checked
+            .resolved
+            .symbols
+            .iter()
+            .find(|symbol| {
+                symbol.key.kind == SymbolKind::Variant
+                    && symbol.key.name == *row
+                    && symbol.key.module.join(":") == *row_module
+                    && symbol.key.split_member().map(|(_, variant)| variant) == Some(word)
+            })
+            .map(|symbol| symbol.key.clone())
+    }
+
+    /// A compiler-known function of a builtin type, `fromLossy` in
+    /// `i64.fromLossy(n)`: no declaration, but the checker typed the path.
+    fn builtin_path(
+        &self,
+        start: usize,
+        end: usize,
+        word: &str,
+        range: &SourceRange,
+    ) -> Option<SymbolAt> {
+        let owner_end = start.checked_sub(1)?;
+        if self.text.as_bytes().get(owner_end) != Some(&b'.') {
+            return None;
+        }
+        let (owner_start, _) = word_at(self.text, owner_end)?;
+        let owner = &self.text[owner_start..owner_end];
+        let reference = self.checked.resolved.references.iter().find(|reference| {
+            reference.range.path == self.path
+                && reference.range.start_byte as usize == owner_start
+                && matches!(&reference.target, ReferenceTarget::Global(key) if key.module == ["builtin"])
+        })?;
+        let _ = reference;
+        // The checker types the call and its argument, not the callee:
+        // `Fn(argument) -> call`.
+        if self.text.as_bytes().get(end) != Some(&b'(') {
+            return None;
+        }
+        let expressions = &self.checked.model.expressions;
+        let call = expressions.iter().find(|expression| {
+            expression.range.path == self.path
+                && expression.range.start_byte as usize == owner_start
+                && expression.range.end_byte as usize > end
+        })?;
+        let inside =
+            end + 1 + (self.text.len() - end - 1 - self.text[end + 1..].trim_start().len());
+        let argument = expressions
+            .iter()
+            .filter(|expression| {
+                expression.range.path == self.path
+                    && expression.range.start_byte as usize == inside
+                    && expression.range.end_byte < call.range.end_byte
+            })
+            .max_by_key(|expression| expression.range.end_byte)
+            .and_then(|expression| expression.r#type.clone());
+        let ty = TypeExpr::Function {
+            parameters: argument.into_iter().collect(),
+            result: Box::new(call.r#type.clone()?),
+        };
+        Some(SymbolAt {
+            name: word.to_owned(),
+            kind: SymbolAtKind::Function,
+            range: range.clone(),
+            symbol: Some(SymbolRef {
+                module: "builtin".to_owned(),
+                name: format!("{owner}.{word}"),
+                kind: SemanticSymbolKind::Function,
+            }),
+            r#type: Some(ty),
+            declarations: Vec::new(),
+            effects: Vec::new(),
+            binding: None,
+            mode: None,
+        })
+    }
+
+    /// A name where it is declared: a function, type, method or variant,
+    /// a field of a record, or a local that is read somewhere.
+    fn declared_here(
+        &self,
+        start: usize,
+        end: usize,
+        word: &str,
+        range: &SourceRange,
+    ) -> Option<SymbolAt> {
+        let resolved = &self.checked.resolved;
+        if let Some(symbol) = resolved
+            .symbols
+            .iter()
+            .filter(|symbol| {
+                symbol.key.name.rsplit('.').next() == Some(word)
+                    && symbol
+                        .declaration
+                        .as_ref()
+                        .is_some_and(|declaration| self.first_in(declaration, word) == Some(start))
+            })
+            .min_by_key(|symbol| {
+                symbol.declaration.as_ref().map_or(u32::MAX, |declaration| {
+                    declaration.end_byte - declaration.start_byte
+                })
+            })
+        {
+            return Some(self.global(&symbol.key, word, range, None));
+        }
+        // A method's `.srd` signature: the resolver keeps the body's symbol.
+        if let Some(symbol) = resolved
+            .method_signatures
+            .iter()
+            .filter(|(_, signature)| self.first_in(signature, word) == Some(start))
+            .find_map(|(body, _)| {
+                resolved
+                    .symbols
+                    .iter()
+                    .find(|symbol| symbol.declaration.as_ref() == Some(body))
+            })
+        {
+            return Some(self.global(&symbol.key, word, range, None));
+        }
+        if let Some(field) = self.record_field_at(start, word) {
+            return Some(SymbolAt {
+                name: word.to_owned(),
+                kind: SymbolAtKind::Field,
+                range: range.clone(),
+                symbol: None,
+                r#type: None,
+                declarations: vec![field],
+                effects: Vec::new(),
+                binding: None,
+                mode: None,
+            });
+        }
+        let _ = end;
+        resolved
+            .references
+            .iter()
+            .find_map(|reference| match &reference.target {
+                ReferenceTarget::Local {
+                    name,
+                    declaration,
+                    node,
+                } if name == word && self.first_in(declaration, word) == Some(start) => {
+                    Some(SymbolAt {
+                        name: name.clone(),
+                        kind: SymbolAtKind::Local,
+                        range: range.clone(),
+                        symbol: None,
+                        r#type: self.local_type(node),
+                        declarations: vec![declaration.clone()],
+                        effects: Vec::new(),
+                        binding: None,
+                        mode: None,
+                    })
+                }
+                _ => None,
+            })
+    }
+
+    fn global(
+        &self,
+        key: &SymbolKey,
+        word: &str,
+        range: &SourceRange,
+        ty: Option<TypeExpr>,
+    ) -> SymbolAt {
+        let mut declarations = self
+            .checked
+            .resolved
+            .symbols
+            .iter()
+            .filter(|symbol| symbol.key == *key)
+            .filter_map(|symbol| symbol.declaration.clone())
+            .collect::<Vec<_>>();
+        // A method's `.srd` signature, which the resolver pairs with its body.
+        let signatures = self
+            .checked
+            .resolved
+            .method_signatures
+            .iter()
+            .filter(|(body, _)| declarations.contains(body))
+            .map(|(_, signature)| signature.clone())
+            .collect::<Vec<_>>();
+        declarations.extend(signatures);
+        declarations.sort_by_key(|declaration| !declaration.path.ends_with(".srd"));
+        declarations.dedup();
+        let kind = crate::semantic::symbol_kind(key.kind);
+        let symbol = SymbolRef {
+            module: key.module.join(":"),
+            name: key.name.clone(),
+            kind,
+        };
+        let effects = self
+            .checked
+            .model
+            .symbols
+            .iter()
+            .find(|info| info.symbol == symbol)
+            .map(|info| info.effects.names.clone())
+            .unwrap_or_default();
+        SymbolAt {
+            name: word.to_owned(),
+            kind: match kind {
+                SemanticSymbolKind::Type => SymbolAtKind::Type,
+                SemanticSymbolKind::Function => SymbolAtKind::Function,
+                SemanticSymbolKind::Value => SymbolAtKind::Value,
+                SemanticSymbolKind::Method => SymbolAtKind::Method,
+                SemanticSymbolKind::Variant => SymbolAtKind::Variant,
+                SemanticSymbolKind::Trait => SymbolAtKind::Trait,
+            },
+            range: range.clone(),
+            symbol: Some(symbol),
+            r#type: if matches!(kind, SemanticSymbolKind::Type | SemanticSymbolKind::Trait) {
+                None
+            } else {
+                ty
+            },
+            declarations,
+            effects,
+            binding: None,
+            mode: None,
+        }
+    }
+
+    /// The field `name` of the record type `owner` in `module`, where its
+    /// schema declares it.
+    fn field_declaration(&self, module: &str, owner: &str, name: &str) -> Option<SourceRange> {
+        self.checked
+            .resolved
+            .modules
+            .iter()
+            .filter(|candidate| candidate.module_path.join(":") == module)
+            .find_map(|candidate| {
+                candidate
+                    .ast
+                    .declarations
+                    .iter()
+                    .find_map(|declaration| match &declaration.kind {
+                        crate::ast::DeclarationKind::Type(ty) if ty.name == owner => {
+                            match &ty.definition {
+                                crate::ast::TypeDefinition::Record(fields) => fields
+                                    .iter()
+                                    .find(|field| field.name == name)
+                                    .map(|field| candidate.source.range(field.span)),
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    })
+            })
+    }
+
+    /// A record field declared at `start` in this file.
+    fn record_field_at(&self, start: usize, word: &str) -> Option<SourceRange> {
+        let module = self
+            .checked
+            .resolved
+            .modules
+            .iter()
+            .find(|module| module.source_path == self.path)?;
+        module
+            .ast
+            .declarations
+            .iter()
+            .find_map(|declaration| match &declaration.kind {
+                crate::ast::DeclarationKind::Type(ty) => match &ty.definition {
+                    crate::ast::TypeDefinition::Record(fields) => fields.iter().find_map(|field| {
+                        let range = module.source.range(field.span);
+                        (field.name == word && range.start_byte as usize == start).then_some(range)
+                    }),
+                    _ => None,
+                },
+                _ => None,
+            })
+    }
+
+    fn types(&self) -> &TypeCheckOutput {
+        &self.checked.analysis.types
+    }
+
+    /// A local's binding and a parameter's mode, found by its declaration.
+    fn with_binding(&self, mut target: SymbolAt, reported: bool) -> SymbolAt {
+        if !reported || target.kind != SymbolAtKind::Local {
+            return target;
+        }
+        let Some(declaration) = target.declarations.first() else {
+            return target;
+        };
+        let node = self
+            .checked
+            .resolved
+            .references
+            .iter()
+            .find_map(|reference| match &reference.target {
+                ReferenceTarget::Local {
+                    declaration: declared,
+                    node,
+                    ..
+                } if declared == declaration => Some(*node),
+                _ => None,
+            });
+        let Some(node) = node else {
+            return target;
+        };
+        let types = self.types();
+        if let Some(mode) = types.parameter_modes.get(&node) {
+            target.binding = Some(LocalBinding::Parameter);
+            target.mode = Some((*mode).into());
+        } else if types.elaborations.get(&node) == Some(&crate::typecheck::Elaboration::ViewBinding)
+        {
+            target.binding = Some(LocalBinding::View);
+        } else {
+            target.binding = Some(LocalBinding::Value);
+        }
+        target
+    }
+
+    fn local_type(&self, node: &crate::resolver::NodeKey) -> Option<TypeExpr> {
+        let ty = self.types().local_types.get(node)?;
+        crate::semantic::type_expr(self.types(), ty)
+    }
+
+    fn expression_type(&self, range: &SourceRange) -> Option<TypeExpr> {
+        self.checked
+            .model
+            .expressions
+            .iter()
+            .find(|expression| expression.range == *range)
+            .and_then(|expression| expression.r#type.clone())
+    }
+
+    /// Whether `range`, in this file, holds the word `start..end`.
+    fn holds(&self, range: &SourceRange, start: usize, end: usize) -> bool {
+        range.path == self.path
+            && range.start_byte as usize <= start
+            && end <= range.end_byte as usize
+    }
+
+    /// Where `word` first stands as a whole word inside `range`, in this file.
+    pub(super) fn first_in(&self, range: &SourceRange, word: &str) -> Option<usize> {
+        if range.path != self.path {
+            return None;
+        }
+        let (from, to) = (
+            range.start_byte as usize,
+            (range.end_byte as usize).min(self.text.len()),
+        );
+        let inside = self.text.get(from..to)?;
+        inside
+            .match_indices(word)
+            .map(|(at, _)| from + at)
+            .find(|&at| word_at(self.text, at) == Some((at, at + word.len())))
+    }
+}
+
+/// The identifier around `offset`, or ending at it.
+pub(super) fn word_at(text: &str, offset: usize) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    if offset > bytes.len() {
+        return None;
+    }
+    let is_word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    let mut start = offset;
+    while start > 0 && is_word(bytes[start - 1]) {
+        start -= 1;
+    }
+    let mut end = offset;
+    while end < bytes.len() && is_word(bytes[end]) {
+        end += 1;
+    }
+    let first = *bytes.get(start)?;
+    (start < end && !first.is_ascii_digit()).then_some((start, end))
+}
+
+/// The module and name of a named type, through any references.
+pub(super) fn named(ty: TypeExpr) -> Option<(String, String)> {
+    match ty {
+        TypeExpr::Named { module, name, .. } => Some((module, name)),
+        TypeExpr::Primitive { name } => Some(("builtin".to_owned(), name)),
+        TypeExpr::Reference { target, .. } => named(*target),
+        _ => None,
+    }
+}

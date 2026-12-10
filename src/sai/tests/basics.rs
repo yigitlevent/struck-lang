@@ -1,0 +1,708 @@
+use super::*;
+
+#[test]
+fn accepts_code_check_pages_fact_arrays_within_the_output_budget() {
+    let project = temp_project(MOVE_AND_EXTERN_TYPES, MOVE_AND_EXTERN_SOURCE);
+    let sai = sai(&project);
+    // A one-item budget serves only the highest-priority array
+    // (`diagnostics`) and defers the rest behind a continuation.
+    let first = call(
+        &sai,
+        "code.check",
+        json!({
+            "project_root": project.0.to_string_lossy(),
+            "output_budget": { "max_items": 1 }
+        }),
+    );
+    assert_eq!(first["diagnostics"].as_array().unwrap().len(), 1);
+    assert!(first["safety_facts"].as_array().unwrap().is_empty());
+    assert!(first["extern_items"].as_array().unwrap().is_empty());
+    assert!(first["checked_files"].as_array().unwrap().is_empty());
+    assert_eq!(first["meta"]["truncated"], true);
+    assert!(first["meta"]["continuation"].as_str().is_some());
+
+    // Following the continuation keeps returning the deferred facts.
+    let token = first["meta"]["continuation"].as_str().unwrap();
+    let second = call(
+        &sai,
+        "code.check",
+        json!({
+            "project_root": project.0.to_string_lossy(),
+            "output_budget": { "max_items": 1 },
+            "continuation": token
+        }),
+    );
+    assert_eq!(second["meta"]["truncated"], true);
+    assert!(second["diagnostics"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn accepts_code_check_stays_decodable_for_phase_one_clients() {
+    let project = temp_project(DEFAULT_TYPES, DEFAULT_SOURCE);
+    let sai = sai(&project);
+    // An older client can negotiate 1.0.0 and still get a well-formed result;
+    // the new fact fields are additive and ignored by older clients.
+    let init = call(
+        &sai,
+        "sai.initialize",
+        json!({ "supported_schema_versions": ["1.0.0"] }),
+    );
+    assert_eq!(init["schema_version"], "1.0.0");
+
+    let result = call(
+        &sai,
+        "code.check",
+        json!({ "project_root": project.0.to_string_lossy() }),
+    );
+    assert!(result.get("safety_facts").is_some());
+    assert!(result.get("extern_items").is_some());
+    // The typed decoder still round-trips the additive response back into
+    // the `CodeCheckResult` contract.
+    let typed: CodeCheckResult =
+        serde_json::from_value(result.clone()).expect("code.check response round-trips");
+    assert_eq!(
+        typed.safety_facts.len(),
+        result["safety_facts"].as_array().unwrap().len()
+    );
+    assert_eq!(
+        typed.extern_items.len(),
+        result["extern_items"].as_array().unwrap().len()
+    );
+    // A 1.2.0-shaped payload lacking the new fields still decodes (they
+    // default), preserving backward compatibility for older clients.
+    let mut legacy = result.clone();
+    legacy.as_object_mut().unwrap().remove("safety_facts");
+    legacy.as_object_mut().unwrap().remove("extern_items");
+    let legacy: CodeCheckResult =
+        serde_json::from_value(legacy).expect("legacy 1.2.0 response decodes");
+    assert!(legacy.safety_facts.is_empty());
+    assert!(legacy.extern_items.is_empty());
+    // And an unknown field is rejected, not silently ignored.
+    let mut poisoned = result;
+    poisoned
+        .as_object_mut()
+        .unwrap()
+        .insert("unexpected".to_owned(), Value::Null);
+    assert!(serde_json::from_value::<CodeCheckResult>(poisoned).is_err());
+}
+
+#[test]
+fn accepts_non_pub_field_access_in_mirrored_module() {
+    // Verify that mirror module access to non-public (no `pub`) fields does NOT produce R0004.
+    // The ownership checker allows non-public field access from the module that has
+    // the matching mirrored .srd/.sr pair.
+    let project = temp_project(
+        "\
+        type Bin = { value: i32; }",
+        "let main(x: i32) {\
+            let b: Bin = { value: x };\
+            let _ = b.value;\
+        }",
+    );
+    let sai = sai(&project);
+    let params = json!({ "project_root": project.0.to_string_lossy() });
+    let result = call(&sai, "code.check", params);
+    // Mirror module should NOT get R0004 for non-public field access
+    assert!(
+        !result["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "R0004"),
+        "mirror module should NOT get R0004 for non-public field access; \
+         got diagnostics: {:?}",
+        result["diagnostics"]
+    );
+}
+
+#[test]
+fn accepts_inspecting_the_capture_facts_of_each_lambda_in_a_function() {
+    let project = temp_project(
+        "",
+        "let main(): i32 {\
+            let offset = 3;\
+            let mut total: i64 = 0;\
+            let add = (x: i32) => { total = total + 1; return x + offset; };\
+            let one = () => { return 1; };\
+            return add(1) + one();\
+         }",
+    );
+    let sai = sai(&project);
+    let inspected = call(
+        &sai,
+        "symbol.inspect",
+        json!({
+            "symbol": { "module": "main", "name": "main", "kind": "function" }
+        }),
+    );
+    let closures = inspected["closures"].as_array().expect("closures");
+    assert_eq!(closures.len(), 2, "{inspected}");
+    let add = &closures[0];
+    let captures = add["captures"].as_array().expect("captures");
+    let kinds: Vec<(&str, &str, u64)> = captures
+        .iter()
+        .map(|capture| {
+            (
+                capture["name"].as_str().unwrap(),
+                capture["kind"].as_str().unwrap(),
+                capture["estimated_size"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        [("total", "borrow_mutable", 8), ("offset", "copy", 4)],
+        "{inspected}"
+    );
+    assert_eq!(add["estimated_size"], 12, "{inspected}");
+    // The exact environment: a pointer at 0,
+    // the `i32` at 8, and 4 bytes of trailing padding.
+    assert_eq!(add["environment"]["size"], 16, "{inspected}");
+    assert_eq!(add["environment"]["alignment"], 8, "{inspected}");
+    assert_eq!(add["environment"]["padding"], 4, "{inspected}");
+    assert_eq!(
+        add["environment"]["fields"][1]["name"], "offset",
+        "{inspected}"
+    );
+    assert_eq!(add["environment"]["fields"][1]["offset"], 8, "{inspected}");
+    assert_eq!(closures[1]["environment"]["size"], 0, "{inspected}");
+    let copy_sites = add["copy_sites"].as_array().expect("copy sites");
+    assert_eq!(copy_sites.len(), 1, "{inspected}");
+    assert_eq!(copy_sites[0], captures[1]["range"], "{inspected}");
+    assert_eq!(closures[1]["captures"], json!([]), "{inspected}");
+    assert_eq!(closures[1]["estimated_size"], 0, "{inspected}");
+}
+
+#[test]
+fn accepts_inspecting_no_closures_for_a_function_without_lambdas() {
+    let project = temp_project("", "let main(): i32 { return 1; }");
+    let sai = sai(&project);
+    let inspected = call(
+        &sai,
+        "symbol.inspect",
+        json!({
+            "symbol": { "module": "main", "name": "main", "kind": "function" }
+        }),
+    );
+    assert!(inspected.get("closures").is_none(), "{inspected}");
+}
+
+const PUTS: &str = "extern \"C\" { @effects(io) import let puts(n: i32): i32; }";
+
+// `code.fix` writes every proven repair to disk and
+// reports what it fixed, what is left and the new snapshot.
+#[test]
+fn accepts_fixing_a_missing_effects_on_disk() {
+    let source = format!(
+        "{PUTS}\
+         @effects(io, unsafe) let log(n: i32) {{ unsafe {{ puts(n); }} }}\
+         let shout(n: i32) {{ log(n); }}"
+    );
+    let project = TempProject::with_source("sai", &source);
+    let sai = sai(&project);
+    let fixed = call(&sai, "code.fix", json!({}));
+    let on_disk = fs::read_to_string(project.path().join("src/main.sr")).unwrap();
+    assert!(
+        on_disk.contains("@effects(io, unsafe) let shout"),
+        "{on_disk}"
+    );
+    assert_eq!(fixed["edits"].as_array().unwrap().len(), 1, "{fixed}");
+    let codes = fixed["fixed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|diagnostic| diagnostic["code"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(codes, ["O0014"], "{fixed}");
+    assert_eq!(fixed["diagnostics"], json!([]), "{fixed}");
+    let snapshot = fixed["snapshot"].as_str().unwrap().to_owned();
+    assert!(!snapshot.is_empty(), "{fixed}");
+    assert_eq!(fixed["meta"]["truncated"], false);
+
+    // Nothing is left to fix, so a second call changes nothing.
+    let again = call(&sai, "code.fix", json!({}));
+    assert_eq!(again["edits"], json!([]), "{again}");
+    assert_eq!(again["snapshot"], json!(snapshot), "{again}");
+
+    // The snapshot follows the sources.
+    project.write("src/other.sr", "let one(): i32 { return 1; }");
+    let changed = call(&sai, "code.fix", json!({}));
+    assert_ne!(changed["snapshot"], json!(snapshot), "{changed}");
+}
+
+#[test]
+fn accepts_code_fix_leaves_a_diagnostic_without_a_proven_repair() {
+    let source = "let f(): i32 { return true; }";
+    let project = TempProject::with_source("sai", source);
+    let sai = sai(&project);
+    let fixed = call(&sai, "code.fix", json!({}));
+    assert_eq!(fixed["edits"], json!([]), "{fixed}");
+    assert_eq!(fixed["fixed"], json!([]), "{fixed}");
+    assert_eq!(fixed["diagnostics"].as_array().unwrap().len(), 1, "{fixed}");
+    let on_disk = fs::read_to_string(project.path().join("src/main.sr")).unwrap();
+    assert_eq!(on_disk, source);
+    assert!(matches!(
+        sai.dispatch("code.fix", json!({ "sources": [] })),
+        Err(SaiCallError::InvalidParams(_))
+    ));
+}
+
+// Each lambda has its effects.
+#[test]
+fn accepts_inspecting_the_effects_of_each_lambda() {
+    let project = temp_project(
+        "",
+        "@effects(alloc) let main(): i32 {\
+            let boxed = () => { let b = Box.new(1); return 1; };\
+            let pure = (x: i32) => { return x + 1; };\
+            return boxed() + pure(1);\
+         }",
+    );
+    let sai = sai(&project);
+    let inspected = call(
+        &sai,
+        "symbol.inspect",
+        json!({ "symbol": { "module": "main", "name": "main", "kind": "function" } }),
+    );
+    let closures = inspected["closures"].as_array().expect("closures");
+    assert_eq!(
+        closures[0]["effects"],
+        json!({ "status": "known", "names": ["alloc"] }),
+        "{inspected}"
+    );
+    assert_eq!(
+        closures[1]["effects"],
+        json!({ "status": "known", "names": [] }),
+        "{inspected}"
+    );
+}
+
+#[test]
+fn accepts_reporting_only_the_diagnostics_that_changed_since_a_snapshot() {
+    let project = temp_project(
+        "",
+        "let a(): i32 { return true; } let b(): i32 { return 1; }",
+    );
+    let sai = sai(&project);
+    initialize_at(&sai, "1.5.0");
+    let before = call(&sai, "code.check", json!({}));
+    assert_eq!(
+        before["diagnostics"].as_array().unwrap().len(),
+        1,
+        "{before}"
+    );
+    assert!(before.get("fixed").is_none(), "{before}");
+    let snapshot = before["meta"]["snapshot"].clone();
+    project.write(
+        "src/main.sr",
+        "let a(): i32 { return 1; } let b(): i32 { return \"x\"; }",
+    );
+    let after = call(&sai, "code.check", json!({ "since_snapshot": snapshot }));
+    let message = |list: &Value| {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .map(|diagnostic| diagnostic["message"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let new = message(&after["diagnostics"]);
+    let fixed = message(&after["fixed"]);
+    assert!(new.len() == 1 && new[0].contains("str"), "{after}");
+    assert!(fixed.len() == 1 && fixed[0].contains("bool"), "{after}");
+    // A snapshot the server doesn't remember gives every diagnostic as new.
+    let unknown = call(&sai, "code.check", json!({ "since_snapshot": "unknown" }));
+    assert_eq!(unknown["diagnostics"], after["diagnostics"], "{unknown}");
+    assert_eq!(unknown["fixed"], json!([]), "{unknown}");
+}
+
+// Each allocation site in a declaration is a fact: which
+// allocator it uses and whether it gives the value back on failure.
+#[test]
+fn accepts_inspecting_each_allocation_site() {
+    let project = temp_project(
+        "type Bin = { value: i32; }",
+        "@effects(alloc) let build(): i32 {\
+            let arena = Arena.new();\
+            let a = Box.new(Bin { value: 1; });\
+            let b = Box.newIn(2, arena);\
+            let c = Box.tryNew(3);\
+            let d = Box.tryNewIn(4, arena);\
+            return a.value + b;\
+         }\
+         let plain(): i32 { return 1; }",
+    );
+    let sai = sai(&project);
+    let inspected = call(
+        &sai,
+        "symbol.inspect",
+        json!({ "symbol": { "module": "main", "name": "build", "kind": "function" } }),
+    );
+    let sites = inspected["allocations"].as_array().expect("allocations");
+    let found: Vec<(&str, bool)> = sites
+        .iter()
+        .map(|site| {
+            (
+                site["allocator"].as_str().unwrap(),
+                site["fallible"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("global", false),
+            ("arena", false),
+            ("global", true),
+            ("arena", true)
+        ],
+        "{inspected}"
+    );
+    let source = read(&project, "src/main.sr");
+    let first = &sites[1]["range"];
+    let text = &source[first["start_byte"].as_u64().unwrap() as usize
+        ..first["end_byte"].as_u64().unwrap() as usize];
+    assert_eq!(text, "Box.newIn", "{inspected}");
+    let plain = call(
+        &sai,
+        "symbol.inspect",
+        json!({ "symbol": { "module": "main", "name": "plain", "kind": "function" } }),
+    );
+    assert!(plain.get("allocations").is_none(), "{plain}");
+}
+
+// Each transformation chain in a declaration is a fact:
+// its steps, what ends it, and whether it fuses, with the reason if not.
+#[test]
+fn accepts_inspecting_each_pipeline_and_whether_it_fuses() {
+    let project = temp_project(
+        "",
+        "let double(x: i32): i32 { return x * 2; }\
+         @effects(alloc) let totals(move v: Vec<i32>, move w: Vec<i32>): i32 {\
+            let fused = v |> Vec.map(double) |> Vec.sum();\
+            let kept: Vec<i32> = Vec.map(move w, double);\
+            return fused + Vec.sum(move kept);\
+         }\
+         let plain(): i32 { return 1; }",
+    );
+    let sai = sai(&project);
+    let inspected = call(
+        &sai,
+        "symbol.inspect",
+        json!({ "symbol": { "module": "main", "name": "totals", "kind": "function" } }),
+    );
+    let pipelines = inspected["pipelines"].as_array().expect("pipelines");
+    let found: Vec<(Vec<&str>, &str, bool)> = pipelines
+        .iter()
+        .map(|pipeline| {
+            (
+                pipeline["steps"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|step| step.as_str().unwrap())
+                    .collect(),
+                pipeline["consumer"].as_str().unwrap(),
+                pipeline["fused"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            (vec!["Vec.map"], "Vec.sum", true),
+            (vec!["Vec.map"], "Vec.sum", false)
+        ],
+        "{inspected}"
+    );
+    assert!(pipelines[0]["reason"].is_null(), "{inspected}");
+    assert!(
+        pipelines[1]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("`kept`")),
+        "{inspected}"
+    );
+    let source = read(&project, "src/main.sr");
+    let range = &pipelines[0]["range"];
+    let text = &source[range["start_byte"].as_u64().unwrap() as usize
+        ..range["end_byte"].as_u64().unwrap() as usize];
+    assert_eq!(text, "v |> Vec.map(double) |> Vec.sum()", "{inspected}");
+    let plain = call(
+        &sai,
+        "symbol.inspect",
+        json!({ "symbol": { "module": "main", "name": "plain", "kind": "function" } }),
+    );
+    assert!(plain.get("pipelines").is_none(), "{plain}");
+}
+
+// A table declaration's options and its flattened fields.
+#[test]
+fn accepts_inspecting_a_table_declaration_with_its_handles_and_flattened_fields() {
+    let project = temp_project(
+        "type Vec2 = { x: f32; y: f32; }\
+         @handles table Player { @flatten position: Vec2; health: f32; }",
+        "",
+    );
+    let sai = sai(&project);
+    let player = call(
+        &sai,
+        "type.inspect",
+        json!({ "type": { "module": "main", "name": "Player" } }),
+    );
+    assert_eq!(player["kind"], "record", "{player}");
+    assert_eq!(player["table"], json!({ "handles": true }), "{player}");
+    assert_eq!(player["fields"][1]["name"], "position", "{player}");
+    assert_eq!(player["fields"][1]["flatten"], true, "{player}");
+    assert!(player["fields"][0].get("flatten").is_none(), "{player}");
+    let vec2 = call(
+        &sai,
+        "type.inspect",
+        json!({ "type": { "module": "main", "name": "Vec2" } }),
+    );
+    assert!(
+        vec2.get("table").is_none(),
+        "a `type` record has no table: {vec2}"
+    );
+}
+
+#[test]
+fn accepts_laying_out_unions_with_tags_niches_and_codes() {
+    let project = temp_project(
+        "type Shape = | Dot | Circle { radius: f32; } | Rect { w: f64; h: f64; }\
+         @repr(u16) type Status = | Ok = 200 | Created | NotFound = 404;\
+         @handles table Player { health: f32; }",
+        "let x: i32 = 0;",
+    );
+    let sai = sai(&project);
+    let shape = layout_of(&sai, "Shape");
+    assert_eq!(shape["size"], 24, "u8 tag, 16-byte payload at 8: {shape}");
+    assert_eq!(
+        shape["union"],
+        json!({ "tag_size": 1, "payload_size": 16, "payload_offset": 8, "niche": false })
+    );
+    for (name, size) in [
+        ("Option<View<i32>>", 8),
+        ("Option<Box<i32>>", 8),
+        ("Option<Handle<Player>>", 8),
+        ("Option<str>", 16),
+    ] {
+        let option = layout_of(&sai, name);
+        assert_eq!(option["size"], size, "{name}: {option}");
+        assert_eq!(option["union"]["niche"], true, "{name}: {option}");
+        assert_eq!(option["union"]["tag_size"], 0, "{name}: {option}");
+    }
+    let plain = layout_of(&sai, "Option<i32>");
+    assert_eq!(plain["size"], 8, "{plain}");
+    assert_eq!(plain["union"]["niche"], false, "{plain}");
+    let status = layout_of(&sai, "Status");
+    assert_eq!(status["size"], 2, "{status}");
+    assert_eq!(status["union"]["tag_size"], 2, "{status}");
+    let result = layout_of(&sai, "Result<u8, i64>");
+    assert_eq!(result["size"], 16, "{result}");
+}
+
+#[test]
+fn accepts_reporting_table_columns_with_their_padding() {
+    let project = temp_project(
+        "type Vec2 = { x: f32; y: f32; }\
+         type Tagged = { tag: u8; value: f64; }\
+         table Particle { @flatten position: Vec2; mass: f32; info: Tagged; }\
+         @handles table Player { health: f32; }",
+        "let x: i32 = 0;",
+    );
+    let sai = sai(&project);
+    let table = layout_of(&sai, "Table<Particle>");
+    assert_eq!(table["size"], 24, "{table}");
+    assert_eq!(table["table"]["storage"], "soa");
+    assert_eq!(table["table"]["handles"], false);
+    let columns: Vec<_> = table["table"]["columns"]
+        .as_array()
+        .expect("columns")
+        .iter()
+        .map(|column| {
+            (
+                column["name"].as_str().unwrap().to_owned(),
+                column["size"].as_u64().unwrap(),
+                column["padding"].as_u64().unwrap(),
+                column["flattened"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        columns,
+        [
+            ("position.x".to_owned(), 4, 0, true),
+            ("position.y".to_owned(), 4, 0, true),
+            ("mass".to_owned(), 4, 0, false),
+            ("info".to_owned(), 16, 7, false),
+        ]
+    );
+    let handles = layout_of(&sai, "Table<Player>");
+    assert_eq!(handles["size"], 48, "{handles}");
+    assert_eq!(handles["table"]["handles"], true);
+}
+
+// A table of a union keeps one sub-table per variant (02 §07.01): a header
+// each, and each variant's payload in its own columns.
+#[test]
+fn accepts_the_layout_of_a_table_of_a_union() {
+    let project = temp_project(
+        "type Vec2 = { x: f32; y: f32; }\
+         type schema Square = { side: f64; }\
+         table Shape | Circle { @flatten centre: Vec2; radius: f32; } | Square | Dot;",
+        "let x: i32 = 0;",
+    );
+    let sai = sai(&project);
+    let table = layout_of(&sai, "Table<Shape>");
+    assert_eq!(table["size"], 72, "{table}");
+    assert_eq!(table["table"]["storage"], "soa-per-variant", "{table}");
+    let variants: Vec<(String, Vec<String>)> = table["table"]["variants"]
+        .as_array()
+        .expect("variants")
+        .iter()
+        .map(|variant| {
+            (
+                variant["name"].as_str().unwrap().to_owned(),
+                variant["columns"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|column| column["name"].as_str().unwrap().to_owned())
+                    .collect(),
+            )
+        })
+        .collect();
+    let names = |columns: &[&str]| columns.iter().map(|c| (*c).to_owned()).collect::<Vec<_>>();
+    assert_eq!(
+        variants,
+        [
+            (
+                "Circle".to_owned(),
+                names(&["centre.x", "centre.y", "radius"])
+            ),
+            ("Square".to_owned(), names(&["side"])),
+            ("Dot".to_owned(), Vec::new()),
+        ],
+        "{table}"
+    );
+}
+
+// `type.inspect` gives each variant's code,
+// written or implied.
+#[test]
+fn accepts_inspecting_written_and_implied_variant_codes() {
+    let project = temp_project(
+        "@repr(u16) type Status = | Ok = 200 | Created | NotFound = 404 | 500;",
+        "let x: i32 = 0;",
+    );
+    let sai = sai(&project);
+    let status = call(
+        &sai,
+        "type.inspect",
+        json!({ "type": { "module": "main", "name": "Status" } }),
+    );
+    let codes: Vec<(&str, &str)> = status["variants"]
+        .as_array()
+        .expect("variants")
+        .iter()
+        .map(|variant| {
+            (
+                variant["name"].as_str().unwrap(),
+                variant["code"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        codes,
+        [
+            ("500", "500"),
+            ("Created", "201"),
+            ("NotFound", "404"),
+            ("Ok", "200")
+        ],
+        "{status}"
+    );
+}
+
+// `symbol.inspect` gives each O0004 between two index
+// projections its disjointness proof (1.7.0); the O0004 stays. A 1.6.0
+// client doesn't get the field.
+#[test]
+fn accepts_inspecting_the_index_disjointness_proof_of_each_conflict() {
+    let project = temp_project(
+        "",
+        "let use2<A, B>(move a: A, move b: B): unit { }\
+         let shift(mut v: Vec<i32>, i: usize, j: usize) {\
+           let a: ViewMut<i32> = v[i]; let b: View<i32> = v[i + 1]; use2(a, b);\
+           let c: ViewMut<i32> = v[i]; let d: View<i32> = v[j]; use2(c, d);\
+         }",
+    );
+    let sai = sai(&project);
+    let symbol = json!({ "symbol": { "module": "main", "name": "shift", "kind": "function" } });
+    let inspected = call(&sai, "symbol.inspect", symbol.clone());
+    let facts = inspected["index_disjointness"].as_array().expect("facts");
+    assert_eq!(facts.len(), 2, "{inspected}");
+    assert_eq!(facts[0]["proof"], "proven", "{inspected}");
+    assert_eq!(facts[0]["pattern"], "constant_offset", "{inspected}");
+    assert_eq!(facts[1]["proof"], "unknown", "{inspected}");
+    assert!(facts[1].get("pattern").is_none(), "{inspected}");
+    for fact in facts {
+        assert!(fact["range"]["start_byte"].is_u64() && fact["other"]["start_byte"].is_u64());
+        assert!(fact["evidence"].is_string());
+    }
+    let checked = call(&sai, "code.check", json!({}));
+    let codes: Vec<&str> = checked["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|diagnostic| diagnostic["code"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        codes,
+        ["O0004", "O0004"],
+        "a proof is a fact, not an acceptance"
+    );
+
+    call(
+        &sai,
+        "sai.initialize",
+        json!({ "supported_schema_versions": ["1.6.0"] }),
+    );
+    let older = call(&sai, "symbol.inspect", symbol);
+    assert!(older.get("index_disjointness").is_none(), "{older}");
+}
+
+// `type.inspect` names a table of a union's storage (02 §07.01): one
+// sub-table per variant.
+#[test]
+fn accepts_the_type_of_a_table_of_a_union() {
+    let project = temp_project(
+        "table Shape | Circle { radius: f32; } | Dot;",
+        "let x: i32 = 0;",
+    );
+    let sai = sai(&project);
+    let shape = call(
+        &sai,
+        "type.inspect",
+        json!({ "type": { "module": "main", "name": "Shape" } }),
+    );
+    assert_eq!(shape["kind"], "union", "{shape}");
+    assert_eq!(
+        shape["table"],
+        json!({ "handles": false, "storage": "soa-per-variant" }),
+        "{shape}"
+    );
+}
+
+// Before 1.11.0, `layout.inspect` gives a table of a union no `table`.
+#[test]
+fn accepts_no_table_facts_for_a_table_of_a_union_before_1_11_0() {
+    let project = temp_project(
+        "table Shape | Circle { radius: f32; } | Dot;",
+        "let x: i32 = 0;",
+    );
+    let sai = sai(&project);
+    initialize_at(&sai, "1.10.0");
+    let table = layout_of(&sai, "Table<Shape>");
+    assert!(table.get("table").is_none(), "{table}");
+    assert_eq!(table["size"], 48, "{table}");
+}

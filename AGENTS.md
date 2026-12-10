@@ -1,0 +1,77 @@
+# Struck Lang — Agent Guide
+
+## Commands
+
+- All tests: `cargo test --all-targets` (must pass after every plan step)
+- Lib only: `cargo test --lib` · Conformance: `cargo test --test conformance`
+- Format: `cargo fmt -- --check` · Warnings: `cargo check --all-targets`
+- Check time of each pass: `cargo test --release --lib prints_check_time -- --ignored --nocapture` (04 §11.01 "Check time" has the numbers to compare with). Run it after a change to a pass.
+- Re-pin the lowering goldens (`tests/fixtures/ir/source/*.ir`): `scripts/bless.sh` (`conformance` or `all` for the conformance pins too). It lists the files that changed and re-runs the tests without bless; on a failure it prints each panic and the failing tests.
+- Re-pin conformance after an intended change: `STRUCK_BLESS=1 cargo test --test conformance` (diagnostics, facts, effects) and `STRUCK_BLESS=1 cargo test --lib accepts_conformance_fixtures_that_pin_a_run` (runs). Review every changed pin.
+
+## Status
+
+[docs/plan/roadmap.md](docs/plan/roadmap.md) lists the work still to do, in order, with dependencies and estimates.
+
+## Layout
+
+- `src/<stage>/`: one folder per stage. Order: lexer → parser → project → resolver → typecheck → ownership (cfg/build/flow) → effects (declared effects, fusion) → ffi/layout. `driver::analyze` runs them all. `sai/` + `jsonrpc/` serve the semantic model.
+- `docs/design/`: language reference, the source of truth. Code follows the docs. `00-intro.md` lists every page. One folder per document (`02-memory/`), one page per section (`06.03-allocation.md`), and a folder with numbered pages for a long section (`06.01-ownership-and-borrowing/06.01.02-moves.md`).
+- Docs site: `docs/introduction.md` is its entry page, `docs/SUMMARY.md` its table of contents (a test checks it lists every page of `docs/book/` and `docs/design/` except the `xx-` drafts), `docs/book.toml` its mdBook config. `.github/workflows/docs-site.yml` publishes it to GitHub Pages on a push to `main`. `docs/plan/` and the drafts are not on the site.
+- `docs/design/xx-roadmapped.md`: drafts that roadmap rows link, deleted section by section as rows are done. `docs/design/xx-not-roadmapped.md`: ideas, findings and post-1.0 extensions with no row. Neither is normative.
+- `docs/plan/roadmap.md`: the work still to do. `docs/plan/planNNN.md`: the plan of the row in progress, deleted when it is done.
+- `editors/`: editor support, one folder per editor (`vscode/`). [editors/plan.md](editors/plan.md) lists the steps.
+- `stl/types/core/<layer>.srd` + `stl/src/core/<layer>.sr`: the standard library's sources (02 §08.02), one file per layer (`core`, `alloc`, `collections`, `io`, `concurrent`), laid out as a Struck package with no manifest. `src/project/prelude.rs` joins them in that order into the two prelude texts, `<core>/prelude.srd` and `<core>/prelude.sr`, which are the one module `core`. Put a declaration in its layer's file. Every library name is ambient: no `import` names one. The manifest field that picks layers is `stl`. A change to these files moves the positions in `tests/fixtures/ir/source/*.ir`: re-pin them.
+- `src/project/known.rs`: the one table of what the compiler knows about prelude operations by name (allocates, destroys elements, chain role). Add an operation's facts there, never as a name list in a stage.
+- `tests/fixtures/conformance/<concern>/{valid,invalid}/` + `manifest.json`: add concern folders.
+- `src/ir/`: the typed IR (text form, parser, printer, verifier); `tests/fixtures/ir/*.ir` are its goldens, `tests/fixtures/ir/source/` holds lowering goldens (`.sr` → `.ir`, re-pin with `STRUCK_BLESS=1`).
+- `src/target/` (target table), `src/effect/` (`Effect` and `EffectSet`), `src/ir/layout.rs` (the bytes of IR values) and `src/runtime.rs` (the interface to the C runtime) depend on no stage. `tests/layering.rs` fails when two top-level modules depend on each other: put shared items in a module below both.
+- `src/lower/` → `src/llvm/` → `src/native/`: lowering to IR, LLVM text, `clang` build and run; `runtime/struck_rt.c` is the C runtime. `native::tests` compares native runs with the interpreter (needs `clang`).
+- `src/format/`: the formatter (06 §15.15): prints the lexer's tokens, the tree decides breaks, and the output is checked to parse to the same tree. `tests/fixtures/format/<name>/{input,expected}.{sr,srd}` are its goldens. Conformance fixtures are not formatted: their pins depend on their text.
+- `tests/fixtures/benchmarks/<workload>/`: the programs for 07's Struck-versus-Rust suite, each with a pinned checksum.
+
+## Rules
+
+- **Roadmap rows:** start a row only when its prerequisites are done. Before starting, write its plan as `docs/plan/planNNN.md`; within a step, do Do → Tests first → Docs → Acceptance. When the row is done, move what it decided into `docs/design/`, then delete the plan and the row.
+- **New syntax:** a plan for new surface syntax states first whether the parser can turn the form into syntax-tree forms that exist already.
+  - If it can: desugar in the parser, keep the written form's span on the new nodes, and add a conformance fixture that pins a diagnostic inside the form (the range must point at the text the user wrote).
+  - If it can't: the plan has one step for each stage the form reaches: typecheck, ownership, interpreter, lowering, LLVM, SAI.
+- **New inference rule:** the plan names the type-checker phase that decides the new form and, if it can't be decided where it is seen, the deferred list it joins (04 §11.01 "Type checker phases"). `infer_expression`, `infer_call` and `check_statement` are each a `match` that names one method per form: a new form gets its own method, never an inline arm.
+- **Open items:** nothing "Not done" or deferred may live only in a plan. Add it to the roadmap as a row, with its prerequisites, estimate and description, after the rows it needs.
+- **Test-first:** every new rule starts as a failing test.
+- **Diagnostics:** `Diagnostic::error(code, message, range)`; the catalog gives the rule, so a code has one rule. In a checker, `self.error(code, message, range)` pushes it. Codes are `XNNNN` (L lexer, P parse, R resolution, T type, O ownership, U unsafe, A ABI, B layout, F FFI, M manifest, V verification: a test that failed, W lint warning). Rules use dot form (`ownership.destructor_effect`). Every emitted code must be registered in `src/diagnostic/catalog.rs` (a test checks this). Tests assert pinned codes. No conformance golden may break unless the change intends it.
+- **Names as values:** an effect is an `effect::Effect`, never a string: compare `Effect::Panic`, and turn a set into names only in a message or the semantic model. Build a method's or variant's key with `SymbolKey::member` and split it with `split_member`, never with `format!` or `split`.
+- **Comments:** a comment, doc comment or message cites a design section (`04 §11.02`) or nothing. Never a plan, a plan's step or slice, or a phase: plans are deleted when their row is done. `tests/comments.rs` checks `src/` and `runtime/`.
+- **Design pages:** `tests/docs.rs` checks them.
+  - Names: a section is `NN.MM`, both parts two digits, in the file name and the title (`06.03-allocation.md`, `# §06.03 Allocation`); the file name is the title in lower case with hyphens. A page of a section folder adds a third number.
+  - Form: one sentence that says what the page is about, an example, the rules as a list or table, the diagnostics the rules give, then "See also". About 1,200 words at most; a longer section becomes a folder.
+  - A rule about code is shown by an example that `struck check` accepts, or rejects with the stated code.
+  - One home per concept: explain it on one page and link to that page from the others.
+  - No word about time (`today`, `yet`, `planned`, `already`): a page states the design, and what isn't built is a roadmap row. Only the SAI changelog says when.
+  - No link to a plan, the roadmap or an `xx-` draft.
+  - Code cites a section as `02 §06.01`, with a heading in quotes when it helps (`04 §11.01 "Check time"`). Renaming a heading the code cites breaks the test.
+- **Keywords:** add them only in `src/lexer/helpers.rs`. Project paths check them through `lexer::is_reserved_word`.
+- **SAI:** every feature exposes its model through SAI. A new entry point that checks outside source must run on `driver::on_large_stack`.
+- **Modules:** `types/*.srd` holds schemas, `src/*.sr` holds implementations.
+
+## Code style
+
+- Folder `mod.rs` is the entry point. Tests go in `tests.rs` (`#[cfg(test)] mod tests;`), or in a `tests/` folder with one file per concern, named like the conformance folders, when they pass 1,500 lines. Helpers go in `test_helpers.rs`.
+- Test names: `accepts_…` / `rejects_…`. Asserts: `assert!(cond, "why {got:?}")`.
+- Full-pipeline tests use `crate::test_support::TempProject` (`::new(name)` + `.write(path, text)`, `::with_source(name, src)` for `src/main.sr` alone, or `::with_files(name, types, src)` to add `types/main.srd`). Don't add another temp-project helper. For source in and diagnostics out, use `driver::test_helpers::check_source(types, source)` with `codes` or `has_code`, or `check_codes(types, source)` for the codes alone.
+
+## Docs to update with code
+
+| Change | Also update |
+| --- | --- |
+| Parser rule | `docs/design/06-syntax/` |
+| Type rule | `docs/design/01-foundation/` |
+| Ownership rule | `docs/design/02-memory/` |
+| FFI/layout rule | `docs/design/04-compiler/` |
+| Standard library abstraction | `docs/design/02-memory/` |
+| New, renamed or removed design page | `docs/design/00-intro.md`, the folder's `index.md` and `docs/SUMMARY.md` |
+| Keyword, literal or operator syntax | `editors/vscode/syntaxes/struck.tmLanguage.json` |
+
+## Fuzzing
+
+`src/sai/fuzz_tests.rs` (400 cases by default in `cargo test`). Long run: `scripts/fuzz.sh` (5000 cases, one release shard per core, about 2 minutes; `scripts/fuzz.sh 20000` for more, `SEED=<n>` for other cases). It prints each failing shard's seed and case. After a stack overflow, the input is in `struck-fuzz-last-case-<seed>.txt` in the system temp directory.

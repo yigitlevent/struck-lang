@@ -1,0 +1,122 @@
+// The lexer: a line → tokens, as a recursion over byte offsets. Struck
+// strings are UTF-8 without integer indexing, so the bytes are collected
+// once and read with `Vec.get`, which gives `None` past the end.
+
+import list(pushed);
+
+
+let SPACE: u8 = 32;
+let PERCENT: u8 = 37;
+let LEFT_PAREN: u8 = 40;
+let RIGHT_PAREN: u8 = 41;
+let STAR: u8 = 42;
+let PLUS: u8 = 43;
+let COMMA: u8 = 44;
+let MINUS: u8 = 45;
+let SLASH: u8 = 47;
+let ZERO: u8 = 48;
+let NINE: u8 = 57;
+let EQUALS: u8 = 61;
+let LOWER_A: u8 = 97;
+let LOWER_Z: u8 = 122;
+
+// The value of an ASCII digit, or `None`.
+let digitOf(b: u8): Option<u8> {
+  return b >= ZERO && b <= NINE ? Option.Some { value: b - ZERO } : Option.None;
+}
+
+let isLetter(b: u8): bool { return b >= LOWER_A && b <= LOWER_Z; }
+
+// The symbol of a one-byte operator or delimiter, or `None`.
+let symbolOf(b: u8): Option<Symbol> {
+  return
+    b == PLUS
+    ? Option.Some { value: Symbol.Plus }
+    : b == MINUS
+    ? Option.Some { value: Symbol.Minus }
+    : b == STAR
+    ? Option.Some { value: Symbol.Star }
+    : b == SLASH
+    ? Option.Some { value: Symbol.Slash }
+    : b == PERCENT
+    ? Option.Some { value: Symbol.Percent }
+    : b == LEFT_PAREN
+    ? Option.Some { value: Symbol.LeftParen }
+    : b == RIGHT_PAREN
+    ? Option.Some { value: Symbol.RightParen }
+    : b == COMMA
+    ? Option.Some { value: Symbol.Comma }
+    : b == EQUALS
+    ? Option.Some { value: Symbol.Equals }
+    : Option.None;
+}
+
+// `number * 10 + digit`, or an overflow error at `at`.
+let appendDigit(number: i64, digit: u8, at: usize): Result<i64, CalcError> {
+  let overflow: CalcError = CalcError.Overflow { at: at };
+
+  return
+    number.checkedMul(10)
+    |> Option.andThen($, (n: i64) => { return n.checkedAdd(i64.from(digit)); })
+    |> Option.okOr($, overflow);
+}
+
+// The number starting at `at`, and the offset just past it.
+let rec scanNumber(bytes: Vec<u8>, at: usize, number: i64): Result<(i64, usize), CalcError> {
+  return match (Vec.get(bytes, at) |> Option.andThen($, digitOf)) {
+    Option.Some { value } => { scanNumber(bytes, at + 1, try appendDigit(number, value, at)) }
+    Option.None           => { Result.Ok { value: (number, at) } }
+  };
+}
+
+// The offset just past the name starting at `at`.
+let rec scanName(bytes: Vec<u8>, at: usize): usize {
+  return match (Vec.get(bytes, at)) {
+    Option.Some { value } => { isLetter(value) ? scanName(bytes, at + 1) : at }
+    Option.None           => { at }
+  };
+}
+
+let tokenAt(kind: TokenKind, at: usize): Token { return Token { kind: kind; at: at }; }
+
+@effects(alloc)
+let rec lexFrom(bytes: Vec<u8>, at: usize, move tokens: Vec<Token>): Result<Vec<Token>, CalcError> {
+  return match (Vec.get(bytes, at)) {
+    Option.Some { value } => {
+      lexByte(bytes, at, value, move tokens)
+    }
+    Option.None => {
+      Result.Ok { value: tokens |> pushed($, tokenAt(TokenKind.Symbol { symbol: Symbol.End }, at)) }
+    }
+  };
+}
+
+@effects(alloc)
+let rec lexByte(bytes: Vec<u8>, at: usize, b: u8, move tokens: Vec<Token>): Result<Vec<Token>, CalcError> {
+  if (b == SPACE) {
+    return lexFrom(bytes, at + 1, move tokens);
+  }
+
+  if (isLetter(b)) {
+    let end = scanName(bytes, at);
+    return lexFrom(bytes, end, tokens |> pushed($, tokenAt(TokenKind.Name { len: end - at }, at)));
+  }
+
+  return match (digitOf(b)) {
+    Option.Some { value } => {
+      let (number, next) = try scanNumber(bytes, at, 0);
+      lexFrom(bytes, next, tokens |> pushed($, tokenAt(TokenKind.Number { value: number }, at)))
+    }
+    Option.None => {
+      let unknown: CalcError = CalcError.UnexpectedByte { at: at };
+      let symbol = try (symbolOf(b) |> Option.okOr($, unknown));
+      lexFrom(bytes, at + 1, tokens |> pushed($, tokenAt(TokenKind.Symbol { symbol: symbol }, at)))
+    }
+  };
+}
+
+@effects(alloc)
+export let lex(text: str): Result<Vec<Token>, CalcError> {
+  let bytes = String.bytes(text) |> Sequence.collect();
+  return lexFrom(bytes, 0, Vec.new());
+}

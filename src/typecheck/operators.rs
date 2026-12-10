@@ -1,0 +1,363 @@
+//! Operators on user types (01 §05.04).
+//!
+//! An operator on a user type, a type parameter or a `dyn` type is a static
+//! call of a prelude operator trait's method: `a + b` is `Add.add`, `a == b`
+//! is `Eq.eq`, `g[i]` is `Index.index`. Numbers, `bool`, `char` and `str`
+//! have the operators built in, and they satisfy the matching trait bounds
+//! without an impl.
+
+use super::bounds::Bound;
+use super::*;
+use crate::ast::BinaryOperator;
+use crate::project::PRELUDE_MODULE;
+use crate::resolver::SymbolKind;
+use crate::source::SourceRange;
+
+/// What one impl, built-in impl or bound gives an operator trait for a
+/// type: the trait's arguments (`Rhs`, `Idx`) and associated types.
+pub(crate) type OperatorView = (Vec<Type>, Vec<(String, Type)>);
+
+/// The prelude trait behind an arithmetic operator, and the operator.
+pub(crate) fn arithmetic_trait(operator: BinaryOperator) -> Option<(&'static str, &'static str)> {
+    Some(match operator {
+        BinaryOperator::Add => ("Add", "+"),
+        BinaryOperator::Subtract => ("Sub", "-"),
+        BinaryOperator::Multiply => ("Mul", "*"),
+        BinaryOperator::Divide => ("Div", "/"),
+        BinaryOperator::Remainder => ("Rem", "%"),
+        _ => return None,
+    })
+}
+
+/// The prelude trait behind a compound assignment, and the operator.
+pub(crate) fn assignment_trait(operator: BinaryOperator) -> Option<(&'static str, &'static str)> {
+    Some(match operator {
+        BinaryOperator::Add => ("AddAssign", "+="),
+        BinaryOperator::Subtract => ("SubAssign", "-="),
+        BinaryOperator::Multiply => ("MulAssign", "*="),
+        BinaryOperator::Divide => ("DivAssign", "/="),
+        BinaryOperator::Remainder => ("RemAssign", "%="),
+        _ => return None,
+    })
+}
+
+pub(crate) fn prelude_trait(name: &str) -> SymbolKey {
+    SymbolKey {
+        module: vec![PRELUDE_MODULE.to_owned()],
+        name: name.to_owned(),
+        kind: SymbolKind::Trait,
+    }
+}
+
+/// Whether an operator on `ty` goes through an operator trait rather than
+/// the built-in rules: a declared type, a type parameter or a `dyn` type.
+pub(crate) fn takes_operator_traits(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::Named(..) | Type::Parameter { .. } | Type::DynamicTrait { .. }
+    )
+}
+
+impl<'a> TypeChecker<'a> {
+    /// The operator trait `trait_key` as the toolchain implements it for a
+    /// builtin type: numbers have the arithmetic traits with `Output` the
+    /// same type, signed numbers `Neg`, `bool` `Not`, numbers `Ord`, and
+    /// `Eq` holds for numbers, `bool`, `char`, `str`, `()`, and references
+    /// and prelude types whose arguments have it. `Clone` holds for the
+    /// copy builtins.
+    pub(crate) fn builtin_implementation(
+        &self,
+        ty: &Type,
+        trait_key: &SymbolKey,
+    ) -> Option<OperatorView> {
+        if trait_key.module != [PRELUDE_MODULE] {
+            return None;
+        }
+        let output = |ty: &Type| vec![("Output".to_owned(), ty.clone())];
+        let numeric = is_numeric(ty);
+        match trait_key.name.as_str() {
+            "Add" | "Sub" | "Mul" | "Div" | "Rem" if numeric => {
+                Some((vec![ty.clone()], output(ty)))
+            }
+            "AddAssign" | "SubAssign" | "MulAssign" | "DivAssign" | "RemAssign" if numeric => {
+                Some((vec![ty.clone()], Vec::new()))
+            }
+            "Neg"
+                if matches!(
+                    ty,
+                    Type::Integer { signed: true, .. } | Type::Isize | Type::Float { .. }
+                ) =>
+            {
+                Some((Vec::new(), output(ty)))
+            }
+            "Not" if *ty == Type::Bool => Some((Vec::new(), output(ty))),
+            "Ord" | "Number" if numeric => Some((Vec::new(), Vec::new())),
+            "WrappingArithmetic" | "SaturatingArithmetic" | "CheckedArithmetic"
+                if matches!(ty, Type::Integer { .. } | Type::Isize | Type::Usize) =>
+            {
+                Some((Vec::new(), Vec::new()))
+            }
+            "Eq" if self.builtin_eq(ty) => Some((Vec::new(), Vec::new())),
+            "Clone"
+                if !takes_operator_traits(ty)
+                    && is_copy_type(ty, &self.declarations.copy_types) =>
+            {
+                Some((Vec::new(), Vec::new()))
+            }
+            _ => None,
+        }
+    }
+
+    fn builtin_eq(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Unit | Type::Bool | Type::Char | Type::Str => true,
+            Type::Reference { target, .. } => self.has_operator(target, "Eq"),
+            Type::Named(key, arguments) if key.module == [PRELUDE_MODULE] => arguments
+                .iter()
+                .all(|argument| self.has_operator(argument, "Eq")),
+            ty => is_numeric(ty),
+        }
+    }
+
+    /// Whether `ty` has the argument-free operator trait `name` (`Eq`, `Ord`).
+    pub(crate) fn has_operator(&self, ty: &Type, name: &str) -> bool {
+        self.satisfies_trait_bound(
+            ty,
+            &Bound {
+                trait_key: prelude_trait(name),
+                arguments: Vec::new(),
+                associated: Vec::new(),
+            },
+        )
+    }
+
+    /// Every impl, built-in impl or bound that gives `ty` the operator
+    /// trait `trait_key`.
+    pub(crate) fn operator_views(&self, ty: &Type, trait_key: &SymbolKey) -> Vec<OperatorView> {
+        let ty = self.resolve_type(ty);
+        if let Type::Parameter { node, .. } = &ty {
+            return self
+                .declarations
+                .parameter_bounds
+                .get(node)
+                .into_iter()
+                .flatten()
+                .filter(|bound| &bound.trait_key == trait_key)
+                .map(|bound| (bound.arguments.clone(), bound.associated.clone()))
+                .collect();
+        }
+        let views: Vec<OperatorView> = self
+            .instantiated_implementations(&ty, trait_key, None, 0)
+            .into_iter()
+            .map(|implementation| (implementation.arguments, implementation.associated))
+            .collect();
+        if views.is_empty() {
+            self.builtin_implementation(&ty, trait_key)
+                .into_iter()
+                .collect()
+        } else {
+            views
+        }
+    }
+
+    /// The one view whose first argument (`Rhs`, `Idx`) fits `argument`,
+    /// unified with it; T0036 or T0051 and `None` when there is none.
+    pub(crate) fn select_operator(
+        &mut self,
+        operand: &Type,
+        trait_name: &str,
+        symbol: &str,
+        argument: Option<&Type>,
+        range: SourceRange,
+    ) -> Option<OperatorView> {
+        let operand = self.resolve_type(operand);
+        let views = self.operator_views(&operand, &prelude_trait(trait_name));
+        let fitting: Vec<OperatorView> = match argument {
+            Some(argument) => {
+                let argument = self.resolve_type(argument);
+                views
+                    .iter()
+                    .filter(|(arguments, _)| {
+                        arguments
+                            .first()
+                            .is_some_and(|have| traits::compatible(have, &argument))
+                    })
+                    .cloned()
+                    .collect()
+            }
+            _ => views.clone(),
+        };
+        let [view] = fitting.as_slice() else {
+            self.report_missing_operator(&operand, trait_name, symbol, argument, &views, range);
+            return None;
+        };
+        if let (Some(argument), Some(declared)) = (argument, view.0.first()) {
+            let (argument, declared) = (argument.clone(), declared.clone());
+            self.unify(declared, argument, range.clone(), "operator operand");
+        }
+        Some(view.clone())
+    }
+
+    fn report_missing_operator(
+        &mut self,
+        operand: &Type,
+        trait_name: &str,
+        symbol: &str,
+        argument: Option<&Type>,
+        views: &[OperatorView],
+        range: SourceRange,
+    ) {
+        if matches!(operand, Type::Error) || argument.is_some_and(|ty| *ty == Type::Error) {
+            return;
+        }
+        let shown = display_type(operand);
+        // A read parameter `a: T` is a view of a `T`: the bound is on `T`.
+        let mut base = operand;
+        while let Type::Reference { target, .. } = base {
+            base = target;
+        }
+        if let Type::Parameter { name, .. } = base {
+            self.error(
+                "T0036",
+                format!("`{symbol}` needs `{name}` to implement `{trait_name}`; add the bound `{name}: {trait_name}`"),
+                range,
+            );
+            return;
+        }
+        // `Wrapping<f32> + …`: a generic impl matches, but not its bounds.
+        let unmet = self
+            .declarations
+            .implementations
+            .iter()
+            .find(|implementation| {
+                implementation.trait_key == prelude_trait(trait_name)
+                    && !implementation.parameters.is_empty()
+                    && generic_impls::match_pattern(
+                        &implementation.target,
+                        operand,
+                        &implementation.parameters,
+                        &mut std::collections::HashMap::new(),
+                    )
+            });
+        let message = match (argument, views.is_empty()) {
+            _ if views.is_empty() && unmet.is_some() => format!(
+                "`{shown}` does not meet the bounds of `impl {trait_name} for {}`, so `{symbol}` is not defined for it",
+                display_type(&unmet.expect("checked").target)
+            ),
+            (Some(argument), false) => format!(
+                "`{shown}` has no `{trait_name}<{}>` impl, so `{symbol}` with a `{}` is not defined",
+                display_type(&self.resolve_type(argument)),
+                display_type(&self.resolve_type(argument)),
+            ),
+            _ => format!(
+                "`{shown}` has no `{trait_name}` impl, so `{symbol}` is not defined for it; add `impl {trait_name} for {shown}`"
+            ),
+        };
+        self.error("T0051", message, range);
+    }
+
+    /// The associated type `Output` a selected view gives; a bound that
+    /// leaves it open gives the projection `T.Output` (01 §05.06).
+    pub(crate) fn operator_output(
+        &mut self,
+        operand: &Type,
+        trait_name: &str,
+        view: &OperatorView,
+    ) -> Type {
+        if let Some((_, ty)) = view.1.iter().find(|(name, _)| name == "Output") {
+            return ty.clone();
+        }
+        Type::Projection {
+            base: Box::new(self.resolve_type(operand)),
+            trait_key: prelude_trait(trait_name),
+            arguments: view.0.clone(),
+            associated: "Output".to_owned(),
+        }
+    }
+
+    /// `a + b` and the other arithmetic operators on a type that takes
+    /// operator traits: `Output` of the impl whose `Rhs` fits `b`.
+    pub(crate) fn infer_arithmetic_operator(
+        &mut self,
+        operator: BinaryOperator,
+        left: &Type,
+        right: &Type,
+        range: SourceRange,
+    ) -> Type {
+        let (trait_name, symbol) = arithmetic_trait(operator).expect("an arithmetic operator");
+        match self.select_operator(left, trait_name, symbol, Some(right), range.clone()) {
+            Some(view) => self.operator_output(left, trait_name, &view),
+            None => Type::Error,
+        }
+    }
+
+    /// `-a` and `!a` on a type that takes operator traits.
+    pub(crate) fn infer_unary_operator(
+        &mut self,
+        trait_name: &str,
+        symbol: &str,
+        operand: &Type,
+        range: SourceRange,
+    ) -> Type {
+        match self.select_operator(operand, trait_name, symbol, None, range.clone()) {
+            Some(view) => self.operator_output(operand, trait_name, &view),
+            None => Type::Error,
+        }
+    }
+
+    /// `a == b`: the operands' common type must have `Eq`.
+    pub(crate) fn require_eq(&mut self, ty: &Type, range: SourceRange) {
+        let ty = self.resolve_type(ty);
+        if matches!(ty, Type::Variable(_) | Type::Error)
+            || (!takes_operator_traits(&ty) && !matches!(ty, Type::Reference { .. }))
+        {
+            return;
+        }
+        if !self.has_operator(&ty, "Eq") {
+            self.report_missing_operator(&ty, "Eq", "==", None, &[], range);
+        }
+    }
+
+    /// `g[i]` on a type that takes operator traits, through references:
+    /// `Output` of the `Index` impl whose `Idx` fits `i`.
+    pub(crate) fn infer_index_operator(
+        &mut self,
+        value: &Type,
+        index: &Type,
+        range: SourceRange,
+    ) -> Type {
+        match self.select_operator(value, "Index", "[…]", Some(index), range.clone()) {
+            Some(view) => self.operator_output(value, "Index", &view),
+            None => Type::Error,
+        }
+    }
+
+    /// `a op= b` on a type that takes operator traits.
+    pub(crate) fn check_assignment_operator(
+        &mut self,
+        operator: BinaryOperator,
+        target: &Type,
+        value: &Type,
+        range: SourceRange,
+    ) {
+        let (trait_name, symbol) = assignment_trait(operator).expect("an arithmetic operator");
+        self.select_operator(target, trait_name, symbol, Some(value), range);
+    }
+
+    /// Why `g[i]` can't be written: `g`'s type takes operator traits and
+    /// has no `IndexMut` impl.
+    pub(crate) fn index_write_problem(&self, value: &Type) -> Option<String> {
+        let value = unwrap_reference_type(self.resolve_type(value));
+        if !takes_operator_traits(&value) {
+            return None;
+        }
+        self.operator_views(&value, &prelude_trait("IndexMut"))
+            .is_empty()
+            .then(|| {
+                format!(
+                    "`{}` has no `IndexMut` impl, so its elements can't be written",
+                    display_type(&value)
+                )
+            })
+    }
+}

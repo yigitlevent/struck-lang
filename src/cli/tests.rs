@@ -1,0 +1,348 @@
+use super::check::{render, summary};
+use crate::diagnostic::{Diagnostic, RelatedLocation, Severity};
+use crate::source::SourceRange;
+use crate::test_support::TempProject;
+
+fn range(start: u32) -> SourceRange {
+    SourceRange {
+        path: "src/main.sr".to_owned(),
+        start_byte: start,
+        end_byte: start + 1,
+    }
+}
+
+#[test]
+fn accepts_a_diagnostic_rendered_with_its_line_column_and_notes() {
+    let project = TempProject::with_source("cli-render", "let a = 1;\nlet b = a;\n");
+    let mut diagnostic = Diagnostic::error("O0001", "use of a moved value", range(19));
+    diagnostic.related.push(RelatedLocation {
+        message: "moved here".to_owned(),
+        range: range(4),
+    });
+    let shown = render(&project.0, &diagnostic);
+    assert_eq!(
+        shown,
+        "src/main.sr:2:9: error[O0001]: use of a moved value\n  = src/main.sr:1:5: moved here",
+        "the rendering {shown:?}"
+    );
+}
+
+#[test]
+fn accepts_a_location_by_byte_when_the_file_is_gone() {
+    let project = TempProject::new("cli-gone");
+    let diagnostic = Diagnostic::error("P0001", "expected `;`", range(7));
+    let shown = render(&project.0, &diagnostic);
+    assert!(
+        shown.starts_with("src/main.sr@7: error[P0001]"),
+        "the fallback {shown:?}"
+    );
+}
+
+#[test]
+fn accepts_summaries_counting_errors_and_warnings() {
+    let error = Diagnostic::error("O0001", "m", range(0));
+    let mut warning = error.clone();
+    warning.severity = Severity::Warning;
+    let cases = [
+        (vec![], "no errors"),
+        (vec![warning.clone()], "no errors, 1 warning"),
+        (vec![error.clone()], "1 error"),
+        (
+            vec![error.clone(), error, warning.clone(), warning],
+            "2 errors, 2 warnings",
+        ),
+    ];
+    for (diagnostics, expected) in cases {
+        assert_eq!(
+            summary(&diagnostics),
+            expected,
+            "the summary of {diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn accepts_the_command_line_definition() {
+    use clap::CommandFactory;
+    super::Cli::command().debug_assert();
+}
+
+#[test]
+fn accepts_an_explanation_of_every_catalogued_code() {
+    let sai = crate::sai::Sai::new(std::env::temp_dir());
+    for entry in crate::diagnostic::diagnostic_code_catalog() {
+        let shown = super::explain::explanation(&sai, entry.code)
+            .unwrap_or_else(|error| panic!("{} explains: {error:?}", entry.code));
+        assert!(
+            shown.starts_with(&format!("{}: {}\n", entry.code, entry.summary))
+                && shown.contains(entry.cause),
+            "the entry of {} {shown}",
+            entry.code
+        );
+    }
+}
+
+/// The `struck-types`, `struck` and `struck-tests` code blocks of a
+/// Markdown text, each kind joined in order.
+fn code_blocks(markdown: &str) -> (String, String, String) {
+    let (mut types, mut code, mut tests) = (String::new(), String::new(), String::new());
+    let mut current: Option<&mut String> = None;
+    for line in markdown.lines() {
+        match (line.trim_end(), current.is_some()) {
+            ("```struck-types", false) => current = Some(&mut types),
+            ("```struck", false) => current = Some(&mut code),
+            ("```struck-tests", false) => current = Some(&mut tests),
+            ("```", true) => current = None,
+            (_, true) => {
+                let block = current.as_mut().expect("in a block");
+                block.push_str(line);
+                block.push('\n');
+            }
+            _ => {}
+        }
+    }
+    (types, code, tests)
+}
+
+#[test]
+fn accepts_every_code_block_of_the_agents_template() {
+    let guide = super::init::agents_guide("demo");
+    let (types, code, tests) = code_blocks(&guide);
+    assert!(
+        types.contains("type Shape") && code.contains("match") && tests.contains("assert"),
+        "the guide has examples {guide}"
+    );
+    let project = TempProject::new("agents-template");
+    project.write("types/main.srd", &types);
+    project.write("src/main.sr", &code);
+    project.write("tests/main.tests.sr", &tests);
+    let loaded = crate::project::load_project(&project.0).expect("loads");
+    let checked = crate::driver::on_large_stack(|| crate::verify::check_project(loaded));
+    assert!(
+        checked.analysis.diagnostics.is_empty(),
+        "the examples check without diagnostics {:?}",
+        checked.analysis.diagnostics
+    );
+    let report = super::test::collect(&project.0, None).expect("the project checks");
+    let shown = super::test::human(&report);
+    assert!(
+        report.exit_code() == 0 && shown.ends_with("ran 2 · failed 0 · not run 0\n"),
+        "every example test passes {shown}"
+    );
+}
+
+#[test]
+fn accepts_the_init_files_with_their_tests_passing() {
+    let project = TempProject::new("init-files");
+    for (path, text) in super::init::files("demo") {
+        project.write(path, &text);
+    }
+    let report = super::test::collect(&project.0, None).expect("the project checks");
+    let shown = super::test::human(&report);
+    assert!(
+        report.exit_code() == 0 && shown.ends_with("ran 1 · failed 0 · not run 0\n"),
+        "the example test passes {shown}"
+    );
+}
+
+#[test]
+fn accepts_the_generated_manifest() {
+    let files = super::init::files("demo");
+    let (_, manifest) = files
+        .iter()
+        .find(|(path, _)| *path == "struck.json")
+        .expect("a manifest");
+    let parsed = crate::project::manifest::parse_manifest(manifest).expect("it validates");
+    assert!(
+        parsed.name == "demo"
+            && parsed.kind == crate::project::manifest::ProjectKind::Binary
+            && parsed.scripts.iter().any(|(name, _)| name == "check"),
+        "{parsed:?}"
+    );
+    let start = parsed
+        .scripts
+        .iter()
+        .find(|(name, _)| name == "start")
+        .map(|(_, command)| command.as_str());
+    assert_eq!(
+        start,
+        Some("struck build && ./.out/x86_64-unknown-linux-gnu/debug/demo"),
+        "`start` builds the program, then runs it {parsed:?}"
+    );
+    let guide = super::init::agents_guide("demo");
+    assert!(
+        guide.starts_with("# demo — agent guide") && !guide.contains("{{"),
+        "the name is filled in {guide}"
+    );
+}
+
+/// A construct the backend can't lower yet is placed at
+/// its line and column, and counts as an error in the summary.
+#[test]
+fn accepts_a_backend_error_at_its_line_and_column_counted_as_an_error() {
+    let project = crate::test_support::TempProject::with_source(
+        "cli-native-error",
+        "let a = 1;\nlet main() { }\n",
+    );
+    let error = crate::native::NativeError::Lower(crate::lower::LowerError {
+        range: Some(crate::source::SourceRange {
+            path: "src/main.sr".to_owned(),
+            start_byte: 15,
+            end_byte: 19,
+        }),
+        message: "a thing".to_owned(),
+    });
+    let line = super::build::native_error(project.path(), &error);
+    assert!(line.starts_with("src/main.sr:2:5: a thing"), "{line}");
+    let outcome = super::build::Outcome {
+        diagnostics: Vec::new(),
+        errors: vec![line],
+        artifact: None,
+        rebuilt: false,
+    };
+    assert_eq!(super::build::summary(&outcome), "1 error");
+}
+
+#[test]
+fn accepts_the_init_files_and_agents_examples_formatted() {
+    let mut files: Vec<(String, String)> = super::init::files("demo")
+        .into_iter()
+        .filter(|(path, _)| path.ends_with(".sr") || path.ends_with(".srd"))
+        .map(|(path, text)| (path.to_owned(), text))
+        .collect();
+    // Each code block on its own, as `struck fmt` lays out a file.
+    let guide = super::init::agents_guide("demo");
+    let mut block: Option<(String, String)> = None;
+    for line in guide.lines() {
+        match (line.trim_end(), &mut block) {
+            ("```struck-types", None) => block = Some(("types/main.srd".to_owned(), String::new())),
+            ("```struck", None) => block = Some(("src/main.sr".to_owned(), String::new())),
+            ("```struck-tests", None) => {
+                block = Some(("tests/main.tests.sr".to_owned(), String::new()));
+            }
+            ("```", Some(_)) => files.extend(block.take()),
+            (_, Some((_, text))) => {
+                text.push_str(line);
+                text.push('\n');
+            }
+            _ => {}
+        }
+    }
+    assert!(files.len() > 4, "the guide's blocks are found {files:?}");
+    for (path, text) in files {
+        let source = crate::source::SourceFile::new(path.as_str(), text.as_str()).expect("small");
+        let formatted = crate::format::format(&source);
+        assert!(
+            formatted.as_deref() == Ok(text.as_str()),
+            "{path} is formatted {formatted:#?}"
+        );
+    }
+}
+
+/// A project with `src/main.sr` and `tests/main.tests.sr`, for `struck test`.
+fn test_project(label: &str, source: &str, tests: &str) -> TempProject {
+    let project = TempProject::new(label);
+    project.write("src/main.sr", source);
+    project.write("tests/main.tests.sr", tests);
+    project
+}
+
+const SQUARE: &str = "let square(x: i32): i32 {\n    return x * x;\n}\n";
+
+#[test]
+fn accepts_struck_test_with_all_tests_passing() {
+    let project = test_project(
+        "cli-test-pass",
+        SQUARE,
+        "test \"one\" {\n    assert(square(1) == 1);\n}\n\n\
+         test \"two\" {\n    assert(square(2) == 4);\n}\n\n\
+         @effects(io)\ntest \"printed\" {\n    print(\"hello\");\n    assert(square(3) == 9);\n}\n",
+    );
+    let report = super::test::collect(&project.0, None).expect("the project checks");
+    let shown = super::test::human(&report);
+    assert!(
+        shown.ends_with("ran 3 · failed 0 · not run 0\n"),
+        "every test passed {shown:?}"
+    );
+    assert!(
+        !shown.contains("hello"),
+        "a passing test's output is hidden {shown:?}"
+    );
+    assert_eq!(report.exit_code(), 0, "{shown}");
+}
+
+#[test]
+fn rejects_struck_test_with_a_failing_effectful_test() {
+    let project = test_project(
+        "cli-test-fail",
+        SQUARE,
+        "test \"one\" {\n    assert(square(1) == 1);\n}\n\n\
+         @effects(io)\ntest \"noisy\" {\n    print(\"hello\");\n    assert(square(3) == 10);\n}\n",
+    );
+    let report = super::test::collect(&project.0, None).expect("the project checks");
+    let shown = super::test::human(&report);
+    let expected = "FAIL tests/main.tests.sr:6 \"noisy\"\n\
+                    \x20 assert(square(3) == 10)\n\
+                    \x20        left:  9\n\
+                    \x20        right: 10\n\
+                    \x20 printed:\n\
+                    \x20   hello\n";
+    assert!(shown.contains(expected), "the failure block {shown}");
+    assert!(
+        shown.ends_with("ran 2 · failed 1 · not run 0\n"),
+        "the summary {shown:?}"
+    );
+    assert_eq!(report.exit_code(), 1, "{shown}");
+}
+
+#[test]
+fn accepts_a_test_needing_a_native_run_as_not_run() {
+    let project = test_project(
+        "cli-test-native",
+        "extern \"C\" {\n    @effects() import let add(a: i32, b: i32): i32;\n}\n\n\
+         @effects(unsafe)\nlet caller(): i32 {\n    unsafe {\n        return add(1, 2);\n    }\n    return 0;\n}\n",
+        "@effects(unsafe)\ntest \"through C\" {\n    assert(caller() == 3);\n}\n",
+    );
+    let report = super::test::collect(&project.0, None).expect("the project checks");
+    let shown = super::test::human(&report);
+    assert!(
+        shown.contains("not run tests/main.tests.sr:2 \"through C\": needs a native run"),
+        "an extern call needs a native run {shown}"
+    );
+    assert!(
+        shown.ends_with("ran 0 · failed 0 · not run 1\n"),
+        "{shown:?}"
+    );
+    assert_eq!(report.exit_code(), 0, "{shown}");
+}
+
+#[test]
+fn accepts_struck_test_json() {
+    let project = test_project(
+        "cli-test-json",
+        SQUARE,
+        "test \"one\" {\n    assert(square(1) == 1);\n}\n\n\
+         test \"two\" {\n    assert(square(2) == 5);\n}\n",
+    );
+    let report = super::test::collect(&project.0, None).expect("the project checks");
+    let json = super::test::json(&report);
+    assert_eq!(
+        (&json["ran"], &json["failed"], &json["not_run"]),
+        (
+            &serde_json::json!(2),
+            &serde_json::json!(1),
+            &serde_json::json!(0)
+        ),
+        "the counts {json}"
+    );
+    let failed = &json["tests"][1];
+    assert_eq!(failed["name"], "two", "{json}");
+    assert_eq!(failed["outcome"], "failed", "{json}");
+    assert_eq!(
+        (&failed["left"], &failed["right"]),
+        (&serde_json::json!("4"), &serde_json::json!("5")),
+        "the sides {json}"
+    );
+    assert_eq!(failed["path"], "tests/main.tests.sr", "{json}");
+    assert_eq!(failed["line"], 5, "{json}");
+}

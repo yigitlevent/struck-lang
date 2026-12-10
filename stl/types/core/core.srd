@@ -1,0 +1,482 @@
+// The `core` layer of the standard library (02 §08.02): the declarations
+// every project may use.
+//
+// The files of this folder are one module, `core`. Every project sees its
+// declarations without importing them.
+
+type Option<T> =
+  | Some { value: T }
+  | None;
+
+type Result<T, E> =
+  | Ok { value: T }
+  | Err { error: E }
+
+// Copied, not moved, when their payloads are (02 §06.01).
+impl<T: Copy> Copy for Option<T> = {}
+impl<T: Copy, E: Copy> Copy for Result<T, E> = {}
+
+// One owning heap allocation (02 §07.03). It is compiler-known: `Box.new`,
+// `Box.newIn`, `Box.tryNew` and `Box.tryNewIn` build it (02 §07.06), each
+// allocation is a fact of its own, and the value may be a `dyn Fn` (03 §09.01).
+// `*b` reads and writes the value; a box is followed for fields and methods.
+type Box<T, A: Allocator = Global> = {}
+
+// A value `core` changes through `&Self` (02 §06.04): its field stays
+// writable behind a shared reference. It is compiler-known, and only `core`
+// names it (R0023). `Cell` and `RefCell` are written over it.
+type RawCell<T> = {
+  value: T;
+}
+
+impl<T> RawCell<T> = {
+  let new(move value: T): RawCell<T>;
+  let get(c: Self): View<T>;
+  let getMut(c: Self): ViewMut<T>;
+  // The value of the cell `c` points at, for a guard's `drop`, which
+  // holds the reference in a field.
+  let getMutThrough(c: Self): ViewMut<T>;
+  // The cell `c` points at, for a lock guard's `drop`.
+  let through(c: Self): View<Self>;
+  // Puts `value` in and gives the old value back.
+  let replace(c: Self, move value: T): T;
+  // The atomic forms, on an integer `T` only (04 §11.02).
+  let load(c: Self): T;
+  let store(c: Self, move value: T): unit;
+  let swap(c: Self, move value: T): T;
+  // Stores `new` if the value is `expected`; the value it found.
+  let compareSwap(c: Self, move expected: T, move new: T): T;
+  let fetchAdd(c: Self, move n: T): T;
+  let fetchSub(c: Self, move n: T): T;
+  let fetchAnd(c: Self, move n: T): T;
+  let fetchOr(c: Self, move n: T): T;
+  // Waits while the value is `expected` (`block`). It may return early,
+  // so the caller checks again. On `u32` only (04 §11.02).
+  let wait(c: Self, move expected: T): unit;
+  // Wakes up to `count` threads waiting on the cell.
+  let wake(c: Self, count: u32): unit;
+}
+
+// A `Copy` value changed through `&Cell` (02 §06.04): `get` copies it out
+// and `set` puts a new one in. No reference to it is ever given out, so
+// nothing can see it change. `Send` when `T` is, never `Sync` (03 §10.01).
+type Cell<T: Copy> = {
+  cell: RawCell<T>;
+}
+
+impl<T: Copy> Cell<T> = {
+  let new(value: T): Cell<T>;
+  let get(c: Self): T;
+  let set(c: Self, value: T): unit;
+}
+
+type Slice<T> = {}
+
+impl<T> Index<usize> for Slice<T> = {
+  type Output = T;
+  let index(this, at: usize): View<T>;
+}
+
+impl<T> IndexMut<usize> for Slice<T> = {
+  type Output = T;
+  let indexMut(mut this, at: usize): ViewMut<T>;
+}
+
+impl<T> Slice<T> = {
+  let len(s: Self): usize;
+  let get(s: Self, i: usize): Option<View<T>>;
+  // The disjoint halves `[0, mid)` and `[mid, len)`; `mid > len` aborts
+  // (02 §07.04 "Splitting").
+  let splitAt(s: Self, mid: usize): (Slice<T>, Slice<T>);
+  let splitAtMut(mut s: Self, mid: usize): (ViewMut<Slice<T>>, ViewMut<Slice<T>>);
+  // The eager transformations (03 §09.04): each step gets
+  // `&T`; the `Vec` they build is in `Global`. A function a step takes
+  // is call-scoped (02 §07.03 "Callbacks").
+  let map<U, F: Fn(T) -> U>(s: Self, move f: F): Vec<U>;
+  let filter<F: Fn(T) -> bool>(s: Self, move keep: F): Vec<View<T>>;
+  let zip<U>(a: Self, b: Slice<U>): Vec<(View<T>, View<U>)>;
+  let zipMut<U>(mut a: Self, b: Slice<U>): Vec<(ViewMut<T>, View<U>)>;
+  let enumerate(s: Self): Vec<(usize, View<T>)>;
+  let fold<Acc, F: Fn(move Acc, T) -> Acc>(s: Self, move init: Acc, move f: F): Acc;
+  let find<F: Fn(T) -> bool>(s: Self, move keep: F): Option<View<T>>;
+  let any<F: Fn(T) -> bool>(s: Self, move keep: F): bool;
+  let all<F: Fn(T) -> bool>(s: Self, move keep: F): bool;
+  let count(s: Self): usize;
+  // The lazy views (03 §09.04): each borrows `s` for as
+  // long as the sequence lives; a chunk size of 0 aborts.
+  let sequence(s: Self): Sequence<View<T>>;
+  let sequenceMut(mut s: Self): Sequence<ViewMut<T>>;
+  let chunks(s: Self, size: usize): Sequence<Slice<T>>;
+  let chunksMut(mut s: Self, size: usize): Sequence<ViewMut<Slice<T>>>;
+}
+
+impl<T: Number> Slice<T> = {
+  // 0 when empty; floats add in the balanced-tree order (03 §10.02).
+  let sum(s: Self): T;
+}
+
+// A value's text, appended to `out` (02 §07.06): an integer's decimal digits
+// with `-` when it is negative, `true` or `false`, a character, a text
+// without quotes.
+@dyn
+trait Show = {
+  @effects(alloc)
+  let show(this, mut out: String): unit;
+}
+
+impl Show for i8 = {
+  @effects(alloc)
+  let show(this, mut out: String): unit;
+}
+
+impl Show for i16 = {
+  @effects(alloc)
+  let show(this, mut out: String): unit;
+}
+
+impl Show for i32 = {
+  @effects(alloc)
+  let show(this, mut out: String): unit;
+}
+
+impl Show for i64 = {
+  @effects(alloc)
+  let show(this, mut out: String): unit;
+}
+
+impl Show for i128 = {
+  @effects(alloc)
+  let show(this, mut out: String): unit;
+}
+
+impl Show for isize = {
+  @effects(alloc)
+  let show(this, mut out: String): unit;
+}
+
+impl Show for u8 = {
+  @effects(alloc)
+  let show(this, mut out: String): unit;
+}
+
+impl Show for u16 = {
+  @effects(alloc)
+  let show(this, mut out: String): unit;
+}
+
+impl Show for u32 = {
+  @effects(alloc)
+  let show(this, mut out: String): unit;
+}
+
+impl Show for u64 = {
+  @effects(alloc)
+  let show(this, mut out: String): unit;
+}
+
+impl Show for u128 = {
+  @effects(alloc)
+  let show(this, mut out: String): unit;
+}
+
+impl Show for usize = {
+  @effects(alloc)
+  let show(this, mut out: String): unit;
+}
+
+impl Show for f32 = {
+  @effects(alloc)
+  let show(this, mut out: String): unit;
+}
+
+impl Show for f64 = {
+  @effects(alloc)
+  let show(this, mut out: String): unit;
+}
+
+impl Show for bool = {
+  @effects(alloc)
+  let show(this, mut out: String): unit;
+}
+
+impl Show for char = {
+  @effects(alloc)
+  let show(this, mut out: String): unit;
+}
+
+impl Show for View<str> = {
+  @effects(alloc)
+  let show(this, mut out: String): unit;
+}
+
+impl<T: Show> Show for View<T> = {
+  let show(this, mut out: String): unit;
+}
+
+// Sequences (03 §09.04): a lazy view that borrows its
+// source for its whole life, as a row does. Nothing runs until a consumer
+// or a `for` loop takes it, and it is consumed once. Each step takes the
+// sequence by value and keeps its function until then; a predicate gets
+// `&T`. Like `Slice` and `Vec`, a step's function states no effects.
+type Sequence<T> = {}
+
+impl<T> Sequence<T> = {
+  let map<U, F: Fn(move T) -> U>(move q: Sequence<T>, move f: F): Sequence<U>;
+  let filter<F: Fn(T) -> bool>(move q: Sequence<T>, move keep: F): Sequence<T>;
+  let zip<U>(move q: Sequence<T>, move other: Sequence<U>): Sequence<(T, U)>;
+  let enumerate(move q: Sequence<T>): Sequence<(usize, T)>;
+  let fold<Acc, F: Fn(move Acc, move T) -> Acc>(move q: Sequence<T>, move init: Acc, move f: F): Acc;
+  let find<F: Fn(T) -> bool>(move q: Sequence<T>, move keep: F): Option<T>;
+  let any<F: Fn(T) -> bool>(move q: Sequence<T>, move keep: F): bool;
+  let all<F: Fn(T) -> bool>(move q: Sequence<T>, move keep: F): bool;
+  let count(move q: Sequence<T>): usize;
+  let collect(move q: Sequence<T>): Vec<T>;
+}
+
+impl<T: Number> Sequence<T> = {
+  let sum(move q: Sequence<T>): T;
+}
+
+// `impl Copy for T = {};` makes values of `T` copied instead of moved; it
+// needs every field `Copy` and no `drop` (01 §05.04). A bound `T: Copy` is
+// compiler-known. `Clone` is an explicit copy, built in for copy builtins.
+trait Copy = {}
+// A value that may move to another thread, and one that may be shared
+// between threads: inferred from the type's parts, never implemented
+// except as `unsafe impl` (03 §10.01).
+trait Send = {}
+trait Sync = {}
+
+trait Clone = {
+  let clone(this): Self;
+}
+
+// The result of `Ord.cmp`.
+type Ordering =
+  | Less
+  | Equal
+  | Greater;
+
+// Operator traits (01 §05.04). `a + b` on a user type calls `Add.add` through
+// the type's impl; numbers, `bool`, `char` and `str` have the operators built
+// in.
+trait Add<Rhs = Self> = {
+  type Output;
+  let add(move this: Self, move other: Rhs): Self.Output;
+}
+
+trait Sub<Rhs = Self> = {
+  type Output;
+  let sub(move this: Self, move other: Rhs): Self.Output;
+}
+
+trait Mul<Rhs = Self> = {
+  type Output;
+  let mul(move this: Self, move other: Rhs): Self.Output;
+}
+
+trait Div<Rhs = Self> = {
+  type Output;
+  let div(move this: Self, move other: Rhs): Self.Output;
+}
+
+trait Rem<Rhs = Self> = {
+  type Output;
+  let rem(move this: Self, move other: Rhs): Self.Output;
+}
+
+trait Neg = {
+  type Output;
+  let neg(move this: Self): Self.Output;
+}
+
+trait Not = {
+  type Output;
+  let not(move this: Self): Self.Output;
+}
+
+trait AddAssign<Rhs = Self> = {
+  let addAssign(mut this, move other: Rhs): unit;
+}
+
+trait SubAssign<Rhs = Self> = {
+  let subAssign(mut this, move other: Rhs): unit;
+}
+
+trait MulAssign<Rhs = Self> = {
+  let mulAssign(mut this, move other: Rhs): unit;
+}
+
+trait DivAssign<Rhs = Self> = {
+  let divAssign(mut this, other: Rhs): unit;
+}
+
+trait RemAssign<Rhs = Self> = {
+  let remAssign(mut this, other: Rhs): unit;
+}
+
+trait Eq = {
+  let eq(this, other: Self): bool;
+}
+
+trait Ord = {
+  let cmp(this, other: Self): Ordering;
+}
+
+trait Index<Idx> = {
+  type Output;
+  let index(this, move at: Idx): View<Self.Output>;
+}
+
+trait IndexMut<Idx> = {
+  type Output;
+  let indexMut(mut this, move at: Idx): ViewMut<Self.Output>;
+}
+
+// Named integer arithmetic (06 §15.09). `a + b` aborts on
+// overflow; these wrap, saturate at the type's bounds, or return `None`.
+// Every integer type has them built in, so a bound `T: WrappingArithmetic`
+// is met by `u8` and not by `f32`.
+trait WrappingArithmetic = {
+  let wrappingAdd(move this: Self, move other: Self): Self;
+  let wrappingSub(move this: Self, move other: Self): Self;
+  let wrappingMul(move this: Self, move other: Self): Self;
+  let wrappingNeg(move this: Self): Self;
+}
+
+trait SaturatingArithmetic = {
+  let saturatingAdd(move this: Self, move other: Self): Self;
+  let saturatingSub(move this: Self, move other: Self): Self;
+  let saturatingMul(move this: Self, move other: Self): Self;
+}
+
+trait CheckedArithmetic = {
+  let checkedAdd(move this: Self, move other: Self): Option<Self>;
+  let checkedSub(move this: Self, move other: Self): Option<Self>;
+  let checkedMul(move this: Self, move other: Self): Option<Self>;
+  let checkedDiv(move this: Self, move other: Self): Option<Self>;
+  let checkedRem(move this: Self, move other: Self): Option<Self>;
+  let checkedNeg(move this: Self): Option<Self>;
+}
+
+// The number types: every integer and float type has it built in, and no
+// other type may implement it (sealed). `Slice.sum` and `Vec.sum` need it
+// (03 §09.04).
+trait Number = {}
+
+// An integer whose operators wrap and never abort: `Wrapping { value: x }`.
+type Wrapping<T> = {
+  pub value: T;
+}
+
+impl<T: Copy> Copy for Wrapping<T> = {}
+
+impl<T: WrappingArithmetic> Add for Wrapping<T> = {
+  type Output = Wrapping<T>;
+  let add(move this: Self, move other: Self): Wrapping<T>;
+}
+
+impl<T: WrappingArithmetic> Sub for Wrapping<T> = {
+  type Output = Wrapping<T>;
+  let sub(move this: Self, move other: Self): Wrapping<T>;
+}
+
+impl<T: WrappingArithmetic> Mul for Wrapping<T> = {
+  type Output = Wrapping<T>;
+  let mul(move this: Self, move other: Self): Wrapping<T>;
+}
+
+impl<T: WrappingArithmetic> Neg for Wrapping<T> = {
+  type Output = Wrapping<T>;
+  let neg(move this: Self): Wrapping<T>;
+}
+
+impl<T: WrappingArithmetic + Copy> AddAssign for Wrapping<T> = {
+  let addAssign(mut this, move other: Self): unit;
+}
+
+impl<T: WrappingArithmetic + Copy> SubAssign for Wrapping<T> = {
+  let subAssign(mut this, move other: Self): unit;
+}
+
+impl<T: WrappingArithmetic + Copy> MulAssign for Wrapping<T> = {
+  let mulAssign(mut this, move other: Self): unit;
+}
+
+impl<T: Eq> Eq for Wrapping<T> = {
+  let eq(this, other: Self): bool;
+}
+
+impl<T: Ord> Ord for Wrapping<T> = {
+  let cmp(this, other: Self): Ordering;
+}
+
+// An integer whose operators stop at the type's bounds and never abort.
+type Saturating<T> = {
+  pub value: T;
+}
+
+impl<T: Copy> Copy for Saturating<T> = {}
+
+impl<T: SaturatingArithmetic> Add for Saturating<T> = {
+  type Output = Saturating<T>;
+  let add(move this: Self, move other: Self): Saturating<T>;
+}
+
+impl<T: SaturatingArithmetic> Sub for Saturating<T> = {
+  type Output = Saturating<T>;
+  let sub(move this: Self, move other: Self): Saturating<T>;
+}
+
+impl<T: SaturatingArithmetic> Mul for Saturating<T> = {
+  type Output = Saturating<T>;
+  let mul(move this: Self, move other: Self): Saturating<T>;
+}
+
+impl<T: SaturatingArithmetic + Copy> AddAssign for Saturating<T> = {
+  let addAssign(mut this, move other: Self): unit;
+}
+
+impl<T: SaturatingArithmetic + Copy> SubAssign for Saturating<T> = {
+  let subAssign(mut this, move other: Self): unit;
+}
+
+impl<T: SaturatingArithmetic + Copy> MulAssign for Saturating<T> = {
+  let mulAssign(mut this, move other: Self): unit;
+}
+
+impl<T: Eq> Eq for Saturating<T> = {
+  let eq(this, other: Self): bool;
+}
+
+impl<T: Ord> Ord for Saturating<T> = {
+  let cmp(this, other: Self): Ordering;
+}
+
+// The minimum `Option` and `Result` APIs (03 §09.05). They take the value
+// first and have no `this`, so they are called qualified and pipe:
+// `found |> Option.unwrapOr(0)`. The predicates borrow; the rest consume.
+// `unwrap` and `expect` panic on `None` or `Err`.
+impl<T> Option<T> = {
+  let isSome(option: Self): bool;
+  let isNone(option: Self): bool;
+  let unwrapOr(move option: Self, move fallback: T): T;
+  let unwrap(move option: Self): T;
+  let expect(move option: Self, message: str): T;
+  let map<U, F: Fn(move T) -> U>(move option: Self, move f: F): Option<U>;
+  let andThen<U, F: Fn(move T) -> Option<U>>(move option: Self, move f: F): Option<U>;
+  let okOr<E>(move option: Self, move error: E): Result<T, E>;
+}
+
+impl<T, E> Result<T, E> = {
+  let isOk(result: Self): bool;
+  let isErr(result: Self): bool;
+  let unwrapOr(move result: Self, move fallback: T): T;
+  let unwrap(move result: Self): T;
+  let expect(move result: Self, message: str): T;
+  let map<U, F: Fn(move T) -> U>(move result: Self, move f: F): Result<U, E>;
+  let mapErr<G, F: Fn(move E) -> G>(move result: Self, move f: F): Result<T, G>;
+  let andThen<U, F: Fn(move T) -> Result<U, E>>(move result: Self, move f: F): Result<U, E>;
+  let ok(move result: Self): Option<T>;
+  let err(move result: Self): Option<E>;
+}

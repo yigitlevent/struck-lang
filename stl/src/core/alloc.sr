@@ -1,0 +1,296 @@
+// The `alloc` layer of the standard library (02 §08.02): the bodies of the
+// methods `types/core/alloc.srd` declares.
+
+// An arena starts empty; it takes memory from `Global` when first used.
+impl Arena = {
+  let new() { return Arena { chunk: RawBuffer.empty(); used: 0; size: 0; count: 0 }; }
+}
+
+// `RawShared`'s operations are compiler-known, as `RawBuffer`'s are.
+impl<T> RawShared<T> = {
+  let new(value) { return RawShared.new(move value); }
+  let get(s) { return RawShared.get(s); }
+  let getMut(s) { return RawShared.getMut(s); }
+  let strong(s) { return RawShared.strong(s); }
+  let weak(s) { return RawShared.weak(s); }
+  let setStrong(s, n) { return RawShared.setStrong(s, n); }
+  let setWeak(s, n) { return RawShared.setWeak(s, n); }
+  let addStrong(s, n) { return RawShared.addStrong(s, n); }
+  let subStrong(s, n) { return RawShared.subStrong(s, n); }
+  let addWeak(s, n) { return RawShared.addWeak(s, n); }
+  let subWeak(s, n) { return RawShared.subWeak(s, n); }
+  let compareStrong(s, expected, new) { return RawShared.compareStrong(s, expected, new); }
+  let take(s) { return RawShared.take(s); }
+  let destroy(s) { return RawShared.destroy(s); }
+  let free(s) { return RawShared.free(s); }
+  let empty() { return RawShared.empty(); }
+  let tryAllocate(s) { return RawShared.tryAllocate(s); }
+  let init(s, value) { return RawShared.init(s, move value); }
+}
+
+// The flag counts the `Ref` guards, or is -1 while a `RefMut` lives.
+impl<T> RefCell<T> = {
+  let new(value) { return RefCell { flag: RawCell.new(0); cell: RawCell.new(move value) }; }
+
+  let borrow(c) {
+    let flag = RawCell.getMut(c.flag);
+
+    if (flag < 0) {
+      panic("the `RefCell` is borrowed mutably");
+    }
+
+    flag = flag + 1;
+    return Ref { borrowed: RawCell.get(c.cell); flag: c.flag };
+  }
+
+  let borrowMut(c) {
+    let flag = RawCell.getMut(c.flag);
+
+    if (flag != 0) {
+      panic("the `RefCell` is already borrowed");
+    }
+
+    flag = -1;
+    return RefMut { borrowed: RawCell.getMut(c.cell); flag: c.flag };
+  }
+
+  let tryBorrow(c) {
+    let flag = RawCell.getMut(c.flag);
+
+    if (flag < 0) {
+      return Option.None;
+    }
+
+    flag = flag + 1;
+    return Option.Some { value: Ref { borrowed: RawCell.get(c.cell); flag: c.flag } };
+  }
+
+  let tryBorrowMut(c) {
+    let flag = RawCell.getMut(c.flag);
+
+    if (flag != 0) {
+      return Option.None;
+    }
+
+    flag = -1;
+    return Option.Some { value: RefMut { borrowed: RawCell.getMut(c.cell); flag: c.flag } };
+  }
+}
+
+impl<T> Ref<T> = {
+  let drop(this) {
+    let flag = RawCell.getMutThrough(this.flag);
+    flag = flag - 1;
+  }
+}
+
+impl<T> RefMut<T> = {
+  let drop(this) {
+    let flag = RawCell.getMutThrough(this.flag);
+    flag = 0;
+  }
+}
+
+// A block's weak count holds one for all its strong owners together: the
+// last strong owner gives it back after destroying the value, and the last
+// count to go frees the block. `tryUnwrap` leaves a strong count of 0, so
+// the `Rc` it consumed gives back only that one weak count.
+impl<T> Rc<T> = {
+  let new(value) { return Rc { block: RawShared.new(move value) }; }
+
+  let tryNew(value) {
+    let mut block: RawShared<T> = RawShared.empty();
+
+    if (!RawShared.tryAllocate(mut block)) {
+      return Result.Err { error: AllocError { value: value } };
+    }
+
+    RawShared.init(block, move value);
+    return Result.Ok { value: Rc { block: block } };
+  }
+
+  let downgrade(rc) {
+    RawShared.setWeak(rc.block, RawShared.weak(rc.block) + 1);
+    return Weak { block: rc.block };
+  }
+
+  let strongCount(rc) { return RawShared.strong(rc.block); }
+
+  let getMut(rc) {
+    if (RawShared.strong(rc.block) == 1 && RawShared.weak(rc.block) == 1) {
+      return Option.Some { value: RawShared.getMut(mut rc.block) };
+    }
+
+    return Option.None;
+  }
+
+  let tryUnwrap(rc) {
+    if (RawShared.strong(rc.block) != 1) {
+      return Result.Err { error: rc };
+    }
+
+    let value = RawShared.take(rc.block);
+    RawShared.setStrong(rc.block, 0);
+    return Result.Ok { value: value };
+  }
+
+  let drop(this) {
+    let n = RawShared.strong(this.block);
+
+    if (n > 1) {
+      RawShared.setStrong(this.block, n - 1);
+    }
+    else {
+      if (n == 1) {
+        RawShared.setStrong(this.block, 0);
+        RawShared.destroy(this.block);
+      }
+
+      releaseWeak(this.block);
+    }
+  }
+}
+
+impl<T> Clone for Rc<T> = {
+  let clone(this) {
+    RawShared.setStrong(this.block, RawShared.strong(this.block) + 1);
+    return Rc { block: this.block };
+  }
+}
+
+impl<T> Weak<T> = {
+  let upgrade(w) {
+    let n = RawShared.strong(w.block);
+
+    if (n == 0) {
+      return Option.None;
+    }
+
+    RawShared.setStrong(w.block, n + 1);
+    return Option.Some { value: Rc { block: w.block } };
+  }
+
+  let drop(this) {
+    releaseWeak(this.block);
+  }
+}
+
+impl<T> Clone for Weak<T> = {
+  let clone(this) {
+    RawShared.setWeak(this.block, RawShared.weak(this.block) + 1);
+    return Weak { block: this.block };
+  }
+}
+
+// As `Rc`'s, with each count changed by one atomic operation: `tryUnwrap`
+// takes the last strong count with a compare-exchange, and `upgrade` adds
+// one only while the count isn't 0.
+impl<T> Arc<T> = {
+  let new(value) { return Arc { block: RawShared.new(move value) }; }
+
+  let tryNew(value) {
+    let mut block: RawShared<T> = RawShared.empty();
+
+    if (!RawShared.tryAllocate(mut block)) {
+      return Result.Err { error: AllocError { value: value } };
+    }
+
+    RawShared.init(block, move value);
+    return Result.Ok { value: Arc { block: block } };
+  }
+
+  let downgrade(arc) {
+    let old = RawShared.addWeak(arc.block, 1);
+    return WeakArc { block: arc.block };
+  }
+
+  let strongCount(arc) { return RawShared.strong(arc.block); }
+
+  let getMut(arc) {
+    if (RawShared.strong(arc.block) == 1 && RawShared.weak(arc.block) == 1) {
+      return Option.Some { value: RawShared.getMut(mut arc.block) };
+    }
+
+    return Option.None;
+  }
+
+  let tryUnwrap(arc) {
+    if (!RawShared.compareStrong(arc.block, 1, 0)) {
+      return Result.Err { error: arc };
+    }
+
+    return Result.Ok { value: RawShared.take(arc.block) };
+  }
+
+  let drop(this) {
+    if (RawShared.strong(this.block) == 0) {
+      releaseWeakArc(this.block);
+    }
+    else {
+      if (RawShared.subStrong(this.block, 1) == 1) {
+        RawShared.destroy(this.block);
+        releaseWeakArc(this.block);
+      }
+    }
+  }
+}
+
+impl<T> Clone for Arc<T> = {
+  let clone(this) {
+    let old = RawShared.addStrong(this.block, 1);
+    return Arc { block: this.block };
+  }
+}
+
+impl<T> WeakArc<T> = {
+  let upgrade(w) {
+    let mut n = RawShared.strong(w.block);
+
+    while (n != 0) {
+      if (RawShared.compareStrong(w.block, n, n + 1)) {
+        return Option.Some { value: Arc { block: w.block } };
+      }
+
+      n = RawShared.strong(w.block);
+    }
+
+    return Option.None;
+  }
+
+  let drop(this) {
+    releaseWeakArc(this.block);
+  }
+}
+
+impl<T> Clone for WeakArc<T> = {
+  let clone(this) {
+    let old = RawShared.addWeak(this.block, 1);
+    return WeakArc { block: this.block };
+  }
+}
+
+// Gives back one weak count of a block, atomically, and frees the block
+// with the last one.
+let releaseWeakArc<T>(block: RawShared<T>): unit {
+  if (RawShared.subWeak(block, 1) == 1) {
+    RawShared.free(block);
+  }
+}
+
+// Gives back one weak count of a block that holds no value, and frees the
+// block with the last one.
+let releaseWeak<T>(block: RawShared<T>): unit {
+  let w = RawShared.weak(block);
+  RawShared.setWeak(block, w - 1);
+
+  if (w == 1) {
+    RawShared.free(block);
+  }
+}
+
+impl<T: Show, A: Allocator> Show for Box<T, A> = {
+  let show(this, out) {
+    let held: View<T> = this;
+    held.show(out);
+  }
+}

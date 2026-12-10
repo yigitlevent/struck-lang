@@ -1,0 +1,828 @@
+//! Traits (01 §05.04): each `impl Trait for Type` is checked
+//! against its trait. It binds every associated type and implements every
+//! method (T0040), declares nothing else (T0041), and gives each method the
+//! trait's signature with `Self`, the trait's arguments and its associated
+//! types substituted (T0042). A type has one impl of a trait at each set of
+//! arguments (T0047); impls never specialize.
+
+use crate::diagnostic::{Diagnostic, RelatedLocation, Repair, RepairCertainty, TextEdit};
+use crate::resolver::{NodeKey, ReferenceTarget, SymbolKey, SymbolKind, BUILTIN_BOUNDS};
+use crate::source::Span;
+use std::collections::{BTreeMap, HashMap};
+
+use super::*;
+
+/// One `impl Trait for Type`: the trait, its arguments, the type and the
+/// types it binds to the trait's associated types, by name.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct Implementation {
+    pub trait_key: SymbolKey,
+    pub arguments: Vec<Type>,
+    pub target: Type,
+    pub associated: Vec<(String, Type)>,
+    /// The impl's type parameters: `T` in
+    /// `impl<T: Show> Show for Pair<T>`, which `arguments`, `target` and
+    /// `associated` may name. A type matches the impl when it is an
+    /// instance of `target` whose parameters meet their bounds.
+    pub parameters: Vec<NodeKey>,
+}
+
+/// A type an impl gives a trait parameter or an associated type, to check
+/// against that declaration's bounds once every impl is known.
+pub(crate) struct ImplBoundCheck {
+    /// The trait parameter's or associated type's node.
+    declaration: NodeKey,
+    /// How the bound reads in messages: `Item`, `T`.
+    name: String,
+    ty: Type,
+    trait_name: String,
+    /// The trait's parameters and associated types, for bounds that name them.
+    map: HashMap<NodeKey, Type>,
+    range: crate::source::SourceRange,
+}
+
+/// The `impl` blocks of one implementation: its schema block first, then
+/// the code blocks that hold its bodies.
+/// What makes an impl unique: its trait, the trait's arguments and the type.
+type ImplKey = (SymbolKey, Vec<Type>, Type);
+
+struct ImplGroup {
+    trait_key: SymbolKey,
+    /// The target as written, `Pair<T>`.
+    target_name: String,
+    blocks: Vec<(usize, ImplDeclaration)>,
+}
+
+impl<'a> TypeChecker<'a> {
+    /// Records each trait, and the type each impl binds to an associated
+    /// type, so `Self.Item` in the impl converts to it.
+    pub(crate) fn collect_traits(&mut self) {
+        for (module_index, module) in self.project.modules.iter().enumerate() {
+            for declaration in &module.ast.declarations {
+                match &declaration.kind {
+                    DeclarationKind::Trait(trait_decl) => {
+                        let key = SymbolKey {
+                            module: module.module_path.clone(),
+                            name: trait_decl.name.clone(),
+                            kind: SymbolKind::Trait,
+                        };
+                        if declaration
+                            .attributes
+                            .iter()
+                            .any(|attribute| attribute.name == "dyn")
+                        {
+                            self.declarations.dyn_traits.insert(key.clone());
+                        }
+                        self.declarations
+                            .trait_definitions
+                            .insert(key, (module_index, trait_decl.clone()));
+                    }
+                    DeclarationKind::Impl(implementation) => {
+                        let parameters: Vec<NodeKey> = implementation
+                            .type_parameters
+                            .iter()
+                            .map(|parameter| module.key(parameter.id))
+                            .collect();
+                        for binding in &implementation.associated_types {
+                            self.declarations.associated_bindings.insert(
+                                module.key(binding.ty.id),
+                                (module_index, binding.ty.clone(), parameters.clone()),
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Checks each `@dyn trait` where it is declared (01 §05.04): every
+    /// method takes `this` by reference, names `Self` in no other parameter
+    /// and not in its result, and is not generic (T0050).
+    pub(crate) fn check_dyn_traits(&mut self) {
+        let dyn_traits: Vec<SymbolKey> = self.declarations.dyn_traits.iter().cloned().collect();
+        for key in dyn_traits {
+            let Some((trait_module, trait_decl)) =
+                self.declarations.trait_definitions.get(&key).cloned()
+            else {
+                continue;
+            };
+            let self_node = self.project.modules[trait_module].key(trait_decl.id);
+            for method in &trait_decl.methods {
+                let reason = match method.declared_receiver() {
+                    _ if !method.type_parameters.is_empty() => Some(
+                        "is generic, and a `dyn` value's table holds one entry per method, not one per type argument",
+                    ),
+                    None => Some("takes no `this`, so there is no value to dispatch on"),
+                    Some(ReceiverMode::Consume) => Some(
+                        "takes `this` by value, and a `dyn` value has no size of its own; take `this` or `mut this`",
+                    ),
+                    Some(ReceiverMode::Shared | ReceiverMode::Mutable) => {
+                        let declared = self.trait_method_type(trait_module, method);
+                        let open = HashMap::from([(self_node, Type::Error)]);
+                        (generics::substitute(&declared, &open) != declared).then_some(
+                            "names `Self` outside `this`, and behind `dyn` the type `Self` stands for is unknown",
+                        )
+                    }
+                };
+                if let Some(reason) = reason {
+                    let module = &self.project.modules[trait_module];
+                    self.error(
+                        "T0050",
+                        format!(
+                            "`{}` in `@dyn trait {}` {reason}",
+                            method.name, trait_decl.name
+                        ),
+                        module.source.range(method.span),
+                    );
+                }
+            }
+        }
+    }
+
+    /// The type an impl binds to the `Self.Item` written at `site`.
+    pub(crate) fn associated_type_at(&mut self, site: NodeKey) -> Option<Type> {
+        let binding = *self.project.associated_types.get(&site)?;
+        let (module_index, ty, parameters) =
+            self.declarations.associated_bindings.get(&binding)?.clone();
+        let ty = self.declared_type(module_index, &ty);
+        // Written in a code module's generic impl, the schema impl's
+        // parameters stand for the code impl's.
+        let Some(site_parameters) = self.project.associated_type_parameters.get(&site) else {
+            return Some(ty);
+        };
+        if site_parameters.len() != parameters.len() {
+            return Some(ty);
+        }
+        let map: HashMap<NodeKey, Type> = parameters
+            .iter()
+            .zip(site_parameters)
+            .map(|(schema, code)| (*schema, self.parameter_type(*code)))
+            .collect();
+        Some(generics::substitute(&ty, &map))
+    }
+
+    /// Checks every `impl` block's associated types, and each
+    /// `impl Trait for Type` against its trait.
+    pub(crate) fn check_trait_impls(&mut self) {
+        let mut groups: BTreeMap<(SymbolKey, String, String), ImplGroup> = BTreeMap::new();
+        for (module_index, module) in self.project.modules.iter().enumerate() {
+            for declaration in &module.ast.declarations {
+                let DeclarationKind::Impl(implementation) = &declaration.kind else {
+                    continue;
+                };
+                let Some(trait_ref) = &implementation.trait_ref else {
+                    if implementation.is_unsafe {
+                        self.error(
+                            "T0080",
+                            "`unsafe impl` is only for `Send` and `Sync`; an impl without a trait is written without `unsafe`",
+                            module.source.range(implementation.span),
+                        );
+                    }
+                    // An inherent impl has no trait to take associated types from.
+                    for binding in &implementation.associated_types {
+                        self.error(
+                            "T0041",
+                            format!(
+                                "`type {}` belongs to a trait; an `impl` without a trait has no associated types",
+                                binding.name
+                            ),
+                            module.source.range(binding.span),
+                        );
+                    }
+                    continue;
+                };
+                if self
+                    .declarations
+                    .invalid_impls
+                    .contains(&(module_index, implementation.span.start))
+                {
+                    continue;
+                }
+                let global = |node: NodeId| match self.references.get(&module.key(node)) {
+                    Some(ReferenceTarget::Global(key)) => Some(key.clone()),
+                    _ => None,
+                };
+                // A blanket impl's target is its own type parameter.
+                let target_known = global(implementation.target.id).is_some()
+                    || matches!(
+                        self.references.get(&module.key(implementation.target.id)),
+                        Some(ReferenceTarget::Local { .. })
+                    );
+                let Some(trait_key) = global(trait_ref.id) else {
+                    continue;
+                };
+                if trait_key.kind != SymbolKind::Trait || !target_known {
+                    continue;
+                }
+                self.check_capability_impl(module_index, implementation, trait_ref, &trait_key);
+                let target_name = implementation.target.written();
+                let group = groups
+                    .entry((trait_key.clone(), target_name.clone(), trait_ref.written()))
+                    .or_insert_with(|| ImplGroup {
+                        trait_key,
+                        target_name: target_name.clone(),
+                        blocks: Vec::new(),
+                    });
+                let block = (module_index, implementation.clone());
+                // The schema block declares the impl; it goes first.
+                if module.kind == crate::project::ModuleKind::Schema {
+                    let first = group.blocks.first().filter(|(index, _)| {
+                        self.project.modules[*index].kind == crate::project::ModuleKind::Schema
+                    });
+                    if let Some((first_module, first)) = first {
+                        let first_range = self.project.modules[*first_module]
+                            .source
+                            .range(first.trait_ref.as_ref().map_or(first.span, |t| t.span));
+                        self.output.diagnostics.push(repeated_impl(
+                            &trait_ref.written(),
+                            &target_name,
+                            module.source.range(trait_ref.span),
+                            first_range,
+                        ));
+                        continue;
+                    }
+                    group.blocks.insert(0, block);
+                } else {
+                    group.blocks.push(block);
+                }
+            }
+        }
+        // In source order, so the later of two equal impls is the one reported.
+        let mut groups: Vec<ImplGroup> = groups.into_values().collect();
+        groups.sort_by_key(|group| (group.blocks[0].0, group.blocks[0].1.span.start));
+        let mut declared: BTreeMap<ImplKey, SourceRange> = BTreeMap::new();
+        let mut records = Vec::new();
+        for group in groups {
+            let Some((key, written, range, parameters)) = self.check_implementation(group) else {
+                continue;
+            };
+            records.push(generic_impls::ImplRecord {
+                trait_key: key.0.clone(),
+                arguments: key.1.clone(),
+                target: key.2.clone(),
+                parameters: parameters.clone(),
+                written: written.clone(),
+                range: range.clone(),
+            });
+            if !parameters.is_empty() {
+                continue;
+            }
+            if let Some(first) = declared.get(&key) {
+                // `Pair<i32>` and `Pair<i32, i32>` name one impl.
+                self.output.diagnostics.push(repeated_impl(
+                    &written,
+                    &display_type(&key.2),
+                    range,
+                    first.clone(),
+                ));
+            } else {
+                declared.insert(key, range);
+            }
+        }
+        self.check_overlapping_impls(&records);
+        self.check_copy_impls();
+        self.check_impl_bounds();
+    }
+
+    /// T0037 for a trait argument or an associated type binding that
+    /// misses its declaration's bounds (`type Item: Copy;`).
+    fn check_impl_bounds(&mut self) {
+        for check in std::mem::take(&mut self.deferred.impl_bound_checks) {
+            let Some(info) = self.project.type_parameters.get(&check.declaration) else {
+                continue;
+            };
+            let mut missed: Vec<String> = info
+                .bounds
+                .iter()
+                .filter(|bound| BUILTIN_BOUNDS.contains(&bound.as_str()))
+                .cloned()
+                .collect();
+            missed.retain(|bound| !self.satisfies_builtin_bound(&check.ty, bound));
+            let trait_bounds = self
+                .declarations
+                .parameter_bounds
+                .get(&check.declaration)
+                .cloned()
+                .unwrap_or_default();
+            for bound in trait_bounds {
+                let bound = bounds::substitute_bound(&bound, &check.map);
+                if !self.satisfies_trait_bound(&check.ty, &bound) {
+                    missed.push(self.bound_text(&bound));
+                }
+            }
+            for bound in missed {
+                self.error(
+                    "T0037",
+                    format!(
+                        "`{}` does not satisfy the bound `{}: {bound}` of trait `{}`",
+                        display_type(&self.resolve_type(&check.ty)),
+                        check.name,
+                        check.trait_name
+                    ),
+                    check.range.clone(),
+                );
+            }
+        }
+    }
+
+    /// Checks one impl and records it. Returns its trait, arguments and
+    /// target, the trait as written and where, and its type parameters,
+    /// for the uniqueness and overlap checks.
+    fn check_implementation(
+        &mut self,
+        group: ImplGroup,
+    ) -> Option<(ImplKey, String, SourceRange, Vec<NodeKey>)> {
+        let (trait_module, trait_decl) = self
+            .declarations
+            .trait_definitions
+            .get(&group.trait_key)
+            .cloned()?;
+        let (primary_module, primary) = group.blocks[0].clone();
+        let module = &self.project.modules[primary_module];
+        let trait_ref = primary.trait_ref.clone()?;
+        let written: Vec<Type> = trait_ref
+            .arguments
+            .iter()
+            .map(|argument| self.type_from_expression(module, argument))
+            .collect();
+        let target = self.impl_target_type(module, &primary.target);
+        let parameters: Vec<NodeKey> = primary
+            .type_parameters
+            .iter()
+            .map(|parameter| module.key(parameter.id))
+            .collect();
+        let this_type = (
+            self.project.modules[trait_module].key(trait_decl.id),
+            target.clone(),
+        );
+        let Some(arguments) = self.complete_arguments(
+            trait_module,
+            &trait_decl.type_parameters,
+            written,
+            Some(this_type),
+        ) else {
+            self.error(
+                "T0035",
+                generics::generic_arity_message(
+                    &trait_decl.name,
+                    &trait_decl.type_parameters,
+                    trait_ref.arguments.len(),
+                ),
+                module.source.range(trait_ref.span),
+            );
+            return None;
+        };
+        let declaring = &self.project.modules[trait_module];
+        let impl_name = format!("`{}` for `{}`", trait_ref.written(), group.target_name);
+
+        // `Self`, the trait's parameters and its associated types.
+        let mut map: HashMap<NodeKey, Type> = HashMap::new();
+        map.insert(declaring.key(trait_decl.id), target.clone());
+        for (parameter, argument) in trait_decl.type_parameters.iter().zip(&arguments) {
+            map.insert(declaring.key(parameter.id), argument.clone());
+        }
+        let mut bound_checks: Vec<(NodeKey, String, Type)> = trait_decl
+            .type_parameters
+            .iter()
+            .zip(&arguments)
+            .map(|(parameter, argument)| {
+                (
+                    declaring.key(parameter.id),
+                    parameter.name.clone(),
+                    argument.clone(),
+                )
+            })
+            .collect();
+        let mut associated_types: Vec<(String, Type)> = Vec::new();
+        for binding in &primary.associated_types {
+            match trait_decl
+                .associated_types
+                .iter()
+                .find(|associated| associated.name == binding.name)
+            {
+                Some(associated) => {
+                    let ty = self.declared_type(primary_module, &binding.ty);
+                    map.insert(declaring.key(associated.id), ty.clone());
+                    bound_checks.push((
+                        declaring.key(associated.id),
+                        associated.name.clone(),
+                        ty.clone(),
+                    ));
+                    associated_types.push((binding.name.clone(), ty));
+                }
+                None => self.error(
+                    "T0041",
+                    format!(
+                        "trait `{}` declares no associated type `{}`",
+                        trait_decl.name, binding.name
+                    ),
+                    module.source.range(binding.span),
+                ),
+            }
+        }
+        for associated in &trait_decl.associated_types {
+            if !primary
+                .associated_types
+                .iter()
+                .any(|binding| binding.name == associated.name)
+            {
+                // Methods that mention it are not compared again.
+                map.insert(declaring.key(associated.id), Type::Error);
+                self.error(
+                    "T0040",
+                    format!(
+                        "impl {impl_name} does not bind associated type `{}`; add `type {} = …;`",
+                        associated.name, associated.name
+                    ),
+                    module.source.range(primary.target.span),
+                );
+            }
+        }
+
+        // Each method, from any block of the impl, with the block's own
+        // type parameters in place of the schema block's.
+        let mut methods: BTreeMap<String, (usize, Function, HashMap<NodeKey, Type>)> =
+            BTreeMap::new();
+        for (module_index, block) in &group.blocks {
+            let block_module = &self.project.modules[*module_index];
+            let renamed: HashMap<NodeKey, Type> = parameters
+                .iter()
+                .zip(&block.type_parameters)
+                .map(|(primary, own)| (*primary, self.parameter_type(block_module.key(own.id))))
+                .collect();
+            for method in &block.methods {
+                methods.entry(method.name.clone()).or_insert((
+                    *module_index,
+                    method.clone(),
+                    renamed.clone(),
+                ));
+            }
+        }
+        for (name, (module_index, method, _)) in &methods {
+            if !trait_decl
+                .methods
+                .iter()
+                .any(|expected| &expected.name == name)
+            {
+                let module = &self.project.modules[*module_index];
+                self.error(
+                    "T0041",
+                    format!(
+                        "trait `{}` declares no method `{name}`; move it to an `impl {}` block",
+                        trait_decl.name, group.target_name
+                    ),
+                    module.source.range(method.span),
+                );
+            }
+        }
+        for expected in &trait_decl.methods {
+            match methods.get(&expected.name) {
+                Some((module_index, method, renamed)) => {
+                    let adopted = self.compare_with_trait(
+                        trait_module,
+                        expected,
+                        *module_index,
+                        method,
+                        &map,
+                        renamed,
+                    );
+                    if let Some(ty) = adopted {
+                        self.adopt_method_type(&group, &expected.name, ty);
+                    }
+                }
+                // The impl inherits the trait's default.
+                None if expected.body.is_some() => {}
+                None => {
+                    let mut diagnostic = Diagnostic::error(
+                        "T0040",
+                        format!(
+                            "impl {impl_name} does not implement method `{}`",
+                            expected.name
+                        ),
+                        module.source.range(primary.target.span),
+                    );
+                    diagnostic.related.push(RelatedLocation {
+                        message: "the trait declares it here".to_owned(),
+                        range: declaring.source.range(expected.span),
+                    });
+                    if let Some(repair) = self.missing_method_repair(
+                        &trait_decl,
+                        trait_module,
+                        expected,
+                        primary_module,
+                        &primary,
+                    ) {
+                        diagnostic.repairs.push(repair);
+                    }
+                    self.output.diagnostics.push(diagnostic);
+                }
+            }
+        }
+
+        for (declaration, name, ty) in bound_checks {
+            self.deferred.impl_bound_checks.push(ImplBoundCheck {
+                declaration,
+                name,
+                ty,
+                trait_name: trait_decl.name.clone(),
+                map: map.clone(),
+                range: module.source.range(trait_ref.span),
+            });
+        }
+        associated_types.sort();
+        if group.trait_key == operators::prelude_trait("Copy") {
+            self.deferred.copy_impls.push((
+                target.clone(),
+                parameters.clone(),
+                module.source.range(trait_ref.span),
+            ));
+        }
+        let arguments: Vec<Type> = arguments.iter().map(|ty| self.resolve_type(ty)).collect();
+        self.declarations.implementations.insert(Implementation {
+            trait_key: group.trait_key.clone(),
+            arguments: arguments.clone(),
+            target: target.clone(),
+            associated: associated_types
+                .into_iter()
+                .map(|(name, ty)| (name, self.resolve_type(&ty)))
+                .collect(),
+            parameters: parameters.clone(),
+        });
+        Some((
+            (group.trait_key, arguments, target),
+            trait_ref.written(),
+            module.source.range(trait_ref.span),
+            parameters,
+        ))
+    }
+
+    /// Gives every block's `name` method the type `ty`.
+    fn adopt_method_type(&mut self, group: &ImplGroup, name: &str, ty: Type) {
+        for (module_index, block) in &group.blocks {
+            let module = &self.project.modules[*module_index];
+            for method in block.methods.iter().filter(|method| method.name == name) {
+                let node = module.key(method.id);
+                self.declarations.method_node_types.insert(node, ty.clone());
+                let Some(methods) = self.declarations.impl_methods.get_mut(name) else {
+                    continue;
+                };
+                for entry in methods.iter_mut().filter(|entry| entry.node == node) {
+                    let old = std::mem::replace(&mut entry.ty, ty.clone());
+                    // The type a call by name finds, when it is this one's.
+                    if let Type::Named(owner, _) = &entry.self_type {
+                        let key = owner.member(name, SymbolKind::Method);
+                        if let Some(global) = self.declarations.global_types.get_mut(&key) {
+                            if *global == old {
+                                *global = ty.clone();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// T0042 when `method` does not take its receiver the trait's way or its
+    /// type differs from the trait's signature under `map`. Gives the
+    /// method's type when it takes the trait's reads of `Copy` types.
+    fn compare_with_trait(
+        &mut self,
+        trait_module: usize,
+        expected: &Function,
+        module_index: usize,
+        method: &Function,
+        map: &HashMap<NodeKey, Type>,
+        renamed: &HashMap<NodeKey, Type>,
+    ) -> Option<Type> {
+        let mut adopted = None;
+        let declaring = &self.project.modules[trait_module];
+        let module = &self.project.modules[module_index];
+        let expected_receiver = expected.declared_receiver();
+        let receiver = method.declared_receiver();
+        // A generic trait method's parameters are the impl method's, in order.
+        let mut map = map.clone();
+        for (declared, own) in expected.type_parameters.iter().zip(&method.type_parameters) {
+            map.insert(
+                declaring.key(declared.id),
+                self.parameter_type(module.key(own.id)),
+            );
+        }
+        let reason = if expected.type_parameters.len() != method.type_parameters.len() {
+            Some(format!(
+                "it takes {} type parameters, but the trait's takes {}",
+                method.type_parameters.len(),
+                expected.type_parameters.len()
+            ))
+        } else if expected_receiver != receiver {
+            Some(format!(
+                "it takes {}, but the trait's takes {}",
+                describe_receiver(receiver),
+                describe_receiver(expected_receiver)
+            ))
+        } else {
+            let declared = self.trait_method_type(trait_module, expected);
+            let wanted = substitute(&substitute(&declared, &map), renamed);
+            let wanted = self.resolve_type(&wanted);
+            let actual = self
+                .declarations
+                .method_node_types
+                .get(&module.key(method.id))
+                .map(|ty| self.resolve_type(ty))
+                .unwrap_or(Type::Error);
+            let actual = match self.copy_reads_of_the_trait(&wanted, &actual, method) {
+                Some(ty) => {
+                    adopted = Some(ty.clone());
+                    ty
+                }
+                None => actual,
+            };
+            if compatible(&wanted, &actual) {
+                // Types the impl leaves out take the trait's.
+                self.unify(
+                    wanted,
+                    actual,
+                    module.source.range(method.span),
+                    "trait method",
+                );
+                None
+            } else {
+                Some(format!(
+                    "it has type `{}`, but the trait's signature is `{}`",
+                    display_type(&actual),
+                    display_type(&wanted)
+                ))
+            }
+        };
+        if let Some(reason) = reason {
+            let mut diagnostic = Diagnostic::error(
+                "T0042",
+                format!(
+                    "method `{}` does not match its trait: {reason}",
+                    method.name
+                ),
+                module.source.range(method.span),
+            );
+            diagnostic.related.push(RelatedLocation {
+                message: "the trait declares it here".to_owned(),
+                range: declaring.source.range(expected.span),
+            });
+            self.output.diagnostics.push(diagnostic);
+        }
+        adopted
+    }
+
+    /// The impl method's type `actual` with each parameter written by value
+    /// with no mode, where the trait reads a `Copy` type, taken as the
+    /// trait's read: one trait method has one way to be called, through a
+    /// bound, a `dyn` value or a method value (02 §06.01.06 "Modes").
+    /// `None` when there is none.
+    fn copy_reads_of_the_trait(
+        &self,
+        wanted: &Type,
+        actual: &Type,
+        method: &Function,
+    ) -> Option<Type> {
+        let (Type::Function(wanted, _), Type::Function(given, result)) = (wanted, actual) else {
+            return None;
+        };
+        let written = method
+            .parameters
+            .iter()
+            .skip(usize::from(method.declared_receiver().is_some()));
+        let mut changed = false;
+        let parameters = given
+            .iter()
+            .zip(written.map(Some).chain(std::iter::repeat(None)))
+            .enumerate()
+            .map(|(index, (given, written))| {
+                let bare = written.is_some_and(|parameter| {
+                    parameter.mode == ParameterMode::Read
+                        && parameter
+                            .ty
+                            .as_ref()
+                            .is_some_and(|ty| ty.references.is_empty())
+                });
+                match wanted.get(index) {
+                    Some(
+                        read @ Type::Reference {
+                            mutable: false,
+                            target,
+                        },
+                    ) if bare
+                        && **target == *given
+                        && closures::is_copy_type(given, &self.declarations.copy_types) =>
+                    {
+                        changed = true;
+                        read.clone()
+                    }
+                    _ => given.clone(),
+                }
+            })
+            .collect();
+        changed.then(|| Type::Function(parameters, result.clone()))
+    }
+
+    /// Inserting the trait's signature into the schema's impl block, when it
+    /// means the same there: the trait has no type parameters, so the text
+    /// names only `Self`, `Self.Item` and types visible in both modules.
+    fn missing_method_repair(
+        &self,
+        trait_decl: &TraitDeclaration,
+        trait_module: usize,
+        expected: &Function,
+        primary_module: usize,
+        primary: &ImplDeclaration,
+    ) -> Option<Repair> {
+        if !trait_decl.type_parameters.is_empty() {
+            return None;
+        }
+        let module = &self.project.modules[primary_module];
+        let declaring = &self.project.modules[trait_module];
+        if module.kind != crate::project::ModuleKind::Schema
+            || module.module_path != declaring.module_path
+        {
+            return None;
+        }
+        let signature = declaring
+            .source
+            .text()
+            .get(expected.span.start as usize..expected.span.end as usize)?;
+        let block = module
+            .source
+            .text()
+            .get(primary.span.start as usize..primary.span.end as usize)?;
+        let brace = primary.span.start + block.rfind('}')? as u32;
+        Some(Repair {
+            label: format!("declare `{}` from the trait", expected.name),
+            certainty: RepairCertainty::Proven,
+            edits: vec![TextEdit {
+                range: module.source.range(Span {
+                    start: brace,
+                    end: brace,
+                }),
+                replacement: format!(" {signature} "),
+            }],
+        })
+    }
+}
+
+fn describe_receiver(receiver: Option<ReceiverMode>) -> &'static str {
+    match receiver {
+        None => "no `this`",
+        Some(ReceiverMode::Shared) => "`this`",
+        Some(ReceiverMode::Mutable) => "`mut this`",
+        Some(ReceiverMode::Consume) => "`move this`",
+    }
+}
+
+/// Whether two types are equal where both are known: an inference variable
+/// matches anything.
+pub(super) fn compatible(left: &Type, right: &Type) -> bool {
+    let all = |left: &[Type], right: &[Type]| {
+        left.len() == right.len() && left.iter().zip(right).all(|(l, r)| compatible(l, r))
+    };
+    match (left, right) {
+        (Type::Variable(_), _) | (_, Type::Variable(_)) => true,
+        (Type::Error, _) | (_, Type::Error) => true,
+        (Type::Named(left_key, left_args), Type::Named(right_key, right_args)) => {
+            left_key == right_key && all(left_args, right_args)
+        }
+        (
+            Type::Reference {
+                mutable: left_mutable,
+                target: left_target,
+            },
+            Type::Reference {
+                mutable: right_mutable,
+                target: right_target,
+            },
+        ) => left_mutable == right_mutable && compatible(left_target, right_target),
+        (Type::Function(left_params, left_result), Type::Function(right_params, right_result)) => {
+            all(left_params, right_params) && compatible(left_result, right_result)
+        }
+        (Type::Tuple(left), Type::Tuple(right)) => all(left, right),
+        _ => left == right,
+    }
+}
+
+/// T0047: a second impl of one trait, at the same arguments, for one type.
+fn repeated_impl(
+    trait_written: &str,
+    target: &str,
+    range: SourceRange,
+    first: SourceRange,
+) -> Diagnostic {
+    let mut diagnostic = Diagnostic::error(
+        "T0047",
+        format!(
+            "`{target}` already implements `{trait_written}`; a type has one impl of a trait at each set of arguments"
+        ),
+        range,
+    );
+    diagnostic.related.push(RelatedLocation {
+        message: "the first impl is here".to_owned(),
+        range: first,
+    });
+    diagnostic
+}

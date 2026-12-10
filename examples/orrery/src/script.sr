@@ -1,0 +1,384 @@
+// A script's text → commands. Grammar:
+//
+//     script  := command*
+//     command := ("star" | "planet") name "mass" number "at" number number "vel" number number
+//              | "ship" name "at" number number "vel" number number "fuel" number order
+//              | "run" count
+//              | "report"
+//              | "repeat" count "{" command* "}"
+//     order   := "coast" | "chase" name "gain" number | "brake" name
+//
+// `#` starts a comment that runs to the end of the line. Every parse
+// function takes the position by value and returns what it read with the
+// position after it.
+
+let NEWLINE: u8 = 10;
+let SPACE: u8 = 32;
+let HASH: u8 = 35;
+let MINUS: u8 = 45;
+let DOT: u8 = 46;
+let ZERO: u8 = 48;
+let NINE: u8 = 57;
+let LOWER_A: u8 = 97;
+let LOWER_Z: u8 = 122;
+let OPEN: u8 = 123;
+let CLOSE: u8 = 125;
+
+let isLetter(b: u8): bool { return b >= LOWER_A && b <= LOWER_Z; }
+let isDigit(b: u8): bool { return b >= ZERO && b <= NINE; }
+
+// Whether a digit is at `at`; false past the end.
+let digitAt(bytes: Slice<u8>, at: usize): bool {
+  return at < Slice.len(bytes) && isDigit(bytes[at]);
+}
+
+// The offset just past the run of bytes from `start` that `check` accepts.
+let skipWhile<F: Fn(u8) -> bool>(bytes: Slice<u8>, start: usize, move check: F): usize {
+  let mut at = start;
+
+  while (at < Slice.len(bytes) && check(bytes[at])) {
+    at = at + 1;
+  }
+
+  return at;
+}
+
+// The number at `start` (`-12`, `3.75`) and the offset just past it. The
+// caller has checked that a digit follows the optional sign.
+let scanNumber(bytes: Slice<u8>, start: usize): (f64, usize) {
+  let negative = bytes[start] == MINUS;
+  let mut at = negative ? start + 1 : start;
+  let mut whole: f64 = 0.0;
+
+  while (digitAt(bytes, at)) {
+    whole = whole * 10.0 + f64.from(bytes[at] - ZERO);
+    at = at + 1;
+  }
+
+  let mut part: f64 = 0.0;
+  let mut scale: f64 = 1.0;
+
+  if (at < Slice.len(bytes) && bytes[at] == DOT) {
+    at = at + 1;
+
+    while (digitAt(bytes, at)) {
+      part = part * 10.0 + f64.from(bytes[at] - ZERO);
+      scale = scale * 10.0;
+      at = at + 1;
+    }
+  }
+
+  let value = whole + part / scale;
+  return (negative ? -value : value, at);
+}
+
+// Fills `tokens`, which the caller made in its arena, and returns how many
+// there are. The list always ends with `End`.
+@effects(alloc)
+export let lex(bytes: Slice<u8>, mut tokens: Vec<Token, Arena>): Result<usize, ScriptError> {
+  let size = Slice.len(bytes);
+  let mut at: usize = 0;
+
+  while (at < size) {
+    at = try lexAt(bytes, at, tokens);
+  }
+
+  Vec.push(tokens, Token { kind: TokenKind.End; at: size });
+  return Result.Ok { value: Vec.len(tokens) };
+}
+
+// Reads the space, comment or token at `at`, pushes a token if it is one,
+// and returns the offset just past it.
+@effects(alloc)
+let lexAt(bytes: Slice<u8>, at: usize, mut tokens: Vec<Token, Arena>): Result<usize, ScriptError> {
+  let b = bytes[at];
+
+  if (b == SPACE || b == NEWLINE) {
+    return Result.Ok { value: at + 1 };
+  }
+
+  if (b == HASH) {
+    return Result.Ok { value: skipWhile(bytes, at, (c: u8) => { return c != NEWLINE; }) };
+  }
+
+  if (isLetter(b)) {
+    let end = skipWhile(bytes, at, isLetter);
+    Vec.push(tokens, Token { kind: TokenKind.Word { len: end - at }; at: at });
+    return Result.Ok { value: end };
+  }
+
+  if (isDigit(b) || (b == MINUS && digitAt(bytes, at + 1))) {
+    let (value, end) = scanNumber(bytes, at);
+    Vec.push(tokens, Token { kind: TokenKind.Number { value: value }; at: at });
+    return Result.Ok { value: end };
+  }
+
+  if (b != OPEN && b != CLOSE) {
+    return Result.Err { error: ScriptError.UnexpectedByte { at: at } };
+  }
+
+  Vec.push(tokens, Token { kind: b == OPEN ? TokenKind.Open : TokenKind.Close; at: at });
+  return Result.Ok { value: at + 1 };
+}
+
+// The text of a word token; empty for any other token.
+let wordOf(text: str, token: Token): str {
+  let len: usize = match (token.kind) {
+    TokenKind.Word { len }     => { len }
+    TokenKind.Number { value } => { 0 }
+    TokenKind.Open             => { 0 }
+    TokenKind.Close            => { 0 }
+    TokenKind.End              => { 0 }
+  };
+
+  return text[token.at..token.at + len];
+}
+
+let missing(what: Wanted, token: Token): ScriptError {
+  return ScriptError.Expected { what: what; at: token.at };
+}
+
+// Reads the word `expected` and returns the position after it.
+let keyword(text: str, tokens: Slice<Token>, pos: usize, expected: str): Result<usize, ScriptError> {
+  return
+    wordOf(text, tokens[pos]) == expected
+    ? Result.Ok { value: pos + 1 }
+    : Result.Err { error: missing(Wanted.Keyword, tokens[pos]) };
+}
+
+let number(tokens: Slice<Token>, pos: usize): Result<(f64, usize), ScriptError> {
+  return match (tokens[pos].kind) {
+    TokenKind.Number { value } => { Result.Ok { value: (value, pos + 1) } }
+    TokenKind.Word { len }     => { Result.Err { error: missing(Wanted.Number, tokens[pos]) } }
+    TokenKind.Open             => { Result.Err { error: missing(Wanted.Number, tokens[pos]) } }
+    TokenKind.Close            => { Result.Err { error: missing(Wanted.Number, tokens[pos]) } }
+    TokenKind.End              => { Result.Err { error: missing(Wanted.Number, tokens[pos]) } }
+  };
+}
+
+// A whole number of at least 1: the conversion is checked, and a number
+// with a fraction is not a count.
+let count(tokens: Slice<Token>, pos: usize): Result<(u32, usize), ScriptError> {
+  let wrong = missing(Wanted.Count, tokens[pos]);
+
+  let (value, next) = try (number(tokens, pos)
+    |> Result.mapErr($, (e: ScriptError) => { return wrong; }));
+
+  let whole = try (u32.tryFrom(value) |> Option.okOr($, wrong));
+
+  return
+    whole >= 1 && f64.from(whole) == value
+    ? Result.Ok { value: (whole, next) }
+    : Result.Err { error: wrong };
+}
+
+@effects(alloc)
+let name(text: str, tokens: Slice<Token>, pos: usize): Result<(String, usize), ScriptError> {
+  let word = wordOf(text, tokens[pos]);
+
+  if (String.len(word) == 0) {
+    return Result.Err { error: missing(Wanted.Name, tokens[pos]) };
+  }
+
+  return Result.Ok { value: (String.from(word), pos + 1) };
+}
+
+// `label x y`, as in `at 100 0`.
+let vector(text: str, tokens: Slice<Token>, pos: usize, label: str): Result<(Vec2, usize), ScriptError> {
+  let first = try keyword(text, tokens, pos, label);
+  let (x, second) = try number(tokens, first);
+  let (y, next) = try number(tokens, second);
+  return Result.Ok { value: (Vec2 { x: x; y: y }, next) };
+}
+
+@effects(alloc)
+let order(text: str, tokens: Slice<Token>, pos: usize): Result<(Order, usize), ScriptError> {
+  let word = wordOf(text, tokens[pos]);
+
+  if (word == "coast") {
+    return Result.Ok { value: (Order.Coast, pos + 1) };
+  }
+
+  if (word == "chase") {
+    let (target, afterName) = try name(text, tokens, pos + 1);
+    let (gain, next) = try number(tokens, try keyword(text, tokens, afterName, "gain"));
+
+    return Result.Ok {
+      value: (Order.Chase { target: target; gain: gain; at: tokens[pos + 1].at }, next);
+    };
+  }
+
+  if (word == "brake") {
+    let (target, next) = try name(text, tokens, pos + 1);
+    return Result.Ok { value: (Order.Brake { target: target; at: tokens[pos + 1].at }, next) };
+  }
+
+  return Result.Err { error: ScriptError.UnknownOrder { at: tokens[pos].at } };
+}
+
+// A star or planet (`kind`), from the name on.
+@effects(alloc)
+let massive(text: str, tokens: Slice<Token>, pos: usize, kind: BodyKind): Result<(Command, usize), ScriptError> {
+  let (called, afterName) = try name(text, tokens, pos);
+  let (mass, afterMass) = try number(tokens, try keyword(text, tokens, afterName, "mass"));
+  let (position, afterAt) = try vector(text, tokens, afterMass, "at");
+  let (velocity, next) = try vector(text, tokens, afterAt, "vel");
+
+  let spawn = Command.Spawn {
+    kind: kind;
+    name: called;
+    mass: mass;
+    position: position;
+    velocity: velocity;
+    order: Order.Coast;
+  };
+
+  return Result.Ok { value: (spawn, next) };
+}
+
+// A ship has no mass: it is pulled, and pulls nothing.
+@effects(alloc)
+let ship(text: str, tokens: Slice<Token>, pos: usize): Result<(Command, usize), ScriptError> {
+  let (called, afterName) = try name(text, tokens, pos);
+  let (position, afterAt) = try vector(text, tokens, afterName, "at");
+  let (velocity, afterVel) = try vector(text, tokens, afterAt, "vel");
+  let (fuel, afterFuel) = try number(tokens, try keyword(text, tokens, afterVel, "fuel"));
+  let (orders, next) = try order(text, tokens, afterFuel);
+
+  // A ship's `mass` field carries its fuel until it is spawned.
+  let spawn = Command.Spawn {
+    kind: BodyKind.Ship;
+    name: called;
+    mass: fuel;
+    position: position;
+    velocity: velocity;
+    order: orders;
+  };
+
+  return Result.Ok { value: (spawn, next) };
+}
+
+@effects(alloc)
+let rec command(text: str, tokens: Slice<Token>, pos: usize): Result<(Command, usize), ScriptError> {
+  let word = wordOf(text, tokens[pos]);
+
+  if (word == "star") {
+    return massive(text, tokens, pos + 1, BodyKind.Star);
+  }
+
+  if (word == "planet") {
+    return massive(text, tokens, pos + 1, BodyKind.Planet);
+  }
+
+  if (word == "ship") {
+    return ship(text, tokens, pos + 1);
+  }
+
+  if (word == "report") {
+    return Result.Ok { value: (Command.Report, pos + 1) };
+  }
+
+  if (word == "run") {
+    let (ticks, next) = try count(tokens, pos + 1);
+    return Result.Ok { value: (Command.Run { ticks: ticks }, next) };
+  }
+
+  if (word == "repeat") {
+    let (times, open) = try count(tokens, pos + 1);
+    let (body, next) = try block(text, tokens, open);
+    return Result.Ok { value: (Command.Repeat { count: times; body: body }, next) };
+  }
+
+  return Result.Err { error: ScriptError.UnknownCommand { at: tokens[pos].at } };
+}
+
+// Commands up to the end of the script or, when `nested`, up to the `}`
+// that closes the block. Outside a block a `}` is no command, so `command`
+// reports it.
+@effects(alloc)
+let rec commands(text: str, tokens: Slice<Token>, start: usize, nested: bool): Result<(Vec<Command>, usize), ScriptError> {
+  let mut list: Vec<Command> = Vec.new();
+  let mut pos = start;
+  let mut open = true;
+
+  while (open) {
+    let done = match (tokens[pos].kind) {
+      TokenKind.Close            => { nested }
+      TokenKind.End              => { true }
+      TokenKind.Word { len }     => { false }
+      TokenKind.Number { value } => { false }
+      TokenKind.Open             => { false }
+    };
+
+    if (done) {
+      open = false;
+    }
+    else {
+      let (next, after) = try command(text, tokens, pos);
+      Vec.push(mut list, move next);
+      pos = after;
+    }
+  }
+
+  return Result.Ok { value: (list, pos) };
+}
+
+// `{ command* }`, and the position after the `}`.
+@effects(alloc)
+let rec block(text: str, tokens: Slice<Token>, pos: usize): Result<(Vec<Command>, usize), ScriptError> {
+  let opens = match (tokens[pos].kind) {
+    TokenKind.Open             => { true }
+    TokenKind.Close            => { false }
+    TokenKind.End              => { false }
+    TokenKind.Word { len }     => { false }
+    TokenKind.Number { value } => { false }
+  };
+
+  if (!opens) {
+    return Result.Err { error: missing(Wanted.Block, tokens[pos]) };
+  }
+
+  let (body, end) = try commands(text, tokens, pos + 1, true);
+
+  return match (tokens[end].kind) {
+    TokenKind.Close => {
+      Result.Ok { value: (body, end + 1) }
+    }
+    TokenKind.End => {
+      Result.Err { error: ScriptError.UnclosedBlock { at: tokens[pos].at } }
+    }
+    TokenKind.Open => {
+      Result.Err { error: ScriptError.UnclosedBlock { at: tokens[pos].at } }
+    }
+    TokenKind.Word { len } => {
+      Result.Err { error: ScriptError.UnclosedBlock { at: tokens[pos].at } }
+    }
+    TokenKind.Number { value } => {
+      Result.Err { error: ScriptError.UnclosedBlock { at: tokens[pos].at } }
+    }
+  };
+}
+
+@effects(alloc)
+export let parse(text: str, tokens: Slice<Token>): Result<Vec<Command>, ScriptError> {
+  let (list, end) = try commands(text, tokens, 0, false);
+
+  // Outside a block, `commands` stops only at `End`.
+  return match (tokens[end].kind) {
+    TokenKind.End => {
+      Result.Ok { value: list }
+    }
+    TokenKind.Close => {
+      Result.Err { error: ScriptError.UnknownCommand { at: tokens[end].at } }
+    }
+    TokenKind.Open => {
+      Result.Err { error: ScriptError.UnknownCommand { at: tokens[end].at } }
+    }
+    TokenKind.Word { len } => {
+      Result.Err { error: ScriptError.UnknownCommand { at: tokens[end].at } }
+    }
+    TokenKind.Number { value } => {
+      Result.Err { error: ScriptError.UnknownCommand { at: tokens[end].at } }
+    }
+  };
+}

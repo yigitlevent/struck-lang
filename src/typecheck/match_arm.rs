@@ -1,0 +1,901 @@
+//! `match` checking: each arm's pattern is typed against the scrutinee and
+//! reduced to a [`Space`], the part of the scrutinee's values it covers.
+//! Exhaustiveness and overlap are then decided over those spaces, nested
+//! patterns included, by the usual usefulness check: an arm overlaps when
+//! the arms before it already cover everything it covers, and the match is
+//! exhaustive when no value escapes every arm.
+
+use crate::diagnostic::{Diagnostic, Repair, RepairCertainty, TextEdit};
+use crate::resolver::{ResolvedModule, SymbolKind};
+use std::collections::BTreeSet;
+
+use super::*;
+
+/// The union a scrutinee or field has: its key and variants.
+struct Union {
+    key: SymbolKey,
+    /// The union's type arguments, for its variants' field types.
+    arguments: Vec<Type>,
+    variants: Vec<VariantDeclaration>,
+}
+
+/// One case of a type with a finite set of cases.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Case {
+    /// The variant at this index of the union.
+    Variant(usize),
+    /// A literal of a non-union type, such as `true` or `42`.
+    Literal(String),
+    /// A tuple: its one case, whose fields are its elements.
+    Tuple,
+}
+
+/// The values a pattern covers.
+#[derive(Clone, Debug)]
+enum Space {
+    /// Every value: a binding, `_`, or a payload binding's fields.
+    Any,
+    /// The values of one case whose fields are in these spaces, in the
+    /// order the case declares its fields.
+    Case(Case, Vec<Space>),
+}
+
+impl<'a> TypeChecker<'a> {
+    pub(crate) fn infer_match(
+        &mut self,
+        module_index: usize,
+        scrutinee: &Expression,
+        arms: &[MatchArm],
+        expected: Option<Type>,
+    ) -> Type {
+        let module = &self.project.modules[module_index];
+        // With no expected type, the arms whose value is a number literal
+        // share one unknown, so they take their width from another arm, in
+        // either order.
+        let literal_arms = expected.is_none().then(|| self.fresh_variable());
+        let scrutinee_type = self.infer_expression(module_index, scrutinee, None);
+        // A value typed as one variant matches as its union, so its arms
+        // name the union's variants.
+        // A reference to a union is matched through it (02 §06.01.06):
+        // `Some { value: mut row }` then changes the referent's payload.
+        let mut through = None;
+        let scrutinee_type = match self.resolve_type(&scrutinee_type) {
+            Type::Reference { mutable, target }
+                if self.union_of(&self.variant_union(&target)).is_some() =>
+            {
+                through = Some(mutable);
+                self.output
+                    .elaborations
+                    .insert(module.key(scrutinee.id), Elaboration::Read);
+                self.variant_union(&target)
+            }
+            Type::Reference { mutable, target } => Type::Reference {
+                mutable,
+                target: Box::new(self.variant_union(&target)),
+            },
+            other => self.variant_union(&other),
+        };
+        let union = self.union_of(&scrutinee_type);
+
+        // A `mut` binding writes into the matched value, so a place it
+        // names must be writable (06 §15.03).
+        let writable = match through {
+            Some(mutable) => mutable,
+            None => {
+                !self.is_local_place(module, scrutinee) || self.is_mutable_place(module, scrutinee)
+            }
+        };
+        if arms.iter().any(|arm| has_ref_mut(&arm.pattern)) && !writable {
+            self.error(
+                "T0024",
+                "a `mut` pattern binding writes into the matched value, which is not writable: match a `mut` place or a `ViewMut<T>`",
+                module.source.range(scrutinee.span),
+            );
+        }
+
+        let mut arm_types = Vec::new();
+        let mut rows: Vec<Vec<Space>> = Vec::new();
+        let mut named = BTreeSet::new();
+        for arm in arms {
+            let reported = self.output.diagnostics.len();
+            let outer = std::mem::replace(&mut self.state.matched_through, through.is_some());
+            let space = self.check_pattern(
+                module_index,
+                &arm.pattern,
+                &scrutinee_type,
+                union.as_ref(),
+                &named,
+            );
+            self.state.matched_through = outer;
+            // An arm with an error in its pattern counts for nothing, so its
+            // error isn't repeated as an overlap.
+            if self.output.diagnostics.len() == reported {
+                if let Some(space) = space {
+                    let types = [scrutinee_type.clone()];
+                    if !self.useful(&rows, std::slice::from_ref(&space), &types) {
+                        self.error(
+                            "T0026",
+                            "match arm overlaps with previous arms",
+                            module.source.range(arm.span),
+                        );
+                    }
+                    if let Space::Case(Case::Variant(index), _) = &space {
+                        named.insert(*index);
+                    }
+                    rows.push(vec![space]);
+                }
+            }
+            let hint = match (&literal_arms, &arm.block.tail) {
+                (Some(shared), Some(tail)) if super::infer::is_number_literal(tail) => {
+                    Some(shared.clone())
+                }
+                _ => expected.clone(),
+            };
+            arm_types.push(self.check_block_expecting(module_index, &arm.block, hint));
+        }
+
+        let missing = self.missing(&rows, std::slice::from_ref(&scrutinee_type), true);
+        // Other scrutinee types are reported where a pattern doesn't fit.
+        let checked = union.is_some()
+            || matches!(
+                scrutinee_type,
+                Type::Tuple(_)
+                    | Type::Bool
+                    | Type::Integer { .. }
+                    | Type::Isize
+                    | Type::Usize
+                    | Type::Float { .. }
+                    | Type::Char
+                    | Type::Str
+            );
+        if checked && !missing.is_empty() {
+            let missing: Vec<String> = missing.into_iter().flatten().collect();
+            let message = if missing.iter().any(|case| case == "_") {
+                format!(
+                    "match on `{}` is not exhaustive: its values can't all be listed, so convert to a union or use `if`",
+                    display_type(&scrutinee_type)
+                )
+            } else {
+                format!(
+                    "match expression is not exhaustive: missing {}",
+                    quoted_list(&missing)
+                )
+            };
+            self.error("T0025", message, module.source.range(scrutinee.span));
+        }
+
+        if arm_types.is_empty() {
+            return Type::Unit;
+        }
+        self.join_branches(
+            arm_types,
+            module.source.range(scrutinee.span),
+            "match expression arms",
+        )
+    }
+
+    /// The union named by `ty`, if it is one.
+    fn union_of(&self, ty: &Type) -> Option<Union> {
+        let Type::Named(key, arguments) = ty else {
+            return None;
+        };
+        let (_, declaration) = self.declarations.type_definitions.get(key)?;
+        match &declaration.definition {
+            TypeDefinition::Union(variants) => Some(Union {
+                key: key.clone(),
+                arguments: arguments.clone(),
+                variants: variants.clone(),
+            }),
+            _ => None,
+        }
+    }
+
+    /// Checks `pattern` against a value of type `ty`, binds the names it
+    /// declares, and returns the values it covers; `None` when it is
+    /// malformed. `named` is the variants earlier arms named, for the repair
+    /// of an unknown variant.
+    /// Binds the part `node` of type `ty`: a view of it when it is matched
+    /// through a reference and isn't `Copy` (02 §06.01.06 "`for` bindings
+    /// and patterns"), else the part itself.
+    fn bind_part(&mut self, module_index: usize, node: NodeId, ty: &Type) {
+        let module = &self.project.modules[module_index];
+        let resolved = self.resolve_type(ty);
+        let views = self.state.matched_through
+            && !matches!(
+                resolved,
+                Type::Error | Type::Never | Type::Variable(_) | Type::Reference { .. }
+            )
+            && !super::closures::is_copy_type(&resolved, &self.declarations.copy_types);
+        if views {
+            self.output
+                .elaborations
+                .insert(module.key(node), Elaboration::ViewBinding);
+            let view = Type::Reference {
+                mutable: false,
+                target: Box::new(ty.clone()),
+            };
+            self.bind(module, node, view);
+        } else {
+            self.bind(module, node, ty.clone());
+        }
+    }
+
+    fn check_pattern(
+        &mut self,
+        module_index: usize,
+        pattern: &Pattern,
+        ty: &Type,
+        union: Option<&Union>,
+        named: &BTreeSet<usize>,
+    ) -> Option<Space> {
+        let module = &self.project.modules[module_index];
+        match &pattern.kind {
+            PatternKind::Move(inner) | PatternKind::Copy(inner) => {
+                self.check_pattern(module_index, inner, ty, union, named)
+            }
+            PatternKind::Binding { name } => {
+                if let Some(union) = union {
+                    if union
+                        .variants
+                        .iter()
+                        .any(|v| v.is_named() && &v.name == name)
+                    {
+                        self.binding_reuses_variant(module, pattern.span, name, union, true);
+                        return None;
+                    }
+                }
+                self.bind_part(module_index, pattern.id, ty);
+                Some(Space::Any)
+            }
+            PatternKind::Reference { mutable, name } => {
+                if let Some(union) = union {
+                    if union
+                        .variants
+                        .iter()
+                        .any(|v| v.is_named() && &v.name == name)
+                    {
+                        self.binding_reuses_variant(module, pattern.span, name, union, true);
+                        return None;
+                    }
+                }
+                // `mut name` on a `&mut T` binds it as it is (02 §06.01.06).
+                if *mutable
+                    && matches!(self.resolve_type(ty), Type::Reference { mutable: true, .. })
+                {
+                    self.bind(module, pattern.id, ty.clone());
+                    self.output
+                        .elaborations
+                        .insert(module.key(pattern.id), Elaboration::BindAsIs);
+                    return Some(Space::Any);
+                }
+                let borrowed = Type::Reference {
+                    mutable: *mutable,
+                    target: Box::new(ty.clone()),
+                };
+                self.bind(module, pattern.id, borrowed);
+                Some(Space::Any)
+            }
+            PatternKind::Ignore => Some(Space::Any),
+            PatternKind::Literal(literal) => {
+                if let Some(union) = union {
+                    let text = literal.source_text();
+                    let index = union.variants.iter().position(|variant| {
+                        variant.form == VariantForm::Literal && variant.name == text
+                    });
+                    let Some(index) = index else {
+                        self.unknown_variant(module, pattern, &text, union, named);
+                        return None;
+                    };
+                    return Some(Space::Case(Case::Variant(index), Vec::new()));
+                }
+                let expression = Expression {
+                    id: pattern.id,
+                    kind: ExpressionKind::Literal(literal.clone()),
+                    span: pattern.span,
+                };
+                // `1` against a `u8` scrutinee is a `u8` (06 §15.09).
+                let expected = Some(ty.clone()).filter(|ty| is_numeric(&self.resolve_type(ty)));
+                let literal_type = self.infer_expression(module_index, &expression, expected);
+                self.unify(
+                    ty.clone(),
+                    literal_type,
+                    module.source.range(pattern.span),
+                    "match pattern",
+                );
+                Some(Space::Case(
+                    Case::Literal(literal.source_text()),
+                    Vec::new(),
+                ))
+            }
+            PatternKind::Variant { path, payload } => {
+                let Some(union) = union else {
+                    self.not_a_union(module, pattern, ty);
+                    return None;
+                };
+                let name = path.last()?;
+                let qualifier_matches = match path.as_slice() {
+                    [_] => true,
+                    [qualifier, _] => *qualifier == union.key.name,
+                    _ => false,
+                };
+                let index = union
+                    .variants
+                    .iter()
+                    .position(|variant| variant.is_named() && &variant.name == name)
+                    .filter(|_| qualifier_matches);
+                let Some(index) = index else {
+                    self.unknown_variant(module, pattern, &path.join("."), union, named);
+                    return None;
+                };
+                let fields = self.check_payload(module_index, pattern, union, index, payload)?;
+                Some(Space::Case(Case::Variant(index), fields))
+            }
+            PatternKind::Record(fields) => {
+                let wanted: BTreeSet<&str> = fields.iter().map(|f| f.name.as_str()).collect();
+                let index = union.and_then(|union| {
+                    union.variants.iter().position(|variant| {
+                        variant.form == VariantForm::AnonymousRecord
+                            && variant.fields.as_ref().is_some_and(|declared| {
+                                declared
+                                    .iter()
+                                    .map(|d| d.name.as_str())
+                                    .collect::<BTreeSet<_>>()
+                                    == wanted
+                            })
+                    })
+                });
+                let (Some(union), Some(index)) = (union, index) else {
+                    let names: Vec<String> = fields.iter().map(|f| f.name.clone()).collect();
+                    self.error(
+                        "T0028",
+                        format!(
+                            "no anonymous record variant of `{}` has exactly the fields {}",
+                            display_type(ty),
+                            quoted_list(&names)
+                        ),
+                        module.source.range(pattern.span),
+                    );
+                    return None;
+                };
+                let payload = VariantPayload::Record(fields.clone());
+                let fields = self.check_payload(module_index, pattern, union, index, &payload)?;
+                Some(Space::Case(Case::Variant(index), fields))
+            }
+            PatternKind::Tuple(elements) => {
+                if let Type::Tuple(types) = self.resolve_type(ty) {
+                    if types.len() == elements.len() {
+                        let spaces = elements
+                            .iter()
+                            .zip(&types)
+                            .map(|(element, ty)| {
+                                let union = self.union_of(&self.resolve_type(ty));
+                                self.check_pattern(
+                                    module_index,
+                                    element,
+                                    ty,
+                                    union.as_ref(),
+                                    &BTreeSet::new(),
+                                )
+                                .unwrap_or(Space::Any)
+                            })
+                            .collect();
+                        return Some(Space::Case(Case::Tuple, spaces));
+                    }
+                }
+                self.error(
+                    "T0028",
+                    format!(
+                        "a tuple pattern can't match a value of type `{}`",
+                        display_type(ty)
+                    ),
+                    module.source.range(pattern.span),
+                );
+                None
+            }
+        }
+    }
+
+    /// Checks a variant pattern's payload against the variant's declaration
+    /// and returns the spaces of the variant's fields, in declaration order.
+    fn check_payload(
+        &mut self,
+        module_index: usize,
+        pattern: &Pattern,
+        union: &Union,
+        index: usize,
+        payload: &VariantPayload,
+    ) -> Option<Vec<Space>> {
+        let module = &self.project.modules[module_index];
+        let variant = &union.variants[index];
+        let declared = self.variant_field_types(union, index);
+        match payload {
+            VariantPayload::None => Some(vec![Space::Any; declared.len()]),
+            VariantPayload::Binding(name, node, span) => {
+                if union
+                    .variants
+                    .iter()
+                    .any(|v| v.is_named() && &v.name == name)
+                {
+                    self.binding_reuses_variant(module, *span, name, union, false);
+                    return None;
+                }
+                if let Some(schema) = self.adopted_schema(variant) {
+                    self.bind(module, *node, Type::Named(schema, Vec::new()));
+                } else if variant.fields.is_some() {
+                    self.bind(
+                        module,
+                        *node,
+                        Type::Named(variant_key(union, variant), union.arguments.clone()),
+                    );
+                } else {
+                    self.payload_mismatch(
+                        module,
+                        pattern,
+                        format!("unit variant `{}` has no payload to bind", variant.name),
+                    );
+                    return None;
+                }
+                Some(vec![Space::Any; declared.len()])
+            }
+            VariantPayload::Record(fields) => {
+                if self.variant_fields(variant).is_none() {
+                    self.payload_mismatch(
+                        module,
+                        pattern,
+                        format!(
+                            "record pattern on unit variant `{0}` is invalid — use `{0}` directly",
+                            variant.name
+                        ),
+                    );
+                    return None;
+                }
+                let mut spaces = vec![Space::Any; declared.len()];
+                for field in fields {
+                    let Some(position) = declared.iter().position(|(name, _)| *name == field.name)
+                    else {
+                        let names: Vec<String> =
+                            declared.iter().map(|(name, _)| name.clone()).collect();
+                        self.error(
+                            "T0006",
+                            format!(
+                                "variant `{}` has no field `{}`; its fields are {}",
+                                variant.name,
+                                field.name,
+                                quoted_list(&names)
+                            ),
+                            module.source.range(field.span),
+                        );
+                        continue;
+                    };
+                    let field_type = declared[position].1.clone();
+                    match &field.pattern {
+                        None => self.bind_part(module_index, field.id, &field_type),
+                        Some(inner) => {
+                            let resolved = self.resolve_type(&field_type);
+                            let field_union = self.union_of(&resolved);
+                            let space = self.check_pattern(
+                                module_index,
+                                inner,
+                                &field_type,
+                                field_union.as_ref(),
+                                &BTreeSet::new(),
+                            );
+                            spaces[position] = space.unwrap_or(Space::Any);
+                        }
+                    }
+                }
+                Some(spaces)
+            }
+        }
+    }
+
+    /// The fields a variant's record payload declares, with the index of the
+    /// module that declares them. `None` for a unit, numeric-code or literal
+    /// variant.
+    pub(crate) fn variant_fields(
+        &self,
+        variant: &VariantDeclaration,
+    ) -> Option<(usize, Vec<FieldDeclaration>)> {
+        if let Some(fields) = &variant.fields {
+            let (module_index, _) =
+                self.declarations
+                    .type_definitions
+                    .values()
+                    .find(|(_, declaration)| match &declaration.definition {
+                        TypeDefinition::Union(variants) => variants.contains(variant),
+                        _ => false,
+                    })?;
+            return Some((*module_index, fields.clone()));
+        }
+        let schema = self.adopted_schema(variant)?;
+        let (module_index, declaration) = self.declarations.type_definitions.get(&schema)?;
+        match &declaration.definition {
+            TypeDefinition::Schema(fields) | TypeDefinition::Record(fields) => {
+                Some((*module_index, fields.clone()))
+            }
+            TypeDefinition::Union(_) => None,
+        }
+    }
+
+    /// Each field of a variant's payload with its type, in declaration order.
+    fn variant_field_types(&mut self, union: &Union, index: usize) -> Vec<(String, Type)> {
+        let Some((declared_in, fields)) = self.variant_fields(&union.variants[index]) else {
+            return Vec::new();
+        };
+        let map = self.type_substitution(&union.key, &union.arguments);
+        fields
+            .iter()
+            .map(|field| {
+                let ty = self.declared_type(declared_in, &field.ty);
+                (field.name.clone(), generics::substitute(&ty, &map))
+            })
+            .collect()
+    }
+
+    /// The type a bare variant `| Rectangle` adopts: a schema or record named
+    /// like the variant.
+    fn adopted_schema(&self, variant: &VariantDeclaration) -> Option<SymbolKey> {
+        if !variant.is_named() || variant.fields.is_some() || variant.constant.is_some() {
+            return None;
+        }
+        self.declarations
+            .type_definitions
+            .iter()
+            .find(|(_, (_, declaration))| {
+                declaration.name == variant.name
+                    && matches!(
+                        declaration.definition,
+                        TypeDefinition::Schema(_) | TypeDefinition::Record(_)
+                    )
+            })
+            .map(|(key, _)| key.clone())
+    }
+
+    /// The type a destructuring `let` pattern asks for: a tuple of its
+    /// elements' shapes, each name or `_` a fresh variable.
+    pub(crate) fn pattern_shape(&mut self, pattern: &Pattern) -> Type {
+        match &pattern.kind {
+            PatternKind::Tuple(elements) => {
+                Type::Tuple(elements.iter().map(|e| self.pattern_shape(e)).collect())
+            }
+            _ => self.fresh_variable(),
+        }
+    }
+
+    /// Binds a destructuring `let` pattern's names to their element types.
+    pub(crate) fn bind_let_pattern(&mut self, module_index: usize, pattern: &Pattern, ty: &Type) {
+        let module = &self.project.modules[module_index];
+        match (&pattern.kind, self.resolve_type(ty)) {
+            (PatternKind::Tuple(elements), Type::Tuple(types)) if elements.len() == types.len() => {
+                for (element, ty) in elements.iter().zip(&types) {
+                    self.bind_let_pattern(module_index, element, ty);
+                }
+            }
+            (PatternKind::Binding { .. }, _) => {
+                let key = module.key(pattern.id);
+                self.state.local_types.insert(key, ty.clone());
+                self.state.local_mutability.insert(key, false);
+            }
+            // `mut name` (02 §06.01.06): a `&mut T` part is bound as it is;
+            // an owned part is a writable binding.
+            (PatternKind::Reference { mutable: true, .. }, resolved) => {
+                let key = module.key(pattern.id);
+                self.state.local_types.insert(key, ty.clone());
+                let owned = !matches!(resolved, Type::Reference { .. });
+                self.state.local_mutability.insert(key, owned);
+                self.output.elaborations.insert(key, Elaboration::BindAsIs);
+            }
+            _ => {}
+        }
+    }
+
+    fn bind(&mut self, module: &ResolvedModule, node: NodeId, ty: Type) {
+        self.state.local_types.insert(module.key(node), ty);
+    }
+
+    /// The cases of `ty`, each with its field types, or `None` when its
+    /// values can't all be listed.
+    fn cases(&mut self, ty: &Type) -> Option<Vec<(Case, Vec<Type>)>> {
+        let ty = self.resolve_type(ty);
+        if let Type::Tuple(elements) = ty {
+            return Some(vec![(Case::Tuple, elements)]);
+        }
+        if matches!(ty, Type::Bool) {
+            return Some(vec![
+                (Case::Literal("true".to_owned()), Vec::new()),
+                (Case::Literal("false".to_owned()), Vec::new()),
+            ]);
+        }
+        let union = self.union_of(&ty)?;
+        Some(
+            (0..union.variants.len())
+                .map(|index| {
+                    let fields = self.variant_field_types(&union, index);
+                    (
+                        Case::Variant(index),
+                        fields.into_iter().map(|(_, ty)| ty).collect(),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    /// The field types of `case` of `ty`.
+    fn case_fields(&mut self, ty: &Type, case: &Case) -> Vec<Type> {
+        match case {
+            Case::Literal(_) => Vec::new(),
+            Case::Tuple => match self.resolve_type(ty) {
+                Type::Tuple(elements) => elements,
+                _ => Vec::new(),
+            },
+            Case::Variant(index) => self
+                .cases(ty)
+                .and_then(|cases| cases.into_iter().nth(*index))
+                .map(|(_, fields)| fields)
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Whether the value vector `values` (of `types`) has a value no row of
+    /// `rows` covers.
+    fn useful(&mut self, rows: &[Vec<Space>], values: &[Space], types: &[Type]) -> bool {
+        let Some((head, rest)) = values.split_first() else {
+            return rows.is_empty();
+        };
+        match head {
+            Space::Case(case, fields) => {
+                let field_types = self.case_fields(&types[0], case);
+                let rows = specialize(rows, case, fields.len());
+                let values: Vec<Space> = fields.iter().chain(rest).cloned().collect();
+                let types: Vec<Type> = field_types.into_iter().chain(types[1..].to_vec()).collect();
+                self.useful(&rows, &values, &types)
+            }
+            Space::Any => {
+                let heads = head_cases(rows);
+                match self.cases(&types[0]) {
+                    Some(all) if all.iter().all(|(case, _)| heads.contains(case)) => {
+                        all.into_iter().any(|(case, field_types)| {
+                            let arity = field_types.len();
+                            let rows = specialize(rows, &case, arity);
+                            let values: Vec<Space> = std::iter::repeat_n(Space::Any, arity)
+                                .chain(rest.iter().cloned())
+                                .collect();
+                            let types: Vec<Type> =
+                                field_types.into_iter().chain(types[1..].to_vec()).collect();
+                            self.useful(&rows, &values, &types)
+                        })
+                    }
+                    _ => self.useful(&default_rows(rows), rest, &types[1..]),
+                }
+            }
+        }
+    }
+
+    /// The value vectors of `types` that no row of `rows` covers, written as
+    /// patterns (`_` for any value). `list_cases` splits the first column
+    /// into its cases even when no row names one, to list every missing
+    /// variant of the scrutinee.
+    fn missing(
+        &mut self,
+        rows: &[Vec<Space>],
+        types: &[Type],
+        list_cases: bool,
+    ) -> Vec<Vec<String>> {
+        let Some((first, rest)) = types.split_first() else {
+            return if rows.is_empty() {
+                vec![Vec::new()]
+            } else {
+                Vec::new()
+            };
+        };
+        let named_any = !head_cases(rows).is_empty();
+        match self.cases(first) {
+            Some(all) if named_any || list_cases => {
+                let mut missing = Vec::new();
+                for (case, field_types) in all {
+                    let arity = field_types.len();
+                    let specialized = specialize(rows, &case, arity);
+                    let types: Vec<Type> = field_types.into_iter().chain(rest.to_vec()).collect();
+                    for witness in self.missing(&specialized, &types, false) {
+                        let (fields, rest) = witness.split_at(arity);
+                        let mut row = vec![self.display_case(first, &case, fields)];
+                        row.extend(rest.iter().cloned());
+                        missing.push(row);
+                    }
+                }
+                missing
+            }
+            _ => self
+                .missing(&default_rows(rows), rest, false)
+                .into_iter()
+                .map(|witness| std::iter::once("_".to_owned()).chain(witness).collect())
+                .collect(),
+        }
+    }
+
+    /// `case` of `ty` written as a pattern, with the fields that aren't `_`.
+    fn display_case(&mut self, ty: &Type, case: &Case, fields: &[String]) -> String {
+        let index = match case {
+            Case::Literal(text) => return text.clone(),
+            Case::Tuple => return format!("({})", fields.join(", ")),
+            Case::Variant(index) => index,
+        };
+        let Some(union) = self.union_of(&self.resolve_type(ty)) else {
+            return "_".to_owned();
+        };
+        let names = self.variant_field_types(&union, *index);
+        let shown: Vec<String> = names
+            .iter()
+            .zip(fields)
+            .filter(|(_, field)| *field != "_")
+            .map(|((name, _), field)| format!("{name}: {field}"))
+            .collect();
+        let variant = &union.variants[*index];
+        if shown.is_empty() {
+            return variant.name.clone();
+        }
+        match variant.form {
+            VariantForm::AnonymousRecord => format!("{{ {} }}", shown.join(", ")),
+            _ => format!("{} {{ {} }}", variant.name, shown.join(", ")),
+        }
+    }
+
+    /// Reports a binding named like one of `union`'s variants. Inside a
+    /// field the name can only have meant the variant, so the repair
+    /// qualifies it.
+    fn binding_reuses_variant(
+        &mut self,
+        module: &ResolvedModule,
+        span: Span,
+        name: &str,
+        union: &Union,
+        repair: bool,
+    ) {
+        let mut diagnostic = Diagnostic::error(
+            "T0033",
+            format!(
+                "binding `{name}` reuses the name of variant `{}.{name}`; to match the variant, write `{}.{name}`",
+                union.key.name, union.key.name
+            ),
+            module.source.range(span),
+        );
+        if repair {
+            diagnostic.repairs.push(Repair {
+                label: format!("match the variant `{}.{name}`", union.key.name),
+                certainty: RepairCertainty::Suggested,
+                edits: vec![TextEdit {
+                    range: module.source.range(span),
+                    replacement: format!("{}.{name}", union.key.name),
+                }],
+            });
+        }
+        self.output.diagnostics.push(diagnostic);
+    }
+
+    /// Reports a name that isn't one of the union's variants. The repairs
+    /// offer each variant no earlier arm named.
+    fn unknown_variant(
+        &mut self,
+        module: &ResolvedModule,
+        pattern: &Pattern,
+        name: &str,
+        union: &Union,
+        named: &BTreeSet<usize>,
+    ) {
+        let unhandled: Vec<&str> = union
+            .variants
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !named.contains(index))
+            .map(|(_, variant)| variant.name.as_str())
+            .collect();
+        let mut diagnostic = Diagnostic::error(
+            "T0031",
+            format!(
+                "`{name}` is not a variant of `{}`; every variant must be named, and an arm can't be a catch-all binding",
+                union.key.name
+            ),
+            module.source.range(pattern.span),
+        );
+        diagnostic.repairs = unhandled
+            .iter()
+            .map(|variant| Repair {
+                label: format!("match `{variant}`"),
+                certainty: RepairCertainty::Suggested,
+                edits: vec![TextEdit {
+                    range: module.source.range(pattern.span),
+                    replacement: (*variant).to_owned(),
+                }],
+            })
+            .collect();
+        self.output.diagnostics.push(diagnostic);
+    }
+
+    fn not_a_union(&mut self, module: &ResolvedModule, pattern: &Pattern, ty: &Type) {
+        if matches!(ty, Type::Error | Type::Variable(_)) {
+            return;
+        }
+        self.payload_mismatch(
+            module,
+            pattern,
+            format!(
+                "a variant pattern needs a union scrutinee, found `{}`",
+                display_type(ty)
+            ),
+        );
+    }
+
+    fn payload_mismatch(&mut self, module: &ResolvedModule, pattern: &Pattern, message: String) {
+        self.error("T0028", message, module.source.range(pattern.span));
+    }
+}
+
+/// The key of a named record variant's payload type, `Shape.Circle`.
+fn variant_key(union: &Union, variant: &VariantDeclaration) -> SymbolKey {
+    union.key.member(&variant.name, SymbolKind::Variant)
+}
+
+/// The cases the rows' first column names.
+fn head_cases(rows: &[Vec<Space>]) -> BTreeSet<Case> {
+    rows.iter()
+        .filter_map(|row| match row.first() {
+            Some(Space::Case(case, _)) => Some(case.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The rows that cover `case` in their first column, with that column
+/// replaced by the case's `arity` fields.
+fn specialize(rows: &[Vec<Space>], case: &Case, arity: usize) -> Vec<Vec<Space>> {
+    rows.iter()
+        .filter_map(|row| {
+            let (head, rest) = row.split_first()?;
+            let fields = match head {
+                Space::Any => vec![Space::Any; arity],
+                Space::Case(other, fields) if other == case => fields.clone(),
+                Space::Case(..) => return None,
+            };
+            Some(fields.into_iter().chain(rest.iter().cloned()).collect())
+        })
+        .collect()
+}
+
+/// The rows whose first column covers every value, without that column.
+fn default_rows(rows: &[Vec<Space>]) -> Vec<Vec<Space>> {
+    rows.iter()
+        .filter(|row| matches!(row.first(), Some(Space::Any)))
+        .map(|row| row[1..].to_vec())
+        .collect()
+}
+
+/// `` `a`, `b` and `c` ``.
+fn quoted_list(items: &[String]) -> String {
+    let quoted: Vec<String> = items.iter().map(|item| format!("`{item}`")).collect();
+    match quoted.as_slice() {
+        [] => "none".to_owned(),
+        [only] => only.clone(),
+        [init @ .., last] => format!("{} and {last}", init.join(", ")),
+    }
+}
+
+/// Whether `pattern` has a `ref mut` binding anywhere in it.
+fn has_ref_mut(pattern: &Pattern) -> bool {
+    match &pattern.kind {
+        PatternKind::Reference { mutable, .. } => *mutable,
+        PatternKind::Variant { payload, .. } => match payload {
+            VariantPayload::Record(fields) => fields_have_ref_mut(fields),
+            _ => false,
+        },
+        PatternKind::Record(fields) => fields_have_ref_mut(fields),
+        PatternKind::Tuple(elements) => elements.iter().any(has_ref_mut),
+        PatternKind::Move(inner) | PatternKind::Copy(inner) => has_ref_mut(inner),
+        PatternKind::Binding { .. } | PatternKind::Literal(_) | PatternKind::Ignore => false,
+    }
+}
+
+fn fields_have_ref_mut(fields: &[FieldPattern]) -> bool {
+    fields
+        .iter()
+        .any(|field| field.pattern.as_ref().is_some_and(has_ref_mut))
+}

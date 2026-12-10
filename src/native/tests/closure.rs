@@ -1,0 +1,308 @@
+use super::*;
+
+#[test]
+fn accepts_closures_and_their_environments_natively() {
+    logs(
+        "",
+        "let apply<F: Fn(i32) -> i32>(move f: F, x: i32): i32 { return f(x); }\
+         let twice<T: Copy>(x: T): (T, T) { let pair = () => { return (x, x); }; return pair(); }\
+         let main(): i32 {\
+           let base = 10;\
+           let add = (n: i32) => { return n + base; };\
+           let mut total = 0;\
+           let bump = (n: i32) => { total += n; };\
+           bump(2);\
+           bump(3);\
+           let g = Guard { id: 7; };\
+           let owns = move (n: i32) => { return g.id + n; };\
+           let (a, b) = twice(4);\
+           return add(1) + apply(move add, 2) + total + owns(1) + apply((n: i32) => { return n * 3; }, 3) + a + b;\
+         }",
+        "53",
+        &["Guard { id: 7 }"],
+    );
+}
+
+#[test]
+fn accepts_a_tuple_typed_lambda_parameter_and_destructuring_an_owned_for_element_natively() {
+    logs(
+        "",
+        "@effects(alloc) let main(): i32 {\
+           let first = (move p: (Guard, i32)) => { let (g, k) = p; return g.id * 10 + k; };\
+           let mut q: Vec<(Guard, i32)> = Vec.new();\
+           Vec.push(mut q, (Guard { id: 1; }, 2)); Vec.push(mut q, (Guard { id: 3; }, 4));\
+           let mut total = first((Guard { id: 5; }, 6));\
+           for (let p in Vec.drain(mut q)) { let (g, k) = p; total = total * 100 + g.id * 10 + k; }\
+           return total;\
+         }",
+        "561234",
+        &["Guard { id: 5 }", "Guard { id: 1 }", "Guard { id: 3 }"],
+    );
+}
+
+#[test]
+fn accepts_a_borrowed_lambda_as_a_dyn_fn_natively() {
+    returns_project(
+        "",
+        "let apply(f: dyn Fn(i32) -> i32, x: i32): i32 { return f(x); }
+        let main(): i32 {
+            let base = 10;
+            return apply((x: i32) => { return x * x; }, 4) + apply((x: i32) => { return x + base; }, 1);
+        }",
+        "27",
+    );
+}
+
+/// The capture-copy calibration (07 §16.04): a
+/// closure's copy capture copies the captured value into its environment,
+/// so this times copying an `Array<i64, K>` against one `Box.new` (an
+/// allocation and a free), the cost that borrowing or boxing the value
+/// instead would bring. The threshold is the smallest size whose copy
+/// costs at least that much. Writes the record to `docs/perf/baselines/`:
+/// `cargo test --release --lib -- --ignored records_the_capture_copy_costs`.
+#[test]
+#[ignore = "times copies for a minute; run by hand"]
+fn accepts_recording_the_capture_copy_costs() {
+    use super::test_helpers::{build_struck, cpu_model, time, today, tool_version};
+    assert!(clang_available(), "needs clang");
+    let scratch = super::test_helpers::scratch();
+    // Each program does `size()` operations; the cost of one is the
+    // difference between two sizes, so start-up cancels.
+    let (small, large) = (1_000_000usize, 11_000_000usize);
+    let copy_program = |elements: usize, operations: usize| {
+        format!(
+            "let size(): usize {{ return {operations}; }}
+            @effects(alloc) let main(): i64 {{
+                let mut source: Array<i64, {elements}> = Array.filled(1);
+                let mut ring: Vec<Array<i64, {elements}>> = Vec.new();
+                for (let j in 0..16) {{ Vec.push(&mut ring, source); }}
+                for (let i in 0..size()) {{
+                    source[i % {elements}] = i64.fromLossy(i);
+                    ring[i % 16] = source;
+                }}
+                let mut total: i64 = 0;
+                for (let j in 0..16) {{ total = total + ring[j][j % {elements}]; }}
+                return total;
+            }}"
+        )
+    };
+    let box_program = |operations: usize| {
+        format!(
+            "let size(): usize {{ return {operations}; }}
+            @effects(alloc) let main(): i64 {{
+                let zero: i64 = 0;
+                let mut ring: Vec<Box<i64>> = Vec.new();
+                for (let j in 0..16) {{ Vec.push(&mut ring, Box.new(zero)); }}
+                for (let i in 0..size()) {{ ring[i % 16] = Box.new(i64.fromLossy(i)); }}
+                let mut total: i64 = 0;
+                for (let j in 0..16) {{ total = total + *ring[j]; }}
+                return total;
+            }}"
+        )
+    };
+    let per_operation = |name: &str, program: &dyn Fn(usize) -> String| {
+        let mut medians = Vec::new();
+        for operations in [small, large] {
+            let exe = scratch.path().join(format!("{name}-{operations}"));
+            build_struck(&program(operations), None, &[], Mode::Release, &exe)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            medians.push(time(&exe).median);
+        }
+        (medians[1] - medians[0]) * 1_000_000.0 / (large - small) as f64
+    };
+    let boxed = per_operation("box", &box_program);
+    let mut copies = Vec::new();
+    for elements in [1usize, 2, 4, 8, 16, 32, 64, 128, 256, 512] {
+        let ns = per_operation(&format!("copy{elements}"), &|operations| {
+            copy_program(elements, operations)
+        });
+        eprintln!("copy of {} bytes: {ns:.2} ns", elements * 8);
+        copies.push((elements * 8, ns));
+    }
+    eprintln!("Box.new and its free: {boxed:.2} ns");
+    let threshold = copies
+        .iter()
+        .find(|(_, ns)| *ns >= boxed)
+        .map(|(bytes, _)| *bytes);
+    eprintln!("threshold: {threshold:?} bytes");
+    let date = today();
+    let json = serde_json::json!({
+        "date": date,
+        "compiler": format!("struck {}", env!("CARGO_PKG_VERSION")),
+        "target": crate::layout::default_target().triple,
+        "cpu": cpu_model(),
+        "toolchain": { "clang": tool_version("clang") },
+        "settings": "-O2; ns per operation = (median at 11M - median at 1M) / 10M, medians of 10 whole-process runs",
+        "box_new_and_free_ns": boxed,
+        "copy_ns": copies.iter().map(|(bytes, ns)| serde_json::json!({ "bytes": bytes, "ns": ns })).collect::<Vec<_>>(),
+        "threshold_bytes": threshold,
+    });
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/perf/baselines");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(format!("{date}-x86_64-linux-capture-copy.json")),
+        serde_json::to_string_pretty(&json).unwrap() + "\n",
+    )
+    .unwrap();
+}
+
+/// A construct the backend can't compile yet fails with
+/// a message that says so and what to do, not plan jargon.
+#[test]
+fn rejects_an_unsupported_construct_with_an_actionable_message() {
+    let error = super::NativeError::Lower(crate::lower::LowerError {
+        range: None,
+        message: "a `dyn` value by value (not in the native backend yet)".to_owned(),
+    });
+    let text = error.to_string();
+    assert!(
+        text.contains("native backend can't compile")
+            && text.contains("rewrite")
+            && !text.contains("slice"),
+        "{text}"
+    );
+}
+
+/// No backend message names the plan's slices: a user can't act on them.
+#[test]
+fn rejects_plan_jargon_in_backend_messages() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    for folder in ["lower", "llvm", "native"] {
+        for entry in std::fs::read_dir(root.join(folder)).unwrap() {
+            let path = entry.unwrap().path();
+            if !path.is_file() || path.file_name().is_some_and(|name| name == "tests.rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            for (number, line) in text.lines().enumerate() {
+                let code = line.split("//").next().unwrap_or_default();
+                assert!(
+                    !(code.contains('"') && code.contains("later slice")),
+                    "{}:{}: {line}",
+                    path.display(),
+                    number + 1
+                );
+            }
+        }
+    }
+}
+
+/// An object file of a library, with the runtime but no
+/// `main`, that a C program links and calls.
+#[test]
+fn accepts_an_object_file_that_a_c_program_links() {
+    if !clang_available() {
+        eprintln!("skipping native runs: clang is not on PATH");
+        return;
+    }
+    let project = TempProject::with_source(
+        "native-object",
+        "extern \"C\" { export let twice(n: i32): i32; }
+        let twice(n: i32): i32 { return n * 2; }",
+    );
+    let dir = project.path().to_owned();
+    let loaded = load_project(&dir).unwrap();
+    let object = dir.join("lib.o");
+    let built = on_large_stack({
+        let object = object.clone();
+        move || {
+            let checked = check_project(loaded);
+            build_for(
+                &checked,
+                None,
+                &BuildOptions {
+                    output: Output::Object,
+                    ..BuildOptions::default()
+                },
+                &object,
+            )
+        }
+    });
+    built.expect("the object builds");
+    std::fs::write(
+        dir.join("main.c"),
+        "#include <stdio.h>\n#include <stdint.h>\nint32_t twice(int32_t);\n\
+         int main(void) { printf(\"%d\\n\", twice(21)); return 0; }\n",
+    )
+    .unwrap();
+    let program = dir.join("program");
+    let status = std::process::Command::new("clang")
+        .arg(dir.join("main.c"))
+        .arg(&object)
+        .arg("-lm")
+        .arg("-o")
+        .arg(&program)
+        .status()
+        .unwrap();
+    assert!(status.success(), "the C program links the object");
+    let output = std::process::Command::new(&program).output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "42\n",
+        "{output:?}"
+    );
+}
+
+/// An executable needs an entry function; an object doesn't.
+#[test]
+fn rejects_an_executable_without_an_entry() {
+    let project = TempProject::with_source("native-no-entry", "let helper(): i32 { return 1; }");
+    let loaded = load_project(project.path()).unwrap();
+    let error = on_large_stack(move || {
+        let checked = check_project(loaded);
+        build_for(
+            &checked,
+            None,
+            &BuildOptions::default(),
+            std::path::Path::new("never"),
+        )
+    })
+    .expect_err("no entry");
+    assert!(error.to_string().contains("entry"), "{error}");
+}
+
+// Methods named as values run as their direct calls do (03 §09.01).
+#[test]
+fn accepts_method_values_natively() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/conformance/closure/valid/method-values-run");
+    let project = TempProject::with_files(
+        "native",
+        &std::fs::read_to_string(root.join("types/main.srd")).unwrap(),
+        &std::fs::read_to_string(root.join("src/main.sr")).unwrap(),
+    );
+    if let Some((did, _)) = compare_project(&project) {
+        assert_eq!(did, Did::Returned("72134".to_owned()), "{did:?}");
+    }
+}
+
+#[test]
+fn accepts_a_closure_called_once_that_moves_a_capture_out() {
+    returns(
+        "@effects(alloc) let main(): usize {\
+           let mut v: Vec<i32> = Vec.new();\
+           Vec.push(mut v, 1);\
+           let mut kept: Vec<i32> = Vec.new();\
+           Vec.push(mut kept, 5);\
+           let c = move () => { let mut w = v; let k = Vec.len(kept); if (k == 1) { Vec.push(mut w, 2); } return w; };\
+           let back = c();\
+           return Vec.len(back);\
+         }",
+        "2",
+    );
+}
+
+// A returned closure moves the locals it captures (02 §06.01.06 "Modes").
+#[test]
+fn accepts_a_returned_closure_that_moves_a_local_natively() {
+    returns(
+        "@effects(alloc) let make(): Box<dyn Fn() -> usize> {\
+           let mut v: Vec<i32> = Vec.new();\
+           Vec.push(mut v, 4);\
+           Vec.push(mut v, 5);\
+           return Box.new(() => { return Vec.len(v); });\
+         }\
+         @effects(alloc) let main(): usize { let f = make(); return f(); }",
+        "2",
+    );
+}

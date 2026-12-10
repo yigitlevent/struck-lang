@@ -1,0 +1,353 @@
+// orrery: a small orbital-traffic simulator. A script places stars,
+// planets and ships and says how long to run; the program steps the
+// system, reports as the script asks, and ends with the events of the run
+// and a digest of it. Struck has no file input yet, so the scripts are
+// fixed. `main` returns 0 when the good script ran and the broken one was
+// rejected.
+
+import format(formatFixed, padLeft, padRight);
+import host(digest);
+import physics(nameOf, step);
+import script(lex, parse);
+
+
+let DT: f64 = 0.1;
+
+@effects(alloc)
+let goodScript(): String {
+  let mut text = String.new();
+  String.push(mut text, "# one star, two planets, four ships\n");
+  String.push(mut text, "star sol mass 1000 at 0 0 vel 0 0\n");
+  String.push(mut text, "planet terra mass 4 at 100 0 vel 0 3.16\n");
+  String.push(mut text, "planet ember mass 2 at -60 0 vel 0 -4.08\n");
+  String.push(mut text, "ship scout at 100 14 vel -1 3.16 fuel 60 chase terra gain 0.2\n");
+  String.push(mut text, "ship tug at -60 -9 vel 0.5 -3 fuel 1.5 brake ember\n");
+  String.push(mut text, "ship drifter at 0 150 vel -2.58 0 fuel 0 coast\n");
+  String.push(mut text, "ship icarus at 40 0 vel 0 0 fuel 0 coast\n");
+  String.push(mut text, "report\n");
+  String.push(mut text, "repeat 3 \{ run 400 report }\n");
+  return text;
+}
+
+@effects(alloc)
+let brokenScript(): String {
+  let mut text = String.new();
+  String.push(mut text, "star sol mass 1000 at 0 0 vel 0 0\n");
+  String.push(mut text, "repeat 2 \{\n");
+  String.push(mut text, "    planet terra mass at 100 0 vel 0 3.16\n");
+  String.push(mut text, "}\n");
+  return text;
+}
+
+// The handle a name was registered under.
+let find(registry: Slice<Named>, name: str): Option<Handle<Body>> {
+  return
+    Slice.find(registry, (entry: Named) => {
+      let own: str = entry.name;
+      return own == name;
+    })
+    |> Option.map($, (entry: Named) => { return entry.handle; });
+}
+
+// The controller and the target an order asks for.
+@effects(alloc)
+let pilotFor(world: World, ship: Handle<Body>, fuel: f64, order: Order): Result<Pilot, ScriptError> {
+  return match (order) {
+    Order.Coast => {
+      Result.Ok {
+        value: Pilot {
+          ship: ship;
+          target: Option.None;
+          brain: Box.new(Coast {});
+          fuel: fuel;
+          arrived: false;
+        };
+      }
+    }
+    Order.Chase { target: target, gain, at } => {
+      let unknown: ScriptError = ScriptError.UnknownBody { at: at };
+      let goal = try (find(world.registry, target) |> Option.okOr($, unknown));
+
+      Result.Ok {
+        value: Pilot {
+          ship: ship;
+          target: Option.Some { value: goal };
+          brain: Box.new(Chase { gain: gain; standoff: 5.0 });
+          fuel: fuel;
+          arrived: false;
+        };
+      }
+    }
+    Order.Brake { target: target, at } => {
+      let unknown: ScriptError = ScriptError.UnknownBody { at: at };
+      let goal = try (find(world.registry, target) |> Option.okOr($, unknown));
+
+      Result.Ok {
+        value: Pilot {
+          ship: ship;
+          target: Option.Some { value: goal };
+          brain: Box.new(Brake { rate: 0.5 });
+          fuel: fuel;
+          arrived: false;
+        };
+      }
+    }
+  };
+}
+
+// One line per body, stars first: the sort permutes every column, and the
+// handles the pilots hold stay valid.
+@effects(alloc, io)
+let report(mut world: World, mut journal: Journal): unit {
+  Table.sortBy(mut world.bodies, (row: Row<Body>) => { return BodyKind.toRepr(row.kind); });
+  let starGauge = Census { kind: BodyKind.Star };
+  let planetGauge = Census { kind: BodyKind.Planet };
+  let shipGauge = Census { kind: BodyKind.Ship };
+  let energyGauge = Energy {};
+  let stars = measured("stars", starGauge, world.bodies);
+  let planets = measured("planets", planetGauge, world.bodies);
+  let ships = measured("ships", shipGauge, world.bodies);
+  let energy = measured("energy", energyGauge, world.bodies);
+  let heading = "tick {world.tick}: {stars}, {planets}, {ships}, {energy}";
+  journal.write(heading);
+
+  // A partial application: `column(x)` is `cell(x, 9)`.
+  let column = cell($, 9);
+
+  for (let row in world.bodies) {
+    let name = padRight(row.name, 8);
+    let xColumn = column(row.position.x);
+    let yColumn = column(row.position.y);
+    let line = "  {name}{xColumn}{yColumn}";
+    journal.write(line);
+  }
+
+  let unknown = "?";
+  let registry: Slice<Named> = world.registry;
+
+  for (let pilot in world.pilots) {
+    let mut line = String.from("  ");
+    let shipName = nameOf(registry, pilot.ship, unknown);
+    String.push(mut line, shipName);
+
+    match (pilot.target) {
+      Option.Some { value } => {
+        String.push(mut line, " -> ");
+        let targetName = nameOf(registry, value, unknown);
+        String.push(mut line, targetName);
+      }
+      Option.None => {
+        String.push(mut line, " adrift");
+      }
+    };
+
+    let fuel = formatFixed(pilot.fuel);
+    let entry = "{line}, fuel {fuel}";
+    journal.write(entry);
+  }
+}
+
+// `x` with two decimals, right-aligned in `width` bytes.
+@effects(alloc)
+let cell(x: f64, width: usize): String {
+  let digits = formatFixed(x);
+  return padLeft(digits, width);
+}
+
+// `label reading`, for any gauge whose reading can be shown. Each call is
+// compiled for its gauge: no dispatch at run time.
+let measured<G: Gauge<Reading = R>, R: Show>(label: str, gauge: G, bodies: Table<Body>): String {
+  let reading = gauge.read(bodies);
+  return "{label} {reading}";
+}
+
+// Runs commands in order. `repeat` runs its body again and again, so this
+// recurses once per nesting level.
+@effects(alloc, io, unsafe)
+let rec execute(mut world: World, mut journal: Journal, commands: Slice<Command>): Result<u32, ScriptError> {
+  let mut done: u32 = 0;
+
+  for (let next in commands) {
+    match (next) {
+      Command.Spawn { kind, name: name, mass, position, velocity, order: order } => {
+        let ship = BodyKind.toRepr(kind) == BodyKind.toRepr(BodyKind.Ship);
+
+        let handle = Table.pushHandle(mut world.bodies, Body {
+          name: String.from(name);
+          position: position;
+          velocity: velocity;
+          mass: ship ? 0.0 : mass;
+          kind: kind;
+        });
+
+        if (ship) {
+          let pilot = try pilotFor(world, handle, mass, order);
+          Vec.push(mut world.pilots, move pilot);
+        }
+
+        Vec.push(mut world.registry, Named { name: String.from(name); handle: handle });
+      }
+      Command.Run { ticks } => {
+        for (let tick in 0..usize.fromLossy(ticks)) {
+          step(world, DT);
+        }
+      }
+      Command.Report => {
+        report(world, journal);
+      }
+      Command.Repeat { count, body: body } => {
+        for (let round in 0..usize.fromLossy(count)) {
+          done = done + try execute(world, journal, body);
+        }
+      }
+    };
+
+    done = done + 1;
+  }
+
+  return Result.Ok { value: done };
+}
+
+// Text → tokens → commands. The bytes and the tokens are scratch data, so
+// they live in an arena that frees them together when this returns.
+@effects(alloc)
+let read(text: str): Result<Vec<Command>, ScriptError> {
+  let arena = Arena.new();
+  let mut bytes: Vec<u8, Arena> = Vec.newIn(arena);
+
+  for (let b in String.bytes(text)) {
+    Vec.push(mut bytes, b);
+  }
+
+  let mut tokens: Vec<Token, Arena> = Vec.newIn(arena);
+  let _ = try lex(bytes, mut tokens);
+  return parse(text, tokens);
+}
+
+// What went wrong, and the byte offset it went wrong at.
+let explain(error: ScriptError): (str, usize) {
+  return match (error) {
+    ScriptError.UnexpectedByte { at } => {
+      ("unexpected character", at)
+    }
+    ScriptError.Expected { what, at } => {
+      (match (what) {
+        Wanted.Name    => { "expected a name" }
+        Wanted.Number  => { "expected a number" }
+        Wanted.Count   => { "expected a count of 1 or more" }
+        Wanted.Keyword => { "expected a keyword" }
+        Wanted.Block   => { "expected '\{'" }
+      }, at)
+    }
+    ScriptError.UnknownCommand { at } => {
+      ("unknown command", at)
+    }
+    ScriptError.UnknownOrder { at } => {
+      ("unknown order", at)
+    }
+    ScriptError.UnclosedBlock { at } => {
+      ("block is never closed", at)
+    }
+    ScriptError.UnknownBody { at } => {
+      ("unknown body", at)
+    }
+  };
+}
+
+// `line 3: expected a number`. The line is one more than the newlines
+// before the offset.
+@effects(alloc)
+let describe(text: str, error: ScriptError): String {
+  let (what, at) = explain(error);
+
+  let before =
+    String.bytes(text[0..at])
+    |> Sequence.filter((b: u8) => { return b == 10; })
+    |> Sequence.count();
+
+  let line = before + 1;
+  return "line {line}: {what}";
+}
+
+// The events of the run, one sub-table at a time: each loop reads one
+// variant's rows and needs no tag check.
+@effects(alloc, io)
+let chronicle(events: Table<Event>, mut journal: Journal): unit {
+  for (let event in events.Arrived) {
+    let line = "  tick {event.tick}: {event.name} arrived";
+    journal.write(line);
+  }
+
+  for (let event in events.Spent) {
+    let line = "  tick {event.tick}: {event.name} ran out of fuel";
+    journal.write(line);
+  }
+
+  for (let event in events.Crashed) {
+    let line = "  tick {event.tick}: {event.name} crashed into {event.body}";
+    journal.write(line);
+  }
+}
+
+// Reads and runs one script. `Ok` is the digest of the run.
+@effects(alloc, io, unsafe)
+let run(text: str, mut journal: Journal): Result<i64, ScriptError> {
+  let commands = try read(text);
+
+  let mut world = World {
+    bodies: Table.new();
+    registry: Vec.new();
+    pilots: Vec.new();
+    events: Table.new();
+    tick: 0;
+  };
+
+  let _ = try execute(mut world, journal, commands);
+  journal.write("events:");
+  chronicle(world.events, journal);
+  let energy = Energy {};
+
+  let summary = Summary {
+    bodies: u32.fromLossy(Table.len(world.bodies));
+    ticks: world.tick;
+    events: u32.fromLossy(Table.len(world.events));
+    energy: energy.read(world.bodies).value;
+  };
+
+  return Result.Ok { value: digest(summary) };
+}
+
+@effects(alloc, io, unsafe)
+let main(): i32 {
+  let mut journal = Journal.new();
+  let good = goodScript();
+
+  let ran = match (run(good, mut journal)) {
+    Result.Ok { value } => {
+      let line = "digest {value}";
+      journal.write(line);
+      true
+    }
+    Result.Err { error } => {
+      let message = describe(good, error);
+      journal.write(message);
+      false
+    }
+  };
+
+  let broken = brokenScript();
+
+  let rejected = match (run(broken, mut journal)) {
+    Result.Ok { value } => {
+      false
+    }
+    Result.Err { error } => {
+      let message = describe(broken, error);
+      let line = "broken script, {message}";
+      journal.write(line);
+      true
+    }
+  };
+
+  return ran && rejected ? 0 : 1;
+}

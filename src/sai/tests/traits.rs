@@ -1,0 +1,509 @@
+use super::*;
+
+#[test]
+fn accepts_explaining_known_codes_and_pages_large_results_with_bound_continuations() {
+    let project = temp_project(DEFAULT_TYPES, DEFAULT_SOURCE);
+    let sai = sai(&project);
+    let explained = call(&sai, "code.explain", json!({ "diagnostic_code": "T0002" }));
+    assert_eq!(explained["rule"], "type.mismatch");
+    assert!(explained["repairs"].as_array().unwrap().is_empty());
+
+    let first = call(
+        &sai,
+        "type.inspect",
+        json!({
+            "type": { "module": "main", "name": "Point" },
+            "output_budget": { "max_items": 1 }
+        }),
+    );
+    assert_eq!(first["fields"].as_array().unwrap().len(), 1);
+    assert_eq!(first["fields"][0]["name"], "x");
+    assert_eq!(first["meta"]["truncated"], true);
+    let token = first["meta"]["continuation"].as_str().unwrap();
+
+    let second = call(
+        &sai,
+        "type.inspect",
+        json!({
+            "type": { "module": "main", "name": "Point" },
+            "output_budget": { "max_items": 1 },
+            "continuation": token
+        }),
+    );
+    assert_eq!(second["fields"].as_array().unwrap().len(), 1);
+    assert_eq!(second["fields"][0]["name"], "y");
+    assert_eq!(second["meta"]["truncated"], false);
+    assert_eq!(second["meta"]["continuation"], Value::Null);
+
+    let Err(SaiCallError::Operation(error)) = sai.dispatch(
+        "type.inspect",
+        json!({
+            "type": { "module": "main", "name": "Shape" },
+            "continuation": token
+        }),
+    ) else {
+        panic!("expected continuation mismatch error");
+    };
+    assert_eq!(error.sai_code, "continuation.invalid");
+}
+
+#[test]
+fn accepts_validating_output_budget_limits_and_continuation_syntax() {
+    let project = temp_project(DEFAULT_TYPES, DEFAULT_SOURCE);
+    let sai = sai(&project);
+    assert!(matches!(
+        sai.dispatch(
+            "type.inspect",
+            json!({
+                "type": { "module": "main", "name": "Point" },
+                "output_budget": {}
+            })
+        ),
+        Err(SaiCallError::InvalidParams(_))
+    ));
+    assert!(matches!(
+        sai.dispatch(
+            "type.inspect",
+            json!({
+                "type": { "module": "main", "name": "Point" },
+                "output_budget": { "max_bytes": 1 }
+            })
+        ),
+        Err(SaiCallError::InvalidParams(_))
+    ));
+    assert!(matches!(
+        sai.dispatch(
+            "type.inspect",
+            json!({
+                "type": { "module": "main", "name": "Point" },
+                "output_budget": { "max_items": 2_001 }
+            })
+        ),
+        Err(SaiCallError::InvalidParams(_))
+    ));
+    let Err(SaiCallError::Operation(error)) = sai.dispatch(
+        "type.inspect",
+        json!({
+            "type": { "module": "main", "name": "Point" },
+            "continuation": "not-a-token"
+        }),
+    ) else {
+        panic!("expected invalid continuation error");
+    };
+    assert_eq!(error.sai_code, "continuation.invalid");
+}
+
+#[test]
+fn accepts_byte_budget_limits_each_page_and_continuations_cover_all_items() {
+    let project = temp_project(DEFAULT_TYPES, DEFAULT_SOURCE);
+    let fields = (0..20)
+        .map(|index| format!("field_{index}: i32;"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let types_dir = project.0.join("types");
+    fs::create_dir_all(&types_dir).unwrap();
+    fs::write(
+        types_dir.join("main.srd"),
+        format!("type Many = {{ {fields} }} type Huge = | Payload {{ {fields} }}"),
+    )
+    .unwrap();
+    let sai = sai(&project);
+    let mut continuation: Option<String> = None;
+    let mut names = Vec::new();
+    let mut page_count = 0;
+    loop {
+        let mut params = json!({
+            "type": { "module": "main", "name": "Many" },
+            "output_budget": { "max_bytes": 600 }
+        });
+        if let Some(token) = continuation.take() {
+            params
+                .as_object_mut()
+                .unwrap()
+                .insert("continuation".to_owned(), Value::String(token));
+        }
+        let page = call(&sai, "type.inspect", params);
+        assert!(serde_json::to_vec(&page).unwrap().len() <= 600);
+        names.extend(
+            page["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|field| field["name"].as_str().unwrap().to_owned()),
+        );
+        page_count += 1;
+        if !page["meta"]["truncated"].as_bool().unwrap() {
+            break;
+        }
+        continuation = Some(page["meta"]["continuation"].as_str().unwrap().to_owned());
+        assert!(page_count < 20);
+    }
+    assert_eq!(names.len(), 20);
+    let mut expected = (0..20)
+        .map(|index| format!("field_{index}"))
+        .collect::<Vec<_>>();
+    expected.sort();
+    assert_eq!(names, expected);
+
+    assert!(matches!(
+        sai.dispatch(
+            "type.inspect",
+            json!({
+                "type": { "module": "main", "name": "Huge" },
+                "output_budget": { "max_bytes": 600, "max_items": 1 }
+            })
+        ),
+        Err(SaiCallError::InvalidParams(_))
+    ));
+}
+
+// A `&dyn Fn` parameter shows as a dynamic function type
+// with its effects.
+#[test]
+fn accepts_inspecting_a_dyn_fn_parameter_with_its_effects() {
+    let project = temp_project(
+        "",
+        "let apply(f: dyn Fn(i32) -> i32 @effects(io, alloc), x: i32): i32 { return f(x); }",
+    );
+    let sai = sai(&project);
+    let inspected = call(
+        &sai,
+        "symbol.inspect",
+        json!({
+            "symbol": { "module": "main", "name": "apply", "kind": "function" }
+        }),
+    );
+    let parameter = &inspected["signature"]["parameters"][0]["type"];
+    assert_eq!(parameter["kind"], "reference", "{inspected}");
+    assert_eq!(
+        parameter["target"]["kind"], "dynamic_function",
+        "{inspected}"
+    );
+    assert_eq!(
+        parameter["target"]["effects"],
+        json!(["alloc", "io"]),
+        "{inspected}"
+    );
+    assert_eq!(parameter["target"]["result"]["name"], "i32", "{inspected}");
+}
+
+// A trait is inspected like a type, and a type
+// lists the traits it implements.
+#[test]
+fn accepts_inspecting_traits_and_the_traits_a_type_implements() {
+    let project = temp_project(
+        "type Counter = { count: i32; }\
+         trait Stream = { type Item; let next(mut this): Option<Self.Item>; }\
+         trait From<T> = { let from(move value: T): Self; }\
+         impl Stream for Counter = { type Item = i32; let next(mut this): Option<Self.Item>; }\
+         impl From<i32> for Counter = { let from(value: i32): Self; }",
+        "impl Stream for Counter = { let next(this) { return Option.None; } }\
+         impl From<i32> for Counter = { let from(value) { return { count: value }; } }",
+    );
+    let sai = sai(&project);
+    let sequence = call(
+        &sai,
+        "type.inspect",
+        json!({ "type": { "module": "main", "name": "Stream" } }),
+    );
+    assert_eq!(sequence["kind"], "trait", "{sequence}");
+    assert_eq!(sequence["associated_types"], json!(["Item"]), "{sequence}");
+    let from = call(
+        &sai,
+        "type.inspect",
+        json!({ "type": { "module": "main", "name": "From" } }),
+    );
+    assert_eq!(from["type_parameters"], json!(["T"]), "{from}");
+    let counter = call(
+        &sai,
+        "type.inspect",
+        json!({ "type": { "module": "main", "name": "Counter" } }),
+    );
+    assert_eq!(
+        counter["traits"],
+        json!([
+            {
+                "kind": "named",
+                "module": "main",
+                "name": "From",
+                "arguments": [{ "kind": "primitive", "name": "i32" }]
+            },
+            { "kind": "named", "module": "main", "name": "Stream", "arguments": [] }
+        ]),
+        "{counter}"
+    );
+    let resolved = call(
+        &sai,
+        "symbol.resolve",
+        json!({ "module": "main", "name": "Stream" }),
+    );
+    assert!(resolved.to_string().contains("\"trait\""), "{resolved}");
+}
+
+// An `Fn` bound is a constraint.
+#[test]
+fn accepts_inspecting_an_fn_bound() {
+    let project = temp_project(
+        "",
+        "let apply<F: Fn(i32) -> i32>(move f: F): i32 { return f(1); }",
+    );
+    let sai = sai(&project);
+    let apply = call(
+        &sai,
+        "symbol.inspect",
+        json!({ "symbol": { "module": "main", "name": "apply", "kind": "function" } }),
+    );
+    assert_eq!(
+        apply["constraints"],
+        json!(["F: Fn(i32) -> i32"]),
+        "{apply}"
+    );
+}
+
+// A `where` predicate on another type is a
+// constraint too.
+#[test]
+fn accepts_inspecting_a_where_predicate_on_another_type() {
+    let project = temp_project(
+        "type Pair<T> = { a: T; b: T; }\
+         trait Echo = { let echo(this): i32; }\
+         impl<T: Echo> Echo for Pair<T> = { let echo(this): i32; }",
+        "impl<T: Echo> Echo for Pair<T> = { let echo(this) { return this.a.echo(); } }\
+         let both<T>(move p: Pair<T>): i32 where T: Copy, Pair<T>: Echo { return p.echo(); }",
+    );
+    let sai = sai(&project);
+    let both = call(
+        &sai,
+        "symbol.inspect",
+        json!({ "symbol": { "module": "main", "name": "both", "kind": "function" } }),
+    );
+    assert_eq!(
+        both["constraints"],
+        json!(["T: Copy", "Pair<T>: Echo"]),
+        "{both}"
+    );
+}
+
+// A `dyn Trait` parameter shows its trait and its
+// associated types.
+#[test]
+fn accepts_inspecting_a_dyn_trait_parameter_with_its_associated_types() {
+    let project = TempProject::with_files(
+        "sai",
+        "@dyn trait Stream = { type Item; let next(mut this): Option<Self.Item>; }",
+        "let first(mut s: dyn Stream<Item = i32>): Option<i32> { return s.next(); }",
+    );
+    let sai = sai(&project);
+    let inspected = call(
+        &sai,
+        "symbol.inspect",
+        json!({
+            "symbol": { "module": "main", "name": "first", "kind": "function" }
+        }),
+    );
+    let parameter = &inspected["signature"]["parameters"][0]["type"];
+    assert_eq!(parameter["kind"], "reference", "{inspected}");
+    assert_eq!(parameter["mutable"], true, "{inspected}");
+    assert_eq!(parameter["target"]["kind"], "dynamic_trait", "{inspected}");
+    assert_eq!(parameter["target"]["name"], "Stream", "{inspected}");
+    assert_eq!(
+        parameter["target"]["associated"]["Item"]["name"], "i32",
+        "{inspected}"
+    );
+}
+
+// A `dyn` type's `+ Send + Sync` (1.12.0, 03 §10.01).
+#[test]
+fn accepts_inspecting_the_capabilities_a_dyn_type_states() {
+    let project = TempProject::with_files(
+        "sai",
+        "@dyn trait Echo = { let echo(this): i32; }",
+        "let run(f: dyn Fn() -> i32 + Send, s: dyn Echo + Sync + Send, g: dyn Fn() -> i32): i32 { return f() + s.echo() + g(); }",
+    );
+    let sai = sai(&project);
+    let inspected = call(
+        &sai,
+        "symbol.inspect",
+        json!({
+            "symbol": { "module": "main", "name": "run", "kind": "function" }
+        }),
+    );
+    let parameters = &inspected["signature"]["parameters"];
+    assert_eq!(
+        parameters[0]["type"]["target"]["capabilities"],
+        json!(["Send"]),
+        "{inspected}"
+    );
+    assert_eq!(
+        parameters[1]["type"]["target"]["capabilities"],
+        json!(["Send", "Sync"]),
+        "{inspected}"
+    );
+    assert!(
+        parameters[2]["type"]["target"]
+            .get("capabilities")
+            .is_none(),
+        "absent when none: {inspected}"
+    );
+}
+
+// The operator traits are prelude traits, and a
+// type's operator impls echo in its `traits`, `Rhs` filled in.
+#[test]
+fn accepts_inspecting_operator_traits_and_a_types_operator_impls() {
+    let project = TempProject::with_files(
+        "sai",
+        "type Vec2 = { x: f32; y: f32; }\
+         impl Add for Vec2 = { type Output = Vec2; let add(move this: Self, move other: Self): Vec2; }\
+         impl Eq for Vec2 = { let eq(this, other: Self): bool; }",
+ "impl Add for Vec2 = { let add(this, other) { return Vec2 { x: this.x + other.x; y: this.y + other.y; }; } }\
+         impl Eq for Vec2 = { let eq(this, other) { return this.x == other.x && this.y == other.y; } }",
+    );
+    let sai = sai(&project);
+    let add = call(
+        &sai,
+        "type.inspect",
+        json!({ "type": { "module": "core", "name": "Add" } }),
+    );
+    assert_eq!(add["kind"], "trait", "{add}");
+    assert_eq!(add["type_parameters"], json!(["Rhs"]), "{add}");
+    assert_eq!(add["associated_types"], json!(["Output"]), "{add}");
+    let vec2 = call(
+        &sai,
+        "type.inspect",
+        json!({ "type": { "module": "main", "name": "Vec2" } }),
+    );
+    assert_eq!(
+        vec2["traits"],
+        json!([
+            {
+                "kind": "named",
+                "module": "core",
+                "name": "Add",
+                "arguments": [{ "kind": "named", "module": "main", "name": "Vec2", "arguments": [] }]
+            },
+            { "kind": "named", "module": "core", "name": "Eq", "arguments": [] }
+        ]),
+        "{vec2}"
+    );
+}
+
+// A valid `impl Copy` shows in the type's `traits`;
+// an invalid one (T0052) does not.
+#[test]
+fn accepts_inspecting_which_user_types_are_copy() {
+    let project = TempProject::with_files(
+        "sai",
+        "type Point = { x: i32; } impl Copy for Point = {}\
+         type Guard = { id: i32; } impl Guard = { let drop(mut this): unit; }\
+         impl Copy for Guard = {}",
+        "impl Guard = { let drop(mut this) {} }",
+    );
+    let sai = sai(&project);
+    let point = call(
+        &sai,
+        "type.inspect",
+        json!({ "type": { "module": "main", "name": "Point" } }),
+    );
+    assert_eq!(
+        point["traits"],
+        json!([{ "kind": "named", "module": "core", "name": "Copy", "arguments": [] }]),
+        "{point}"
+    );
+    let guard = call(
+        &sai,
+        "type.inspect",
+        json!({ "type": { "module": "main", "name": "Guard" } }),
+    );
+    assert!(guard.get("traits").is_none(), "{guard}");
+}
+
+// A call through an `Fn` bound, a trait bound
+// or a `dyn` has a stated set, which never holds `panic`. A static bound
+// takes `panic` at the call that picks the closure or impl; a `dyn` call
+// may always panic; a generic that calls through a bound may panic.
+#[test]
+fn rejects_a_false_pure_through_a_bound_or_a_dyn() {
+    let project = temp_project(
+        "@dyn trait Check = { let check(this): i32; }\
+         type Calm = { v: i32; }\
+         type Wild = { v: i32; }\
+         impl Check for Calm = { let check(this): i32; }\
+         impl Check for Wild = { let check(this): i32; }",
+        "impl Check for Calm = { let check(this) { return this.v; } }\
+         impl Check for Wild = { let check(this) { panic(\"wild\"); return 0; } }\
+         let apply<F>(move f: F): i32 where F: Fn() -> i32 { return f(); }\
+         let forward<G>(move g: G): i32 where G: Fn() -> i32 { return apply(move g); }\
+         let viaBound<C>(item: C): i32 where C: Check { return item.check(); }\
+         let viaDyn(f: dyn Fn() -> i32): i32 { return f(); }\
+         let viaDynTrait(item: dyn Check): i32 { return item.check(); }\
+         let fnBoundCalm(): i32 { return apply(() => { return 1; }); }\
+         let fnBoundWild(): i32 { return apply(() => { panic(\"x\"); return 0; }); }\
+         let forwardWild(): i32 { return forward(() => { panic(\"y\"); return 0; }); }\
+         let traitBoundCalm(): i32 { let calm = Calm { v: 1 }; return viaBound(calm); }\
+         let traitBoundWild(): i32 { let wild = Wild { v: 1 }; return viaBound(wild); }\
+         let dynCaller(): i32 { return viaDyn(() => { return 1; }); }",
+    );
+    let sai = sai(&project);
+    let check = call(
+        &sai,
+        "code.check",
+        json!({ "project_root": project.path() }),
+    );
+    assert_eq!(check["diagnostics"], json!([]), "{check}");
+    for (name, names) in [
+        ("viaBound", json!(["panic"])),
+        ("viaDyn", json!(["panic"])),
+        ("viaDynTrait", json!(["panic"])),
+        ("fnBoundCalm", json!([])),
+        ("fnBoundWild", json!(["panic"])),
+        ("forwardWild", json!(["panic"])),
+        ("traitBoundCalm", json!([])),
+        ("traitBoundWild", json!(["panic"])),
+        ("dynCaller", json!(["panic"])),
+    ] {
+        let inspected = call(
+            &sai,
+            "symbol.inspect",
+            json!({ "symbol": { "module": "main", "name": name, "kind": "function" } }),
+        );
+        assert_eq!(
+            inspected["effects"],
+            json!({ "status": "known", "names": names }),
+            "`{name}`: {inspected}"
+        );
+    }
+}
+
+#[test]
+fn accepts_inspecting_an_inherited_method() {
+    let project = temp_project(INHERITED_TYPES, INHERITED_SOURCE);
+    let sai = sai(&project);
+    let inspected = call(
+        &sai,
+        "symbol.inspect",
+        json!({
+            "symbol": { "module": "main", "name": "Square.doubled", "kind": "method" }
+        }),
+    );
+    assert_eq!(
+        inspected["signature"]["result"]["name"], "i32",
+        "the trait's signature {inspected}"
+    );
+    assert_eq!(
+        inspected["inherited_from"],
+        json!({ "module": "main", "name": "Measure", "kind": "trait" }),
+        "inherited from the trait {inspected}"
+    );
+    let own = call(
+        &sai,
+        "symbol.inspect",
+        json!({
+            "symbol": { "module": "main", "name": "Square.area", "kind": "method" }
+        }),
+    );
+    assert!(
+        own.get("inherited_from").is_none_or(Value::is_null),
+        "a written method isn't inherited {own}"
+    );
+}

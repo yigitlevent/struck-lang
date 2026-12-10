@@ -1,0 +1,212 @@
+//! The type checker's fields, grouped by what they are for.
+
+use super::*;
+
+/// What the project declares: its symbols, types, traits, impls and their
+/// bounds. The passes that run before any function body fill it; checking
+/// a body only reads it.
+#[derive(Default)]
+pub(super) struct Declarations {
+    pub(super) symbols: BTreeMap<SymbolKey, Symbol>,
+    pub(super) type_definitions: BTreeMap<SymbolKey, (usize, TypeDeclaration)>,
+    pub(super) global_types: BTreeMap<SymbolKey, Type>,
+    pub(super) global_mutability: BTreeMap<SymbolKey, bool>,
+    pub(super) functions: Vec<FunctionEntry>,
+    pub(super) destructor_targets: BTreeSet<SymbolKey>,
+    /// Each generic function's type parameters and declaring module.
+    pub(super) generic_functions: BTreeMap<Generic, (usize, Vec<TypeParameter>)>,
+    /// Field types and parameter defaults, converted once where they are
+    /// declared; a use substitutes its own arguments into them.
+    pub(super) declared_types: HashMap<NodeKey, Type>,
+    /// Each trait and the module that declares it.
+    pub(super) trait_definitions: BTreeMap<SymbolKey, (usize, TraitDeclaration)>,
+    /// The traits declared `@dyn trait`, usable as `dyn Trait`.
+    pub(super) dyn_traits: BTreeSet<SymbolKey>,
+    /// Each impl's `type Item = …;`, keyed by its type expression, with
+    /// the impl's type parameters in order.
+    pub(super) associated_bindings: HashMap<NodeKey, (usize, TypeExpression, Vec<NodeKey>)>,
+    /// Each trait method's type, converted once.
+    pub(super) trait_method_types: HashMap<NodeKey, Type>,
+    pub(super) implementations: BTreeSet<Implementation>,
+    /// `unsafe impl Send for T`: the capabilities written for each type,
+    /// in place of those its parts give (03 §10.01).
+    pub(super) manual_capabilities: BTreeMap<SymbolKey, BTreeSet<threads::Capability>>,
+    /// Each type parameter's trait bounds, converted.
+    pub(super) parameter_bounds: HashMap<NodeKey, Vec<bounds::Bound>>,
+    /// Each method's type, keyed by its declaration: the impls of one
+    /// generic trait give a type several methods of one name.
+    pub(super) method_node_types: HashMap<NodeKey, Type>,
+    /// The trait-impl methods of each method name: the trait as written,
+    /// the method's node and how it takes `this`.
+    /// The impls of one generic trait that each give a type a method:
+    /// the trait as written, the method, its receiver and the trait's
+    /// arguments.
+    pub(super) method_overloads:
+        BTreeMap<SymbolKey, Vec<(String, NodeKey, Option<ReceiverMode>, Vec<Type>)>>,
+    /// How each method takes `this`, under the name `global_types` uses.
+    pub(super) method_receivers: BTreeMap<SymbolKey, ReceiverMode>,
+    pub(super) impl_patterns: BTreeMap<NodeKey, (Type, Vec<NodeKey>)>,
+    pub(super) impl_trait_arguments: BTreeMap<NodeKey, Vec<Type>>,
+    pub(super) copy_types: CopyTypes,
+    pub(super) union_codes: BTreeMap<SymbolKey, codes::UnionCodes>,
+    pub(super) declared_shapes: BTreeMap<SymbolKey, DeclaredShape>,
+    /// Each type parameter's `Fn(A) -> R` bound, converted.
+    pub(super) fn_bounds: HashMap<NodeKey, (Vec<Type>, Type)>,
+    /// Every impl method, by method name.
+    pub(super) impl_methods: BTreeMap<String, Vec<generic_impls::ImplMethod>>,
+    /// Each generic impl's target, keyed by its type expression, for the
+    /// `Self` written inside the impl.
+    pub(super) impl_targets: HashMap<NodeKey, (usize, TypeExpression)>,
+    /// Impls that break T0054 or T0055, by module and start, left out of
+    /// the trait checks.
+    pub(super) invalid_impls: BTreeSet<(usize, u32)>,
+    /// Each generic function's `where` predicates on other types
+    /// (`Pair<T>: Show`), converted, keyed by the function's node.
+    pub(super) where_bounds: HashMap<NodeKey, Vec<(Type, bounds::PredicateBound)>>,
+    /// The function node of each generic, for its `where` predicates.
+    pub(super) generic_nodes: BTreeMap<Generic, NodeKey>,
+    pub(super) inherited: BTreeMap<(NodeKey, String), Vec<(NodeKey, Type)>>,
+}
+
+/// The state of the check in progress: the locals and type variables of
+/// the bodies checked so far, and what the expression being checked sits
+/// in.
+#[derive(Default)]
+pub(super) struct InferenceState {
+    pub(super) local_types: BTreeMap<NodeKey, Type>,
+    pub(super) local_mutability: BTreeMap<NodeKey, bool>,
+    pub(super) substitutions: HashMap<u32, Type>,
+    /// How many trials are open ([`Self::begin_trial`]).
+    pub(super) trials: usize,
+    /// Each binding made inside a trial, with what the variable held before.
+    pub(super) trial_log: Vec<(u32, Option<Type>)>,
+    pub(super) next_variable: u32,
+    pub(super) return_state: Option<ReturnState>,
+    /// Set while inferring the operand of `-literal`, whose range is checked
+    /// once as a negative value by the enclosing unary expression.
+    pub(super) negated_literal: bool,
+    /// Where each closure type's lambda (or partial call) is, as
+    /// `line:column`, for mismatches between closures that print alike.
+    pub(super) closure_sites: HashMap<NodeKey, String>,
+    /// `dyn Fn` types by value already reported (T0034): a field type is
+    /// converted at every use.
+    pub(super) unsized_callables: BTreeSet<NodeKey>,
+    /// Variables an ambiguous generic call already reported (T0003), so an
+    /// inference site that only waits on them is not reported again.
+    pub(super) ambiguous_variables: BTreeSet<u32>,
+    /// The generic bodies being checked, innermost last.
+    pub(super) generic_scopes: Vec<generics::GenericScope>,
+    /// The written result type being converted: the only place `never`
+    /// may be written (T0060).
+    pub(super) result_type: Option<NodeKey>,
+    /// How many references `unify` is inside: a coercion there borrows.
+    pub(super) unify_borrowed: u32,
+    /// Set while `unify` compares the parts of two types: a borrowed view
+    /// coerces only at the top (02 §07.03).
+    pub(super) unify_nested: bool,
+    /// The expression whose value `unify` meets with its expected type:
+    /// a coercion is recorded only there, under its node.
+    pub(super) coerced_expression: Option<NodeKey>,
+    /// The call argument being checked: an unmarked place given to a `&T`
+    /// parameter is borrowed (02 §06.01.06).
+    pub(super) argument: Option<NodeKey>,
+    /// The value and target of an assignment whose target is a `&mut T`:
+    /// a `T` value writes through it (02 §06.01.06).
+    pub(super) write_through: Option<(NodeKey, NodeKey)>,
+    /// The patterns being checked match a value through a reference, so a
+    /// binding of a part that isn't `Copy` views it (02 §06.01.06 "`for`
+    /// bindings and patterns").
+    pub(super) matched_through: bool,
+    /// Each `let` that views its place (02 §06.01.03 "A `let` from a
+    /// place"): the binding's range and the place's text, for the error
+    /// when a use takes it.
+    pub(super) view_lets: BTreeMap<NodeKey, (SourceRange, String)>,
+    /// The operand of the `&` or `&mut` being checked: a `*s` of an
+    /// unsized type is a value only there (`&*s`, 02 §07.03).
+    pub(super) borrowed_operand: Option<NodeKey>,
+    /// The expression being inferred and how the one around it uses it:
+    /// a column is a value only as a place.
+    pub(super) place_use: Option<(NodeKey, tables::PlaceUse)>,
+    /// Converting an impl's target or a read parameter's type: `impl<T>
+    /// Slice<T>` and `s: Slice<T>` name an unsized type without making a
+    /// value of it.
+    pub(super) names_unsized: bool,
+}
+
+/// What can't be decided where it is seen: each list is checked once
+/// every body is checked (04 §11.01).
+#[derive(Default)]
+pub(super) struct Deferred {
+    pub(super) inference_sites: Vec<InferenceSite>,
+    pub(super) numeric_constraints: Vec<NumericConstraint>,
+    pub(super) field_constraints: Vec<FieldConstraint>,
+    /// Literal variables of unannotated number bindings (`let i = 0;`),
+    /// with whether each is a float; see `literals.rs`.
+    pub(super) literal_variables: BTreeMap<u32, bool>,
+    pub(super) pending_literal_checks: Vec<literals::PendingLiteralCheck>,
+    pub(super) pending_instantiations: Vec<generics::PendingInstantiation>,
+    /// Unifications with a projection whose base is not yet known
+    /// (01 §05.06), applied with the bound equations.
+    pub(super) projection_equations: Vec<projection::ProjectionEquation>,
+    /// Bounds of trait parameters and associated types an impl must meet,
+    /// checked once every impl is known.
+    pub(super) impl_bound_checks: Vec<traits::ImplBoundCheck>,
+    /// Each `impl Copy for T` with its trait's range, checked once every
+    /// impl is known.
+    pub(super) copy_impls: Vec<(Type, Vec<NodeKey>, SourceRange)>,
+    /// Written row types, checked once every type is known.
+    pub(super) row_checks: Vec<tables::RowCheck>,
+    /// Calls of `Table` operations, checked once their types are known.
+    pub(super) table_calls: Vec<tables::TableCall>,
+    /// `Send` and `Sync` bounds on types that hold a closure, answered
+    /// once captures are final (04 §11.01).
+    pub(super) pending_capability_checks: Vec<threads::PendingCapabilityCheck>,
+}
+
+/// What the check records for the stages after it: each expression's type,
+/// the facts of each call and coercion, and the diagnostics.
+#[derive(Default)]
+pub(super) struct Output {
+    pub(super) expressions: Vec<TypedExpression>,
+    /// The range expressions (`a..b`). A range has no type of its own, so
+    /// the error type recorded for one does not mean an error.
+    pub(super) ranges: BTreeSet<NodeKey>,
+    pub(super) captures: BTreeMap<NodeKey, Vec<crate::resolver::Capture>>,
+    /// The inferred type of each expression, for place checks.
+    pub(super) expression_types: HashMap<NodeKey, Type>,
+    pub(super) diagnostics: Vec<Diagnostic>,
+    /// `&` of a lambda written as a call argument, `apply(&(x) => { … })`:
+    /// the only place a lambda may be borrowed without a name.
+    pub(super) argument_lambdas: BTreeSet<NodeKey>,
+    pub(super) instantiations: BTreeSet<Instantiation>,
+    pub(super) type_arguments: BTreeMap<NodeKey, Vec<(NodeKey, Type)>>,
+    pub(super) bound_receivers: BTreeMap<NodeKey, ReceiverMode>,
+    pub(super) method_calls: BTreeMap<NodeKey, MethodCall>,
+    pub(super) allocations: BTreeMap<NodeKey, Allocation>,
+    pub(super) fn_bound_arguments: BTreeSet<NodeKey>,
+    /// Expression statements of type `never` (`panic("…");`): a body
+    /// ends there as at a `return`.
+    pub(super) diverging: BTreeSet<NodeKey>,
+    pub(super) dynamic_coercions: Vec<DynamicCoercion>,
+    pub(super) view_coercions: BTreeSet<NodeKey>,
+    /// The type of a borrow the checker adds where it also coerces the
+    /// value to a view (02 §07.03), by the borrowed node.
+    pub(super) lent_types: BTreeMap<NodeKey, Type>,
+    /// Each unmarked named place given as an argument, with the type of
+    /// its parameter: those of a by-value type that isn't `Copy` become
+    /// `TypeCheckOutput::moved_places`.
+    pub(super) given_places: Vec<(NodeKey, Type)>,
+    /// Each parameter written by value with no mode, with its type: those
+    /// of a type that isn't `Copy` become
+    /// `TypeCheckOutput::moved_parameters`.
+    pub(super) by_value_parameters: Vec<(NodeKey, Type)>,
+    /// What `elaborate` changes in the tree (02 §06.01.06).
+    pub(super) elaborations: BTreeMap<NodeKey, Elaboration>,
+    /// Each `let` from a place its function owns, with the local the place
+    /// is rooted at: `elaborate` makes it a view when no use takes it.
+    /// `TypeCheckOutput::parameter_modes`.
+    pub(super) parameter_modes: BTreeMap<NodeKey, crate::ast::ParameterMode>,
+    pub(super) owned_lets: BTreeMap<NodeKey, NodeKey>,
+    /// The field accesses that name a flattened field of a table.
+    pub(super) flattened_columns: BTreeSet<NodeKey>,
+}

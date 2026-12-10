@@ -1,0 +1,37 @@
+// Workload 3 (07 "Struck-versus-Rust suite"): collections, eager
+// pipelines, `Sequence<T>` and allocation. The same filter-map-sum runs
+// eagerly, lazily and into an arena-backed vector. Values wrap at 1024, so
+// the sums stay in range at the timed size.
+let size(): usize { return 64; }
+
+let keep(x: i64): bool { return x % 3 != 0; }
+let square(x: i64): i64 { return x * x; }
+
+@effects(alloc)
+let main(): i64 {
+  let mut v: Vec<i64> = Vec.new();
+
+  for (let i in 0..size()) {
+    Vec.push(mut v, i64.fromLossy(i % 1024));
+  }
+
+  let eager = Vec.sum(Slice.map(v, square));
+
+  let lazy =
+    Slice.sequence(v)
+    |> Sequence.filter((x: i64) => { return x % 3 != 0; })
+    |> Sequence.map((x: i64) => { return square(x); })
+    |> Sequence.sum();
+
+  let arena = Arena.new();
+  let mut kept: Vec<i64, Arena> = Vec.newIn(arena);
+
+  for (let x in v) {
+    if (keep(x)) {
+      Vec.push(mut kept, square(x));
+    }
+  }
+
+  let pooled = Slice.sum(kept);
+  return lazy == pooled ? eager - lazy : -1;
+}

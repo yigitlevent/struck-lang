@@ -1,0 +1,92 @@
+// A calculator session. Each line is evaluated twice: with `i64` (integer
+// division, as in C) and with exact fractions. Lines can assign variables
+// (`x = 2 * 7`), use `ans` for the last result, and call `max`, `min` and
+// `abs`. Struck has no stdin yet, so the lines are fixed: each states the
+// answers it should give in both modes, and `main` returns how many did not
+// (0 means all good).
+
+import eval(run);
+import format(describe);
+import lexer(lex);
+import parser(parse);
+
+
+@effects(alloc)
+let read(text: str): Result<Statement, CalcError> {
+  let tokens = try lex(text);
+  return parse(text, move tokens);
+}
+
+let same(got: String, want: str): bool {
+  let text: str = got;
+  return text == want;
+}
+
+@effects(alloc, io)
+let report(parts: (str, View<String>, View<String>)): unit {
+  let (text, integer, exact) = parts;
+  let line = "{text}  =>  {integer}  |  exact: {exact}";
+  print(line);
+}
+
+// Runs `text` in both sessions, prints the line, records an integer result
+// in `history`, and returns 1 when either answer is not the expected one.
+@effects(alloc, io)
+let check(mut ints: Session<i64>, mut exact: Session<Fraction>, mut history: Table<Entry>, text: str, wantInteger: str, wantExact: str): i32 {
+  let (integer, fraction) = match (read(text)) {
+    Result.Ok { value } => {
+      let i = run(ints, value);
+      let f = run(exact, value);
+      (i, f)
+    }
+    Result.Err { error } => {
+      (Result.Err { error: error }, Result.Err { error: error })
+    }
+  };
+
+  let shownInteger = describe(integer);
+  let shownExact = describe(fraction);
+
+  match (integer) {
+    Result.Ok { value } => {
+      Table.push(history, Entry { value: value; agrees: shownInteger == shownExact });
+    }
+    Result.Err { error } => {}
+  };
+
+  report((text, shownInteger, shownExact));
+  return same(shownInteger, wantInteger) && same(shownExact, wantExact) ? 0 : 1;
+}
+
+// Prints what the integer results add up to, using the history's columns.
+@effects(alloc, io)
+let summarize(mut history: Table<Entry>): unit {
+  let count = Table.len(history);
+  let total = Slice.sum(history.value);
+  let largest = Slice.fold(history.value, 0, (best: i64, x: i64) => {
+    return best > x ? best : x;
+  });
+
+  let agreeing =
+    Table.rows(history)
+    |> Sequence.filter((r: Row<Entry>) => { return r.agrees; })
+    |> Sequence.count();
+
+  Table.sortBy(history, (r: Row<Entry>) => { return r.value; });
+  let median = Table.row(history, count / 2).value;
+
+  let line = "{count} results, sum {total}, largest {largest}, median {median}";
+  print(line);
+  let agree = "{agreeing} of them agree with exact arithmetic";
+  print(agree);
+}
+
+@effects(alloc, io)
+let main(): i32 {
+  let mut ints: Session<i64> = Session { bindings: Vec.new() };
+  let mut exact: Session<Fraction> = Session { bindings: Vec.new() };
+  let mut history: Table<Entry> = Table.new();
+  let failures = check(mut ints, mut exact, mut history, "7 / 2", "3", "7/2") + check(mut ints, mut exact, mut history, "1 / 3 + 1 / 6", "0", "1/2") + check(mut ints, mut exact, mut history, "x = 2 * (3 + 4)", "14", "14") + check(mut ints, mut exact, mut history, "y = x / 4", "3", "7/2") + check(mut ints, mut exact, mut history, "x * y - ans", "39", "91/2") + check(mut ints, mut exact, mut history, "max(x, y * 5) % 4", "3", "3/2") + check(mut ints, mut exact, mut history, "abs(1 - 10) + min(2, -3)", "6", "6") + check(mut ints, mut exact, mut history, "-ans * -ans", "36", "36") + check(mut ints, mut exact, mut history, "1 / 7 * 7", "0", "1") + check(mut ints, mut exact, mut history, "z + 1", "error: unknown name at 0", "error: unknown name at 0") + check(mut ints, mut exact, mut history, "max(1)", "error: wrong number of arguments at 0", "error: wrong number of arguments at 0") + check(mut ints, mut exact, mut history, "foo(2)", "error: unknown function at 0", "error: unknown function at 0") + check(mut ints, mut exact, mut history, "9223372036854775807 + 1", "error: overflow at 20", "error: overflow at 20") + check(mut ints, mut exact, mut history, "10 / (5 - 5)", "error: division by zero at 3", "error: division by zero at 3") + check(mut ints, mut exact, mut history, "(1 + 2", "error: missing ')' at 6", "error: missing ')' at 6") + check(mut ints, mut exact, mut history, "3 $ 4", "error: unexpected character at 2", "error: unexpected character at 2") + check(mut ints, mut exact, mut history, "x = ", "error: unexpected token at 4", "error: unexpected token at 4");
+  summarize(mut history);
+  return failures;
+}

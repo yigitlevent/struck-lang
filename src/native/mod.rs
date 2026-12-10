@@ -1,0 +1,789 @@
+//! Native code: lower a checked program, emit LLVM IR, compile and link it
+//! with the runtime through `clang`, and run it (04 §11.02
+//! Native backend contract). The comparison harness runs every program here
+//! and in the reference interpreter and compares what they did.
+
+mod performance;
+#[cfg(test)]
+mod test_helpers;
+#[cfg(test)]
+mod tests;
+
+pub use performance::{performance, Fact, PerformanceReport};
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+use crate::driver::CheckedProject;
+use crate::ir::Loc;
+use crate::lower::LowerError;
+use crate::opt::Passes;
+use crate::source::SourceRange;
+
+/// The runtime's C source, compiled into every program.
+pub use crate::runtime::RUNTIME;
+
+/// How long a program may run before the harness stops it.
+const TIME_LIMIT: Duration = Duration::from_secs(20);
+
+/// What running a native program did.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NativeRun {
+    /// The exit status; `None` when a signal stopped the program.
+    pub status: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl NativeRun {
+    /// The entry function's result, rendered as the interpreter renders
+    /// values (`19`, `1.5`, `'a'`), when the program returned.
+    pub fn returned(&self) -> Option<String> {
+        if self.status != Some(0) {
+            return None;
+        }
+        entries(&self.stdout)
+            .into_iter()
+            .rev()
+            .find(|(kind, _)| *kind == crate::runtime::ENTRY_RESULT)
+            .map(|(_, text)| text)
+    }
+
+    /// The abort report, when the program aborted with status 101.
+    /// Each value a destructor ran for, rendered, in order.
+    pub fn destroyed(&self) -> Vec<String> {
+        entries(&self.stdout)
+            .into_iter()
+            .filter(|(kind, _)| *kind == crate::runtime::ENTRY_DROP)
+            .map(|(_, text)| text)
+            .collect()
+    }
+
+    /// Each `print` message, in order.
+    pub fn printed(&self) -> Vec<String> {
+        entries(&self.stdout)
+            .into_iter()
+            .filter(|(kind, _)| *kind == crate::runtime::ENTRY_PRINT)
+            .map(|(_, text)| text)
+            .collect()
+    }
+
+    pub fn report(&self) -> Option<&str> {
+        (self.status == Some(101)).then(|| self.stderr.trim_end_matches('\n'))
+    }
+}
+
+/// Why a program didn't build or run.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NativeError {
+    Lower(LowerError),
+    /// The lowered IR failed the verifier: a lowering bug.
+    Verify(String),
+    /// The emitter can't emit a construct yet.
+    Emit(String),
+    /// `clang` or the program couldn't run, or `clang` failed.
+    Tool(String),
+    /// The link left C symbols undefined or didn't find a library
+    /// (04 §12.05).
+    Link(LinkError),
+}
+
+/// What a build links besides the program and the runtime (04 §12.05): C
+/// sources or objects, and libraries by name (`m` for `-lm`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Link {
+    pub files: Vec<PathBuf>,
+    pub libraries: Vec<String>,
+}
+
+/// A link that failed for symbols or libraries it couldn't find.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinkError {
+    /// Each undefined symbol, with the `extern` item that imports it when
+    /// the program declares one.
+    pub missing: Vec<(String, Option<SourceRange>)>,
+    /// Each library the linker didn't find.
+    pub libraries: Vec<String>,
+    /// The linker's own report.
+    pub output: String,
+}
+
+impl std::fmt::Display for LinkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut parts = Vec::new();
+        for (symbol, declared) in &self.missing {
+            parts.push(match declared {
+                Some(range) => format!(
+                    "no linked object defines `{symbol}`, imported at {}:{}",
+                    range.path, range.start_byte
+                ),
+                None => format!("no linked object defines `{symbol}`"),
+            });
+        }
+        for library in &self.libraries {
+            parts.push(format!("the library `{library}` wasn't found"));
+        }
+        write!(f, "the link failed: {}", parts.join("; "))
+    }
+}
+
+/// The undefined symbols and missing libraries of a linker's report, as
+/// GNU `ld` and `lld` word them.
+fn link_failures(output: &str) -> (Vec<String>, Vec<String>) {
+    let mut symbols = Vec::new();
+    let mut libraries = Vec::new();
+    for line in output.lines() {
+        let symbol = line
+            .split_once("undefined reference to `")
+            .and_then(|(_, rest)| rest.split_once('\''))
+            .map(|(symbol, _)| symbol)
+            .or_else(|| {
+                line.split_once("undefined symbol: ")
+                    .map(|(_, rest)| rest.trim())
+            });
+        if let Some(symbol) = symbol {
+            if !symbols.iter().any(|known| known == symbol) {
+                symbols.push(symbol.to_owned());
+            }
+        }
+        let library = line
+            .split_once("cannot find -l")
+            .or_else(|| line.split_once("unable to find library -l"))
+            .map(|(_, rest)| rest.split([':', ' ']).next().unwrap_or(rest));
+        if let Some(library) = library {
+            if !libraries.iter().any(|known| known == library) {
+                libraries.push(library.to_owned());
+            }
+        }
+    }
+    (symbols, libraries)
+}
+
+impl std::fmt::Display for NativeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NativeError::Lower(error) => write!(
+                f,
+                "{error}: the native backend can't compile this construct yet; the program is valid, so rewrite this construct to build it natively"
+            ),
+            NativeError::Verify(message) => write!(f, "the IR doesn't verify: {message}"),
+            NativeError::Emit(message) => write!(
+                f,
+                "{message}: the native backend can't compile this construct yet; the program is valid, so rewrite the code that needs it to build natively"
+            ),
+            NativeError::Tool(message) => write!(f, "{message}"),
+            NativeError::Link(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+/// Whether `clang` runs. The harness skips native runs without it.
+pub fn clang_available() -> bool {
+    Command::new("clang")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// The LLVM IR of `checked`'s entry function `entry` and all it reaches.
+pub fn llvm_ir(checked: &CheckedProject, entry: &str) -> Result<String, NativeError> {
+    program_ir(checked, entry, Passes::NONE).map(|(ir, _)| ir)
+}
+
+/// [`llvm_ir`] after the IR passes of optimization level `level`.
+fn llvm_ir_at(checked: &CheckedProject, entry: &str, level: &str) -> Result<String, NativeError> {
+    program_ir(checked, entry, Passes::for_level(level)).map(|(ir, _)| ir)
+}
+
+/// [`llvm_ir`], with where each imported C symbol is declared.
+fn program_ir(
+    checked: &CheckedProject,
+    entry: &str,
+    passes: Passes,
+) -> Result<(String, BTreeMap<String, SourceRange>), NativeError> {
+    program_ir_for(
+        checked,
+        Some(entry),
+        passes,
+        crate::layout::default_target(),
+    )
+}
+
+/// [`program_ir`] for `target`, with or without an entry.
+fn program_ir_for(
+    checked: &CheckedProject,
+    entry: Option<&str>,
+    passes: Passes,
+    target: &crate::layout::Target,
+) -> Result<(String, BTreeMap<String, SourceRange>), NativeError> {
+    let (program, _) = prepare_from(checked, entry, passes)?;
+    let locate = locator(checked, &program.module.files);
+    let ir = crate::llvm::emit_for(&program.module, program.entry.as_deref(), &locate, target)
+        .map_err(NativeError::Emit)?;
+    Ok((ir, program.imports))
+}
+
+/// The verified IR of `checked`'s entry function `entry` and all it
+/// reaches, after the IR passes `passes`, with their remarks.
+fn prepare(
+    checked: &CheckedProject,
+    entry: &str,
+    passes: Passes,
+) -> Result<(crate::lower::Program, Vec<crate::opt::Remark>), NativeError> {
+    prepare_from(checked, Some(entry), passes)
+}
+
+/// [`prepare`], with or without an entry.
+fn prepare_from(
+    checked: &CheckedProject,
+    entry: Option<&str>,
+    passes: Passes,
+) -> Result<(crate::lower::Program, Vec<crate::opt::Remark>), NativeError> {
+    let mut program = crate::lower::lower_from(checked, entry).map_err(NativeError::Lower)?;
+    let verify = |module: &crate::ir::Module, after: &str| {
+        crate::ir::verify(module).map_err(|errors| {
+            NativeError::Verify(format!(
+                "{after}{}",
+                errors
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ))
+        })
+    };
+    verify(&program.module, "")?;
+    let mut remarks = Vec::new();
+    if passes != Passes::NONE {
+        remarks = crate::opt::optimize(&mut program.module, &passes);
+        verify(&program.module, "after the optimization passes: ")?;
+    }
+    Ok((program, remarks))
+}
+
+/// Names a location `path:line:column`, or by its file alone.
+fn locator(checked: &CheckedProject, files: &[String]) -> impl Fn(Loc) -> String {
+    let map = checked.project.source_map().ok();
+    let files = files.to_vec();
+    move |loc: Loc| {
+        let path = files.get(loc.file as usize).cloned().unwrap_or_default();
+        let range = SourceRange {
+            path: path.clone(),
+            start_byte: loc.start,
+            end_byte: loc.end,
+        };
+        match map.as_ref().and_then(|map| map.line_column(&range)) {
+            Some(place) => format!("{path}:{}:{}", place.line, place.column),
+            None => path,
+        }
+    }
+}
+
+/// Builds `checked`'s entry function `entry` at optimization level
+/// `optimize` (`-O0`, `-O2`), runs it and returns what it did. With a
+/// `budget`, at most that many allocations may be live at once, as with the
+/// interpreter's `Limits` (the runtime reads it from `STRUCK_BUDGET`).
+pub fn build_and_run(
+    checked: &CheckedProject,
+    entry: &str,
+    optimize: &str,
+    budget: Option<usize>,
+) -> Result<NativeRun, NativeError> {
+    build_and_run_linked(checked, entry, optimize, budget, &Link::default())
+}
+
+/// [`build_and_run`], linking `link`'s files and libraries too.
+pub fn build_and_run_linked(
+    checked: &CheckedProject,
+    entry: &str,
+    optimize: &str,
+    budget: Option<usize>,
+    link: &Link,
+) -> Result<NativeRun, NativeError> {
+    let dir = Scratch::new()?;
+    let exe = dir.path().join("program");
+    build(
+        checked,
+        entry,
+        optimize,
+        Passes::for_level(optimize),
+        link,
+        &exe,
+    )?;
+    run(&exe, budget)
+}
+
+/// Builds `checked`'s entry function `entry` at optimization level
+/// `optimize`, after the IR passes `passes`, into the executable
+/// `exe`, linking `link`'s files and
+/// libraries. The same program, compiler and `clang` give the same bytes
+/// wherever they are built: `clang` runs in a scratch folder on relative
+/// names, so no temporary path reaches the executable.
+pub fn build(
+    checked: &CheckedProject,
+    entry: &str,
+    optimize: &str,
+    passes: Passes,
+    link: &Link,
+    exe: &Path,
+) -> Result<(), NativeError> {
+    let (ir, imports) = program_ir(checked, entry, passes)?;
+    let options = BuildOptions {
+        optimize: optimize.to_owned(),
+        link: link.clone(),
+        ..BuildOptions::default()
+    };
+    compile(&ir, &imports, &options, exe)
+}
+
+/// What [`build_for`] writes.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Output {
+    /// A program: the runtime's `main` runs the entry function.
+    #[default]
+    Executable,
+    /// A relocatable object holding the program and the runtime but no
+    /// `main`, for a C program to link; it needs no entry function.
+    Object,
+}
+
+/// A build mode (04 §11.04.09): it changes optimization and
+/// debug information, never what a program does.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum)]
+pub enum Mode {
+    /// No optimization, with DWARF
+    Debug,
+    /// Optimized for speed, without DWARF
+    Release,
+    /// Optimized for size, without DWARF
+    Small,
+}
+
+impl Mode {
+    pub const ALL: [Mode; 3] = [Mode::Debug, Mode::Release, Mode::Small];
+
+    /// The mode's name, which is also its output folder.
+    pub fn name(self) -> &'static str {
+        match self {
+            Mode::Debug => "debug",
+            Mode::Release => "release",
+            Mode::Small => "small",
+        }
+    }
+
+    /// The `clang` optimization level.
+    pub fn optimize(self) -> &'static str {
+        match self {
+            Mode::Debug => "-O0",
+            Mode::Release => "-O2",
+            Mode::Small => "-Oz",
+        }
+    }
+
+    /// Whether the build keeps its DWARF.
+    pub fn debug_info(self) -> bool {
+        self == Mode::Debug
+    }
+}
+
+/// How [`build_for`] builds.
+#[derive(Clone, Debug)]
+pub struct BuildOptions {
+    /// `-O0`, `-O2` or `-Oz`; it picks the IR passes too.
+    pub optimize: String,
+    /// Whether the output keeps its DWARF (04 §11.02.04); without it the
+    /// link strips it.
+    pub debug_info: bool,
+    pub target: &'static crate::layout::Target,
+    pub output: Output,
+    pub link: Link,
+    /// A program for people, not the comparison harness: the runtime's
+    /// writers are silent, `print` writes lines and `main`'s integer value
+    /// is the exit status (`struck build`).
+    pub standalone: bool,
+    /// Built with clang's thread sanitizer, which reports data races at
+    /// run time (tests only).
+    pub thread_sanitizer: bool,
+}
+
+impl Default for BuildOptions {
+    fn default() -> Self {
+        Self {
+            optimize: "-O0".to_owned(),
+            debug_info: true,
+            target: crate::layout::default_target(),
+            output: Output::Executable,
+            link: Link::default(),
+            standalone: false,
+            thread_sanitizer: false,
+        }
+    }
+}
+
+impl BuildOptions {
+    /// The options of `mode`, the rest as by default.
+    pub fn for_mode(mode: Mode) -> Self {
+        Self {
+            optimize: mode.optimize().to_owned(),
+            debug_info: mode.debug_info(),
+            ..Self::default()
+        }
+    }
+}
+
+/// The LLVM IR `build_for` would compile: `options` pick the passes and the
+/// target. `struck build` keys its incremental builds on it.
+pub fn build_ir(
+    checked: &CheckedProject,
+    entry: Option<&str>,
+    options: &BuildOptions,
+) -> Result<(String, BTreeMap<String, SourceRange>), NativeError> {
+    if options.output == Output::Executable && entry.is_none() {
+        return Err(NativeError::Lower(LowerError {
+            range: None,
+            message: "an executable needs an entry function such as `main`".to_owned(),
+        }));
+    }
+    program_ir_for(
+        checked,
+        entry,
+        Passes::for_level(&options.optimize),
+        options.target,
+    )
+}
+
+/// Builds `checked` as `options` say into `out`: an executable from the
+/// entry function `entry`, or an object file of what `extern` blocks
+/// export.
+pub fn build_for(
+    checked: &CheckedProject,
+    entry: Option<&str>,
+    options: &BuildOptions,
+    out: &Path,
+) -> Result<(), NativeError> {
+    let (ir, imports) = build_ir(checked, entry, options)?;
+    compile(&ir, &imports, options, out)
+}
+
+/// Compiles the LLVM IR `ir` with the runtime and the options' link files
+/// into `out`, with `clang` at the options' level for their target.
+/// `imports` names the `extern` item of each imported symbol, for link
+/// errors.
+pub fn compile(
+    ir: &str,
+    imports: &BTreeMap<String, SourceRange>,
+    options: &BuildOptions,
+    out: &Path,
+) -> Result<(), NativeError> {
+    let (optimize, output, link) = (options.optimize.as_str(), options.output, &options.link);
+    if output == Output::Object && !link.libraries.is_empty() {
+        return Err(NativeError::Tool(
+            "an object file links no libraries; pass them to the program that links it".to_owned(),
+        ));
+    }
+    let exe = out;
+    let dir = Scratch::new()?;
+    write(&dir.path().join("program.ll"), ir)?;
+    write(&dir.path().join("struck_rt.c"), RUNTIME)?;
+    let here = std::env::current_dir()
+        .map_err(|error| NativeError::Tool(format!("couldn't read the current folder: {error}")))?;
+    let mut command = Command::new("clang");
+    command
+        .current_dir(dir.path())
+        .arg(optimize)
+        .arg(format!("--target={}", options.target.triple))
+        .arg("-w")
+        .arg("-pthread");
+    if output == Output::Object {
+        // A relocatable link: one object with the program and the runtime,
+        // without the runtime's `main`.
+        command.args(["-r", "-DSTRUCK_NO_MAIN"]);
+    }
+    if options.standalone {
+        command.arg("-DSTRUCK_STANDALONE");
+    }
+    if options.thread_sanitizer {
+        command.args(["-fsanitize=thread", "-g"]);
+    }
+    if !options.debug_info {
+        command.arg("-Wl,--strip-debug");
+    }
+    command
+        .arg("-o")
+        .arg(here.join(exe))
+        .arg("program.ll")
+        .arg("struck_rt.c")
+        .args(link.files.iter().map(|file| here.join(file)));
+    if output == Output::Executable {
+        command
+            .arg("-lm")
+            .args(link.libraries.iter().map(|library| format!("-l{library}")));
+    }
+    let output = command.output().map_err(|error| {
+        NativeError::Tool(format!(
+            "couldn't run `clang` ({error}); install clang and put it on PATH"
+        ))
+    })?;
+    if !output.status.success() {
+        let report = String::from_utf8_lossy(&output.stderr).into_owned();
+        let (symbols, libraries) = link_failures(&report);
+        if !symbols.is_empty() || !libraries.is_empty() {
+            return Err(NativeError::Link(LinkError {
+                missing: symbols
+                    .into_iter()
+                    .map(|symbol| {
+                        let declared = imports.get(&symbol).cloned();
+                        (symbol, declared)
+                    })
+                    .collect(),
+                libraries,
+                output: report,
+            }));
+        }
+        return Err(NativeError::Tool(format!(
+            "`{command:?}` failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+    Ok(())
+}
+
+/// `report`, an abort report of the executable `exe` run with
+/// `STRUCK_BACKTRACE=1`, with each frame line the runtime wrote
+/// (`  #0 0x1234`) named from `exe`'s debug information:
+/// `  #0 main.inner at src/main.sr:3:12`. It needs `llvm-symbolizer`;
+/// without it the frames stay addresses.
+pub fn backtrace(exe: &Path, report: &str) -> String {
+    let frame = |line: &str| -> Option<(String, String)> {
+        let rest = line.strip_prefix("  #")?;
+        let (number, address) = rest.split_once(' ')?;
+        number.parse::<u32>().ok()?;
+        address.strip_prefix("0x")?;
+        // `address` keeps its `0x`.
+        Some((number.to_owned(), address.to_owned()))
+    };
+    let frames: Vec<(String, String)> = report.lines().filter_map(frame).collect();
+    if frames.is_empty() {
+        return report.to_owned();
+    }
+    let Ok(output) = Command::new("llvm-symbolizer")
+        .arg("--no-inlines")
+        .arg("--relativenames")
+        // The debug information's names (`main.inner`), not the symbols.
+        .arg("--functions=short")
+        .arg(format!("--obj={}", exe.display()))
+        .args(frames.iter().map(|(_, address)| address))
+        .output()
+    else {
+        return report.to_owned();
+    };
+    // Two lines per address, the function and its place, then a blank.
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut names = text.split("\n\n").map(|entry| {
+        let mut lines = entry.trim_matches('\n').lines();
+        let function = lines.next().unwrap_or("??").to_owned();
+        let place = lines.next().unwrap_or("??").to_owned();
+        (function, place.trim_start_matches("./").to_owned())
+    });
+    let mut out = String::new();
+    for line in report.lines() {
+        match frame(line) {
+            Some((number, address)) => match names.next() {
+                Some((function, place)) if function != "??" => {
+                    let _ = writeln!(out, "  #{number} {function} at {place}");
+                }
+                _ => {
+                    let _ = writeln!(out, "  #{number} {address}");
+                }
+            },
+            None => {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
+/// Runs an executable within [`TIME_LIMIT`].
+fn run(exe: &Path, budget: Option<usize>) -> Result<NativeRun, NativeError> {
+    run_with_workers(exe, budget, None)
+}
+
+/// [`run`] with `workers` threads running each `parallel for`, the
+/// caller's included, instead of one for each core (03 §10.02).
+fn run_with_workers(
+    exe: &Path,
+    budget: Option<usize>,
+    workers: Option<usize>,
+) -> Result<NativeRun, NativeError> {
+    let mut command = Command::new(exe);
+    match budget {
+        Some(budget) => command.env("STRUCK_BUDGET", budget.to_string()),
+        None => command.env_remove("STRUCK_BUDGET"),
+    };
+    match workers {
+        Some(workers) => command.env("STRUCK_WORKERS", workers.to_string()),
+        None => command.env_remove("STRUCK_WORKERS"),
+    };
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| NativeError::Tool(format!("couldn't run {}: {error}", exe.display())))?;
+    let mut stdout = child.stdout.take().expect("piped");
+    let mut stderr = child.stderr.take().expect("piped");
+    let out = std::thread::spawn(move || {
+        let mut text = Vec::new();
+        let _ = stdout.read_to_end(&mut text);
+        text
+    });
+    let err = std::thread::spawn(move || {
+        let mut text = Vec::new();
+        let _ = stderr.read_to_end(&mut text);
+        text
+    });
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() > TIME_LIMIT => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(NativeError::Tool(format!(
+                    "{} ran longer than {TIME_LIMIT:?}",
+                    exe.display()
+                )));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+            Err(error) => {
+                return Err(NativeError::Tool(format!(
+                    "waiting for the program: {error}"
+                )))
+            }
+        }
+    };
+    let stdout = out.join().unwrap_or_default();
+    let stderr = err.join().unwrap_or_default();
+    Ok(NativeRun {
+        status: status.code(),
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+    })
+}
+
+fn write(path: &Path, text: &str) -> Result<(), NativeError> {
+    std::fs::write(path, text)
+        .map_err(|error| NativeError::Tool(format!("couldn't write {}: {error}", path.display())))
+}
+
+/// The entries of a program's output, each rendered as the interpreter
+/// displays values (see `runtime/struck_rt.c` for the stream). A program
+/// stopped partway leaves its last entry unfinished; it is dropped.
+fn entries(stdout: &str) -> Vec<(u8, String)> {
+    let bytes = stdout.as_bytes();
+    let mut entries = Vec::new();
+    let mut at = 0;
+    let mut current: Option<(u8, String)> = None;
+    let number = |at: &mut usize, end: u8| -> u64 {
+        let start = *at;
+        while *at < bytes.len() && bytes[*at] != end {
+            *at += 1;
+        }
+        let value = std::str::from_utf8(&bytes[start..*at])
+            .ok()
+            .and_then(|digits| digits.parse().ok())
+            .unwrap_or_default();
+        *at += 1;
+        value
+    };
+    while at < bytes.len() {
+        let byte = bytes[at];
+        at += 1;
+        match byte {
+            2 if at < bytes.len() => {
+                current = Some((bytes[at], String::new()));
+                at += 1;
+            }
+            3 => entries.extend(current.take()),
+            1 if at < bytes.len() => {
+                let kind = bytes[at];
+                at += 1;
+                let text = match kind {
+                    b'd' | b'f' => {
+                        let digits = if kind == b'd' { 16 } else { 8 };
+                        let end = (at + digits).min(bytes.len());
+                        let hex = std::str::from_utf8(&bytes[at..end]).unwrap_or_default();
+                        at = end;
+                        let bits = u64::from_str_radix(hex, 16).unwrap_or_default();
+                        if kind == b'd' {
+                            format!("{}", f64::from_bits(bits))
+                        } else {
+                            format!("{}", f32::from_bits(bits as u32))
+                        }
+                    }
+                    b'c' => {
+                        let code = number(&mut at, b';');
+                        format!("{:?}", char::from_u32(code as u32).unwrap_or('\u{fffd}'))
+                    }
+                    // A string, quoted as a value or as written ('b').
+                    b's' | b'b' => {
+                        let length = number(&mut at, b':') as usize;
+                        let end = (at + length).min(bytes.len());
+                        let text = String::from_utf8_lossy(&bytes[at..end]).into_owned();
+                        at = end;
+                        if kind == b's' {
+                            format!("{text:?}")
+                        } else {
+                            text
+                        }
+                    }
+                    _ => String::new(),
+                };
+                if let Some((_, entry)) = &mut current {
+                    entry.push_str(&text);
+                }
+            }
+            _ => {
+                if let Some((_, entry)) = &mut current {
+                    entry.push(byte as char);
+                }
+            }
+        }
+    }
+    entries
+}
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Result<Self, NativeError> {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "struck-native-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&path).map_err(|error| {
+            NativeError::Tool(format!("couldn't make {}: {error}", path.display()))
+        })?;
+        Ok(Scratch(path))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}

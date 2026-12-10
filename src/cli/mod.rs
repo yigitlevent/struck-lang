@@ -1,0 +1,241 @@
+//! The `struck` command line. Each command is an adapter over
+//! SAI operations (05 §14.01): it adds no checking of its own, and anything
+//! that checks source runs on `driver::on_large_stack` through `Sai::call`.
+
+mod build;
+mod check;
+mod explain;
+mod fix;
+mod fmt;
+mod init;
+mod inspect;
+mod run;
+mod test;
+
+use clap::{ArgAction, Parser, Subcommand};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+/// The exit code of a usage or project error.
+pub(crate) const USAGE_ERROR: u8 = 2;
+
+#[derive(Parser)]
+#[command(
+    name = "struck",
+    version = crate::VERSION,
+    about = "The Struck language compiler",
+    arg_required_else_help = true,
+    disable_version_flag = true,
+    args_conflicts_with_subcommands = true
+)]
+pub(crate) struct Cli {
+    /// Print version
+    // clap's own flag prints the version before it checks the other
+    // arguments; this one keeps `struck --version extra` a usage error.
+    #[arg(short = 'V', long, action = ArgAction::SetTrue, conflicts_with_all = ["stdio", "lsp"])]
+    version: bool,
+
+    /// Serve the semantic model (SAI) as newline-delimited JSON-RPC on
+    /// stdin/stdout, with the working directory as the project root
+    #[arg(long)]
+    stdio: bool,
+
+    /// Serve the Language Server Protocol on stdin/stdout, for editors
+    #[arg(long, conflicts_with = "stdio")]
+    lsp: bool,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Check the project and print its diagnostics (SAI `code.check`)
+    Check {
+        /// The project root; the working directory by default
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Print the SAI `code.check` result as JSON
+        #[arg(long)]
+        json: bool,
+        /// Also list the files that are not formatted, and fail on any
+        #[arg(long)]
+        format: bool,
+    },
+    /// Apply each proven repair and print the files it changed (SAI
+    /// `code.fix`)
+    Fix {
+        /// The project root; the working directory by default
+        #[arg(long)]
+        root: Option<PathBuf>,
+    },
+    /// Lay out the project's `.sr` and `.srd` files in the canonical style
+    /// and print the files it changed (SAI `code.format`)
+    Fmt {
+        /// The project root; the working directory by default
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Files to format, relative to the root; every file by default
+        paths: Vec<String>,
+        /// Write nothing; list each file that is not formatted and exit 1
+        #[arg(long)]
+        check: bool,
+    },
+    /// Create a project directory with a manifest, an agent guide and `main`
+    Init {
+        /// The project's name, which is also its directory
+        name: String,
+    },
+    /// Check the project and compile it into `.out/<target>/<mode>/`
+    Build {
+        /// The project root; the working directory by default
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// The target triple; the manifest's `target` by default
+        #[arg(long)]
+        target: Option<String>,
+        /// The build mode: `debug` (`-O0`, with DWARF), `release` (`-O2`)
+        /// or `small` (`-Oz`)
+        #[arg(long, value_enum, default_value = "debug")]
+        mode: crate::native::Mode,
+        /// What to write; `exe` for a binary project, `obj` for a library
+        #[arg(long, value_enum)]
+        emit: Option<build::Emit>,
+        /// Where to write it, instead of under `.out/`
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// A C source or object to link (repeatable)
+        #[arg(long = "link", value_name = "FILE")]
+        link: Vec<PathBuf>,
+        /// A library to link, such as `m` for `-lm` (repeatable)
+        #[arg(short = 'l', value_name = "LIBRARY")]
+        libraries: Vec<String>,
+        /// Print one JSON object: diagnostics, errors, artifact, rebuilt
+        #[arg(long)]
+        json: bool,
+        /// Remove `.out/` first
+        #[arg(long)]
+        clean: bool,
+    },
+    /// Inspect a fact the compiler knows about the project
+    Inspect {
+        #[command(subcommand)]
+        what: inspect::What,
+    },
+    /// Run a script from the nearest `struck.json`, with any extra arguments
+    Run {
+        /// The script's name in `scripts`
+        script: String,
+        /// Passed on to the script, each as one argument
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        arguments: Vec<String>,
+    },
+    /// Check the project and run its tests, or those under PATH
+    Test {
+        /// The project root; the working directory by default
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// A test file or folder, relative to the root; every test by default
+        path: Option<String>,
+        /// Print one JSON object: diagnostics, each test's result, the counts
+        #[arg(long)]
+        json: bool,
+    },
+    /// Explain a diagnostic code from the catalog (SAI `code.explain`)
+    Explain {
+        /// The code, such as `O0008`
+        code: String,
+        /// Print the SAI `code.explain` result as JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Runs the command line and returns the process's exit code.
+pub fn main() -> ExitCode {
+    let cli = Cli::parse();
+    if cli.version {
+        println!("struck {}", crate::VERSION);
+        return ExitCode::SUCCESS;
+    }
+    if cli.stdio {
+        return serve_stdio();
+    }
+    if cli.lsp {
+        return crate::lsp::run_stdio();
+    }
+    match cli.command {
+        Some(Command::Build {
+            root,
+            target,
+            mode,
+            emit,
+            out,
+            link,
+            libraries,
+            json,
+            clean,
+        }) => build::run(build::Request {
+            root,
+            target,
+            mode,
+            emit,
+            out,
+            link,
+            libraries,
+            json,
+            clean,
+        }),
+        Some(Command::Check { root, json, format }) => check::run(root, json, format),
+        Some(Command::Fix { root }) => fix::run(root),
+        Some(Command::Fmt { root, paths, check }) => fmt::run(root, &paths, check),
+        Some(Command::Explain { code, json }) => explain::run(&code, json),
+        Some(Command::Init { name }) => init::run(&name),
+        Some(Command::Inspect { what }) => inspect::run(what),
+        Some(Command::Run { script, arguments }) => run::run(&script, &arguments),
+        Some(Command::Test { root, path, json }) => test::run(root, path.as_deref(), json),
+        None => ExitCode::SUCCESS,
+    }
+}
+
+/// The project root a command works on: `--root`, or the working directory.
+pub(crate) fn project_root(root: Option<PathBuf>, command: &str) -> Result<PathBuf, ExitCode> {
+    let root = match root {
+        Some(root) => root,
+        None => std::env::current_dir().map_err(|error| {
+            eprintln!("struck {command}: can't read the working directory: {error}");
+            ExitCode::from(USAGE_ERROR)
+        })?,
+    };
+    if !root.is_dir() {
+        eprintln!(
+            "struck {command}: the project root `{}` is not a directory",
+            root.display()
+        );
+        return Err(ExitCode::from(USAGE_ERROR));
+    }
+    Ok(root)
+}
+
+pub(crate) use crate::sai::sai_error;
+
+fn serve_stdio() -> ExitCode {
+    let root = match std::env::current_dir() {
+        Ok(root) => root,
+        Err(error) => {
+            eprintln!("failed to determine project root: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let sai = crate::sai::Sai::new(root);
+    match crate::jsonrpc::serve(std::io::stdin().lock(), std::io::stdout().lock(), &sai) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("JSON-RPC stdio failed: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,298 @@
+use super::*;
+use crate::ast::ParameterMode;
+use bodies::{push_abi, push_record};
+use rules::{
+    check_data_type, check_export_data, check_export_function, record_crossing_code,
+    resolve_type_expr,
+};
+
+pub(super) fn check_extern_declaration(
+    module: &ResolvedModule,
+    target: &crate::layout::Target,
+    extern_decl: &crate::ast::ExternDeclaration,
+    references: &BTreeMap<NodeKey, ReferenceTarget>,
+    records: &BTreeMap<SymbolKey, RecordEntry>,
+    checked: &TypeCheckOutput,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    if !target.c_abis.contains(&extern_decl.abi.as_str()) {
+        let range = module.source.range(extern_decl.span);
+        let abis: Vec<String> = target
+            .c_abis
+            .iter()
+            .map(|abi| format!("\"{abi}\""))
+            .collect();
+        diagnostics.push(Diagnostic::error(
+            "A0002",
+            format!(
+                "only the {} ABI has a supported C mapping on this target; `\"{}\"` cannot be linked",
+                abis.join(" or "),
+                extern_decl.abi
+            ),
+            range,
+        ));
+        return;
+    }
+
+    for item in &extern_decl.items {
+        match item {
+            ExternItem::Function(function) => {
+                check_link_name(
+                    module,
+                    function.span,
+                    function.link_name.as_deref(),
+                    diagnostics,
+                );
+                check_function_item(module, function, references, records, checked, diagnostics);
+            }
+            ExternItem::Data(data) => {
+                check_link_name(module, data.span, data.link_name.as_deref(), diagnostics);
+                check_data_item(module, data, references, records, checked, diagnostics);
+            }
+        }
+    }
+}
+
+pub(super) fn check_link_name(
+    module: &ResolvedModule,
+    span: Span,
+    link_name: Option<&str>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let Some(link_name) = link_name else {
+        return;
+    };
+    if !is_c_identifier(link_name) {
+        diagnostics.push(Diagnostic::error(
+            "A0001",
+            format!("`@link_name(\"{link_name}\")` is not a valid C identifier"),
+            module.source.range(span),
+        ));
+    }
+}
+
+pub(super) fn is_c_identifier(name: &str) -> bool {
+    let mut characters = name.chars();
+    let starts_ok = matches!(
+        characters.next(),
+        Some(first) if first.is_ascii_alphabetic() || first == '_'
+    );
+    starts_ok && characters.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+pub(super) fn check_function_item(
+    module: &ResolvedModule,
+    function: &ExternFunction,
+    references: &BTreeMap<NodeKey, ReferenceTarget>,
+    records: &BTreeMap<SymbolKey, RecordEntry>,
+    checked: &TypeCheckOutput,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let mut parameter_types = Vec::with_capacity(function.parameters.len());
+    for parameter in &function.parameters {
+        let Some(ty_expr) = &parameter.ty else {
+            diagnostics.push(Diagnostic::error(
+                "T0001",
+                format!(
+                    "foreign function parameter `{}` of `{}` must declare its type",
+                    parameter.name, function.name
+                ),
+                module.source.range(parameter.span),
+            ));
+            return;
+        };
+        // A `mut` parameter passes a pointer, a record read a pointer to a
+        // constant, and a `move` parameter is refused (04 §12.05).
+        let written = resolve_type_expr(module, references, ty_expr);
+        let ty = match (parameter.mode, written) {
+            (ParameterMode::Move, _) => {
+                diagnostics.push(Diagnostic::error(
+                    "A0001",
+                    format!(
+                        "`move {}`: foreign code can't take ownership of a Struck value; pass it as a read or `mut` parameter",
+                        parameter.name
+                    ),
+                    module.source.range(parameter.span),
+                ));
+                continue;
+            }
+            (ParameterMode::Mut, ty @ Type::Reference { .. }) => ty,
+            (ParameterMode::Mut, ty) => Type::Reference {
+                mutable: true,
+                target: Box::new(ty),
+            },
+            (ParameterMode::Read, ty @ Type::Named(..)) => Type::Reference {
+                mutable: false,
+                target: Box::new(ty),
+            },
+            (ParameterMode::Read, ty) => ty,
+        };
+        check_crossing_type(
+            module,
+            function.span,
+            "parameter",
+            &ty,
+            false,
+            records,
+            diagnostics,
+        );
+        parameter_types.push(ty);
+    }
+    let result = resolve_type_expr(module, references, &function.result);
+    check_crossing_type(
+        module,
+        function.span,
+        "result",
+        &result,
+        true,
+        records,
+        diagnostics,
+    );
+
+    if function.direction == ExternDirection::Export {
+        let declared = Type::Function(parameter_types, Box::new(result));
+        check_export_function(module, function, &declared, records, checked, diagnostics);
+    }
+}
+
+pub(super) fn check_data_item(
+    module: &ResolvedModule,
+    data: &ExternData,
+    references: &BTreeMap<NodeKey, ReferenceTarget>,
+    records: &BTreeMap<SymbolKey, RecordEntry>,
+    checked: &TypeCheckOutput,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let ty = resolve_type_expr(module, references, &data.ty);
+    check_data_type(module, &data.name, data.span, &ty, records, diagnostics);
+    if data.direction == ExternDirection::Export {
+        check_export_data(module, data, &ty, checked, diagnostics);
+    }
+}
+
+/// One scalar/record/data type crossing the C boundary. `as_result` switches
+/// on the str-result ban and permits `void`.
+pub(super) fn check_crossing_type(
+    module: &ResolvedModule,
+    span: Span,
+    label: &str,
+    ty: &Type,
+    as_result: bool,
+    records: &BTreeMap<SymbolKey, RecordEntry>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    match ty {
+        Type::Error
+        | Type::Variable(_)
+        | Type::Parameter { .. }
+        | Type::Projection { .. }
+        | Type::Length(_) => {
+            // Type checking already diagnosed this; avoid noise here.
+        }
+        Type::Unit if !as_result => {
+            push_abi(
+                module,
+                span,
+                format!("`{label}` type `()` cannot cross the C ABI by value"),
+                diagnostics,
+            );
+        }
+        Type::Unit => {} // void result
+        // A C function that doesn't return (`_Noreturn`).
+        Type::Never if as_result => {}
+        Type::Never => {
+            push_abi(
+                module,
+                span,
+                format!("`{label}` type `never` has no values to pass"),
+                diagnostics,
+            );
+        }
+        Type::Bool
+        | Type::Char
+        | Type::Integer { .. }
+        | Type::Isize
+        | Type::Usize
+        | Type::Float { .. } => {}
+        Type::Str => {} // typecheck reported a `str` by value (T0061)
+        // `&str` crosses as a pointer plus a `usize` byte length.
+        Type::Reference { target, .. } if **target == Type::Str && as_result => {
+            push_abi(
+                module,
+                span,
+                "a foreign function cannot return `str`",
+                diagnostics,
+            );
+        }
+        Type::Reference { target, .. } if **target == Type::Str => {}
+        Type::Reference { target, .. } => match target.as_ref() {
+            Type::Bool
+            | Type::Char
+            | Type::Integer { .. }
+            | Type::Isize
+            | Type::Usize
+            | Type::Float { .. } => {}
+            Type::Named(key, arguments) if arguments.is_empty() => {
+                let Some(entry) = records.get(key) else {
+                    push_abi(
+                        module,
+                        span,
+                        format!(
+                            "{label} `&{}` must point at a `@repr(C)` record",
+                            type_name(&Type::Named(key.clone(), Vec::new()))
+                        ),
+                        diagnostics,
+                    );
+                    return;
+                };
+                if let Some(code) = record_crossing_code(entry, records) {
+                    push_record(
+                        module,
+                        span,
+                        code,
+                        format!(
+                            "{label} `&{}` requires a deterministic C layout",
+                            type_name(&Type::Named(key.clone(), Vec::new()))
+                        ),
+                        diagnostics,
+                    );
+                }
+            }
+            other => push_abi(
+                module,
+                span,
+                format!("{label} `&{}` cannot cross the C ABI", type_name(other)),
+                diagnostics,
+            ),
+        },
+        Type::Named(..) => push_abi(
+            module,
+            span,
+            format!(
+                "{label} record `{}` must cross the C ABI by reference, not by value",
+                type_name(ty)
+            ),
+            diagnostics,
+        ),
+        Type::DynamicTrait { .. } => push_abi(
+            module,
+            span,
+            format!("`dyn` trait types cannot cross the C ABI in a {label}"),
+            diagnostics,
+        ),
+        Type::Tuple(_) => push_abi(
+            module,
+            span,
+            format!("tuple types cannot cross the C ABI in a {label}"),
+            diagnostics,
+        ),
+        Type::Function(..) | Type::Closure { .. } | Type::DynamicFunction { .. } => {
+            push_abi(
+                module,
+                span,
+                format!("function types cannot cross the C ABI in a {label}"),
+                diagnostics,
+            );
+        }
+    }
+}

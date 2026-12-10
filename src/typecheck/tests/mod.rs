@@ -1,0 +1,131 @@
+use super::*;
+use crate::driver::test_helpers::{check_codes, check_source, codes, has_code};
+use crate::project::{load_project, Project};
+use crate::resolver::{resolve_project, CaptureKind, SymbolKind};
+use crate::test_support::TempProject;
+use std::path::PathBuf;
+
+mod alloc;
+mod basics;
+mod borrow;
+mod closure;
+mod collections;
+mod ffi;
+mod generic;
+mod literals;
+mod modes;
+mod parallel;
+mod pattern;
+mod pipelines;
+mod projection;
+mod tables;
+mod threads;
+mod traits;
+mod try_operator;
+
+trait Check {
+    /// Runs the full pipeline; the output carries every diagnostic,
+    /// including ownership and FFI.
+    fn check(&self) -> TypeCheckOutput;
+}
+
+impl Check for TempProject {
+    fn check(&self) -> TypeCheckOutput {
+        let project = load_project(self.path()).unwrap();
+        let mut resolved = resolve_project(&project);
+        assert!(
+            resolved.diagnostics.is_empty(),
+            "{:?}",
+            resolved.diagnostics
+        );
+        let analysis = crate::driver::analyze(&mut resolved);
+        TypeCheckOutput {
+            diagnostics: analysis.diagnostics,
+            ..analysis.types
+        }
+    }
+}
+
+// Add a helper that resolves without asserting (for diagnostics tests)
+impl TempProject {
+    fn resolve_only(&self) -> crate::resolver::ResolvedProject {
+        let project = load_project(&self.0).expect("load temp project");
+        resolve_project(&project)
+    }
+}
+
+// A field reached through `&mut` is writable.
+const BOX_TYPE: &str = "type Bin = { v: i32; }";
+
+// Generics.
+const GENERIC_TYPES: &str = "type Pair<T, U = i32> = { first: T; second: U; }\
+     type Maybe<T> = | Some { value: T } | Nothing;\
+     type Plain = { value: i32; }";
+
+/// The instantiations of the generic named `name`, as displayed argument
+/// lists.
+fn instantiations_of(checked: &TypeCheckOutput, name: &str) -> Vec<Vec<String>> {
+    checked
+        .instantiations
+        .iter()
+        .filter(|instantiation| match &instantiation.generic {
+            Generic::Symbol(key) => key.name == name,
+            Generic::Local(_) | Generic::Method(_) => false,
+        })
+        .map(|instantiation| {
+            instantiation
+                .arguments
+                .iter()
+                .map(|argument| format!("{argument:?}"))
+                .collect()
+        })
+        .collect()
+}
+
+// Traits and `impl Trait for Type`.
+const TRAITS: &str = "type Circle = { radius: f32; }\
+     type Counter = { count: i32; }\
+     type Meters = { value: f32; }\
+     trait Shape2d = { let area(this): f32; }\
+     trait Stream = { type Item; let next(mut this): Option<Self.Item>; }\
+     trait From<T> = { let from(move value: T): Self; }";
+
+// `Fn` bounds pass functions and closures to
+// generic code.
+const FN_GENERICS: &str = "let apply<F: Fn(i32) -> i32>(move f: F, x: i32): i32 { return f(x); }\
+     let twice<F>(move f: F, x: i32): i32 where F: Fn(i32) -> i32 { return f(f(x)); }\
+     let map<T, U, F: Fn(move T) -> U>(move x: T, move f: F): U { return f(move x); }\
+     let inc(x: i32): i32 { return x + 1; }";
+
+// Generic impls, generic methods, blanket impls,
+// `where` predicates on other types, and `Copy` for generic types.
+const GENERIC_IMPLS: &str = "type Pair<T> = { a: T; b: T; }\
+     trait Echo = { let echo(this): char; }\
+     trait Loud = { let loud(this): char; }\
+     impl<T> Pair<T> = { let first(move this: Self): T; let make(move a: T, move b: T): Self; let pick<U>(this, move other: U): U; }\
+     impl Echo for i32 = { let echo(this): char; }\
+     impl<T: Echo> Echo for Pair<T> = { let echo(this): char; }\
+     impl<T: Echo> Loud for T = { let loud(this): char; }";
+
+const GENERIC_IMPL_BODIES: &str = "impl<T> Pair<T> = {\
+        let first(move this: Self) { return this.a; }\
+        let make(a, b) { return Pair { a: a; b: b; }; }\
+        let pick<U>(this, other) { return other; }\
+     }\
+     impl Echo for i32 = { let echo(this) { return 'n'; } }\
+     impl<T: Echo> Echo for Pair<T> = { let echo(this) { return this.a.echo(); } }\
+     impl<T: Echo> Loud for T = { let loud(this) { return this.echo(); } }\
+     let print<T: Echo>(value: T): char { return value.echo(); }";
+
+// Local inference across closures, match arms,
+// generic calls and trait constraints.
+const INFERENCE: &str = "type Color = | Red | Green;\
+     type Maybe<T> = | Some { value: T } | None;\
+     type Other = | Thing;\
+     trait Echo = { let echo(this): char; }\
+     impl Echo for i32 = { let echo(this): char; }";
+
+const INFERENCE_BODIES: &str = "impl Echo for i32 = { let echo(this) { return 'n'; } }\
+     let applyTo<T, F: Fn(move T) -> T>(move f: F, move x: T): T { return f(move x); }\
+     let id<T>(move x: T): T { return x; }\
+     let takeM(move m: Maybe<i32>): i32 { return 0; }";

@@ -1,0 +1,325 @@
+use super::*;
+
+#[test]
+fn accepts_union_matches_with_payloads_and_literals() {
+    let got = returns(
+        "type Shape = | Circle { radius: i32 } | Square { side: i32 } | Empty;",
+ "let area(move shape: Shape): i32 {\
+           return match (shape) {\
+             Circle { radius } => { 3 * radius * radius }\
+             Square s => { s.side * s.side }\
+             Empty => { 0 }\
+           };\
+         }\
+         let main(): i32 {\
+           return area(Shape.Circle { radius: 2; }) + area(Shape.Square { side: 3; }) + area(Shape.Empty);\
+         }",
+    );
+    assert_eq!(got, "21", "12 + 9 + 0 {got:?}");
+}
+
+#[test]
+fn accepts_partial_application() {
+    let got = returns(
+        "",
+        "let sub(a: i32, b: i32): i32 { return a - b; }\
+         let main(): i32 { let fromTen = sub(10, $); return fromTen(3); }",
+    );
+    assert_eq!(got, "7", "{got:?}");
+}
+
+#[test]
+fn accepts_recursion_and_references() {
+    let got = returns(
+        "",
+        "let fact(n: i64): i64 { return n <= 1 ? 1 : n * fact(n - 1); }\
+         let bump(mut slot: i64) { slot = slot + 1; }\
+         let main(): i64 { let mut n = fact(10); bump(mut n); let r: View<i64> = n; return r; }",
+    );
+    assert_eq!(got, "3628801", "{got:?}");
+}
+
+#[test]
+fn accepts_globals_nested_functions_wrapping_and_anonymous_variants() {
+    let got = returns(
+        "type Shape = | Circle { radius: i32 } | { side: i32 }",
+ "let base = 100;\
+         let measure(move shape: Shape): i32 { return match (shape) { Circle c => { c.radius } { side } => { side } }; }\
+         let main(): i32 {\
+           let twice(n: i32): i32 { return n * 2; }\
+           let w = Wrapping { value: 250u8; } + Wrapping { value: 10u8; };\
+           let square: Shape = { side: 3; };\
+           let four = 4u8;\
+           return base + twice(measure(move square)) + rank(w.value.cmp(four));\
+         }\
+         let rank(move order: Ordering): i32 { return match (order) { Less => { 1 } Equal => { 2 } Greater => { 3 } }; }",
+    );
+    assert_eq!(got, "108", "100 + 6 + rank(4 vs 4) {got:?}");
+}
+
+#[test]
+fn accepts_nested_values_destroyed_after_their_owner_in_reverse_declaration_order() {
+    let (_, log) = drops(
+        "type Pair = { a: Guard; b: Guard; } impl Pair = { let drop(mut this): unit; }",
+        "impl Pair = { let drop(this) { } }\
+         let main(): i32 { let pair = Pair { b: Guard { id: 1; }; a: Guard { id: 2; }; }; return 0; }",
+    );
+    assert_eq!(
+        log,
+        [
+            "Pair { a: Guard { id: 2 }, b: Guard { id: 1 } }",
+            "Guard { id: 1 }",
+            "Guard { id: 2 }"
+        ],
+        "{log:?}"
+    );
+}
+
+#[test]
+fn accepts_a_moved_value_destroyed_by_its_new_owner_only() {
+    let (_, log) = drops(
+        "",
+        "let consume(move guard: Guard) { }\
+         let main(): i32 { let a = Guard { id: 1; }; let b = Guard { id: 2; }; consume(move a); return 0; }",
+    );
+    assert_eq!(log, ["Guard { id: 1 }", "Guard { id: 2 }"], "{log:?}");
+}
+
+/// A conformance fixture's `run` expectation in `manifest.json`: what `main`
+/// returns or the abort report, and the destruction log.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExpectedRun {
+    #[serde(default)]
+    returns: Option<String>,
+    #[serde(default)]
+    aborts: Option<String>,
+    #[serde(default)]
+    destroyed: Vec<String>,
+    /// The allocation budget the run has, if any.
+    #[serde(default)]
+    budget: Option<usize>,
+    /// Each `print` message, in call order.
+    #[serde(default)]
+    printed: Vec<String>,
+}
+
+/// Whether `run` is what the fixture `id` pins: its return or abort report,
+/// its destruction log and what it printed.
+fn check_pinned_run(id: &str, expected: &ExpectedRun, run: &Run) -> Result<(), String> {
+    match (&expected.returns, &expected.aborts) {
+        (Some(value), _) if run.outcome != Outcome::Returned(value.clone()) => {
+            return Err(format!(
+                "{id}: main's return: expected {value:?}, got {:?}",
+                run.outcome
+            ));
+        }
+        (_, Some(report)) if run.report.as_deref() != Some(report.as_str()) => {
+            return Err(format!(
+                "{id}: abort report: expected {report:?}, got {:?} ({:?})",
+                run.report, run.outcome
+            ));
+        }
+        _ => {}
+    }
+    if run.destroyed != expected.destroyed {
+        return Err(format!(
+            "{id}: destruction log: expected {:?}, got {:?}",
+            expected.destroyed, run.destroyed
+        ));
+    }
+    if run.printed != expected.printed {
+        return Err(format!(
+            "{id}: printed: expected {:?}, got {:?}",
+            expected.printed, run.printed
+        ));
+    }
+    Ok(())
+}
+
+/// Fills in, with `STRUCK_BLESS=1` set, the `returns`/`aborts` and
+/// `destroyed` pins of every fixture that already has a `run` key — which
+/// can be `"run": {}`. Choosing to pin a run stays a manual decision.
+fn run_pinned_by_bless(id: &str, run: &Run, budget: Option<usize>) -> serde_json::Value {
+    let (kind, value) = match &run.outcome {
+        Outcome::Returned(value) => ("returns", value.clone()),
+        Outcome::Aborted(_) => {
+            let report = run
+                .report
+                .clone()
+                .unwrap_or_else(|| panic!("{id}: an abort must have a report to pin"));
+            ("aborts", report)
+        }
+        Outcome::Unsupported(why) => panic!("{id}: the interpreter cannot pin this run yet: {why}"),
+        Outcome::Fault(why) => panic!("{id}: the interpreter faulted on a checked program: {why}"),
+        Outcome::Limit(limit) => panic!("{id}: a fixture's run has no limit: {limit:?}"),
+    };
+    let mut pin = serde_json::json!({ kind: value, "destroyed": run.destroyed });
+    if !run.printed.is_empty() {
+        pin["printed"] = run.printed.clone().into();
+    }
+    if let Some(budget) = budget {
+        pin["budget"] = budget.into();
+    }
+    pin
+}
+
+fn bless_run_pins(blessed: &str, old_text: &str, path: &std::path::Path) {
+    if std::env::var("STRUCK_BLESS").ok().as_deref() != Some("1") {
+        return;
+    }
+    std::fs::write(path, blessed)
+        .unwrap_or_else(|error| panic!("failed to write {}: {error}", path.display()));
+    let changed = crate::manifest::changed_fixtures(old_text, blessed);
+    if changed.is_empty() {
+        println!("bless: every run pin was already correct");
+    } else {
+        println!("bless: re-pinned the runs of {}", changed.join(", "));
+    }
+}
+
+#[test]
+fn accepts_conformance_fixtures_that_pin_a_run() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/conformance");
+    let manifest_path = root.join("manifest.json");
+    let raw = std::fs::read_to_string(&manifest_path).unwrap();
+    let manifest: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let mut actual = std::collections::BTreeMap::new();
+    let mut ran = 0;
+    for fixture in manifest["projects"].as_array().unwrap() {
+        let Some(expected) = fixture.get("run") else {
+            continue;
+        };
+        let id = fixture["id"].as_str().unwrap();
+        let expected: ExpectedRun = serde_json::from_value(expected.clone())
+            .unwrap_or_else(|error| panic!("{id}: bad `run`: {error}"));
+        let bless = std::env::var("STRUCK_BLESS").ok().as_deref() == Some("1");
+        if !bless {
+            assert!(
+                expected.returns.is_some() != expected.aborts.is_some(),
+                "{id}: `run` pins exactly one of `returns` and `aborts`"
+            );
+        }
+        let source = fixture["source"].as_str().unwrap();
+        let dir = source
+            .strip_prefix("tests/fixtures/conformance/")
+            .and_then(|path| path.strip_suffix("/src/main.sr"))
+            .unwrap_or_else(|| panic!("{id}: a run fixture needs src/main.sr"));
+        let project = TempProject::new("conformance-run");
+        for file in ["src/main.sr", "types/main.srd"] {
+            if let Ok(text) = std::fs::read_to_string(root.join(dir).join(file)) {
+                project.write(file, &text);
+            }
+        }
+        let limits = Limits {
+            budget: expected.budget,
+            ..Limits::default()
+        };
+        let run = run_project_with(&project, limits);
+        // A second run of a fresh copy must match the
+        // first byte for byte: its outcome, report and destruction log.
+        let again = TempProject::new("conformance-run");
+        for file in ["src/main.sr", "types/main.srd"] {
+            if let Ok(text) = std::fs::read_to_string(root.join(dir).join(file)) {
+                again.write(file, &text);
+            }
+        }
+        assert_eq!(
+            format!("{run:?}"),
+            format!("{:?}", run_project_with(&again, limits)),
+            "{id}: repeated runs must be byte-identical"
+        );
+        // Iterations of a `parallel for` run in no order (03 §10.02): last
+        // to first, the result and what was destroyed and printed are the
+        // same, though the log's order may differ.
+        let text = std::fs::read_to_string(root.join(source)).unwrap_or_default();
+        if text.contains("parallel for") {
+            let reversed = run_project_with(
+                &again,
+                Limits {
+                    reverse_parallel: true,
+                    ..limits
+                },
+            );
+            let sorted = |log: &[String]| {
+                let mut log = log.to_vec();
+                log.sort();
+                log
+            };
+            assert_eq!(
+                format!("{:?}", run.outcome),
+                format!("{:?}", reversed.outcome),
+                "{id}: a `parallel for` run last to first gives another result"
+            );
+            assert_eq!(sorted(&run.destroyed), sorted(&reversed.destroyed), "{id}");
+            assert_eq!(sorted(&run.printed), sorted(&reversed.printed), "{id}");
+        }
+        if bless {
+            actual.insert(
+                id.to_owned(),
+                crate::manifest::FixtureActual {
+                    run: Some(run_pinned_by_bless(id, &run, expected.budget)),
+                    ..Default::default()
+                },
+            );
+        } else if let Err(why) = check_pinned_run(id, &expected, &run) {
+            panic!("{why}");
+        }
+        ran += 1;
+    }
+    if std::env::var("STRUCK_BLESS").ok().as_deref() == Some("1") {
+        let blessed = crate::manifest::bless(&raw, &actual);
+        bless_run_pins(&blessed, &raw, &manifest_path);
+    }
+    assert!(ran >= 3, "at least three fixtures pin a run, got {ran}");
+}
+
+#[test]
+fn accepts_an_empty_run_pin_for_blessing_to_fill() {
+    let parsed = serde_json::from_value::<ExpectedRun>(serde_json::json!({}));
+    assert!(
+        parsed.is_ok(),
+        "`\"run\": {{}}` must parse so a blessing can fill it, got {:?}",
+        parsed.err()
+    );
+}
+
+#[test]
+fn accepts_a_pipeline_stage_whose_placeholder_takes_the_piped_value() {
+    let got = returns(
+        "type Scale = { by: i32; }\
+         impl Scale = { let apply(this, a: i32, b: i32): i32; }",
+        "impl Scale = { let apply(this, a, b) { return (a - b) * this.by; } }\
+         let sub(a: i32, b: i32): i32 { return a - b; }\
+         let main(): i32 {\
+           let scale = Scale { by: 10; };\
+           let a = 3 |> sub(10, $);\
+           let b = 3 |> sub(10);\
+           let c = 2 |> scale.apply(5, $);\
+           return a * 100 + b + c;\
+         }",
+    );
+    assert_eq!(got, "723", "`x |> f(a, $)` is `f(a, x)`, got {got:?}");
+}
+
+// A fixture whose `printed` pin differs from the run fails.
+#[test]
+fn rejects_a_run_pin_with_the_wrong_printed_messages() {
+    let run = Run {
+        outcome: Outcome::Returned("0".to_owned()),
+        report: None,
+        destroyed: Vec::new(),
+        printed: vec!["hello".to_owned()],
+        short_of_memory: None,
+        steps_left: None,
+    };
+    let pin = |printed: serde_json::Value| -> ExpectedRun {
+        serde_json::from_value(serde_json::json!({ "returns": "0", "printed": printed })).unwrap()
+    };
+    assert!(check_pinned_run("ok", &pin(serde_json::json!(["hello"])), &run).is_ok());
+    let wrong = check_pinned_run("bad", &pin(serde_json::json!(["bye"])), &run);
+    assert!(
+        wrong.is_err_and(|why| why.contains("printed")),
+        "a wrong `printed` must fail"
+    );
+}

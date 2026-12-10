@@ -1,0 +1,720 @@
+// The `core` layer of the standard library (02 §08.02): the bodies of the
+// methods `types/core/core.srd` declares.
+
+// Aborts the process with `message` (03 §09.05). It is compiler-known: a call
+// ends its path, and this body, written only so the declaration checks,
+// never runs.
+@effects(panic)
+export let panic(message: str): never { return panic(message); }
+
+// Ends a test's run when `condition` is false (05 §13.08); in scope only in
+// test modules. It is compiler-known: the interpreter shows both sides of
+// a comparison, each evaluated once, and this body never runs.
+export let assert(condition: bool): unit { return assert(condition); }
+
+impl<T> RawCell<T> = {
+  let new(value) { return RawCell.new(move value); }
+  let get(c) { return RawCell.get(c); }
+  let getMut(c) { return RawCell.getMut(c); }
+  let getMutThrough(c) { return RawCell.getMutThrough(c); }
+  let through(c) { return RawCell.through(c); }
+  let replace(c, value) { return RawCell.replace(c, move value); }
+  let load(c) { return RawCell.load(c); }
+  let store(c, value) { return RawCell.store(c, move value); }
+  let swap(c, value) { return RawCell.swap(c, move value); }
+  let compareSwap(c, expected, new) { return RawCell.compareSwap(c, move expected, move new); }
+  let fetchAdd(c, n) { return RawCell.fetchAdd(c, move n); }
+  let fetchSub(c, n) { return RawCell.fetchSub(c, move n); }
+  let fetchAnd(c, n) { return RawCell.fetchAnd(c, move n); }
+  let fetchOr(c, n) { return RawCell.fetchOr(c, move n); }
+  let wait(c, expected) { return RawCell.wait(c, move expected); }
+  let wake(c, count) { return RawCell.wake(c, count); }
+}
+
+impl<T: Copy> Cell<T> = {
+  let new(value) { return Cell { cell: RawCell.new(value) }; }
+  let get(c) { return RawCell.get(c.cell); }
+
+  let set(c, value) {
+    let old = RawCell.replace(c.cell, value);
+  }
+}
+
+// The indexes below `n` in the order their keys sort: an insertion sort
+// that moves an index down only past a key strictly greater, so equal keys
+// keep their order. The result is scratch memory its caller frees.
+let sortedOrder<K: Ord>(keys: RawBuffer<K>, n: usize): RawBuffer<usize> {
+  let mut order: RawBuffer<usize> = RawBuffer.scratch(n);
+
+  for (let mut next: usize = 0; next < n; next = next + 1) {
+    let mut at = next;
+
+    for (let mut j = next; j > 0 && sortsBefore(keys, next, RawBuffer.at(order, j - 1)); j = j - 1) {
+      RawBuffer.write(mut order, j, RawBuffer.read(order, j - 1));
+      at = j - 1;
+    }
+
+    RawBuffer.write(mut order, at, next);
+  }
+
+  return order;
+}
+
+let sortsBefore<K: Ord>(keys: RawBuffer<K>, a: usize, b: usize): bool {
+  return match (RawBuffer.at(keys, a).cmp(RawBuffer.at(keys, b))) {
+    Less    => { true }
+    Equal   => { false }
+    Greater => { false }
+  };
+}
+
+impl<T> Index<usize> for Slice<T> = {
+  let index(this, at) { return this[at]; }
+}
+
+impl<T> IndexMut<usize> for Slice<T> = {
+  let indexMut(this, at) { return this[at]; }
+}
+
+impl<T> Slice<T> = {
+  let len(s) { return Slice.len(s); }
+
+  let get(s, i) {
+    if (i < Slice.len(s)) {
+      return Option.Some { value: s[i] };
+    }
+
+    return Option.None;
+  }
+
+  let splitAt(s, mid) { return Slice.splitAt(s, mid); }
+  let splitAtMut(s, mid) { return Slice.splitAtMut(s, mid); }
+
+  // A step's `Vec` is in `Global`: one allocation, none when it is empty.
+  let map<U, F>(s, f) {
+    let n = Slice.len(s);
+    let mut out: Vec<U> = Vec.new();
+
+    if (n > 0) {
+      RawBuffer.resize(mut out.items, 0, n);
+      out.capacity = n;
+    }
+
+    for (let mut i: usize = 0; i < n; i = i + 1) {
+      RawBuffer.write(mut out.items, i, f(s[i]));
+      out.count = i + 1;
+    }
+
+    return out;
+  }
+
+  let filter<F>(s, keep) {
+    let mut out: Vec<View<T>> = Vec.new();
+
+    for (let mut i: usize = 0; i < Slice.len(s); i = i + 1) {
+      if (keep(s[i])) {
+        Vec.push(mut out, s[i]);
+      }
+    }
+
+    return out;
+  }
+
+  let zip<U>(a, b) {
+    let mut n = Slice.len(a);
+
+    if (Slice.len(b) < n) {
+      n = Slice.len(b);
+    }
+
+    let mut out: Vec<(View<T>, View<U>)> = Vec.new();
+
+    if (n > 0) {
+      RawBuffer.resize(mut out.items, 0, n);
+      out.capacity = n;
+    }
+
+    for (let mut i: usize = 0; i < n; i = i + 1) {
+      RawBuffer.write(mut out.items, i, (a[i], b[i]));
+      out.count = i + 1;
+    }
+
+    return out;
+  }
+
+  // Compiler-known: each `&mut a[i]` is a different element, which only
+  // the compiler can state.
+  let zipMut<U>(a, b) { return Slice.zipMut(a, b); }
+
+  let enumerate(s) {
+    let n = Slice.len(s);
+    let mut out: Vec<(usize, View<T>)> = Vec.new();
+
+    if (n > 0) {
+      RawBuffer.resize(mut out.items, 0, n);
+      out.capacity = n;
+    }
+
+    for (let mut i: usize = 0; i < n; i = i + 1) {
+      RawBuffer.write(mut out.items, i, (i, s[i]));
+      out.count = i + 1;
+    }
+
+    return out;
+  }
+
+  let fold<Acc, F>(s, init, f) {
+    let mut acc = init;
+
+    for (let mut i: usize = 0; i < Slice.len(s); i = i + 1) {
+      acc = f(move acc, s[i]);
+    }
+
+    return acc;
+  }
+
+  let find<F>(s, keep) {
+    for (let mut i: usize = 0; i < Slice.len(s); i = i + 1) {
+      if (keep(s[i])) {
+        return Option.Some { value: s[i] };
+      }
+    }
+
+    return Option.None;
+  }
+
+  let any<F>(s, keep) {
+    for (let mut i: usize = 0; i < Slice.len(s); i = i + 1) {
+      if (keep(s[i])) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  let all<F>(s, keep) {
+    for (let mut i: usize = 0; i < Slice.len(s); i = i + 1) {
+      if (!keep(s[i])) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  let count(s) { return Slice.len(s); }
+  let sequence(s) { return Slice.sequence(s); }
+  let sequenceMut(s) { return Slice.sequenceMut(s); }
+  let chunks(s, size) { return Slice.chunks(s, size); }
+  let chunksMut(s, size) { return Slice.chunksMut(s, size); }
+}
+
+impl<T: Number> Slice<T> = {
+  let sum(s) { return Slice.sum(s); }
+}
+
+// Room for `n` more bytes in `out`.
+@effects(alloc)
+let reserveText(mut out: String, n: usize): unit {
+  if (out.capacity - out.count < n) {
+    let grown = growth(out.capacity, out.count + n, 8);
+    RawBuffer.resize(mut out.bytes, out.capacity, grown);
+    out.capacity = grown;
+  }
+}
+
+// The decimal digits of `m`, after `-` when `negative`, written backwards
+// into the buffer. The 128-bit types have their own copy, so only they pay
+// for 128-bit division.
+@effects(alloc)
+let pushDecimal(mut out: String, m: u64, negative: bool): unit {
+  let mut digits: usize = 1;
+  let mut rest = m;
+
+  while (rest >= 10) {
+    rest = rest / 10;
+    digits = digits + 1;
+  }
+
+  let mut total = digits;
+
+  if (negative) {
+    total = total + 1;
+  }
+
+  reserveText(out, total);
+
+  if (negative) {
+    RawBuffer.write(mut out.bytes, out.count, 45u8);
+  }
+
+  let mut at = out.count + total;
+  rest = m;
+
+  while (at > out.count + total - digits) {
+    at = at - 1;
+    RawBuffer.write(mut out.bytes, at, u8.fromLossy(48u64 + rest % 10));
+    rest = rest / 10;
+  }
+
+  out.count = out.count + total;
+}
+
+@effects(alloc)
+let pushDecimal128(mut out: String, m: u128, negative: bool): unit {
+  let mut digits: usize = 1;
+  let mut rest = m;
+
+  while (rest >= 10) {
+    rest = rest / 10;
+    digits = digits + 1;
+  }
+
+  let mut total = digits;
+
+  if (negative) {
+    total = total + 1;
+  }
+
+  reserveText(out, total);
+
+  if (negative) {
+    RawBuffer.write(mut out.bytes, out.count, 45u8);
+  }
+
+  let mut at = out.count + total;
+  rest = m;
+
+  while (at > out.count + total - digits) {
+    at = at - 1;
+    RawBuffer.write(mut out.bytes, at, u8.fromLossy(48u128 + rest % 10));
+    rest = rest / 10;
+  }
+
+  out.count = out.count + total;
+}
+
+// The magnitude of a negative `n` is `-(n + 1) + 1`, which fits even for
+// the type's minimum.
+@effects(alloc)
+let pushSigned(mut out: String, n: i64): unit {
+  if (n < 0) {
+    pushDecimal(out, u64.fromLossy(-(n + 1)) + 1, true);
+  }
+  else {
+    pushDecimal(out, u64.fromLossy(n), false);
+  }
+}
+
+// The minimum's magnitude, 2^127, is the top of `u128`'s range: it is
+// shown as its quotient by ten and then its last digit.
+@effects(alloc)
+let pushSigned128(mut out: String, n: i128): unit {
+  if (n < 0) {
+    let high = u128.fromLossy(-(n / 10));
+
+    if (high > 0) {
+      pushDecimal128(out, high, true);
+    }
+    else {
+      String.push(out, "-");
+    }
+
+    reserveText(out, 1);
+    RawBuffer.write(mut out.bytes, out.count, u8.fromLossy(48i128 - n % 10));
+    out.count = out.count + 1;
+  }
+  else {
+    pushDecimal128(out, u128.fromLossy(n), false);
+  }
+}
+
+impl Show for i8 = {
+  let show(this, out) {
+    pushSigned(out, i64.from(this));
+  }
+}
+
+impl Show for i16 = {
+  let show(this, out) {
+    pushSigned(out, i64.from(this));
+  }
+}
+
+impl Show for i32 = {
+  let show(this, out) {
+    pushSigned(out, i64.from(this));
+  }
+}
+
+impl Show for isize = {
+  let show(this, out) {
+    pushSigned(out, i64.from(this));
+  }
+}
+
+impl Show for i64 = {
+  let show(this, out) {
+    pushSigned(out, this);
+  }
+}
+
+impl Show for i128 = {
+  let show(this, out) {
+    pushSigned128(out, this);
+  }
+}
+
+impl Show for u8 = {
+  let show(this, out) {
+    pushDecimal(out, u64.from(this), false);
+  }
+}
+
+impl Show for u16 = {
+  let show(this, out) {
+    pushDecimal(out, u64.from(this), false);
+  }
+}
+
+impl Show for u32 = {
+  let show(this, out) {
+    pushDecimal(out, u64.from(this), false);
+  }
+}
+
+impl Show for usize = {
+  let show(this, out) {
+    pushDecimal(out, u64.from(this), false);
+  }
+}
+
+impl Show for u64 = {
+  let show(this, out) {
+    pushDecimal(out, this, false);
+  }
+}
+
+impl Show for u128 = {
+  let show(this, out) {
+    pushDecimal128(out, this, false);
+  }
+}
+
+// A float's text is at most 24 bytes: `-`, 17 digits, `.`, `e-` and three
+// exponent digits.
+@effects(alloc)
+let pushFloat(mut out: String, x: f64, bits: u8): unit {
+  reserveText(out, 32);
+  out.count = out.count + RawBuffer.writeFloat(mut out.bytes, out.count, x, bits);
+}
+
+impl Show for f32 = {
+  let show(this, out) {
+    pushFloat(out, f64.from(this), 32u8);
+  }
+}
+
+impl Show for f64 = {
+  let show(this, out) {
+    pushFloat(out, this, 64u8);
+  }
+}
+
+impl Show for bool = {
+  let show(this, out) {
+    if (this) {
+      String.push(out, "true");
+    }
+    else {
+      String.push(out, "false");
+    }
+  }
+}
+
+// UTF-8: one byte below 128, then a lead byte and six bits in each
+// continuation byte.
+impl Show for char = {
+  let show(this, out) {
+    let c = u32.from(this);
+    let mut n: usize = 4;
+    let mut lead: u32 = 240;
+
+    if (c < 65536) {
+      n = 3;
+      lead = 224;
+    }
+
+    if (c < 2048) {
+      n = 2;
+      lead = 192;
+    }
+
+    if (c < 128) {
+      n = 1;
+      lead = 0;
+    }
+
+    let mut scale: u32 = 1;
+    let mut i: usize = 1;
+
+    while (i < n) {
+      scale = scale * 64;
+      i = i + 1;
+    }
+
+    reserveText(out, n);
+    RawBuffer.write(mut out.bytes, out.count, u8.fromLossy(lead + c / scale));
+    i = 1;
+
+    while (i < n) {
+      scale = scale / 64;
+      RawBuffer.write(mut out.bytes, out.count + i, u8.fromLossy(128u32 + c / scale % 64));
+      i = i + 1;
+    }
+
+    out.count = out.count + n;
+  }
+}
+
+impl Show for View<str> = {
+  let show(this, out) {
+    String.push(out, this);
+  }
+}
+
+impl<T: Show> Show for View<T> = {
+  let show(this, out) {
+    this.show(out);
+  }
+}
+
+impl<T> Sequence<T> = {
+  let map<U, F>(q, f) { return Sequence.map(move q, move f); }
+  let filter<F>(q, keep) { return Sequence.filter(move q, move keep); }
+  let zip<U>(q, other) { return Sequence.zip(move q, move other); }
+  let enumerate(q) { return Sequence.enumerate(move q); }
+  let fold<Acc, F>(q, init, f) { return Sequence.fold(move q, move init, move f); }
+  let find<F>(q, keep) { return Sequence.find(move q, move keep); }
+  let any<F>(q, keep) { return Sequence.any(move q, move keep); }
+  let all<F>(q, keep) { return Sequence.all(move q, move keep); }
+  let count(q) { return Sequence.count(move q); }
+  let collect(q) { return Sequence.collect(move q); }
+}
+
+impl<T: Number> Sequence<T> = {
+  let sum(q) { return Sequence.sum(move q); }
+}
+
+impl<T> Option<T> = {
+  let isSome(option) {
+    return match (option) {
+      Option.Some { value: v } => { true }
+      Option.None                  => { false }
+    };
+  }
+
+  let isNone(option) {
+    return match (option) {
+      Option.Some { value: v } => { false }
+      Option.None                  => { true }
+    };
+  }
+
+  let unwrapOr(option, fallback) {
+    return match (option) {
+      Option.Some some => { some.value }
+      Option.None      => { fallback }
+    };
+  }
+
+  let unwrap(option) {
+    return match (option) {
+      Option.Some some => { some.value }
+      Option.None      => { panic("called `Option.unwrap` on `None`") }
+    };
+  }
+
+  let expect(option, message) {
+    return match (option) {
+      Option.Some some => { some.value }
+      Option.None      => { panic(message) }
+    };
+  }
+
+  let map<U, F>(option, f) {
+    return match (option) {
+      Option.Some some => { Option.Some { value: f(move some.value) } }
+      Option.None      => { Option.None }
+    };
+  }
+
+  let andThen<U, F>(option, f) {
+    return match (option) {
+      Option.Some some => { f(move some.value) }
+      Option.None      => { Option.None }
+    };
+  }
+
+  let okOr<E>(option, error) {
+    return match (option) {
+      Option.Some some => { Result.Ok { value: some.value } }
+      Option.None      => { Result.Err { error: error } }
+    };
+  }
+}
+
+impl<T, E> Result<T, E> = {
+  let isOk(result) {
+    return match (result) {
+      Result.Ok { value: v }  => { true }
+      Result.Err { error: e } => { false }
+    };
+  }
+
+  let isErr(result) {
+    return match (result) {
+      Result.Ok { value: v }  => { false }
+      Result.Err { error: e } => { true }
+    };
+  }
+
+  let unwrapOr(result, fallback) {
+    return match (result) {
+      Result.Ok ok   => { ok.value }
+      Result.Err err => { fallback }
+    };
+  }
+
+  let unwrap(result) {
+    return match (result) {
+      Result.Ok ok   => { ok.value }
+      Result.Err err => { panic("called `Result.unwrap` on `Err`") }
+    };
+  }
+
+  let expect(result, message) {
+    return match (result) {
+      Result.Ok ok   => { ok.value }
+      Result.Err err => { panic(message) }
+    };
+  }
+
+  let map<U, F>(result, f) {
+    return match (result) {
+      Result.Ok ok   => { Result.Ok { value: f(move ok.value) } }
+      Result.Err err => { Result.Err { error: err.error } }
+    };
+  }
+
+  let mapErr<G, F>(result, f) {
+    return match (result) {
+      Result.Ok ok   => { Result.Ok { value: ok.value } }
+      Result.Err err => { Result.Err { error: f(move err.error) } }
+    };
+  }
+
+  let andThen<U, F>(result, f) {
+    return match (result) {
+      Result.Ok ok   => { f(move ok.value) }
+      Result.Err err => { Result.Err { error: err.error } }
+    };
+  }
+
+  let ok(result) {
+    return match (result) {
+      Result.Ok ok   => { Option.Some { value: ok.value } }
+      Result.Err err => { Option.None }
+    };
+  }
+
+  let err(result) {
+    return match (result) {
+      Result.Ok ok   => { Option.None }
+      Result.Err err => { Option.Some { value: err.error } }
+    };
+  }
+}
+
+// `Wrapping<T>`: each operator calls the `wrapping` operation of `T`.
+impl<T: WrappingArithmetic> Add for Wrapping<T> = {
+  let add(this, other) { return Wrapping { value: this.value.wrappingAdd(move other.value) }; }
+}
+
+impl<T: WrappingArithmetic> Sub for Wrapping<T> = {
+  let sub(this, other) { return Wrapping { value: this.value.wrappingSub(move other.value) }; }
+}
+
+impl<T: WrappingArithmetic> Mul for Wrapping<T> = {
+  let mul(this, other) { return Wrapping { value: this.value.wrappingMul(move other.value) }; }
+}
+
+impl<T: WrappingArithmetic> Neg for Wrapping<T> = {
+  let neg(this) { return Wrapping { value: this.value.wrappingNeg() }; }
+}
+
+impl<T: WrappingArithmetic + Copy> AddAssign for Wrapping<T> = {
+  let addAssign(this, other) {
+    this.value = this.value.wrappingAdd(other.value);
+  }
+}
+
+impl<T: WrappingArithmetic + Copy> SubAssign for Wrapping<T> = {
+  let subAssign(this, other) {
+    this.value = this.value.wrappingSub(other.value);
+  }
+}
+
+impl<T: WrappingArithmetic + Copy> MulAssign for Wrapping<T> = {
+  let mulAssign(this, other) {
+    this.value = this.value.wrappingMul(other.value);
+  }
+}
+
+impl<T: Eq> Eq for Wrapping<T> = {
+  let eq(this, other) { return this.value == other.value; }
+}
+
+impl<T: Ord> Ord for Wrapping<T> = {
+  let cmp(this, other) { return this.value.cmp(other.value); }
+}
+
+// `Saturating<T>`: each operator calls the `saturating` operation of `T`.
+impl<T: SaturatingArithmetic> Add for Saturating<T> = {
+  let add(this, other) { return Saturating { value: this.value.saturatingAdd(move other.value) }; }
+}
+
+impl<T: SaturatingArithmetic> Sub for Saturating<T> = {
+  let sub(this, other) { return Saturating { value: this.value.saturatingSub(move other.value) }; }
+}
+
+impl<T: SaturatingArithmetic> Mul for Saturating<T> = {
+  let mul(this, other) { return Saturating { value: this.value.saturatingMul(move other.value) }; }
+}
+
+impl<T: SaturatingArithmetic + Copy> AddAssign for Saturating<T> = {
+  let addAssign(this, other) {
+    this.value = this.value.saturatingAdd(other.value);
+  }
+}
+
+impl<T: SaturatingArithmetic + Copy> SubAssign for Saturating<T> = {
+  let subAssign(this, other) {
+    this.value = this.value.saturatingSub(other.value);
+  }
+}
+
+impl<T: SaturatingArithmetic + Copy> MulAssign for Saturating<T> = {
+  let mulAssign(this, other) {
+    this.value = this.value.saturatingMul(other.value);
+  }
+}
+
+impl<T: Eq> Eq for Saturating<T> = {
+  let eq(this, other) { return this.value == other.value; }
+}
+
+impl<T: Ord> Ord for Saturating<T> = {
+  let cmp(this, other) { return this.value.cmp(other.value); }
+}

@@ -1,0 +1,300 @@
+//! Threads (03 §10.01), run in the interpreter and natively.
+
+use super::*;
+
+#[test]
+fn accepts_a_spawned_thread_and_its_joined_result() {
+    returns(
+        "@effects(alloc, block) let main(): i64 {\
+           let n: i64 = 20;\
+           let h = Thread.spawn(move () => { return n * 2 + 1; });\
+           let k = Thread.spawn(move () => { let mut total: i64 = 0; for (let mut i: i64 = 0; i < 100; i = i + 1) { total = total + i; } return total; });\
+           return JoinHandle.join(move h) * 10000 + JoinHandle.join(move k);\
+         }",
+        "414950",
+    );
+}
+
+#[test]
+fn accepts_a_thread_that_owns_a_vec_and_gives_it_back() {
+    returns(
+        "@effects(alloc, block) let main(): usize {\
+           let mut v: Vec<i32> = Vec.new();\
+           Vec.push(mut v, 1);\
+           let h = Thread.spawn(move () => { let mut w = v; Vec.push(mut w, 2); return w; });\
+           let back = JoinHandle.join(move h);\
+           return Vec.len(back);\
+         }",
+        "2",
+    );
+}
+
+#[test]
+fn accepts_one_abort_report_when_two_threads_abort() {
+    aborts(
+        // Both threads overflow at one place, so whichever aborts first,
+        // the one report reads the same.
+        "@effects(panic) let boom(): i32 { let big: i32 = 2147483647; let one: i32 = 1; return big + one; }\
+         @effects(alloc, block) let main(): i32 {\
+           let h = Thread.spawn(move () => { return boom(); });\
+           let k = Thread.spawn(move () => { return boom(); });\
+           return JoinHandle.join(move h) + JoinHandle.join(move k);\
+         }",
+        "overflow at src/main.sr:1:87",
+    );
+}
+
+#[test]
+fn accepts_the_same_interpreter_run_twice() {
+    // Two threads add to one counter; the interpreter runs each thread to
+    // its end when it is spawned, so their additions come in one order.
+    let project = TempProject::with_source(
+        "native",
+        "@effects(alloc, block, io) let main(): i32 {\
+           let counter = Arc.new(AtomicI32.new(0));\
+           let a = counter.clone();\
+           let b = counter.clone();\
+           let h = Thread.spawn(move () => { let mut i = 0; while (i < 50) { let old = a.fetchAdd(1); i = i + 1; } return 0; });\
+           let k = Thread.spawn(move () => { let mut i = 0; while (i < 50) { let old = b.fetchAdd(2); i = i + 1; } return 0; });\
+           let done = JoinHandle.join(move h) + JoinHandle.join(move k);\
+           return counter.load() + done;\
+         }",
+    );
+    let loaded = load_project(project.path()).unwrap();
+    let runs = on_large_stack(move || {
+        let checked = check_project(loaded);
+        let first = run_with(&checked, "main", Limits::default());
+        let second = run_with(&checked, "main", Limits::default());
+        (
+            format!("{:?}", first.outcome),
+            format!("{:?}", second.outcome),
+        )
+    });
+    assert_eq!(runs.0, runs.1, "{runs:?}");
+    assert!(runs.0.contains("150"), "{runs:?}");
+    if let Some((did, _)) = compare_within(&project, None) {
+        assert_eq!(did, Did::Returned("150".to_owned()), "{did:?}");
+    }
+}
+
+/// The programs above that return, built with the thread sanitizer and
+/// run: none has a data race, in the program or the runtime.
+#[test]
+fn accepts_thread_programs_without_data_races() {
+    if !clang_available() || !thread_sanitizer_available() {
+        eprintln!("skipping: clang has no thread sanitizer here");
+        return;
+    }
+    let programs = [
+        "@effects(alloc, block) let main(): i64 {\
+           let h = Thread.spawn(move () => { let n: i64 = 41; return n; });\
+           return JoinHandle.join(move h);\
+         }",
+        "@effects(alloc, block) let main(): usize {\
+           let mut v: Vec<i32> = Vec.new();\
+           Vec.push(mut v, 1);\
+           let h = Thread.spawn(move () => { let mut w = v; Vec.push(mut w, 2); return w; });\
+           let k = Thread.spawn(move () => { let mut x: Vec<i32> = Vec.new(); Vec.push(mut x, 3); return x; });\
+           let a = JoinHandle.join(move h); let b = JoinHandle.join(move k); return Vec.len(a) + Vec.len(b);\
+         }",
+        "@effects(alloc, block, io) let main(): i32 {\
+           let counter = Arc.new(AtomicI32.new(0));\
+           let a = counter.clone();\
+           let b = counter.clone();\
+           let h = Thread.spawn(move () => { let mut i = 0; while (i < 500) { let old = a.fetchAdd(1); i = i + 1; } return 0; });\
+           let k = Thread.spawn(move () => { let mut i = 0; while (i < 500) { let old = b.fetchAdd(2); i = i + 1; } return 0; });\
+           let done = JoinHandle.join(move h) + JoinHandle.join(move k);\
+           return counter.load() + done;\
+         }",
+        "@effects(alloc, block, io, panic) let main(): i64 {\
+           let zero: i64 = 0;\
+           let m = Mutex.new(zero);\
+           Thread.scope((s) => {\
+             s.spawn(() => { let mut i: i64 = 0; while (i < 1000) { let mut g = m.lock(); *g = *g + 1; i = i + 1; } });\
+             s.spawn(() => { let mut i: i64 = 0; while (i < 1000) { let mut g = m.lock(); *g = *g + 1; i = i + 1; } });\
+           });\
+           let g = m.lock();\
+           return *g;\
+         }",
+        "@effects(alloc, block, io, panic) let main(): i64 {\
+           let start: i64 = 5;\
+           let l = RwLock.new(start);\
+           let seen = AtomicI64.new(0);\
+           Thread.scope((s) => {\
+             s.spawn(() => { let mut i: i64 = 0; while (i < 200) { let r = l.read(); let old = seen.fetchAdd(*r); i = i + 1; } });\
+             s.spawn(() => { let mut i: i64 = 0; while (i < 200) { let mut w = l.write(); *w = *w + 1; i = i + 1; } });\
+             s.spawn(() => { let mut i: i64 = 0; while (i < 200) { let r = l.read(); let old = seen.fetchAdd(*r); i = i + 1; } });\
+           });\
+           let r = l.read();\
+           return *r;\
+         }",
+        "@effects(alloc, block) let main(): i64 {\
+           let mut out: Vec<i64> = Vec.new();\
+           let mut k = 0;\
+           while (k < 4096) { Vec.push(mut out, 1); k = k + 1; }\
+           let step: i64 = 2;\
+           parallel for (let i in 0..4096) { out[i] = out[i] + step; }\
+           parallel for (let c in Slice.chunksMut(mut out, 100)) { c[0] = 0; }\
+           parallel for (let i in 0..4096) { out[i] = out[i] * 2; }\
+           return out[1];\
+         }",
+    ];
+    for source in programs {
+        let project = TempProject::with_source("native-tsan", source);
+        let loaded = load_project(project.path()).unwrap();
+        let exe = project.path().join("program");
+        let built = on_large_stack({
+            let exe = exe.clone();
+            move || {
+                let checked = check_project(loaded);
+                crate::native::build_for(
+                    &checked,
+                    Some("main"),
+                    &BuildOptions {
+                        thread_sanitizer: true,
+                        ..BuildOptions::default()
+                    },
+                    &exe,
+                )
+            }
+        });
+        built.unwrap_or_else(|error| panic!("the program builds: {error}"));
+        let output = std::process::Command::new(&exe).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && !stderr.contains("ThreadSanitizer"),
+            "a clean run of {source}: {stderr}"
+        );
+    }
+}
+
+/// Whether clang here builds and runs a program with the thread sanitizer.
+fn thread_sanitizer_available() -> bool {
+    let dir = TempProject::with_source("tsan-probe", "");
+    let (source, exe) = (dir.path().join("probe.c"), dir.path().join("probe"));
+    std::fs::write(&source, "int main(void) { return 0; }\n").unwrap();
+    let built = std::process::Command::new("clang")
+        .args(["-fsanitize=thread", "-o"])
+        .arg(&exe)
+        .arg(&source)
+        .output()
+        .is_ok_and(|output| output.status.success());
+    built
+        && std::process::Command::new(&exe)
+            .output()
+            .is_ok_and(|output| output.status.success())
+}
+
+#[test]
+fn accepts_two_scoped_threads_that_read_one_local() {
+    returns(
+        "@effects(alloc, block, io, panic) let main(): i64 {\
+           let n: i64 = 20;\
+           let a = AtomicI64.new(0);\
+           Thread.scope((s) => {\
+             s.spawn(() => { let old = a.fetchAdd(n); });\
+             s.spawn(() => { let old = a.fetchAdd(n + 1); });\
+           });\
+           return a.load();\
+         }",
+        "41",
+    );
+}
+
+#[test]
+fn accepts_scoped_threads_that_write_the_two_halves_of_a_split_slice() {
+    returns(
+        "@effects(alloc, block, io, panic) let main(): i64 {\
+           let mut v: Vec<i64> = Vec.new();\
+           Vec.push(mut v, 1);\
+           Vec.push(mut v, 2);\
+           let (lo, hi) = Slice.splitAtMut(mut v, 1);\
+           Thread.scope((s) => {\
+             s.spawn(() => { lo[0] = 10; });\
+             s.spawn(() => { hi[0] = 20; });\
+           });\
+           return v[0] + v[1];\
+         }",
+        "30",
+    );
+}
+
+#[test]
+fn accepts_a_local_used_again_after_the_scope() {
+    returns(
+        "@effects(alloc, block, io, panic) let main(): usize {\
+           let mut v: Vec<i64> = Vec.new();\
+           Vec.push(mut v, 1);\
+           let a = AtomicUsize.new(0);\
+           Thread.scope((s) => {\
+             s.spawn(() => { let old = a.fetchAdd(Vec.len(v)); });\
+           });\
+           Vec.push(mut v, 2);\
+           return Vec.len(v) + a.load();\
+         }",
+        "3",
+    );
+}
+
+#[test]
+fn accepts_a_counter_behind_a_mutex_from_four_threads() {
+    returns_project(
+        "type Count = { v: i64; }",
+        "@effects(alloc, block, io, panic) let main(): i64 {\
+           let m = Mutex.new(Count { v: 0; });\
+           Thread.scope((s) => {\
+             s.spawn(() => { let mut i: i64 = 0; while (i < 1000) { let mut g = m.lock(); g.v = g.v + 1; i = i + 1; } });\
+             s.spawn(() => { let mut i: i64 = 0; while (i < 1000) { let mut g = m.lock(); g.v = g.v + 1; i = i + 1; } });\
+             s.spawn(() => { let mut i: i64 = 0; while (i < 1000) { let mut g = m.lock(); g.v = g.v + 1; i = i + 1; } });\
+             s.spawn(() => { let mut i: i64 = 0; while (i < 1000) { let mut g = m.lock(); g.v = g.v + 1; i = i + 1; } });\
+           });\
+           let g = m.lock();\
+           return g.v;\
+         }",
+        "4000",
+    );
+}
+
+#[test]
+fn accepts_try_lock_as_none_while_the_lock_is_held() {
+    returns(
+        "@effects(alloc, block, panic) let main(): i64 {\
+           let one: i64 = 1;\
+           let m = Mutex.new(one);\
+           let mut found: i64 = 0;\
+           if (found == 0) {\
+             let g = m.lock();\
+             let t = m.tryLock();\
+             if (Option.isNone(t)) { found = found + 10; }\
+           }\
+           let t = m.tryLock();\
+           if (Option.isSome(t)) { found = found + 1; }\
+           return found;\
+         }",
+        "11",
+    );
+}
+
+#[test]
+fn accepts_many_readers_and_one_writer() {
+    returns_project(
+        "type Count = { v: i64; }",
+        "@effects(alloc, block, io, panic) let main(): i64 {\
+           let l = RwLock.new(Count { v: 5; });\
+           let seen = AtomicI64.new(0);\
+           Thread.scope((s) => {\
+             s.spawn(() => { let r = l.read(); let old = seen.fetchAdd(r.v); });\
+             s.spawn(() => { let r = l.read(); let old = seen.fetchAdd(r.v); });\
+             s.spawn(() => { let mut w = l.write(); w.v = w.v + 0; });\
+             s.spawn(() => { let r = l.read(); let old = seen.fetchAdd(r.v); });\
+           });\
+           let a = l.read();\
+           let b = l.read();\
+           let t = l.tryWrite();\
+           let more = Option.isNone(t);\
+           if (more) { return seen.load() + a.v + b.v; }\
+           return 0;\
+         }",
+        "25",
+    );
+}

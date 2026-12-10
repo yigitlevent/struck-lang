@@ -1,0 +1,288 @@
+//! Numeric conversions (06 §15.09)
+//! and the operator-trait methods of builtin types called by name.
+//!
+//! `T.from(x)` converts a number to the number type `T` without loss,
+//! `T.fromLossy(x)` converts any number, and `T.tryFrom(x)` returns
+//! `Option<T>` for an integer type `T`. They are static methods the
+//! toolchain gives every number type, not prelude trait impls.
+
+use super::bounds::{Bound, Candidate};
+use super::operators::prelude_trait;
+use super::*;
+use crate::diagnostic::{Repair, RepairCertainty, TextEdit};
+use crate::project::PRELUDE_MODULE;
+use crate::resolver::{ResolvedModule, SymbolKind};
+use crate::source::SourceRange;
+
+/// The conversion methods every number type has.
+pub(crate) const CONVERSIONS: [&str; 3] = ["from", "fromLossy", "tryFrom"];
+
+/// The prelude traits a builtin type may have built in, whose methods it
+/// takes by name: `a.cmp(&b)`, `n.clone()`, `a.wrappingAdd(b)`.
+const BUILTIN_TRAITS: [&str; 18] = [
+    "Add",
+    "Sub",
+    "Mul",
+    "Div",
+    "Rem",
+    "Neg",
+    "Not",
+    "AddAssign",
+    "SubAssign",
+    "MulAssign",
+    "DivAssign",
+    "RemAssign",
+    "Eq",
+    "Ord",
+    "Clone",
+    "WrappingArithmetic",
+    "SaturatingArithmetic",
+    "CheckedArithmetic",
+];
+
+impl<'a> TypeChecker<'a> {
+    /// The number type `expression` names as a type qualifier: `i32` in
+    /// `i32.from(x)`.
+    pub(crate) fn names_number_type(
+        &self,
+        module: &ResolvedModule,
+        expression: &Expression,
+    ) -> Option<Type> {
+        if !matches!(expression.kind, ExpressionKind::Name(_)) {
+            return None;
+        }
+        let key = self
+            .references
+            .get(&module.key(expression.id))
+            .and_then(global_reference)?;
+        if key.module != ["builtin"] || key.kind != SymbolKind::Type {
+            return None;
+        }
+        primitive_type(&key.name).filter(is_numeric)
+    }
+
+    /// `target.name(arguments)`, one of `CONVERSIONS`.
+    pub(crate) fn infer_conversion(
+        &mut self,
+        module_index: usize,
+        call: &Expression,
+        callee: &Expression,
+        name: &str,
+        target: Type,
+        arguments: &[Expression],
+    ) -> Type {
+        let range = self.project.modules[module_index].source.range(callee.span);
+        let result = if name == "tryFrom" {
+            Type::Named(
+                SymbolKey {
+                    module: vec![PRELUDE_MODULE.to_owned()],
+                    name: "Option".to_owned(),
+                    kind: SymbolKind::Type,
+                },
+                vec![target.clone()],
+            )
+        } else {
+            target.clone()
+        };
+        if arguments.len() != 1 {
+            self.error(
+                "T0005",
+                format!("function expects 1 arguments, got {}", arguments.len()),
+                self.project.modules[module_index].source.range(call.span),
+            );
+            for argument in arguments {
+                self.infer_expression(module_index, argument, None);
+            }
+            return result;
+        }
+        let argument = &arguments[0];
+        // `u8.from(200)`: the literal is a `u8`, and must fit it. A suffix
+        // gives the literal its own type (`i64.from(5i32)`).
+        let hint = (name == "from"
+            && infer::is_number_literal(argument)
+            && !has_suffixed_literal(argument))
+        .then(|| target.clone());
+        let source = self.infer_expression(module_index, argument, hint);
+        if name == "from" && self.pending_literal(&source).is_some() {
+            self.unify(target.clone(), source.clone(), range.clone(), "conversion");
+        }
+        let mut source = self.resolve_type(&source);
+        // A view of a number converts the number it views.
+        if matches!(source, Type::Reference { .. }) {
+            if let Some((value, elaboration)) = self.read_chain(&source) {
+                let module = &self.project.modules[module_index];
+                self.output
+                    .elaborations
+                    .insert(module.key(argument.id), elaboration);
+                source = value;
+            }
+        }
+        // A `char` is a Unicode scalar value, below 2^21: `from` takes it
+        // into an integer type of at least 32 bits.
+        if name == "from" && source == Type::Char {
+            if !matches!(target, Type::Integer { bits, .. } if bits >= 32) {
+                self.error(
+                    "T0059",
+                    format!(
+                        "`{}.from` converts a `char` only into an integer type of at least 32 bits, such as `u32`",
+                        display_type(&target)
+                    ),
+                    range,
+                );
+            }
+            return result;
+        }
+        let numeric = is_numeric(&source) || self.pending_literal(&source).is_some();
+        let target_text = display_type(&target);
+        let problem = if source == Type::Error {
+            None
+        } else if !numeric {
+            Some(format!(
+                "`{target_text}.{name}` converts a number, not `{}`",
+                display_type(&source)
+            ))
+        } else if name == "tryFrom" && !is_integer(&target) {
+            Some(format!(
+                "`tryFrom` converts to an integer type; use `{target_text}.from` or `{target_text}.fromLossy` for `{target_text}`"
+            ))
+        } else if name == "from" && is_numeric(&source) && !widens(&source, &target) {
+            Some(format!(
+                "`{target_text}.from` converts only without loss, and a `{}` may not fit in `{target_text}`; use `{target_text}.fromLossy` or `{target_text}.tryFrom`",
+                display_type(&source)
+            ))
+        } else {
+            None
+        };
+        if let Some(message) = problem {
+            let mut diagnostic = Diagnostic::error("T0059", message, range.clone());
+            if name == "from" && numeric {
+                diagnostic
+                    .repairs
+                    .push(rename_method(&range, name, "fromLossy"));
+            }
+            self.output.diagnostics.push(diagnostic);
+        }
+        result
+    }
+
+    /// The method `name` of a prelude operator trait or `Clone` that the
+    /// builtin type `ty` has built in, typed for `ty`.
+    pub(crate) fn builtin_trait_method(
+        &mut self,
+        ty: &Type,
+        name: &str,
+        range: &SourceRange,
+        site: NodeKey,
+    ) -> Option<Candidate> {
+        if operators::takes_operator_traits(ty) {
+            return None;
+        }
+        // `let n = 1; n.addAssign(2);`: the literal takes its default type.
+        let ty = &match self.pending_literal(ty) {
+            Some((variable, float)) if self.is_builtin_trait_method(name) => {
+                self.default_literal_variable(variable, float);
+                self.resolve_type(ty)
+            }
+            _ => ty.clone(),
+        };
+        let bounds: Vec<Bound> = BUILTIN_TRAITS
+            .iter()
+            .filter_map(|trait_name| {
+                let trait_key = prelude_trait(trait_name);
+                let (arguments, associated) = self.builtin_implementation(ty, &trait_key)?;
+                Some(Bound {
+                    trait_key,
+                    arguments,
+                    associated,
+                })
+            })
+            .collect();
+        let mut candidates = self.methods_of_bounds(ty.clone(), bounds, name, range, None, site);
+        // The builtin type implements the trait: an impl, not a bound.
+        (candidates.len() == 1).then(|| Candidate {
+            via: MethodVia::Impl,
+            ..candidates.remove(0)
+        })
+    }
+
+    /// Whether one of `BUILTIN_TRAITS` declares a method `name`.
+    fn is_builtin_trait_method(&self, name: &str) -> bool {
+        BUILTIN_TRAITS.iter().any(|trait_name| {
+            self.declarations
+                .trait_definitions
+                .get(&prelude_trait(trait_name))
+                .is_some_and(|(_, declaration)| {
+                    declaration.methods.iter().any(|method| method.name == name)
+                })
+        })
+    }
+}
+
+/// Whether every value of the number type `source` is exactly a value of
+/// `target`. `isize` and `usize` are at least 16 bits and at most 64.
+fn widens(source: &Type, target: &Type) -> bool {
+    if source == target {
+        return true;
+    }
+    match (source, target) {
+        (
+            Type::Integer {
+                signed: from_signed,
+                bits: from_bits,
+            },
+            Type::Integer { signed, bits },
+        ) => {
+            (from_signed == signed && from_bits <= bits)
+                || (!from_signed && *signed && from_bits < bits)
+        }
+        (
+            Type::Integer {
+                signed: false,
+                bits,
+            },
+            Type::Usize,
+        ) => *bits <= 16,
+        (Type::Integer { signed, bits }, Type::Isize) => *bits <= if *signed { 16 } else { 8 },
+        (Type::Usize, Type::Integer { signed, bits }) => *bits >= 64 && (!signed || *bits > 64),
+        (Type::Isize, Type::Integer { signed: true, bits }) => *bits >= 64,
+        (Type::Integer { bits, .. }, Type::Float { bits: 32 }) => *bits <= 16,
+        (Type::Integer { bits, .. }, Type::Float { bits: 64 }) => *bits <= 32,
+        (Type::Float { bits: 32 }, Type::Float { bits: 64 }) => true,
+        _ => false,
+    }
+}
+
+fn is_integer(ty: &Type) -> bool {
+    matches!(ty, Type::Integer { .. } | Type::Isize | Type::Usize)
+}
+
+/// Replaces the method name at the end of `callee`.
+fn rename_method(callee: &SourceRange, old: &str, new: &str) -> Repair {
+    Repair {
+        label: format!("convert with `{new}`, which may lose precision or wrap"),
+        certainty: RepairCertainty::Suggested,
+        edits: vec![TextEdit {
+            range: SourceRange {
+                start_byte: callee.end_byte - old.len() as u32,
+                ..callee.clone()
+            },
+            replacement: new.to_owned(),
+        }],
+    }
+}
+
+/// Whether a number literal expression has a literal with a type suffix
+/// (`7u8`, `0.1f32`).
+fn has_suffixed_literal(expression: &Expression) -> bool {
+    match &expression.kind {
+        ExpressionKind::Literal(Literal::Integer(text)) => text.contains(['i', 'u']),
+        ExpressionKind::Literal(Literal::Float(text)) => {
+            text.ends_with("f32") || text.ends_with("f64")
+        }
+        ExpressionKind::Unary { operand, .. } => has_suffixed_literal(operand),
+        ExpressionKind::Binary { left, right, .. } => {
+            has_suffixed_literal(left) || has_suffixed_literal(right)
+        }
+        _ => false,
+    }
+}

@@ -1,0 +1,88 @@
+name: Release
+
+# Run by hand from the Actions tab: give the version (such as `0.1.0`) and the
+# branch to build. It builds the `struck` binary for Linux, Windows and macOS
+# and makes a draft release `v<version>` with the archives. Review the draft
+# on the Releases page and publish it; publishing creates the tag.
+# The binary holds the standard library and the C runtime; `struck build` and
+# `struck run` still need `clang` on the machine.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version, without the v (such as 0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.host }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - host: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - host: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+          - host: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+          - host: macos-latest
+            target: x86_64-apple-darwin
+            archive: tar.gz
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build
+        run: cargo build --release --locked --bin struck --target ${{ matrix.target }}
+      - name: Package
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          name="struck-v${VERSION}-${{ matrix.target }}"
+          mkdir "$name"
+          cp README.md LICENSE "$name/"
+          if [ "${{ matrix.archive }}" = zip ]; then
+            cp "target/${{ matrix.target }}/release/struck.exe" "$name/"
+            7z a "$name.zip" "$name" > /dev/null
+          else
+            cp "target/${{ matrix.target }}/release/struck" "$name/"
+            tar czf "$name.tar.gz" "$name"
+          fi
+          echo "ARCHIVE=$name.${{ matrix.archive }}" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARCHIVE }}
+          path: ${{ env.ARCHIVE }}
+
+  release:
+    name: Draft release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: archives
+          merge-multiple: true
+      - name: Create the draft release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ inputs.version }}
+          target_commitish: ${{ github.sha }}
+          name: v${{ inputs.version }}
+          draft: true
+          files: archives/*
+          generate_release_notes: true

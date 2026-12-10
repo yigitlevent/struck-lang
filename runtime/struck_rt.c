@@ -1,0 +1,1142 @@
+/* The Struck native runtime (04 §11.02 Native backend contract).
+ *
+ * It holds the process entry point, the abort report hook and the writers.
+ * The compiler generates `struck_entry`, which runs the program's entry
+ * function, writes its result and returns its exit status, and a routine
+ * per type that writes a value through the writers. The written form is
+ * for the test harness, which renders it as the interpreter does
+ * (src/native). Built with `STRUCK_STANDALONE` (`struck build`), the
+ * writers are silent, `print` writes plain lines and the exit status is
+ * `main`'s value.
+ */
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <execinfo.h>
+#include <inttypes.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+int32_t struck_entry(void);
+
+/* The abort kinds, indexed by the code the compiler passes (src/llvm). */
+static const char *const abort_names[] = {
+    "overflow",
+    "division by zero",
+    "index out of bounds",
+    "panic",
+    "unreachable",
+    "out of memory",
+    "panic",
+};
+
+/* With `STRUCK_BACKTRACE` set (and not `0`), writes the calls that led to
+ * an abort after its report: one line per frame, `  #N 0xADDRESS`, the
+ * address inside the executable of the call, which its debug information
+ * maps to a function and a Struck line (`native::backtrace`). */
+static void write_backtrace(void)
+{
+  const char *wanted = getenv("STRUCK_BACKTRACE");
+  if (wanted == NULL || wanted[0] == '\0' || strcmp(wanted, "0") == 0)
+    return;
+  Dl_info program;
+  if (dladdr((void *)write_backtrace, &program) == 0)
+    return;
+  void *frames[64];
+  int count = backtrace(frames, 64);
+  /* Frame 0 is this function and frame 1 `struck_abort`; frames outside
+   * the executable (the C library's start code) are left out. */
+  int shown = 0;
+  for (int i = 2; i < count; i++)
+  {
+    Dl_info info;
+    if (dladdr(frames[i], &info) == 0 || info.dli_fbase != program.dli_fbase)
+      continue;
+    /* A return address: the call is the byte before it. */
+    uintptr_t at = (uintptr_t)frames[i] - (uintptr_t)info.dli_fbase - 1;
+    fprintf(stderr, "  #%d 0x%" PRIxPTR "\n", shown++, at);
+  }
+}
+
+/* Set by the first thread that aborts (03 §10.01). */
+static int aborting;
+
+/* Reports an abort on stderr, in the interpreter's format, and exits with
+ * status 101. Nothing unwinds and no destructor runs. When two threads
+ * abort at once, the first reports and the second waits for the process
+ * to end. */
+_Noreturn void struck_abort(int32_t kind, const char *at, const char *message,
+                            int64_t message_length, uint64_t index, uint64_t length)
+{
+  if (__atomic_exchange_n(&aborting, 1, __ATOMIC_SEQ_CST))
+    for (;;)
+      pause();
+  fflush(stdout);
+  const char *what = kind >= 0 && kind < 7 ? abort_names[kind] : "abort";
+  fprintf(stderr, "%s at %s", what, at);
+  if (kind == 3)
+  {
+    fputs(": ", stderr);
+    fwrite(message, 1, (size_t)message_length, stderr);
+  }
+  else if (kind == 6)
+  {
+    fprintf(stderr, ": byte %" PRIu64 " is not on a character boundary", index);
+  }
+  else if (kind == 2)
+  {
+    fprintf(stderr, ": index %" PRIu64 ", length %" PRIu64, index, length);
+  }
+  fputc('\n', stderr);
+  write_backtrace();
+  fflush(stderr);
+  _Exit(101);
+}
+
+/* Where the latest indirect call was made, set by a module that uses
+ * `panic` as a value: that panic reports the place that called it. Each
+ * thread has its own. */
+_Thread_local const char *struck_call_site = "?";
+
+_Noreturn void struck_panic_value(const char *message, int64_t message_length)
+{
+  struck_abort(3, struck_call_site, message, message_length, 0, 0);
+}
+
+/* Where the program called the standard library function now running, set
+ * at each such call: an allocation that fails inside one reports it. Each
+ * thread has its own. */
+_Thread_local const char *struck_alloc_site = "?";
+
+/* The allocation budget (`STRUCK_BUDGET`, set only by tests): at most that
+ * many live allocations, as the interpreter counts them. A box is one; a
+ * collection's buffer is one from its first slot until it is freed,
+ * however often it grows; an arena's allocations count until the arena is
+ * destroyed. Past the budget an allocation fails, as when `malloc` does. */
+static int64_t budget = -1;
+/* Shared by all threads, so changed atomically. */
+static uint64_t live;
+
+/* Set while the program works on memory the interpreter doesn't count:
+ * `sortBy`'s scratch keys and indexes. Nothing is counted or refused for
+ * the budget. */
+static _Thread_local int uncounted;
+
+void struck_uncounted(int32_t on) { uncounted = on; }
+
+static int over_budget(void)
+{
+  return !uncounted && budget >= 0 && __atomic_load_n(&live, __ATOMIC_RELAXED) >= (uint64_t)budget;
+}
+
+static void count_one(void)
+{
+  if (!uncounted)
+    __atomic_fetch_add(&live, 1, __ATOMIC_RELAXED);
+}
+
+static void uncount_one(void)
+{
+  if (!uncounted)
+    __atomic_fetch_sub(&live, 1, __ATOMIC_RELAXED);
+}
+
+/* One block `struck_reserve` set aside for the allocation that follows it
+ * (a `try` box): taken by the next `struck_alloc` of its size. */
+static _Thread_local void *reserved;
+static _Thread_local uint64_t reserved_size;
+static _Thread_local int has_reserved;
+
+/* Memory for `size` bytes at `align`, or NULL. Not counted. */
+static void *raw_alloc(uint64_t size, uint64_t align)
+{
+  if (size == 0)
+    return (void *)(uintptr_t)align;
+  return align <= 16 ? malloc(size) : aligned_alloc(align, (size + align - 1) / align * align);
+}
+
+/* The global allocator (02 §06.03). A value of size 0 takes no memory: its
+ * address is its alignment, which is never null and never freed. Running
+ * out of memory is an abort at `at`, as in the interpreter. */
+void *struck_alloc(uint64_t size, uint64_t align, const char *at)
+{
+  if (has_reserved && reserved_size == size)
+  {
+    has_reserved = 0;
+    return reserved;
+  }
+  void *memory = over_budget() ? NULL : raw_alloc(size, align);
+  if (memory == NULL)
+    struck_abort(5, at, NULL, 0, 0, 0);
+  count_one();
+  return memory;
+}
+
+/* A `try` allocation's test: sets aside a block of `size` bytes for the
+ * `struck_alloc` that follows, or says there is no memory (0). */
+int8_t struck_reserve(uint64_t size, uint64_t align)
+{
+  if (over_budget())
+    return 0;
+  void *memory = raw_alloc(size, align);
+  if (memory == NULL)
+    return 0;
+  count_one();
+  reserved = memory;
+  reserved_size = size;
+  has_reserved = 1;
+  return 1;
+}
+
+void struck_free(void *memory, uint64_t size, uint64_t align)
+{
+  (void)align;
+  uncount_one();
+  if (size != 0)
+    free(memory);
+}
+
+/* The character of the UTF-8 text at byte `*index`, moving the index past
+ * it. The text is valid UTF-8 and `*index` on a boundary. */
+uint32_t struck_char_next(const uint8_t *text, int64_t length, uint64_t *index)
+{
+  (void)length;
+  uint64_t at = *index;
+  uint32_t first = text[at];
+  if (first < 0x80)
+  {
+    *index = at + 1;
+    return first;
+  }
+  if (first < 0xE0)
+  {
+    *index = at + 2;
+    return (first & 0x1F) << 6 | (text[at + 1] & 0x3F);
+  }
+  if (first < 0xF0)
+  {
+    *index = at + 3;
+    return (first & 0x0F) << 12 | (text[at + 1] & 0x3F) << 6 | (text[at + 2] & 0x3F);
+  }
+  *index = at + 4;
+  return (first & 0x07) << 18 | (text[at + 1] & 0x3F) << 12 | (text[at + 2] & 0x3F) << 6 |
+         (text[at + 3] & 0x3F);
+}
+
+/* UTF-8 decoding as Rust's `String::from_utf8_lossy` does it, which the
+ * interpreter uses: each maximal invalid prefix of a sequence becomes one
+ * U+FFFD. Writes into `out` when it isn't NULL; gives the length and
+ * whether every byte was valid. */
+static uint64_t utf8_lossy(const uint8_t *bytes, uint64_t length, uint8_t *out, int *valid)
+{
+  uint64_t i = 0, written = 0;
+  *valid = 1;
+#define NEXT (i < length ? bytes[i] : 0)
+  while (i < length)
+  {
+    uint64_t start = i;
+    uint8_t first = bytes[i++];
+    uint64_t bad = 0;
+    if (first < 0x80)
+    {
+    }
+    else if (first >= 0xC2 && first <= 0xDF)
+    {
+      if ((NEXT & 0xC0) != 0x80)
+        bad = 1;
+      else
+        i++;
+    }
+    else if (first >= 0xE0 && first <= 0xEF)
+    {
+      uint8_t second = NEXT;
+      int ok = (first == 0xE0 && second >= 0xA0 && second <= 0xBF) ||
+               (first >= 0xE1 && first <= 0xEC && second >= 0x80 && second <= 0xBF) ||
+               (first == 0xED && second >= 0x80 && second <= 0x9F) ||
+               (first >= 0xEE && second >= 0x80 && second <= 0xBF);
+      if (!ok)
+        bad = 1;
+      else if (i++, (NEXT & 0xC0) != 0x80)
+        bad = 2;
+      else
+        i++;
+    }
+    else if (first >= 0xF0 && first <= 0xF4)
+    {
+      uint8_t second = NEXT;
+      int ok = (first == 0xF0 && second >= 0x90 && second <= 0xBF) ||
+               (first >= 0xF1 && first <= 0xF3 && second >= 0x80 && second <= 0xBF) ||
+               (first == 0xF4 && second >= 0x80 && second <= 0x8F);
+      if (!ok)
+        bad = 1;
+      else if (i++, (NEXT & 0xC0) != 0x80)
+        bad = 2;
+      else if (i++, (NEXT & 0xC0) != 0x80)
+        bad = 3;
+      else
+        i++;
+    }
+    else
+      bad = 1;
+    if (bad != 0)
+    {
+      *valid = 0;
+      i = start + bad;
+      if (out != NULL)
+      {
+        out[written] = 0xEF;
+        out[written + 1] = 0xBF;
+        out[written + 2] = 0xBD;
+      }
+      written += 3;
+      continue;
+    }
+    if (out != NULL)
+      memcpy(out + written, bytes + start, i - start);
+    written += i - start;
+  }
+#undef NEXT
+  return written;
+}
+
+int8_t struck_utf8_valid(const uint8_t *bytes, uint64_t length)
+{
+  int valid;
+  utf8_lossy(bytes, length, NULL, &valid);
+  return (int8_t)valid;
+}
+
+uint64_t struck_utf8_lossy_len(const uint8_t *bytes, int64_t length)
+{
+  int valid;
+  return utf8_lossy(bytes, (uint64_t)length, NULL, &valid);
+}
+
+void struck_utf8_lossy_write(const uint8_t *bytes, int64_t length, uint8_t *out)
+{
+  int valid;
+  utf8_lossy(bytes, (uint64_t)length, out, &valid);
+}
+
+/* A float's text (02 §07.06): the shortest digits that read back as the
+ * same value of its type (`bits` is 32 or 64), tried from 1 digit up,
+ * written plain for a decimal exponent from -5 to 16 and as
+ * `d.ddde<exponent>` outside. At most 24 bytes; gives the length. */
+uint64_t struck_float_text(uint8_t *out, double x, uint8_t bits)
+{
+  char *text = (char *)out;
+  uint64_t n = 0;
+  if (isnan(x)) {
+    memcpy(text, "nan", 3);
+    return 3;
+  }
+  if (signbit(x)) {
+    text[n++] = '-';
+    x = -x;
+  }
+  if (isinf(x)) {
+    memcpy(text + n, "inf", 3);
+    return n + 3;
+  }
+  char scientific[40];
+  for (int precision = 0; precision < 17; precision++) {
+    snprintf(scientific, sizeof scientific, "%.*e", precision, x);
+    int same = bits == 32 ? strtof(scientific, NULL) == (float)x
+                          : strtod(scientific, NULL) == x;
+    if (same)
+      break;
+  }
+  char digits[24];
+  int count = 0;
+  const char *c = scientific;
+  for (; *c != 'e'; c++)
+    if (*c >= '0' && *c <= '9')
+      digits[count++] = *c;
+  int exponent = atoi(c + 1);
+  while (count > 1 && digits[count - 1] == '0')
+    count--;
+  if (exponent < -5 || exponent >= 17) {
+    text[n++] = digits[0];
+    text[n++] = '.';
+    if (count == 1)
+      text[n++] = '0';
+    for (int i = 1; i < count; i++)
+      text[n++] = digits[i];
+    n += (uint64_t)snprintf(text + n, 8, "e%d", exponent);
+    return n;
+  }
+  if (exponent < 0) {
+    text[n++] = '0';
+    text[n++] = '.';
+    for (int i = 0; i < -exponent - 1; i++)
+      text[n++] = '0';
+    for (int i = 0; i < count; i++)
+      text[n++] = digits[i];
+    return n;
+  }
+  int whole = exponent + 1;
+  for (int i = 0; i < whole; i++)
+    text[n++] = i < count ? digits[i] : '0';
+  text[n++] = '.';
+  if (count <= whole)
+    text[n++] = '0';
+  for (int i = whole; i < count; i++)
+    text[n++] = digits[i];
+  return n;
+}
+
+/* A standard collection's buffer (`resize` in the IR): from `old` slots
+ * of `size` bytes to `new`, keeping the first of them. From 0 slots it
+ * allocates, to 0 it frees; an empty buffer's address is `align`. A size
+ * past the address space is out of memory, as a failed allocation is.
+ * NULL when it fails; the buffer is then unchanged. */
+static void *resize(void *memory, uint64_t old, uint64_t new, uint64_t size, uint64_t align)
+{
+  uint64_t old_bytes = old * size, new_bytes;
+  if (__builtin_mul_overflow(new, size, &new_bytes))
+    return NULL;
+  if (new == 0)
+  {
+    if (old != 0)
+      struck_free(memory, old_bytes, align);
+    return (void *)(uintptr_t)align;
+  }
+  if (old == 0)
+  {
+    void *fresh = over_budget() ? NULL : raw_alloc(new_bytes, align);
+    if (fresh != NULL)
+      count_one();
+    return fresh;
+  }
+  if (new_bytes == 0 || old_bytes == 0)
+    return new_bytes == 0 ? (void *)(uintptr_t)align : raw_alloc(new_bytes, align);
+  if (align <= 16)
+    return realloc(memory, new_bytes);
+  void *moved = raw_alloc(new_bytes, align);
+  if (moved == NULL)
+    return NULL;
+  memcpy(moved, memory, old_bytes < new_bytes ? old_bytes : new_bytes);
+  free(memory);
+  return moved;
+}
+
+void *struck_resize(void *memory, uint64_t old, uint64_t new, uint64_t size, uint64_t align, const char *at)
+{
+  void *moved = resize(memory, old, new, size, align);
+  if (moved == NULL)
+    struck_abort(5, at, NULL, 0, 0, 0);
+  return moved;
+}
+
+/* `resize` for a `try` form: writes the buffer and gives 1, or leaves it
+ * unchanged and gives 0. */
+int8_t struck_try_resize(void **buffer, uint64_t old, uint64_t new, uint64_t size, uint64_t align)
+{
+  void *moved = resize(*buffer, old, new, size, align);
+  if (moved == NULL)
+    return 0;
+  *buffer = moved;
+  return 1;
+}
+
+/* An arena (02 §06.03): a growable bump allocator. Its memory is a list of
+ * chunks, each starting with a pointer to the one before; values in it are
+ * never freed one by one, and destroying it frees every chunk. Its layout
+ * is the prelude's `Arena` record, field by field. */
+typedef struct
+{
+  char *chunk;    /* the newest chunk, or the alignment of nothing */
+  uint64_t used;  /* bytes of it in use, its header included */
+  uint64_t size;  /* its size */
+  uint64_t count; /* allocations made in it, counted until it is gone */
+} struck_arena;
+
+#define ARENA_CHUNK 4096
+
+/* Room for `size` bytes at `align` in the newest chunk: its offset, after
+ * adding a chunk when needed; -1 when there is no memory. */
+static int64_t arena_room(struck_arena *arena, uint64_t size, uint64_t align)
+{
+  uint64_t header = sizeof(char *);
+  if (arena->size != 0)
+  {
+    uint64_t at = (arena->used + align - 1) / align * align;
+    if (at + size <= arena->size)
+      return (int64_t)at;
+  }
+  uint64_t want = header + align + size;
+  uint64_t chunk_size = want > ARENA_CHUNK ? want : ARENA_CHUNK;
+  if (arena->size != 0 && arena->size * 2 > chunk_size)
+    chunk_size = arena->size * 2;
+  char *chunk = malloc(chunk_size);
+  if (chunk == NULL)
+    return -1;
+  *(char **)chunk = arena->size != 0 ? arena->chunk : NULL;
+  arena->chunk = chunk;
+  arena->size = chunk_size;
+  arena->used = header;
+  uint64_t start = (uintptr_t)chunk + header;
+  uint64_t aligned = (start + align - 1) / align * align;
+  return (int64_t)(aligned - (uintptr_t)chunk);
+}
+
+/* A value in the arena, counted against the budget until the arena is
+ * destroyed; NULL when there is no memory. */
+static void *arena_alloc(struck_arena *arena, uint64_t size, uint64_t align)
+{
+  if (over_budget())
+    return NULL;
+  int64_t at = arena_room(arena, size, align);
+  if (at < 0)
+    return NULL;
+  arena->used = (uint64_t)at + size;
+  arena->count++;
+  count_one();
+  return arena->chunk + at;
+}
+
+void *struck_arena_alloc(struck_arena *arena, uint64_t size, uint64_t align, const char *at)
+{
+  void *memory = arena_alloc(arena, size, align);
+  if (memory == NULL)
+    struck_abort(5, at, NULL, 0, 0, 0);
+  return memory;
+}
+
+/* `struck_reserve` in an arena: room for the allocation that follows. */
+int8_t struck_arena_reserve(struck_arena *arena, uint64_t size, uint64_t align)
+{
+  if (over_budget())
+    return 0;
+  int64_t at = arena_room(arena, size, align);
+  if (at < 0)
+    return 0;
+  return 1;
+}
+
+/* A collection's buffer in an arena: growing copies it to new memory there
+ * and leaves the old; it is counted once, from its first slot. */
+static void *arena_resize(struck_arena *arena, void *memory, uint64_t old, uint64_t new, uint64_t size, uint64_t align)
+{
+  uint64_t new_bytes;
+  if (__builtin_mul_overflow(new, size, &new_bytes))
+    return NULL;
+  if (new == 0)
+    return (void *)(uintptr_t)align;
+  if (old == 0)
+    return arena_alloc(arena, new_bytes, align);
+  int64_t at = arena_room(arena, new_bytes, align);
+  if (at < 0)
+    return NULL;
+  arena->used = (uint64_t)at + new_bytes;
+  char *moved = arena->chunk + at;
+  uint64_t old_bytes = old * size;
+  memcpy(moved, memory, old_bytes < new_bytes ? old_bytes : new_bytes);
+  return moved;
+}
+
+void *struck_arena_resize(struck_arena *arena, void *memory, uint64_t old, uint64_t new, uint64_t size, uint64_t align, const char *at)
+{
+  void *moved = arena_resize(arena, memory, old, new, size, align);
+  if (moved == NULL)
+    struck_abort(5, at, NULL, 0, 0, 0);
+  return moved;
+}
+
+int8_t struck_arena_try_resize(struck_arena *arena, void **buffer, uint64_t old, uint64_t new, uint64_t size, uint64_t align)
+{
+  void *moved = arena_resize(arena, *buffer, old, new, size, align);
+  if (moved == NULL)
+    return 0;
+  *buffer = moved;
+  return 1;
+}
+
+/* Destroying an arena frees its chunks, newest first. */
+void struck_arena_free(struck_arena *arena)
+{
+  char *chunk = arena->size != 0 ? arena->chunk : NULL;
+  while (chunk != NULL)
+  {
+    char *before = *(char **)chunk;
+    free(chunk);
+    chunk = before;
+  }
+  __atomic_fetch_sub(&live, arena->count, __ATOMIC_RELAXED);
+}
+
+/* A table (02 §07.01, 04 §11.02) is one allocation holding a column per
+ * field of its row type, each `capacity` slots long: column j starts where
+ * column j - 1 ends, rounded up to its alignment. `layout` holds each
+ * column's size, then its alignment. Like a collection's buffer, it counts
+ * once against the budget from its first row of capacity until it is
+ * freed. */
+static uint64_t align_up(uint64_t value, uint64_t align) { return (value + align - 1) / align * align; }
+
+/* Column `column`'s offset, or the bytes of every column for `n`; 0 with
+ * `*overflow` set when it doesn't fit the address space. */
+static uint64_t column_at(const uint64_t *layout, uint64_t column, uint64_t capacity, int *overflow)
+{
+  uint64_t offset = 0, bytes;
+  for (uint64_t k = 0; k < column; k++)
+  {
+    offset = align_up(offset, layout[2 * k + 1]);
+    if (__builtin_mul_overflow(capacity, layout[2 * k], &bytes) || __builtin_add_overflow(offset, bytes, &offset))
+    {
+      *overflow = 1;
+      return 0;
+    }
+  }
+  return offset;
+}
+
+static int table_resize(void **columns, struck_arena *arena, uint64_t count, uint64_t old, uint64_t new, const uint64_t *layout, uint64_t n)
+{
+  uint64_t align = 1;
+  for (uint64_t k = 0; k < n; k++)
+    if (layout[2 * k + 1] > align)
+      align = layout[2 * k + 1];
+  int overflow = 0;
+  uint64_t old_bytes = column_at(layout, n, old, &overflow);
+  uint64_t new_bytes = column_at(layout, n, new, &overflow);
+  if (overflow)
+    return 0;
+  void *fresh;
+  if (new == 0)
+    fresh = (void *)(uintptr_t)align;
+  else if (arena != NULL)
+  {
+    if (old == 0)
+      fresh = arena_alloc(arena, new_bytes, align);
+    else
+    {
+      int64_t at = arena_room(arena, new_bytes, align);
+      fresh = at < 0 ? NULL : arena->chunk + at;
+      if (fresh != NULL)
+        arena->used = (uint64_t)at + new_bytes;
+    }
+  }
+  else if (old == 0)
+  {
+    fresh = over_budget() ? NULL : raw_alloc(new_bytes, align);
+    if (fresh != NULL)
+      count_one();
+  }
+  else
+    fresh = raw_alloc(new_bytes, align);
+  if (fresh == NULL)
+    return 0;
+  if (new != 0 && count != 0)
+    for (uint64_t k = 0; k < n; k++)
+      memcpy((char *)fresh + column_at(layout, k, new, &overflow), (char *)*columns + column_at(layout, k, old, &overflow), count * layout[2 * k]);
+  if (arena == NULL && old != 0)
+  {
+    if (old_bytes != 0)
+      free(*columns);
+    if (new == 0)
+      uncount_one();
+  }
+  *columns = fresh;
+  return 1;
+}
+
+void struck_table_resize(void **columns, struck_arena *arena, uint64_t count, uint64_t old, uint64_t new, const uint64_t *layout, uint64_t n, const char *at)
+{
+  if (!table_resize(columns, arena, count, old, new, layout, n))
+    struck_abort(5, at, NULL, 0, 0, 0);
+}
+
+int8_t struck_table_try_resize(void **columns, struck_arena *arena, uint64_t count, uint64_t old, uint64_t new, const uint64_t *layout, uint64_t n)
+{
+  return (int8_t)table_resize(columns, arena, count, old, new, layout, n);
+}
+
+/* A `@handles` table's handles (02 §07.02), as the interpreter keeps them:
+ * each slot has a generation, starting at 1, and its row while in use; a
+ * freed slot goes on a stack and is reused last freed first, unless its
+ * generation would overflow, which retires it. `rows` gives each row's
+ * slot. Its memory is the runtime's and isn't counted against the budget.
+ * Its layout is the prelude's `RawHandles` as lowering lays it out. */
+#define NO_SLOT UINT32_MAX
+typedef struct
+{
+  uint32_t generation;
+  uint32_t row;  /* NO_SLOT when the slot isn't in use */
+  uint32_t next; /* the next free slot + 1, while on the free stack */
+} handle_slot;
+
+typedef struct
+{
+  uint32_t *rows;
+  handle_slot *slots;
+  uint32_t used; /* slots made */
+  uint32_t free; /* the top free slot + 1, 0 for none */
+} struck_handles;
+
+typedef struct
+{
+  uint32_t slot;
+  uint32_t generation;
+} struck_handle;
+
+/* Room for `want` entries of `size` bytes in a list that holds `have`,
+ * grown to a power of two. */
+static void *grown(void *list, uint64_t have, uint64_t want, uint64_t size)
+{
+  uint64_t room = 4;
+  while (room < have)
+    room *= 2;
+  if (have != 0 && want <= room)
+    return list;
+  while (room < want)
+    room *= 2;
+  void *moved = realloc(list, room * size);
+  if (moved == NULL)
+    struck_abort(5, NULL, NULL, 0, 0, 0);
+  return moved;
+}
+
+static void handle_end(struck_handles *h, uint32_t slot)
+{
+  handle_slot *entry = &h->slots[slot];
+  entry->row = NO_SLOT;
+  if (entry->generation != UINT32_MAX)
+  {
+    entry->generation++;
+    entry->next = h->free;
+    h->free = slot + 1;
+  }
+}
+
+static void handle_repoint(struck_handles *h, uint64_t from, uint64_t count)
+{
+  for (uint64_t row = from; row < count; row++)
+    if (h->rows[row] != NO_SLOT)
+      h->slots[h->rows[row]].row = (uint32_t)row;
+}
+
+void struck_handles_push(struck_handles *h, uint64_t at)
+{
+  h->rows = grown(h->rows, at, at + 1, sizeof(uint32_t));
+  h->rows[at] = NO_SLOT;
+}
+
+/* Returns the handle packed as slot | generation << 32. */
+uint64_t struck_handles_issue(struck_handles *h, uint64_t at)
+{
+  uint32_t slot;
+  if (h->free != 0)
+  {
+    slot = h->free - 1;
+    h->free = h->slots[slot].next;
+  }
+  else
+  {
+    h->slots = grown(h->slots, h->used, (uint64_t)h->used + 1, sizeof(handle_slot));
+    slot = h->used++;
+    h->slots[slot].generation = 1;
+  }
+  h->slots[slot].row = (uint32_t)at;
+  h->rows = grown(h->rows, at, at + 1, sizeof(uint32_t));
+  h->rows[at] = slot;
+  return (uint64_t)slot | (uint64_t)h->slots[slot].generation << 32;
+}
+
+uint64_t struck_handles_find(const struck_handles *h, uint32_t slot, uint32_t generation)
+{
+  if (slot >= h->used || h->slots[slot].generation != generation || h->slots[slot].row == NO_SLOT)
+    return UINT64_MAX;
+  return h->slots[slot].row;
+}
+
+void struck_handles_insert_at(struck_handles *h, uint64_t at, uint64_t count)
+{
+  h->rows = grown(h->rows, count, count + 1, sizeof(uint32_t));
+  memmove(&h->rows[at + 1], &h->rows[at], (count - at) * sizeof(uint32_t));
+  h->rows[at] = NO_SLOT;
+  handle_repoint(h, at, count + 1);
+}
+
+void struck_handles_remove_at(struck_handles *h, uint64_t at, uint64_t count)
+{
+  if (h->rows[at] != NO_SLOT)
+    handle_end(h, h->rows[at]);
+  memmove(&h->rows[at], &h->rows[at + 1], (count - at - 1) * sizeof(uint32_t));
+  handle_repoint(h, at, count - 1);
+}
+
+void struck_handles_swap_remove_at(struck_handles *h, uint64_t at, uint64_t count)
+{
+  if (h->rows[at] != NO_SLOT)
+    handle_end(h, h->rows[at]);
+  h->rows[at] = h->rows[count - 1];
+  if (at < count - 1 && h->rows[at] != NO_SLOT)
+    h->slots[h->rows[at]].row = (uint32_t)at;
+}
+
+void struck_handles_clear(struck_handles *h, uint64_t count)
+{
+  for (uint64_t row = 0; row < count; row++)
+    if (h->rows[row] != NO_SLOT)
+      handle_end(h, h->rows[row]);
+}
+
+/* `sortBy`: row `i` is now the one that was at `order[i]`. */
+void struck_handles_permute(struck_handles *h, const uint64_t *order, uint64_t count)
+{
+  if (count == 0)
+    return;
+  uint32_t *rows = malloc(count * sizeof(uint32_t));
+  if (rows == NULL)
+    struck_abort(5, NULL, NULL, 0, 0, 0);
+  for (uint64_t row = 0; row < count; row++)
+    rows[row] = h->rows[order[row]];
+  memcpy(h->rows, rows, count * sizeof(uint32_t));
+  free(rows);
+  handle_repoint(h, 0, count);
+}
+
+void struck_handles_free(struck_handles *h)
+{
+  free(h->rows);
+  free(h->slots);
+}
+
+/* The writers. The program's output for the harness is a stream of
+ * entries: 0x02, a kind byte ('R' a result, 'D' a value being destroyed,
+ * 'P' a printed message),
+ * the value's text, then 0x03. Text the Rust side must render the way the
+ * interpreter does is escaped with 0x01 and a letter: 'd' and 16 hex
+ * digits (an f64's bits), 'f' and 8 (an f32's), 'c', a decimal code point
+ * and ';' (a char), 's', a decimal length, ':' and the bytes (a str), and
+ * 'b' as 's' for text shown as written, unquoted. */
+#ifdef STRUCK_STANDALONE
+/* A standalone program (`struck build`) writes no harness entries: only
+ * `print` reaches standard output. */
+#define HARNESS_ONLY return
+#else
+#define HARNESS_ONLY (void)0
+#endif
+
+void struck_w_begin(int32_t kind)
+{
+  HARNESS_ONLY;
+  putchar(2);
+  putchar(kind);
+}
+
+void struck_w_end(void)
+{
+  HARNESS_ONLY;
+  putchar(3);
+}
+
+void struck_w_bytes(const char *text, int64_t length)
+{
+  HARNESS_ONLY;
+  fwrite(text, 1, (size_t)length, stdout);
+}
+
+void struck_w_int(__int128 value, int32_t is_signed)
+{
+  HARNESS_ONLY;
+  char digits[48];
+  int at = (int)sizeof digits - 1;
+  digits[at] = '\0';
+  unsigned __int128 magnitude = (unsigned __int128)value;
+  int negative = is_signed && value < 0;
+  if (negative)
+  {
+    magnitude = (unsigned __int128)0 - magnitude;
+  }
+  do
+  {
+    digits[--at] = (char)('0' + (int)(magnitude % 10));
+    magnitude /= 10;
+  } while (magnitude != 0);
+  if (negative)
+  {
+    digits[--at] = '-';
+  }
+  fputs(digits + at, stdout);
+}
+
+void struck_w_f64(double value)
+{
+  HARNESS_ONLY;
+  uint64_t bits;
+  memcpy(&bits, &value, sizeof bits);
+  printf("\001d%016" PRIx64, bits);
+}
+
+void struck_w_f32(float value)
+{
+  HARNESS_ONLY;
+  uint32_t bits;
+  memcpy(&bits, &value, sizeof bits);
+  printf("\001f%08" PRIx32, bits);
+}
+
+void struck_w_bool(int32_t value)
+{
+  HARNESS_ONLY;
+  fputs(value ? "true" : "false", stdout);
+}
+
+void struck_w_char(uint32_t value)
+{
+  HARNESS_ONLY;
+  printf("\001c%" PRIu32 ";", value);
+}
+
+void struck_w_str(const char *text, int64_t length)
+{
+  HARNESS_ONLY;
+  printf("\001s%" PRId64 ":", length);
+  fwrite(text, 1, (size_t)length, stdout);
+}
+
+/* `print(message)`: one 'P' entry holding the bytes as written; in a
+ * standalone program, the message and a newline. */
+void struck_print(const char *text, int64_t length)
+{
+#ifdef STRUCK_STANDALONE
+  fwrite(text, 1, (size_t)length, stdout);
+  putchar('\n');
+  return;
+#endif
+  printf("\002P\001b%" PRId64 ":", length);
+  fwrite(text, 1, (size_t)length, stdout);
+  putchar(3);
+}
+
+/* Threads (03 §10.01). A thread's block starts with this header; the rest
+ * holds its result, which the thread stores before it ends. */
+typedef struct
+{
+  uint64_t handle;
+  uint64_t entry;
+  uint64_t job;
+} struck_thread;
+
+static void *thread_main(void *argument)
+{
+  struck_thread *thread = argument;
+  void (*entry)(void *) = (void (*)(void *))(uintptr_t)thread->entry;
+  entry((void *)(uintptr_t)thread->job);
+  return NULL;
+}
+
+/* Starts a thread that runs `entry(job)`. A system that can't start one
+ * is out of memory. */
+void struck_thread_start(struck_thread *thread, void (*entry)(void *), void *job)
+{
+  thread->entry = (uint64_t)(uintptr_t)entry;
+  thread->job = (uint64_t)(uintptr_t)job;
+  pthread_t id;
+  if (pthread_create(&id, NULL, thread_main, thread) != 0)
+    struck_abort(5, struck_alloc_site, NULL, 0, 0, 0);
+  thread->handle = (uint64_t)(uintptr_t)id;
+}
+
+/* Waits for the thread to end. */
+void struck_thread_join(struck_thread *thread)
+{
+  pthread_join((pthread_t)(uintptr_t)thread->handle, NULL);
+}
+
+/* The two calls a lock is written over (02 §06.04): `struck_wait` sleeps
+   while the word at `address` is `expected` and may return early, and
+   `struck_wake` wakes up to `count` threads sleeping on it. */
+#if defined(__linux__)
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <limits.h>
+
+void struck_wait(uint32_t *address, uint32_t expected)
+{
+  syscall(SYS_futex, address, FUTEX_WAIT_PRIVATE, expected, NULL, NULL, 0);
+}
+
+void struck_wake(uint32_t *address, uint32_t count)
+{
+  int n = count > INT_MAX ? INT_MAX : (int)count;
+  syscall(SYS_futex, address, FUTEX_WAKE_PRIVATE, n, NULL, NULL, 0);
+}
+#elif defined(__APPLE__)
+extern int __ulock_wait(uint32_t operation, void *address, uint64_t value, uint32_t timeout);
+extern int __ulock_wake(uint32_t operation, void *address, uint64_t value);
+#define STRUCK_ULOCK_COMPARE_AND_WAIT 1
+#define STRUCK_ULF_WAKE_ALL 0x00000100
+
+void struck_wait(uint32_t *address, uint32_t expected)
+{
+  __ulock_wait(STRUCK_ULOCK_COMPARE_AND_WAIT, address, expected, 0);
+}
+
+void struck_wake(uint32_t *address, uint32_t count)
+{
+  uint32_t operation = STRUCK_ULOCK_COMPARE_AND_WAIT;
+  if (count > 1)
+    operation |= STRUCK_ULF_WAKE_ALL;
+  __ulock_wake(operation, address, 0);
+}
+#else
+#include <sched.h>
+
+/* Without a wait on an address, waiting is yielding: the caller checks
+   the word again. */
+void struck_wait(uint32_t *address, uint32_t expected)
+{
+  (void)address;
+  (void)expected;
+  sched_yield();
+}
+
+void struck_wake(uint32_t *address, uint32_t count)
+{
+  (void)address;
+  (void)count;
+}
+#endif
+
+/* `parallel for` (03 §10.02). One set of workers, started by the first
+   loop of a run and sized by the core count (`STRUCK_WORKERS` sets it for
+   tests). A loop splits `0..n` into one contiguous range for each worker
+   and for the caller, which runs one too, and returns when all are done.
+   A loop inside a loop's body, or one that starts while another runs,
+   runs its whole range on its own thread. */
+typedef void (*struck_parallel_body)(void *, size_t, size_t);
+
+static pthread_mutex_t parallel_busy = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t parallel_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t parallel_start = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t parallel_done = PTHREAD_COND_INITIALIZER;
+static size_t parallel_workers;
+static int parallel_ready;
+static uint64_t parallel_generation;
+static struck_parallel_body parallel_job_body;
+static void *parallel_job_env;
+static size_t parallel_job_n;
+static size_t parallel_job_parts;
+static size_t parallel_next_part;
+static size_t parallel_remaining;
+static _Thread_local int in_parallel;
+
+/* Runs the parts of the current loop no one has taken; the caller holds
+   `parallel_lock` and gets it back. */
+static void parallel_take_parts(void)
+{
+  while (parallel_next_part < parallel_job_parts)
+  {
+    size_t part = parallel_next_part++;
+    struck_parallel_body body = parallel_job_body;
+    void *env = parallel_job_env;
+    size_t n = parallel_job_n, parts = parallel_job_parts;
+    pthread_mutex_unlock(&parallel_lock);
+    /* Part `p` starts at `n / parts * p` plus one for each earlier part
+       that takes one of the `n % parts` left over. */
+    body(env, n / parts * part + (part < n % parts ? part : n % parts),
+         n / parts * (part + 1) + (part + 1 < n % parts ? part + 1 : n % parts));
+    pthread_mutex_lock(&parallel_lock);
+    if (--parallel_remaining == 0)
+      pthread_cond_broadcast(&parallel_done);
+  }
+}
+
+static void *parallel_worker(void *argument)
+{
+  (void)argument;
+  in_parallel = 1;
+  uint64_t seen = 0;
+  pthread_mutex_lock(&parallel_lock);
+  for (;;)
+  {
+    while (parallel_generation == seen)
+      pthread_cond_wait(&parallel_start, &parallel_lock);
+    seen = parallel_generation;
+    parallel_take_parts();
+  }
+  return NULL;
+}
+
+/* Starts the workers once; 0 when there are none to start. */
+static size_t parallel_pool(void)
+{
+  if (parallel_ready)
+    return parallel_workers;
+  parallel_ready = 1;
+  long cores = sysconf(_SC_NPROCESSORS_ONLN);
+  const char *set = getenv("STRUCK_WORKERS");
+  if (set != NULL)
+    cores = strtol(set, NULL, 10);
+  size_t wanted = cores > 1 ? (size_t)cores - 1 : 0;
+  for (size_t i = 0; i < wanted; i++)
+  {
+    pthread_t id;
+    if (pthread_create(&id, NULL, parallel_worker, NULL) != 0)
+      break;
+    pthread_detach(id);
+    parallel_workers++;
+  }
+  return parallel_workers;
+}
+
+void struck_parallel_for(struck_parallel_body body, void *env, size_t n)
+{
+  if (n == 0)
+    return;
+  if (n == 1 || in_parallel || pthread_mutex_trylock(&parallel_busy) != 0)
+  {
+    body(env, 0, n);
+    return;
+  }
+  size_t workers = parallel_pool();
+  if (workers == 0)
+  {
+    pthread_mutex_unlock(&parallel_busy);
+    body(env, 0, n);
+    return;
+  }
+  size_t parts = workers + 1 < n ? workers + 1 : n;
+  in_parallel = 1;
+  pthread_mutex_lock(&parallel_lock);
+  parallel_job_body = body;
+  parallel_job_env = env;
+  parallel_job_n = n;
+  parallel_job_parts = parts;
+  parallel_next_part = 0;
+  parallel_remaining = parts;
+  parallel_generation++;
+  pthread_cond_broadcast(&parallel_start);
+  parallel_take_parts();
+  while (parallel_remaining != 0)
+    pthread_cond_wait(&parallel_done, &parallel_lock);
+  pthread_mutex_unlock(&parallel_lock);
+  in_parallel = 0;
+  pthread_mutex_unlock(&parallel_busy);
+}
+
+/* An object file for a C program (`struck build --emit obj`) is built with
+   `STRUCK_NO_MAIN`: the C program has its own `main`. */
+#ifndef STRUCK_NO_MAIN
+int main(void)
+{
+  const char *limit = getenv("STRUCK_BUDGET");
+  if (limit != NULL)
+    budget = strtoll(limit, NULL, 10);
+  int32_t status = struck_entry();
+  fflush(stdout);
+#ifdef STRUCK_STANDALONE
+  /* `main`'s value, when it is an integer, is the exit status. */
+  return status;
+#else
+  (void)status;
+  return 0;
+#endif
+}
+#endif

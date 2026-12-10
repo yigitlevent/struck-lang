@@ -1,0 +1,652 @@
+//! Collections in lowering: `v[i]` with its
+//! bounds check, `&v[a..b]` views, `&Vec`/`&Array`/`&String` passed as
+//! `&Slice`/`&str`, and `for` loops over a collection's elements, each in
+//! the interpreter's order (02 §07.03–§07.04).
+
+use super::{FnLowerer, Lowered, Value};
+use crate::ast::{Block, Expression, ExpressionKind, NodeId};
+use crate::ir::{
+    AbortKind, BinOp, CmpOp, Collection, Constant, IntKind, IrType, Operand, Place, Projection,
+    Rvalue, SliceKind, TerminatorKind,
+};
+use crate::project::IndexCheck;
+use crate::source::Span;
+
+/// Where a collection's elements are, and how many there are.
+struct Extent {
+    /// The place an element index (`[_i]`) follows.
+    items: Place,
+    length: Operand,
+    element: IrType,
+    /// Its elements are UTF-8 bytes (`String`, `str`).
+    text: bool,
+}
+
+const USIZE: IrType = IrType::Int(IntKind::Usize);
+
+impl<'a> FnLowerer<'_, 'a> {
+    /// The collection a named type is (`Vec`, `String`), if any.
+    pub(super) fn collection_kind(&self, ty: &IrType) -> Option<Collection> {
+        match ty {
+            IrType::Named(index) => self
+                .cx
+                .module
+                .types
+                .get(*index as usize)
+                .and_then(|def| def.collection),
+            _ => None,
+        }
+    }
+
+    /// The elements of the collection at `place` (references and boxes
+    /// already followed), read now.
+    fn extent(&mut self, place: Place, ty: &IrType, span: Span) -> Lowered<Extent> {
+        let loc = self.loc(span);
+        let field = |index| {
+            let mut field = place.clone();
+            field.projections.push(Projection::Field(index));
+            field
+        };
+        Ok(match ty {
+            IrType::Named(_) => {
+                let Some(kind) = self.collection_kind(ty) else {
+                    return Err(self.error(span, "an index into a value that isn't a collection"));
+                };
+                let element = match self.cx.field_at(ty, None, 0) {
+                    Some(IrType::Buffer(element) | IrType::ArenaBuffer(element)) => *element,
+                    _ => return Err(self.error(span, "a collection with no buffer")),
+                };
+                Extent {
+                    items: field(0),
+                    length: Operand::Copy(field(1)),
+                    element,
+                    text: kind == Collection::Text,
+                }
+            }
+            IrType::Array(element, count) => Extent {
+                items: place.clone(),
+                length: Operand::Const(Constant::Int(*count as i128, IntKind::Usize)),
+                element: (**element).clone(),
+                text: false,
+            },
+            IrType::Slice(element) => {
+                let mut pointer = place.clone();
+                pointer.projections.pop();
+                let length = self.temp(USIZE, Rvalue::Length(Operand::Copy(pointer)), loc);
+                Extent {
+                    items: place.clone(),
+                    length,
+                    element: (**element).clone(),
+                    text: false,
+                }
+            }
+            // `deref_all` stops at a `&str`: its place is the pointer.
+            IrType::Ptr { target, .. } if **target == IrType::Str => {
+                let length = self.temp(USIZE, Rvalue::Length(Operand::Copy(place.clone())), loc);
+                let mut items = place.clone();
+                items.projections.push(Projection::Deref);
+                Extent {
+                    items,
+                    length,
+                    element: IrType::Int(IntKind::U8),
+                    text: true,
+                }
+            }
+            _ => return Err(self.error(span, "an index into a value that isn't a collection")),
+        })
+    }
+
+    /// `value` into a fresh `usize` local.
+    pub(super) fn usize_local(&mut self, value: Operand, span: Span) -> u32 {
+        let loc = self.loc(span);
+        let local = self.local(USIZE, None);
+        self.assign(Place::local(local), Rvalue::Use(value), loc);
+        local
+    }
+
+    /// Aborts as out of bounds when `index >= length` (`strict`) or
+    /// `index > length`.
+    pub(super) fn check_bounds(&mut self, index: u32, length: Operand, strict: bool, span: Span) {
+        let loc = self.loc(span);
+        let op = if strict { CmpOp::Ge } else { CmpOp::Gt };
+        let outside = self.temp(
+            IrType::Bool,
+            Rvalue::Compare(op, Operand::Copy(Place::local(index)), length.clone()),
+            loc,
+        );
+        self.abort_if(
+            outside,
+            AbortKind::Bounds {
+                index: Operand::Copy(Place::local(index)),
+                length,
+            },
+            loc,
+        );
+    }
+
+    /// `value[index]` as a place, after its bounds check; `temporary`
+    /// lets `value` be a temporary rather than a place. The index runs
+    /// before the length is read (02 §07.04).
+    pub(super) fn index_place(
+        &mut self,
+        value: &'a Expression,
+        index: &'a Expression,
+        temporary: bool,
+        span: Span,
+    ) -> Lowered<Option<(Place, IrType)>> {
+        if matches!(index.kind, ExpressionKind::Range { .. }) {
+            return Ok(None);
+        }
+        let loc = self.loc(span);
+        let base = if temporary {
+            self.place_or_temporary(value, loc)?
+        } else {
+            self.place(value)?
+        };
+        let Some((base, ty)) = base else {
+            return Ok(None);
+        };
+        let (base, ty) = self.deref_all(base, ty);
+        // An index that never finishes (`v[panic("x")]`) ends the block.
+        let Some(at) = self.expression(index)? else {
+            return Ok(None);
+        };
+        let at = self.usize_local(at, span);
+        let extent = self.extent(base, &ty, span)?;
+        if extent.text {
+            return Err(self.error(span, "an index into text by a single byte"));
+        }
+        self.check_bounds(at, extent.length, true, index.span);
+        let mut items = extent.items;
+        items.projections.push(Projection::Index(at));
+        Ok(Some((items, extent.element)))
+    }
+
+    /// `value[index]` read by value.
+    pub(super) fn index_value(
+        &mut self,
+        expression: &'a Expression,
+        value: &'a Expression,
+        index: &'a Expression,
+    ) -> Lowered<Value> {
+        if matches!(index.kind, ExpressionKind::Range { .. }) {
+            return Err(self.unsupported(expression.span, "a range index that isn't borrowed"));
+        }
+        // A base or index that never finishes ended the block.
+        let Some((place, ty)) = self.index_place(value, index, true, expression.span)? else {
+            return Ok(None);
+        };
+        let loc = self.loc(expression.span);
+        if !self.cx.is_copy(&ty) {
+            return Err(self.error(expression.span, "an element moved out of a collection"));
+        }
+        Ok(Some(self.read(place, ty, loc)))
+    }
+
+    /// Aborts when byte `offset` (at most the length) of the text at
+    /// `items` is inside a character: a UTF-8 continuation byte.
+    fn check_boundary(&mut self, items: &Place, offset: u32, length: &Operand, span: Span) {
+        let loc = self.loc(span);
+        let inside = self.temp(
+            IrType::Bool,
+            Rvalue::Compare(
+                CmpOp::Lt,
+                Operand::Copy(Place::local(offset)),
+                length.clone(),
+            ),
+            loc,
+        );
+        let check = self.new_block();
+        let next = self.new_block();
+        self.terminate(
+            TerminatorKind::Branch {
+                condition: inside,
+                then: check,
+                otherwise: next,
+            },
+            loc,
+        );
+        self.switch_to(check);
+        let mut byte = items.clone();
+        byte.projections.push(Projection::Index(offset));
+        let u8 = IrType::Int(IntKind::U8);
+        let high = self.temp(
+            u8.clone(),
+            Rvalue::Binary(
+                BinOp::And,
+                Operand::Copy(byte),
+                Operand::Const(Constant::Int(0xC0, IntKind::U8)),
+            ),
+            loc,
+        );
+        let continuation = self.temp(
+            IrType::Bool,
+            Rvalue::Compare(
+                CmpOp::Eq,
+                high,
+                Operand::Const(Constant::Int(0x80, IntKind::U8)),
+            ),
+            loc,
+        );
+        self.abort_if(
+            continuation,
+            AbortKind::Boundary(Operand::Copy(Place::local(offset))),
+            loc,
+        );
+        self.goto(next, loc);
+        self.switch_to(next);
+    }
+
+    /// The `String` that `expression` gives, as a `&str` of its text,
+    /// borrowed where it is (02 §07.06.05); `None` when lowering stopped.
+    pub(super) fn string_as_str(&mut self, expression: &'a Expression) -> Lowered<Option<Operand>> {
+        let loc = self.loc(expression.span);
+        let Some((place, ty)) = self.place_or_temporary(expression, loc)? else {
+            return Ok(None);
+        };
+        let (place, ty) = self.deref_all(place, ty);
+        let extent = self.extent(place, &ty, expression.span)?;
+        let zero = self.usize_local(
+            Operand::Const(Constant::Int(0, IntKind::Usize)),
+            expression.span,
+        );
+        let length = extent.length.clone();
+        Ok(Some(self.view(
+            &extent,
+            zero,
+            length,
+            false,
+            expression.span,
+        )))
+    }
+
+    /// A view of `length` elements of `items` from `start`.
+    fn view(
+        &mut self,
+        extent: &Extent,
+        start: u32,
+        length: Operand,
+        mutable: bool,
+        span: Span,
+    ) -> Operand {
+        let loc = self.loc(span);
+        let mut items = extent.items.clone();
+        items.projections.push(Projection::Index(start));
+        let (kind, ty) = if extent.text {
+            (SliceKind::Text, IrType::ptr(false, IrType::Str))
+        } else if mutable {
+            (
+                SliceKind::Mutable,
+                IrType::ptr(true, IrType::Slice(Box::new(extent.element.clone()))),
+            )
+        } else {
+            (
+                SliceKind::Shared,
+                IrType::ptr(false, IrType::Slice(Box::new(extent.element.clone()))),
+            )
+        };
+        self.temp(
+            ty,
+            Rvalue::MakeSlice {
+                kind,
+                start: items,
+                length,
+            },
+            loc,
+        )
+    }
+
+    /// `&value[low..high]` or `&mut value[low..high]`: the bounds checks
+    /// the interpreter makes, in its order (`high` against the length,
+    /// then `low` against `high`, then text's character boundaries), then
+    /// the view. `None` when `operand` isn't a range index.
+    pub(super) fn range_view(
+        &mut self,
+        operand: &'a Expression,
+        mutable: bool,
+        keep: bool,
+    ) -> Lowered<Option<Value>> {
+        let ExpressionKind::Index { value, index } = &operand.kind else {
+            return Ok(None);
+        };
+        let ExpressionKind::Range { start, end } = &index.kind else {
+            return Ok(None);
+        };
+        let span = operand.span;
+        let loc = self.loc(span);
+        let Some((base, ty)) = self.place_or_temporary(value, loc)? else {
+            return Ok(Some(None));
+        };
+        if let (true, crate::ir::Root::Local(local)) = (keep, &base.root) {
+            if let Some(entry) = self.stack.iter_mut().rev().find(|(l, _)| l == local) {
+                entry.1 = true;
+            }
+        }
+        let (base, ty) = self.deref_all(base, ty);
+        let Some(low) = self.expression(start)? else {
+            return Ok(Some(None));
+        };
+        let low = self.usize_local(low, span);
+        let Some(high) = self.expression(end)? else {
+            return Ok(Some(None));
+        };
+        let high = self.usize_local(high, span);
+        let extent = self.extent(base, &ty, span)?;
+        self.check_bounds(high, extent.length.clone(), false, index.span);
+        self.check_bounds(low, Operand::Copy(Place::local(high)), false, index.span);
+        if extent.text {
+            self.check_boundary(&extent.items, low, &extent.length, index.span);
+            self.check_boundary(&extent.items, high, &extent.length, index.span);
+        }
+        // `low <= high` now, so this never overflows.
+        let count = self.temp(
+            USIZE,
+            Rvalue::Binary(
+                BinOp::Sub,
+                Operand::Copy(Place::local(high)),
+                Operand::Copy(Place::local(low)),
+            ),
+            loc,
+        );
+        Ok(Some(Some(self.view(&extent, low, count, mutable, span))))
+    }
+
+    /// `value`, a `&Vec`, `&Array` or `&String` the checker passed as a
+    /// `&Slice` or `&str` at `expression`, as that view; `None` when it
+    /// made no such coercion there.
+    pub(super) fn view_coercion(
+        &mut self,
+        expression: &'a Expression,
+        value: &Operand,
+    ) -> Lowered<Option<Operand>> {
+        let key = self.key(expression.id);
+        if !self.cx.checked.analysis.types.view_coercions.contains(&key) {
+            return Ok(None);
+        }
+        // The checker's type here is the view's; the value is still the
+        // container's reference.
+        let ty = match value {
+            Operand::Copy(place) | Operand::Move(place) => self.place_type(place),
+            Operand::Const(_) => self.type_of(expression)?,
+        };
+        let IrType::Ptr { mutable, target } = ty.clone() else {
+            return Err(self.error(expression.span, "a view of a value that isn't borrowed"));
+        };
+        let loc = self.loc(expression.span);
+        let mut place = self.operand_place(value.clone(), ty, loc);
+        place.projections.push(Projection::Deref);
+        let extent = self.extent(place, &target, expression.span)?;
+        let zero = self.usize_local(
+            Operand::Const(Constant::Int(0, IntKind::Usize)),
+            expression.span,
+        );
+        let length = extent.length.clone();
+        Ok(Some(self.view(
+            &extent,
+            zero,
+            length,
+            mutable,
+            expression.span,
+        )))
+    }
+
+    /// `for (let x in e)` over a `Vec`, `Array` or slice `e` names (or a
+    /// reference to one): `x` borrows each element in index order. The
+    /// borrow checker keeps the length fixed, so it is read once.
+    pub(super) fn for_each(
+        &mut self,
+        binding_id: NodeId,
+        name: &str,
+        iterable: &'a Expression,
+        body: &'a Block,
+        span: Span,
+    ) -> Lowered<bool> {
+        if self.is_chain_loop(iterable) {
+            return self.chain_loop(binding_id, name, iterable, body, span);
+        }
+        let loc = self.loc(span);
+        let Some((base, ty)) = self.place_or_temporary(iterable, loc)? else {
+            return Ok(false);
+        };
+        let mutable = matches!(ty, IrType::Ptr { mutable: true, .. });
+        let (base, ty) = self.deref_all(base, ty);
+        // Over a table, `x` is a view of each row (02 §07.02).
+        let row_view = match self.cx.table_row(&ty) {
+            Some(_) => match self.checked_type(self.key(binding_id)) {
+                Some(view) => Some(self.ir_type(&view, span)?),
+                None => return Err(self.error(span, "a row with no checked type")),
+            },
+            None => None,
+        };
+        let table = base.clone();
+        let extent = self.extent(base, &ty, iterable.span)?;
+        if extent.text {
+            return Err(self.error(iterable.span, "a `for` loop over text"));
+        }
+        let length = self.usize_local(extent.length.clone(), span);
+        let index = self.usize_local(Operand::Const(Constant::Int(0, IntKind::Usize)), span);
+        let header = self.new_block();
+        self.goto(header, loc);
+        self.switch_to(header);
+        let more = self.temp(
+            IrType::Bool,
+            Rvalue::Compare(
+                CmpOp::Lt,
+                Operand::Copy(Place::local(index)),
+                Operand::Copy(Place::local(length)),
+            ),
+            loc,
+        );
+        let inside = self.new_block();
+        let exit = self.new_block();
+        self.terminate(
+            TerminatorKind::Branch {
+                condition: more,
+                then: inside,
+                otherwise: exit,
+            },
+            loc,
+        );
+        self.switch_to(inside);
+        if let Some(IrType::Named(view)) = row_view {
+            let variable = self.local(IrType::Named(view), Some(name.to_owned()));
+            let key = self.key(binding_id);
+            self.vars.insert(key, variable);
+            let row = self.table_view(&table, view, index, loc);
+            self.assign(Place::local(variable), row, loc);
+        } else {
+            let variable = self.local(
+                IrType::ptr(mutable, extent.element.clone()),
+                Some(name.to_owned()),
+            );
+            let key = self.key(binding_id);
+            self.vars.insert(key, variable);
+            let mut element = extent.items.clone();
+            element.projections.push(Projection::Index(index));
+            self.assign(
+                Place::local(variable),
+                Rvalue::Ref {
+                    mutable,
+                    place: element,
+                },
+                loc,
+            );
+        }
+        if self.block(body)?.is_some() {
+            // The index is below the length, so adding one never overflows.
+            self.assign(
+                Place::local(index),
+                Rvalue::Binary(
+                    BinOp::Add,
+                    Operand::Copy(Place::local(index)),
+                    Operand::Const(Constant::Int(1, IntKind::Usize)),
+                ),
+                loc,
+            );
+            self.goto(header, loc);
+        }
+        self.switch_to(exit);
+        Ok(true)
+    }
+}
+
+impl<'a> FnLowerer<'_, 'a> {
+    /// A standard collection operation lowered here rather than called:
+    /// `Slice.len` and `String.len` read a view's length, and
+    /// `Slice.splitAt`/`splitAtMut` make the two halves after the
+    /// interpreter's check (`mid > len` aborts at the call). `None` for
+    /// any other.
+    pub(super) fn known_collection_call(
+        &mut self,
+        call: &'a Expression,
+        ty: &crate::resolver::SymbolKey,
+        name: &str,
+        arguments: &'a [Expression],
+    ) -> Lowered<Option<Value>> {
+        let is = |type_name| crate::typecheck::is_prelude_type(ty, type_name);
+        let split = matches!(name, "splitAt" | "splitAtMut");
+        let array = is("Array") && matches!(name, "filled" | "len");
+        if !(array || (is("Slice") && (name == "len" || split)) || (is("String") && name == "len"))
+        {
+            return Ok(None);
+        }
+        let Some((typed, result)) = self.call_values(call, arguments)? else {
+            return Ok(Some(None));
+        };
+        if array {
+            return self.array_call(call, name, typed, result).map(Some);
+        }
+        let loc = self.loc(call.span);
+        let (values, types): (Vec<_>, Vec<_>) = typed.into_iter().unzip();
+        let Some(pointer) = values.first().cloned() else {
+            return Err(self.error(call.span, format!("`{name}` without its arguments")));
+        };
+        let pointer_type = types[0].clone();
+        let mut place = self.operand_place(pointer, pointer_type.clone(), loc);
+        if !split {
+            return Ok(Some(Some(self.temp(
+                USIZE,
+                Rvalue::Length(Operand::Copy(place)),
+                loc,
+            ))));
+        }
+        let IrType::Ptr { target, .. } = pointer_type else {
+            return Err(self.error(call.span, "a split of a value that isn't borrowed"));
+        };
+        place.projections.push(Projection::Deref);
+        let extent = self.extent(place, &target, call.span)?;
+        let Some(mid) = values.get(1).cloned() else {
+            return Err(self.error(call.span, "`splitAt` without its middle"));
+        };
+        let mid = self.usize_local(mid, call.span);
+        self.check_bounds(mid, extent.length.clone(), false, call.span);
+        let zero = self.usize_local(Operand::Const(Constant::Int(0, IntKind::Usize)), call.span);
+        let mutable = name == "splitAtMut";
+        let first = self.view(
+            &extent,
+            zero,
+            Operand::Copy(Place::local(mid)),
+            mutable,
+            call.span,
+        );
+        let rest = self.temp(
+            USIZE,
+            Rvalue::Binary(
+                BinOp::Sub,
+                extent.length.clone(),
+                Operand::Copy(Place::local(mid)),
+            ),
+            loc,
+        );
+        let second = self.view(&extent, mid, rest, mutable, call.span);
+        let half = IrType::ptr(mutable, IrType::Slice(Box::new(extent.element.clone())));
+        Ok(Some(Some(self.temp(
+            IrType::Tuple(vec![half.clone(), half]),
+            Rvalue::Aggregate(crate::ir::AggregateKind::Tuple, vec![first, second]),
+            loc,
+        ))))
+    }
+
+    /// `Array.filled(x)`, `N` copies of `x`, and `Array.len(a)`, `N`.
+    fn array_call(
+        &mut self,
+        call: &'a Expression,
+        name: &str,
+        values: Vec<(Operand, IrType)>,
+        result: IrType,
+    ) -> Lowered<Value> {
+        let loc = self.loc(call.span);
+        let Some((value, ty)) = values.into_iter().next() else {
+            return Err(self.error(call.span, format!("`Array.{name}` without its argument")));
+        };
+        if name == "len" {
+            let IrType::Ptr { target, .. } = ty else {
+                return Err(self.error(call.span, "`Array.len` of a value that isn't borrowed"));
+            };
+            let IrType::Array(_, count) = *target else {
+                return Err(self.error(call.span, "`Array.len` of a value that isn't an array"));
+            };
+            return Ok(Some(Operand::Const(Constant::Int(
+                i128::from(count),
+                IntKind::Usize,
+            ))));
+        }
+        let ty = result;
+        let IrType::Array(element, count) = ty.clone() else {
+            return Err(self.error(call.span, "`Array.filled` that isn't an array"));
+        };
+        let copies = vec![value; count as usize];
+        Ok(Some(self.temp(
+            ty,
+            Rvalue::Aggregate(crate::ir::AggregateKind::Array(*element), copies),
+            loc,
+        )))
+    }
+
+    /// An operation the known table gives an index check (`insert`,
+    /// `remove`) checks its index at the call, after evaluating every
+    /// argument, so an abort names the caller's line as the interpreter's
+    /// does; then the Struck body runs. `None` for any other call.
+    pub(super) fn checked_vector_call(
+        &mut self,
+        call: &'a Expression,
+        ty: &crate::resolver::SymbolKey,
+        name: &str,
+        symbol: &str,
+        arguments: &'a [Expression],
+    ) -> Lowered<Option<Value>> {
+        if ty.module != [crate::project::PRELUDE_MODULE] {
+            return Ok(None);
+        }
+        let strict = match crate::project::index_check(&ty.name, name) {
+            IndexCheck::None => return Ok(None),
+            IndexCheck::AtMostLength => false,
+            IndexCheck::BelowLength => true,
+        };
+        let loc = self.loc(call.span);
+        let Some((typed, result)) = self.call_values(call, arguments)? else {
+            return Ok(Some(None));
+        };
+        let (mut values, types): (Vec<_>, Vec<_>) = typed.into_iter().unzip();
+        if values.len() < 2 {
+            return Err(self.error(call.span, format!("`{name}` without its arguments")));
+        }
+        let pointer_type = types[0].clone();
+        let IrType::Ptr { target, .. } = pointer_type.clone() else {
+            return Err(self.error(call.span, "a `Vec` operation on a non-reference"));
+        };
+        let mut place = self.operand_place(values[0].clone(), pointer_type, loc);
+        values[0] = Operand::Copy(place.clone());
+        place.projections.push(Projection::Deref);
+        let extent = self.extent(place, &target, call.span)?;
+        let at = self.usize_local(values[1].clone(), call.span);
+        values[1] = Operand::Copy(Place::local(at));
+        self.check_bounds(at, extent.length, strict, call.span);
+        Ok(Some(self.finish_call(
+            crate::ir::Callee::Direct(symbol.to_owned()),
+            values,
+            result,
+            loc,
+        )))
+    }
+}
