@@ -275,6 +275,11 @@ pub(crate) fn type_inspect(
     if !session.at_least("1.24.0") {
         info.derived_traits.clear();
     }
+    if !session.at_least("1.25.0") {
+        if let Some(table) = info.table.as_mut() {
+            table.sorted.clear();
+        }
+    }
     output_options(
         "type.inspect",
         original_params,

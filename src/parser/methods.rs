@@ -297,7 +297,12 @@ impl<'a> Parser<'a> {
                 }
                 TokenKind::Keyword(Keyword::Table) => {
                     let handles = self.take_handles(&mut attributes);
-                    self.parse_table_declaration(handles)
+                    let (sorted, sorted_span) = self.take_sorted(&mut attributes);
+                    self.parse_table_declaration(TableOptions {
+                        handles,
+                        sorted,
+                        sorted_span,
+                    })
                 }
                 TokenKind::Keyword(Keyword::Const) => {
                     self.unsupported("`const` declarations are not supported yet");
@@ -318,7 +323,8 @@ impl<'a> Parser<'a> {
             };
 
             if !matches!(keyword_kind, TokenKind::Keyword(Keyword::Table)) {
-                self.reject_handles(&mut attributes);
+                self.reject_table_option(&mut attributes, "handles");
+                self.reject_table_option(&mut attributes, "sorted");
             }
             let kind = kind.map(|kind| self.take_effects(kind, &mut attributes, attribute_start));
             if let Some(kind) = kind {
@@ -398,16 +404,55 @@ impl<'a> Parser<'a> {
         handles
     }
 
-    /// `@handles` on anything but a table declaration (02 §07.01).
-    fn reject_handles(&mut self, attributes: &mut Vec<Attribute>) {
+    /// Takes a table declaration's `@sorted(column, …)` out of its
+    /// attributes: the key columns and the attribute's span (02 §07.02.06).
+    /// A second `@sorted` or an argument that is not a name is P0001; the
+    /// type checker judges the names.
+    fn take_sorted(&mut self, attributes: &mut Vec<Attribute>) -> (Vec<SortColumn>, Option<Span>) {
+        let mut columns = Vec::new();
+        let mut sorted_span = None;
         while let Some(position) = attributes
             .iter()
-            .position(|attribute| attribute.name == "handles")
+            .position(|attribute| attribute.name == "sorted")
+        {
+            let attribute = attributes.remove(position);
+            if sorted_span.is_some() {
+                self.error(
+                    "P0001",
+                    "a table takes one `@sorted`".to_string(),
+                    self.source.range(attribute.span),
+                );
+                continue;
+            }
+            sorted_span = Some(attribute.span);
+            for (argument, span) in attribute.arguments.iter().zip(&attribute.argument_spans) {
+                match argument {
+                    AttributeArgument::Identifier(name) => columns.push(SortColumn {
+                        name: name.clone(),
+                        span: *span,
+                    }),
+                    AttributeArgument::Literal(_) => self.error(
+                        "P0001",
+                        "`@sorted` takes the names of the row's fields".to_string(),
+                        self.source.range(*span),
+                    ),
+                }
+            }
+        }
+        (columns, sorted_span)
+    }
+
+    /// `@handles` or `@sorted` on anything but a table declaration
+    /// (02 §07.01).
+    fn reject_table_option(&mut self, attributes: &mut Vec<Attribute>, name: &str) {
+        while let Some(position) = attributes
+            .iter()
+            .position(|attribute| attribute.name == name)
         {
             let span = attributes.remove(position).span;
             self.error(
                 "P0001",
-                "`@handles` applies only to a `table` declaration".to_string(),
+                format!("`@{name}` applies only to a `table` declaration"),
                 self.source.range(span),
             );
         }
@@ -416,7 +461,7 @@ impl<'a> Parser<'a> {
     /// `table Player { … };`: the row record, with `@flatten` allowed on
     /// its fields; `table Shape | Circle { … } | Dot;`: a union, one
     /// sub-table per variant (02 §07.01).
-    fn parse_table_declaration(&mut self, handles: bool) -> Option<DeclarationKind> {
+    fn parse_table_declaration(&mut self, options: TableOptions) -> Option<DeclarationKind> {
         let start = self.bump().span.start;
         let (name, _) = self.expect_identifier("expected a table name")?;
         let definition = if self.at_symbol(Symbol::Pipe) {
@@ -438,7 +483,7 @@ impl<'a> Parser<'a> {
             name,
             type_parameters: Vec::new(),
             definition,
-            table: Some(TableOptions { handles }),
+            table: Some(options),
             span,
         }))
     }
@@ -566,10 +611,16 @@ impl<'a> Parser<'a> {
                 name
             };
             let mut arguments = Vec::new();
+            let mut argument_spans = Vec::new();
             if self.take_symbol(Symbol::LeftParen).is_some() {
                 while !self.at_eof() && !self.at_symbol(Symbol::RightParen) {
+                    let argument_start = self.current().span.start;
                     if let Some(argument) = self.parse_attribute_argument() {
                         arguments.push(argument);
+                        argument_spans.push(Span {
+                            start: argument_start,
+                            end: self.previous().span.end,
+                        });
                     } else {
                         self.unexpected("expected an attribute argument");
                         self.bump();
@@ -584,6 +635,7 @@ impl<'a> Parser<'a> {
             attributes.push(Attribute {
                 name,
                 arguments,
+                argument_spans,
                 span: Span { start, end },
             });
         }

@@ -45,6 +45,8 @@ pub enum DeclarationKind {
 pub struct Attribute {
     pub name: String,
     pub arguments: Vec<AttributeArgument>,
+    /// The span of each argument, in step with `arguments`.
+    pub argument_spans: Vec<Span>,
     pub span: Span,
 }
 
@@ -67,10 +69,22 @@ pub struct TypeDeclaration {
 }
 
 /// The storage options a `table` declaration takes (02 §07.01).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TableOptions {
     /// `@handles`: rows have stable generational handles.
     pub handles: bool,
+    /// `@sorted(column, …)`: the key columns, in order, each with the span
+    /// of its name; empty for a table that is not sorted (02 §07.02.06).
+    pub sorted: Vec<SortColumn>,
+    /// The span of the `@sorted` attribute, when there is one.
+    pub sorted_span: Option<Span>,
+}
+
+/// A key column of a sorted table (02 §07.02.06).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SortColumn {
+    pub name: String,
+    pub span: Span,
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -926,6 +926,30 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         cause: "Each pattern of `A | B =>` must bind the same names, each with the same type and the same `mut`, so the arm's block sees one set of bindings whichever pattern matched (06 §15.05 \"Or-patterns\"). Bind the name in every pattern, or in none.",
     },
     DiagnosticCode {
+        code: "T0088",
+        summary: "A sorted table's key columns are not valid",
+        rule: "table.sorted_columns",
+        cause: "`@sorted(column, …)` names one or more fields of the row record, each once, none `@flatten`, each with a type that has `Ord`, and goes on a table of a record, never of a union (02 §07.02.06).",
+    },
+    DiagnosticCode {
+        code: "T0089",
+        summary: "An operation would put a sorted table's rows out of order",
+        rule: "table.sorted_order",
+        cause: "A sorted table keeps its rows in key order, so `push`, `pushHandle`, `insert`, `swapRemove`, `sortBy`, `extend`, `extendRows` and their `try` forms are refused on it (02 §07.02.06). Use `Table.add`, which inserts a row at its place.",
+    },
+    DiagnosticCode {
+        code: "T0090",
+        summary: "A write to a sorted table's key column in place",
+        rule: "table.sorted_key_write",
+        cause: "A key column of a sorted table can't be assigned or borrowed `mut`, through the column or through a `RowMut`, since the row would then be out of order (02 §07.02.06). Remove the row and `add` it back with the new key.",
+    },
+    DiagnosticCode {
+        code: "T0091",
+        summary: "A key operation on a table that is not sorted, or with a key that is not the table's",
+        rule: "table.sorted_key",
+        cause: "`Table.add`, `addHandle`, `find` and `range` need a table declared `@sorted`, and `find` and `range` a key or a prefix of it: the first one or more key columns, as a tuple, or one column's value alone (02 §07.02.06).",
+    },
+    DiagnosticCode {
         code: "T0092",
         summary: "A `.Variant` with no union expected",
         rule: "variant.no_expected_union",

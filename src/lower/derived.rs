@@ -237,6 +237,41 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
         Ok(())
     }
 
+    /// The `Ordering` of a sorted table's key columns against a key, a
+    /// prefix of it or another row's (02 §07.02.06): each pair in turn by
+    /// its type's `cmp`, as a derived `cmp` compares its parts.
+    pub(super) fn order_key(
+        &mut self,
+        pairs: Vec<(Place, Place, Type)>,
+        span: Span,
+        loc: Loc,
+    ) -> Lowered<Operand> {
+        let order = self.local(IrType::Int(IntKind::U8), None);
+        let done = self.new_block();
+        for (x, y, ty) in pairs {
+            self.order_part((x, y), &ty, (order, done), false, span, loc)?;
+        }
+        self.set_order(order, EQUAL, loc);
+        self.goto(done, loc);
+        self.switch_to(done);
+        self.order_result(order, false, span, loc)
+    }
+
+    /// The parts of a record, with their field indices and types.
+    pub(super) fn record_parts(&self, ty: &Type) -> Vec<(String, u32, Type)> {
+        self.cx
+            .derived_parts(ty)
+            .into_iter()
+            .next()
+            .map(|(_, parts)| {
+                parts
+                    .into_iter()
+                    .filter_map(|(name, index, ty)| Some((name?, index, ty)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// `eq`'s `bool`, or `cmp`'s `Ordering`, from how the parts compared:
     /// an unordered part (NaN) gives `Greater`, as `f64.cmp` does.
     fn order_result(

@@ -252,6 +252,13 @@ fn rejects_misplaced_table_syntax() {
         ("table P { @flatten(x) a: Vec2; }", "`@flatten`"),
         ("@handles type P = { a: i32; }", "`@handles`"),
         ("@handles(x) table P { a: i32; }", "`@handles`"),
+        ("@sorted(a) type P = { a: i32; }", "`@sorted`"),
+        ("@sorted(a) let f(): i32;", "`@sorted`"),
+        (
+            "@sorted(1) table P { a: i32; }",
+            "`@sorted` takes the names",
+        ),
+        ("@sorted(a) @sorted(a) table P { a: i32; }", "one `@sorted`"),
         ("table P<T> { a: T; };", "expected `{`"),
         ("table P = { a: i32; };", "expected `{`"),
     ] {

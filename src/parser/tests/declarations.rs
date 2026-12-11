@@ -1002,6 +1002,34 @@ fn rejects_a_one_element_tuple_type_and_a_refutable_let_pattern() {
 }
 
 // `table Player { … };` declares the row record `Player`,
+// `@sorted(column, …)` names the key columns, each with the span of its
+// name, beside `@handles` (02 §07.02.06).
+#[test]
+fn accepts_a_sorted_table_declaration() {
+    let text = "@handles @sorted(market, seller) table Offer { market: u32; seller: u32; }";
+    let output = parse_schema(text);
+    assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    let DeclarationKind::Type(offer) = &output.module.declarations[0].kind else {
+        panic!("expected a type declaration");
+    };
+    let options = offer.table.as_ref().expect("a table declaration");
+    assert!(options.handles, "@handles kept {options:?}");
+    let columns: Vec<(&str, &str)> = options
+        .sorted
+        .iter()
+        .map(|column| {
+            let span = column.span.start as usize..column.span.end as usize;
+            (column.name.as_str(), &text[span])
+        })
+        .collect();
+    assert_eq!(columns, [("market", "market"), ("seller", "seller")]);
+    let span = options.sorted_span.expect("the attribute's span");
+    assert_eq!(
+        &text[span.start as usize..span.end as usize],
+        "@sorted(market, seller)"
+    );
+}
+
 // with `@handles` before it and `@flatten` on a field (02 §07.01).
 #[test]
 fn accepts_a_table_declaration_with_handles_and_flatten() {
@@ -1015,7 +1043,13 @@ fn accepts_a_table_declaration_with_handles_and_flatten() {
         panic!("expected a type declaration");
     };
     assert_eq!(player.name, "Player");
-    assert_eq!(player.table, Some(TableOptions { handles: true }));
+    assert_eq!(
+        player.table,
+        Some(TableOptions {
+            handles: true,
+            ..TableOptions::default()
+        })
+    );
     let TypeDefinition::Record(fields) = &player.definition else {
         panic!("expected a record, got {:?}", player.definition);
     };
@@ -1034,7 +1068,7 @@ fn accepts_a_table_declaration_with_handles_and_flatten() {
     let DeclarationKind::Type(plain) = &output.module.declarations[2].kind else {
         panic!("expected a type declaration");
     };
-    assert_eq!(plain.table, Some(TableOptions { handles: false }));
+    assert_eq!(plain.table, Some(TableOptions::default()));
     let DeclarationKind::Type(vec2) = &output.module.declarations[0].kind else {
         panic!("expected a type declaration");
     };

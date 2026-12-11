@@ -43,6 +43,83 @@ let growth(capacity: usize, needed: usize, least: usize): usize {
   return next;
 }
 
+// The searches of a sorted table (02 §07.02.06), over `RawTable.compareKey`
+// and `RawTable.compareRow`: the first row whose key is not below `prefix`,
+// the first above it, and the first above `row`'s, or `t.count` when none
+// is. They are the prelude's own: no program can name them.
+//
+// Each halves the rows left: rows before `low` are below `prefix`, rows
+// from `high` on are not.
+let keyLowerBound<T, A: Allocator, K>(t: Table<T, A>, prefix: K): usize {
+  let mut low: usize = 0;
+  let mut high = t.count;
+
+  while (low < high) {
+    let middle = low + (high - low) / 2;
+    let below = match (RawTable.compareKey(t, middle, prefix)) {
+      Less    => { true }
+      Equal   => { false }
+      Greater => { false }
+    };
+
+    if (below) {
+      low = middle + 1;
+    }
+    else {
+      high = middle;
+    }
+  }
+
+  return low;
+}
+
+// As `keyLowerBound`, with the rows equal to `prefix` before `low`.
+let keyUpperBound<T, A: Allocator, K>(t: Table<T, A>, prefix: K): usize {
+  let mut low: usize = 0;
+  let mut high = t.count;
+
+  while (low < high) {
+    let middle = low + (high - low) / 2;
+    let above = match (RawTable.compareKey(t, middle, prefix)) {
+      Less    => { false }
+      Equal   => { false }
+      Greater => { true }
+    };
+
+    if (above) {
+      high = middle;
+    }
+    else {
+      low = middle + 1;
+    }
+  }
+
+  return low;
+}
+
+let rowUpperBound<T, A: Allocator>(t: Table<T, A>, row: T): usize {
+  let mut low: usize = 0;
+  let mut high = t.count;
+
+  while (low < high) {
+    let middle = low + (high - low) / 2;
+    let above = match (RawTable.compareRow(t, middle, row)) {
+      Less    => { false }
+      Equal   => { false }
+      Greater => { true }
+    };
+
+    if (above) {
+      high = middle;
+    }
+    else {
+      low = middle + 1;
+    }
+  }
+
+  return low;
+}
+
 // The collection operations (02 §07.06). A body that does the work runs in
 // native code and in the interpreter alike. One that only calls itself is
 // a compiler-known operation's: it never runs (04 §11.02).
@@ -602,6 +679,9 @@ impl<T> RawTable<T> = {
   let resize<A>(t, new) { return RawTable.resize(t, new); }
   let tryResize<A>(t, new) { return RawTable.tryResize(t, new); }
   let destroy<A>(t, n) { return RawTable.destroy(t, n); }
+  let compareKey<A, K>(t, i, prefix) { return RawTable.compareKey(t, i, prefix); }
+  let compareRow<A>(t, i, row) { return RawTable.compareRow(t, i, row); }
+  let isSorted<A>(t) { return RawTable.isSorted(t); }
 }
 
 impl<T> RawHandles<T> = {
@@ -678,14 +758,20 @@ impl<T, A: Allocator> Table<T, A> = {
     return Option.None;
   }
 
+  // A sorted table keeps its order, so its row is removed with a shift
+  // (02 §07.02.06).
   let removeHandle(t, h) {
     let at = RawHandles.find(t.handles, h);
 
-    if (at < t.count) {
-      return Option.Some { value: Table.swapRemove(t, at) };
+    if (at >= t.count) {
+      return Option.None;
     }
 
-    return Option.None;
+    if (RawTable.isSorted(t)) {
+      return Option.Some { value: Table.remove(t, at) };
+    }
+
+    return Option.Some { value: Table.swapRemove(t, at) };
   }
 
   // A `try` form reserves first and gives the row back if it can't.
@@ -873,6 +959,75 @@ impl<T, A: Allocator> Table<T, A> = {
 
   let rows(t) { return Table.rows(t); }
   let rowsMut(t) { return Table.rowsMut(t); }
+
+  // A row goes after every row with a key not above its own, so rows with
+  // equal keys keep the order they were added in (02 §07.02.06).
+  let add(t, row) {
+    let at = rowUpperBound(t, row);
+    Table.insert(t, at, move row);
+    return at;
+  }
+
+  let tryAdd(t, row) {
+    return match (Table.tryReserve(t, 1)) {
+      Ok ok   => { Result.Ok { value: Table.add(t, move row) } }
+      Err err => { Result.Err { error: AllocError { value: row } } }
+    };
+  }
+
+  // Appended with its handle, then moved to its place: the rows after it
+  // move up one, and the handles follow their rows.
+  let addHandle(t, row) {
+    let at = rowUpperBound(t, row);
+    let h = Table.pushHandle(t, move row);
+    let n = t.count;
+
+    if (at + 1 < n) {
+      let added = RawTable.read(t, n - 1);
+      RawTable.shift(t, at, at + 1, n - 1 - at);
+      RawTable.write(t, at, move added);
+      let mut order: RawBuffer<usize> = RawBuffer.scratch(n);
+
+      for (let mut i: usize = 0; i < n; i = i + 1) {
+        RawBuffer.write(mut order, i, i > at ? i - 1 : i);
+      }
+
+      RawBuffer.write(mut order, at, n - 1);
+      RawHandles.permute(mut t.handles, order, n);
+      RawBuffer.freeScratch(mut order, n);
+    }
+
+    return h;
+  }
+
+  let tryAddHandle(t, row) {
+    return match (Table.tryReserve(t, 1)) {
+      Ok ok   => { Result.Ok { value: Table.addHandle(t, move row) } }
+      Err err => { Result.Err { error: AllocError { value: row } } }
+    };
+  }
+
+  let find<K>(t, key) {
+    let at = keyLowerBound(t, key);
+
+    if (at < t.count) {
+      let equal = match (RawTable.compareKey(t, at, key)) {
+        Less    => { false }
+        Equal   => { true }
+        Greater => { false }
+      };
+
+      if (equal) {
+        return Option.Some { value: Table.row(t, at) };
+      }
+    }
+
+    return Option.None;
+  }
+
+  let range<K>(t, prefix) {
+    return (keyLowerBound(t, prefix), keyUpperBound(t, prefix));
+  }
 }
 
 impl<T: Clone> Row<T> = {

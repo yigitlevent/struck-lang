@@ -420,3 +420,25 @@ fn accepts_sub_tables_of_a_union_destroyed_in_order_natively() {
         ],
     );
 }
+
+// A sorted table's operations, searches and key comparisons give the
+// interpreter's results natively (02 §07.02.06).
+#[test]
+fn accepts_sorted_table_fixtures_natively() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/conformance/sorted-tables/valid");
+    for (fixture, value) in [
+        (
+            "add-and-search",
+            "\"2: 7 1 2 3 9; 0..4 2..3 5..5; 22.0; 16.0 0.0\"",
+        ),
+        ("equal-keys-and-removal", "\"2 4 5 1 3 | 2 | 4 5 1 | 2..3\""),
+        ("handles-follow-their-rows", "\"0 68 67 65 3 0 5\""),
+        ("union-key-and-try-forms", "\"0 3 4 2 1 2..3\""),
+    ] {
+        let dir = root.join(fixture);
+        let schema = std::fs::read_to_string(dir.join("types/main.srd")).unwrap();
+        let source = std::fs::read_to_string(dir.join("src/main.sr")).unwrap();
+        returns_project(&schema, &source, value);
+    }
+}

@@ -32,6 +32,20 @@ pub enum IndexCheck {
     BelowLength,
 }
 
+/// What an operation of `Table` is to a sorted table (02 §07.02.06).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SortedRole {
+    /// It works on any table, and keeps a sorted table's order.
+    Any,
+    /// It would put a sorted table's rows out of order, so a sorted table
+    /// refuses it (T0089).
+    Unsorts,
+    /// It needs a sorted table: it places or finds a row by its key (T0091).
+    Keyed,
+    /// `Keyed`, and its second argument is the key or a prefix of it.
+    Lookup,
+}
+
 /// A call `symbol.inspect` lists for a function as a thread's start or
 /// a lock's acquisition (03 §10.01).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -79,6 +93,7 @@ pub struct Known {
     /// A `Table` operation that acts on a whole table of a union, picking
     /// or visiting its sub-tables itself (02 §07.01).
     pub whole_union: bool,
+    pub sorted: SortedRole,
 }
 
 impl Known {
@@ -168,6 +183,21 @@ impl Known {
         self.whole_union = true;
         self
     }
+
+    const fn unsorts(mut self) -> Self {
+        self.sorted = SortedRole::Unsorts;
+        self
+    }
+
+    const fn keyed(mut self) -> Self {
+        self.sorted = SortedRole::Keyed;
+        self
+    }
+
+    const fn lookup(mut self) -> Self {
+        self.sorted = SortedRole::Lookup;
+        self
+    }
 }
 
 const fn op(ty: &'static str, name: &'static str) -> Known {
@@ -187,6 +217,7 @@ const fn op(ty: &'static str, name: &'static str) -> Known {
         index: IndexCheck::None,
         declared: true,
         whole_union: false,
+        sorted: SortedRole::Any,
     }
 }
 
@@ -279,20 +310,27 @@ pub const KNOWN: &[Known] = &[
     op("Table", "new").whole_union(),
     op("Table", "len").whole_union(),
     op("Table", "clear").whole_union(),
-    op("Table", "push").alloc().whole_union(),
-    op("Table", "pushHandle").alloc(),
-    op("Table", "tryPush").alloc().whole_union(),
-    op("Table", "tryPushHandle").alloc(),
-    op("Table", "insert").alloc().index_at_most(),
-    op("Table", "tryInsert").alloc().index_at_most(),
+    op("Table", "push").alloc().whole_union().unsorts(),
+    op("Table", "pushHandle").alloc().unsorts(),
+    op("Table", "tryPush").alloc().whole_union().unsorts(),
+    op("Table", "tryPushHandle").alloc().unsorts(),
+    op("Table", "insert").alloc().index_at_most().unsorts(),
+    op("Table", "tryInsert").alloc().index_at_most().unsorts(),
     op("Table", "remove").index_below(),
-    op("Table", "swapRemove").index_below(),
+    op("Table", "swapRemove").index_below().unsorts(),
+    op("Table", "sortBy").unsorts(),
     op("Table", "reserve").alloc(),
     op("Table", "tryReserve").alloc(),
-    op("Table", "extend").alloc(),
-    op("Table", "tryExtend").alloc(),
-    op("Table", "extendRows").alloc(),
-    op("Table", "tryExtendRows").alloc(),
+    op("Table", "extend").alloc().unsorts(),
+    op("Table", "tryExtend").alloc().unsorts(),
+    op("Table", "extendRows").alloc().unsorts(),
+    op("Table", "tryExtendRows").alloc().unsorts(),
+    op("Table", "add").alloc().keyed(),
+    op("Table", "tryAdd").alloc().keyed(),
+    op("Table", "addHandle").alloc().keyed(),
+    op("Table", "tryAddHandle").alloc().keyed(),
+    op("Table", "find").lookup(),
+    op("Table", "range").lookup(),
     op("Table", "rows").source().parallel(),
     op("Table", "rowsMut").source().parallel(),
     op("Sequence", "map").step(),
@@ -311,6 +349,11 @@ pub const KNOWN: &[Known] = &[
 /// Whether `Table.name` acts on a whole table of a union (02 §07.01).
 pub fn acts_on_whole_union_table(name: &str) -> bool {
     known("Table", name).is_some_and(|known| known.whole_union)
+}
+
+/// What `Table.name` is to a sorted table (02 §07.02.06).
+pub fn sorted_role(name: &str) -> SortedRole {
+    known("Table", name).map_or(SortedRole::Any, |known| known.sorted)
 }
 
 /// The entry of `ty.name`, if the compiler knows the operation.
@@ -367,6 +410,12 @@ pub enum TableOp {
     Resize,
     TryResize,
     Destroy,
+    /// Row `i`'s key columns against a key or a prefix of it (02 §07.02.06).
+    CompareKey,
+    /// Row `i`'s key columns against a whole row's.
+    CompareRow,
+    /// Whether the row type is declared `@sorted`.
+    IsSorted,
 }
 
 /// An operation of `RawHandles`: a table's handle bookkeeping.
@@ -519,6 +568,17 @@ pub const PRIMITIVES: &[(&str, &str, Primitive)] = &[
         Primitive::Table(TableOp::TryResize),
     ),
     ("RawTable", "destroy", Primitive::Table(TableOp::Destroy)),
+    (
+        "RawTable",
+        "compareKey",
+        Primitive::Table(TableOp::CompareKey),
+    ),
+    (
+        "RawTable",
+        "compareRow",
+        Primitive::Table(TableOp::CompareRow),
+    ),
+    ("RawTable", "isSorted", Primitive::Table(TableOp::IsSorted)),
     ("RawHandles", "empty", Primitive::Handles(HandlesOp::Empty)),
     ("RawHandles", "push", Primitive::Handles(HandlesOp::Push)),
     ("RawHandles", "issue", Primitive::Handles(HandlesOp::Issue)),

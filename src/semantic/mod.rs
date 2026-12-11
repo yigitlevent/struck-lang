@@ -9,9 +9,9 @@ use std::collections::BTreeMap;
 
 pub const SCHEMA_VERSION: &str = "1.11.0";
 pub const SUPPORTED_SCHEMA_VERSIONS: &[&str] = &[
-    "1.24.0", "1.23.0", "1.22.0", "1.21.0", "1.20.0", "1.19.0", "1.18.0", "1.17.0", "1.16.0",
-    "1.15.0", "1.14.0", "1.13.0", "1.12.0", "1.11.0", "1.10.0", "1.9.0", "1.8.0", "1.7.0", "1.6.0",
-    "1.5.0", "1.4.0", "1.3.0", "1.2.0", "1.1.0", "1.0.0",
+    "1.25.0", "1.24.0", "1.23.0", "1.22.0", "1.21.0", "1.20.0", "1.19.0", "1.18.0", "1.17.0",
+    "1.16.0", "1.15.0", "1.14.0", "1.13.0", "1.12.0", "1.11.0", "1.10.0", "1.9.0", "1.8.0",
+    "1.7.0", "1.6.0", "1.5.0", "1.4.0", "1.3.0", "1.2.0", "1.1.0", "1.0.0",
 ];
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -364,6 +364,10 @@ pub struct TableInfo {
     /// variant; absent for a table of a record (schema 1.11.0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage: Option<String>,
+    /// `@sorted`: the key columns, in the order it names them; absent
+    /// for a table that is not sorted (schema 1.25.0, 02 §07.02.06).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sorted: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

@@ -7,6 +7,7 @@
 //! from its subfields, read whole only when `Copy` and never borrowed.
 
 use super::*;
+use crate::project::known::{sorted_role, SortedRole};
 use crate::resolver::{ResolvedModule, SymbolKind};
 
 /// How the expression being inferred is used by the one around it.
@@ -60,12 +61,14 @@ pub(crate) enum TableView {
 }
 
 /// The operations a table without `@handles` lacks (02 §07.02).
-const HANDLE_OPERATIONS: [&str; 5] = [
+const HANDLE_OPERATIONS: [&str; 7] = [
     "pushHandle",
     "tryPushHandle",
     "get",
     "getMut",
     "removeHandle",
+    "addHandle",
+    "tryAddHandle",
 ];
 
 /// The prelude types whose first argument is a row type.
@@ -335,12 +338,7 @@ impl<'a> TypeChecker<'a> {
         let ExpressionKind::Field { value, name } = &callee.kind else {
             return;
         };
-        let names_table = matches!(value.kind, ExpressionKind::Name(_))
-            && self
-                .references
-                .get(&module.key(value.id))
-                .is_some_and(|target| matches!(target, ReferenceTarget::Global(key) if is_prelude_type(key, "Table")));
-        if names_table {
+        if self.names_table(module, value) {
             let nodes = std::iter::once(call)
                 .chain(arguments)
                 .map(|expression| module.key(expression.id))
@@ -358,6 +356,258 @@ impl<'a> TypeChecker<'a> {
                 value: false,
                 table,
             });
+        }
+    }
+
+    /// T0090 when `target`, a place a write changes, is reached through a
+    /// key column of a sorted table: the column itself or an element of it,
+    /// or the field of a `RowMut` (02 §07.02.06). Whether it reported.
+    pub(crate) fn report_key_column_write(
+        &mut self,
+        module_index: usize,
+        target: &Expression,
+    ) -> bool {
+        let module = &self.project.modules[module_index];
+        let mut place = target;
+        loop {
+            match &place.kind {
+                ExpressionKind::Field { value, name } => {
+                    let base = self
+                        .output
+                        .expression_types
+                        .get(&module.key(value.id))
+                        .cloned();
+                    let view = base.and_then(|ty| table_view(&self.resolve_type(&ty)));
+                    if let Some((TableView::Table | TableView::RowMut, row)) = view {
+                        let row = self.resolve_type(&row);
+                        let key = self.sort_key(&row).unwrap_or_default();
+                        if key.iter().any(|(column, _)| column == name) {
+                            self.error(
+                                "T0090",
+                                format!(
+                                    "`{name}` is a key column of the sorted table of `{}`, so it can't be changed in place; `Table.remove` the row and `Table.add` it with the new key",
+                                    display_type(&row)
+                                ),
+                                module.source.range(target.span),
+                            );
+                            return true;
+                        }
+                    }
+                    place = value;
+                }
+                ExpressionKind::Index { value, .. } => place = value,
+                ExpressionKind::Unary {
+                    operator: UnaryOperator::Dereference,
+                    operand,
+                } => place = operand,
+                _ => return false,
+            }
+        }
+    }
+
+    /// Whether `value` is the name `Table`, the prelude's table type.
+    fn names_table(&self, module: &ResolvedModule, value: &Expression) -> bool {
+        matches!(value.kind, ExpressionKind::Name(_))
+            && self
+                .references
+                .get(&module.key(value.id))
+                .is_some_and(|target| matches!(target, ReferenceTarget::Global(key) if is_prelude_type(key, "Table")))
+    }
+
+    /// After the arguments of `Table.find(t, key)` or `Table.range(t,
+    /// prefix)`: the key takes its type from the table's key columns, so a
+    /// literal in it gets a column's type (02 §07.02.06). A table whose row
+    /// isn't known yet, or a key of the wrong shape, is left to
+    /// `check_tables`.
+    pub(crate) fn unify_lookup_key(
+        &mut self,
+        module_index: usize,
+        callee: &Expression,
+        arguments: &[Expression],
+    ) {
+        let module = &self.project.modules[module_index];
+        let ExpressionKind::Field { value, name } = &callee.kind else {
+            return;
+        };
+        if sorted_role(name) != SortedRole::Lookup
+            || arguments.len() != 2
+            || !self.names_table(module, value)
+        {
+            return;
+        }
+        let types = |this: &Self, argument: &Expression| {
+            this.output
+                .expression_types
+                .get(&module.key(argument.id))
+                .map(|ty| unwrap_reference_type(this.resolve_type(ty)))
+        };
+        let (Some(table), Some(given)) = (types(self, &arguments[0]), types(self, &arguments[1]))
+        else {
+            return;
+        };
+        let Some((TableView::Table, row)) = table_view(&table) else {
+            return;
+        };
+        let row = self.resolve_type(&row);
+        let Some(key) = self.sort_key(&row) else {
+            return;
+        };
+        let Some(prefix) = self.lookup_prefix(&key, &given, name == "find") else {
+            return;
+        };
+        let range = module.source.range(arguments[1].span);
+        self.unify(given, prefix, range, "a sorted table's key");
+    }
+
+    /// Whether `callee` with `arguments` is `Table.find(t, key)` or
+    /// `Table.range(t, prefix)`.
+    pub(crate) fn is_table_lookup(
+        &self,
+        module_index: usize,
+        callee: &Expression,
+        arguments: &[Expression],
+    ) -> bool {
+        let module = &self.project.modules[module_index];
+        matches!(&callee.kind, ExpressionKind::Field { value, name }
+            if sorted_role(name) == SortedRole::Lookup
+                && arguments.len() == 2
+                && self.names_table(module, value))
+    }
+
+    /// The type a lookup's key is checked against before it is inferred,
+    /// from the table's key and the key's written shape: a tuple of `n`
+    /// elements is the first `n` columns, a literal the first column.
+    /// `None` for any other key, which is matched once inferred.
+    pub(crate) fn lookup_key_expected(
+        &mut self,
+        module_index: usize,
+        table: &Expression,
+        written: &Expression,
+    ) -> Option<Type> {
+        let module = &self.project.modules[module_index];
+        let ty = self
+            .output
+            .expression_types
+            .get(&module.key(table.id))?
+            .clone();
+        let ty = unwrap_reference_type(self.resolve_type(&ty));
+        let Some((TableView::Table, row)) = table_view(&ty) else {
+            return None;
+        };
+        let row = self.resolve_type(&row);
+        let key = self.sort_key(&row)?;
+        let columns = match &written.kind {
+            ExpressionKind::Tuple(elements) => elements.len(),
+            ExpressionKind::Literal(_)
+            | ExpressionKind::Unary {
+                operator: UnaryOperator::Negative,
+                ..
+            } => 1,
+            _ => return None,
+        };
+        if columns == 0 || columns > key.len() {
+            return None;
+        }
+        Some(if columns == 1 {
+            key[0].1.clone()
+        } else {
+            Type::Tuple(key[..columns].iter().map(|(_, ty)| ty.clone()).collect())
+        })
+    }
+
+    /// The key, or the prefix of it, that `given` is written as: a tuple
+    /// of the first columns, or the first column's value alone; `whole`
+    /// asks for every column. `None` when `given` has more columns than
+    /// the key, or, for `whole`, fewer.
+    fn lookup_prefix(&self, key: &[(String, Type)], given: &Type, whole: bool) -> Option<Type> {
+        let first = key.first().map(|(_, ty)| ty)?;
+        let columns = match given {
+            Type::Tuple(elements)
+                if !matches!(first, Type::Tuple(_))
+                    || matches!(
+                        elements.first().map(|ty| self.resolve_type(ty)),
+                        Some(Type::Tuple(_))
+                    ) =>
+            {
+                elements.len()
+            }
+            Type::Variable(_) if whole => key.len(),
+            _ => 1,
+        };
+        if columns > key.len() || (whole && columns != key.len()) {
+            return None;
+        }
+        Some(if columns == 1 {
+            first.clone()
+        } else {
+            Type::Tuple(key[..columns].iter().map(|(_, ty)| ty.clone()).collect())
+        })
+    }
+
+    /// T0089 for an operation that would unsort a sorted table, T0091 for
+    /// a key operation on one that isn't sorted or a key of the wrong
+    /// shape (02 §07.02.06).
+    fn check_sorted_call(&mut self, call: &TableCall, row: &Type) {
+        let role = sorted_role(&call.name);
+        if role == SortedRole::Any {
+            return;
+        }
+        let key = self.sort_key(row);
+        let name = display_type(row);
+        match (role, &key) {
+            (SortedRole::Unsorts, Some(_)) => {
+                let instead = match call.name.as_str() {
+                    "swapRemove" => "use `Table.remove`, which keeps the order",
+                    "sortBy" => "a sorted table is always in its key order",
+                    _ => "use `Table.add`, which puts a row at its place",
+                };
+                self.error(
+                    "T0089",
+                    format!(
+                        "`Table.{}` would put the rows of `{name}` out of their `@sorted` order; {instead}",
+                        call.name
+                    ),
+                    call.range.clone(),
+                );
+            }
+            (SortedRole::Keyed | SortedRole::Lookup, None) => self.error(
+                "T0091",
+                format!(
+                    "`Table.{}` needs a sorted table, but `{name}` is not declared `@sorted(column, …)`",
+                    call.name
+                ),
+                call.range.clone(),
+            ),
+            (SortedRole::Lookup, Some(key)) if !call.value => {
+                let Some(given) = call.nodes.get(2).and_then(|node| {
+                    let ty = self.output.expression_types.get(node)?;
+                    Some(unwrap_reference_type(self.resolve_type(ty)))
+                }) else {
+                    return;
+                };
+                if given == Type::Error || self.lookup_prefix(key, &given, call.name == "find").is_some() {
+                    return;
+                }
+                let columns: Vec<String> = key.iter().map(|(_, ty)| display_type(ty)).collect();
+                let written = if call.name == "find" {
+                    format!("its whole key, `({})`", columns.join(", "))
+                } else {
+                    format!(
+                        "a prefix of its key, the first one or more of `({})`",
+                        columns.join(", ")
+                    )
+                };
+                self.error(
+                    "T0091",
+                    format!(
+                        "`Table.{}` on a table of `{name}` takes {written}, but this is `{}`",
+                        call.name,
+                        display_type(&given)
+                    ),
+                    call.range.clone(),
+                );
+            }
+            _ => {}
         }
     }
 
@@ -464,13 +714,16 @@ impl<'a> TypeChecker<'a> {
                 );
                 continue;
             }
+            if !call.prelude {
+                self.check_sorted_call(&call, &row);
+            }
             if HANDLE_OPERATIONS.contains(&call.name.as_str()) && !call.prelude {
                 if let Type::Named(key, _) = &row {
                     let handles = self
                         .declarations
                         .type_definitions
                         .get(key)
-                        .and_then(|(_, declaration)| declaration.table)
+                        .and_then(|(_, declaration)| declaration.table.as_ref())
                         .is_some_and(|options| options.handles);
                     if self.valid_row(&row, false).is_none() && !handles {
                         self.error(
@@ -589,7 +842,11 @@ impl<'a> TypeChecker<'a> {
                 }
                 TypeDefinition::Union(variants) => {
                     let range = module.source.range(declaration.span);
-                    if declaration.table.is_some_and(|options| options.handles) {
+                    if declaration
+                        .table
+                        .as_ref()
+                        .is_some_and(|options| options.handles)
+                    {
                         self.error(
                             "T0077",
                             format!(
@@ -617,6 +874,157 @@ impl<'a> TypeChecker<'a> {
             };
             for (row, fields) in &rows {
                 self.check_flattened_fields(module_index, row, fields);
+            }
+            self.check_sort_key(module_index, &key, &declaration);
+        }
+    }
+
+    /// The key columns of each `@sorted` table of a record (02 §07.02.06).
+    pub(crate) fn sort_keys(&self) -> BTreeMap<SymbolKey, Vec<String>> {
+        self.declarations
+            .type_definitions
+            .iter()
+            .filter(|(_, (_, declaration))| {
+                matches!(declaration.definition, TypeDefinition::Record(_))
+            })
+            .filter_map(|(key, (_, declaration))| {
+                let options = declaration.table.as_ref()?;
+                let columns: Vec<String> = options
+                    .sorted
+                    .iter()
+                    .map(|column| column.name.clone())
+                    .collect();
+                (!columns.is_empty()).then(|| (key.clone(), columns))
+            })
+            .collect()
+    }
+
+    /// The key columns of `row`, with their types, when it is a `@sorted`
+    /// table's row type (02 §07.02.06).
+    pub(crate) fn sort_key(&mut self, row: &Type) -> Option<Vec<(String, Type)>> {
+        let Type::Named(key, _) = row else {
+            return None;
+        };
+        let (_, declaration) = self.declarations.type_definitions.get(key)?;
+        let TypeDefinition::Record(fields) = &declaration.definition else {
+            return None;
+        };
+        let columns: Vec<FieldDeclaration> = declaration
+            .table
+            .as_ref()?
+            .sorted
+            .iter()
+            .map(|column| {
+                fields
+                    .iter()
+                    .find(|field| field.name == column.name)
+                    .cloned()
+            })
+            .collect::<Option<_>>()?;
+        if columns.is_empty() {
+            return None;
+        }
+        Some(
+            columns
+                .iter()
+                .map(|field| {
+                    (
+                        field.name.clone(),
+                        self.type_from_expression_for_field(row, field),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    /// T0088 for a `@sorted` key: at least one column, each a field of the
+    /// row record named once, not `@flatten`, with `Ord`; never on a table
+    /// of a union (02 §07.02.06).
+    fn check_sort_key(
+        &mut self,
+        module_index: usize,
+        key: &SymbolKey,
+        declaration: &TypeDeclaration,
+    ) {
+        let Some(options) = &declaration.table else {
+            return;
+        };
+        let Some(attribute) = options.sorted_span else {
+            return;
+        };
+        let module = &self.project.modules[module_index];
+        let attribute = module.source.range(attribute);
+        let TypeDefinition::Record(fields) = &declaration.definition else {
+            self.error(
+                "T0088",
+                format!(
+                    "a table of the union `{}` keeps one sub-table per variant, so it can't be sorted; sort a table of each variant's record",
+                    key.name
+                ),
+                attribute,
+            );
+            return;
+        };
+        if options.sorted.is_empty() {
+            self.error(
+                "T0088",
+                format!(
+                    "`@sorted` on `{}` names no column; name the key columns, as in `@sorted(id)`",
+                    key.name
+                ),
+                attribute,
+            );
+            return;
+        }
+        let row = Type::Named(key.clone(), Vec::new());
+        let mut seen = BTreeSet::new();
+        for column in &options.sorted {
+            let range = self.project.modules[module_index].source.range(column.span);
+            if !seen.insert(column.name.as_str()) {
+                self.error(
+                    "T0088",
+                    format!("`@sorted` names `{}` twice", column.name),
+                    range,
+                );
+                continue;
+            }
+            let Some(field) = fields.iter().find(|field| field.name == column.name) else {
+                self.error(
+                    "T0088",
+                    format!(
+                        "`@sorted` names `{}`, but `{}` has no such field",
+                        column.name, key.name
+                    ),
+                    range,
+                );
+                continue;
+            };
+            if field.flatten {
+                self.error(
+                    "T0088",
+                    format!(
+                        "`{}` is `@flatten`, so it has no column of its own to sort by; declare it without `@flatten` to sort by it",
+                        column.name
+                    ),
+                    range,
+                );
+                continue;
+            }
+            let ty = self.type_from_expression_for_field(&row, field);
+            if ty != Type::Error && !self.has_operator(&ty, "Ord") {
+                let blocker = self
+                    .derived_blocker(&ty, "Ord")
+                    .map(|blocker| format!(": {blocker}"))
+                    .unwrap_or_default();
+                self.error(
+                    "T0088",
+                    format!(
+                        "`@sorted` orders by `{}`, but its type `{}` has no `Ord`{blocker}",
+                        column.name,
+                        display_type(&ty)
+                    ),
+                    range,
+                );
             }
         }
     }

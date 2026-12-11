@@ -480,7 +480,9 @@ impl<'a> TypeChecker<'a> {
             Type::Error
         } else {
             let mutable = *operator == UnaryOperator::BorrowMutable;
-            if mutable && !self.is_mutable_place(module, operand) {
+            if mutable && self.report_key_column_write(module_index, operand) {
+                Type::Error
+            } else if mutable && !self.is_mutable_place(module, operand) {
                 self.error(
                     "T0073",
                     "a mutable borrow requires a mutable place",
@@ -1190,10 +1192,15 @@ impl<'a> TypeChecker<'a> {
             );
         }
         self.expect_call_result(&result, expected, module.source.range(span));
-        let placeholders = self.infer_arguments(module_index, arguments, &parameters);
+        let placeholders = if self.is_table_lookup(module_index, callee, arguments) {
+            self.infer_lookup_arguments(module_index, arguments, &parameters)
+        } else {
+            self.infer_arguments(module_index, arguments, &parameters)
+        };
         // The impls of a generic callee's bounds fix more of its type
         // arguments: `E` in `S: Sequence<Item = E>`.
         self.apply_bound_equations(pending_since);
+        self.unify_lookup_key(module_index, callee, arguments);
         if placeholders.is_empty() {
             return result;
         }
@@ -1405,6 +1412,32 @@ impl<'a> TypeChecker<'a> {
 
     /// Checks each argument against its parameter. Returns the types of
     /// the `$` arguments, in order.
+    /// The arguments of `Table.find(t, key)` or `Table.range(t, prefix)`:
+    /// the table first, then the key against the columns its written
+    /// shape names, so its literals take the columns' types (02 §07.02.06).
+    fn infer_lookup_arguments(
+        &mut self,
+        module_index: usize,
+        arguments: &[Expression],
+        parameters: &[Type],
+    ) -> Vec<Type> {
+        let mut placeholders =
+            self.infer_arguments(module_index, &arguments[..1], &parameters[..1]);
+        let expected = self.lookup_key_expected(module_index, &arguments[0], &arguments[1]);
+        if let Some(expected) = expected {
+            // A key is read, so its parameter is a view of `K`.
+            let key = match self.resolve_type(&parameters[1]) {
+                Type::Reference { target, .. } => *target,
+                other => other,
+            };
+            let module = &self.project.modules[module_index];
+            let range = module.source.range(arguments[1].span);
+            self.unify(key, expected, range, "a sorted table's key");
+        }
+        placeholders.extend(self.infer_arguments(module_index, &arguments[1..], &parameters[1..]));
+        placeholders
+    }
+
     fn infer_arguments(
         &mut self,
         module_index: usize,

@@ -619,10 +619,15 @@ pub(super) fn type_infos_for_module(
                 variants,
                 associated_types: Vec::new(),
                 traits: Vec::new(),
-                table: type_declaration.table.map(|options| TableInfo {
+                table: type_declaration.table.as_ref().map(|options| TableInfo {
                     handles: options.handles,
                     storage: (kind == TypeDefinitionKind::Union)
                         .then(|| "soa-per-variant".to_owned()),
+                    sorted: options
+                        .sorted
+                        .iter()
+                        .map(|column| column.name.clone())
+                        .collect(),
                 }),
                 thread_safety: None,
                 derived_traits: Vec::new(),

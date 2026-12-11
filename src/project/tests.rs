@@ -440,6 +440,10 @@ fn accepts_the_same_allocating_operations_as_before() {
         "Table.tryExtend",
         "Table.extendRows",
         "Table.tryExtendRows",
+        "Table.add",
+        "Table.tryAdd",
+        "Table.addHandle",
+        "Table.tryAddHandle",
     ];
     assert_same_set(&before, |known| known.allocates);
 }

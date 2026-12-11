@@ -291,6 +291,7 @@ fn accepts_every_benchmark_program_with_its_checksum() {
         ("mixed-shapes", "369840"),
         ("grouped-shapes", "369840"),
         ("table-shapes", "369840"),
+        ("sorted-lookup", "6736"),
     ];
     // Programs that call C: the interpreter can't run them, so they are
     // only checked here and run natively

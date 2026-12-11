@@ -320,6 +320,9 @@ impl<'a> TypeChecker<'a> {
                 );
             }
             let mutable = binding.mode == BindingMode::MutableBorrow;
+            if mutable {
+                self.report_key_column_write(module_index, &binding.value);
+            }
             if mutable && !self.is_mutable_place(module, &binding.value) {
                 self.error(
                     "T0024",
@@ -555,6 +558,7 @@ impl<'a> TypeChecker<'a> {
         // A `T` assigned to a `Box<T>` place writes the boxed value
         // (02 §06.02); a place that isn't writable is T0013 below, and the
         // value is still checked as a `T`.
+        self.report_key_column_write(module_index, target);
         let problem = (!viewed_box)
             .then(|| self.place_write_problem(module, target))
             .flatten();
@@ -709,6 +713,7 @@ impl<'a> TypeChecker<'a> {
             );
             self.require_numeric(&common, module, span, "compound assignment");
         }
+        self.report_key_column_write(module_index, target);
         if let Some(problem) = self.place_write_problem(module, target) {
             self.error(
                 "T0013",
@@ -840,6 +845,7 @@ impl<'a> TypeChecker<'a> {
                 }),
                 Type::Reference { .. } => None,
                 _ if binding_mutable => {
+                    self.report_key_column_write(module_index, iterable);
                     if let Some(problem) = self.place_write_problem(module, iterable) {
                         self.error(
                             "T0013",

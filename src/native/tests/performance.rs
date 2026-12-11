@@ -134,7 +134,7 @@ fn accepts_the_same_semantic_report_from_two_builds() {
 /// Every benchmark with a Rust twin, and the sizes its timed runs use
 /// (07 §16.01). Each Rust twin takes its sizes the
 /// same way, so both sides fold the same constants.
-const BENCHMARKS: [Benchmark; 10] = [
+const BENCHMARKS: [Benchmark; 11] = [
     Benchmark {
         name: "numeric-kernels",
         sizes: &[("size", 2_000_000), ("steps", 40)],
@@ -174,6 +174,10 @@ const BENCHMARKS: [Benchmark; 10] = [
     Benchmark {
         name: "table-shapes",
         sizes: &[("size", 3_000_000), ("steps", 40)],
+    },
+    Benchmark {
+        name: "sorted-lookup",
+        sizes: &[("size", 1_000_000), ("steps", 4_000_000)],
     },
 ];
 

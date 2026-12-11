@@ -452,6 +452,9 @@ pub struct TypeCheckOutput {
     /// Each record's and union's derived traits (01 §05.04.07): those no
     /// impl writes.
     pub derived_traits: BTreeMap<SymbolKey, Vec<derived::DerivedTrait>>,
+    /// Each `@sorted` table row type's key columns, in order
+    /// (02 §07.02.06).
+    pub sort_keys: BTreeMap<SymbolKey, Vec<String>>,
     /// Each lambda's `Send` and `Sync`, from its final captures.
     pub closure_thread_safety: BTreeMap<NodeKey, threads::ThreadSafety>,
     /// Each method an impl inherits from its trait's default,
@@ -614,6 +617,7 @@ impl<'a> TypeChecker<'a> {
         let thread_safety = self.thread_safety_of_types();
         let closure_thread_safety = self.thread_safety_of_closures();
         let derived_traits = self.derived_traits_of_types();
+        let sort_keys = self.sort_keys();
 
         self.output.expressions = std::mem::take(&mut self.output.expressions)
             .into_iter()
@@ -725,6 +729,7 @@ impl<'a> TypeChecker<'a> {
             dynamic_traits,
             thread_safety,
             derived_traits,
+            sort_keys,
             closure_thread_safety,
             inherited,
             diagnostics: self.output.diagnostics,

@@ -157,6 +157,9 @@ impl<'a> TypeChecker<'a> {
                     );
                     return Type::Error;
                 }
+                if self.report_key_column_write(module_index, operand) {
+                    return Type::Error;
+                }
                 if let Some(problem) = self.place_write_problem(module, operand) {
                     self.error(
                         "T0013",

@@ -295,7 +295,10 @@ pub fn record_table(
                         .filter(|field| field.flatten)
                         .map(|field| field.name.clone())
                         .collect(),
-                    handles: type_decl.table.is_some_and(|options| options.handles),
+                    handles: type_decl
+                        .table
+                        .as_ref()
+                        .is_some_and(|options| options.handles),
                 },
             );
         }

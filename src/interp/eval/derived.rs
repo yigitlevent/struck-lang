@@ -318,7 +318,7 @@ impl<'a> Interpreter<'a> {
 }
 
 /// The value behind any references.
-fn settled(mut value: Value<'_>) -> Eval<'_, Value<'_>> {
+pub(super) fn settled(mut value: Value<'_>) -> Eval<'_, Value<'_>> {
     while let Value::Ref(place) = value {
         value = peek(&place)?;
     }

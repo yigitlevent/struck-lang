@@ -19,6 +19,7 @@ mod raw_pointers;
 mod rename;
 mod scope;
 mod signature;
+mod sorted_tables;
 mod symbols;
 mod testing;
 mod threads;

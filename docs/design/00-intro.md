@@ -103,6 +103,7 @@ let totalHealth(players: Table<Player>): f32 {
   - [§07.02.03 Row views](./02-memory/07.02-column-and-row-access/07.02.03-row-views.md)
   - [§07.02.04 Handles](./02-memory/07.02-column-and-row-access/07.02.04-handles.md)
   - [§07.02.05 Tables of a union](./02-memory/07.02-column-and-row-access/07.02.05-tables-of-a-union.md)
+  - [§07.02.06 Sorted tables](./02-memory/07.02-column-and-row-access/07.02.06-sorted-tables.md)
 - [§07.03 Collection and view types](./02-memory/07.03-collection-and-view-types/index.md)
   - [§07.03.01 The standard types](./02-memory/07.03-collection-and-view-types/07.03.01-the-standard-types.md)
   - [§07.03.02 Indexing](./02-memory/07.03-collection-and-view-types/07.03.02-indexing.md)
