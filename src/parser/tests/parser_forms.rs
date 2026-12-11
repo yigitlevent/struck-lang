@@ -250,3 +250,50 @@ fn rejects_a_prefix_try_with_the_stage_as_its_repair() {
         );
     }
 }
+
+#[test]
+fn accepts_a_match_stage_as_a_match_of_the_piped_value() {
+    let source = "let main() {\n  let a = read(path) |> match ($) {\n    .Some(v) => { v }\n    .None => { 0 }\n  } |> double($);\n}";
+    let output = parse_code(source);
+    assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    let a = bound(&output, "a");
+    let ExpressionKind::Binary {
+        operator: BinaryOperator::Pipeline,
+        left,
+        ..
+    } = &a.kind
+    else {
+        panic!("expected the match piped on, got {a:?}");
+    };
+    let ExpressionKind::Match { scrutinee, arms } = &left.kind else {
+        panic!("expected a match, got {left:?}");
+    };
+    assert!(
+        text(source, left.span).starts_with("read(path) |> match ($) {"),
+        "the match spans the stage from the piped value {:?}",
+        text(source, left.span)
+    );
+    assert!(text(source, left.span).ends_with('}'), "{left:?}");
+    assert_eq!(text(source, scrutinee.span), "read(path)");
+    assert_eq!(text(source, arms[0].span), ".Some(v) => { v }");
+}
+
+#[test]
+fn rejects_a_placeholder_in_a_match_stage_that_is_not_its_subject() {
+    let source = "let main() {\n  let a = x |> match (f($)) {\n    .Some(v) => { v }\n  };\n  let b = x |> match ($) {\n    .Some(v) => { add(v, $) }\n  };\n  let c = x |> match (mut $) {\n    .Some(v) => { v }\n  };\n  let d = match ($) {\n    .Some(v) => { v }\n  };\n  let e = x |> match ($) {\n    .Some(v) => { v |> add($, 1) }\n  };\n}";
+    let output = parse_code(source);
+    let codes: Vec<_> = output.diagnostics.iter().map(|d| d.code.as_str()).collect();
+    assert_eq!(codes, ["P0032"; 4], "{:?}", output.diagnostics);
+    let starts: Vec<_> = output
+        .diagnostics
+        .iter()
+        .map(|d| d.primary.start_byte as usize)
+        .collect();
+    assert_eq!(source[starts[0]..].chars().next(), Some('$'), "{starts:?}");
+    assert!(source[starts[1]..].starts_with("$) }"), "{starts:?}");
+    assert!(source[starts[2]..].starts_with("mut $"), "{starts:?}");
+    assert!(
+        source[starts[3]..].starts_with("$) {\n    .Some(v) => { v }\n  };\n  let e"),
+        "{starts:?}"
+    );
+}

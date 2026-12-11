@@ -66,6 +66,9 @@ struct Parser<'a> {
     /// The field shorthand argument being parsed, if any (06 §15.08
     /// "Field shorthand").
     shorthand: Option<Shorthand>,
+    /// The `$` of each `match ($)` that no pipeline stage has taken yet;
+    /// those left when the module ends are `P0032` (06 §15.08 "Pipelines").
+    match_stages: Vec<Span>,
 }
 
 /// A call argument that starts with `.field`: a lambda of one parameter,

@@ -37,6 +37,40 @@ impl<'a> Parser<'a> {
                 self.leave(levels);
                 return None;
             };
+            // `x |> match ($) { … }` is `match (x) { … }` (06 §15.08
+            // "Pipelines").
+            if let ExpressionKind::Match { scrutinee, arms } = &mut right.kind {
+                if let Some(index) = self
+                    .match_stages
+                    .iter()
+                    .position(|span| *span == scrutinee.span)
+                {
+                    self.match_stages.remove(index);
+                    let span = Span {
+                        start: expression.span.start,
+                        end: right.span.end,
+                    };
+                    let stray: Vec<Span> = arms
+                        .iter()
+                        .flat_map(|arm| {
+                            arm.guard
+                                .iter()
+                                .flat_map(stray_placeholders)
+                                .chain(block_placeholders(&arm.block))
+                        })
+                        .collect();
+                    for extra in self.unclaimed(stray) {
+                        self.match_stage_error(
+                            extra,
+                            "the piped value fills the `match`'s subject; bind it in the arm's pattern",
+                        );
+                    }
+                    **scrutinee = expression;
+                    right.span = span;
+                    expression = right;
+                    continue;
+                }
+            }
             // `x |> f(mut $)` marks the piped value: it is `(mut x) |> f($)`,
             // so the call sees `f(mut x)` (03 §09.04.01).
             if let ExpressionKind::Call { arguments, .. } = &mut right.kind {
@@ -917,10 +951,69 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// A `match`'s subject. `$` alone is the piped value of the stage the
+    /// `match` is (06 §15.08 "Pipelines"); `parse_pipeline` takes it. A
+    /// marked `$` or a `$` beside other code in the subject is `P0032`.
+    fn parse_match_subject(&mut self) -> Option<Expression> {
+        let marked = matches!(
+            self.current().kind,
+            TokenKind::Keyword(Keyword::Mut | Keyword::Move)
+        ) && matches!(self.peek_n(1).kind, TokenKind::Symbol(Symbol::Dollar));
+        if marked {
+            let start = self.bump().span.start;
+            let span = self.bump().span;
+            self.match_stage_error(
+                Span {
+                    start,
+                    end: span.end,
+                },
+                "a `match` subject has no mark; write `match ($)`",
+            );
+            self.match_stages.push(span);
+            return Some(Expression {
+                id: self.node_id(),
+                kind: ExpressionKind::Placeholder,
+                span,
+            });
+        }
+        if self.at_symbol(Symbol::Dollar)
+            && matches!(self.peek_n(1).kind, TokenKind::Symbol(Symbol::RightParen))
+        {
+            let span = self.bump().span;
+            self.match_stages.push(span);
+            return Some(Expression {
+                id: self.node_id(),
+                kind: ExpressionKind::Placeholder,
+                span,
+            });
+        }
+        let subject = self.parse_expression()?;
+        for span in self.unclaimed(stray_placeholders(&subject)) {
+            self.match_stage_error(
+                span,
+                "a `match` stage's subject is `$` alone; match the piped value with `match ($)`",
+            );
+        }
+        Some(subject)
+    }
+
+    /// `spans` less the subjects of `match ($)` forms, which are reported
+    /// on their own.
+    fn unclaimed(&self, spans: Vec<Span>) -> Vec<Span> {
+        spans
+            .into_iter()
+            .filter(|span| !self.match_stages.contains(span))
+            .collect()
+    }
+
+    pub(crate) fn match_stage_error(&mut self, span: Span, message: &str) {
+        self.error("P0032", message, self.source.range(span));
+    }
+
     pub(crate) fn parse_match_expression(&mut self) -> Option<Expression> {
         let start = self.bump().span.start;
         self.expect_symbol(Symbol::LeftParen, "expected `(` after `match`");
-        let scrutinee = self.parse_expression()?;
+        let scrutinee = self.parse_match_subject()?;
         self.expect_symbol(Symbol::RightParen, "expected `)` after scrutinee");
         self.expect_symbol(Symbol::LeftBrace, "expected `{` before match arms");
         let mut arms = Vec::new();
@@ -1072,6 +1165,37 @@ impl<'a> Parser<'a> {
                 arguments,
             },
             span,
+        }
+    }
+}
+
+/// The `$` in `expression` that no pipeline stage inside it fills: each is
+/// out of place in a `match` stage (06 §15.08 "Pipelines").
+fn stray_placeholders(expression: &Expression) -> Vec<Span> {
+    let mut finder = Placeholders(Vec::new());
+    finder.visit_expression(expression);
+    finder.0
+}
+
+fn block_placeholders(block: &Block) -> Vec<Span> {
+    let mut finder = Placeholders(Vec::new());
+    finder.visit_block(block);
+    finder.0
+}
+
+struct Placeholders(Vec<Span>);
+
+impl<'ast> Visitor<'ast> for Placeholders {
+    fn visit_expression(&mut self, expression: &'ast Expression) {
+        match &expression.kind {
+            ExpressionKind::Placeholder => self.0.push(expression.span),
+            // A later stage's `$` is that stage's.
+            ExpressionKind::Binary {
+                operator: BinaryOperator::Pipeline,
+                left,
+                ..
+            } => self.visit_expression(left),
+            _ => walk_expression(self, expression),
         }
     }
 }

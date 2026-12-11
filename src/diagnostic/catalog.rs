@@ -266,6 +266,12 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         cause: "`try` is a pipeline stage (03 §09.05 \"Propagation with `try`\"): `parse(text) |> try`, not `try parse(text)`. The proven repair writes the stage, with parentheses where an operator beside it binds tighter; `struck fix` applies it.",
     },
     DiagnosticCode {
+        code: "P0032",
+        summary: "`$` in a `match` stage that is not its subject",
+        rule: "syntax.pipeline_match_placeholder",
+        cause: "`x |> match ($) { … }` matches the piped value (06 §15.08 \"Pipelines\"): the subject is `$` alone, with no mark, and the stage is a pipeline's. A `$` in the subject beside other code, in an arm or in a guard, or a `match ($)` outside a pipeline has no value to fill it. Match the piped value with `match ($)`, and bind it in the arm's pattern.",
+    },
+    DiagnosticCode {
         code: "R0001",
         summary: "Duplicate declaration",
         rule: "resolution.duplicate_declaration",

@@ -19,6 +19,7 @@ impl<'a> Parser<'a> {
             viewed_argument: false,
             sections: Vec::new(),
             shorthand: None,
+            match_stages: Vec::new(),
             tests: 0,
         }
     }
@@ -197,8 +198,10 @@ impl<'a> Parser<'a> {
     pub(crate) fn parse_module(mut self) -> ParseOutput {
         let mut declarations = Vec::new();
         while !self.at_eof() {
-            // Sections of a block that failed to parse are dropped with it.
+            // Sections of a block that failed to parse are dropped with it,
+            // as are its `match ($)` subjects.
             self.sections.clear();
+            self.match_stages.clear();
             let start_position = self.position;
             let attribute_start = self.current().span.start;
             let mut attributes = self.parse_attributes();
@@ -360,6 +363,14 @@ impl<'a> Parser<'a> {
                         kind,
                         span: Span { start, end },
                     });
+                }
+                // A `match ($)` no stage took is outside a pipeline (06
+                // §15.08 "Pipelines").
+                for span in std::mem::take(&mut self.match_stages) {
+                    self.match_stage_error(
+                        span,
+                        "`match ($)` matches a pipeline's piped value; write it as a stage, `x |> match ($) { … }`",
+                    );
                 }
                 // A block's `when` sections follow it.
                 declarations.append(&mut self.sections);
