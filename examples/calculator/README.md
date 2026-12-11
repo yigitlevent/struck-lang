@@ -87,4 +87,4 @@ worked out by hand: the program has been type-checked, never run.
 - **stdin.** With input, `main` would become a read-eval-print loop.
 
 The friction met while writing it is collected in
-[Possible functional programming ideas](../../docs/plan/roadmap-rows-details.md#functional-programming).
+[Possible functional programming ideas](../../docs/roadmap/11-drafts.md#functional-programming).

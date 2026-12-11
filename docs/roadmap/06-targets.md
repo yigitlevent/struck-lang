@@ -1,0 +1,14 @@
+# Targets
+
+[Roadmap](00-index.md)
+
+| # | Item | Preq. | Work | Estimate | Complexity | Impact | Why it matters |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| <a id="row-19"></a>19 | More native targets | — | Layout facts, ABI fixtures and native code for ARM64 Linux, x86-64 Windows and ARM64 macOS; each is a target-table entry plus fixtures (04 §12.01). | 1–2 weeks | High | High | Only `x86_64-unknown-linux-gnu` builds today. |
+| <a id="row-20"></a>20 | WebAssembly and WASI | [19](#row-19) | The browser WebAssembly and WASI targets. | 2–3 weeks | Very high | High | The design requires the web as a target. |
+| <a id="row-21"></a>21 | JavaScript interop | [20](#row-20) | Calling JavaScript from Struck and back. | 2 weeks | High | High | A browser program needs the DOM and web APIs. |
+| <a id="row-22"></a>22 | Platform layer | [20](#row-20) | The `platform` standard-library layer and portability tests across targets. | 1–2 weeks | High | Medium | One program builds for every target. |
+| <a id="row-23"></a>23 | WebAssembly debugging | [20](#row-20) | Debug information and source maps. | 1 week | Medium | Medium | Browser devtools show Struck source. |
+| <a id="row-98"></a>98 | No threads on a target without them | [20](#row-20) | A target without threads (`wasm32`, row 20; no target without threads exists yet) rejects a use of `Thread`, `Scope`, `Mutex` or `RwLock` at compile time with a new M code (02 §08.03); atomics stay available there. The target table (`src/target/`) gains a `threads` field that the check reads. Tests: `rejects_thread_spawn_on_a_target_without_threads` and an accepting case for atomics on `wasm32`; docs 02 §08.03. | 0.5 day | Low | Medium | A program for a target that can't run threads fails at compile time, not at link or run time. |
+| <a id="row-205"></a>205 | A source folder for one target | [20](#row-20) | The manifest names a folder of sources that is built for one target only (a renderer for `wasm32`, a server for native). No attribute on a declaration. The row decides how a name declared in two target folders is checked, and whether `struck check` checks every target's folder. | 3–5 days | Medium | Medium | Code that builds for one target only has a place, with no conditional attribute on each declaration. |
+| <a id="row-232"></a>232 | Bundled cross-compilation | [19](#row-19) | The toolchain install carries C library headers and startup files for each supported target and a linker that handles all of them, so `struck build --target <t>` works on any host with nothing else installed. Settle whether targets are downloaded on first use and which C library is used: [draft §Bundled cross-compilation](11-drafts.md#bundled-cross-compilation). | 2–3 weeks | High | Medium | `--target aarch64-linux` works on a typical x86 machine, which has no linker or headers for it. |

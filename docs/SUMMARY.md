@@ -1,10 +1,25 @@
 # Summary
 
-[Struck](introduction.md)
+# Struck
 
-# Learn
+- [Struck](introduction.md)
 
-- [Learning Struck](book/intro.md)
+- [Changelog](changelog.md)
+
+- [Learn](book/intro.md)
+
+- [Roadmap](roadmap/00-index.md)
+  - [Language](roadmap/01-language.md)
+  - [Standard library](roadmap/02-standard-library.md)
+  - [Official packages](roadmap/03-official-packages.md)
+  - [Concurrency](roadmap/04-concurrency.md)
+  - [Performance](roadmap/05-performance.md)
+  - [Targets](roadmap/06-targets.md)
+  - [Tooling](roadmap/07-tooling.md)
+  - [Bugs](roadmap/08-bugs.md)
+  - [Maybe](roadmap/09-maybe.md)
+  - [Not planned](roadmap/10-not-planned.md)
+  - [Drafts](roadmap/11-drafts.md)
 
 # Reference
 
@@ -155,6 +170,7 @@
       - [§11.03.14 Schema: `signature.help`](design/04-compiler/11.03-semantic-analysis-and-the-agent-interface/11.03.14-schema-signature-help.md)
       - [§11.03.15 Schemas: `symbol.search`, `symbol.implementations`](design/04-compiler/11.03-semantic-analysis-and-the-agent-interface/11.03.15-schemas-symbol-search-symbol-implementations.md)
       - [§11.03.16 Schema: `tokens.classify`](design/04-compiler/11.03-semantic-analysis-and-the-agent-interface/11.03.16-schema-tokens-classify.md)
+      - [§11.03.17 Schema: `hints.list`](design/04-compiler/11.03-semantic-analysis-and-the-agent-interface/11.03.17-schema-hints-list.md)
     - [§11.04 Optimization priorities](design/04-compiler/11.04-optimization-priorities/index.md)
       - [§11.04.01 How the passes run](design/04-compiler/11.04-optimization-priorities/11.04.01-how-the-passes-run.md)
       - [§11.04.02 Constant folding and propagation](design/04-compiler/11.04-optimization-priorities/11.04.02-constant-folding-and-propagation.md)
@@ -226,7 +242,3 @@
     - [§16.03 Dynamic index disjointness](design/07-validation/16.03-dynamic-index-disjointness.md)
     - [§16.04 Capture-copy warning threshold](design/07-validation/16.04-capture-copy-warning-threshold.md)
     - [§16.05 WebAssembly backend](design/07-validation/16.05-webassembly-backend.md)
-
-# Project
-
-- [Changelog](changelog.md)

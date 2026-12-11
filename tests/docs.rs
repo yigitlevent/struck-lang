@@ -52,6 +52,18 @@ fn site_pages() -> Vec<PathBuf> {
     pages
 }
 
+/// The roadmap's pages. They are on the docs site, and they are not design
+/// pages: they change all the time, and no design page links one.
+fn roadmap_pages() -> Vec<PathBuf> {
+    let docs = design_root()
+        .parent()
+        .expect("docs/ holds design/")
+        .to_path_buf();
+    let mut pages = Vec::new();
+    files_with(&docs.join("roadmap"), &["md"], &mut pages);
+    pages
+}
+
 fn file_name(path: &Path) -> &str {
     path.file_name()
         .and_then(|name| name.to_str())
@@ -476,12 +488,12 @@ fn accepts_every_page_in_the_site_summary() {
         .into_iter()
         .map(|target| normalized(&docs.join(target)))
         .collect();
-    let site: BTreeSet<PathBuf> = site_pages().into_iter().collect();
+    let site: BTreeSet<PathBuf> = site_pages().into_iter().chain(roadmap_pages()).collect();
     let missing: Vec<String> = site.difference(&listed).map(|page| shown(page)).collect();
     let extra: Vec<String> = listed.difference(&site).map(|page| shown(page)).collect();
     assert!(
         missing.is_empty() && extra.is_empty(),
-        "docs/SUMMARY.md lists the site's pages and nothing else (no plan, no draft);\nmissing:\n{}\nnot site pages:\n{}",
+        "docs/SUMMARY.md lists the site's pages and nothing else (no plan);\nmissing:\n{}\nnot site pages:\n{}",
         missing.join("\n"),
         extra.join("\n")
     );

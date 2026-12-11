@@ -1,0 +1,8 @@
+# Bugs
+
+[Roadmap](00-index.md)
+
+| # | Item | Preq. | Work | Estimate | Complexity | Impact | Why it matters |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| <a id="row-239"></a>239 | One error for a string literal closed on the next line | — | A string literal left open at the end of a line is L0008, and the `"` that closes it on the next line opens a second string, which gives a second L0008 (`src/lexer/scanner.rs`). No lexer rule can tell the two quotes apart, so decide one: the lexer ends the open literal at the line's end and treats a lone `"` on the next line as its close, or the parser drops an L0008 that starts where an earlier one's line ended. Test: `rejects_…` in `src/lexer/tests.rs` that pins one L0008 for a literal split over two lines. | 0.5 day | Low | Low | A missing quote reports one error at the line that lacks it, not a second one at the line after. |
+| <a id="row-240"></a>240 | A `let` from a `mut` parameter of a `Copy` type moves it | — | `let f(mut a: i32, b: i32): unit { let t = a; a = b; }` is O0001 at `a = b`: "use of moved value `a`", moved at `let t = a`. 02 §06.01.04 "A `let` from a place" says a `Copy` value is copied. With the type stated (`let t: i32 = a;`) or with `a` a local `let mut`, the same code checks. So the `let` with no annotation decides view-or-move for a `mut` parameter before it asks whether the type is `Copy`. Find that decision in the ownership pass and ask `Copy` first. Test: `accepts_a_let_that_copies_a_mut_parameter` in `src/ownership/tests/`, and a conformance fixture with a run pin that swaps two `mut i32` parameters. | 0.5–1 day | Low | Medium | A swap through two `mut` parameters, the plainest use of them, checks without a type annotation on the temporary. |
