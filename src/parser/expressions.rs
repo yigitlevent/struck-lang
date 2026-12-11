@@ -711,8 +711,8 @@ impl<'a> Parser<'a> {
         Some(expression)
     }
 
-    /// An index or a `for` loop's iterable: an expression, or a range
-    /// `a..b` of two additive expressions (06 §15.10).
+    /// An index, a `for` loop's iterable or a parenthesized expression: an
+    /// expression, or a range `a..b` of two additive expressions (06 §15.10).
     pub(crate) fn parse_range_or_expression(&mut self) -> Option<Expression> {
         // A range's start is additive; anything else is a whole expression,
         // so `a < b..c` leaves `..` unparsed (P0001).
@@ -744,6 +744,29 @@ impl<'a> Parser<'a> {
                 end: Box::new(end),
             },
         })
+    }
+
+    /// Whether a `..` comes before the `)` that closes the group just
+    /// opened, outside any bracket nested in it.
+    fn range_before_close(&self) -> bool {
+        let mut depth = 0usize;
+        for offset in 0.. {
+            match &self.peek_n(offset).kind {
+                TokenKind::Eof => return false,
+                TokenKind::Symbol(Symbol::DotDot) if depth == 0 => return true,
+                TokenKind::Symbol(Symbol::LeftParen | Symbol::LeftBracket | Symbol::LeftBrace) => {
+                    depth += 1;
+                }
+                TokenKind::Symbol(
+                    Symbol::RightParen | Symbol::RightBracket | Symbol::RightBrace,
+                ) => match depth.checked_sub(1) {
+                    Some(inner) => depth = inner,
+                    None => return false,
+                },
+                _ => {}
+            }
+        }
+        false
     }
 
     /// `value::<A, B>` after a name or a field (06 §15.08 "Function calls").
@@ -842,9 +865,17 @@ impl<'a> Parser<'a> {
                     return self.parse_lambda(false, token.span.start);
                 }
                 self.bump();
-                let expression = self.parse_expression()?;
+                // `(a..b)` is a range as a value (02 §07.06.04 "Sequences").
+                // Only a `..` before the matching `)` tries one, so nested
+                // parentheses are parsed once each.
+                let expression = if self.range_before_close() {
+                    self.parse_range_or_expression()?
+                } else {
+                    self.parse_expression()?
+                };
+                let range = matches!(expression.kind, ExpressionKind::Range { .. });
                 // `(a, b, …)` is a tuple (06 §15.16 `tuple_expression`).
-                if self.take_symbol(Symbol::Comma).is_some() {
+                if !range && self.take_symbol(Symbol::Comma).is_some() {
                     let mut elements = vec![expression];
                     while !self.at_eof() && !self.at_symbol(Symbol::RightParen) {
                         elements.push(self.parse_expression()?);

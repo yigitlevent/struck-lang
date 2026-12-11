@@ -141,6 +141,9 @@ enum Source {
     /// A sequence made elsewhere: the `Box<dyn>` in `seq`, whose method
     /// gives the next element or `None`.
     Dynamic { seq: u32 },
+    /// `(a..b)`: the `usize` values from `first` up to `last`, the cursor
+    /// itself being each element.
+    Count { first: u32, last: u32 },
 }
 
 #[derive(Clone)]
@@ -194,6 +197,7 @@ impl Plan {
             Source::Text { text, .. } => out.push(*text),
             Source::Rows { table, .. } => out.push(*table),
             Source::Dynamic { seq } => out.push(*seq),
+            Source::Count { first, last } => out.extend([*first, *last]),
         }
         for (step, count) in &self.steps {
             match step {
@@ -246,6 +250,10 @@ impl Plan {
             Source::Text { text, .. } => at(text),
             Source::Rows { table, .. } => at(table),
             Source::Dynamic { seq } => at(seq),
+            Source::Count { first, last } => {
+                at(first);
+                at(last);
+            }
         }
         for (step, count) in &mut self.steps {
             match step {
@@ -295,6 +303,18 @@ impl Plan {
 enum Sink {
     Fold {
         acc: u32,
+        f: Callable,
+    },
+    /// `tryFold` (`folds`) or `tryForEach`: `out` always holds a whole
+    /// `Result`, `Ok` with the accumulator until an `Err` stops the chain.
+    Try {
+        folds: bool,
+        f: Callable,
+        out: u32,
+        ok: u32,
+        value: (u32, IrType),
+    },
+    ForEach {
         f: Callable,
     },
     Sum {
@@ -552,6 +572,9 @@ impl<'a> FnLowerer<'_, 'a> {
         if let Some(key) = self.sequence_local(expression) {
             return Ok(self.plans.remove(&key));
         }
+        if let ExpressionKind::Range { start, end } = &expression.kind {
+            return self.range_plan(start, end, expression.span);
+        }
         let Some(stage) = link(expression) else {
             // A sequence made elsewhere: its value, pulled through its
             // method.
@@ -640,6 +663,41 @@ impl<'a> FnLowerer<'_, 'a> {
             steps: Vec::new(),
             cursor: None,
         }))
+    }
+
+    /// The plan of `(a..b)`: both ends evaluated, in order, and counted
+    /// from `a` (02 §07.06.04 "Sequences").
+    fn range_plan(
+        &mut self,
+        start: &'a Expression,
+        end: &'a Expression,
+        span: Span,
+    ) -> Lowered<Option<Plan>> {
+        let Some(first) = self.expression(start)? else {
+            return Ok(None);
+        };
+        let first = self.usize_local(first, span);
+        let Some(last) = self.expression(end)? else {
+            return Ok(None);
+        };
+        let last = self.usize_local(last, span);
+        Ok(Some(Plan {
+            source: Source::Count { first, last },
+            element: USIZE,
+            steps: Vec::new(),
+            cursor: None,
+        }))
+    }
+
+    /// `(a..b)` as a value that leaves where it is made: a boxed sequence.
+    pub(super) fn range_value(&mut self, expression: &'a Expression) -> Lowered<Value> {
+        let Some(ty) = self.checked_type(self.key(expression.id)) else {
+            return Err(self.unsupported(expression.span, "a range outside a `for` loop"));
+        };
+        let Some(plan) = self.plan_of(expression, true)? else {
+            return Ok(None);
+        };
+        self.box_sequence(plan, &ty, expression.span).map(Some)
     }
 
     /// The plan of a call that makes a sequence: its arguments evaluated.
@@ -866,7 +924,11 @@ impl<'a> FnLowerer<'_, 'a> {
     pub(super) fn open(&mut self, plan: &mut Plan, loc: Loc) {
         let zero = Operand::Const(Constant::Int(0, IntKind::Usize));
         let index = self.local(USIZE, None);
-        self.assign(Place::local(index), Rvalue::Use(zero.clone()), loc);
+        let from = match &plan.source {
+            Source::Count { first, .. } => Operand::Copy(Place::local(*first)),
+            _ => zero.clone(),
+        };
+        self.assign(Place::local(index), Rvalue::Use(from), loc);
         let length = self.local(USIZE, None);
         let len = match &plan.source {
             Source::Refs { view, .. } | Source::Chunks { view, .. } => {
@@ -877,6 +939,7 @@ impl<'a> FnLowerer<'_, 'a> {
             Source::Drained { count, .. } => Rvalue::Use(Operand::Copy(Place::local(*count))),
             Source::Rows { table, .. } => Rvalue::Use(Operand::Copy(deref_field(*table, 1))),
             Source::Dynamic { .. } => Rvalue::Use(zero.clone()),
+            Source::Count { last, .. } => Rvalue::Use(Operand::Copy(Place::local(*last))),
         };
         self.assign(Place::local(length), len, loc);
         plan.cursor = Some((index, length));
@@ -1116,6 +1179,7 @@ impl<'a> FnLowerer<'_, 'a> {
     ) -> Rvalue {
         match source {
             Source::Dynamic { .. } => unreachable!("a sequence made elsewhere isn't indexed"),
+            Source::Count { .. } => Rvalue::Use(Operand::Copy(Place::local(index))),
             Source::Refs { view, mutable } => {
                 let mut at = Place::local(*view);
                 at.projections.push(Projection::Deref);
@@ -1368,6 +1432,52 @@ impl<'a> FnLowerer<'_, 'a> {
                 };
                 Sink::Fold { acc, f }
             }
+            "tryFold" | "tryForEach" => {
+                let folds = stage.operation == "tryFold";
+                let (IrType::Named(union), Some(ok)) = (&result, self.cx.variant(&result, "Ok"))
+                else {
+                    return Err(self.error(span, "a `tryFold` that isn't a `Result`"));
+                };
+                let union = *union;
+                let Some(value) = self.cx.field(&result, Some(ok), "value") else {
+                    return Err(self.error(span, "a `Result` without its `value`"));
+                };
+                let first = if folds {
+                    let Some(init) = stage.arguments.first() else {
+                        return Err(self.error(span, "`tryFold` without its first value"));
+                    };
+                    let Some(init) = self.expression(init)? else {
+                        return Ok(None);
+                    };
+                    init
+                } else {
+                    Operand::Const(Constant::Unit)
+                };
+                let out = self.local(result.clone(), None);
+                self.assign(
+                    Place::local(out),
+                    Rvalue::Aggregate(ir::AggregateKind::Variant(union, ok), vec![first]),
+                    loc,
+                );
+                let Some(f) =
+                    self.callable(stage.arguments.get(usize::from(folds)).copied(), span)?
+                else {
+                    return Ok(None);
+                };
+                Sink::Try {
+                    folds,
+                    f,
+                    out,
+                    ok,
+                    value,
+                }
+            }
+            "forEach" => {
+                let Some(f) = self.callable(stage.arguments.first().copied(), span)? else {
+                    return Ok(None);
+                };
+                Sink::ForEach { f }
+            }
             "sum" => Sink::Sum {
                 total: self.sum_state(&result, loc),
             },
@@ -1469,6 +1579,20 @@ impl<'a> FnLowerer<'_, 'a> {
                 self.drop_local(f.local, loc);
                 acc
             }
+            Sink::Try { f, out, .. } => {
+                self.drop_local(f.local, loc);
+                out
+            }
+            Sink::ForEach { f } => {
+                self.drop_local(f.local, loc);
+                let unit = self.local(IrType::Unit, None);
+                self.assign(
+                    Place::local(unit),
+                    Rvalue::Use(Operand::Const(Constant::Unit)),
+                    loc,
+                );
+                unit
+            }
             Sink::Sum { total } => self.sum_total(total, &result, loc),
             Sink::Count { count } => count,
             Sink::Test { test, result, .. } => {
@@ -1494,6 +1618,38 @@ impl<'a> FnLowerer<'_, 'a> {
                 let result = self.locals[*acc as usize].ty.clone();
                 let next = self.call_value(f, vec![last, item], result, loc);
                 self.assign(Place::local(*acc), Rvalue::Use(next), loc);
+            }
+            Sink::Try {
+                folds,
+                f,
+                out,
+                ok,
+                value: (index, acc_ty),
+            } => {
+                let result = self.locals[*out as usize].ty.clone();
+                let mut arguments = Vec::new();
+                if *folds {
+                    let mut acc = Place::local(*out);
+                    acc.projections.push(Projection::Variant(*ok));
+                    acc.projections.push(Projection::Field(*index));
+                    arguments.push(self.read(acc, acc_ty.clone(), loc));
+                }
+                arguments.push(self.take(value, ty));
+                let next = self.call_value(f, arguments, result, loc);
+                self.assign(Place::local(*out), Rvalue::Use(next), loc);
+                let stop = self.new_block();
+                self.check_variant(Place::local(*out), *ok, stop, loc);
+                let go = self.new_block();
+                self.goto(go, loc);
+                self.switch_to(stop);
+                self.goto(exit, loc);
+                self.switch_to(go);
+            }
+            Sink::ForEach { f } => {
+                let item = self.take(value, ty);
+                let done = self.call_value(f, vec![item], IrType::Unit, loc);
+                let gone = self.temp(IrType::Unit, Rvalue::Use(done), loc);
+                let _ = gone;
             }
             Sink::Sum { total } => {
                 let item = self.number(value, ty, loc);

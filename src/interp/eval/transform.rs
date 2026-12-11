@@ -14,7 +14,7 @@ pub(super) fn pair<'a>(first: Value<'a>, second: Value<'a>) -> Value<'a> {
 
 impl<'a> Interpreter<'a> {
     /// `Slice.name` or `Vec.name` for a step or consumer the prelude gives
-    /// no body: `Slice.zipMut` and `sum`.
+    /// no body: `Slice.zipMut`, `tryForEach` and `sum`.
     pub(super) fn transformation(
         &mut self,
         call: &'a Expression,
@@ -41,6 +41,17 @@ impl<'a> Interpreter<'a> {
                     .map(|(a, b)| pair(a, b))
                     .collect();
                 self.new_vec(items, &range)
+            }
+            // Stops at the first `Err` (02 §07.06.07).
+            ("Slice", "tryForEach") => {
+                let chain = super::fused::Chain {
+                    items: self.element_references(&source)?.into_iter(),
+                    owned: false,
+                    buffer: None,
+                    steps: Vec::new(),
+                };
+                let rest = vec![next()?];
+                self.consume(chain, name, rest, call, range)
             }
             ("Slice", "sum") => {
                 let mut values = Vec::new();

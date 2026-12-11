@@ -1,10 +1,7 @@
 //! Lambdas and their captures.
 
 use super::super::cfg::{Body, Op, Terminator};
-use super::{
-    box_arguments, partial_arguments, without_turbofish, CfgBuilder, LambdaFrame, Sides,
-    CALLBACK_OPERATIONS,
-};
+use super::{box_arguments, partial_arguments, without_turbofish, CfgBuilder, LambdaFrame, Sides};
 use crate::ast::{Block, Parameter};
 use crate::ownership::*;
 use crate::resolver::{Capture, CaptureKind};
@@ -122,10 +119,10 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
         let ExpressionKind::Field { value, name } = &without_turbofish(callee).kind else {
             return;
         };
-        if !matches!(&value.kind, ExpressionKind::Name(namespace)
-            if ["Slice", "Vec", "Table"].contains(&namespace.as_str()))
-            || !CALLBACK_OPERATIONS.contains(&name.as_str())
-        {
+        let ExpressionKind::Name(namespace) = &value.kind else {
+            return;
+        };
+        if !crate::project::known(namespace, name).is_some_and(|known| known.calls_back) {
             return;
         }
         // The first argument is the collection; the callback follows.

@@ -808,7 +808,7 @@ impl<'a> TypeChecker<'a> {
     ) -> Option<Type> {
         let module = &self.project.modules[module_index];
         if let ExpressionKind::Range { .. } = iterable.kind {
-            self.infer_expression(module_index, iterable, None);
+            self.infer_range_ends(module_index, iterable);
             return Some(Type::Usize);
         }
         let ty = self.with_place_use(

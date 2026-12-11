@@ -2035,7 +2035,7 @@ impl<'a> Interpreter<'a> {
                     .map_or_else(|| fault("an index without a place"), Ok)?;
                 self.read(&place, key, Take::Value)
             }
-            ExpressionKind::Range { .. } => fault("a range outside an index or a loop"),
+            ExpressionKind::Range { start, end } => self.range_sequence(start, end),
             ExpressionKind::Record { fields, .. } => self.record(key, fields),
             ExpressionKind::Tuple(elements) => self.tuple(elements),
             ExpressionKind::Lambda {

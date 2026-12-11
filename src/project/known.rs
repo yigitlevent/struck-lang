@@ -80,6 +80,12 @@ pub struct Known {
     /// The call may destroy elements of the collection it is passed, so a
     /// destructor of the element type runs in it.
     pub drops_elements: bool,
+    /// The call passes its function argument references valid only for
+    /// that call (02 §07.03 "Callbacks").
+    pub calls_back: bool,
+    /// A consumer that may stop before its last element, so the elements
+    /// it never reaches are destroyed after it (03 §09.04.02).
+    pub stops_early: bool,
     pub site: ThreadSite,
     /// A `parallel for` may iterate over its result: its length is known
     /// before the loop (03 §10.02).
@@ -141,6 +147,16 @@ impl Known {
 
     const fn block(mut self) -> Self {
         self.blocks = true;
+        self
+    }
+
+    const fn callback(mut self) -> Self {
+        self.calls_back = true;
+        self
+    }
+
+    const fn stops(mut self) -> Self {
+        self.stops_early = true;
         self
     }
 
@@ -211,6 +227,8 @@ const fn op(ty: &'static str, name: &'static str) -> Known {
         calls_once: false,
         stores_into_receiver: false,
         drops_elements: false,
+        calls_back: false,
+        stops_early: false,
         site: ThreadSite::None,
         parallel_source: false,
         chain: Chain::None,
@@ -261,15 +279,17 @@ pub const KNOWN: &[Known] = &[
     op("RwLock", "tryRead").locks(false),
     op("RwLock", "tryWrite").locks(false),
     op("RawShared", "destroy").drops(),
-    op("Slice", "map").alloc().step(),
-    op("Slice", "filter").alloc().step(),
+    op("Slice", "map").alloc().step().callback(),
+    op("Slice", "filter").alloc().step().callback(),
     op("Slice", "zip").alloc().step(),
     op("Slice", "zipMut").alloc().step(),
     op("Slice", "enumerate").alloc().step(),
-    op("Slice", "fold").consumer(),
-    op("Slice", "find").consumer(),
-    op("Slice", "any").consumer(),
-    op("Slice", "all").consumer(),
+    op("Slice", "fold").consumer().callback(),
+    op("Slice", "tryFold").consumer().callback().stops(),
+    op("Slice", "tryForEach").consumer().callback().stops(),
+    op("Slice", "find").consumer().callback().stops(),
+    op("Slice", "any").consumer().callback().stops(),
+    op("Slice", "all").consumer().callback().stops(),
     op("Slice", "count").consumer(),
     op("Slice", "sum").consumer(),
     op("Slice", "sequence").source().parallel(),
@@ -288,15 +308,22 @@ pub const KNOWN: &[Known] = &[
     op("Vec", "extend").alloc(),
     op("Vec", "tryExtend").alloc(),
     op("Vec", "clear").drops(),
-    op("Vec", "retain").drops(),
-    op("Vec", "map").alloc().step(),
-    op("Vec", "filter").drops().step(),
+    op("Vec", "retain").drops().callback(),
+    op("Vec", "sortBy").callback(),
+    op("Vec", "map").alloc().step().callback(),
+    op("Vec", "filter").drops().step().callback(),
     op("Vec", "zip").alloc().drops().step(),
     op("Vec", "enumerate").alloc().step(),
-    op("Vec", "fold").consumer(),
-    op("Vec", "find").drops().consumer(),
-    op("Vec", "any").drops().consumer(),
-    op("Vec", "all").drops().consumer(),
+    op("Vec", "fold").consumer().callback(),
+    op("Vec", "tryFold").drops().consumer().callback().stops(),
+    op("Vec", "tryForEach")
+        .drops()
+        .consumer()
+        .callback()
+        .stops(),
+    op("Vec", "find").drops().consumer().callback().stops(),
+    op("Vec", "any").drops().consumer().callback().stops(),
+    op("Vec", "all").drops().consumer().callback().stops(),
     op("Vec", "count").drops().consumer(),
     op("Vec", "sum").consumer(),
     op("Vec", "collect").alloc().consumer(),
@@ -318,7 +345,8 @@ pub const KNOWN: &[Known] = &[
     op("Table", "tryInsert").alloc().index_at_most().unsorts(),
     op("Table", "remove").index_below(),
     op("Table", "swapRemove").index_below().unsorts(),
-    op("Table", "sortBy").unsorts(),
+    op("Table", "sortBy").unsorts().callback(),
+    op("Table", "retain").callback(),
     op("Table", "reserve").alloc(),
     op("Table", "tryReserve").alloc(),
     op("Table", "extend").alloc().unsorts(),
@@ -338,9 +366,12 @@ pub const KNOWN: &[Known] = &[
     op("Sequence", "zip").drops().step(),
     op("Sequence", "enumerate").step(),
     op("Sequence", "fold").consumer(),
-    op("Sequence", "find").drops().consumer(),
-    op("Sequence", "any").drops().consumer(),
-    op("Sequence", "all").drops().consumer(),
+    op("Sequence", "tryFold").drops().consumer().stops(),
+    op("Sequence", "tryForEach").drops().consumer().stops(),
+    op("Sequence", "forEach").consumer(),
+    op("Sequence", "find").drops().consumer().stops(),
+    op("Sequence", "any").drops().consumer().stops(),
+    op("Sequence", "all").drops().consumer().stops(),
     op("Sequence", "count").drops().consumer(),
     op("Sequence", "sum").consumer(),
     op("Sequence", "collect").consumer(),

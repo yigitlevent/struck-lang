@@ -170,3 +170,65 @@ fn accepts_sequences_made_elsewhere_and_passed_as_values_natively() {
         &["Guard { id: 1 }", "Guard { id: 3 }", "Guard { id: 2 }"],
     );
 }
+
+// `tryFold` and `tryForEach` stop at the first `Err`, ending a fused
+// chain there, and `forEach` takes every element (02 §07.06.04).
+#[test]
+fn accepts_try_folds_that_stop_a_chain_natively() {
+    returns(
+        "let main(): i64 {\
+           let mut v: Vec<i64> = Vec.new();\
+           for (let mut k = 0i64; k < 9i64; k = k + 1i64) { Vec.push(mut v, k); }\
+           let mut seen = 0i64;\
+           let folded: Result<i64, i64> = Slice.sequence(v) |> Sequence.filter((x: i64) => { return x % 2i64 == 1i64; }) |> Sequence.tryFold(0i64, (a: i64, x: i64) => { if (x > 4i64) { return .Err(x); } return .Ok(a + x); });\
+           let each: Result<unit, i64> = Slice.sequence(v) |> Sequence.tryForEach((x: i64) => { if (x > 2i64) { return .Err(x * 10i64); } return .Ok(print(\"x\")); });\
+           let mut w: Vec<i64> = Vec.new();\
+           Slice.sequence(v) |> Sequence.map((x: i64) => { return x * 2i64; }) |> Sequence.forEach((x: i64) => { print(\"y\"); });\
+           let whole: Result<i64, i64> = Slice.sequence(v) |> Sequence.tryFold(0i64, (a: i64, x: i64) => { return .Ok(a + x); });\
+           let a = match (folded) { .Ok(t) => { t } .Err(e) => { 100i64 + e } };\
+           let b = match (each) { .Ok(n) => { 0i64 } .Err(e) => { e } };\
+           let c = match (whole) { .Ok(t) => { t } .Err(e) => { 0i64 - 1i64 } };\
+           return a * 10000i64 + b * 100i64 + c;\
+         }",
+        "1053036",
+    );
+    logs(
+        "",
+        "let make(n: i32): Vec<Guard> { let mut v: Vec<Guard> = Vec.new(); for (let mut k = 0; k < n; k = k + 1) { Vec.push(mut v, Guard { id: k; }); } return v; }\
+         let main(): i32 {\
+           let folded = Vec.tryFold(make(4), 0, (move a: i32, move g: Guard) => { if (g.id > 1) { return .Err(g.id); } return .Ok(a + g.id); });\
+           let mut v = make(3);\
+           let each: Result<unit, i32> = Vec.drain(mut v) |> Sequence.tryForEach((move g: Guard) => { if (g.id > 0) { return .Err(g.id + 10); } return .Ok(print(\"g\")); });\
+           let a = match (folded) { .Ok(t) => { t } .Err(e) => { e } };\
+           let b = match (each) { .Ok(n) => { 0 } .Err(e) => { e } };\
+           return a * 100 + b;\
+         }",
+        "211",
+        &[
+            "Guard { id: 0 }", "Guard { id: 1 }", "Guard { id: 2 }", "Guard { id: 3 }",
+            "Guard { id: 0 }", "Guard { id: 1 }", "Guard { id: 2 }",
+        ],
+    );
+}
+
+// A range is a `Sequence<usize>`: a counted source for a chain, or a
+// boxed sequence when it leaves its function (02 §07.06.04).
+#[test]
+fn accepts_ranges_as_sequences_natively() {
+    returns(
+        "let upTo(n: usize): Sequence<usize> { return (1..n); }\
+         let main(): i64 {\
+           let n = 6usize;\
+           let s = (0..n) |> Sequence.map((x: usize) => { return x * 2usize; }) |> Sequence.sum();\
+           let t: Result<usize, usize> = (2..n) |> Sequence.tryFold(0usize, (move a: usize, x: usize) => { if (x > 3usize) { return .Err(x); } return .Ok(a + x); });\
+           (0..3) |> Sequence.forEach((k: usize) => { print(\"t\"); });\
+           let q = (3..n);\
+           let left = q |> Sequence.count();\
+           let empty = (4..2) |> Sequence.count();\
+           let boxed = upTo(4) |> Sequence.sum();\
+           let u = match (t) { .Ok(v) => { v } .Err(e) => { 100usize + e } };\
+           return i64.fromLossy(s * 1000000usize + u * 1000usize + left * 100usize + empty * 10usize + boxed);\
+         }",
+        "30104306",
+    );
+}

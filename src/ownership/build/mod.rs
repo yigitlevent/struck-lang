@@ -105,12 +105,6 @@ struct Sides {
     borrow: bool,
 }
 
-/// The standard collection operations that call a function argument with
-/// references valid only for that call (02 §07.03 "Callbacks").
-const CALLBACK_OPERATIONS: [&str; 8] = [
-    "map", "filter", "fold", "find", "any", "all", "retain", "sortBy",
-];
-
 const BOTH: Sides = Sides {
     ownership: true,
     borrow: true,

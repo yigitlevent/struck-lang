@@ -103,8 +103,9 @@ fn accepts_drop_effects_on_a_dyn_trait() {
     assert_eq!(codes, ["P0001"], "{:?}", other.diagnostics);
 }
 
-// `a..b` is a range, written only as an index (a
-// sub-slice) or as what a `for` loop iterates (06 §15.10).
+// `a..b` is a range, written bare only as an index (a sub-slice) or as
+// what a `for` loop iterates (06 §15.10), and otherwise in parentheses
+// (02 §07.06.04 "Sequences").
 #[test]
 fn accepts_ranges_in_indexes_and_for_loops() {
     let output = parse_code(
@@ -129,12 +130,14 @@ fn accepts_ranges_in_indexes_and_for_loops() {
     for source in [
         "let run() { let r = 0..5; }",
         "let run() { f(0..5); }",
-        "let run() { let x = v[(0..5)]; }",
+        "let run() { let t = (0..5, 1); }",
     ] {
         let output = parse_code(source);
         let codes: Vec<&str> = output.diagnostics.iter().map(|d| d.code.as_str()).collect();
         assert!(codes.contains(&"P0001"), "{source}: {codes:?}");
     }
+    let output = parse_code("let run() { let r = (0..5); f((1..n + 1)); }");
+    assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
 }
 
 // A range's ends are additive expressions on both sides (06).

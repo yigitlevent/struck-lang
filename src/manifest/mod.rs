@@ -187,6 +187,19 @@ pub struct FixtureActual {
     pub effects: Option<Value>,
 }
 
+/// Whether the fixture `id` is one this run checks: every fixture, or with
+/// `STRUCK_CONFORMANCE_ONLY` set, those whose id starts with one of its
+/// comma-separated prefixes (`pipelines-valid-try,views-`).
+pub fn selected(id: &str) -> bool {
+    match std::env::var("STRUCK_CONFORMANCE_ONLY") {
+        Ok(only) if !only.trim().is_empty() => only
+            .split(',')
+            .map(str::trim)
+            .any(|prefix| !prefix.is_empty() && id.starts_with(prefix)),
+        _ => true,
+    }
+}
+
 /// Rewrites the manifest's pins from `actual` and returns the text to
 /// write. Panics when the result would violate the suite's shape rules, or
 /// when an actual entry names a fixture the manifest does not list.

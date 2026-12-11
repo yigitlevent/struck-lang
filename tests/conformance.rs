@@ -22,14 +22,15 @@
 //! pinned diagnostics, safety facts, extern items and effects from the real
 //! output, and `STRUCK_BLESS=1 cargo test --lib
 //! accepts_conformance_fixtures_that_pin_a_run` the runs; each prints which
-//! fixtures changed, for review by hand. The suite uses the in-process SAI
+//! fixtures changed, for review by hand. `STRUCK_CONFORMANCE_ONLY=<prefix>,…`
+//! checks and blesses only the fixtures whose id starts with a prefix. The suite uses the in-process SAI
 //! adapter only: no network access, no machine-code generation.
 
 use std::path::{Path, PathBuf};
 use std::sync::{atomic::AtomicU64, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use struck_lang::manifest::{bless, changed_fixtures, FixtureActual};
+use struck_lang::manifest::{bless, changed_fixtures, selected, FixtureActual};
 use struck_lang::sai::{Sai, SaiCallError};
 
 const TARGET: &str = "x86_64-unknown-linux-gnu";
@@ -285,9 +286,10 @@ fn accepts_every_fixture_with_its_pinned_expectations() {
         bless_manifest_pins();
         // Re-read from disk: the pass after a blessing verifies the freshly
         // written pins, not the ones loaded before it.
-        assert_all_fixtures(load_manifest().projects.iter());
+        let manifest = load_manifest();
+        assert_all_fixtures(manifest.projects.iter().filter(|p| selected(&p.id)));
     } else {
-        assert_all_fixtures(manifest().projects.iter());
+        assert_all_fixtures(manifest().projects.iter().filter(|p| selected(&p.id)));
     }
 }
 
@@ -495,7 +497,7 @@ fn bless_manifest_pins() {
     let old_text = std::fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()));
     let mut actual = std::collections::BTreeMap::new();
-    for project in &manifest().projects {
+    for project in manifest().projects.iter().filter(|p| selected(&p.id)) {
         let workspace = Workspace::with_fixture(project);
         let first = check(&workspace);
         let second = check(&Workspace::with_fixture(project));

@@ -466,6 +466,10 @@ fn accepts_the_same_element_dropping_operations_as_before() {
         "Sequence.all",
         "Sequence.count",
         "Sequence.zip",
+        "Vec.tryFold",
+        "Vec.tryForEach",
+        "Sequence.tryFold",
+        "Sequence.tryForEach",
     ];
     assert_same_set(&before, |known| known.drops_elements);
 }

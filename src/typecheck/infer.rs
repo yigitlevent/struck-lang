@@ -117,13 +117,8 @@ impl<'a> TypeChecker<'a> {
                     Err(ty) => return ty,
                 }
             }
-            // `a..b`: both ends are `usize`. Only an index or a `for` loop
-            // holds one, and each reads the range itself.
             ExpressionKind::Range { start, end } => {
-                self.infer_expression(module_index, start, Some(Type::Usize));
-                self.infer_expression(module_index, end, Some(Type::Usize));
-                self.output.ranges.insert(module.key(expression.id));
-                Type::Error
+                self.infer_range(module_index, expression, start, end)
             }
             ExpressionKind::Index { value, index } => {
                 match self.infer_index(module_index, expression, value, index) {
@@ -620,7 +615,12 @@ impl<'a> TypeChecker<'a> {
         let value_type = self.with_place_use(module.key(value.id), PlaceUse::Base, |this| {
             this.infer_expression(module_index, value, None)
         });
-        self.infer_expression(module_index, index, None);
+        match &index.kind {
+            ExpressionKind::Range { .. } => self.infer_range_ends(module_index, index),
+            _ => {
+                self.infer_expression(module_index, index, None);
+            }
+        }
         let target = unwrap_reference_type(self.resolve_type(&value_type));
         let range = module.source.range(expression.span);
         // `&s[a..b]` of a `String` or `str`: a `&str` of bytes `a`
@@ -2195,6 +2195,35 @@ pub(super) fn has_float_literal(expression: &Expression) -> bool {
             has_float_literal(left) || has_float_literal(right)
         }
         _ => false,
+    }
+}
+
+impl TypeChecker<'_> {
+    /// `a..b` as a value: a `Sequence<usize>` from `a` up to `b`, both
+    /// ends `usize` (02 §07.06.04 "Sequences").
+    /// An index or a `for` header reads its range itself, which then has
+    /// no value type.
+    pub(super) fn infer_range(
+        &mut self,
+        module_index: usize,
+        range: &Expression,
+        start: &Expression,
+        end: &Expression,
+    ) -> Type {
+        self.infer_expression(module_index, start, Some(Type::Usize));
+        self.infer_expression(module_index, end, Some(Type::Usize));
+        let key = self.project.modules[module_index].key(range.id);
+        if self.output.ranges.contains(&key) {
+            return Type::Error;
+        }
+        prelude_type("Sequence", vec![Type::Usize])
+    }
+
+    /// `a..b` in an index or a `for` header (02 §07.03.02).
+    pub(super) fn infer_range_ends(&mut self, module_index: usize, range: &Expression) {
+        let key = self.project.modules[module_index].key(range.id);
+        self.output.ranges.insert(key);
+        self.infer_expression(module_index, range, None);
     }
 }
 

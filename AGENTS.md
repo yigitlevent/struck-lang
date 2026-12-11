@@ -7,7 +7,7 @@
 - Format: `cargo fmt -- --check` · Warnings: `cargo check --all-targets`
 - Check time of each pass: `cargo test --release --lib prints_check_time -- --ignored --nocapture` (04 §11.01 "Check time" has the numbers to compare with). Run it after a change to a pass.
 - Re-pin the lowering goldens (`tests/fixtures/ir/source/*.ir`): `scripts/bless.sh` (`conformance` or `all` for the conformance pins too). It lists the files that changed and re-runs the tests without bless; on a failure it prints each panic and the failing tests.
-- Re-pin conformance after an intended change: `STRUCK_BLESS=1 cargo test --test conformance` (diagnostics, facts, effects) and `STRUCK_BLESS=1 cargo test --lib accepts_conformance_fixtures_that_pin_a_run` (runs). Review every changed pin.
+- Re-pin conformance after an intended change: `STRUCK_BLESS=1 cargo test --test conformance` (diagnostics, facts, effects) and `STRUCK_BLESS=1 cargo test --lib accepts_conformance_fixtures_that_pin_a_run` (runs). Review every changed pin. To check or re-pin only some fixtures, add `STRUCK_CONFORMANCE_ONLY=<id prefix>,…` (`pipelines-valid-try,views-`): seconds instead of minutes, and the other pins stay as they are.
 
 ## Status
 

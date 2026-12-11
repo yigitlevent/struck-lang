@@ -1105,7 +1105,7 @@ impl<'a> FnLowerer<'_, 'a> {
     }
 
     /// Jumps to `fail` unless the union at `place` holds `variant`.
-    fn check_variant(&mut self, place: Place, variant: u32, fail: u32, loc: Loc) {
+    pub(super) fn check_variant(&mut self, place: Place, variant: u32, fail: u32, loc: Loc) {
         let held = self.temp(IrType::Int(IntKind::U32), Rvalue::Discriminant(place), loc);
         let equal = self.temp(
             IrType::Bool,

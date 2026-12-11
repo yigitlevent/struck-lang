@@ -250,6 +250,9 @@ fn accepts_conformance_fixtures_that_pin_a_run() {
             continue;
         };
         let id = fixture["id"].as_str().unwrap();
+        if !crate::manifest::selected(id) {
+            continue;
+        }
         let expected: ExpectedRun = serde_json::from_value(expected.clone())
             .unwrap_or_else(|error| panic!("{id}: bad `run`: {error}"));
         let bless = std::env::var("STRUCK_BLESS").ok().as_deref() == Some("1");
@@ -340,7 +343,11 @@ fn accepts_conformance_fixtures_that_pin_a_run() {
         let blessed = crate::manifest::bless(&raw, &actual);
         bless_run_pins(&blessed, &raw, &manifest_path);
     }
-    assert!(ran >= 3, "at least three fixtures pin a run, got {ran}");
+    let filtered = std::env::var("STRUCK_CONFORMANCE_ONLY").is_ok_and(|only| !only.is_empty());
+    assert!(
+        filtered || ran >= 3,
+        "at least three fixtures pin a run, got {ran}"
+    );
 }
 
 #[test]

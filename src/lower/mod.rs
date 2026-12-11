@@ -2245,9 +2245,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             }
             ExpressionKind::Field { value, name } => self.field(expression, value, name, loc),
             ExpressionKind::Index { value, index } => self.index_value(expression, value, index),
-            ExpressionKind::Range { .. } => {
-                Err(self.unsupported(expression.span, "a range outside a `for` loop"))
-            }
+            ExpressionKind::Range { .. } => self.range_value(expression),
             ExpressionKind::Tuple(elements) => self.tuple(expression, elements, loc),
             ExpressionKind::Record { fields, .. } => self.record(expression, fields, loc),
             ExpressionKind::Lambda {

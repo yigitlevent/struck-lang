@@ -32,9 +32,6 @@ pub struct Pipeline {
     pub reason: Option<String>,
 }
 
-/// The consuming steps that destroy elements they don't pass on.
-const DROPPING: [&str; 6] = ["filter", "find", "any", "all", "count", "zip"];
-
 /// Every chain in the project's code, with the step calls that fuse.
 pub(super) struct Fusion {
     pub(super) pipelines: Vec<Pipeline>,
@@ -168,7 +165,10 @@ impl Analysis<'_, '_> {
             stages.push(stage);
         }
         for stage in &stages {
-            if stage.namespace == "Vec" && DROPPING.contains(&stage.operation) {
+            // A `Vec` stage that destroys elements it doesn't pass on.
+            let drops = crate::project::known(stage.namespace, stage.operation)
+                .is_some_and(|known| known.drops_elements);
+            if stage.namespace == "Vec" && drops {
                 dropping.push((stage.name(), stage.source));
                 if stage.operation == "zip" {
                     dropping.extend(stage.arguments.iter().map(|other| (stage.name(), *other)));
@@ -178,7 +178,8 @@ impl Analysis<'_, '_> {
         // A consumer that stops early destroys the elements it never
         // reached: the source's, when the first step consumes it.
         let stops_early = match end {
-            End::Consumer(stage) => matches!(stage.operation, "find" | "any" | "all"),
+            End::Consumer(stage) => crate::project::known(stage.namespace, stage.operation)
+                .is_some_and(|known| known.stops_early),
             End::For(_) => true,
         };
         if stops_early && steps[0].namespace == "Vec" {

@@ -34,7 +34,7 @@ pub(super) fn is_collection(ty: &SymbolKey) -> bool {
 }
 
 /// A `usize` argument.
-fn index_of<'a>(value: &Value<'a>) -> Eval<'a, usize> {
+pub(super) fn index_of<'a>(value: &Value<'a>) -> Eval<'a, usize> {
     match value {
         Value::Int(value, _) => usize::try_from(*value)
             .map_or_else(|_| fault(format!("index {value} is not a `usize`")), Ok),

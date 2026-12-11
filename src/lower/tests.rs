@@ -253,6 +253,32 @@ fn accepts_goldens_that_cover_every_slice_4_3_construct() {
     }
 }
 
+/// A chain that ends in `tryFold` still fuses (03 §09.04.02): `pick`
+/// calls no `Vec` operation, and its `Err` leaves the one loop.
+#[test]
+fn accepts_a_fused_chain_that_stops_at_an_err() {
+    let program = lower_source(
+        "let pick(v: Slice<i32>): Result<i32, i32> {\
+           return v |> Slice.map((x: i32) => { return x * 2; }) |> Vec.filter((x: i32) => { return x > 2; }) |> Vec.tryFold(0, (move a: i32, move x: i32) => { if (x > 4) { return .Err(x); } return .Ok(a + x); });\
+         }\
+         let main(): i32 {\
+           let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1); Vec.push(mut v, 3);\
+           return match (pick(v)) { Ok { value: x } => { x } Err { error: x } => { x } };\
+         }",
+        "main",
+    )
+    .unwrap();
+    let text = crate::ir::print_module(&program.module);
+    let start = text.find("fn @_S.main.pick(").expect("`pick` is lowered");
+    let body = &text[start..start + text[start..].find("\n}\n").unwrap()];
+    for call in ["Vec.", "Slice.", "resize", "struck_alloc"] {
+        assert!(
+            !body.contains(call),
+            "the chain that stops calls `{call}`: {body}"
+        );
+    }
+}
+
 /// A fused chain lowers to one loop with no intermediate allocation: its
 /// function calls no `Vec` operation and resizes no buffer.
 #[test]
@@ -434,6 +460,10 @@ const PLACEHOLDER_SAMPLES: &[(&str, &str, &str)] = &[
     ("Sequence", "zip", "let m = Vec.drain(mut v) |> Sequence.zip(Vec.drain(mut w)) |> Sequence.count();"),
     ("Sequence", "enumerate", "let m = Vec.drain(mut v) |> Sequence.enumerate() |> Sequence.count();"),
     ("Sequence", "fold", "let m = Vec.drain(mut v) |> Sequence.fold(0i64, (a: i64, x: i64) => { return a + x; });"),
+    ("Slice", "tryForEach", "let m: Result<unit, i64> = Slice.tryForEach(v, (x: i64) => { if (x > 2) { return .Err(x); } return .Ok(print(\"x\")); });"),
+    ("Sequence", "tryFold", "let m: Result<i64, i64> = Vec.drain(mut v) |> Sequence.tryFold(0i64, (a: i64, x: i64) => { if (x > 2) { return .Err(x); } return .Ok(a + x); });"),
+    ("Sequence", "tryForEach", "let m: Result<unit, i64> = Vec.drain(mut v) |> Sequence.tryForEach((x: i64) => { if (x > 2) { return .Err(x); } return .Ok(print(\"x\")); });"),
+    ("Sequence", "forEach", "let m = Vec.drain(mut v) |> Sequence.forEach((x: i64) => { print(\"x\"); });"),
     ("Sequence", "find", "let m = Vec.drain(mut v) |> Sequence.find((x: i64) => { return x > 1; });"),
     ("Sequence", "any", "let m = Vec.drain(mut v) |> Sequence.any((x: i64) => { return x > 1; });"),
     ("Sequence", "all", "let m = Vec.drain(mut v) |> Sequence.all((x: i64) => { return x > 1; });"),
