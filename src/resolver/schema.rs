@@ -131,6 +131,8 @@ fn trait_text(implementation: &ImplDeclaration) -> String {
 struct Signature {
     function: Function,
     range: SourceRange,
+    /// Derived from a `when` section's trait (01 §05.04.06), not written.
+    derived: bool,
 }
 
 /// Matches each `.sr` method body with its `.srd` signature.
@@ -147,6 +149,7 @@ struct Signature {
 pub(super) fn match_method_signatures(
     modules: &mut [ResolvedModule],
     invalid_modules: &BTreeSet<String>,
+    one_sided: &BTreeSet<super::sections::SectionKey>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Vec<(SourceRange, SourceRange)> {
     let is_valid = |module: &ResolvedModule| !invalid_modules.contains(&module.source_path);
@@ -205,6 +208,12 @@ pub(super) fn match_method_signatures(
                         Signature {
                             function: method.clone(),
                             range,
+                            // A derived signature spans the section's trait.
+                            derived: implementation.section
+                                && implementation
+                                    .trait_ref
+                                    .as_ref()
+                                    .is_some_and(|trait_ref| trait_ref.span == method.span),
                         },
                     );
                 }
@@ -238,7 +247,10 @@ pub(super) fn match_method_signatures(
                     method.name.clone(),
                 );
                 let Some(signature) = signatures.get(&key) else {
-                    if !schema_parsed {
+                    // A section the `.srd` lacks is R0027 alone.
+                    if !schema_parsed
+                        || one_sided.contains(&(key.0.clone(), key.1.clone(), key.2.clone()))
+                    {
                         continue;
                     }
                     diagnostics.push(Diagnostic::error(
@@ -267,6 +279,10 @@ pub(super) fn match_method_signatures(
     let mut missing_mirror_reported = BTreeSet::new();
     for (key, signature) in &signatures {
         if matched.contains(key) {
+            continue;
+        }
+        // A section the `.srd` lacks is R0027 alone.
+        if one_sided.contains(&(key.0.clone(), key.1.clone(), key.2.clone())) {
             continue;
         }
         let module_path = &key.0;
@@ -427,6 +443,7 @@ fn fill_from_signature(body: &mut Function, site: &Signature, node_count: &mut u
             .map(|parameter| parameter.span)
             .collect(),
         copied_types: Vec::new(),
+        derived: site.derived,
     });
     for (parameter, expected) in body.parameters.iter_mut().zip(&signature.parameters) {
         if parameter.ty.is_none() {
@@ -499,14 +516,14 @@ fn fill_from_signature(body: &mut Function, site: &Signature, node_count: &mut u
 
 /// The nodes a body copies from its signature: the next fresh id, and each
 /// copy with the span of the type it copies.
-struct Copies {
-    next: u32,
-    from: Vec<(NodeId, Span)>,
+pub(super) struct Copies {
+    pub(super) next: u32,
+    pub(super) from: Vec<(NodeId, Span)>,
 }
 
 /// A copy of `ty` with every node, nested ones included, renumbered from
 /// `copies.next` and spanning `anchor`.
-fn anchored(ty: &TypeExpression, anchor: Span, copies: &mut Copies) -> TypeExpression {
+pub(super) fn anchored(ty: &TypeExpression, anchor: Span, copies: &mut Copies) -> TypeExpression {
     let id = NodeId(copies.next);
     copies.next += 1;
     copies.from.push((id, ty.span));
@@ -552,7 +569,7 @@ fn anchored(ty: &TypeExpression, anchor: Span, copies: &mut Copies) -> TypeExpre
 }
 
 /// A parameter's written type; a bare `this` is `&Self`.
-fn parameter_type(parameter: &Parameter) -> Option<TypeExpression> {
+pub(super) fn parameter_type(parameter: &Parameter) -> Option<TypeExpression> {
     parameter.ty.clone().or_else(|| {
         (parameter.name == "this").then(|| TypeExpression {
             id: parameter.id,
@@ -572,7 +589,7 @@ fn parameter_type(parameter: &Parameter) -> Option<TypeExpression> {
     })
 }
 
-fn same_type(left: &Option<TypeExpression>, right: &Option<TypeExpression>) -> bool {
+pub(super) fn same_type(left: &Option<TypeExpression>, right: &Option<TypeExpression>) -> bool {
     match (left, right) {
         (Some(left), Some(right)) => same_type_expression(left, right),
         (None, None) => true,

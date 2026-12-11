@@ -135,11 +135,11 @@ fn rejects_using_a_value_after_a_consuming_method_called_through_a_bound() {
 const DYN_SHAPES_TYPES: &str = "type Circle = { radius: f32; } type Counter = { count: i32; }\
      @dyn trait Shape2d = { let area(this): f32; }\
      @dyn trait Step = { let step(mut this): i32; }\
-     impl Shape2d for Circle = { let area(this): f32; }\
-     impl Step for Counter = { let step(mut this): i32; }";
+     impl Circle = { when Shape2d; }\
+     impl Counter = { when Step; }";
 
-const DYN_SHAPES: &str = "impl Shape2d for Circle = { let area(this) { return this.radius; } }\
-     impl Step for Counter = { let step(this) { this.count = this.count + 1; return this.count; } }";
+const DYN_SHAPES: &str = "impl Circle = { when Shape2d { let area(this) { return this.radius; } } }\
+     impl Counter = { when Step { let step(this) { this.count = this.count + 1; return this.count; } } }";
 
 #[test]
 fn accepts_reporting_each_call_through_a_dyn_trait_as_a_dynamic_call() {
@@ -203,8 +203,8 @@ fn rejects_using_a_value_an_operator_moved() {
 #[test]
 fn accepts_reusing_a_value_of_a_copy_user_type() {
     let codes: Vec<String> = check_source(
-        "type Point = { x: i32; y: i32; } impl Copy for Point = {}\
-         type Dir = | Up | Down; impl Copy for Dir = {}",
+        "type Point = { x: i32; y: i32; } impl Point = { when Copy; }\
+         type Dir = | Up | Down; impl Dir = { when Copy; }",
         "let main(p: Point, d: Dir): i32 {\
             let q = p; let e = d; let f = d;\
             let r: View<Point> = p; let s = r.x;\

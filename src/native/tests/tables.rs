@@ -29,7 +29,7 @@ fn accepts_table_pushes_columns_and_rows_natively() {
     );
 }
 
-const PLAYERS: &str = "type Vec2 = { x: i32; y: i32; } impl Copy for Vec2 = {}\
+const PLAYERS: &str = "type Vec2 = { x: i32; y: i32; } impl Vec2 = { when Copy; }\
      @handles table Player { id: i32; position: Vec2; health: i32; }";
 
 const PLAYER_IDS: &str = "let id(found: Option<Row<Player>>): i32 {\
@@ -246,11 +246,11 @@ fn accepts_table_indexes_past_the_end_as_aborts_natively() {
 #[test]
 fn accepts_a_row_cloned_out_of_its_table_natively() {
     logs(
-        "impl Clone for Guard = { let clone(this): Guard; }\
+        "impl Guard = { when Clone { let clone(this): Guard; } }\
          table Unit { guard: Guard; hp: i32; }\
-         impl Clone for Unit = { let clone(this): Unit; }",
-        "impl Clone for Guard = { let clone(this) { return Guard { id: this.id + 100; }; } }\
-         impl Clone for Unit = { let clone(this) { return Unit { guard: this.guard.clone(); hp: this.hp * 2; }; } }\
+         impl Unit = { when Clone { let clone(this): Unit; } }",
+        "impl Guard = { when Clone { let clone(this) { return Guard { id: this.id + 100; }; } } }\
+         impl Unit = { when Clone { let clone(this) { return Unit { guard: this.guard.clone(); hp: this.hp * 2; }; } } }\
          let main(): i32 {\
            let mut t: Table<Unit> = Table.new();\
            Table.push(mut t, Unit { guard: Guard { id: 1; }; hp: 5; });\
@@ -311,7 +311,7 @@ fn accepts_a_table_with_a_flattened_field_natively() {
 #[test]
 fn accepts_whole_flattened_elements_read_and_written_natively() {
     returns_project(
-        "@align(16) type Pair = { a: i32; b: i32; } impl Copy for Pair = {} \
+        "@align(16) type Pair = { a: i32; b: i32; } impl Pair = { when Copy; } \
          table Span { @flatten ends: Pair; weight: i64; }",
         "let main(): (i64, Table<Span>) { \
              let mut s: Table<Span> = Table.new(); \

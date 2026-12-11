@@ -9,9 +9,9 @@ use std::collections::BTreeMap;
 
 pub const SCHEMA_VERSION: &str = "1.11.0";
 pub const SUPPORTED_SCHEMA_VERSIONS: &[&str] = &[
-    "1.21.0", "1.20.0", "1.19.0", "1.18.0", "1.17.0", "1.16.0", "1.15.0", "1.14.0", "1.13.0",
-    "1.12.0", "1.11.0", "1.10.0", "1.9.0", "1.8.0", "1.7.0", "1.6.0", "1.5.0", "1.4.0", "1.3.0",
-    "1.2.0", "1.1.0", "1.0.0",
+    "1.22.0", "1.21.0", "1.20.0", "1.19.0", "1.18.0", "1.17.0", "1.16.0", "1.15.0", "1.14.0",
+    "1.13.0", "1.12.0", "1.11.0", "1.10.0", "1.9.0", "1.8.0", "1.7.0", "1.6.0", "1.5.0", "1.4.0",
+    "1.3.0", "1.2.0", "1.1.0", "1.0.0",
 ];
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -108,6 +108,10 @@ pub struct SymbolInfo {
     /// (1.9.0, left out otherwise).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inherited_from: Option<SymbolRef>,
+    /// The trait a `when` section's method signature comes from, when the
+    /// `.srd` doesn't write it (1.22.0, left out otherwise).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_from: Option<SymbolRef>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -781,5 +785,5 @@ pub use closures::{
     capture_copy_warnings, closure_facts, CaptureInfo, CaptureKindInfo, ClosureInfo,
     CAPTURE_COPY_THRESHOLD,
 };
-pub(crate) use info::symbol_kind;
+pub(crate) use info::{function_for_symbol, signature_from, symbol_kind};
 use info::{symbol_info, type_expr_from_type, type_infos_for_module};

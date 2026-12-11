@@ -17,6 +17,7 @@ impl<'a> Parser<'a> {
             unsized_head: false,
             parameter_head: false,
             viewed_argument: false,
+            sections: Vec::new(),
             tests: 0,
         }
     }
@@ -195,6 +196,8 @@ impl<'a> Parser<'a> {
     pub(crate) fn parse_module(mut self) -> ParseOutput {
         let mut declarations = Vec::new();
         while !self.at_eof() {
+            // Sections of a block that failed to parse are dropped with it.
+            self.sections.clear();
             let start_position = self.position;
             let attribute_start = self.current().span.start;
             let mut attributes = self.parse_attributes();
@@ -272,7 +275,7 @@ impl<'a> Parser<'a> {
                 }
                 TokenKind::Keyword(Keyword::Trait) => self.parse_trait_declaration(),
                 TokenKind::Keyword(Keyword::Impl) => self.parse_impl_declaration(None),
-                // `unsafe impl Send for T` (03 §10.01).
+                // `unsafe impl …`: the long form (P0028) or a block (T0080).
                 TokenKind::Keyword(Keyword::Unsafe)
                     if self.peek_n(1).kind == TokenKind::Keyword(Keyword::Impl) =>
                 {
@@ -351,6 +354,8 @@ impl<'a> Parser<'a> {
                         span: Span { start, end },
                     });
                 }
+                // A block's `when` sections follow it.
+                declarations.append(&mut self.sections);
             } else if self.position == start_position {
                 self.bump();
             } else if !self.at_declaration_start() {
@@ -952,15 +957,20 @@ impl<'a> Parser<'a> {
     }
 
     /// `impl …`, after `unsafe` when `unsafe_start` gives where it starts.
+    /// Each `when Trait` section of the block becomes its own impl, queued
+    /// in `sections` (01 §05.04).
     pub(crate) fn parse_impl_declaration(
         &mut self,
         unsafe_start: Option<u32>,
     ) -> Option<DeclarationKind> {
         let start = self.bump().span.start;
         let start = unsafe_start.unwrap_or(start);
+        let head = self.position;
         let type_parameters = self.parse_type_parameters();
+        let target_at = self.position;
         self.unsized_head = true;
         let first = self.parse_type_expression()?;
+        let long_form = self.at_keyword(Keyword::For);
         let (trait_ref, target) = if self.take_keyword(Keyword::For) {
             self.unsized_head = true;
             (Some(first), self.parse_type_expression()?)
@@ -971,33 +981,34 @@ impl<'a> Parser<'a> {
         self.expect_symbol(Symbol::LeftBrace, "expected `{` after impl target");
         let mut methods = Vec::new();
         let mut associated_types = Vec::new();
+        let mut has_sections = false;
         while !self.at_eof() && !self.at_symbol(Symbol::RightBrace) {
-            if self.at_keyword(Keyword::Type) {
-                if let Some(binding) = self.parse_associated_type_binding() {
-                    associated_types.push(binding);
-                }
+            let unsafe_section = self.at_keyword(Keyword::Unsafe)
+                && self.peek_n(1).kind == TokenKind::Keyword(Keyword::When);
+            if self.at_keyword(Keyword::When) || unsafe_section {
+                let block = (trait_ref.is_none()).then_some((head, target_at));
+                self.parse_when_section(block)?;
+                has_sections = true;
                 continue;
             }
-            let attribute_start = self.current().span.start;
-            let effects = self.parse_member_effects();
-            if !self.at_keyword(Keyword::Let) {
-                self.unexpected("expected a method declaration");
-                self.synchronize_declaration();
-                continue;
-            }
-            let method = self.parse_member_function("impl members must be functions")?;
-            let method = method.map(|method| Function {
-                effects,
-                attribute_start,
-                ..method
-            });
-            if let Some(method) = method {
-                self.check_method_body_placement(&method);
-                methods.push(method);
+            self.parse_impl_member(&mut associated_types, &mut methods)?;
+        }
+        let close = self.current().span;
+        self.expect_symbol(Symbol::RightBrace, "expected `}` after impl methods");
+        if long_form {
+            if let Some(trait_ref) = &trait_ref {
+                self.long_form_impl(
+                    start,
+                    unsafe_start.is_some(),
+                    head,
+                    trait_ref,
+                    &target,
+                    close,
+                );
             }
         }
-        self.expect_symbol(Symbol::RightBrace, "expected `}` after impl methods");
         self.end_declaration("expected `;` after impl block");
+        let only_sections = has_sections && methods.is_empty() && associated_types.is_empty();
         Some(DeclarationKind::Impl(ImplDeclaration {
             type_parameters,
             trait_ref,
@@ -1005,11 +1016,187 @@ impl<'a> Parser<'a> {
             associated_types,
             methods,
             is_unsafe: unsafe_start.is_some(),
+            section: false,
+            only_sections,
             span: Span {
                 start,
                 end: self.previous().span.end,
             },
         }))
+    }
+
+    /// One member of an impl block or a `when` section: an associated type
+    /// or a method. `None` stops the block.
+    fn parse_impl_member(
+        &mut self,
+        associated_types: &mut Vec<AssociatedTypeBinding>,
+        methods: &mut Vec<Function>,
+    ) -> Option<()> {
+        if self.at_keyword(Keyword::Type) {
+            if let Some(binding) = self.parse_associated_type_binding() {
+                associated_types.push(binding);
+            }
+            return Some(());
+        }
+        let attribute_start = self.current().span.start;
+        let effects = self.parse_member_effects();
+        if !self.at_keyword(Keyword::Let) {
+            self.unexpected("expected a method declaration");
+            self.synchronize_declaration();
+            return Some(());
+        }
+        let method = self.parse_member_function("impl members must be functions")?;
+        let method = method.map(|method| Function {
+            effects,
+            attribute_start,
+            ..method
+        });
+        if let Some(method) = method {
+            self.check_method_body_placement(&method);
+            methods.push(method);
+        }
+        Some(())
+    }
+
+    /// `impl Type = { when Trait { … } }`: an impl is a `when` section of its
+    /// type's block (01 §05.04.06), so the long form is P0028, whose proven
+    /// repair writes the section in a block of its own. A blanket impl's
+    /// block is on its type parameter: `impl<T: Show> T = { when Loud; }`.
+    fn long_form_impl(
+        &mut self,
+        start: u32,
+        is_unsafe: bool,
+        head: usize,
+        trait_ref: &TypeExpression,
+        target: &TypeExpression,
+        close: Span,
+    ) {
+        let text = self.source.text();
+        let parameters = {
+            let from = self.tokens[head].span.start as usize;
+            let to = trait_ref.span.start as usize;
+            text[from..to].trim().to_owned()
+        };
+        let slice = |span: Span| text[span.start as usize..span.end as usize].to_owned();
+        let trait_text = slice(trait_ref.span);
+        let target_text = slice(target.span);
+        let inner = &text[target.span.end as usize..close.start as usize];
+        let inner = &inner[inner.find('{').map_or(0, |at| at + 1)..];
+        let when = format!(
+            "{}when {trait_text}",
+            if is_unsafe { "unsafe " } else { "" }
+        );
+        let section = if inner.trim().is_empty() {
+            format!("{when};")
+        } else {
+            let members: String = inner
+                .trim_matches('\n')
+                .lines()
+                .map(|line| {
+                    if line.trim().is_empty() {
+                        "\n".to_owned()
+                    } else {
+                        format!("  {line}\n")
+                    }
+                })
+                .collect();
+            if inner.contains('\n') {
+                format!("{when} {{\n{members}  }}")
+            } else {
+                format!("{when} {{{inner}}}")
+            }
+        };
+        let replacement = if inner.contains('\n') && !inner.trim().is_empty() {
+            format!("impl{parameters} {target_text} = {{\n  {section}\n}}")
+        } else {
+            format!("impl{parameters} {target_text} = {{ {section} }}")
+        };
+        let range = self.source.range(Span {
+            start,
+            end: close.end,
+        });
+        let mut diagnostic = Diagnostic::error(
+            "P0028",
+            format!("an impl is a `when` section of its type's block: `impl{parameters} {target_text} = {{ {when} … }}`"),
+            self.source.range(trait_ref.span),
+        );
+        diagnostic.repairs.push(crate::diagnostic::Repair {
+            label: format!("write `{when}` in `{target_text}`'s block"),
+            certainty: crate::diagnostic::RepairCertainty::Proven,
+            edits: vec![crate::diagnostic::TextEdit { range, replacement }],
+        });
+        self.diagnostics.push(diagnostic);
+    }
+
+    /// `when Trait;` or `when Trait { … }` (01 §05.04). `block` gives where
+    /// the type's block writes its type parameters and its target; `None`
+    /// in an `impl Trait for Type`, where a section is P0001.
+    fn parse_when_section(&mut self, block: Option<(usize, usize)>) -> Option<()> {
+        let start = self.current().span.start;
+        let is_unsafe = self.take_keyword(Keyword::Unsafe);
+        self.bump();
+        if block.is_none() {
+            self.error(
+                "P0001",
+                "a `when` section belongs in the type's own `impl` block".to_owned(),
+                self.source.range(self.previous().span),
+            );
+        }
+        self.unsized_head = true;
+        let trait_ref = self.parse_type_expression()?;
+        let mut methods = Vec::new();
+        let mut associated_types = Vec::new();
+        if self.take_symbol(Symbol::Semicolon).is_none() {
+            self.expect_symbol(
+                Symbol::LeftBrace,
+                "expected `;` or `{` after the section's trait",
+            );
+            while !self.at_eof() && !self.at_symbol(Symbol::RightBrace) {
+                if self.at_keyword(Keyword::When) {
+                    self.unexpected("a `when` section can't hold another");
+                    self.synchronize_declaration();
+                    continue;
+                }
+                self.parse_impl_member(&mut associated_types, &mut methods)?;
+            }
+            self.expect_symbol(Symbol::RightBrace, "expected `}` after the section");
+            self.no_semicolon_after_brace();
+        }
+        let span = Span {
+            start,
+            end: self.previous().span.end,
+        };
+        let Some((head, target_at)) = block else {
+            return Some(());
+        };
+        // The block's type parameters and target, parsed again from their
+        // tokens: new nodes, at the text the user wrote.
+        let resume = self.position;
+        let reported = self.diagnostics.len();
+        self.position = head;
+        let type_parameters = self.parse_type_parameters();
+        self.position = target_at;
+        self.unsized_head = true;
+        let target = self.parse_type_expression();
+        self.diagnostics.truncate(reported);
+        self.position = resume;
+        self.sections.push(Declaration {
+            attributes: Vec::new(),
+            exported: false,
+            kind: DeclarationKind::Impl(ImplDeclaration {
+                type_parameters,
+                trait_ref: Some(trait_ref),
+                target: target?,
+                associated_types,
+                methods,
+                is_unsafe,
+                section: true,
+                only_sections: false,
+                span,
+            }),
+            span,
+        });
+        Some(())
     }
 
     /// Parses `let name(...)...;` inside an `impl` or `trait` block. `None`

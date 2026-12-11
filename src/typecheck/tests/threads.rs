@@ -229,13 +229,16 @@ fn rejects_send_for_a_dyn_type_that_does_not_state_it() {
     assert_eq!(codes(&diagnostics), ["T0079"], "{diagnostics:?}");
 }
 
-// `unsafe impl Send for T` (03 §10.01).
+// `unsafe when Send` (03 §10.01).
 #[test]
 fn rejects_impl_send_without_unsafe() {
-    let diagnostics = check("type Pool = { arena: Arena; } impl Sync for Pool = {}", "");
+    let diagnostics = check(
+        "type Pool = { arena: Arena; } impl Pool = { when Sync; }",
+        "",
+    );
     assert_eq!(codes(&diagnostics), ["T0080"], "{diagnostics:?}");
     assert!(
-        diagnostics[0].message.contains("unsafe impl Sync for Pool"),
+        diagnostics[0].message.contains("unsafe when Sync"),
         "the message gives the repair: {diagnostics:?}"
     );
 }
@@ -243,7 +246,7 @@ fn rejects_impl_send_without_unsafe() {
 #[test]
 fn rejects_unsafe_impl_of_an_ordinary_trait() {
     let diagnostics = check(
-        "trait Named = {} type Pool = { size: i32; } unsafe impl Named for Pool = {}\
+        "trait Named = {} type Pool = { size: i32; } impl Pool = { unsafe when Named; }\
          type Other = { size: i32; } unsafe impl Other = {}",
         "",
     );
@@ -253,7 +256,7 @@ fn rejects_unsafe_impl_of_an_ordinary_trait() {
 #[test]
 fn accepts_unsafe_impl_sync_for_a_type_holding_an_arena() {
     let diagnostics = check(
-        "type Pool = { arena: Arena; } unsafe impl Sync for Pool = {}",
+        "type Pool = { arena: Arena; } impl Pool = { unsafe when Sync; }",
         "let main(move pool: Pool) { let r: View<Pool> = pool; needSync(move r); needSend(move r); needSend(move pool); }",
     );
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -263,7 +266,7 @@ fn accepts_unsafe_impl_sync_for_a_type_holding_an_arena() {
 fn accepts_the_unsafe_fact_of_a_manual_capability() {
     let project = TempProject::with_files(
         "threads",
-        "type Pool = { arena: Arena; }\nunsafe impl Sync for Pool = {}",
+        "type Pool = { arena: Arena; }\nimpl Pool = { unsafe when Sync; }",
         "let main() {}",
     );
     let loaded = load_project(project.path()).unwrap();
@@ -280,7 +283,7 @@ fn accepts_the_unsafe_fact_of_a_manual_capability() {
         .filter(|fact| fact.operation == crate::safety::SafetyOperation::UnsafeImpl)
         .collect();
     assert_eq!(facts.len(), 1, "{:?}", analysis.safety_facts);
-    let at = "type Pool = { arena: Arena; }\n".len();
+    let at = "type Pool = { arena: Arena; }\nimpl Pool = { ".len();
     assert_eq!(
         facts[0].range.start_byte as usize, at,
         "the fact starts at `unsafe`: {facts:?}"

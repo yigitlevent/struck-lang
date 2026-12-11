@@ -127,7 +127,7 @@ fn accepts_reading_a_field_and_calling_a_method_through_rc_with(shared: &dyn Fn(
     returns_project(
         &shared(
             "type Point = { x: i32; y: i32; }\
-         impl Copy for Point = {}\
+         impl Point = { when Copy; }\
          impl Point = { let sum(this): i32; }",
         ),
         &shared(

@@ -27,7 +27,7 @@ const BATCH: usize = 10;
 /// Operations per case.
 const STEPS: usize = 16;
 
-const TYPES: &str = "type Vec2 = { x: i32; y: i32; } impl Copy for Vec2 = {}\
+const TYPES: &str = "type Vec2 = { x: i32; y: i32; } impl Vec2 = { when Copy; }\
      @handles table Player { id: i32; position: Vec2; health: i32; }";
 
 /// `make(n)` builds row `n`. `check(t)` returns the hash of the `id` column

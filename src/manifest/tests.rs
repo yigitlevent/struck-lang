@@ -380,8 +380,10 @@ fn accepts_the_owner_of_a_generic_impl() {
         "impl<T> Pair<T> = {",
         "    let first(this): T { return this.a; }",
         "};",
-        "impl<T: Show> Show for Pair<T> = {",
-        "    let show(this): i32 { return 1; }",
+        "impl<T: Show> Pair<T> = {",
+        "    when Show {",
+        "        let show(this): i32 { return 1; }",
+        "    }",
         "};",
         "impl<T> Wrap<T> where T: From<i32> = { let get(this): i32 { return 1; }; };",
     ]

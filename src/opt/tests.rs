@@ -733,7 +733,7 @@ fn accepts_kept_overflow_checks_of_a_running_sum() {
 }
 
 const BODIES: &str = "type Vec2 = { x: f32; y: f32; }\n\
-     impl Copy for Vec2 = {}\n\
+     impl Vec2 = { when Copy; }\n\
      table Body { position: Vec2; velocity: Vec2; mass: f32; }\n";
 
 const ROWS_LOOP: &str = "let main(): i32 {\
@@ -832,7 +832,7 @@ fn accepts_a_rows_loop_with_its_columns_moved_before_it() {
 #[test]
 fn accepts_a_record_store_in_a_copied_loop() {
     let (_, remarks) = looped_with(
-        "type Vec2 = { x: f32; y: f32; }\nimpl Copy for Vec2 = {}\n",
+        "type Vec2 = { x: f32; y: f32; }\nimpl Vec2 = { when Copy; }\n",
         "let main(): i32 {\
            let mut v: Vec<Vec2> = Vec.new();\
            for (let k in 0..4) { Vec.push(mut v, Vec2 { x: 1.0; y: 2.0; }); }\

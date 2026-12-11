@@ -66,8 +66,8 @@ const SEEDS: &[(&str, &str)] = &[
     (
         "trait Measure = { let size(this): i32; }\
          type Square = { side: i32; }\
-         impl Measure for Square = { let size(this): i32; }",
-        "impl Measure for Square = { let size(this) { return this.side * this.side; } }\
+         impl Square = { when Measure; }",
+        "impl Square = { when Measure { let size(this) { return this.side * this.side; } } }\
          let total<M>(item: M): i32 where M: Measure { return item.size(); }\
          let main(): i32 { let square = Square { side: 3 }; return total(square); }",
     ),
@@ -100,7 +100,7 @@ const SEEDS: &[(&str, &str)] = &[
     // Tables, their columns, rows and handles.
     (
         "type Vec2 = { x: i32; y: i32; }\
-         impl Copy for Vec2 = {}\
+         impl Vec2 = { when Copy; }\
          @handles table Player { id: i32; position: Vec2; health: i32; }\
          table Particle { @flatten position: Vec2; mass: i32; }",
         "let top(t: Table<Player>): Row<Player> { let mut best = Table.row(t, 0); \

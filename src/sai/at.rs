@@ -60,6 +60,10 @@ pub struct SymbolAt {
     /// the hover marks them.
     #[serde(skip)]
     pub effects_computed: bool,
+    /// A method signature a `when` section takes from its trait, as code
+    /// (01 §05.04.06): the hover shows it in place of the declaration.
+    #[serde(skip)]
+    pub derived_signature: Option<String>,
     /// How a local holds its value (02 §06.01.04, 02 §06.01.06; 1.20.0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding: Option<LocalBinding>,
@@ -253,6 +257,7 @@ impl Finder<'_> {
                 declarations: vec![declaration.clone()],
                 effects: Vec::new(),
                 effects_computed: false,
+                derived_signature: None,
                 binding: None,
                 mode: None,
             }),
@@ -299,6 +304,7 @@ impl Finder<'_> {
                 declarations: Vec::new(),
                 effects: Vec::new(),
                 effects_computed: false,
+                derived_signature: None,
                 binding: None,
                 mode: None,
             },
@@ -351,6 +357,7 @@ impl Finder<'_> {
             declarations: declaration.into_iter().collect(),
             effects: Vec::new(),
             effects_computed: false,
+            derived_signature: None,
             binding: None,
             mode: None,
         })
@@ -449,6 +456,7 @@ impl Finder<'_> {
             declarations: Vec::new(),
             effects: Vec::new(),
             effects_computed: false,
+            derived_signature: None,
             binding: None,
             mode: None,
         })
@@ -506,6 +514,7 @@ impl Finder<'_> {
                 declarations: vec![field],
                 effects: Vec::new(),
                 effects_computed: false,
+                derived_signature: None,
                 binding: None,
                 mode: None,
             });
@@ -529,6 +538,7 @@ impl Finder<'_> {
                         declarations: vec![declaration.clone()],
                         effects: Vec::new(),
                         effects_computed: false,
+                        derived_signature: None,
                         binding: None,
                         mode: None,
                     })
@@ -598,9 +608,50 @@ impl Finder<'_> {
             declarations,
             effects,
             effects_computed,
+            derived_signature: self.derived_signature(key),
             binding: None,
             mode: None,
         }
+    }
+
+    /// `let size(this): i64 // from `Size``: a method whose signature a
+    /// `when` section takes from its trait, from the body's filled-in
+    /// types (01 §05.04.06).
+    fn derived_signature(&self, key: &SymbolKey) -> Option<String> {
+        let resolved = &self.checked.resolved;
+        let from = crate::semantic::signature_from(resolved, key)?;
+        let function = crate::semantic::function_for_symbol(resolved, key)?;
+        let parameters: Vec<String> = function
+            .parameters
+            .iter()
+            .map(|parameter| {
+                let mode = match parameter.mode {
+                    crate::ast::ParameterMode::Read => "",
+                    crate::ast::ParameterMode::Mut => "mut ",
+                    crate::ast::ParameterMode::Move => "move ",
+                };
+                let ty = parameter.ty.as_ref().map(|ty| {
+                    let mut ty = ty.clone();
+                    if parameter.mode == crate::ast::ParameterMode::Mut {
+                        ty.references
+                            .truncate(ty.references.len().saturating_sub(1));
+                    }
+                    format!(": {}", ty.written())
+                });
+                format!("{mode}{}{}", parameter.name, ty.unwrap_or_default())
+            })
+            .collect();
+        let result = function
+            .result
+            .as_ref()
+            .map(|result| format!(": {}", result.written()))
+            .unwrap_or_default();
+        Some(format!(
+            "let {}({}){result} // from `{}`",
+            function.name,
+            parameters.join(", "),
+            from.name
+        ))
     }
 
     /// The field `name` of the record type `owner` in `module`, where its

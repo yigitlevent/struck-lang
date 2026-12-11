@@ -124,7 +124,7 @@ fn accepts_prefix_try() {
 fn accepts_from_as_a_method_name() {
     let schema = parse_schema(
         "trait From<T> = { let from(move value: T): Self; }\
-         impl From<i32> for Meters = { let from(value: i32): Self; }",
+         impl Meters = { when From<i32> { let from(value: i32): Self; } }",
     );
     assert!(schema.diagnostics.is_empty(), "{:?}", schema.diagnostics);
     let DeclarationKind::Trait(declaration) = &schema.module.declarations[0].kind else {
@@ -209,9 +209,9 @@ fn rejects_two_placeholders_in_one_pipeline_stage() {
 #[test]
 fn accepts_generic_impl_blocks_and_generic_methods() {
     let output = parse_schema(
-        "impl<T: Show> Show for Pair<T> = { let show(this): str; }\
+        "impl<T: Show> Pair<T> = { when Show { let show(this): str; } }\
          impl<T> Pair<T> = { let pick<U>(this, other: U): U; }\
-         impl<T> Loud for T = {}\
+         impl<T> T = { when Loud; }\
          impl Pair<i32> = {}",
     );
     assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
@@ -228,9 +228,10 @@ fn accepts_generic_impl_blocks_and_generic_methods() {
         .iter()
         .map(|implementation| implementation.type_parameters.len())
         .collect();
-    assert_eq!(counts, [1, 1, 1, 0], "{impls:?}");
+    // Each `when` section follows its block with the block's parameters.
+    assert_eq!(counts, [1, 1, 1, 1, 1, 0], "{impls:?}");
     assert_eq!(impls[0].type_parameters[0].bounds.len(), 1, "{impls:?}");
-    assert_eq!(impls[1].methods[0].type_parameters.len(), 1, "{impls:?}");
+    assert_eq!(impls[2].methods[0].type_parameters.len(), 1, "{impls:?}");
 }
 
 #[test]

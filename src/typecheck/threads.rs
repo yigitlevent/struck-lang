@@ -384,9 +384,9 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// `unsafe impl Send for T` (03 §10.01): records the capability for
+    /// `unsafe when Send` (03 §10.01): records the capability for
     /// `T`'s key, in place of what its parts give. T0080 for `impl Send`
-    /// without `unsafe`, and for `unsafe impl` of any other trait.
+    /// without `unsafe`, and for `unsafe` on any other section.
     pub(super) fn check_capability_impl(
         &mut self,
         module_index: usize,
@@ -404,7 +404,7 @@ impl<'a> TypeChecker<'a> {
                 self.error(
                     "T0080",
                     format!(
-                        "`{name}` is inferred from a type's fields, so an impl of it can't be checked; write `unsafe impl {name} for {}` if every use across threads is sound",
+                        "`{name}` is inferred from a type's fields, so an impl of it can't be checked; write `unsafe when {name}` in `{}`'s block if every use across threads is sound",
                         implementation.target.written()
                     ),
                     module.source.range(trait_ref.span),
@@ -414,7 +414,7 @@ impl<'a> TypeChecker<'a> {
                 self.error(
                     "T0080",
                     format!(
-                        "`unsafe impl` is only for `Send` and `Sync`; `{}` is checked, so write `impl {}` without `unsafe`",
+                        "`unsafe when` is only for `Send` and `Sync`; `{}` is checked, so write `when {}` without `unsafe`",
                         trait_ref.written(),
                         trait_ref.written()
                     ),

@@ -48,10 +48,10 @@ fn accepts_inspecting_the_bounds_of_a_generic_function() {
         "type Meters = { value: f32; }\
          trait Stream = { type Item; let next(mut this): Option<Self.Item>; }\
          trait From<T> = { let from(move value: T): Self; }\
-         impl From<i32> for Meters = { let from(value: i32): Self; }\
-         impl From<f32> for Meters = { let from(value: f32): Self; }",
-        "impl From<i32> for Meters = { let from(value) { return { value: 1.0 }; } }\
-         impl From<f32> for Meters = { let from(value) { return { value: value }; } }\
+         impl Meters = { when From<i32>; }\
+         impl Meters = { when From<f32>; }",
+        "impl Meters = { when From<i32> { let from(value) { return { value: 1.0 }; } } }\
+         impl Meters = { when From<f32> { let from(value) { return { value: value }; } } }\
          let first<S: Stream<Item = E>, E>(mut s: S): Option<E> where E: Copy { return s.next(); }",
     );
     let sai = sai(&project);
@@ -116,10 +116,10 @@ fn accepts_inspecting_the_bounds_of_generic_types_traits_and_methods() {
          trait Scaled<T: Ord> = { let scale(this): T; }\
          trait Echo = { let echo(this): i32; }\
          type Pair<T> = { a: T; b: T; }\
-         impl<T: Echo> Echo for Pair<T> = { let echo(this): i32; }\
+         impl<T: Echo> Pair<T> = { when Echo; }\
          type Counter = { count: i32; }\
          impl Counter = { let pick<U: Copy>(this, value: U): U; }",
-        "impl<T: Echo> Echo for Pair<T> = { let echo(this) { return this.a.echo(); } }\
+        "impl<T: Echo> Pair<T> = { when Echo { let echo(this) { return this.a.echo(); } } }\
          impl Counter = { let pick<U: Copy>(this, value) { return value; } }",
     );
     let sai = sai(&project);

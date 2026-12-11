@@ -769,9 +769,9 @@ fn accepts_building_and_running_the_calculator_example() {
 
 const PERFORMANCE_SCHEMA: &str = "@dyn trait Shape = { let area(this): i32; }\n\
      type Square = { side: i32; }\n\
-     impl Shape for Square = { let area(this): i32; }\n";
+     impl Square = { when Shape; }\n";
 const PERFORMANCE_SOURCE: &str =
-    "impl Shape for Square = { let area(this) { return this.side * this.side; } }\n\
+    "impl Square = { when Shape { let area(this) { return this.side * this.side; } } }\n\
      @effects(alloc) let main(): i32 {\n\
        let b = Box.new(5);\n\
        let square = Square { side: 3; };\n\

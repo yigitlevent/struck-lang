@@ -34,6 +34,9 @@ pub enum Keyword {
     Table,
     Trait,
     Where,
+    /// `when Trait` starts a trait's section in a type's `impl` block
+    /// (01 §05.04).
+    When,
     From,
     Try,
     Parallel,

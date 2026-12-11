@@ -389,7 +389,7 @@ impl<'a> ModuleResolver<'a> {
             self.error(
                 "R0020",
                 format!(
-                    "`{}` is not a trait; `impl X for Type` names a trait",
+                    "`{}` is not a trait; `when X` names a trait",
                     trait_ref.path.join(".")
                 ),
                 self.module.source.range(trait_ref.path_span),

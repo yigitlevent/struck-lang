@@ -516,6 +516,31 @@ fn accepts_hover_on_an_extern_shows_its_stated_effects() {
 }
 
 #[test]
+fn accepts_hover_on_a_section_method_shows_the_signature_its_trait_gives() {
+    // 01 §05.04.06: the `.srd` section doesn't write the signature.
+    let types = "type Point = { x: i64; }\ntrait Size = { let size(this): i64; }\nimpl Point = { when Size; }\n";
+    let source = "impl Point = {\n  when Size {\n    let size(this) { return this.x; }\n  }\n}\nlet main(): i64 { return Point { x: 1 }.size(); }\n";
+    let project = TempProject::with_files("lsp-hover-section", types, source);
+    let uri = main_uri(&project);
+    let mut server = Server::new(Encoding::Utf16);
+    open(&mut server, &uri, source);
+    let offset = source.find("size();").unwrap();
+    let response = server.request(Request::new(
+        RequestId::from(8),
+        "textDocument/hover".to_owned(),
+        json!({ "textDocument": { "uri": uri }, "position": position_of(source, offset, Encoding::Utf16) }),
+    ));
+    let text = response.result.unwrap_or(Value::Null)["contents"]["value"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        text.contains("let size(this): i64") && text.contains("from `Size`"),
+        "the trait's signature and its source {text:?}"
+    );
+}
+
+#[test]
 fn accepts_hover_on_a_builtin_conversion_shows_its_type() {
     let source = "let main(): i32 { let n: usize = 3; let w = i64.fromLossy(n); return 0; }";
     let project = TempProject::with_source("lsp-hover-conversion", source);

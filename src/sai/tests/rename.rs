@@ -165,12 +165,12 @@ fn accepts_inspecting_how_each_method_call_resolves() {
         "type Counter = { count: i32; }\
          impl Counter = { let get(this): i32; }\
          @dyn trait Echo = { let echo(this): i32; }\
-         impl Echo for Counter = { let echo(this): i32; }\
+         impl Counter = { when Echo; }\
          type Pair<T> = { a: T; b: T; }\
-         impl<T: Echo> Echo for Pair<T> = { let echo(this): i32; }",
+         impl<T: Echo> Pair<T> = { when Echo; }",
         "impl Counter = { let get(this) { return this.count; } }\
-         impl Echo for Counter = { let echo(this) { return this.count; } }\
-         impl<T: Echo> Echo for Pair<T> = { let echo(this) { return this.a.echo(); } }\
+         impl Counter = { when Echo { let echo(this) { return this.count; } } }\
+         impl<T: Echo> Pair<T> = { when Echo { let echo(this) { return this.a.echo(); } } }\
          let total<T: Echo>(c: Counter, t: T, d: dyn Echo, p: Pair<Counter>): i32 {\
             return c.get() + c.echo() + t.echo() + d.echo() + p.echo();\
          }",

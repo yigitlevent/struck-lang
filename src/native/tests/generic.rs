@@ -101,10 +101,10 @@ fn accepts_two_impls_of_a_generic_trait_on_one_type_natively() {
             let grow(this, move by: T): i32;\
             let grow_twice(this, move by: T): i32 { return this.grow(move by) * 2; }\
          }\
-         impl Grow<i32> for Meters = { let grow(this, by: i32): i32; }\
-         impl Grow<bool> for Meters = { let grow(this, by: bool): i32; }",
-        "impl Grow<i32> for Meters = { let grow(this, by) { return this.value + by; } }
-        impl Grow<bool> for Meters = { let grow(this, by) { return this.value; } }
+         impl Meters = { when Grow<i32> { let grow(this, by: i32): i32; } }\
+         impl Meters = { when Grow<bool> { let grow(this, by: bool): i32; } }",
+        "impl Meters = { when Grow<i32> { let grow(this, by) { return this.value + by; } } }
+        impl Meters = { when Grow<bool> { let grow(this, by) { return this.value; } } }
         let viaBound<M: Grow<bool>>(item: M): i32 { return item.grow_twice(true); }
         let viaDyn(item: dyn Grow<i32>): i32 { return item.grow(5); }
         let main(): i32 {
@@ -123,8 +123,8 @@ fn accepts_an_impl_taking_by_value_a_copy_type_the_trait_reads_natively() {
     returns_project(
         "type Meters = { value: i32; }\
          trait Conv<T> = { let conv(value: T): Self; }\
-         impl Conv<i32> for Meters = { let conv(value: i32): Meters; }",
-        "impl Conv<i32> for Meters = { let conv(value: i32): Meters { return Meters { value: value; }; } }\
+         impl Meters = { when Conv<i32> { let conv(value: i32): Meters; } }",
+        "impl Meters = { when Conv<i32> { let conv(value: i32): Meters { return Meters { value: value; }; } } }\
          let make<S: Conv<U>, U>(u: U): S { return S.conv(u); }\
          let main(): i32 { let m: Meters = make(20); return m.value + Meters.conv(1).value; }",
         "21",

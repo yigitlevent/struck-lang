@@ -337,6 +337,10 @@ pub struct SymbolInspectResult {
     /// (1.9.0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inherited_from: Option<SymbolRef>,
+    /// The trait a `when` section's method signature comes from, when the
+    /// `.srd` doesn't write it (1.22.0; 01 §05.04.06).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_from: Option<SymbolRef>,
     /// The lambdas in the symbol's declaration and their captures.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub closures: Vec<crate::semantic::ClosureInfo>,

@@ -32,7 +32,7 @@ pub(super) struct Declarations {
     /// Each trait method's type, converted once.
     pub(super) trait_method_types: HashMap<NodeKey, Type>,
     pub(super) implementations: BTreeSet<Implementation>,
-    /// `unsafe impl Send for T`: the capabilities written for each type,
+    /// `unsafe when Send`: the capabilities written for each type,
     /// in place of those its parts give (03 §10.01).
     pub(super) manual_capabilities: BTreeMap<SymbolKey, BTreeSet<threads::Capability>>,
     /// Each type parameter's trait bounds, converted.

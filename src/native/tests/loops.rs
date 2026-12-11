@@ -104,7 +104,7 @@ fn rejects_two_overflowing_sites_with_the_earlier_iteration() {
 }
 
 const BODIES: &str = "type Vec2 = { x: f32; y: f32; }\n\
-     impl Copy for Vec2 = {}\n\
+     impl Vec2 = { when Copy; }\n\
      table Body { position: Vec2; velocity: Vec2; mass: f32; }\n";
 
 /// A `rowsMut` loop whose body is `body`, over four rows, returning the

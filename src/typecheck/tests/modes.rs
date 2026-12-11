@@ -101,8 +101,8 @@ fn accepts_an_impl_taking_by_value_a_copy_type_the_trait_reads() {
     let codes = check_source(
         "type Meters = { value: f32; }\
          trait Conv<T> = { let conv(value: T): Self; }\
-         impl Conv<f32> for Meters = { let conv(value: f32): Meters; }",
-        "impl Conv<f32> for Meters = { let conv(value: f32): Meters { return Meters { value: value; }; } }\
+         impl Meters = { when Conv<f32> { let conv(value: f32): Meters; } }",
+        "impl Meters = { when Conv<f32> { let conv(value: f32): Meters { return Meters { value: value; }; } } }\
          let make<S: Conv<U>, U>(u: U): S { return S.conv(u); }\
          let main(): f32 { let m: Meters = make(2.0); return m.value + Meters.conv(1.0).value; }",
     )

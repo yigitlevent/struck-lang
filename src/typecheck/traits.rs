@@ -5,9 +5,8 @@
 //! types substituted (T0042). A type has one impl of a trait at each set of
 //! arguments (T0047); impls never specialize.
 
-use crate::diagnostic::{Diagnostic, RelatedLocation, Repair, RepairCertainty, TextEdit};
+use crate::diagnostic::{Diagnostic, RelatedLocation};
 use crate::resolver::{NodeKey, ReferenceTarget, SymbolKey, SymbolKind, BUILTIN_BOUNDS};
-use crate::source::Span;
 use std::collections::{BTreeMap, HashMap};
 
 use super::*;
@@ -175,7 +174,7 @@ impl<'a> TypeChecker<'a> {
                     if implementation.is_unsafe {
                         self.error(
                             "T0080",
-                            "`unsafe impl` is only for `Send` and `Sync`; an impl without a trait is written without `unsafe`",
+                            "`unsafe` goes on a `when Send` or `when Sync` section; a block is written without it",
                             module.source.range(implementation.span),
                         );
                     }
@@ -506,15 +505,6 @@ impl<'a> TypeChecker<'a> {
                         message: "the trait declares it here".to_owned(),
                         range: declaring.source.range(expected.span),
                     });
-                    if let Some(repair) = self.missing_method_repair(
-                        &trait_decl,
-                        trait_module,
-                        expected,
-                        primary_module,
-                        &primary,
-                    ) {
-                        diagnostic.repairs.push(repair);
-                    }
                     self.output.diagnostics.push(diagnostic);
                 }
             }
@@ -721,49 +711,6 @@ impl<'a> TypeChecker<'a> {
             })
             .collect();
         changed.then(|| Type::Function(parameters, result.clone()))
-    }
-
-    /// Inserting the trait's signature into the schema's impl block, when it
-    /// means the same there: the trait has no type parameters, so the text
-    /// names only `Self`, `Self.Item` and types visible in both modules.
-    fn missing_method_repair(
-        &self,
-        trait_decl: &TraitDeclaration,
-        trait_module: usize,
-        expected: &Function,
-        primary_module: usize,
-        primary: &ImplDeclaration,
-    ) -> Option<Repair> {
-        if !trait_decl.type_parameters.is_empty() {
-            return None;
-        }
-        let module = &self.project.modules[primary_module];
-        let declaring = &self.project.modules[trait_module];
-        if module.kind != crate::project::ModuleKind::Schema
-            || module.module_path != declaring.module_path
-        {
-            return None;
-        }
-        let signature = declaring
-            .source
-            .text()
-            .get(expected.span.start as usize..expected.span.end as usize)?;
-        let block = module
-            .source
-            .text()
-            .get(primary.span.start as usize..primary.span.end as usize)?;
-        let brace = primary.span.start + block.rfind('}')? as u32;
-        Some(Repair {
-            label: format!("declare `{}` from the trait", expected.name),
-            certainty: RepairCertainty::Proven,
-            edits: vec![TextEdit {
-                range: module.source.range(Span {
-                    start: brace,
-                    end: brace,
-                }),
-                replacement: format!(" {signature} "),
-            }],
-        })
     }
 }
 

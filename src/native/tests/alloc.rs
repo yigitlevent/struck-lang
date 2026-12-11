@@ -348,11 +348,11 @@ fn accepts_a_local_box_whose_destructor_still_runs() {
 fn accepts_a_box_of_dyn_kept_when_it_leaves() {
     let schema = format!(
         "{GUARD_SCHEMA} @dyn trait Shape = {{ let area(this): i32; }}\
-         impl Shape for Guard = {{ let area(this): i32; }}"
+         impl Guard = {{ when Shape {{ }} }}"
     );
     let source = format!(
         "{GUARD_SOURCE}\
-         impl Shape for Guard = {{ let area(this) {{ return this.id; }} }}\
+         impl Guard = {{ when Shape {{ let area(this) {{ return this.id; }} }} }}\
          let total(s: dyn Shape): i32 {{ return s.area(); }}\
          let main(): i32 {{\
            let shape: Box<dyn Shape> = Box.new(Guard {{ id: 5; }});\

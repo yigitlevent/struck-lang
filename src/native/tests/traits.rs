@@ -5,10 +5,10 @@ fn accepts_dyn_calls_through_vtables_natively() {
     returns_project(
         "@dyn trait Shape = { let area(this): i32; let scale(this, k: i32): i32; }\
          type Square = { side: i32; } type Rect = { w: i32; h: i32; }\
-         impl Shape for Square = { let area(this): i32; let scale(this, k: i32): i32; }\
-         impl Shape for Rect = { let area(this): i32; let scale(this, k: i32): i32; }",
-        "impl Shape for Square = { let area(this) { return this.side * this.side; } let scale(this, k) { return this.side * k; } }
-        impl Shape for Rect = { let area(this) { return this.w * this.h; } let scale(this, k) { return (this.w + this.h) * k; } }
+         impl Square = { when Shape; }\
+         impl Rect = { when Shape; }",
+        "impl Square = { when Shape { let area(this) { return this.side * this.side; } let scale(this, k) { return this.side * k; } } }
+        impl Rect = { when Shape { let area(this) { return this.w * this.h; } let scale(this, k) { return (this.w + this.h) * k; } } }
         let total(s: dyn Shape): i32 { return s.area() + s.scale(10); }
         let apply(f: dyn Fn(i32) -> i32, x: i32): i32 { return f(x); }
         let double(n: i32): i32 { return n * 2; }
@@ -28,21 +28,21 @@ const MEASURE_SCHEMA: &str = "trait Measure = { let size(this): i32; let unit():
      type Square = { side: i32; }\
      type Token = | Word { length: i32 } | Blank;\
      type Twice<T> = { inner: T; }\
-     impl Measure for Square = { let size(this): i32; let unit(): Self; }\
-     impl Measure for Token = { let size(this): i32; let unit(): Self; }\
-     impl<T: Measure> Measure for Twice<T> = { let size(this): i32; let unit(): Self; }";
-const MEASURE_SOURCE: &str = "impl Measure for Square = {\
+     impl Square = { when Measure; }\
+     impl Token = { when Measure; }\
+     impl<T: Measure> Twice<T> = { when Measure; }";
+const MEASURE_SOURCE: &str = "impl Square = { when Measure {\
        let size(this) { return this.side * this.side; }\
        let unit() { return Square { side: 1; }; }\
-     }\
-     impl Measure for Token = {\
+     } }\
+     impl Token = { when Measure {\
        let size(this) { return match (this) { Word { length } => { length } Blank => { 0 } }; }\
        let unit() { return Token.Blank; }\
-     }\
-     impl<T: Measure> Measure for Twice<T> = {\
+     } }\
+     impl<T: Measure> Twice<T> = { when Measure {\
        let size(this) { return 2 * this.inner.size(); }\
        let unit() { return Twice { inner: T.unit(); }; }\
-     }";
+     } }";
 
 #[test]
 fn accepts_trait_calls_through_bounds_natively() {
@@ -88,10 +88,10 @@ fn accepts_boxes_of_dyn_destroyed_through_their_vtables_natively() {
     logs(
         "@dyn trait Shape = { let area(this): i32; }\
          type Pair = { a: Guard; b: Guard; }\
-         impl Shape for Guard = { let area(this): i32; }\
-         impl Shape for Pair = { let area(this): i32; }",
-        "impl Shape for Guard = { let area(this) { return this.id; } }
-        impl Shape for Pair = { let area(this) { return this.a.id * this.b.id; } }
+         impl Guard = { when Shape; }\
+         impl Pair = { when Shape; }",
+        "impl Guard = { when Shape { let area(this) { return this.id; } } }
+        impl Pair = { when Shape { let area(this) { return this.a.id * this.b.id; } } }
         let make(n: i32): Box<dyn Shape> {
             return n > 5 ? Box.new(Pair { a: Guard { id: n; }; b: Guard { id: n + 1; }; }) : Box.new(Guard { id: n; });
         }
@@ -131,14 +131,14 @@ fn accepts_impls_of_every_form_natively() {
          trait Describe = { let describe(this): i64; } \
          @dyn trait Shape = { let area(this): i64; } \
          type Tagged<T, U> = { value: T; tag: U; } \
-         impl<T: Echo> Echo for Tagged<T, i32> = { let echo(this): i64; } \
-         impl<T: Echo> Describe for T = { let describe(this): i64; } \
-         impl Echo for i32 = { let echo(this): i64; } \
-         impl Shape for i32 = { let area(this): i64; }",
-        "impl<T: Echo> Echo for Tagged<T, i32> = { let echo(this) { return this.value.echo() * 1000 + i64.from(this.tag); } } \
-         impl<T: Echo> Describe for T = { let describe(this) { return this.echo() + 1; } } \
-         impl Echo for i32 = { let echo(this) { return i64.from(this) * 2; } } \
-         impl Shape for i32 = { let area(this) { return i64.from(this * this); } } \
+         impl<T: Echo> Tagged<T, i32> = { when Echo; } \
+         impl<T: Echo> T = { when Describe; } \
+         impl i32 = { when Echo; } \
+         impl i32 = { when Shape; }",
+        "impl<T: Echo> Tagged<T, i32> = { when Echo { let echo(this) { return this.value.echo() * 1000 + i64.from(this.tag); } } } \
+         impl<T: Echo> T = { when Describe { let describe(this) { return this.echo() + 1; } } } \
+         impl i32 = { when Echo { let echo(this) { return i64.from(this) * 2; } } } \
+         impl i32 = { when Shape { let area(this) { return i64.from(this * this); } } } \
          let twice<T: Describe>(x: T): i64 { return x.describe() * 2; } \
          let measure(s: dyn Shape): i64 { return s.area(); } \
          let main(): i64 { \
@@ -181,10 +181,10 @@ fn accepts_same_named_methods_of_two_partly_fixed_impls_natively() {
     returns_project(
         "trait Echo = { let echo(this): i64; } \
          type Tagged<T, U> = { value: T; tag: U; } \
-         impl<T> Echo for Tagged<T, i32> = { let echo(this): i64; } \
-         impl<T> Echo for Tagged<T, bool> = { let echo(this): i64; }",
-        "impl<T> Echo for Tagged<T, i32> = { let echo(this) { return i64.from(this.tag) * 10; } } \
-         impl<T> Echo for Tagged<T, bool> = { let echo(this) { return this.tag ? 1 : 2; } } \
+         impl<T> Tagged<T, i32> = { when Echo; } \
+         impl<T> Tagged<T, bool> = { when Echo; }",
+        "impl<T> Tagged<T, i32> = { when Echo { let echo(this) { return i64.from(this.tag) * 10; } } } \
+         impl<T> Tagged<T, bool> = { when Echo { let echo(this) { return this.tag ? 1 : 2; } } } \
          let through<S: Echo>(s: S): i64 { return s.echo(); } \
          let main(): i64 { \
              let a = Tagged { value: 5; tag: 7; }; \
@@ -201,10 +201,10 @@ fn accepts_partial_applications_of_dyn_methods_natively() {
         "@dyn trait Shape = { let scale(this, k: i32): i32; }\
          type Square = { side: i32; }\
          type Line = { length: i32; }\
-         impl Shape for Square = { let scale(this, k: i32): i32; }\
-         impl Shape for Line = { let scale(this, k: i32): i32; }",
-        "impl Shape for Square = { let scale(this, k) { return this.side * this.side * k; } }\
-         impl Shape for Line = { let scale(this, k) { return this.length * k; } }\
+         impl Square = { when Shape; }\
+         impl Line = { when Shape; }",
+        "impl Square = { when Shape { let scale(this, k) { return this.side * this.side * k; } } }\
+         impl Line = { when Shape { let scale(this, k) { return this.length * k; } } }\
          let main(): i32 { \
              let square = Square { side: 3; }; let line = Line { length: 5; }; \
              let a: View<dyn Shape> = square; let b: View<dyn Shape> = line; \
@@ -221,8 +221,8 @@ fn accepts_partial_applications_of_dyn_methods_natively() {
 fn accepts_a_static_trait_call_on_a_builtin_type_parameter_natively() {
     returns_project(
         "trait Make = { let fromInt(n: i64): Self; }\
-         impl Make for i64 = { let fromInt(n: i64): i64; }",
-        "impl Make for i64 = { let fromInt(n: i64): i64 { return n * 2; } }\
+         impl i64 = { when Make { let fromInt(n: i64): i64; } }",
+        "impl i64 = { when Make { let fromInt(n: i64): i64 { return n * 2; } } }\
          let made<N: Make>(v: i64): Result<N, i32> { return Result.Ok { value: N.fromInt(v) }; }\
          let main(): i64 { let x: Result<i64, i32> = made(4); return Result.unwrapOr(x, 0); }",
         "8",
@@ -235,12 +235,12 @@ fn accepts_a_static_trait_call_on_a_builtin_type_parameter_natively() {
 #[test]
 fn accepts_an_operator_on_a_borrowed_this_natively() {
     returns_project(
-        "type Money = { cents: i64; } impl Copy for Money = {}\
-         impl Neg for Money = { type Output = Money; let neg(this: Self): Money; }\
-         impl Add for Money = { type Output = Money; let add(this: Self, other: Self): Money; }\
+        "type Money = { cents: i64; } impl Money = { when Copy; }\
+         impl Money = { when Neg { type Output = Money; let neg(this: Self): Money; } }\
+         impl Money = { when Add { type Output = Money; let add(this: Self, other: Self): Money; } }\
          impl Money = { let flipped(this): Money; let doubled(this): Money; }",
-        "impl Neg for Money = { let neg(this: Self): Money { return Money { cents: 0 - this.cents; }; } }\
-         impl Add for Money = { let add(this: Self, other: Self): Money { return Money { cents: this.cents + other.cents; }; } }\
+        "impl Money = { when Neg { let neg(this: Self): Money { return Money { cents: 0 - this.cents; }; } } }\
+         impl Money = { when Add { let add(this: Self, other: Self): Money { return Money { cents: this.cents + other.cents; }; } } }\
          impl Money = {\
            let flipped(this): Money { return -this; }\
            let doubled(this): Money { return this + this; }\
@@ -258,12 +258,12 @@ fn accepts_inherited_default_methods_natively() {
         "@dyn trait Measure = { let size(this): i32; let doubled(this): i32 { return this.size() * 2; } }\
          type Square = { side: i32; } type Line = { length: i32; }\
          type Pair<T> = { a: T; b: T; }\
-         impl Measure for Square = { let size(this): i32; }\
-         impl Measure for Line = { let size(this): i32; let doubled(this): i32; }\
-         impl<T: Measure> Measure for Pair<T> = { let size(this): i32; }",
-        "impl Measure for Square = { let size(this) { return this.side * this.side; } }
-        impl Measure for Line = { let size(this) { return this.length; } let doubled(this) { return this.length + 1; } }
-        impl<T: Measure> Measure for Pair<T> = { let size(this) { return this.a.size() + this.b.size(); } }
+         impl Square = { when Measure; }\
+         impl Line = { when Measure; }\
+         impl<T: Measure> Pair<T> = { when Measure; }",
+        "impl Square = { when Measure { let size(this) { return this.side * this.side; } } }
+        impl Line = { when Measure { let size(this) { return this.length; } let doubled(this) { return this.length + 1; } } }
+        impl<T: Measure> Pair<T> = { when Measure { let size(this) { return this.a.size() + this.b.size(); } } }
         let viaBound<M: Measure>(item: M): i32 { return item.doubled(); }
         let viaDyn(item: dyn Measure): i32 { return item.doubled(); }
         let main(): i32 {
@@ -279,26 +279,27 @@ fn accepts_inherited_default_methods_natively() {
 
 // Projection types (01 §05.06): `S.Item` through a bound, `Self.Item` in a
 // blanket impl, and an impl binding its associated type to one.
-const PROJECTION_SCHEMA: &str = "trait Stream = { type Item; let next(mut this): Option<Self.Item>; }\
+const PROJECTION_SCHEMA: &str =
+    "trait Stream = { type Item; let next(mut this): Option<Self.Item>; }\
      trait Peek = { let peekSome(mut this): bool; }\
      type Counter = { count: i32; }\
      type Flag = { value: bool; }\
      type Loud<S> = { inner: S; }\
      type Holder<S: Stream> = { item: S.Item; }\
-     impl Stream for Counter = { type Item = i32; let next(mut this): Option<Self.Item>; }\
-     impl Stream for Flag = { type Item = bool; let next(mut this): Option<Self.Item>; }\
-     impl<S: Stream> Stream for Loud<S> = { type Item = S.Item; let next(mut this): Option<Self.Item>; }\
-     impl<T: Stream> Peek for T = { let peekSome(mut this): bool; }";
-const PROJECTION_SOURCE: &str = "impl Stream for Counter = { let next(this) {\
+     impl Counter = { when Stream { type Item = i32; } }\
+     impl Flag = { when Stream { type Item = bool; } }\
+     impl<S: Stream> Loud<S> = { when Stream { type Item = S.Item; } }\
+     impl<T: Stream> T = { when Peek; }";
+const PROJECTION_SOURCE: &str = "impl Counter = { when Stream { let next(this) {\
         this.count = this.count + 1;\
         return Option.Some { value: this.count };\
-     } }\
-     impl Stream for Flag = { let next(this) { return Option.Some { value: this.value }; } }\
-     impl<S: Stream> Stream for Loud<S> = { let next(this) { return this.inner.next(); } }\
-     impl<T: Stream> Peek for T = { let peekSome(this) {\
+     } } }\
+     impl Flag = { when Stream { let next(this) { return Option.Some { value: this.value }; } } }\
+     impl<S: Stream> Loud<S> = { when Stream { let next(this) { return this.inner.next(); } } }\
+     impl<T: Stream> T = { when Peek { let peekSome(this) {\
         let item: Option<Self.Item> = this.next();\
         return match (item) { Option.Some some => { true } Option.None => { false } };\
-     } }\
+     } } }\
      let firstOr<S: Stream>(mut s: S, move fallback: S.Item): S.Item {\
         let next: Option<S.Item> = s.next();\
         return match (next) { Option.Some some => { some.value } Option.None => { fallback } };\
@@ -331,10 +332,8 @@ const TEXT_TRAIT: &str = "trait Text = { @effects(alloc) let text(this, mut out:
 #[test]
 fn accepts_a_project_impl_for_string() {
     returns_project(
-        &format!(
-            "{TEXT_TRAIT} impl Text for String = {{ @effects(alloc) let text(this, mut out: String): unit; }}"
-        ),
-        "impl Text for String = { let text(this, out) { String.push(out, this); } }
+        &format!("{TEXT_TRAIT} impl String = {{ when Text; }}"),
+        "impl String = { when Text { let text(this, out) { String.push(out, this); } } }
         @effects(alloc) let main(): usize {
             let mut out = String.new();
             let word = String.from(\"abc\");
@@ -350,10 +349,8 @@ fn accepts_a_project_impl_for_string() {
 #[test]
 fn accepts_a_project_impl_for_a_str_reference() {
     returns_project(
-        &format!(
-            "{TEXT_TRAIT} impl Text for View<str> = {{ @effects(alloc) let text(this, mut out: String): unit; }}"
-        ),
-        "impl Text for View<str> = { let text(this, out) { String.push(out, this); } }
+        &format!("{TEXT_TRAIT} impl View<str> = {{ when Text; }}"),
+        "impl View<str> = { when Text { let text(this, out) { String.push(out, this); } } }
         let main(): usize {
             let mut out = String.new();
             let word: str = \"abcd\";
@@ -368,8 +365,8 @@ fn accepts_a_project_impl_for_a_str_reference() {
 #[test]
 fn accepts_a_project_impl_for_a_slice_reference() {
     returns_project(
-        "trait Tally = { let tally(this): usize; } impl Tally for View<Slice<i32>> = { let tally(this): usize; }",
-        "impl Tally for View<Slice<i32>> = { let tally(this) { return Slice.len(this) * 10; } }
+        "trait Tally = { let tally(this): usize; } impl View<Slice<i32>> = { when Tally; }",
+        "impl View<Slice<i32>> = { when Tally { let tally(this) { return Slice.len(this) * 10; } } }
         let main(): usize {
             let mut v: Vec<i32> = Vec.new();
             Vec.push(mut v, 1);
@@ -387,14 +384,14 @@ fn accepts_a_project_impl_for_a_slice_reference() {
 fn accepts_a_text_chain_with_every_kind_of_part() {
     returns_project(
         "trait Text = { @effects(alloc) let text(this, mut out: String): unit; }\
-         impl Text for i32 = { @effects(alloc) let text(this, mut out: String): unit; }\
-         impl Text for View<str> = { @effects(alloc) let text(this, mut out: String): unit; }\
-         impl Text for String = { @effects(alloc) let text(this, mut out: String): unit; }\
-         impl<T: Text> Text for View<T> = { let text(this, mut out: String): unit; }",
-        "impl Text for i32 = { let text(this, out) {
+         impl i32 = { when Text; }\
+         impl View<str> = { when Text; }\
+         impl String = { when Text; }\
+         impl<T: Text> View<T> = { when Text; }",
+        "impl i32 = { when Text { let text(this, out) {
             if (this >= 10) { (this / 10).text(out); }
             pushDigit(out, this % 10);
-        } }
+        } } }
         let pushDigit(mut out: String, d: i32): unit {
             if (d == 0) { String.push(out, \"0\"); }
             if (d == 1) { String.push(out, \"1\"); }
@@ -407,9 +404,9 @@ fn accepts_a_text_chain_with_every_kind_of_part() {
             if (d == 8) { String.push(out, \"8\"); }
             if (d == 9) { String.push(out, \"9\"); }
         }
-        impl Text for View<str> = { let text(this, out) { String.push(out, this); } }
-        impl Text for String = { let text(this, out) { String.push(out, this); } }
-        impl<T: Text> Text for View<T> = { let text(this, out) { this.text(out); } }
+        impl View<str> = { when Text { let text(this, out) { String.push(out, this); } } }
+        impl String = { when Text { let text(this, out) { String.push(out, this); } } }
+        impl<T: Text> View<T> = { when Text { let text(this, out) { this.text(out); } } }
         let with<T: Text>(move text: String, value: T): String {
             let mut out = text;
             value.text(mut out);
@@ -436,13 +433,13 @@ fn accepts_a_text_chain_with_every_kind_of_part() {
 const STATIC_CALL_SCHEMA: &str = "type Circle = { pub radius: i32; }\
      trait Sized2 = { let size(this): i32; let twice(this): i32 { return this.size() * 2; } }\
      impl Circle = { let describe(this): i32; let grow(mut this, by: i32): unit; }\
-     impl Sized2 for Circle = { let size(this): i32; }";
+     impl Circle = { when Sized2; }";
 
 const STATIC_CALL_SOURCE: &str = "impl Circle = {\
        let describe(this): i32 { return this.radius * 10; }\
        let grow(mut this, by: i32): unit { this.radius = this.radius + by; }\
      }\
-     impl Sized2 for Circle = { let size(this): i32 { return this.radius; } }";
+     impl Circle = { when Sized2 { let size(this): i32 { return this.radius; } } }";
 
 // `Type.method(&value)` calls a method with its receiver written as the
 // first argument (06 §15.06).
@@ -506,8 +503,8 @@ fn accepts_an_impl_for_a_record_reference_natively() {
     returns_project(
         "type P = { pub a: usize; }\
          trait Tally = { let tally(this): usize; }\
-         impl Tally for View<P> = { let tally(this): usize; }",
-        "impl Tally for View<P> = { let tally(this) { let p: View<P> = this; return p.a * 10; } }\
+         impl View<P> = { when Tally; }",
+        "impl View<P> = { when Tally { let tally(this) { let p: View<P> = this; return p.a * 10; } } }\
          let main(): usize { let p = P { a: 4; }; let r: View<P> = p; return r.tally(); }",
         "40",
     );

@@ -23,8 +23,8 @@ fn accepts_closures_that_capture_by_copy_borrow_and_move() {
 #[test]
 fn accepts_a_move_capture_or_record_update_that_copies_a_copy_record() {
     let got = returns(
-        "type In = { a: i32; } impl Copy for In = {}\
-         type P = { x: i32; i: In; } impl Copy for P = {}",
+        "type In = { a: i32; } impl In = { when Copy; }\
+         type P = { x: i32; i: In; } impl P = { when Copy; }",
         "let main(): i32 {\
            let p = P { x: 1; i: In { a: 5; }; };\
            let f = move () => { return p.x; };\

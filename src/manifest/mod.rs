@@ -48,20 +48,35 @@ pub fn declared_effects_pins(module: &str, source: &str) -> Vec<String> {
     // with the depth of its body.
     let mut pending_owner: Option<String> = None;
     let mut impl_body: Option<(usize, String)> = None;
+    // A `when` section of the open block (01 §05.04.06): its methods are
+    // the block's too.
+    let mut pending_section = false;
+    let mut section_body: Option<usize> = None;
     for (at, token) in tokens.iter().enumerate() {
         match token.kind {
             TokenKind::Symbol(Symbol::LeftBrace) => {
                 depth += 1;
                 if let Some(owner) = pending_owner.take() {
                     impl_body = Some((depth, owner));
+                } else if std::mem::take(&mut pending_section) {
+                    section_body = Some(depth);
                 }
             }
             TokenKind::Symbol(Symbol::RightBrace) => {
                 if impl_body.as_ref().is_some_and(|(body, _)| *body == depth) {
                     impl_body = None;
                 }
+                if section_body == Some(depth) {
+                    section_body = None;
+                }
                 depth = depth.saturating_sub(1);
             }
+            TokenKind::Keyword(Keyword::When)
+                if impl_body.as_ref().is_some_and(|(body, _)| *body == depth) =>
+            {
+                pending_section = true;
+            }
+            TokenKind::Symbol(Symbol::Semicolon) => pending_section = false,
             TokenKind::Keyword(Keyword::Impl) if depth == 0 => {
                 pending_owner = impl_owner(&tokens[at + 1..], source);
             }
@@ -80,7 +95,9 @@ pub fn declared_effects_pins(module: &str, source: &str) -> Vec<String> {
                 let name = token_text(source, name);
                 let pin = match &impl_body {
                     None if depth == 0 => format!("{module}.{name}"),
-                    Some((body, owner)) if *body == depth => format!("{module}.{owner}.{name}"),
+                    Some((body, owner)) if *body == depth || section_body == Some(depth) => {
+                        format!("{module}.{owner}.{name}")
+                    }
                     _ => continue,
                 };
                 if !pins.contains(&pin) {

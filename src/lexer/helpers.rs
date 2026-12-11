@@ -13,6 +13,7 @@ pub(crate) const KEYWORDS: &[(&str, Keyword)] = &[
     ("impl", Keyword::Impl),
     ("for", Keyword::For),
     ("where", Keyword::Where),
+    ("when", Keyword::When),
     ("from", Keyword::From),
     ("let", Keyword::Let),
     ("mut", Keyword::Mut),

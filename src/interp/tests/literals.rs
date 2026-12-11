@@ -158,11 +158,11 @@ fn accepts_number_conversions_run_to_their_values() {
 fn accepts_sort_by_a_key_with_a_user_ord() {
     let got = returns(
         "type Key = { major: i32; }\
-         impl Ord for Key = { let cmp(this, other: Self): Ordering; }\
+         impl Key = { when Ord; }\
          type P = { id: i32; k: i32; }",
-        "impl Ord for Key = { let cmp(this, other) {\
+        "impl Key = { when Ord { let cmp(this, other) {\
            return this.major > other.major ? Ordering.Less : (this.major < other.major ? Ordering.Greater : Ordering.Equal);\
-         } }\
+         } } }\
          let main(): i32 {\
            let mut ps: Vec<P> = Vec.new();\
            Vec.push(mut ps, P { id: 1; k: 2; }); Vec.push(mut ps, P { id: 2; k: 5; });\

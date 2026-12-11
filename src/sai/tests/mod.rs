@@ -103,7 +103,7 @@ const INHERITED_TYPES: &str = "trait Measure = {\
          let doubled(this): i32 { return this.area() * 2; }\
      }\
      type Square = { side: i32; }\
-     impl Measure for Square = { let area(this): i32; }";
+     impl Square = { when Measure; }";
 const INHERITED_SOURCE: &str =
-    "impl Measure for Square = { let area(this): i32 { return this.side * this.side; } }\n\
+    "impl Square = { when Measure { let area(this): i32 { return this.side * this.side; } } }\n\
      let main(): i32 { let s = Square { side: 3; }; return s.doubled(); }\n";

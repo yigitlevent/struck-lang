@@ -282,8 +282,8 @@ fn accepts_the_same_canonical_types_in_diagnostics_and_the_semantic_model() {
         "type Pair<T> = { left: T; right: T; }\
          type Maybe<T> = | Some { value: T } | None;\
          @dyn trait Echo = { let echo(this): str; }\
-         impl Echo for i32 = { let echo(this): str; }",
-        "impl Echo for i32 = { let echo(this) { return \"n\"; } }\
+         impl i32 = { when Echo; }",
+        "impl i32 = { when Echo { let echo(this) { return \"n\"; } } }\
          let id<T>(move x: T): T { return x; }\
          let apply(f: dyn Fn(i32) -> i32, x: i32): i32 { return f(x); }\
          let count(n: usize): bool { let i = 0; return i < n; }\
@@ -427,8 +427,8 @@ fn accepts_the_drop_effects_of_a_dyn_in_symbol_inspect() {
 fn accepts_the_drop_effects_of_a_dyn_a_generic_made_in_symbol_inspect() {
     let model = checked_model(
         "@dyn trait Echo = { let echo(this): i32; }\
-         type Plain = { n: i32; } impl Echo for Plain = { let echo(this): i32; }",
-        "impl Echo for Plain = { let echo(this) { return this.n; } }\
+         type Plain = { n: i32; } impl Plain = { when Echo; }",
+        "impl Plain = { when Echo { let echo(this) { return this.n; } } }\
          let loud<T: Echo>(move x: T): Box<dyn Echo @effects(io)> { return Box.new(move x); }\
          let main(): unit { let s = loud(Plain { n: 1; }); }",
     );

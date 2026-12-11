@@ -28,7 +28,7 @@ impl<'a> TypeChecker<'a> {
             other => self.error(
                 "T0051",
                 format!(
-                    "`{0}` has no `Ord` impl, so `<` is not defined for it; add `impl Ord for {0}`",
+                    "`{0}` has no `Ord` impl, so `<` is not defined for it; add `when Ord` to `{0}`'s block",
                     display_type(&other)
                 ),
                 range,

@@ -109,12 +109,12 @@ fn accepts_show_through_a_reference_and_a_box() {
 #[test]
 fn accepts_show_for_a_project_type() {
     prints_project(
-        "type Point = { x: i32; y: i32; } impl Show for Point = { @effects(alloc) let show(this, mut out: String): unit; }",
-        "impl Show for Point = { let show(this, out) {
+        "type Point = { x: i32; y: i32; } impl Point = { when Show; }",
+        "impl Point = { when Show { let show(this, out) {
             this.x.show(out);
             String.push(out, \",\");
             this.y.show(out);
-        } }
+        } } }
         let main(): i32 {
             let p = Point { x: 3; y: -4; };
             let r: View<Point> = p;

@@ -236,8 +236,8 @@ fn accepts_vec_transformations_alone_in_the_interpreters_order_natively() {
 #[test]
 fn accepts_vec_sort_by_and_retain_natively() {
     logs(
-        "impl Ord for Guard = { let cmp(this, other: Self): Ordering; }",
-        "impl Ord for Guard = { let cmp(this, other) { return this.id < other.id ? Ordering.Less : (this.id == other.id ? Ordering.Equal : Ordering.Greater); } }\
+        "impl Guard = { when Ord; }",
+        "impl Guard = { when Ord { let cmp(this, other) { return this.id < other.id ? Ordering.Less : (this.id == other.id ? Ordering.Equal : Ordering.Greater); } } }\
          let main(): i32 {\
            let mut v: Vec<Guard> = Vec.new();\
            Vec.push(mut v, Guard { id: 3; }); Vec.push(mut v, Guard { id: 1; });\

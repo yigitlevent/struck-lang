@@ -110,7 +110,7 @@ fn accepts_moves_that_leave_nothing_to_destroy_natively() {
 #[test]
 fn accepts_records_with_an_alignment_natively() {
     returns_project(
-        "@align(16) type Wide = { a: i32; b: u8; } impl Copy for Wide = {} \
+        "@align(16) type Wide = { a: i32; b: u8; } impl Wide = { when Copy; } \
          type Holder = { tag: u8; wide: Wide; last: i64; }",
         "let main(): i64 { \
              let mut v: Vec<Wide> = Vec.new(); \

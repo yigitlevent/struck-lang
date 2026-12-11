@@ -509,7 +509,7 @@ fn rejects_an_inherited_method_that_clashes_with_an_inherent_one() {
     let text = "trait Shape2d = { let area(this): f32; let describe(this): f32 { return this.area(); } }\n\
         type Circle = { r: f32; }\n\
         impl Circle = { let describe(this): f32; }\n\
-        impl Shape2d for Circle = { let area(this): f32; }";
+        impl Circle = { when Shape2d; }";
     let diagnostics = project_diagnostics(&[("types/main.srd", text)]);
     assert!(codes_of(&diagnostics).contains(&"R0009"), "{diagnostics:?}");
 }
@@ -1025,11 +1025,11 @@ fn accepts_traits_self_and_associated_types() {
     let resolved = resolve_with(
         &format!(
             "{TRAITS}\
-             impl Shape2d for Circle = {{ let area(this): f32; }}\
-             impl Stream for Counter = {{ type Item = i32; let next(mut this): Option<Self.Item>; }}"
+             impl Circle = {{ when Shape2d {{ }} }}\
+             impl Counter = {{ when Stream {{ type Item = i32; }} }}"
         ),
-        "impl Shape2d for Circle = { let area(this) { return this.radius; } }\
-         impl Stream for Counter = { let next(this) { let item: Self.Item = this.count; return Option.Some { value: item }; } }",
+        "impl Circle = { when Shape2d { let area(this) { return this.radius; } } }\
+         impl Counter = { when Stream { let next(this) { let item: Self.Item = this.count; return Option.Some { value: item }; } } }",
     );
     assert!(
         resolved.diagnostics.is_empty(),
@@ -1081,7 +1081,7 @@ fn accepts_traits_self_and_associated_types() {
 fn rejects_an_impl_for_a_name_that_is_not_a_trait() {
     let resolved = resolve_with(
         "type Circle = { radius: f32; } type Square = { side: f32; }\
-         impl Square for Circle = {}",
+         impl Circle = { when Square; }",
         "",
     );
     assert_eq!(
@@ -1114,14 +1114,14 @@ fn rejects_a_trait_method_named_like_another_method_of_the_type() {
         &format!(
             "{TRAITS} trait Measured = {{ let area(this): f32; }}\
              impl Circle = {{ let area(this): f32; }}\
-             impl Shape2d for Circle = {{ let area(this): f32; }}\
-             impl Measured for Counter = {{ let area(this): f32; }}\
-             impl Shape2d for Counter = {{ let area(this): f32; }}"
+             impl Circle = {{ when Shape2d {{ }} }}\
+             impl Counter = {{ when Measured {{ }} }}\
+             impl Counter = {{ when Shape2d {{ }} }}"
         ),
         "impl Circle = { let area(this) { return 1.0; } }\
-         impl Shape2d for Circle = { let area(this) { return 2.0; } }\
-         impl Measured for Counter = { let area(this) { return 3.0; } }\
-         impl Shape2d for Counter = { let area(this) { return 4.0; } }",
+         impl Circle = { when Shape2d { let area(this) { return 2.0; } } }\
+         impl Counter = { when Measured { let area(this) { return 3.0; } } }\
+         impl Counter = { when Shape2d { let area(this) { return 4.0; } } }",
     );
     assert_eq!(
         resolver_codes(&resolved),
@@ -1139,15 +1139,15 @@ fn accepts_two_impls_of_a_generic_trait_for_one_type() {
         &format!(
             "{TRAITS}\
              trait Into<T> = {{ type Unit; let into(this): T; }}\
-             impl From<i32> for Circle = {{ let from(value: i32): Self; }}\
-             impl From<f32> for Circle = {{ let from(value: f32): Self; }}\
-             impl Into<i32> for Circle = {{ type Unit = i32; let into(this): Self.Unit; }}\
-             impl Into<f32> for Circle = {{ type Unit = f32; let into(this): Self.Unit; }}"
+             impl Circle = {{ when From<i32> {{ }} }}\
+             impl Circle = {{ when From<f32> {{ }} }}\
+             impl Circle = {{ when Into<i32> {{ type Unit = i32; let into(this): Self.Unit; }} }}\
+             impl Circle = {{ when Into<f32> {{ type Unit = f32; let into(this): Self.Unit; }} }}"
         ),
-        "impl From<i32> for Circle = { let from(value) { return { radius: 1.0 }; } }\
-         impl From<f32> for Circle = { let from(value) { return { radius: value }; } }\
-         impl Into<i32> for Circle = { let into(this) { let unit: Self.Unit = 1; return unit; } }\
-         impl Into<f32> for Circle = { let into(this) { let unit: Self.Unit = 1.0; return unit; } }",
+        "impl Circle = { when From<i32> { let from(value) { return { radius: 1.0 }; } } }\
+         impl Circle = { when From<f32> { let from(value) { return { radius: value }; } } }\
+         impl Circle = { when Into<i32> { let into(this) { let unit: Self.Unit = 1; return unit; } } }\
+         impl Circle = { when Into<f32> { let into(this) { let unit: Self.Unit = 1.0; return unit; } } }",
     );
     assert!(
         resolved.diagnostics.is_empty(),
@@ -1218,13 +1218,13 @@ fn accepts_trait_bounds_and_calls_through_a_type_parameter() {
 fn accepts_a_trait_method_body_matched_only_with_its_own_impl() {
     let resolved = resolve_with(
         &format!("{TRAITS} impl Circle = {{ let area(this): f32; }}"),
-        "impl Shape2d for Circle = { let area(this) { return 1.0; } }",
+        "impl Circle = { when Shape2d { let area(this) { return 1.0; } } }",
     );
     let mut codes = resolver_codes(&resolved);
     codes.sort();
     assert_eq!(
         codes,
-        ["R0009", "R0013", "R0014"],
+        ["R0009", "R0013", "R0027"],
         "{:?}",
         resolved.diagnostics
     );
@@ -1263,13 +1263,13 @@ fn rejects_a_blanket_impl_of_a_toolchain_trait() {
     project.write(
         "types/main.srd",
         "trait Loud = { let loud(this): i32; }\
-         impl<T> Echo for T = { let echo(this): i32; }\
-         impl<T> Loud for T = { let loud(this): i32; }",
+         impl<T> T = { when Echo; }\
+         impl<T> T = { when Loud; }",
     );
     project.write(
         "src/main.sr",
-        "impl<T> Echo for T = { let echo(this) { return 0; } }\
-         impl<T> Loud for T = { let loud(this) { return 1; } }",
+        "impl<T> T = { when Echo { let echo(this) { return 0; } } }\
+         impl<T> T = { when Loud { let loud(this) { return 1; } } }",
     );
     let resolved = resolve_project(&load_project(&project.0).unwrap());
     assert_eq!(
@@ -1281,7 +1281,7 @@ fn rejects_a_blanket_impl_of_a_toolchain_trait() {
     assert!(
         resolved.diagnostics[0]
             .message
-            .contains("`impl<T> Echo for T`"),
+            .contains("`when Echo` in a block on `T`"),
         "{:?}",
         resolved.diagnostics
     );
@@ -1301,20 +1301,20 @@ fn rejects_an_impl_of_a_toolchain_trait_for_a_toolchain_type() {
         "types/main.srd",
         "type Meters = { value: f32; }\
          trait Double = { let double(this): Self; }\
-         impl Echo for Meters = { let echo(this): i32; }\
-         impl Double for i32 = { let double(this): i32; }\
-         impl Double for Probe = { let double(this): Probe; }\
-         impl Echo for i32 = { let echo(this): i32; }\
-         impl Echo for Probe = { let echo(this): i32; }\
+         impl Meters = { when Echo; }\
+         impl i32 = { when Double { let double(this): i32; } }\
+         impl Probe = { when Double { let double(this): Probe; } }\
+         impl i32 = { when Echo; }\
+         impl Probe = { when Echo; }\
          impl i32 = { let triple(this): i32; }",
     );
     project.write(
         "src/main.sr",
-        "impl Echo for Meters = { let echo(this) { return 1; } }\
-         impl Double for i32 = { let double(this) { return this + this; } }\
-         impl Double for Probe = { let double(this) { return { value: this.value }; } }\
-         impl Echo for i32 = { let echo(this) { return this; } }\
-         impl Echo for Probe = { let echo(this) { return 0; } }\
+        "impl Meters = { when Echo { let echo(this) { return 1; } } }\
+         impl i32 = { when Double { let double(this) { return this + this; } } }\
+         impl Probe = { when Double { let double(this) { return { value: this.value }; } } }\
+         impl i32 = { when Echo { let echo(this) { return this; } } }\
+         impl Probe = { when Echo { let echo(this) { return 0; } } }\
          impl i32 = { let triple(this) { return this; } }",
     );
     let resolved = resolve_project(&load_project(&project.0).unwrap());
@@ -1325,10 +1325,12 @@ fn rejects_an_impl_of_a_toolchain_trait_for_a_toolchain_type() {
         resolved.diagnostics
     );
     assert!(
-        resolved.diagnostics[0].message.contains("`Echo` for `i32`")
+        resolved.diagnostics[0]
+            .message
+            .contains("`when Echo` in `i32`'s block")
             && resolved.diagnostics[1]
                 .message
-                .contains("`Echo` for `Probe`")
+                .contains("`when Echo` in `Probe`'s block")
             && resolved.diagnostics[2].message.contains("`impl i32`"),
         "{:?}",
         resolved.diagnostics
@@ -1341,7 +1343,7 @@ fn rejects_an_impl_of_a_toolchain_trait_for_a_toolchain_type() {
 fn rejects_implementing_the_sealed_allocator() {
     let project = TempProject::with_files(
         "resolver",
-        "type Pool = { size: i32; } impl Allocator for Pool = {}",
+        "type Pool = { size: i32; } impl Pool = { when Allocator; }",
         "let main() { }",
     );
     let resolved = resolve_project(&load_project(project.path()).unwrap());
@@ -1364,7 +1366,7 @@ fn rejects_implementing_the_sealed_allocator() {
 fn rejects_implementing_the_sealed_number_trait() {
     let project = TempProject::with_files(
         "resolver",
-        "type Money = { cents: i64; } impl Number for Money = {}",
+        "type Money = { cents: i64; } impl Money = { when Number; }",
         "let main() { }",
     );
     let resolved = resolve_project(&load_project(project.path()).unwrap());
@@ -1480,6 +1482,7 @@ fn accepts_a_member_key_built_from_its_owner_and_split_again() {
     assert_eq!(SymbolKey::member_name("Vec", "push"), "Vec.push");
 }
 mod testing;
+mod when_sections;
 
 // `Show` is a prelude trait (02 §07.06): a project type or trait can't take
 // its name.
@@ -1505,11 +1508,11 @@ fn rejects_a_project_method_named_like_a_prelude_method() {
     let project = TempProject::new("resolver");
     project.write(
         "types/main.srd",
-        "trait Echo = { let show(this): i32; } impl Echo for i32 = { let show(this): i32; }",
+        "trait Echo = { let show(this): i32; } impl i32 = { when Echo; }",
     );
     project.write(
         "src/main.sr",
-        "impl Echo for i32 = { let show(this) { return this; } } let main() { }",
+        "impl i32 = { when Echo { let show(this) { return this; } } } let main() { }",
     );
     let resolved = resolve_project(&load_project(&project.0).unwrap());
     let found = resolved.diagnostics.iter().find(|d| d.code == "R0009");

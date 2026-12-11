@@ -2,16 +2,16 @@ use super::*;
 
 // Tables (02 §07.01, §07.02).
 const TABLE_TYPES: &str = "type Vec2 = { x: f32; y: f32; }\
-     impl Copy for Vec2 = {}\
+     impl Vec2 = { when Copy; }\
      impl Vec2 = { let size(this): f32; }\
-     impl AddAssign for Vec2 = { let addAssign(mut this, other: Self): unit; }\
+     impl Vec2 = { when AddAssign { let addAssign(mut this, other: Self): unit; } }\
      type Pair = { a: Vec<i32>; b: i32; }\
      @handles table Player { id: u32; position: Vec2; velocity: Vec2; health: f32; }\
      table Particle { @flatten position: Vec2; mass: f32; }\
      table Bag { @flatten pair: Pair; }";
 
 const TABLE_CODE: &str = "impl Vec2 = { let size(this) { return this.x; } }\
-     impl AddAssign for Vec2 = { let addAssign(this, other) { this.x += other.x; } }";
+     impl Vec2 = { when AddAssign { let addAssign(this, other) { this.x += other.x; } } }";
 
 fn check_table(code: &str) -> Vec<Diagnostic> {
     check_source(TABLE_TYPES, &format!("{TABLE_CODE} {code}"))

@@ -143,10 +143,10 @@ fn rejects_pairs_no_listed_pattern_proves() {
 fn rejects_proofs_through_a_user_index_impl() {
     let (facts, _) = facts_with(
         "type Grid = { a: i32; }\
-         impl Index<usize> for Grid = { type Output = i32; let index(this, at: usize): View<i32>; }\
-         impl IndexMut<usize> for Grid = { type Output = i32; let indexMut(mut this, at: usize): ViewMut<i32>; }",
-        "impl Index<usize> for Grid = { let index(this, at) { return this.a; } }\
-         impl IndexMut<usize> for Grid = { let indexMut(this, at) { return this.a; } }\
+         impl Grid = { when Index<usize> { type Output = i32; let index(this, at: usize): View<i32>; } }\
+         impl Grid = { when IndexMut<usize> { type Output = i32; let indexMut(mut this, at: usize): ViewMut<i32>; } }",
+        "impl Grid = { when Index<usize> { let index(this, at) { return this.a; } } }\
+         impl Grid = { when IndexMut<usize> { let indexMut(this, at) { return this.a; } } }\
          let f(mut g: Grid) { let a: ViewMut<i32> = g[0]; let b: View<i32> = g[1]; use2(a, b); }",
     );
     assert!(

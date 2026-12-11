@@ -60,6 +60,9 @@ struct Parser<'a> {
     /// Whether the type arguments being parsed are a `View`'s or a
     /// `ViewMut`'s, whose argument is the viewed type itself.
     viewed_argument: bool,
+    /// The impls of the `when` sections of the block being parsed, added
+    /// after it (01 §05.04).
+    sections: Vec<Declaration>,
 }
 
 /// How deeply code may nest. Every pass walks the syntax tree recursively,

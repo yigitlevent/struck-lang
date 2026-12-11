@@ -106,13 +106,13 @@ fn rejects_destructor_helpers_whose_closures_allocate() {
 fn rejects_a_destructor_whose_operator_calls_a_blocking_impl() {
     let types = "type Bin = { value: i32; } type Num = { n: i32; }\
          impl Bin = { let drop(mut this): unit; }\
-         impl Add for Num = { type Output = Num; let add(move this: Self, move other: Self): Num; }";
+         impl Num = { when Add { type Output = Num; let add(move this: Self, move other: Self): Num; } }";
     let spin = format!("{SLEEP} let rec spin(value: i32): i32 {{ unsafe {{ sleep(value); }} return spin(value); }}");
     // `Add.add` states no effects, so the blocking impl is also O0018; the
     // operator in `drop` still counts as a call of it.
     let diagnostics = check_source(types, &format!(
         "{spin}\
-         impl Add for Num = {{ let add(this, other) {{ return Num {{ n: spin(this.n); }}; }} }}\
+         impl Num = {{ when Add {{ let add(this, other) {{ return Num {{ n: spin(this.n); }}; }} }} }}\
          impl Bin = {{ let drop(mut this) {{ let total = Num {{ n: 1; }} + Num {{ n: this.value; }}; }} }}"
     ));
     let destructor: Vec<&Diagnostic> = diagnostics.iter().filter(|d| d.code == "O0008").collect();
@@ -126,7 +126,7 @@ fn rejects_a_destructor_whose_operator_calls_a_blocking_impl() {
 
     let builtin = check_source(types, &format!(
         "{spin}\
-         impl Add for Num = {{ let add(this, other) {{ return Num {{ n: this.n + other.n; }}; }} }}\
+         impl Num = {{ when Add {{ let add(this, other) {{ return Num {{ n: this.n + other.n; }}; }} }} }}\
          impl Bin = {{ let drop(mut this) {{ let total = Num {{ n: 1; }} + Num {{ n: this.value + 1; }}; }} }}"
     ));
     let codes: Vec<String> = builtin.into_iter().map(|d| d.code).collect();
@@ -432,10 +432,10 @@ fn rejects_an_impl_method_declaring_an_effect_its_trait_method_does_not() {
     let codes = check_codes(
         "type P = { v: i32; }\
          trait Echo = { let echo(this): i32; }\
-         impl Echo for P = { let echo(this): i32; }",
+         impl P = { when Echo; }",
         &format!(
             "{LOG}\
-         impl Echo for P = {{ let echo(this) {{ return log(this.v); }} }}"
+         impl P = {{ when Echo {{ let echo(this) {{ return log(this.v); }} }} }}"
         ),
     );
     assert_eq!(codes, ["O0018"]);
@@ -446,10 +446,10 @@ fn accepts_calling_through_a_trait_bound_with_the_trait_method_effects() {
     assert_computed(
         "type P = { v: i32; }\
          trait Echo = { @effects(io) let echo(this): i32; }\
-         impl Echo for P = { let echo(this): i32; }",
+         impl P = { when Echo; }",
         &format!(
             "{LOG}\
-         impl Echo for P = {{ let echo(this) {{ return log(this.v); }} }}\
+         impl P = {{ when Echo {{ let echo(this) {{ return log(this.v); }} }} }}\
          let display<T: Echo>(move x: T): i32 {{ return x.echo(); }}\
          let main(move p: P): i32 {{ return display(move p); }}"
         ),
@@ -493,10 +493,10 @@ fn accepts_calling_through_a_dyn_trait_with_the_trait_method_effects() {
     assert_computed(
         "type P = { v: i32; }\
          @dyn trait Echo = { @effects(io) let echo(this): i32; }\
-         impl Echo for P = { let echo(this): i32; }",
+         impl P = { when Echo; }",
         &format!(
             "{LOG}\
-         impl Echo for P = {{ let echo(this) {{ return log(this.v); }} }}\
+         impl P = {{ when Echo {{ let echo(this) {{ return log(this.v); }} }} }}\
          let main(move p: P): i32 {{ let s: View<dyn Echo> = p; return s.echo(); }}"
         ),
         "main(P { v: 1; })",
@@ -527,11 +527,11 @@ fn rejects_a_trait_impl_for_a_builtin_type_with_an_effect_its_trait_lacks() {
         check_source(
             &format!(
                 "trait Echo = {{ {trait_effects} let echo(this): i32; }}\
-             impl Echo for i32 = {{ let echo(this): i32; }}"
+             impl i32 = {{ when Echo {{ }} }}"
             ),
             &format!(
                 "{LOG}\
-             impl Echo for i32 = {{ let echo(this) {{ return log(this); }} }}\
+             impl i32 = {{ when Echo {{ let echo(this) {{ return log(this); }} }} }}\
              let main(): i32 {{ let n: i32 = 1; return n.echo(); }}"
             ),
         )
@@ -987,7 +987,7 @@ fn accepts_the_effects_of_a_placeholder_stage() {
 fn show_types() -> String {
     format!(
         "{FILE_TYPES} @dyn trait Echo = {{ let echo(this): i32; }}\
-         impl Echo for File = {{ let echo(this): i32; }}"
+         impl File = {{ when Echo {{ }} }}"
     )
 }
 
@@ -995,7 +995,7 @@ fn with_show(main: &str) -> String {
     format!(
         "{LOG}\
          impl File = {{ let drop(mut this) {{ let n = log(this.fd); }} }}\
-         impl Echo for File = {{ let echo(this) {{ return this.fd; }} }}\
+         impl File = {{ when Echo {{ let echo(this) {{ return this.fd; }} }} }}\
          {main}"
     )
 }
@@ -1049,12 +1049,12 @@ fn accepts_dropping_a_dyn_with_its_stated_drop_effects() {
 fn accepts_a_consuming_generic_operator_with_its_values_drop_effects() {
     let types = format!(
         "{FILE_TYPES} type Wrap<T> = {{ value: T; }}\
-         impl<T> Add for Wrap<T> = {{ type Output = Wrap<T>; let add(move this: Self, move other: Self): Wrap<T>; }}"
+         impl<T> Wrap<T> = {{ when Add {{ type Output = Wrap<T>; let add(move this: Self, move other: Self): Wrap<T>; }} }}"
     );
     let source = format!(
         "{LOG}\
          impl File = {{ let drop(mut this) {{ let n = log(this.fd); }} }}\
-         impl<T> Add for Wrap<T> = {{ let add(this, other) {{ return this; }} }}\
+         impl<T> Wrap<T> = {{ when Add {{ let add(this, other) {{ return this; }} }} }}\
          let main(move a: Wrap<File>, move b: Wrap<File>): Wrap<File> {{ return a + b; }}"
     );
     // `add` drops `other`, a `Wrap<File>`.
@@ -1096,13 +1096,13 @@ fn rejects_storing_a_value_in_a_dyn_field_without_its_drop_effects() {
         format!(
             "{FILE_TYPES} type H = {{ s: Box<dyn Echo{effects}>; }}\
              @dyn trait Echo = {{ let echo(this): i32; }}\
-             impl Echo for File = {{ let echo(this): i32; }}"
+             impl File = {{ when Echo {{ }} }}"
         )
     };
     let source = format!(
         "{LOG}\
              impl File = {{ let drop(mut this) {{ let n = log(this.fd); }} }}\
-             impl Echo for File = {{ let echo(this) {{ return this.fd; }} }}\
+             impl File = {{ when Echo {{ let echo(this) {{ return this.fd; }} }} }}\
              let mk(): H {{ return H {{ s: Box.new(File {{ fd: 1; }}); }}; }}"
     );
     let codes = check_codes(&types(""), &source);
@@ -1152,14 +1152,14 @@ fn rejects_instantiating_a_generic_that_makes_a_dyn_of_a_value_without_its_drop_
 #[test]
 fn accepts_instantiating_a_generic_that_makes_a_dyn_of_a_value_its_effects_cover() {
     let source = with_show(
-        "impl Echo for Plain = { let echo(this) { return this.n; } }\
+        "impl Plain = { when Echo { let echo(this) { return this.n; } } }\
          let boxed<T: Echo>(move x: T): Box<dyn Echo> { return Box.new(move x); }\
          let loud<T: Echo>(move x: T): Box<dyn Echo @effects(io)> { return Box.new(move x); }\
          let main(): unit { let s = boxed(Plain { n: 1; }); }\
          let other(): unit { let s = loud(File { fd: 1; }); }",
     );
     let types = format!(
-        "{} type Plain = {{ n: i32; }} impl Echo for Plain = {{ let echo(this): i32; }}",
+        "{} type Plain = {{ n: i32; }} impl Plain = {{ when Echo {{ }} }}",
         show_types()
     );
     let codes = check_codes(&types, &source);
@@ -1454,10 +1454,10 @@ fn accepts_the_effects_of_an_inherited_method() {
             let size(this): i32;\
             @effects(alloc) let boxed(this): Box<i32> { return Box.new(this.size()); }\
          }\
-         impl Make for Bin = { let size(this): i32; }";
+         impl Bin = { when Make; }";
     let project = temp_project(
         schema,
-        "impl Make for Bin = { let size(this) { return this.v; } }\
+        "impl Bin = { when Make { let size(this) { return this.v; } } }\
          let main(): i32 { let b: Bin = { v: 1; }; let x = b.boxed(); return x; }",
     );
     let output = project.output();
@@ -1481,14 +1481,14 @@ fn accepts_calling_a_generic_that_drops_an_associated_type_with_its_destructor_e
         "{FILE_TYPES}\
          trait Source = {{ type Item; let take(mut this): Self.Item; }}\
          type Files = {{ n: i32; }}\
-         impl Source for Files = {{ type Item = File; let take(mut this): File; }}\
+         impl Files = {{ when Source {{ type Item = File; let take(mut this): File; }} }}\
          type Numbers = {{ n: i32; }}\
-         impl Source for Numbers = {{ type Item = i32; let take(mut this): i32; }}"
+         impl Numbers = {{ when Source {{ type Item = i32; let take(mut this): i32; }} }}"
     );
     let source = |main: &str| {
         with_file(&format!(
-            "impl Source for Files = {{ let take(this) {{ return File {{ fd: this.n; }}; }} }}\
-             impl Source for Numbers = {{ let take(this) {{ return this.n; }} }}\
+            "impl Files = {{ when Source {{ let take(this) {{ return File {{ fd: this.n; }}; }} }} }}\
+             impl Numbers = {{ when Source {{ let take(this) {{ return this.n; }} }} }}\
              let drain<S: Source>(mut s: S): unit {{ let item: S.Item = s.take(); }}\
              {main}"
         ))
@@ -1524,17 +1524,17 @@ fn rejects_instantiating_a_generic_that_makes_a_dyn_of_an_associated_type_withou
     let types = format!(
         "{} trait Source = {{ type Item: Echo; let take(mut this): Self.Item; }}\
          type Files = {{ n: i32; }}\
-         impl Source for Files = {{ type Item = File; let take(mut this): File; }}\
+         impl Files = {{ when Source {{ type Item = File; let take(mut this): File; }} }}\
          type Numbers = {{ n: i32; }}\
-         impl Echo for Numbers = {{ let echo(this): i32; }}\
-         impl Source for Numbers = {{ type Item = Numbers; let take(mut this): Numbers; }}",
+         impl Numbers = {{ when Echo {{ }} }}\
+         impl Numbers = {{ when Source {{ type Item = Numbers; let take(mut this): Numbers; }} }}",
         show_types()
     );
     let source = |main: &str| {
         with_show(&format!(
-            "impl Source for Files = {{ let take(this) {{ return File {{ fd: this.n; }}; }} }}\
-             impl Echo for Numbers = {{ let echo(this) {{ return this.n; }} }}\
-             impl Source for Numbers = {{ let take(this) {{ return Numbers {{ n: this.n; }}; }} }}\
+            "impl Files = {{ when Source {{ let take(this) {{ return File {{ fd: this.n; }}; }} }} }}\
+             impl Numbers = {{ when Echo {{ let echo(this) {{ return this.n; }} }} }}\
+             impl Numbers = {{ when Source {{ let take(this) {{ return Numbers {{ n: this.n; }}; }} }} }}\
              let boxed<S: Source>(mut s: S): Box<dyn Echo> {{ return Box.new(s.take()); }}\
              let wrap<T: Echo>(move x: T): Box<dyn Echo> {{ return Box.new(move x); }}\
              let forward<S: Source>(mut s: S): Box<dyn Echo> {{ return wrap(s.take()); }}\

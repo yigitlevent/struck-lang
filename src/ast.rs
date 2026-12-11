@@ -365,6 +365,9 @@ pub struct SignatureSite {
     /// Each type node the body copied from the signature, with the span
     /// of the type it copies, in `path`.
     pub copied_types: Vec<(NodeId, Span)>,
+    /// The signature comes from a `when` section's trait (01 §05.04.06):
+    /// the `.srd` doesn't write it.
+    pub derived: bool,
 }
 
 /// `@effects(io, unsafe)` on a function, method signature or extern item.
@@ -467,10 +470,17 @@ pub struct ImplDeclaration {
     /// `type Item = i32;`: the trait's associated types, in `.srd` only.
     pub associated_types: Vec<AssociatedTypeBinding>,
     pub methods: Vec<Function>,
-    /// `unsafe impl Send for Handle`: only for `Send` and `Sync`, whose
+    /// `unsafe when Send`: only for `Send` and `Sync`, whose
     /// impl the checker can't verify (03 §10.01). The span starts at
     /// `unsafe`.
     pub is_unsafe: bool,
+    /// Written as a `when Trait` section of the type's own block (01
+    /// §05.04): the parser gives each section its own impl, with a copy of
+    /// the block's type parameters and target, and the section's span.
+    pub section: bool,
+    /// A block that holds `when` sections and nothing else: on a type the
+    /// package doesn't own, it adds no methods of its own (01 §05.04).
+    pub only_sections: bool,
     pub span: Span,
 }
 

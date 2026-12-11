@@ -8,9 +8,9 @@ use super::*;
 const PERFORMANCE_SCHEMA: &str = "type Pair = { a: i64; b: i64; c: i64; }\
      @dyn trait Shape = { let area(this): i32; }\
      type Square = { side: i32; }\
-     impl Shape for Square = { let area(this): i32; }";
+     impl Square = { when Shape; }";
 const PERFORMANCE_SOURCE: &str =
-    "impl Shape for Square = { let area(this) { return this.side * this.side; } }\n\
+    "impl Square = { when Shape { let area(this) { return this.side * this.side; } } }\n\
      let twice(x: i32): i32 { return x * 2; }\n\
      let swap(move p: Pair): Pair { return Pair { a: p.b; b: p.a; c: p.c; }; }\n\
      @effects(alloc) let main(): i32 {\n\
@@ -495,8 +495,8 @@ fn accepts_the_performance_report_of_a_removed_allocation() {
         "native",
         "type Guard = { id: i32; }\
          @dyn trait Shape = { let area(this): i32; }\
-         impl Shape for Guard = { let area(this): i32; }",
-        "impl Shape for Guard = { let area(this) { return this.id; } }\
+         impl Guard = { when Shape; }",
+        "impl Guard = { when Shape { let area(this) { return this.id; } } }\
          let total(s: dyn Shape): i32 { return s.area(); }\
          @effects(alloc) let main(): i32 {\
            let shape: Box<dyn Shape> = Box.new(Guard { id: 5; });\

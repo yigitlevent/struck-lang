@@ -174,6 +174,13 @@ pub(crate) fn symbol_inspect(
     {
         result["inherited_from"] = json!(inherited_from);
     }
+    if let Some(signature_from) = info
+        .signature_from
+        .as_ref()
+        .filter(|_| session.at_least("1.22.0"))
+    {
+        result["signature_from"] = json!(signature_from);
+    }
     let method_calls = info
         .declaration
         .as_ref()

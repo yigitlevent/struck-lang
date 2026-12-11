@@ -89,6 +89,11 @@ pub(super) fn symbol_info(
             name: inherited.trait_key.name.clone(),
             kind: symbol_kind(inherited.trait_key.kind),
         }),
+        signature_from: signature_from(resolved, &symbol.key).map(|trait_key| SymbolRef {
+            module: trait_key.module.join(":"),
+            name: trait_key.name.clone(),
+            kind: symbol_kind(trait_key.kind),
+        }),
     }
 }
 
@@ -263,7 +268,7 @@ pub(super) fn signature_for_function(
     })
 }
 
-pub(super) fn function_for_symbol<'a>(
+pub(crate) fn function_for_symbol<'a>(
     resolved: &'a ResolvedProject,
     key: &SymbolKey,
 ) -> Option<&'a Function> {
@@ -294,6 +299,48 @@ pub(super) fn function_for_symbol<'a>(
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// The trait a method's signature comes from, when a `when` section's
+/// `.srd` doesn't write it (01 §05.04.06).
+pub(crate) fn signature_from(resolved: &ResolvedProject, key: &SymbolKey) -> Option<SymbolKey> {
+    if key.kind != SymbolKind::Method {
+        return None;
+    }
+    for module in &resolved.modules {
+        for declaration in &module.ast.declarations {
+            let DeclarationKind::Impl(implementation) = &declaration.kind else {
+                continue;
+            };
+            let Some(trait_ref) = implementation
+                .trait_ref
+                .as_ref()
+                .filter(|_| implementation.section)
+            else {
+                continue;
+            };
+            let Some(ReferenceTarget::Global(target)) = resolved
+                .reference_index
+                .get(&module.key(implementation.target.id))
+            else {
+                continue;
+            };
+            let derived = implementation.methods.iter().any(|method| {
+                target.module == key.module
+                    && SymbolKey::member_name(&target.name, &method.name) == key.name
+                    && method.signature.as_ref().is_some_and(|site| site.derived)
+            });
+            if !derived {
+                continue;
+            }
+            if let Some(ReferenceTarget::Global(trait_key)) =
+                resolved.reference_index.get(&module.key(trait_ref.id))
+            {
+                return Some(trait_key.clone());
             }
         }
     }

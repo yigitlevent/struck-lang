@@ -248,6 +248,12 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         cause: "A function's blocks nest more than 4 levels deep (06 §15.17). Each block of an `if`, an `else`, a loop, an `unsafe`, a `match` arm, a lambda or a nested function that holds a statement is one level. Move the inner part into a function, or return early.",
     },
     DiagnosticCode {
+        code: "P0028",
+        summary: "`impl Trait for Type`",
+        rule: "syntax.impl_long_form",
+        cause: "A type implements a trait in a `when Trait` section of its `impl` block (01 §05.04.06): `impl Type = { when Trait { … } }`, and a blanket impl in a block on its type parameter, `impl<T: Show> T = { when Loud; }`. The proven repair writes the impl as a section in a block of its own; `struck fix` applies it.",
+    },
+    DiagnosticCode {
         code: "R0001",
         summary: "Duplicate declaration",
         rule: "resolution.duplicate_declaration",
@@ -332,6 +338,18 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         cause: "A method body's parameter count, parameter names, or written types differ from its signature in the mirrored `.srd` file.",
     },
     DiagnosticCode {
+        code: "R0027",
+        summary: "A `when` section with bodies but no declaration",
+        rule: "resolution.undeclared_section",
+        cause: "The `.srd` says which traits a type implements (01 §05.04.06), so a `.sr` block's `when Trait` section, which holds bodies, needs `when Trait` in the `.srd` block too. A `.srd` section alone is fine: a marker trait, or one whose default bodies the type keeps. The proven repair adds `when Trait;` to the `.srd` block.",
+    },
+    DiagnosticCode {
+        code: "R0028",
+        summary: "A method in a block on a type parameter",
+        rule: "resolution.method_on_type_parameter",
+        cause: "`impl<T: Show> T = { … }` holds `when` sections, which implement a trait for every type the bounds admit (01 §05.04.06). A method of its own there would be a method on every such type; put it in a trait and the trait in a section.",
+    },
+    DiagnosticCode {
         code: "R0016",
         summary: "Mirrored code module missing",
         rule: "resolution.missing_mirror_module",
@@ -353,7 +371,7 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         code: "R0020",
         summary: "Impl names something that is not a trait",
         rule: "resolution.not_a_trait",
-        cause: "In `impl X for Type`, `X` must name a trait; a type is implemented with `impl Type = { ... };`.",
+        cause: "In a `when X` section, `X` must name a trait; a type's own methods go in its block outside any section.",
     },
     DiagnosticCode {
         code: "R0019",
@@ -365,7 +383,7 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         code: "R0021",
         summary: "Impl the project may not write (orphan rule)",
         rule: "resolution.orphan_impl",
-        cause: "The orphan rule: `impl Trait for Type` is allowed only where the trait or the type is the project's own. The prelude and the builtin types belong to the toolchain, so a prelude trait for `i32` needs a wrapper type the project declares. An `impl` without a trait is allowed only for the project's own types; methods for a toolchain type come through a trait of the project's own (01 §05.04).",
+        cause: "The orphan rule: a `when Trait` section is allowed only where the trait or the type is the project's own. The prelude and the builtin types belong to the toolchain, so a prelude trait for `i32` needs a wrapper type the project declares. An `impl` without a trait is allowed only for the project's own types; methods for a toolchain type come through a trait of the project's own (01 §05.04).",
     },
     DiagnosticCode {
         code: "R0022",
@@ -617,13 +635,13 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         code: "T0040",
         summary: "Trait item not implemented",
         rule: "type.missing_trait_item",
-        cause: "An `impl Trait for Type` must bind every associated type the trait declares and implement every method it declares.",
+        cause: "A `when Trait` section must bind every associated type the trait declares and implement every method it declares without a default.",
     },
     DiagnosticCode {
         code: "T0041",
         summary: "Item the trait does not declare",
         rule: "type.not_a_trait_item",
-        cause: "An `impl Trait for Type` holds only the trait's own methods and associated types; other methods go in an `impl Type` block. An `impl` without a trait has no associated types.",
+        cause: "A `when Trait` section holds only the trait's own methods and associated types; other methods go in the block outside the section. A block outside a section has no associated types.",
     },
     DiagnosticCode {
         code: "T0042",
@@ -689,7 +707,7 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         code: "T0052",
         summary: "Invalid `Copy` impl",
         rule: "type.invalid_copy_impl",
-        cause: "`impl Copy for T = {}` needs every field of `T`, in every variant, to be `Copy`, and `T` to have no `drop`: a copy of a value with a destructor would be dropped twice.",
+        cause: "`impl T = { when Copy; }` needs every field of `T`, in every variant, to be `Copy`, and `T` to have no `drop`: a copy of a value with a destructor would be dropped twice.",
     },
     DiagnosticCode {
         code: "T0053",
@@ -855,9 +873,9 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
     },
     DiagnosticCode {
         code: "T0080",
-        summary: "`impl Send`/`Sync` without `unsafe`, or `unsafe impl` of another trait",
+        summary: "`when Send`/`Sync` without `unsafe`, or `unsafe` on another section or a block",
         rule: "type.unsafe_capability_impl",
-        cause: "`Send` and `Sync` are inferred from a type's fields (03 §10.01). A manual impl overrides that and the checker can't verify it, so it is written `unsafe impl Send for T = {};`. `unsafe` is for these two only: an impl of any other trait is checked, so it is written without it.",
+        cause: "`Send` and `Sync` are inferred from a type's fields (03 §10.01). A manual impl overrides that and the checker can't verify it, so it is written as an `unsafe when Send` section. `unsafe` is for these two only: an impl of any other trait is checked, so it is written without it.",
     },
     DiagnosticCode {
         code: "T0081",
@@ -977,7 +995,7 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         code: "O0018",
         summary: "Impl method exceeds its trait method's effects",
         rule: "effects.exceeds_trait",
-        cause: "A method of an `impl Trait for Type` has an effect the trait's method does not declare. A call through a trait bound or `dyn Trait` has the trait method's effects, so an implementation may not add any.",
+        cause: "A method of a `when Trait` section has an effect the trait's method does not declare. A call through a trait bound or `dyn Trait` has the trait method's effects, so an implementation may not add any.",
     },
     DiagnosticCode {
         code: "O0019",
@@ -1128,6 +1146,12 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         summary: "`@effects` on a function with a body",
         rule: "effects.redundant_declaration",
         cause: "A function with a body has its effects computed from that body (03 §09.03.01), so the written set is neither checked nor kept: it adds nothing. `@effects` is written only where there is no body to read: a trait's method, an `Fn` bound or function type, an `extern` item, a built-in operation. The proven repair removes the attribute; `struck format` removes it from a `.sr` file.",
+    },
+    DiagnosticCode {
+        code: "W0007",
+        summary: "A `when` section writes the signature its trait gives",
+        rule: "resolution.repeated_trait_signature",
+        cause: "A `when Trait` section's `.srd` signatures come from the trait (01 §05.04), so one written with the trait's parameters, modes and types adds nothing. The proven repair removes it. A signature that differs from the trait's is T0042's error.",
     },
     DiagnosticCode {
         code: "project.invalid_source_path",

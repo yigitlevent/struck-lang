@@ -501,9 +501,9 @@ fn accepts_every_placeholder_sample_lowered() {
         .filter_map(|(ty, name, sample)| {
             let project = TempProject::with_files(
                 "placeholder",
-                "type Item = { n: i64; } impl Clone for Item = { let clone(this): Self; }",
+                "type Item = { n: i64; } impl Item = { when Clone; }",
                 &format!(
-                    "impl Clone for Item = {{ let clone(this) {{ return Item {{ n: this.n; }}; }} }}\
+                    "impl Item = {{ when Clone {{ let clone(this) {{ return Item {{ n: this.n; }}; }} }} }}\
                      let main(): i64 {{\
                        let mut v: Vec<i64> = Vec.new(); Vec.push(mut v, 1); Vec.push(mut v, 2);\
                        let mut w: Vec<i64> = Vec.new(); Vec.push(mut w, 3);\

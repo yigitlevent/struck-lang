@@ -103,18 +103,18 @@ const GENERIC_IMPLS: &str = "type Pair<T> = { a: T; b: T; }\
      trait Echo = { let echo(this): char; }\
      trait Loud = { let loud(this): char; }\
      impl<T> Pair<T> = { let first(move this: Self): T; let make(move a: T, move b: T): Self; let pick<U>(this, move other: U): U; }\
-     impl Echo for i32 = { let echo(this): char; }\
-     impl<T: Echo> Echo for Pair<T> = { let echo(this): char; }\
-     impl<T: Echo> Loud for T = { let loud(this): char; }";
+     impl i32 = { when Echo; }\
+     impl<T: Echo> Pair<T> = { when Echo; }\
+     impl<T: Echo> T = { when Loud; }";
 
 const GENERIC_IMPL_BODIES: &str = "impl<T> Pair<T> = {\
         let first(move this: Self) { return this.a; }\
         let make(a, b) { return Pair { a: a; b: b; }; }\
         let pick<U>(this, other) { return other; }\
      }\
-     impl Echo for i32 = { let echo(this) { return 'n'; } }\
-     impl<T: Echo> Echo for Pair<T> = { let echo(this) { return this.a.echo(); } }\
-     impl<T: Echo> Loud for T = { let loud(this) { return this.echo(); } }\
+     impl i32 = { when Echo { let echo(this) { return 'n'; } } }\
+     impl<T: Echo> Pair<T> = { when Echo { let echo(this) { return this.a.echo(); } } }\
+     impl<T: Echo> T = { when Loud { let loud(this) { return this.echo(); } } }\
      let print<T: Echo>(value: T): char { return value.echo(); }";
 
 // Local inference across closures, match arms,
@@ -123,9 +123,9 @@ const INFERENCE: &str = "type Color = | Red | Green;\
      type Maybe<T> = | Some { value: T } | None;\
      type Other = | Thing;\
      trait Echo = { let echo(this): char; }\
-     impl Echo for i32 = { let echo(this): char; }";
+     impl i32 = { when Echo; }";
 
-const INFERENCE_BODIES: &str = "impl Echo for i32 = { let echo(this) { return 'n'; } }\
+const INFERENCE_BODIES: &str = "impl i32 = { when Echo { let echo(this) { return 'n'; } } }\
      let applyTo<T, F: Fn(move T) -> T>(move f: F, move x: T): T { return f(move x); }\
      let id<T>(move x: T): T { return x; }\
      let takeM(move m: Maybe<i32>): i32 { return 0; }";

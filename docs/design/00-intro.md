@@ -53,7 +53,6 @@ let totalHealth(players: Table<Player>): f32 {
 
 ## Table of contents
 
-
 ### [01 Design foundation](./01-foundation/index.md)
 
 - [§01.01 Executive summary](./01-foundation/01.01-executive-summary.md)
@@ -69,6 +68,7 @@ let totalHealth(players: Table<Player>): f32 {
   - [§05.04.03 Coherence and the orphan rule](./01-foundation/05.04-traits-and-dispatch/05.04.03-coherence-and-the-orphan-rule.md)
   - [§05.04.04 Static dispatch](./01-foundation/05.04-traits-and-dispatch/05.04.04-static-dispatch.md)
   - [§05.04.05 `dyn`](./01-foundation/05.04-traits-and-dispatch/05.04.05-dyn.md)
+  - [§05.04.06 `when` sections](./01-foundation/05.04-traits-and-dispatch/05.04.06-when-sections.md)
 - [§05.05 Generic type identity](./01-foundation/05.05-generic-type-identity.md)
 - [§05.06 Type substitution](./01-foundation/05.06-type-substitution/index.md)
   - [§05.06.01 Instantiation](./01-foundation/05.06-type-substitution/05.06.01-instantiation.md)

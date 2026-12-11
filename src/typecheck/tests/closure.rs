@@ -496,8 +496,8 @@ fn accepts_a_method_named_as_a_value() {
 #[test]
 fn accepts_a_trait_method_named_as_a_value() {
     let diagnostics = check_source(
-        &format!("{TRAITS} impl Shape2d for Circle = {{ let area(this): f32; }}"),
-        "impl Shape2d for Circle = { let area(this) { return this.radius; } }\
+        &format!("{TRAITS} impl Circle = {{ when Shape2d {{ }} }}"),
+        "impl Circle = { when Shape2d { let area(this) { return this.radius; } } }\
          let main(): f32 { let c = Circle { radius: 2.0; }; let f = Circle.area; return f(c); }",
     );
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -541,11 +541,11 @@ fn rejects_a_name_that_is_neither_variant_nor_method() {
 #[test]
 fn rejects_an_overloaded_method_value_without_an_expected_type() {
     let types = format!(
-        "{TRAITS} impl From<i32> for Meters = {{ let from(value: i32): Self; }}\
-         impl From<f32> for Meters = {{ let from(value: f32): Self; }}"
+        "{TRAITS} impl Meters = {{ when From<i32> {{ }} }}\
+         impl Meters = {{ when From<f32> {{ }} }}"
     );
-    let bodies = "impl From<i32> for Meters = { let from(value) { return { value: 1.0 }; } }\
-                  impl From<f32> for Meters = { let from(value) { return { value: value }; } }";
+    let bodies = "impl Meters = { when From<i32> { let from(value) { return { value: 1.0 }; } } }\
+                  impl Meters = { when From<f32> { let from(value) { return { value: value }; } } }";
     let diagnostics = check_source(
         &types,
         &format!("{bodies} let main(): unit {{ let f = Meters.from; }}"),

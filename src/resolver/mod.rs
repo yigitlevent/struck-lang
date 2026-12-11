@@ -255,9 +255,15 @@ pub fn resolve_project(project: &Project) -> ResolvedProject {
     manifest::check_manifest(project, &invalid_modules, &mut output);
     schema::check_unique_type_names(&output.modules, &mut output.diagnostics);
     schema::check_prelude_names(&output.modules, &mut output.diagnostics);
+    let without_schema = sections::derive_section_signatures(
+        &mut output.modules,
+        &invalid_modules,
+        &mut output.diagnostics,
+    );
     output.method_signatures = schema::match_method_signatures(
         &mut output.modules,
         &invalid_modules,
+        &without_schema,
         &mut output.diagnostics,
     );
 
@@ -356,6 +362,7 @@ mod manifest;
 mod reserved;
 pub use inherited::InheritedMethod;
 mod schema;
+mod sections;
 mod symbols;
 
 use helpers::{

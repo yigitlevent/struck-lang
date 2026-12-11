@@ -241,7 +241,7 @@ impl<'a> TypeChecker<'a> {
             });
         let message = match (argument, views.is_empty()) {
             _ if views.is_empty() && unmet.is_some() => format!(
-                "`{shown}` does not meet the bounds of `impl {trait_name} for {}`, so `{symbol}` is not defined for it",
+                "`{shown}` does not meet the bounds of the `when {trait_name}` section of `{}`, so `{symbol}` is not defined for it",
                 display_type(&unmet.expect("checked").target)
             ),
             (Some(argument), false) => format!(
@@ -250,7 +250,7 @@ impl<'a> TypeChecker<'a> {
                 display_type(&self.resolve_type(argument)),
             ),
             _ => format!(
-                "`{shown}` has no `{trait_name}` impl, so `{symbol}` is not defined for it; add `impl {trait_name} for {shown}`"
+                "`{shown}` has no `{trait_name}` impl, so `{symbol}` is not defined for it; add `when {trait_name}` to `{shown}`'s block"
             ),
         };
         self.error("T0051", message, range);

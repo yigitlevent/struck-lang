@@ -51,6 +51,9 @@ pub fn hover(target: &SymbolAt, texts: &mut Texts, encoding: Encoding) -> Hover 
         }
         SymbolAtKind::Local => format!("let {}{}", target.name, ty.unwrap_or_default()),
         SymbolAtKind::Field => format!("{}{}", target.name, ty.unwrap_or_default()),
+        _ if target.derived_signature.is_some() => {
+            target.derived_signature.clone().unwrap_or_default()
+        }
         _ => declared
             .as_ref()
             .and_then(|(declaration, text)| signature(text, declaration))

@@ -17,7 +17,7 @@
 
 - `src/<stage>/`: one folder per stage. Order: lexer → parser → project → resolver → typecheck → ownership (cfg/build/flow) → effects (declared effects, fusion) → ffi/layout. `driver::analyze` runs them all. `sai/` + `jsonrpc/` serve the semantic model.
 - `docs/design/`: language reference, the source of truth. Code follows the docs. `00-intro.md` lists every page. One folder per document (`02-memory/`), one page per section (`06.03-allocation.md`), and a folder with numbered pages for a long section (`06.01-ownership-and-borrowing/06.01.02-moves.md`).
-- Docs site: `docs/introduction.md` is its entry page, `docs/SUMMARY.md` its table of contents (a test checks it lists every page of `docs/book/` and `docs/design/` except the `xx-` drafts), `docs/book.toml` its mdBook config. `.github/workflows/docs-site.yml` publishes it to GitHub Pages on a push to `main`. `docs/plan/` and the drafts are not on the site.
+- Docs site: `docs/introduction.md` is its entry page, `docs/SUMMARY.md` its table of contents (a test checks it lists every page of `docs/book/` and `docs/design/` except the `xx-` drafts), `docs/book.toml` its mdBook config. `.github/workflows/docs-site.yml` deploys it to GitHub Pages on its own whenever a push to `main` changes `docs/`; there is no manual run. `docs/plan/` and the drafts are not on the site.
 - `docs/design/xx-roadmapped.md`: drafts that roadmap rows link, deleted section by section as rows are done. `docs/design/xx-not-roadmapped.md`: ideas, findings and post-1.0 extensions with no row. Neither is normative.
 - `docs/plan/roadmap.md`: the work still to do. `docs/plan/planNNN.md`: the plan of the row in progress, deleted when it is done.
 - `editors/`: editor support, one folder per editor (`vscode/`). [editors/plan.md](editors/plan.md) lists the steps.
@@ -53,6 +53,7 @@
 - **Keywords:** add them only in `src/lexer/helpers.rs`. Project paths check them through `lexer::is_reserved_word`.
 - **SAI:** every feature exposes its model through SAI. A new entry point that checks outside source must run on `driver::on_large_stack`.
 - **Modules:** `types/*.srd` holds schemas, `src/*.sr` holds implementations.
+- **Editor extensions:** a change under `editors/<editor>/` that ships in the extension (code, grammar, snippets, schemas, icons, `package.json`) bumps its `"version"` in `editors/<editor>/package.json` and the two matching `"version"` fields at the top of `package-lock.json`. `.github/workflows/publish-vscode-ext.yml` deploys the extension to the VS Code Marketplace and Open VSX on its own whenever a push to `main` changes `editors/vscode/`; there is no manual run. The stores accept each version once, so a push without a bump packages but does not publish. Patch bump for fixes, minor for new features.
 
 ## Code style
 

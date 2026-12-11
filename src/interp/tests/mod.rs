@@ -85,7 +85,7 @@ fn run_with_budget(types: &str, source: &str, budget: usize) -> Run {
 
 // ----- tables (02 §07.02) ------------------------------
 
-const TABLES: &str = "type Vec2 = { x: i32; y: i32; } impl Copy for Vec2 = {}\
+const TABLES: &str = "type Vec2 = { x: i32; y: i32; } impl Vec2 = { when Copy; }\
      @handles table Player { id: i32; position: Vec2; health: i32; }\
      table Particle { @flatten position: Vec2; mass: i32; }";
 

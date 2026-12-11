@@ -63,6 +63,6 @@ pub(crate) const P: &str = "type P = { x: i32; }";
 // A column is a field place of its table, an index of it
 // overlaps the whole column, and a row view borrows the whole table
 // (02 §07.02).
-pub(crate) const TABLES: &str = "type Vec2 = { x: f32; y: f32; } impl Copy for Vec2 = {}\
+pub(crate) const TABLES: &str = "type Vec2 = { x: f32; y: f32; } impl Vec2 = { when Copy; }\
      @handles table Player { id: u32; position: Vec2; velocity: Vec2; health: f32; name: String; }\
      table Particle { @flatten position: Vec2; mass: f32; }";

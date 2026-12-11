@@ -289,6 +289,11 @@ impl<'a> TypeChecker<'a> {
         module_index: usize,
         implementation: &ImplDeclaration,
     ) -> bool {
+        // A block that holds only `when` sections gives no methods of its
+        // own; each section is checked as its own impl (01 §05.04.06).
+        if implementation.only_sections {
+            return true;
+        }
         let module = &self.project.modules[module_index];
         let target = &implementation.target;
         // The prelude fixes a defaulted allocator in some impls of its

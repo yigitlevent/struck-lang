@@ -130,8 +130,8 @@ fn accepts_a_row_past_the_end_as_an_abort() {
 #[test]
 fn accepts_row_to_owned_as_a_clone() {
     let got = returns(
-        "type Item = { n: i32; } impl Clone for Item = { let clone(this): Self; }",
-        "impl Clone for Item = { let clone(this) { return Item { n: this.n + 100; }; } }\
+        "type Item = { n: i32; } impl Item = { when Clone; }",
+        "impl Item = { when Clone { let clone(this) { return Item { n: this.n + 100; }; } } }\
          let main(): i32 {\
            let mut t: Table<Item> = Table.new();\
            Table.push(mut t, Item { n: 1; });\
