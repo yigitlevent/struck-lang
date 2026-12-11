@@ -76,6 +76,7 @@
       - [§07.06.05 `String`, `str` and `Show`](design/02-memory/07.06-standard-collection-api/07.06.05-string-str-and-show.md)
       - [§07.06.06 `Table`](design/02-memory/07.06-standard-collection-api/07.06.06-table.md)
       - [§07.06.07 Transformations](design/02-memory/07.06-standard-collection-api/07.06.07-transformations.md)
+      - [§07.06.08 Bytes and encodings](design/02-memory/07.06-standard-collection-api/07.06.08-bytes-and-encodings.md)
     - [§08.01 No mandatory runtime](design/02-memory/08.01-no-mandatory-runtime.md)
     - [§08.02 Standard library layers](design/02-memory/08.02-standard-library-layers.md)
     - [§08.03 Portability](design/02-memory/08.03-portability.md)

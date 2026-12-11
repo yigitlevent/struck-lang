@@ -21,6 +21,7 @@ mod closure;
 mod collections;
 mod derived;
 mod destructor;
+mod encoding;
 mod ffi_tables;
 mod generic;
 mod literals;

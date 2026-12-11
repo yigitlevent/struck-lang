@@ -459,10 +459,15 @@ fn assert_effects_pins(project: &Project, workspace: &Workspace, workspace_again
 }
 
 fn check(workspace: &Workspace) -> serde_json::Value {
+    // The largest page (04 §11.03), so a fixture's pins are never cut to the
+    // default 200 items.
     Sai::new(workspace.root())
         .dispatch(
             "code.check",
-            serde_json::json!({ "project_root": workspace.root().display().to_string() }),
+            serde_json::json!({
+                "project_root": workspace.root().display().to_string(),
+                "output_budget": { "max_items": 2000, "max_bytes": 4_194_304 },
+            }),
         )
         .unwrap_or_else(|error| panic!("code.check failed: {error:?}"))
 }

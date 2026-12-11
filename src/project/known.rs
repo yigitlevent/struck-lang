@@ -891,7 +891,16 @@ pub const THREAD_FACTS: &[ThreadFact] = &[
 /// parts, as a project's types do (01 §05.04.07). The other prelude types'
 /// fields are the compiler's representation, so they have only the impls
 /// the prelude writes or builds in.
-pub const DERIVING_PRELUDE_TYPES: &[&str] = &["Option", "Result", "Ordering", "IoError"];
+pub const DERIVING_PRELUDE_TYPES: &[&str] = &[
+    "Option",
+    "Result",
+    "Ordering",
+    "IoError",
+    "ByteOrder",
+    "DecodeError",
+    "Base64Alphabet",
+    "Base32Alphabet",
+];
 
 /// The names a `@derive(…)` written from habit may give that a type has
 /// with nothing written (01 §05.04.07): such an attribute is W0005, and
@@ -951,6 +960,12 @@ pub const LAYERS: &[(&str, crate::project::manifest::StlLayer)] = {
         ("RawBuffer", Collections),
         ("RawTable", Collections),
         ("RawHandles", Collections),
+        ("DecodeError", Collections),
+        ("Base64Alphabet", Collections),
+        ("Base32Alphabet", Collections),
+        ("Hex", Collections),
+        ("Base64", Collections),
+        ("Base32", Collections),
         ("print", Io),
         ("IoError", Io),
         ("AtomicBool", Concurrent),

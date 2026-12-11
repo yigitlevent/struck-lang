@@ -2,7 +2,7 @@
 
 [02 Memory](../index.md) · [Design documents](../../00-intro.md)
 
-These pages give the signatures the `alloc` and `collections` layers declare, in `.srd` form, one page per type family. An operation that is not listed here does not exist.
+These pages give the signatures the `alloc` and `collections` layers declare (and `core`'s byte order), in `.srd` form, one page per type family. An operation that is not listed here does not exist.
 
 ```struck
 let main(): i32 {
@@ -35,6 +35,7 @@ let main(): i32 {
 5. [`String`, `str` and `Show`](./07.06.05-string-str-and-show.md): text operations, the `Show` trait and string literals with parts.
 6. [`Table`](./07.06.06-table.md): the table operations, handles and union tables.
 7. [Transformations](./07.06.07-transformations.md): `map`, `filter`, `zip` and the other eager steps, for `Slice` and `Vec`.
+8. [Bytes and encodings](./07.06.08-bytes-and-encodings.md): hex, Base64 and Base32, and integers read and written in a byte order.
 
 ## See also
 
