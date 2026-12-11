@@ -85,6 +85,7 @@ pub(crate) fn build_function<'a>(
         held_to_end: Vec::new(),
         consuming: BTreeSet::new(),
         used_sources: BTreeSet::new(),
+        guarded: BTreeSet::new(),
     };
     builder.function(function, has_receiver);
     builder.close_aliases();
@@ -194,6 +195,9 @@ struct CfgBuilder<'c, 'a> {
     consuming: BTreeSet<NodeKey>,
     /// The parameters the returns use, as [`Built::used_sources`].
     used_sources: BTreeSet<NodeKey>,
+    /// While a match arm's guard is lowered: the arm's value bindings,
+    /// which the guard may only read (06 §15.05 "Guards").
+    guarded: BTreeSet<NodeKey>,
 }
 
 /// A local a `return` gives back: what it may hold is
@@ -234,6 +238,21 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
     }
 
     fn push(&mut self, op: Op) {
+        if let Op::Use {
+            place,
+            range,
+            moving: true,
+        } = &op
+        {
+            if self.guarded.contains(&place.declaration) {
+                let message = format!(
+                    "a guard only reads: it can't move `{}`; move it in the arm's block, or `copy` it",
+                    place.name
+                );
+                let range = range.clone();
+                self.error("O0024", message, range);
+            }
+        }
         self.graph.bodies[self.body].blocks[self.block].ops.push(op);
     }
 
@@ -599,9 +618,29 @@ fn collect_bindings(
             }
         }
         PatternKind::Move(inner) => collect_bindings(inner, path, false, out),
+        // Each pattern binds the same names on the same nodes (06 §15.05
+        // "Or-patterns"): the first pattern's, reaching the whole
+        // scrutinee where the patterns reach different parts.
+        PatternKind::Or(alternatives) => {
+            let mut first = Vec::new();
+            let mut rest = Vec::new();
+            for (index, alternative) in alternatives.iter().enumerate() {
+                let into = if index == 0 { &mut first } else { &mut rest };
+                collect_bindings(alternative, path.clone(), copied, into);
+            }
+            for mut binding in first {
+                if rest
+                    .iter()
+                    .any(|other| other.node == binding.node && other.path != binding.path)
+                {
+                    binding.path = None;
+                }
+                out.push(binding);
+            }
+        }
         PatternKind::Copy(inner) => collect_bindings(inner, path, true, out),
         PatternKind::Variant {
-            payload: VariantPayload::None,
+            payload: VariantPayload::None | VariantPayload::Positional(_),
             ..
         }
         | PatternKind::Literal(_)

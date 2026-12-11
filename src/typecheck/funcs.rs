@@ -244,6 +244,7 @@ impl<'a> TypeChecker<'a> {
                 else_block,
                 ..
             } => {
+                self.lint_is_chain(module_index, statement);
                 self.infer_expression(module_index, condition, Some(Type::Bool));
                 self.check_block(module_index, then_block);
                 if let Some(else_block) = else_block {

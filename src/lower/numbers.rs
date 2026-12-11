@@ -153,6 +153,7 @@ impl<'a> FnLowerer<'_, 'a> {
                 piped: None,
                 plans: std::collections::HashMap::new(),
                 chains: Vec::new(),
+                bind_log: None,
             };
             let at = body.loc(call.span);
             body.new_block();

@@ -244,42 +244,34 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
                 then_block,
                 else_block,
             } => {
-                self.expression(condition, false, sides);
-                self.branch(&[then_block, else_block], |builder, block| {
-                    builder.block_scope(block);
-                });
-            }
-            ExpressionKind::Match { scrutinee, arms } => {
-                // A match doesn't move its scrutinee: a temporary one is
-                // dropped like a local one.
-                if sides.ownership {
-                    self.temporary(scrutinee);
-                }
-                // A match reads which case its scrutinee holds, so a place
-                // whose payload an earlier arm moved out can be matched again.
-                match self.place(scrutinee) {
-                    Some(place)
-                        if sides.ownership && !place.projections.contains(&Projection::Index) =>
-                    {
-                        self.push(Op::Inspect {
-                            place,
-                            range: self.range(scrutinee),
-                        });
-                        let borrow = Sides {
-                            ownership: false,
-                            ..sides
-                        };
-                        self.expression(scrutinee, false, borrow);
-                    }
-                    _ => self.expression(scrutinee, false, sides),
-                }
-                let arms = arms.iter().collect::<Vec<_>>();
-                self.branch(&arms, |builder, arm| {
-                    builder.block_scope_with(&arm.block, |builder| {
-                        builder.pattern_bindings(scrutinee, arm, sides);
+                self.condition_scope(condition, expression.span, |builder| {
+                    builder.expression(condition, false, sides);
+                    builder.branch(&[then_block, else_block], |builder, block| {
+                        builder.block_scope(block);
                     });
                 });
             }
+            ExpressionKind::Match { scrutinee, arms } => {
+                self.inspect_scrutinee(scrutinee, sides);
+                let arms = arms.iter().collect::<Vec<_>>();
+                self.branch(&arms, |builder, arm| {
+                    builder.block_scope_with(&arm.block, |builder| {
+                        let values = builder.pattern_bindings(scrutinee, &arm.pattern, sides);
+                        if let Some(guard) = &arm.guard {
+                            let outer = std::mem::replace(
+                                &mut builder.guarded,
+                                values.into_iter().collect(),
+                            );
+                            builder.expression(guard, false, sides);
+                            builder.guarded = outer;
+                        }
+                    });
+                });
+            }
+            // A cheap variant is a record or a name once the checker wrote
+            // it out (01 §05.03 "Cheap variants").
+            ExpressionKind::Variant { .. } => {}
+            ExpressionKind::Is { value, pattern } => self.is_test(value, pattern, sides),
             ExpressionKind::Lambda {
                 parameters, body, ..
             } => self.lambda(expression, parameters, body, sides),

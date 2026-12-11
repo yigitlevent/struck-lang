@@ -683,6 +683,24 @@ pub struct Expression {
     pub span: Span,
 }
 
+impl Expression {
+    /// Whether this condition tests a pattern with `is` where its bindings
+    /// reach: alone, or through `&&` and `||` (01 §05.03 "`is`
+    /// expressions").
+    #[must_use]
+    pub fn tests_pattern(&self) -> bool {
+        match &self.kind {
+            ExpressionKind::Is { .. } => true,
+            ExpressionKind::Binary {
+                operator: BinaryOperator::And | BinaryOperator::Or,
+                left,
+                right,
+            } => left.tests_pattern() || right.tests_pattern(),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExpressionKind {
     Literal(Literal),
@@ -750,11 +768,40 @@ pub enum ExpressionKind {
         value: Box<Expression>,
         arguments: Vec<TypeExpression>,
     },
+    /// `.None`, `.Some(n)`, `.Overflow { at: at }`: a variant of the union
+    /// the context expects (01 §05.03 "Cheap variants"). The type checker
+    /// finds the union, and elaboration writes the qualified form.
+    Variant {
+        name: String,
+        payload: VariantArguments,
+    },
+    /// `value is pattern`: whether the value matches (01 §05.03 "`is`
+    /// expressions"). The names the pattern binds are in scope after `&&`
+    /// and in the then-block of the `if` it tests.
+    Is {
+        value: Box<Expression>,
+        pattern: Pattern,
+    },
+}
+
+/// What follows a variant's name where it is built.
+#[derive(Clone, Debug, PartialEq)]
+pub enum VariantArguments {
+    /// `.None`.
+    None,
+    /// `.Some(n)`: the one field, by position.
+    Positional(Vec<Expression>),
+    /// `.Overflow { at: at }`.
+    Record(Vec<RecordInitializer>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct MatchArm {
+    /// One pattern, or a [`PatternKind::Or`] of several.
     pub pattern: Pattern,
+    /// `if (condition)`: the arm is taken only when it holds (06 §15.05
+    /// "Guards").
+    pub guard: Option<Expression>,
     pub block: Block,
     pub span: Span,
 }
@@ -791,6 +838,9 @@ pub enum PatternKind {
     },
     Move(Box<Pattern>),
     Copy(Box<Pattern>),
+    /// `A | B { x } | C`: an arm's or an `is` test's patterns, each tried
+    /// in order. A name bound in one is bound in all, on one node.
+    Or(Vec<Pattern>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -799,6 +849,9 @@ pub enum VariantPayload {
     /// `Circle c`: the binding's name, node and span.
     Binding(String, NodeId, Span),
     Record(Vec<FieldPattern>),
+    /// `Some(n)`: the variant's one field, by position. Elaboration writes
+    /// it as a record payload naming the field.
+    Positional(Vec<Pattern>),
 }
 
 /// One field of a record pattern: `radius` (binds `radius`) or `radius: p`.
@@ -1016,9 +1069,31 @@ pub fn walk_expression<'ast, V: Visitor<'ast> + ?Sized>(
         ExpressionKind::Match { scrutinee, arms } => {
             visitor.visit_expression(scrutinee);
             for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    visitor.visit_expression(guard);
+                }
                 visitor.visit_block(&arm.block);
             }
         }
+        ExpressionKind::Variant { payload, .. } => match payload {
+            VariantArguments::None => {}
+            VariantArguments::Positional(arguments) => {
+                for argument in arguments {
+                    visitor.visit_expression(argument);
+                }
+            }
+            VariantArguments::Record(fields) => {
+                for field in fields {
+                    match field {
+                        RecordInitializer::Field { value, .. }
+                        | RecordInitializer::Update(value) => {
+                            visitor.visit_expression(value);
+                        }
+                    }
+                }
+            }
+        },
+        ExpressionKind::Is { value, .. } => visitor.visit_expression(value),
         ExpressionKind::Lambda { body, .. } => visitor.visit_block(body),
     }
 }

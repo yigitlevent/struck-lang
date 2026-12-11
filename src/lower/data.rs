@@ -5,15 +5,15 @@
 
 use super::{FnLowerer, Lowered, Value};
 use crate::ast::{
-    Expression, ExpressionKind, FieldPattern, MatchArm, Pattern, PatternKind, ReceiverMode,
-    RecordInitializer, UnaryOperator, VariantPayload,
+    BinaryOperator, Expression, ExpressionKind, FieldPattern, MatchArm, Pattern, PatternKind,
+    ReceiverMode, RecordInitializer, UnaryOperator, VariantPayload,
 };
 use crate::driver::Method;
 use crate::ir::{
     AbortKind, AggregateKind, CastKind, CmpOp, Constant, IntKind, IrType, Loc, Operand, Place,
     Projection, Root, Rvalue, StatementKind, TerminatorKind,
 };
-use crate::resolver::{ReferenceTarget, SymbolKey, SymbolKind};
+use crate::resolver::{NodeKey, ReferenceTarget, SymbolKey, SymbolKind};
 use crate::source::Span;
 use crate::typecheck::{MethodVia, Type};
 
@@ -712,16 +712,9 @@ impl<'a> FnLowerer<'_, 'a> {
         };
         let mut join = None;
         for arm in arms {
-            let fail = self.new_block();
-            self.test(&arm.pattern, place.clone(), scrutinee_ty.clone(), fail, loc)?;
             let scope = self.stack.len();
-            self.bind(
-                &arm.pattern,
-                place.clone(),
-                scrutinee_ty.clone(),
-                false,
-                loc,
-            )?;
+            let fail =
+                self.arm_bindings(&arm.pattern, arm.guard.as_ref(), &place, &scrutinee_ty, loc)?;
             match self.block(&arm.block)? {
                 Some(value) => {
                     let value = self.detach(value, loc);
@@ -743,6 +736,204 @@ impl<'a> FnLowerer<'_, 'a> {
             Some(result) => self.hold(result),
             None => Operand::Const(Constant::Unit),
         }))
+    }
+
+    /// Tests and binds an arm's patterns at `place`, and returns the block
+    /// to go on in when none matches. Each pattern of an or-pattern binds
+    /// into the same locals (06 §15.05 "Or-patterns"). A guard sees copies
+    /// of the bindings, which take their values only once it holds
+    /// ("Guards").
+    fn arm_bindings(
+        &mut self,
+        pattern: &'a Pattern,
+        guard: Option<&'a Expression>,
+        place: &Place,
+        ty: &IrType,
+        loc: Loc,
+    ) -> Lowered<u32> {
+        let alternatives: Vec<&'a Pattern> = match &pattern.kind {
+            PatternKind::Or(alternatives) => alternatives.iter().collect(),
+            _ => vec![pattern],
+        };
+        let body = (alternatives.len() > 1).then(|| self.new_block());
+        let mut shared: Vec<(NodeKey, u32)> = Vec::new();
+        let mut fail = self.current;
+        for alternative in alternatives {
+            fail = self.new_block();
+            self.test(alternative, place.clone(), ty.clone(), fail, loc)?;
+            let scope = self.stack.len();
+            let outer = self.bind_log.replace(Vec::new());
+            let guarded = guard.is_some();
+            self.bind(alternative, place.clone(), ty.clone(), guarded, loc)?;
+            let log = std::mem::replace(&mut self.bind_log, outer).unwrap_or_default();
+            if let Some(guard) = guard {
+                // The copies are only looked at: they own nothing.
+                self.stack.truncate(scope);
+                let mark = self.stack.len();
+                let Some(holds) = self.expression(guard)? else {
+                    self.switch_to(fail);
+                    continue;
+                };
+                self.end_statement(mark, loc);
+                self.branch_or_fail(holds, fail, loc);
+                for (_, local, from) in &log {
+                    if let Some(from) = from {
+                        if !self.cx.is_copy(&self.locals[*local as usize].ty) {
+                            self.assign(
+                                Place::local(*local),
+                                Rvalue::Use(Operand::Move(from.clone())),
+                                loc,
+                            );
+                        }
+                        self.own(*local, true);
+                    }
+                }
+            }
+            let Some(body) = body else {
+                continue;
+            };
+            for (key, local, _) in &log {
+                let ty = self.locals[*local as usize].ty.clone();
+                let target = match shared.iter().find(|(shared_key, _)| shared_key == key) {
+                    Some((_, target)) => *target,
+                    None => {
+                        let name = self.locals[*local as usize].name.clone();
+                        let target = self.local(ty.clone(), name);
+                        shared.push((*key, target));
+                        target
+                    }
+                };
+                let operand = if self.cx.is_copy(&ty) {
+                    Operand::Copy(Place::local(*local))
+                } else {
+                    Operand::Move(Place::local(*local))
+                };
+                self.assign(Place::local(target), Rvalue::Use(operand), loc);
+            }
+            // Each binding moved on into its shared local.
+            self.stack.truncate(scope);
+            self.goto(body, loc);
+            self.switch_to(fail);
+        }
+        if let Some(body) = body {
+            self.switch_to(body);
+            for (key, target) in shared {
+                self.vars.insert(key, target);
+                self.own(target, true);
+            }
+        }
+        Ok(fail)
+    }
+
+    /// Jumps to `then` when `condition` holds and to `otherwise` when it
+    /// doesn't; `false` when it diverged. An `is` test binds on the way to
+    /// `then`, so its bindings are set wherever they are seen (01 §05.03
+    /// "`is` expressions").
+    pub(super) fn branch_on(
+        &mut self,
+        condition: &'a Expression,
+        then: u32,
+        otherwise: u32,
+        loc: Loc,
+    ) -> Lowered<bool> {
+        match &condition.kind {
+            ExpressionKind::Is { value, pattern } => {
+                let Some((place, ty)) = self.place_or_temporary(value, loc)? else {
+                    return Ok(false);
+                };
+                let fail = self.arm_bindings(pattern, None, &place, &ty, loc)?;
+                self.goto(then, loc);
+                self.switch_to(fail);
+                self.goto(otherwise, loc);
+                return Ok(true);
+            }
+            ExpressionKind::Binary {
+                operator: operator @ (BinaryOperator::And | BinaryOperator::Or),
+                left,
+                right,
+            } if condition.tests_pattern() => {
+                let rest = self.new_block();
+                let (left_then, left_otherwise) = if *operator == BinaryOperator::And {
+                    (rest, otherwise)
+                } else {
+                    (then, rest)
+                };
+                if !self.branch_on(left, left_then, left_otherwise, loc)? {
+                    return Ok(false);
+                }
+                self.switch_to(rest);
+                return self.branch_on(right, then, otherwise, loc);
+            }
+            _ => {}
+        }
+        let Some(value) = self.expression(condition)? else {
+            return Ok(false);
+        };
+        self.terminate(
+            TerminatorKind::Branch {
+                condition: value,
+                then,
+                otherwise,
+            },
+            loc,
+        );
+        Ok(true)
+    }
+
+    /// Branches on `condition` to two new blocks, `then` first; `None`
+    /// when it diverged.
+    pub(super) fn branch_blocks(
+        &mut self,
+        condition: &'a Expression,
+        loc: Loc,
+    ) -> Lowered<Option<(u32, u32)>> {
+        if condition.tests_pattern() {
+            let then = self.new_block();
+            let otherwise = self.new_block();
+            return Ok(self
+                .branch_on(condition, then, otherwise, loc)?
+                .then_some((then, otherwise)));
+        }
+        let Some(value) = self.expression(condition)? else {
+            return Ok(None);
+        };
+        let then = self.new_block();
+        let otherwise = self.new_block();
+        self.terminate(
+            TerminatorKind::Branch {
+                condition: value,
+                then,
+                otherwise,
+            },
+            loc,
+        );
+        Ok(Some((then, otherwise)))
+    }
+
+    /// A condition with an `is` test as a `bool` value.
+    pub(super) fn condition_value(
+        &mut self,
+        condition: &'a Expression,
+        loc: Loc,
+    ) -> Lowered<Value> {
+        let result = self.local(IrType::Bool, None);
+        let then = self.new_block();
+        let otherwise = self.new_block();
+        let join = self.new_block();
+        if !self.branch_on(condition, then, otherwise, loc)? {
+            return Ok(None);
+        }
+        for (block, holds) in [(then, true), (otherwise, false)] {
+            self.switch_to(block);
+            self.assign(
+                Place::local(result),
+                Rvalue::Use(Operand::Const(Constant::Bool(holds))),
+                loc,
+            );
+            self.goto(join, loc);
+        }
+        self.switch_to(join);
+        Ok(Some(Operand::Copy(Place::local(result))))
     }
 
     /// `let pattern = value;`: the value moves into a holder the pattern
@@ -865,6 +1056,11 @@ impl<'a> FnLowerer<'_, 'a> {
             PatternKind::Move(inner) | PatternKind::Copy(inner) => {
                 self.test(inner, place, ty, fail, loc)?
             }
+            // Only a whole pattern is an or-pattern, which `arm_bindings`
+            // tests one pattern at a time.
+            PatternKind::Or(_) => {
+                return Err(self.error(pattern.span, "an or-pattern inside a pattern"));
+            }
             PatternKind::Binding { .. } | PatternKind::Ignore | PatternKind::Reference { .. } => {}
         }
         Ok(())
@@ -962,7 +1158,16 @@ impl<'a> FnLowerer<'_, 'a> {
                     let variant = self.cx.variant(&ty, name);
                     self.bind_fields(fields, &place, &ty, variant, copied, loc)?;
                 }
+                VariantPayload::Positional(_) => {
+                    return Err(self.error(
+                        pattern.span,
+                        "a positional payload the checker didn't write out",
+                    ));
+                }
             },
+            PatternKind::Or(_) => {
+                return Err(self.error(pattern.span, "an or-pattern inside a pattern"));
+            }
             PatternKind::Record(fields) => {
                 let names: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
                 let variant = self.anonymous_variant(&ty, &names);
@@ -983,8 +1188,11 @@ impl<'a> FnLowerer<'_, 'a> {
                 );
                 let key = self.key(pattern.id);
                 self.vars.insert(key, local);
+                if let Some(log) = &mut self.bind_log {
+                    log.push((key, local, None));
+                }
             }
-            PatternKind::Move(inner) => self.bind(inner, place, ty, false, loc)?,
+            PatternKind::Move(inner) => self.bind(inner, place, ty, copied, loc)?,
             PatternKind::Copy(inner) => self.bind(inner, place, ty, true, loc)?,
             PatternKind::Literal(_) | PatternKind::Ignore => {}
             PatternKind::Tuple(elements) => {
@@ -1029,6 +1237,7 @@ impl<'a> FnLowerer<'_, 'a> {
         loc: Loc,
     ) -> Lowered<()> {
         let key = self.key(node);
+        let logged = self.bind_log.is_some().then(|| place.clone());
         let operand = if copied || self.cx.is_copy(&ty) {
             Operand::Copy(place)
         } else {
@@ -1038,6 +1247,9 @@ impl<'a> FnLowerer<'_, 'a> {
         self.assign(Place::local(local), Rvalue::Use(operand), loc);
         self.own(local, true);
         self.vars.insert(key, local);
+        if let Some(log) = &mut self.bind_log {
+            log.push((key, local, logged));
+        }
         Ok(())
     }
 

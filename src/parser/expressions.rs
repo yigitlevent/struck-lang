@@ -149,6 +149,22 @@ impl<'a> Parser<'a> {
 
     pub(crate) fn parse_relational(&mut self) -> Option<Expression> {
         let mut expression = self.parse_additive()?;
+        // `value is pattern`, at the precedence of a comparison (06 §15.11).
+        if self.take_keyword(Keyword::Is) {
+            let pattern = self.parse_or_pattern()?;
+            let span = Span {
+                start: expression.span.start,
+                end: pattern.span.end,
+            };
+            return Some(Expression {
+                id: self.node_id(),
+                kind: ExpressionKind::Is {
+                    value: Box::new(expression),
+                    pattern,
+                },
+                span,
+            });
+        }
         let operator = if self.take_symbol(Symbol::Less).is_some() {
             Some(BinaryOperator::Less)
         } else if self.take_symbol(Symbol::LessEqual).is_some() {
@@ -408,6 +424,54 @@ impl<'a> Parser<'a> {
 
     /// Whether the cursor is at `.field`: a field is named in lower case,
     /// and `.Variant` is a variant (06 §15.08 "Field shorthand").
+    /// `.Name`: a variant of the expected union (01 §05.03 "Cheap
+    /// variants"). Names are enforced, so a capital tells it from a field.
+    pub(crate) fn starts_dot_variant(&self) -> bool {
+        self.at_symbol(Symbol::Dot)
+            && self.peek_n(1).kind == TokenKind::Identifier
+            && self
+                .source
+                .slice(self.peek_n(1).span)
+                .and_then(|name| name.chars().next())
+                .is_some_and(char::is_uppercase)
+    }
+
+    /// `.None`, `.Some(n)` or `.Overflow { at: at }`.
+    fn parse_dot_variant(&mut self) -> Option<Expression> {
+        let start = self.bump().span.start;
+        let name = self.take_identifier()?;
+        let payload = if self.take_symbol(Symbol::LeftParen).is_some() {
+            let mut arguments = Vec::new();
+            while !self.at_eof() && !self.at_symbol(Symbol::RightParen) {
+                arguments.push(self.parse_expression()?);
+                if self.take_symbol(Symbol::Comma).is_none() {
+                    break;
+                }
+            }
+            self.expect_symbol(
+                Symbol::RightParen,
+                "expected `,` or `)` after the variant's fields",
+            );
+            VariantArguments::Positional(arguments)
+        } else if self.at_symbol(Symbol::LeftBrace) {
+            let record = self.parse_record_expression(start, None)?;
+            match record.kind {
+                ExpressionKind::Record { fields, .. } => VariantArguments::Record(fields),
+                _ => return None,
+            }
+        } else {
+            VariantArguments::None
+        };
+        Some(Expression {
+            id: self.node_id(),
+            kind: ExpressionKind::Variant { name, payload },
+            span: Span {
+                start,
+                end: self.previous().span.end,
+            },
+        })
+    }
+
     fn starts_field_shorthand(&self) -> bool {
         self.at_symbol(Symbol::Dot)
             && self.peek_n(1).kind == TokenKind::Identifier
@@ -778,6 +842,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Keyword(Keyword::If) => self.parse_if_expression(),
             TokenKind::Keyword(Keyword::Match) => self.parse_match_expression(),
+            TokenKind::Symbol(Symbol::Dot) if self.starts_dot_variant() => self.parse_dot_variant(),
             TokenKind::Symbol(Symbol::Dot) if self.starts_field_shorthand() => {
                 match &mut self.shorthand {
                     Some(shorthand) => {
@@ -850,12 +915,22 @@ impl<'a> Parser<'a> {
                 break;
             }
             let arm_span_start = self.current().span.start;
-            let pattern = self.parse_pattern()?;
+            let pattern = self.parse_or_pattern()?;
+            // `pattern if (condition) =>` (06 §15.05 "Guards").
+            let guard = if self.take_keyword(Keyword::If) {
+                self.expect_symbol(Symbol::LeftParen, "expected `(` after `if`");
+                let condition = self.parse_expression()?;
+                self.expect_symbol(Symbol::RightParen, "expected `)` after the guard");
+                Some(condition)
+            } else {
+                None
+            };
             self.expect_symbol(Symbol::FatArrow, "expected `=>` between pattern and body");
             let block = self.parse_block(true)?;
             self.no_semicolon_after_brace();
             arms.push(MatchArm {
                 pattern,
+                guard,
                 block,
                 span: Span {
                     start: arm_span_start,

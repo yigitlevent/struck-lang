@@ -8,7 +8,7 @@
 
 use crate::ast::{
     Block, DeclarationKind, Expression, ExpressionKind, Function, RecordInitializer, Statement,
-    UnaryOperator,
+    UnaryOperator, VariantArguments,
 };
 use crate::resolver::{ModuleId, NodeKey, ReferenceTarget, ResolvedProject, SymbolKey};
 use crate::source::{SourceRange, Span};
@@ -397,9 +397,31 @@ impl UseWalker<'_> {
             ExpressionKind::Match { scrutinee, arms } => {
                 self.expression(scrutinee, Context::Read);
                 for arm in arms {
+                    if let Some(guard) = &arm.guard {
+                        self.expression(guard, Context::Read);
+                    }
                     self.block(&arm.block);
                 }
             }
+            ExpressionKind::Is { value, .. } => self.expression(value, Context::Read),
+            ExpressionKind::Variant { payload, .. } => match payload {
+                VariantArguments::None => {}
+                VariantArguments::Positional(values) => {
+                    for value in values {
+                        self.expression(value, Context::Read);
+                    }
+                }
+                VariantArguments::Record(fields) => {
+                    for field in fields {
+                        match field {
+                            RecordInitializer::Field { value, .. }
+                            | RecordInitializer::Update(value) => {
+                                self.expression(value, Context::Read);
+                            }
+                        }
+                    }
+                }
+            },
             ExpressionKind::Lambda { body, .. } => {
                 let outer = std::mem::replace(&mut self.in_lambda, true);
                 self.block(body);

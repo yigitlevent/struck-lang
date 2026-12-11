@@ -313,9 +313,22 @@ impl<'a> TypeChecker<'a> {
         {
             return;
         }
-        if !self.has_operator(&ty, "Eq") {
+        if !self.has_operator(&ty, "Eq") && !self.is_payload_free_union(&ty) {
             self.report_missing_operator(&ty, "Eq", "==", None, &[], range);
         }
+    }
+
+    /// Whether `ty` is a union none of whose variants holds a value, which
+    /// compares with `==` without an `Eq` impl (01 §05.03 "Cheap
+    /// variants").
+    fn is_payload_free_union(&mut self, ty: &Type) -> bool {
+        let Some(union) = self.union_of(ty) else {
+            return false;
+        };
+        (0..union.variants.len()).all(|index| {
+            union.variants[index].fields.is_none()
+                && self.variant_field_types(&union, index).is_empty()
+        })
     }
 
     /// `g[i]` on a type that takes operator traits, through references:

@@ -46,6 +46,7 @@ mod symbols;
 pub(crate) mod tables;
 pub(crate) mod threads;
 mod traits;
+mod variants;
 pub use traits::Implementation;
 
 /// Infers and checks types. Ownership and FFI checks run after this, in
@@ -277,6 +278,15 @@ pub enum MethodVia {
 /// in the namespace of the piped value's type (06 §15.08
 /// "Pipeline-directed names"): [`elaborate::elaborate`] writes the stage
 /// as the call `Owner.name(...)` the stages after the checker read.
+/// A variant written in a short form (01 §05.03 "Cheap variants").
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WrittenVariant {
+    /// The variant's key, `Option.Some`.
+    pub variant: SymbolKey,
+    /// The field a positional payload gives.
+    pub field: Option<String>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PipelineName {
     /// The stage's name, as written.
@@ -417,6 +427,19 @@ pub struct TypeCheckOutput {
     /// The borrows, reads and marks the checker decided, by node: what
     /// [`elaborate::elaborate`] changes in the tree (02 §06.01.06).
     pub elaborations: BTreeMap<NodeKey, Elaboration>,
+    /// Each variant written without its union, `.Some(n)`, or by position,
+    /// `Option.Some(n)`, keyed by its expression: the variant, and the
+    /// field a position names (01 §05.03 "Cheap variants").
+    /// [`elaborate::elaborate`] writes the qualified record or name.
+    pub written_variants: BTreeMap<NodeKey, WrittenVariant>,
+    /// The field each positional pattern payload, `Some(n)`, names, keyed
+    /// by its pattern.
+    pub positional_patterns: BTreeMap<NodeKey, String>,
+    /// The variant each pattern named without its union, `.Some(n)` or
+    /// `Some(n)`, names, at the name's text: the resolver can't resolve
+    /// it, since the union is the matched value's type (01 §05.03 "Cheap
+    /// variants").
+    pub pattern_references: BTreeMap<NodeKey, crate::resolver::ResolvedReference>,
     /// Each `let` from a place its function owns, with the local the place
     /// is rooted at (02 §06.01.04 "A `let` from a place").
     pub owned_lets: BTreeMap<NodeKey, NodeKey>,
@@ -688,6 +711,9 @@ impl<'a> TypeChecker<'a> {
             moved_parameters,
             elaborated: BTreeSet::new(),
             elaborations: self.output.elaborations,
+            written_variants: self.output.written_variants,
+            positional_patterns: self.output.positional_patterns,
+            pattern_references: self.output.pattern_references,
             owned_lets: self.output.owned_lets,
             parameter_modes: self.output.parameter_modes,
             dynamic_traits,

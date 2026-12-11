@@ -23,6 +23,7 @@ mod tables;
 mod threads;
 mod traits;
 mod try_operator;
+mod variants_and_patterns;
 
 trait Check {
     /// Runs the full pipeline; the output carries every diagnostic,

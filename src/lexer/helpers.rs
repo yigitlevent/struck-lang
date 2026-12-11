@@ -29,6 +29,7 @@ pub(crate) const KEYWORDS: &[(&str, Keyword)] = &[
     ("if", Keyword::If),
     ("else", Keyword::Else),
     ("in", Keyword::In),
+    ("is", Keyword::Is),
     ("while", Keyword::While),
     ("parallel", Keyword::Parallel),
     ("test", Keyword::Test),

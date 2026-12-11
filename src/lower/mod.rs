@@ -1033,6 +1033,10 @@ struct FnLowerer<'l, 'a> {
     /// `return` destroys what each hasn't reached after the locals above
     /// that mark.
     chains: Vec<(usize, chains::Plan)>,
+    /// While a pattern binds for a guard or one pattern of an or-pattern:
+    /// each binding's node, its local and the place a value binding copied
+    /// (06 §15.05 "Guards").
+    bind_log: Option<Vec<(NodeKey, u32, Option<Place>)>>,
 }
 
 /// `None` when the code diverged: the current block ended in a return,
@@ -1069,6 +1073,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             piped: None,
             plans: HashMap::new(),
             chains: Vec::new(),
+            bind_log: None,
         };
         let key = this.key(function.id);
         let typed = &this.cx.checked.analysis.types;
@@ -1166,6 +1171,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             piped: None,
             plans: HashMap::new(),
             chains: Vec::new(),
+            bind_log: None,
         }
     }
 
@@ -1837,20 +1843,10 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
                 else_block,
                 span,
             } => {
-                let Some(condition) = self.expression(condition)? else {
+                let loc = self.loc(*span);
+                let Some((then, otherwise)) = self.branch_blocks(condition, loc)? else {
                     return Ok(false);
                 };
-                let loc = self.loc(*span);
-                let then = self.new_block();
-                let otherwise = self.new_block();
-                self.terminate(
-                    TerminatorKind::Branch {
-                        condition,
-                        then,
-                        otherwise,
-                    },
-                    loc,
-                );
                 let mut join = None;
                 self.switch_to(then);
                 if self.block(then_block)?.is_some() {
@@ -2229,6 +2225,11 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             ExpressionKind::Placeholder => {
                 Err(self.unsupported(expression.span, "a partial application"))
             }
+            ExpressionKind::Is { .. } => self.condition_value(expression, loc),
+            ExpressionKind::Variant { .. } => Err(self.error(
+                expression.span,
+                "a cheap variant the checker didn't write out",
+            )),
             // `id::<i32>` as a value: the name, with the turbofish's
             // arguments, which the checker keys by the name.
             ExpressionKind::Turbofish { value, .. } => match &value.kind {
@@ -2406,6 +2407,9 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
     ) -> Lowered<Value> {
         match operator {
             BinaryOperator::Pipeline => self.pipeline(left, right, expression, loc),
+            BinaryOperator::And | BinaryOperator::Or if expression.tests_pattern() => {
+                self.condition_value(expression, loc)
+            }
             BinaryOperator::And | BinaryOperator::Or => {
                 let result = self.local(IrType::Bool, None);
                 let Some(first) = self.expression(left)? else {
@@ -2609,23 +2613,13 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
         loc: Loc,
     ) -> Lowered<Value> {
         let ty = self.type_of(expression)?;
-        let Some(condition) = self.expression(condition)? else {
+        let Some((then, otherwise)) = self.branch_blocks(condition, loc)? else {
             return Ok(None);
         };
         let result = match ty {
             IrType::Unit | IrType::Never => None,
             ty => Some(self.local(ty, None)),
         };
-        let then = self.new_block();
-        let otherwise = self.new_block();
-        self.terminate(
-            TerminatorKind::Branch {
-                condition,
-                then,
-                otherwise,
-            },
-            loc,
-        );
         let mut join = None;
         for (block, arm) in [(then, then_arm), (otherwise, else_arm)] {
             self.switch_to(block);

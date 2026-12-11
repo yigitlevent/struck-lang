@@ -152,6 +152,12 @@ impl<'a> TypeChecker<'a> {
             ExpressionKind::Match { scrutinee, arms } => {
                 self.infer_match(module_index, scrutinee, arms, expected.clone())
             }
+            ExpressionKind::Variant { name, payload } => {
+                self.infer_dot_variant(module_index, expression, name, payload, expected.as_ref())
+            }
+            ExpressionKind::Is { value, pattern } => {
+                self.infer_is(module_index, expression, value, pattern)
+            }
             ExpressionKind::Lambda {
                 body, parameters, ..
             } => self.infer_lambda(
@@ -1013,6 +1019,14 @@ impl<'a> TypeChecker<'a> {
                 return Type::Bool;
             }
         }
+        // A view of a value that isn't `Copy` compares with the value it
+        // views, in place (02 §06.01.06 "Modes").
+        let viewed = |this: &Self, ty: &Type| this.looked_through(ty) != this.resolve_type(ty);
+        let (left, right) = match (viewed(self, &left), viewed(self, &right)) {
+            (true, false) => (self.looked_through(&left), right),
+            (false, true) => (left, self.looked_through(&right)),
+            _ => (left, right),
+        };
         let common = self.unify(left, right, range.clone(), "equality operands");
         self.require_eq(&common, range);
         Type::Bool
@@ -1050,7 +1064,15 @@ impl<'a> TypeChecker<'a> {
         } else {
             None
         };
+        let dot_variant = |operand: &Expression| {
+            equality && matches!(operand.kind, ExpressionKind::Variant { .. })
+        };
         let hint = |this: &Self, operand: &Expression, other: Option<&Type>| {
+            // `c == .Red`: the variant takes the other side's union (01
+            // §05.03 "Cheap variants").
+            if dot_variant(operand) {
+                return other.map(|ty| this.looked_through(ty));
+            }
             if !is_number_literal(operand) {
                 return None;
             }
@@ -1060,7 +1082,9 @@ impl<'a> TypeChecker<'a> {
                 .or_else(|| outer.clone())
                 .filter(|ty| this.is_float_hint(ty) == has_float_literal(operand))
         };
-        if is_number_literal(left) && !is_number_literal(right) {
+        if (is_number_literal(left) || dot_variant(left))
+            && !(is_number_literal(right) || dot_variant(right))
+        {
             let right_type = infer(self, right, None);
             let left_hint = hint(self, left, Some(&right_type));
             let left_type = infer(self, left, left_hint);
@@ -1128,6 +1152,10 @@ impl<'a> TypeChecker<'a> {
         arguments: &[Expression],
         expected: Option<&Type>,
     ) -> Type {
+        // `Option.Some(n)`: a variant built by position (01 §05.03).
+        if let Some(variant) = self.variant_callee(module_index, callee) {
+            return self.infer_positional_variant(module_index, call, variant, arguments, expected);
+        }
         let span = call.span;
         let module = &self.project.modules[module_index];
         let pending_since = self.deferred.pending_instantiations.len();
@@ -1742,6 +1770,26 @@ impl<'a> TypeChecker<'a> {
                 .and_then(global_reference)
                 .cloned()
         });
+        self.infer_record_of(
+            module_index,
+            expression,
+            explicit_key,
+            initializers,
+            expected,
+        )
+    }
+
+    /// A record of the type `explicit_key` names, or of the expected type.
+    pub(crate) fn infer_record_of(
+        &mut self,
+        module_index: usize,
+        expression: &Expression,
+        explicit_key: Option<SymbolKey>,
+        initializers: &[RecordInitializer],
+        expected: Option<Type>,
+    ) -> Type {
+        let module = &self.project.modules[module_index];
+        let typed = explicit_key.is_some();
         if explicit_key.as_ref().is_some_and(super::is_box) {
             self.error(
                 "T0039",
@@ -1782,32 +1830,56 @@ impl<'a> TypeChecker<'a> {
             Some(ty) if written => Some(self.written_type(&ty)),
             other => other,
         };
-        let record_type = match (explicit, expected) {
-            // A variant built where its union is expected stays the variant,
-            // with the union's arguments.
-            (Some(Type::Named(variant, arguments)), Some(expected))
+        // A variant built where its union is expected is the union (01
+        // §05.03 "Cheap variants"); its fields are the variant's.
+        let as_union = matches!(
+            (&explicit, &expected),
+            (Some(Type::Named(variant, _)), Some(expected))
                 if matches!(
-                    (self.variant_parent_key(&variant), self.resolve_type(&expected)),
+                    (self.variant_parent_key(variant), self.resolve_type(expected)),
                     (Some(parent), Type::Named(expected, _)) if parent == expected
-                ) =>
-            {
-                let union = self.unify(
-                    Type::Named(variant.clone(), arguments),
+                )
+        );
+        let ty = self.record_fields(
+            module_index,
+            expression,
+            (typed, as_union),
+            explicit,
+            expected,
+            initializers,
+        );
+        if as_union {
+            self.variant_union(&ty)
+        } else {
+            ty
+        }
+    }
+
+    /// Checks a record's fields against the type it builds.
+    fn record_fields(
+        &mut self,
+        module_index: usize,
+        expression: &Expression,
+        (typed, as_union): (bool, bool),
+        explicit: Option<Type>,
+        expected: Option<Type>,
+        initializers: &[RecordInitializer],
+    ) -> Type {
+        let module = &self.project.modules[module_index];
+        let record_type = match (explicit, expected) {
+            (Some(explicit), Some(expected)) => {
+                let unified = self.unify(
+                    explicit.clone(),
                     expected,
                     module.source.range(expression.span),
                     "record initializer",
                 );
-                match union {
-                    Type::Named(_, arguments) => Type::Named(variant, arguments),
-                    other => other,
+                if as_union {
+                    self.resolve_type(&explicit)
+                } else {
+                    unified
                 }
             }
-            (Some(explicit), Some(expected)) => self.unify(
-                explicit,
-                expected,
-                module.source.range(expression.span),
-                "record initializer",
-            ),
             (Some(explicit), None) => explicit,
             (None, Some(expected)) => expected,
             (None, None) => {
@@ -1841,7 +1913,7 @@ impl<'a> TypeChecker<'a> {
                 return Type::Error;
             }
         }
-        if matches!(record_type, Type::Variable(_)) && type_path.is_none() {
+        if matches!(record_type, Type::Variable(_)) && !typed {
             self.error(
                 "T0003",
                 "an untyped record initializer requires a known record type",
@@ -1856,7 +1928,7 @@ impl<'a> TypeChecker<'a> {
             }
             return Type::Error;
         }
-        let fields = if type_path.is_none() {
+        let fields = if !typed {
             match self.anonymous_variant_fields(&record_type, initializers) {
                 Some(Ok(fields)) => Some(fields),
                 Some(Err(())) => {

@@ -7,7 +7,7 @@ let nameIs<N>(binding: Binding<N>, name: str): bool {
 }
 
 let lookup<N: Copy>(session: Session<N>, name: str, at: usize): Result<N, CalcError> {
-  let unknown: CalcError = CalcError.UnknownName { at: at };
+  let unknown: CalcError = .UnknownName { at: at };
 
   return
     session.bindings
@@ -24,90 +24,76 @@ let bind<N: Copy>(mut session: Session<N>, name: str, value: N): unit {
 
 let larger<N: Ord + Copy>(a: N, b: N): N {
   return match (a.cmp(b)) {
-    Ordering.Less    => { b }
-    Ordering.Equal   => { a }
-    Ordering.Greater => { a }
+    .Less             => { b }
+    .Equal | .Greater => { a }
   };
 }
 
 let smaller<N: Ord + Copy>(a: N, b: N): N {
   return match (a.cmp(b)) {
-    Ordering.Less    => { a }
-    Ordering.Equal   => { a }
-    Ordering.Greater => { b }
+    .Less | .Equal => { a }
+    .Greater       => { b }
   };
 }
 
 let absolute<N: Arith + Ord + Copy>(x: N, at: usize): Result<N, CalcError> {
   let zero = N.fromInt(0);
-  let overflow: CalcError = CalcError.Overflow { at: at };
+  let overflow: CalcError = .Overflow { at: at };
 
   return match (x.cmp(zero)) {
-    Ordering.Less    => { x.negate() |> okOr(overflow) }
-    Ordering.Equal   => { Result.Ok { value: x } }
-    Ordering.Greater => { Result.Ok { value: x } }
+    .Less             => { x.negate() |> okOr(overflow) }
+    .Equal | .Greater => { .Ok(x) }
   };
 }
 
 let apply<N: Arith + Copy>(op: BinOp, lhs: N, rhs: N, at: usize): Result<N, CalcError> {
-  let overflow: CalcError = CalcError.Overflow { at: at };
-  let byZero: CalcError = CalcError.DivideByZero { at: at };
+  let overflow: CalcError = .Overflow { at: at };
 
   return match (op) {
-    BinOp.Add => {
-      lhs.plus(rhs) |> okOr(overflow)
-    }
-    BinOp.Sub => {
-      lhs.minus(rhs) |> okOr(overflow)
-    }
-    BinOp.Mul => {
-      lhs.times(rhs) |> okOr(overflow)
-    }
-    BinOp.Div => {
-      rhs.isZero() ? Result.Err { error: byZero } : (lhs.over(rhs) |> okOr(overflow))
-    }
-    BinOp.Rem => {
-      rhs.isZero() ? Result.Err { error: byZero } : (lhs.modulo(rhs) |> okOr(overflow))
-    }
+    .Add                          => { lhs.plus(rhs) |> okOr(overflow) }
+    .Sub                          => { lhs.minus(rhs) |> okOr(overflow) }
+    .Mul                          => { lhs.times(rhs) |> okOr(overflow) }
+    .Div | .Rem if (rhs.isZero()) => { .Err(.DivideByZero { at: at }) }
+    .Div                          => { lhs.over(rhs) |> okOr(overflow) }
+    .Rem                          => { lhs.modulo(rhs) |> okOr(overflow) }
   };
 }
 
 let rec call<N: Arith + Ord + Copy>(function: Builtin, args: Vec<Expr>, session: Session<N>, at: usize): Result<N, CalcError> {
   let arity: usize = match (function) {
-    Builtin.Max => { 2 }
-    Builtin.Min => { 2 }
-    Builtin.Abs => { 1 }
+    .Max | .Min => { 2 }
+    .Abs        => { 1 }
   };
 
   if (Vec.len(args) != arity) {
-    return Result.Err { error: CalcError.WrongArity { at: at } };
+    return .Err(.WrongArity { at: at });
   }
 
   let first = eval(args[0], session) |> try;
 
   return match (function) {
-    Builtin.Max => { Result.Ok { value: larger(first, eval(args[1], session) |> try) } }
-    Builtin.Min => { Result.Ok { value: smaller(first, eval(args[1], session) |> try) } }
-    Builtin.Abs => { absolute(first, at) }
+    .Max => { .Ok(larger(first, eval(args[1], session) |> try)) }
+    .Min => { .Ok(smaller(first, eval(args[1], session) |> try)) }
+    .Abs => { absolute(first, at) }
   };
 }
 
 export let rec eval<N: Arith + Ord + Copy>(e: Expr, session: Session<N>): Result<N, CalcError> {
   return match (e) {
-    Expr.Number { value } => {
-      Result.Ok { value: N.fromInt(value) }
+    .Number(value) => {
+      .Ok(N.fromInt(value))
     }
-    Expr.Var { name: name, at } => {
+    .Var { name: name, at } => {
       lookup(session, name, at)
     }
-    Expr.Neg { inner: inner, at } => {
-      let overflow: CalcError = CalcError.Overflow { at: at };
+    .Neg { inner: inner, at } => {
+      let overflow: CalcError = .Overflow { at: at };
       (eval(inner, session) |> try).negate() |> okOr(overflow)
     }
-    Expr.Binary { op, lhs: lhs, rhs: rhs, at } => {
+    .Binary { op, lhs: lhs, rhs: rhs, at } => {
       apply(op, eval(lhs, session) |> try, eval(rhs, session) |> try, at)
     }
-    Expr.Call { function, args: args, at } => {
+    .Call { function, args: args, at } => {
       call(function, args, session, at)
     }
   };
@@ -117,16 +103,16 @@ export let rec eval<N: Arith + Ord + Copy>(e: Expr, session: Session<N>): Result
 // that fails changes nothing.
 export let run<N: Arith + Ord + Copy>(mut session: Session<N>, statement: Statement): Result<N, CalcError> {
   return match (statement) {
-    Statement.Assign { name: name, value: value } => {
+    .Assign { name: name, value: value } => {
       let result = eval(value, session) |> try;
       bind(session, name, result);
       bind(session, "ans", result);
-      Result.Ok { value: result }
+      .Ok(result)
     }
-    Statement.Eval { value: value } => {
+    .Eval(value) => {
       let result = eval(value, session) |> try;
       bind(session, "ans", result);
-      Result.Ok { value: result }
+      .Ok(result)
     }
   };
 }

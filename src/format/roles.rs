@@ -387,6 +387,9 @@ impl Walk<'_> {
             ExpressionKind::Match { scrutinee, arms } => {
                 self.expression(scrutinee);
                 for arm in arms {
+                    if let Some(guard) = &arm.guard {
+                        self.expression(guard);
+                    }
                     self.block(&arm.block);
                     self.skip_semicolon_after(arm.block.span.end);
                 }
@@ -397,6 +400,23 @@ impl Walk<'_> {
                     self.ty(argument);
                 }
             }
+            ExpressionKind::Variant { payload, .. } => match payload {
+                VariantArguments::None => {}
+                VariantArguments::Positional(arguments) => {
+                    for argument in arguments {
+                        self.expression(argument);
+                    }
+                }
+                VariantArguments::Record(fields) => {
+                    for field in fields {
+                        match field {
+                            RecordInitializer::Field { value, .. }
+                            | RecordInitializer::Update(value) => self.expression(value),
+                        }
+                    }
+                }
+            },
+            ExpressionKind::Is { value, .. } => self.expression(value),
         }
     }
 }

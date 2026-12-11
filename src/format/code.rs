@@ -257,7 +257,23 @@ impl Builder<'_> {
                     self.child(element, out);
                 }
             }
-            ExpressionKind::Literal(_) | ExpressionKind::Name(_) | ExpressionKind::Placeholder => {}
+            ExpressionKind::Variant {
+                payload: VariantArguments::Record(fields),
+                ..
+            } => self.record(expression, fields, out),
+            ExpressionKind::Variant {
+                payload: VariantArguments::Positional(arguments),
+                ..
+            } => {
+                for argument in arguments {
+                    self.child(argument, out);
+                }
+            }
+            ExpressionKind::Is { value, .. } => self.child(value, out),
+            ExpressionKind::Literal(_)
+            | ExpressionKind::Name(_)
+            | ExpressionKind::Placeholder
+            | ExpressionKind::Variant { .. } => {}
         }
         let (_, end) = self.range(expression.span);
         self.to(end, out);
@@ -346,7 +362,22 @@ impl Builder<'_> {
                 let (lead, _) = builder.lead(builder.cursor);
                 builder.last = super::build::Last::Start;
                 let mut pattern = Vec::new();
-                let (_, pattern_end) = builder.range(arm.pattern.span);
+                // A guard aligns with the patterns (06 §15.05 "Guards").
+                let pattern_end = match &arm.guard {
+                    Some(guard) => builder.first(guard.span.end) + 1,
+                    None => builder.range(arm.pattern.span).1,
+                };
+                // A long or-pattern breaks before each `|` (06 §15.15).
+                if let PatternKind::Or(alternatives) = &arm.pattern.kind {
+                    let mut group = Vec::new();
+                    for alternative in &alternatives[1..] {
+                        let bar = builder.first(alternative.span.start) - 1;
+                        builder.to(bar, &mut group);
+                        builder.line(Doc::Line, &mut group);
+                    }
+                    builder.to(builder.range(arm.pattern.span).1, &mut group);
+                    pattern.push(Doc::group(group, Fit::Width));
+                }
                 builder.to(pattern_end, &mut pattern);
                 let rendered = render(&pattern, 0);
                 let width = (!rendered.contains('\n')).then(|| rendered.chars().count());

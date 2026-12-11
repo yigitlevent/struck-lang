@@ -39,6 +39,8 @@ pub enum Keyword {
     When,
     From,
     Try,
+    /// `value is pattern` (01 §05.03 "`is` expressions").
+    Is,
     Parallel,
     /// `test "name" { … }` declares a test (05 §13.08).
     Test,

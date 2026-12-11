@@ -10,7 +10,7 @@ This folder is the home of Struck's surface syntax. Each page shows a form by ex
 - [§15.02 Core syntax directions](./15.02-core-syntax-directions.md): one table of the decisions every file follows.
 - [§15.03 Blocks, records, and declarations](./15.03-blocks-records-and-declarations.md): braces and semicolons, `let`, naming, no shadowing, `_`, borrows, `from` and `drop`.
 - [§15.04 Functions as values and their performance](./15.04-functions-as-values-and-their-performance.md): function values, `dyn Fn`, `$` partial application and the cost of each use.
-- [§15.05 Types, variants, and exhaustive matching](./15.05-types-variants-and-exhaustive-matching.md): records, the five variant forms, tuples, patterns, numeric codes and adopted schema variants.
+- [§15.05 Types, variants, and exhaustive matching](./15.05-types-variants-and-exhaustive-matching/index.md): records, the five variant forms, numeric codes, adopted schema variants, patterns, or-patterns, guards and tuples.
 - [§15.06 Type methods and `impl`](./15.06-type-methods-and-impl.md): `impl` blocks, the `this` receiver, call forms, and signatures in `.srd` with bodies in `.sr`.
 - [§15.07 Traits](./15.07-traits.md): trait declarations, default bodies, bounds, impls, `Send` and `Sync`, and `dyn` traits.
 - [§15.08 Function calls, pipelines, and lambdas](./15.08-function-calls-pipelines-and-lambdas.md): parentheses, the turbofish, evaluation order, `|>`, lambdas and types at boundaries.

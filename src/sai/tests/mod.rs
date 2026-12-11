@@ -21,6 +21,7 @@ mod symbols;
 mod testing;
 mod threads;
 mod traits;
+mod variants_and_patterns;
 
 const MOVE_AND_EXTERN_TYPES: &str = "type Bin = { value: i32; }";
 const MOVE_AND_EXTERN_SOURCE: &str = "\

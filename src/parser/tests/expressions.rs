@@ -127,24 +127,6 @@ fn accepts_parsing_self_as_expression_name() {
     );
 }
 
-// `Circle(r)` is not in the grammar.
-#[test]
-fn rejects_a_call_style_payload_pattern_with_a_repair() {
-    let output = parse_code("let f(s: Shape): i32 { return match (s) { Circle(r) => { 1 } }; }");
-    let diagnostic = output
-        .diagnostics
-        .iter()
-        .find(|d| d.rule == "syntax.call_pattern")
-        .unwrap_or_else(|| panic!("{:?}", output.diagnostics));
-    assert!(
-        diagnostic.repairs.iter().any(|repair| repair
-            .edits
-            .iter()
-            .any(|edit| edit.replacement == "Circle r")),
-        "{diagnostic:?}"
-    );
-}
-
 // Lambda detection stops at the parameter list, so a
 // parenthesized expression is never mistaken for one.
 #[test]

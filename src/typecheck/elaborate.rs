@@ -5,11 +5,13 @@
 //! forms they saw before modes.
 
 use crate::ast::{
-    BinaryOperator, Block, DeclarationKind, Expression, ExpressionKind, Function, Parameter,
-    ParameterMode, Pattern, PatternKind, RecordInitializer, ReferenceKind, Statement,
-    UnaryOperator, VariantPayload,
+    BinaryOperator, Block, DeclarationKind, Expression, ExpressionKind, FieldPattern, Function,
+    Parameter, ParameterMode, Pattern, PatternKind, RecordInitializer, ReferenceKind, Statement,
+    UnaryOperator, VariantArguments, VariantPayload,
 };
-use crate::resolver::{ModuleId, NodeKey, ReferenceTarget, ResolvedProject};
+use crate::resolver::{
+    ModuleId, NodeKey, ReferenceTarget, ResolvedProject, ResolvedReference, SymbolKey, SymbolKind,
+};
 
 use super::{Elaboration, Type, TypeCheckOutput, TypedExpression};
 use crate::source::SourceRange;
@@ -24,6 +26,8 @@ pub fn elaborate(project: &mut ResolvedProject, types: &mut TypeCheckOutput) {
         .elaborations
         .keys()
         .chain(types.local_types.keys())
+        .chain(types.written_variants.keys())
+        .chain(types.positional_patterns.keys())
         .map(|key| key.module)
         .collect();
     // The last record of a node wins, as in the stages that read them.
@@ -48,6 +52,7 @@ pub fn elaborate(project: &mut ResolvedProject, types: &mut TypeCheckOutput) {
         *next = (*next).max(last + 1);
     }
     let mut qualifiers = Vec::new();
+    let mut written = Vec::new();
     for module in &mut project.modules {
         if !modules.contains(&module.id) {
             continue;
@@ -61,6 +66,7 @@ pub fn elaborate(project: &mut ResolvedProject, types: &mut TypeCheckOutput) {
             known: &known,
             added: HashMap::new(),
             qualifiers: Vec::new(),
+            written: Vec::new(),
             types,
         };
         for declaration in &mut module.ast.declarations {
@@ -84,8 +90,13 @@ pub fn elaborate(project: &mut ResolvedProject, types: &mut TypeCheckOutput) {
         }
         module.ast.node_count = walker.next;
         qualifiers.append(&mut walker.qualifiers);
+        written.append(&mut walker.written);
     }
     project.reference_index.extend(qualifiers);
+    project.references.extend(written);
+    project
+        .references
+        .extend(types.pattern_references.values().cloned());
 }
 
 struct Walker<'t> {
@@ -98,6 +109,8 @@ struct Walker<'t> {
     added: HashMap<NodeKey, SourceRange>,
     /// The type each short stage's qualifier names.
     qualifiers: Vec<(NodeKey, ReferenceTarget)>,
+    /// The variant each `.Name` names, at the name, for the tools.
+    written: Vec<ResolvedReference>,
     types: &'t mut TypeCheckOutput,
 }
 
@@ -220,10 +233,40 @@ impl Walker<'_> {
 
     fn pattern(&mut self, pattern: &mut Pattern) {
         match &mut pattern.kind {
-            PatternKind::Tuple(elements) => {
+            PatternKind::Tuple(elements) | PatternKind::Or(elements) => {
                 for element in elements {
                     self.pattern(element);
                 }
+            }
+            PatternKind::Variant {
+                payload: payload @ VariantPayload::Positional(_),
+                ..
+            } => {
+                // `Some(n)` is `Some { value: n }` (01 §05.03 "Cheap
+                // variants").
+                let Some(field) = self
+                    .types
+                    .positional_patterns
+                    .get(&self.key(pattern.id))
+                    .cloned()
+                else {
+                    return;
+                };
+                let VariantPayload::Positional(mut elements) =
+                    std::mem::replace(payload, VariantPayload::None)
+                else {
+                    return;
+                };
+                let element = elements.remove(0);
+                let id = crate::ast::NodeId(self.next);
+                self.next += 1;
+                *payload = VariantPayload::Record(vec![FieldPattern {
+                    id,
+                    name: field,
+                    span: element.span,
+                    pattern: Some(element),
+                }]);
+                self.pattern(pattern);
             }
             PatternKind::Record(fields)
             | PatternKind::Variant {
@@ -280,6 +323,7 @@ impl Walker<'_> {
         {
             self.qualify_stage(right);
         }
+        self.write_variant(expression);
         self.children(expression);
         let key = self.key(expression.id);
         let marked = matches!(
@@ -452,6 +496,89 @@ impl Walker<'_> {
         ));
     }
 
+    /// A cheap variant written as the qualified form (01 §05.03 "Cheap
+    /// variants"): `.None` becomes `Option.None`, and `.Some(n)` or
+    /// `Option.Some(n)` becomes `Option.Some { value: n }`.
+    fn write_variant(&mut self, expression: &mut Expression) {
+        let key = self.key(expression.id);
+        let Some(written) = self.types.written_variants.get(&key).cloned() else {
+            return;
+        };
+        let Some((owner, name)) = written.variant.split_member() else {
+            return;
+        };
+        let (owner, name) = (owner.to_owned(), name.to_owned());
+        if matches!(expression.kind, ExpressionKind::Variant { .. }) {
+            if let Some((_, range)) = self.known.get(&key) {
+                let start = expression.span.start + 1;
+                self.written.push(ResolvedReference {
+                    name: written.variant.name.clone(),
+                    range: SourceRange {
+                        path: range.path.clone(),
+                        start_byte: start,
+                        end_byte: start + name.len() as u32,
+                    },
+                    node: key,
+                    target: ReferenceTarget::Global(written.variant.clone()),
+                });
+            }
+        }
+        let owner_key = SymbolKey {
+            module: written.variant.module.clone(),
+            name: owner.clone(),
+            kind: SymbolKind::Type,
+        };
+        let kind = std::mem::replace(&mut expression.kind, ExpressionKind::Placeholder);
+        let positional = |mut values: Vec<Expression>, field: Option<String>| {
+            let value = values.remove(0);
+            vec![RecordInitializer::Field {
+                name: field.unwrap_or_default(),
+                value,
+            }]
+        };
+        let fields = match kind {
+            ExpressionKind::Variant {
+                payload: VariantArguments::None,
+                ..
+            } => {
+                let id = crate::ast::NodeId(self.next);
+                self.next += 1;
+                expression.kind = ExpressionKind::Field {
+                    value: Box::new(Expression {
+                        id,
+                        kind: ExpressionKind::Name(owner),
+                        span: expression.span,
+                    }),
+                    name,
+                };
+                self.qualifiers
+                    .push((self.key(id), ReferenceTarget::Global(owner_key)));
+                return;
+            }
+            ExpressionKind::Variant {
+                payload: VariantArguments::Record(fields),
+                ..
+            } => fields,
+            ExpressionKind::Variant {
+                payload: VariantArguments::Positional(values),
+                ..
+            }
+            | ExpressionKind::Call {
+                arguments: values, ..
+            } => positional(values, written.field),
+            other => {
+                expression.kind = other;
+                return;
+            }
+        };
+        expression.kind = ExpressionKind::Record {
+            type_path: Some(vec![owner, name]),
+            fields,
+        };
+        self.qualifiers
+            .push((key, ReferenceTarget::Global(written.variant)));
+    }
+
     /// The checked type of `key`.
     fn type_of(&self, key: NodeKey) -> Type {
         self.known
@@ -587,9 +714,32 @@ impl Walker<'_> {
                 self.expression(scrutinee);
                 for arm in arms {
                     self.pattern(&mut arm.pattern);
+                    if let Some(guard) = &mut arm.guard {
+                        self.expression(guard);
+                    }
                     self.block(&mut arm.block);
                 }
             }
+            ExpressionKind::Is { value, pattern } => {
+                self.expression(value);
+                self.pattern(pattern);
+            }
+            ExpressionKind::Variant { payload, .. } => match payload {
+                VariantArguments::None => {}
+                VariantArguments::Positional(values) => {
+                    for value in values {
+                        self.expression(value);
+                    }
+                }
+                VariantArguments::Record(fields) => {
+                    for field in fields {
+                        match field {
+                            RecordInitializer::Field { value, .. }
+                            | RecordInitializer::Update(value) => self.expression(value),
+                        }
+                    }
+                }
+            },
             ExpressionKind::Lambda {
                 parameters, body, ..
             } => {

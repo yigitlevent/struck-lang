@@ -200,12 +200,6 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         cause: "A tuple pattern needs at least two elements, as a tuple does.",
     },
     DiagnosticCode {
-        code: "P0018",
-        summary: "Call written as a pattern",
-        rule: "syntax.call_pattern",
-        cause: "`Variant(...)` is not a pattern. Bind the payload with `Variant name` or destructure it with `Variant { field }`.",
-    },
-    DiagnosticCode {
         code: "P0019",
         summary: "Duplicate spread in a record",
         rule: "syntax.duplicate_spread",
@@ -926,6 +920,30 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         cause: "A stage written with an unqualified name finds the function of that name in the piped value's namespace (06 §15.08 \"Pipeline-directed names\"), and that function doesn't take a value of its type first, as `Vec.withCapacity` doesn't. Call it qualified.",
     },
     DiagnosticCode {
+        code: "T0087",
+        summary: "The patterns of an or-pattern bind different names",
+        rule: "match.or_pattern_bindings",
+        cause: "Each pattern of `A | B =>` must bind the same names, each with the same type and the same `mut`, so the arm's block sees one set of bindings whichever pattern matched (06 §15.05 \"Or-patterns\"). Bind the name in every pattern, or in none.",
+    },
+    DiagnosticCode {
+        code: "T0092",
+        summary: "A `.Variant` with no union expected",
+        rule: "variant.no_expected_union",
+        cause: "`.Name` takes its union from the type expected where it stands: an annotation, a parameter, a field, a return type or the other side of `==` (01 §05.03 \"Cheap variants\"). Where no union is expected, name it: `Union.Name`.",
+    },
+    DiagnosticCode {
+        code: "T0093",
+        summary: "A variant's fields given by position",
+        rule: "variant.positional_fields",
+        cause: "`Some(n)` gives a variant's field by position, which is clear only for a variant with exactly one field (01 §05.03 \"Cheap variants\"). Give the fields of any other variant by name: `.Overflow { at: at }`.",
+    },
+    DiagnosticCode {
+        code: "T0094",
+        summary: "The expected union has no such variant",
+        rule: "variant.unknown_variant",
+        cause: "`.Name` names a variant of the union expected where it stands (01 §05.03 \"Cheap variants\"), and that union has no variant of that name. The message lists its variants.",
+    },
+    DiagnosticCode {
         code: "O0001",
         summary: "Use of moved value",
         rule: "ownership.use_after_move",
@@ -1052,6 +1070,12 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         cause: "A lazy step's function has its effects where the step is written, though it runs where the sequence is consumed (03 §09.04.04). `Sequence<T>` doesn't name its steps, so a consumer elsewhere couldn't see them. A sequence whose steps' functions have effects other than `panic` may be passed only to `Sequence` steps and consumers: consume it where it is made, or `collect` it first.",
     },
     DiagnosticCode {
+        code: "O0024",
+        summary: "A match guard moves a binding",
+        rule: "match.guard_moves",
+        cause: "A guard runs before its arm is chosen, and a later arm may still match the same value, so a guard only reads the arm's bindings (06 §15.05 \"Guards\"). Move the binding in the arm's block, or `copy` it in the guard.",
+    },
+    DiagnosticCode {
         code: "U0001",
         summary: "Unsafe context required",
         rule: "safety.unsafe_required",
@@ -1176,6 +1200,12 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         summary: "A `when` section writes the signature its trait gives",
         rule: "resolution.repeated_trait_signature",
         cause: "A `when Trait` section's `.srd` signatures come from the trait (01 §05.04), so one written with the trait's parameters, modes and types adds nothing. The proven repair removes it. A signature that differs from the trait's is T0042's error.",
+    },
+    DiagnosticCode {
+        code: "W0008",
+        summary: "An `if`/`else if` chain tests one value with `is` three times or more",
+        rule: "match.is_chain",
+        cause: "A chain of `is` tests on one value is a `match` written longhand, without the exhaustiveness check a `match` gives (01 §05.03 \"`is` expressions\"). Write it as a `match` on the value.",
     },
     DiagnosticCode {
         code: "project.invalid_source_path",

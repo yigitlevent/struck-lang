@@ -218,6 +218,7 @@ impl<'a> FnLowerer<'_, 'a> {
             piped: None,
             plans: HashMap::new(),
             chains: Vec::new(),
+            bind_log: None,
         };
         let loc = f.loc(span);
         f.new_block();

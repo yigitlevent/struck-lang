@@ -2003,6 +2003,8 @@ impl<'a> Interpreter<'a> {
             }
             ExpressionKind::Match { scrutinee, arms } => self.match_expression(scrutinee, arms),
             ExpressionKind::Placeholder => fault("`$` outside a call"),
+            ExpressionKind::Is { value, pattern } => self.is_expression(value, pattern),
+            ExpressionKind::Variant { .. } => fault("a cheap variant the checker didn't write out"),
             ExpressionKind::Turbofish { value, .. } => self.expression(value),
         }
     }
@@ -2675,7 +2677,20 @@ impl<'a> Interpreter<'a> {
         // out, at the end of the statement.
         let place = self.place_or_temporary(scrutinee)?;
         let value = peek(&place)?;
-        let Some(arm) = arms.iter().find(|arm| self.matches(&arm.pattern, &value)) else {
+        let mut chosen = None;
+        for arm in arms {
+            if !self.matches(&arm.pattern, &value) {
+                continue;
+            }
+            if let Some(guard) = &arm.guard {
+                if !self.guard_holds(&arm.pattern, guard, &place)? {
+                    continue;
+                }
+            }
+            chosen = Some(arm);
+            break;
+        }
+        let Some(arm) = chosen else {
             return fault(format!("no arm matches `{value}`"));
         };
         // The inspected copy must not outlive the arm's bindings: a closure
@@ -2685,6 +2700,44 @@ impl<'a> Interpreter<'a> {
             this.bind(&arm.pattern, &place, Take::Value)?;
             this.block(&arm.block)
         })
+    }
+
+    /// Whether an arm's guard holds (06 §15.05 "Guards"). The guard only
+    /// reads, so it sees copies of the bindings, which are forgotten after
+    /// it: nothing moves out of the scrutinee before the arm is chosen.
+    fn guard_holds(
+        &mut self,
+        pattern: &'a Pattern,
+        guard: &'a Expression,
+        place: &Place<'a>,
+    ) -> Eval<'a, bool> {
+        self.frame().scopes.push(Vec::new());
+        let result = match self.bind(pattern, place, Take::Copied) {
+            Ok(()) => self.expression(guard),
+            Err(flow) => Err(flow),
+        };
+        self.frame().scopes.pop();
+        match result? {
+            Value::Bool(holds) => Ok(holds),
+            other => fault(format!("a guard gave `{other}`")),
+        }
+    }
+
+    /// `value is pattern` (01 §05.03 "`is` expressions"): its bindings are
+    /// views, declared where the condition stands.
+    fn is_expression(
+        &mut self,
+        value: &'a Expression,
+        pattern: &'a Pattern,
+    ) -> Eval<'a, Value<'a>> {
+        let place = self.place_or_temporary(value)?;
+        let inspected = peek(&place)?;
+        if !self.matches(pattern, &inspected) {
+            return Ok(Value::Bool(false));
+        }
+        drop(inspected);
+        self.bind(pattern, &place, Take::Value)?;
+        Ok(Value::Bool(true))
     }
 
     fn matches(&self, pattern: &Pattern, value: &Value<'a>) -> bool {
@@ -2755,6 +2808,9 @@ impl<'a> Interpreter<'a> {
             (PatternKind::Move(inner) | PatternKind::Copy(inner), value) => {
                 self.matches(inner, value)
             }
+            (PatternKind::Or(alternatives), value) => alternatives
+                .iter()
+                .any(|alternative| self.matches(alternative, value)),
             (PatternKind::Tuple(patterns), Value::Tuple(elements)) => {
                 patterns.len() == elements.len()
                     && patterns
@@ -2785,14 +2841,28 @@ impl<'a> Interpreter<'a> {
                     self.declare(*node, value);
                 }
                 VariantPayload::Record(fields) => self.bind_fields(fields, &place, take)?,
+                VariantPayload::Positional(_) => {
+                    return fault("a positional payload the checker didn't write out");
+                }
             },
+            PatternKind::Or(alternatives) => {
+                let value = peek(&place)?;
+                let chosen = alternatives
+                    .iter()
+                    .find(|alternative| self.matches(alternative, &value));
+                drop(value);
+                if let Some(alternative) = chosen {
+                    self.bind(alternative, &place, take)?;
+                }
+            }
             PatternKind::Record(fields) => self.bind_fields(fields, &place, take)?,
             PatternKind::Binding { .. } => {
                 let value = self.read(&place, self.key(pattern.id), take)?;
                 self.declare(pattern.id, value);
             }
             PatternKind::Reference { .. } => self.declare(pattern.id, Value::Ref(place)),
-            PatternKind::Move(inner) => self.bind(inner, &place, Take::Value)?,
+            // A guard's copies stay copies.
+            PatternKind::Move(inner) => self.bind(inner, &place, take)?,
             PatternKind::Copy(inner) => self.bind(inner, &place, Take::Copied)?,
             PatternKind::Literal(_) | PatternKind::Ignore => {}
             PatternKind::Tuple(elements) => {

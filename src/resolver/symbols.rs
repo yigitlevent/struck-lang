@@ -698,7 +698,7 @@ impl<'a> ModuleResolver<'a> {
                     ..
                 } => {
                     self.resolve_expression(condition);
-                    self.resolve_block(then_block);
+                    self.resolve_then_block(condition, then_block);
                     if let Some(else_block) = else_block {
                         self.resolve_block(else_block);
                     }
@@ -776,6 +776,39 @@ impl<'a> ModuleResolver<'a> {
                 self.resolve_expression(left);
                 self.resolve_stage(right);
             }
+            // What an `is` on the left binds is in scope on the right (01
+            // §05.03 "`is` expressions").
+            ExpressionKind::Binary {
+                operator: crate::ast::BinaryOperator::And,
+                left,
+                right,
+            } => {
+                self.resolve_expression(left);
+                self.push_scope();
+                self.declare_condition_bindings(left);
+                self.resolve_expression(right);
+                self.pop_scope(right.span);
+            }
+            ExpressionKind::Is { value, pattern } => {
+                self.resolve_expression(value);
+                self.resolve_pattern(pattern);
+            }
+            ExpressionKind::Variant { payload, .. } => match payload {
+                crate::ast::VariantArguments::None => {}
+                crate::ast::VariantArguments::Positional(arguments) => {
+                    for argument in arguments {
+                        self.resolve_expression(argument);
+                    }
+                }
+                crate::ast::VariantArguments::Record(fields) => {
+                    for field in fields {
+                        match field {
+                            RecordInitializer::Field { value, .. }
+                            | RecordInitializer::Update(value) => self.resolve_expression(value),
+                        }
+                    }
+                }
+            },
             ExpressionKind::Tuple(elements) => {
                 for element in elements {
                     self.resolve_expression(element);
@@ -832,7 +865,7 @@ impl<'a> ModuleResolver<'a> {
                 else_block,
             } => {
                 self.resolve_expression(condition);
-                self.resolve_block(then_block);
+                self.resolve_then_block(condition, then_block);
                 self.resolve_block(else_block);
             }
             ExpressionKind::Match { scrutinee, arms } => {
@@ -851,6 +884,9 @@ impl<'a> ModuleResolver<'a> {
                             self.module.source.range(span),
                             node,
                         );
+                    }
+                    if let Some(guard) = &arm.guard {
+                        self.resolve_expression(guard);
                     }
                     self.resolve_block(&arm.block);
                     self.pop_scope(arm.block.span);
@@ -905,8 +941,19 @@ impl<'a> ModuleResolver<'a> {
                         target: ReferenceTarget::GlobalVariant(ty.clone(), variant.clone()),
                     });
                 }
-                if let VariantPayload::Record(fields) = payload {
-                    self.resolve_field_patterns(fields);
+                match payload {
+                    VariantPayload::Record(fields) => self.resolve_field_patterns(fields),
+                    VariantPayload::Positional(elements) => {
+                        for element in elements {
+                            self.resolve_pattern(element);
+                        }
+                    }
+                    VariantPayload::None | VariantPayload::Binding(..) => {}
+                }
+            }
+            PatternKind::Or(alternatives) => {
+                for alternative in alternatives {
+                    self.resolve_pattern(alternative);
                 }
             }
             PatternKind::Record(fields) => self.resolve_field_patterns(fields),
@@ -1326,6 +1373,30 @@ impl<'a> ModuleResolver<'a> {
         false
     }
 
+    /// A then-block, with the names the condition's `is` tests bind when
+    /// it holds (01 §05.03 "`is` expressions").
+    fn resolve_then_block(&mut self, condition: &Expression, then_block: &crate::ast::Block) {
+        self.push_scope();
+        self.declare_condition_bindings(condition);
+        self.resolve_block(then_block);
+        self.pop_scope(then_block.span);
+    }
+
+    /// Declares what `condition` binds when it holds: an `is` test's names,
+    /// through `&&`, and never under `!` or `||`.
+    fn declare_condition_bindings(&mut self, condition: &Expression) {
+        let mut bindings = Vec::new();
+        condition_bindings(condition, &mut bindings);
+        for (name, span, node) in bindings {
+            self.insert_local(
+                name,
+                LocalKind::MatchBinding,
+                self.module.source.range(span),
+                node,
+            );
+        }
+    }
+
     /// R0011: `this` is valid only as a method's first parameter (06 §15.06).
     fn misplaced_this(&mut self, span: Span) {
         self.error(
@@ -1450,7 +1521,26 @@ fn collect_pattern_bindings(pattern: &Pattern, bindings: &mut Vec<(String, Span,
                 bindings.push((name.clone(), *span, *node))
             }
             VariantPayload::Record(fields) => collect_field_bindings(fields, bindings),
+            VariantPayload::Positional(elements) => {
+                for element in elements {
+                    collect_pattern_bindings(element, bindings);
+                }
+            }
         },
+        // The alternatives bind the same names on the same nodes; the type
+        // checker reports one that differs.
+        PatternKind::Or(alternatives) => {
+            let mut seen = std::collections::HashSet::new();
+            for alternative in alternatives {
+                let mut each = Vec::new();
+                collect_pattern_bindings(alternative, &mut each);
+                for binding in each {
+                    if seen.insert(binding.2) {
+                        bindings.push(binding);
+                    }
+                }
+            }
+        }
         PatternKind::Record(fields) => collect_field_bindings(fields, bindings),
         PatternKind::Binding { name } | PatternKind::Reference { name, .. } => {
             bindings.push((name.clone(), pattern.span, pattern.id))
@@ -1519,6 +1609,26 @@ fn escaping_lambdas(value: &Expression, escaping: &mut BTreeSet<NodeId>) {
                     escaping_lambdas(argument, escaping);
                 }
             }
+        }
+        _ => {}
+    }
+}
+
+/// The names `condition` binds when it holds (01 §05.03 "`is`
+/// expressions"): an `is` test's, and those of both sides of `&&`.
+pub(crate) fn condition_bindings(
+    condition: &Expression,
+    bindings: &mut Vec<(String, Span, NodeId)>,
+) {
+    match &condition.kind {
+        ExpressionKind::Is { pattern, .. } => collect_pattern_bindings(pattern, bindings),
+        ExpressionKind::Binary {
+            operator: crate::ast::BinaryOperator::And,
+            left,
+            right,
+        } => {
+            condition_bindings(left, bindings);
+            condition_bindings(right, bindings);
         }
         _ => {}
     }

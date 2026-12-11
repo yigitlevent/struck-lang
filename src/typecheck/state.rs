@@ -127,6 +127,9 @@ pub(super) struct InferenceState {
     /// binding of a part that isn't `Copy` views it (02 §06.01.06 "`for`
     /// bindings and patterns").
     pub(super) matched_through: bool,
+    /// The `if`s already counted in a chain of `is` tests (W0008), by
+    /// where they start.
+    pub(super) is_chain_members: std::collections::BTreeSet<(usize, u32)>,
     /// Each `let` that views its place (02 §06.01.03 "A `let` from a
     /// place"): the binding's range and the place's text, for the error
     /// when a use takes it.
@@ -213,6 +216,12 @@ pub(super) struct Output {
     pub(super) by_value_parameters: Vec<(NodeKey, Type)>,
     /// What `elaborate` changes in the tree (02 §06.01.06).
     pub(super) elaborations: BTreeMap<NodeKey, Elaboration>,
+    /// `TypeCheckOutput::written_variants`.
+    pub(super) written_variants: BTreeMap<NodeKey, super::WrittenVariant>,
+    /// `TypeCheckOutput::positional_patterns`.
+    pub(super) positional_patterns: BTreeMap<NodeKey, String>,
+    /// `TypeCheckOutput::pattern_references`.
+    pub(super) pattern_references: BTreeMap<NodeKey, crate::resolver::ResolvedReference>,
     /// Each `let` from a place its function owns, with the local the place
     /// is rooted at: `elaborate` makes it a view when no use takes it.
     /// `TypeCheckOutput::parameter_modes`.
