@@ -1247,13 +1247,19 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         code: "W0007",
         summary: "A `when` section writes the signature its trait gives",
         rule: "resolution.repeated_trait_signature",
-        cause: "A `when Trait` section's `.srd` signatures come from the trait (01 §05.04), so one written with the trait's parameters, modes and types adds nothing. The proven repair removes it. A signature that differs from the trait's is T0042's error.",
+        cause: "A `when Trait` section's `.srd` signatures come from the trait (01 §05.04.06), so one T0042 accepts adds nothing, in whatever words it writes `Self`, the trait's arguments and the section's associated types. The proven repair removes it, and writes a section left with no member as `when Trait;`. A signature that differs from the trait's is T0042's error.",
     },
     DiagnosticCode {
         code: "W0008",
         summary: "An `if`/`else if` chain tests one value with `is` three times or more",
         rule: "match.is_chain",
         cause: "A chain of `is` tests on one value is a `match` written longhand, without the exhaustiveness check a `match` gives (01 §05.03 \"`is` expressions\"). Write it as a `match` on the value.",
+    },
+    DiagnosticCode {
+        code: "W0009",
+        summary: "A `when` section's body writes the types its trait gives",
+        rule: "resolution.repeated_trait_types",
+        cause: "A body in a `.sr` `when Trait` section takes its parameters' types and modes and its result type from the trait (01 §05.04.06), so one it writes that T0042 accepts adds nothing. The proven repair removes it. A method of the type's own keeps its types.",
     },
     DiagnosticCode {
         code: "project.invalid_source_path",

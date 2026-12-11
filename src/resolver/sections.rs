@@ -3,9 +3,9 @@
 //! signatures come from the trait, and the `.srd` and `.sr` must list the
 //! same sections.
 
-use super::schema::{anchored, parameter_type, same_type, Copies};
+use super::schema::{anchored, Copies};
 use super::*;
-use crate::diagnostic::{Repair, RepairCertainty, Severity, TextEdit};
+use crate::diagnostic::{Repair, RepairCertainty, TextEdit};
 use crate::project::{ModuleKind, PRELUDE_MODULE};
 
 /// A section: its module, the trait as written and the target as written.
@@ -17,8 +17,8 @@ pub(super) type SectionKey = (Vec<String>, String, String);
 /// defaults). A derived signature spans the section's trait. A method the
 /// trait requires and neither file writes is T0040, as for any impl.
 ///
-/// Reports a written signature equal to the trait's (W0007, removed by its
-/// repair) and a `.sr` section the `.srd` doesn't declare (R0027).
+/// Reports a `.sr` section the `.srd` doesn't declare (R0027); a written
+/// signature that repeats the trait's is W0007, decided where T0042 is.
 /// Returns those sections, whose bodies R0014 then skips. A `.srd` section
 /// alone is a marker trait or one whose defaults the type keeps.
 pub(super) fn derive_section_signatures(
@@ -80,7 +80,6 @@ pub(super) fn derive_section_signatures(
         }
         let code = codes.get(&module.module_path);
         let imports = imports_of(module);
-        let source = module.source.clone();
         let mut copies = Copies {
             next: module.ast.node_count,
             from: Vec::new(),
@@ -112,14 +111,13 @@ pub(super) fn derive_section_signatures(
             let anchor = trait_ref.span;
             for method in &declared.methods {
                 let from_trait = substituted_function(method, &arguments);
-                if let Some(signature) = section
+                // A written signature is checked against the trait's
+                // where T0042 is.
+                if section
                     .methods
                     .iter()
-                    .find(|signature| signature.name == method.name)
+                    .any(|signature| signature.name == method.name)
                 {
-                    if same_signature(signature, &from_trait) {
-                        diagnostics.push(repeated_signature(&source, signature, &trait_ref));
-                    }
                     continue;
                 }
                 if !bodies.contains(&method.name) {
@@ -324,45 +322,6 @@ fn missing_section(
     diagnostic
 }
 
-/// W0007 at a signature that repeats the one the trait gives, with a repair
-/// that removes it.
-fn repeated_signature(
-    source: &SourceFile,
-    signature: &Function,
-    trait_ref: &TypeExpression,
-) -> Diagnostic {
-    // The signature with its attributes: `@effects(…)` goes with it.
-    let start = signature
-        .effects
-        .as_ref()
-        .map_or(signature.span.start, |effects| effects.span.start)
-        .min(signature.attribute_start)
-        .min(signature.span.start);
-    let range = source.range(Span {
-        start,
-        end: signature.span.end,
-    });
-    let mut diagnostic = Diagnostic::error(
-        "W0007",
-        format!(
-            "`{}` is the signature `{}` gives; leave it out",
-            signature.name,
-            trait_ref.written()
-        ),
-        range.clone(),
-    );
-    diagnostic.severity = Severity::Warning;
-    diagnostic.repairs.push(Repair {
-        label: "remove the signature".to_owned(),
-        certainty: RepairCertainty::Proven,
-        edits: vec![TextEdit {
-            range,
-            replacement: String::new(),
-        }],
-    });
-    diagnostic
-}
-
 /// The trait a section names: by its path, or by its name in the section's
 /// module, then among the module's imports, then in any schema module of
 /// the package, where traits are global (06 §15.12), then in the prelude.
@@ -455,26 +414,6 @@ fn substitute(ty: &mut TypeExpression, arguments: &BTreeMap<&str, TypeExpression
             .for_each(|parameter| substitute(parameter, arguments));
         substitute(&mut callable.result, arguments);
     }
-}
-
-/// Whether a written signature says what the trait's does: the same
-/// parameters (names, modes and types), result and no type parameters.
-fn same_signature(written: &Function, from_trait: &Function) -> bool {
-    written.parameters.len() == from_trait.parameters.len()
-        && written.type_parameters.is_empty()
-        && from_trait.type_parameters.is_empty()
-        && written.where_clause.is_empty()
-        && from_trait.where_clause.is_empty()
-        && written
-            .parameters
-            .iter()
-            .zip(&from_trait.parameters)
-            .all(|(written, from_trait)| {
-                written.name == from_trait.name
-                    && written.mode == from_trait.mode
-                    && same_type(&parameter_type(written), &parameter_type(from_trait))
-            })
-        && same_type(&written.result, &from_trait.result)
 }
 
 /// The signature a section derives: every node renumbered in the schema's

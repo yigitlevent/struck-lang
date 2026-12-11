@@ -109,7 +109,15 @@ fn accepts_an_impl_taking_by_value_a_copy_type_the_trait_reads() {
     .iter()
     .map(|diagnostic| diagnostic.code.clone())
     .collect::<Vec<_>>();
-    assert!(codes.is_empty(), "a read of `f32` is its copy {codes:?}");
+    let mut codes = codes;
+    codes.sort_unstable();
+    // The signature and the body's types say what the trait's do, so they
+    // are W0007 and W0009, and no T0042 (01 §05.04.06).
+    assert_eq!(
+        codes,
+        ["W0007", "W0009", "W0009"],
+        "a read of `f32` is its copy"
+    );
 }
 
 #[test]

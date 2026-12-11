@@ -4,7 +4,7 @@ use super::*;
 const TABLE_TYPES: &str = "type Vec2 = { x: f32; y: f32; }\
      impl Vec2 = { when Copy; }\
      impl Vec2 = { let size(this): f32; }\
-     impl Vec2 = { when AddAssign { let addAssign(mut this, other: Self): unit; } }\
+     impl Vec2 = { when AddAssign; }\
      type Pair = { a: Vec<i32>; b: i32; }\
      @handles table Player { id: u32; position: Vec2; velocity: Vec2; health: f32; }\
      table Particle { @flatten position: Vec2; mass: f32; }\

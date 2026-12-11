@@ -282,7 +282,7 @@ fn accepts_impls_of_one_generic_trait_picked_by_argument_type() {
         &format!(
             "{TRAITS}\
              impl Meters = {{ when From<f32> {{ }} }}\
-             impl Meters = {{ when From<bool> {{ let from(value: bool): Self; }} }}"
+             impl Meters = {{ when From<bool> {{ }} }}"
         ),
         "impl Meters = { when From<f32> { let from(value) { return { value: value }; } } }\
          impl Meters = { when From<bool> { let from(value) { if (value) { return { value: 1.0 }; } return { value: 0.0 }; } } }\
@@ -565,8 +565,8 @@ fn accepts_an_inherited_method_of_a_generic_trait() {
             let grow(this, move by: T): f32;\
             let grow_twice(this, move by: T): f32 { return this.grow(move by) * 2.0; }\
          }\
-         impl Meters = { when Grow<f32> { let grow(this, by: f32): f32; } }\
-         impl Meters = { when Grow<bool> { let grow(this, by: bool): f32; } }",
+         impl Meters = { when Grow<f32> { } }\
+         impl Meters = { when Grow<bool> { } }",
         "impl Meters = { when Grow<f32> { let grow(this, by) { return this.value + by; } } }\
          impl Meters = { when Grow<bool> { let grow(this, by) { return this.value; } } }\
          let main(): f32 { let m: Meters = { value: 1.0; }; return m.grow_twice(1.5) + m.grow_twice(true); }",

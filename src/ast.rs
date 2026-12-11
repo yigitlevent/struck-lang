@@ -382,6 +382,12 @@ pub struct SignatureSite {
     /// The signature comes from a `when` section's trait (01 §05.04.06):
     /// the `.srd` doesn't write it.
     pub derived: bool,
+    /// The signature with its attributes, in `path`.
+    pub span: Span,
+    /// For a signature a `when` section writes as its one member, with no
+    /// associated type beside it: the section's span and its trait as
+    /// written, so removing the signature leaves `when Trait;`.
+    pub alone_in: Option<(Span, String)>,
 }
 
 /// `@effects(io, unsafe)` on a function, method signature or extern item.

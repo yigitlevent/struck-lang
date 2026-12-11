@@ -430,7 +430,7 @@ fn rejects_a_call_no_impl_or_several_impls_accept() {
         &format!(
             "{TRAITS}\
              impl Meters = {{ when From<i32> {{ }} }}\
-             impl Meters = {{ when From<i64> {{ let from(value: i64): Self; }} }}"
+             impl Meters = {{ when From<i64>; }}"
         ),
         "impl Meters = { when From<i32> { let from(value) { return { value: 1.0 }; } } }\
          impl Meters = { when From<i64> { let from(value) { return { value: 2.0 }; } } }\
@@ -454,7 +454,7 @@ fn rejects_an_associated_type_binding_that_misses_its_bound() {
         "type Circle = { radius: f32; }\
          trait Holder = { type Item: Copy; let get(this): Self.Item; }\
          trait Scaled<T: Ord> = { let scale(this): T; }\
-         impl Circle = { when Holder { type Item = Circle; let get(this): Circle; } }\
+         impl Circle = { when Holder { type Item = Circle; } }\
          impl Circle = { when Scaled<bool>; }",
         "impl Circle = { when Holder { let get(this) { return { radius: this.radius }; } } }\
          impl Circle = { when Scaled<bool> { let scale(this) { return true; } } }",
@@ -473,7 +473,7 @@ fn rejects_two_impls_of_one_trait_for_one_type() {
              impl Circle = {{ when Shape2d {{ }} }}\
              impl Circle = {{ when Shape2d {{ }} }}\
              impl Meters = {{ when From<f32> {{ }} }}\
-             impl Meters = {{ when From<bool> {{ let from(value: bool): Self; }} }}\
+             impl Meters = {{ when From<bool>; }}\
              impl Counter = {{ when Pair<i32> {{ }} }}\
              impl Counter = {{ when Pair<i32, i32> {{ }} }}"
         ),
@@ -498,8 +498,8 @@ fn accepts_a_project_trait_implemented_for_a_builtin_type() {
     let diagnostics = check_source(
         "trait Double = { let double(this): Self; }\
          trait Zero = { let zero(): Self; }\
-         impl i32 = { when Double { let double(this): i32; } }\
-         impl f32 = { when Zero { let zero(): f32; } }",
+         impl i32 = { when Double; }\
+         impl f32 = { when Zero; }",
         "impl i32 = { when Double { let double(this) { return this + this; } } }\
          impl f32 = { when Zero { let zero() { return 0.0; } } }\
          let twice<T: Double>(move value: T): T { return value.double(); }\
@@ -660,14 +660,14 @@ const OPERATORS: &str = "type Vec2 = { x: f32; y: f32; }\
      type Grid = { cell: i32; }\
      @dyn trait Area = { let area(this): f32; }\
      type Plain = { value: i32; shape: Box<dyn Area>; }\
-     impl Vec2 = { when Add { type Output = Vec2; let add(move this: Self, move other: Self): Vec2; } }\
-     impl Vec2 = { when Mul<f32> { type Output = Vec2; let mul(move this: Self, other: f32): Vec2; } }\
-     impl Vec2 = { when Neg { type Output = Vec2; let neg(move this: Self): Vec2; } }\
+     impl Vec2 = { when Add { type Output = Vec2; } }\
+     impl Vec2 = { when Mul<f32> { type Output = Vec2; } }\
+     impl Vec2 = { when Neg { type Output = Vec2; } }\
      impl Vec2 = { when AddAssign; }\
      impl Version = { when Eq; }\
      impl Version = { when Ord; }\
-     impl Grid = { when Index<i32> { type Output = i32; let index(this, at: i32): View<i32>; } }\
-     impl Grid = { when IndexMut<i32> { type Output = i32; let indexMut(mut this, at: i32): ViewMut<i32>; } }";
+     impl Grid = { when Index<i32> { type Output = i32; } }\
+     impl Grid = { when IndexMut<i32> { type Output = i32; } }";
 
 const OPERATOR_BODIES: &str = "impl Vec2 = { when Add { let add(this, other) { return Vec2 { x: this.x + other.x; y: this.y + other.y; }; } } }\
      impl Vec2 = { when Mul<f32> { let mul(this, other) { return Vec2 { x: this.x * other; y: this.y * other; }; } } }\
@@ -757,7 +757,7 @@ fn rejects_operators_a_type_parameter_is_not_bounded_for() {
 fn rejects_writing_through_an_index_without_index_mut() {
     let diagnostics = check_source(
         "type Grid = { cell: i32; }\
-         impl Grid = { when Index<i32> { type Output = i32; let index(this, at: i32): View<i32>; } }",
+         impl Grid = { when Index<i32> { type Output = i32; } }",
         "impl Grid = { when Index<i32> { let index(this, at) { return this.cell; } } }\
          let write(move g: Grid) { let mut h = g; h[0] = 1; }",
     );
@@ -1189,8 +1189,8 @@ const TWO_GROW_TYPES: &str = "type Meters = { value: i32; }\
         let grow(this, move by: T): i32;\
         let grow_twice(this, move by: T): i32 { return this.grow(move by) * 2; }\
      }\
-     impl Meters = { when Grow<i32> { let grow(this, by: i32): i32; } }\
-     impl Meters = { when Grow<bool> { let grow(this, by: bool): i32; } }";
+     impl Meters = { when Grow<i32>; }\
+     impl Meters = { when Grow<bool>; }";
 const TWO_GROW_SOURCE: &str =
     "impl Meters = { when Grow<i32> { let grow(this, by) { return this.value + by; } } }\
      impl Meters = { when Grow<bool> { let grow(this, by) { return this.value; } } }\

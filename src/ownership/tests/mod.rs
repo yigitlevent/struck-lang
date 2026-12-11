@@ -33,11 +33,11 @@ const PICK_SOURCE: &str = "let read(p: P): i32 { return p.x; }\
 const OPERATOR_TYPES_TYPES: &str = "type Vec2 = { x: f32; y: f32; }\
      type Version = { major: i32; }\
      type Rows = { first: Vec2; }\
-     impl Vec2 = { when Add { type Output = Vec2; let add(move this: Self, move other: Self): Vec2; } }\
-     impl Vec2 = { when Neg { type Output = Vec2; let neg(move this: Self): Vec2; } }\
+     impl Vec2 = { when Add { type Output = Vec2; } }\
+     impl Vec2 = { when Neg { type Output = Vec2; } }\
      impl Version = { when Eq; }\
      impl Version = { when Ord; }\
-     impl Rows = { when Index<i32> { type Output = Vec2; let index(this, at: i32): View<Vec2>; } }";
+     impl Rows = { when Index<i32> { type Output = Vec2; } }";
 
 const OPERATOR_TYPES: &str = "impl Vec2 = { when Add { let add(this, other) { return Vec2 { x: this.x + other.x; y: this.y + other.y; }; } } }\
      impl Vec2 = { when Neg { let neg(this) { return Vec2 { x: -this.x; y: -this.y; }; } } }\

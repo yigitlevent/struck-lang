@@ -19,6 +19,29 @@ fn accepts_a_section_whose_signatures_come_from_the_trait() {
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
+// A body under a section's derived signature names its own parameters
+// and writes its own types; T0042 compares the types with the trait's
+// (01 §05.04.06).
+#[test]
+fn accepts_a_section_body_that_renames_and_writes_what_the_trait_gives() {
+    let diagnostics = project_diagnostics(&[
+        (
+            "types/main.srd",
+            "trait Scale = { let scale(this, move by: Self): Self; } impl i64 = { when Scale; }",
+        ),
+        (
+            "src/main.sr",
+            "impl i64 = { when Scale { let scale(this, factor: i64): i64 { return this * factor; } } }",
+        ),
+    ]);
+    // The written types are W0009; nothing is R0015.
+    assert_eq!(
+        codes_of(&diagnostics),
+        ["W0009", "W0009"],
+        "{diagnostics:?}"
+    );
+}
+
 // A trait declared in another module's `.srd` is global within the
 // package (06 §15.12), so a section takes its signatures from it.
 #[test]
@@ -88,11 +111,44 @@ fn rejects_a_signature_the_trait_gives_with_a_repair_that_removes_it() {
         ),
     ]);
     assert_eq!(codes_of(&diagnostics), ["W0007"], "{diagnostics:?}");
+    assert_eq!(
+        diagnostics[0].primary.start_byte as usize,
+        schema.rfind("let size").unwrap()
+    );
+    // The section's one member: the repair leaves `when Size;`.
     let edit = &diagnostics[0].repairs[0].edits[0];
-    assert_eq!(edit.replacement, "");
+    assert_eq!(edit.replacement, "when Size;");
     assert_eq!(
         edit.range.start_byte as usize,
-        schema.rfind("let size").unwrap()
+        schema.rfind("when Size").unwrap()
+    );
+}
+
+// A signature that says what the trait's does in other words: a read of a
+// `Copy` type the trait moves, the type's name for `Self` (01 §05.04.06).
+#[test]
+fn rejects_a_signature_the_trait_gives_in_other_words() {
+    let schema = "type Point = { x: i64; } \
+                  trait Pair = { let first(this, move other: Self): i64; let second(this, other: Self): i64; } \
+                  impl Point = { when Copy; when Pair { \
+                  let first(this, other: Self): i64; @effects() let second(this, other: Point): i64; } }";
+    let diagnostics = project_diagnostics(&[
+        ("types/main.srd", schema),
+        (
+            "src/main.sr",
+            "impl Point = { when Pair { \
+             let first(this, other) { return this.x; } \
+             let second(this, other) { return other.x; } } }",
+        ),
+    ]);
+    let restated: Vec<_> = diagnostics.iter().filter(|d| d.code == "W0007").collect();
+    assert_eq!(restated.len(), 2, "{diagnostics:?}");
+    // Two members: each repair removes its signature, attributes and all.
+    let second = restated[1].repairs[0].edits[0].clone();
+    assert_eq!(second.replacement, "");
+    assert_eq!(
+        second.range.start_byte as usize,
+        schema.find("@effects()").unwrap()
     );
 }
 

@@ -1068,13 +1068,17 @@ fn accepts_traits_self_and_associated_types() {
         resolved.references
     );
     // In an impl, `Self.Item` is the impl's own binding: two of them, in the
-    // schema's signature and in the body.
-    assert_eq!(
-        resolved.associated_types.len(),
-        2,
-        "{:?}",
-        resolved.associated_types
-    );
+    // schema's signature and in the body. The prelude's are left out.
+    let own = resolved
+        .associated_types
+        .keys()
+        .filter(|key| {
+            !resolved.modules[key.module.0 as usize]
+                .source_path
+                .starts_with("<core>")
+        })
+        .count();
+    assert_eq!(own, 2, "{:?}", resolved.associated_types);
 }
 
 #[test]
@@ -1141,8 +1145,8 @@ fn accepts_two_impls_of_a_generic_trait_for_one_type() {
              trait Into<T> = {{ type Unit; let into(this): T; }}\
              impl Circle = {{ when From<i32> {{ }} }}\
              impl Circle = {{ when From<f32> {{ }} }}\
-             impl Circle = {{ when Into<i32> {{ type Unit = i32; let into(this): Self.Unit; }} }}\
-             impl Circle = {{ when Into<f32> {{ type Unit = f32; let into(this): Self.Unit; }} }}"
+             impl Circle = {{ when Into<i32> {{ type Unit = i32; }} }}\
+             impl Circle = {{ when Into<f32> {{ type Unit = f32; }} }}"
         ),
         "impl Circle = { when From<i32> { let from(value) { return { radius: 1.0 }; } } }\
          impl Circle = { when From<f32> { let from(value) { return { radius: value }; } } }\
@@ -1154,8 +1158,16 @@ fn accepts_two_impls_of_a_generic_trait_for_one_type() {
         "{:?}",
         resolved.diagnostics
     );
-    // Each impl's `Self.Unit` is its own binding.
-    let bindings: BTreeSet<_> = resolved.associated_types.values().collect();
+    // Each impl's `Self.Unit` is its own binding. The prelude's are left out.
+    let bindings: BTreeSet<_> = resolved
+        .associated_types
+        .values()
+        .filter(|binding| {
+            !resolved.modules[binding.module.0 as usize]
+                .source_path
+                .starts_with("<core>")
+        })
+        .collect();
     assert_eq!(bindings.len(), 2, "{:?}", resolved.associated_types);
 }
 

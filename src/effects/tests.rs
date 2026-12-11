@@ -106,7 +106,7 @@ fn rejects_destructor_helpers_whose_closures_allocate() {
 fn rejects_a_destructor_whose_operator_calls_a_blocking_impl() {
     let types = "type Bin = { value: i32; } type Num = { n: i32; }\
          impl Bin = { let drop(mut this): unit; }\
-         impl Num = { when Add { type Output = Num; let add(move this: Self, move other: Self): Num; } }";
+         impl Num = { when Add { type Output = Num; } }";
     let spin = format!("{SLEEP} let rec spin(value: i32): i32 {{ unsafe {{ sleep(value); }} return spin(value); }}");
     // `Add.add` states no effects, so the blocking impl is also O0018; the
     // operator in `drop` still counts as a call of it.
@@ -1049,7 +1049,7 @@ fn accepts_dropping_a_dyn_with_its_stated_drop_effects() {
 fn accepts_a_consuming_generic_operator_with_its_values_drop_effects() {
     let types = format!(
         "{FILE_TYPES} type Wrap<T> = {{ value: T; }}\
-         impl<T> Wrap<T> = {{ when Add {{ type Output = Wrap<T>; let add(move this: Self, move other: Self): Wrap<T>; }} }}"
+         impl<T> Wrap<T> = {{ when Add {{ type Output = Wrap<T>; }} }}"
     );
     let source = format!(
         "{LOG}\
@@ -1481,9 +1481,9 @@ fn accepts_calling_a_generic_that_drops_an_associated_type_with_its_destructor_e
         "{FILE_TYPES}\
          trait Source = {{ type Item; let take(mut this): Self.Item; }}\
          type Files = {{ n: i32; }}\
-         impl Files = {{ when Source {{ type Item = File; let take(mut this): File; }} }}\
+         impl Files = {{ when Source {{ type Item = File; }} }}\
          type Numbers = {{ n: i32; }}\
-         impl Numbers = {{ when Source {{ type Item = i32; let take(mut this): i32; }} }}"
+         impl Numbers = {{ when Source {{ type Item = i32; }} }}"
     );
     let source = |main: &str| {
         with_file(&format!(
@@ -1524,10 +1524,10 @@ fn rejects_instantiating_a_generic_that_makes_a_dyn_of_an_associated_type_withou
     let types = format!(
         "{} trait Source = {{ type Item: Echo; let take(mut this): Self.Item; }}\
          type Files = {{ n: i32; }}\
-         impl Files = {{ when Source {{ type Item = File; let take(mut this): File; }} }}\
+         impl Files = {{ when Source {{ type Item = File; }} }}\
          type Numbers = {{ n: i32; }}\
          impl Numbers = {{ when Echo {{ }} }}\
-         impl Numbers = {{ when Source {{ type Item = Numbers; let take(mut this): Numbers; }} }}",
+         impl Numbers = {{ when Source {{ type Item = Numbers; }} }}",
         show_types()
     );
     let source = |main: &str| {

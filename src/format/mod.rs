@@ -62,17 +62,21 @@ pub fn format(source: &SourceFile) -> Result<String, FormatError> {
 ///   `extern` items and every `.srd` signature keep theirs, and so does a
 ///   placeholder body, whose stated set is the only one (04 §11.02);
 /// - a `@derive` naming only traits a type has from its parts (W0005,
-///   01 §05.04.07).
+///   01 §05.04.07);
+/// - in a `.srd` file, each method signature a `when` section writes, with
+///   its attributes: the trait gives it (W0007, 01 §05.04.06). A section
+///   left with nothing between its braces becomes `when Trait;`;
+/// - in a `.sr` file, the types and modes a `when` section's body writes
+///   for its parameters, and its result type: the trait gives them (W0009,
+///   01 §05.04.06). A `move mut` parameter is kept as written.
 ///
 /// The space after each removed attribute goes with it, as the W0006 and
 /// W0005 repairs remove it.
 fn without_redundant_attributes(source: &SourceFile, module: &Module) -> Option<String> {
     let in_source = source.path().ends_with(".sr");
     let text = source.text();
-    let mut spans: Vec<(usize, usize)> = Vec::new();
-    let mut remove = |span: crate::source::Span| {
-        let start = span.start as usize;
-        let mut end = span.end as usize;
+    let mut spans: Vec<(usize, usize, String)> = Vec::new();
+    let through_space = |mut end: usize| {
         while text
             .as_bytes()
             .get(end)
@@ -80,7 +84,14 @@ fn without_redundant_attributes(source: &SourceFile, module: &Module) -> Option<
         {
             end += 1;
         }
-        spans.push((start, end));
+        end
+    };
+    let removal = |span: crate::source::Span| {
+        (
+            span.start as usize,
+            through_space(span.end as usize),
+            String::new(),
+        )
     };
     for declaration in &module.declarations {
         match &declaration.kind {
@@ -91,13 +102,81 @@ fn without_redundant_attributes(source: &SourceFile, module: &Module) -> Option<
                     continue;
                 };
                 if function.body.is_some() && !crate::project::is_placeholder_body(function) {
-                    remove(effects.span);
+                    spans.push(removal(effects.span));
                 }
             }
             DeclarationKind::Type(_) => {
                 for attribute in &declaration.attributes {
                     if crate::project::known::is_redundant_derive(attribute) {
-                        remove(attribute.span);
+                        spans.push(removal(attribute.span));
+                    }
+                }
+            }
+            DeclarationKind::Impl(section) if !in_source && section.section => {
+                let Some(trait_ref) = &section.trait_ref else {
+                    continue;
+                };
+                if section.methods.is_empty() {
+                    continue;
+                }
+                let signatures: Vec<(usize, usize)> = section
+                    .methods
+                    .iter()
+                    .map(|signature| {
+                        let start = signature
+                            .effects
+                            .as_ref()
+                            .map_or(signature.span.start, |effects| effects.span.start)
+                            .min(signature.attribute_start)
+                            .min(signature.span.start);
+                        (start as usize, through_space(signature.span.end as usize))
+                    })
+                    .collect();
+                // What is left between the braces once they go.
+                let open = text[section.span.start as usize..section.span.end as usize]
+                    .find('{')
+                    .map(|at| section.span.start as usize + at + 1);
+                let close = (section.span.end as usize).saturating_sub(1);
+                let empty = open.is_some_and(|open| {
+                    let mut at = open;
+                    let mut left = String::new();
+                    for (start, end) in &signatures {
+                        left.push_str(&text[at..*start]);
+                        at = *end;
+                    }
+                    left.push_str(&text[at.min(close)..close]);
+                    section.associated_types.is_empty() && left.trim().is_empty()
+                });
+                if empty {
+                    spans.push((
+                        section.span.start as usize,
+                        section.span.end as usize,
+                        format!("when {};", trait_ref.written()),
+                    ));
+                } else {
+                    for (start, end) in signatures {
+                        spans.push((start, end, String::new()));
+                    }
+                }
+            }
+            DeclarationKind::Impl(section) if in_source && section.section => {
+                for method in section
+                    .methods
+                    .iter()
+                    .filter(|method| method.body.is_some())
+                {
+                    for parameter in &method.parameters {
+                        let (start, end) =
+                            (parameter.span.start as usize, parameter.span.end as usize);
+                        if !parameter.mutable && text[start..end].trim() != parameter.name {
+                            spans.push((start, end, parameter.name.clone()));
+                        }
+                    }
+                    if let Some(result) = &method.result {
+                        let end = result.span.end as usize;
+                        if let Some(close) = text[..result.span.start as usize].rfind(')') {
+                            spans.push((close + 1, end, String::new()));
+                        }
                     }
                 }
             }
@@ -110,8 +189,9 @@ fn without_redundant_attributes(source: &SourceFile, module: &Module) -> Option<
     spans.sort_unstable();
     let mut out = String::with_capacity(text.len());
     let mut at = 0;
-    for (start, end) in spans {
+    for (start, end, replacement) in spans {
         out.push_str(&text[at..start]);
+        out.push_str(&replacement);
         at = end;
     }
     out.push_str(&text[at..]);

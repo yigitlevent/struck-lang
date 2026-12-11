@@ -133,6 +133,8 @@ struct Signature {
     range: SourceRange,
     /// Derived from a `when` section's trait (01 §05.04.06), not written.
     derived: bool,
+    /// The section it is the one written member of (`SignatureSite`).
+    alone_in: Option<(Span, String)>,
 }
 
 /// Matches each `.sr` method body with its `.srd` signature.
@@ -183,6 +185,25 @@ pub(super) fn match_method_signatures(
             {
                 continue;
             }
+            let written = implementation
+                .methods
+                .iter()
+                .filter(|method| {
+                    implementation
+                        .trait_ref
+                        .as_ref()
+                        .is_none_or(|trait_ref| trait_ref.span != method.span)
+                })
+                .count();
+            let alone_in = implementation
+                .trait_ref
+                .as_ref()
+                .filter(|_| {
+                    implementation.section
+                        && written == 1
+                        && implementation.associated_types.is_empty()
+                })
+                .map(|trait_ref| (implementation.span, trait_ref.written()));
             for method in &implementation.methods {
                 let key = (
                     module.module_path.clone(),
@@ -214,6 +235,7 @@ pub(super) fn match_method_signatures(
                                     .trait_ref
                                     .as_ref()
                                     .is_some_and(|trait_ref| trait_ref.span == method.span),
+                            alone_in: alone_in.clone(),
                         },
                     );
                 }
@@ -339,7 +361,8 @@ pub(super) fn match_method_signatures(
 }
 
 /// Reports a body whose parameter count, parameter names, or written types
-/// disagree with its signature. Types the body leaves out are not compared.
+/// disagree with its signature. Types the body leaves out are not compared,
+/// and against a signature a section derives only the count is.
 fn compare_with_signature(
     source: &SourceFile,
     body: &Function,
@@ -364,6 +387,11 @@ fn compare_with_signature(
             names.len(),
             expected_names.len()
         )
+    } else if signature.derived {
+        // Under a signature the section derives, the body's names and
+        // written types are its own; T0042 compares the types with the
+        // trait's (01 §05.04.06).
+        return None;
     } else if let Some((name, expected_name)) = names
         .iter()
         .zip(&expected_names)
@@ -444,6 +472,16 @@ fn fill_from_signature(body: &mut Function, site: &Signature, node_count: &mut u
             .collect(),
         copied_types: Vec::new(),
         derived: site.derived,
+        span: Span {
+            start: signature
+                .effects
+                .as_ref()
+                .map_or(signature.span.start, |effects| effects.span.start)
+                .min(signature.attribute_start)
+                .min(signature.span.start),
+            end: signature.span.end,
+        },
+        alone_in: site.alone_in.clone(),
     });
     for (parameter, expected) in body.parameters.iter_mut().zip(&signature.parameters) {
         if parameter.ty.is_none() {

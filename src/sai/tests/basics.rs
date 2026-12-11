@@ -230,6 +230,35 @@ fn accepts_fixing_a_redundant_effects_on_disk() {
     assert_ne!(changed["snapshot"], json!(snapshot), "{changed}");
 }
 
+// A section's signature and its body's types both restate the trait
+// (01 §05.04.06): `code.fix` removes them, in the `.srd` and the `.sr`.
+#[test]
+fn accepts_fixing_a_section_that_restates_its_trait() {
+    let project = TempProject::with_files(
+        "sai",
+        "type Point = { x: i64; }\
+         trait Join = { let join(this, other: Self): i64; }\
+         impl Point = { when Copy; when Join { let join(this, other: Point): i64; } }",
+        "impl Point = { when Join { let join(this, other: Point): i64 { return this.x + other.x; } } }\
+         let main(): i64 { let p = Point { x: 1 }; return p.join(p); }",
+    );
+    let sai = sai(&project);
+    let fixed = call(&sai, "code.fix", json!({}));
+    let mut codes = fixed["fixed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|diagnostic| diagnostic["code"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    codes.sort_unstable();
+    assert_eq!(codes, ["W0007", "W0009", "W0009"], "{fixed}");
+    assert_eq!(fixed["diagnostics"], json!([]), "{fixed}");
+    let schema = fs::read_to_string(project.path().join("types/main.srd")).unwrap();
+    assert!(schema.contains("when Join;"), "{schema}");
+    let source = fs::read_to_string(project.path().join("src/main.sr")).unwrap();
+    assert!(source.contains("let join(this, other) {"), "{source}");
+}
+
 #[test]
 fn accepts_code_fix_leaves_a_diagnostic_without_a_proven_repair() {
     let source = "let f(): i32 { return true; }";
