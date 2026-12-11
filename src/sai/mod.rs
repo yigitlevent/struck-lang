@@ -395,6 +395,10 @@ pub struct TypeInspectResult {
     /// primitive and a trait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_safety: Option<crate::semantic::ThreadSafetyInfo>,
+    /// A record's or union's derived traits, and the part that blocks a
+    /// missing one (1.24.0; 01 §05.04.07).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub derived_traits: Vec<crate::semantic::DerivedTraitInfo>,
     pub meta: ResultMeta,
 }
 

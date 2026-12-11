@@ -10,6 +10,7 @@ mod basics;
 mod borrow;
 mod closure;
 mod collections;
+mod derived;
 mod ffi;
 mod generic;
 mod literals;
@@ -62,7 +63,8 @@ const BOX_TYPE: &str = "type Bin = { v: i32; }";
 // Generics.
 const GENERIC_TYPES: &str = "type Pair<T, U = i32> = { first: T; second: U; }\
      type Maybe<T> = | Some { value: T } | Nothing;\
-     type Plain = { value: i32; }";
+     @dyn trait Area = { let area(this): f32; }\
+     type Plain = { value: i32; shape: Box<dyn Area>; }";
 
 /// The instantiations of the generic named `name`, as displayed argument
 /// lists.

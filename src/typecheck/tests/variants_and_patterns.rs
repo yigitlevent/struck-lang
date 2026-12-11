@@ -103,7 +103,14 @@ fn accepts_two_is_tests_in_a_chain_without_the_lint() {
 }
 
 #[test]
-fn rejects_equality_on_a_union_whose_variants_hold_values() {
+fn accepts_equality_on_a_union_whose_variants_hold_values() {
     let codes = check_codes(SHAPES, "let f(s: Shape): bool { return s == .Dot; }");
+    assert!(codes.is_empty(), "derived `Eq` (01 §05.04.07): {codes:?}");
+}
+
+// `Label` holds a `String`, which has no `Ord`, so `Shape` has none.
+#[test]
+fn rejects_ordering_a_union_with_a_part_without_ord() {
+    let codes = check_codes(SHAPES, "let f(s: Shape, t: Shape): bool { return s < t; }");
     assert!(codes == ["T0051"], "{codes:?}");
 }

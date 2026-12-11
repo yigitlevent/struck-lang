@@ -100,11 +100,17 @@ impl<'a> TypeChecker<'a> {
             "Eq" if self.builtin_eq(ty) => Some((Vec::new(), Vec::new())),
             "Clone"
                 if !takes_operator_traits(ty)
+                    && !matches!(ty, Type::Tuple(_))
                     && is_copy_type(ty, &self.declarations.copy_types) =>
             {
                 Some((Vec::new(), Vec::new()))
             }
-            _ => None,
+            // A record, a union or a tuple has these from its parts
+            // (01 §05.04.07).
+            name => match self.derived(ty, name) {
+                derived::Derived::Has => Some((Vec::new(), Vec::new())),
+                _ => None,
+            },
         }
     }
 
@@ -251,9 +257,7 @@ impl<'a> TypeChecker<'a> {
                 display_type(&self.resolve_type(argument)),
                 display_type(&self.resolve_type(argument)),
             ),
-            _ => format!(
-                "`{shown}` has no `{trait_name}` impl, so `{symbol}` is not defined for it; add `when {trait_name}` to `{shown}`'s block"
-            ),
+            _ => self.missing_trait_message(operand, trait_name, symbol),
         };
         self.error("T0051", message, range);
     }
@@ -307,11 +311,35 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Why `symbol` is not defined for `ty`: the part that blocks a derived
+    /// trait (01 §05.04.07), or the impl to write.
+    pub(crate) fn missing_trait_message(
+        &self,
+        ty: &Type,
+        trait_name: &str,
+        symbol: &str,
+    ) -> String {
+        let mut base = self.resolve_type(ty);
+        while let Type::Reference { target, .. } = base {
+            base = self.resolve_type(&target);
+        }
+        let shown = display_type(&base);
+        match self.derived_blocker(&base, trait_name) {
+            Some(blocker) => format!(
+                "`{shown}` has no `{trait_name}`, so `{symbol}` is not defined for it: {blocker}"
+            ),
+            None => format!(
+                "`{shown}` has no `{trait_name}` impl, so `{symbol}` is not defined for it; add `when {trait_name}` to `{shown}`'s block"
+            ),
+        }
+    }
+
     /// `a == b`: the operands' common type must have `Eq`.
     pub(crate) fn require_eq(&mut self, ty: &Type, range: SourceRange) {
         let ty = self.resolve_type(ty);
         if matches!(ty, Type::Variable(_) | Type::Error)
-            || (!takes_operator_traits(&ty) && !matches!(ty, Type::Reference { .. }))
+            || (!takes_operator_traits(&ty)
+                && !matches!(ty, Type::Reference { .. } | Type::Tuple(_)))
         {
             return;
         }

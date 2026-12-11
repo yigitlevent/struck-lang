@@ -18,6 +18,7 @@ mod atomics;
 mod basics;
 mod closure;
 mod collections;
+mod derived;
 mod destructor;
 mod ffi_tables;
 mod generic;

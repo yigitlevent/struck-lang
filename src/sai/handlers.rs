@@ -271,11 +271,15 @@ pub(crate) fn type_inspect(
             json!({ "type": params.r#type }),
         )));
     };
+    let mut info = info.clone();
+    if !session.at_least("1.24.0") {
+        info.derived_traits.clear();
+    }
     output_options(
         "type.inspect",
         original_params,
         &session.query(params.output_budget, params.continuation, Some(&snapshot)),
-        serde_json::to_value(info).map_err(internal_error)?,
+        serde_json::to_value(&info).map_err(internal_error)?,
     )
 }
 

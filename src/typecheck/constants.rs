@@ -9,9 +9,13 @@ impl<'a> TypeChecker<'a> {
     /// or a type parameter bounded by it (T0036 without it, T0051 for a
     /// type without the impl).
     pub(crate) fn require_ordered(&mut self, ty: &Type, module: &ResolvedModule, span: Span) {
-        let resolved = self.resolve_type(ty);
-        if !operators::takes_operator_traits(&resolved) {
-            return self.require_numeric(ty, module, span, "ordered comparison");
+        let mut resolved = self.resolve_type(ty);
+        // A borrowed operand compares as its value (01 §05.04.02).
+        while let Type::Reference { target, .. } = resolved {
+            resolved = self.resolve_type(&target);
+        }
+        if !operators::takes_operator_traits(&resolved) && !matches!(resolved, Type::Tuple(_)) {
+            return self.require_numeric(&resolved, module, span, "ordered comparison");
         }
         if self.has_operator(&resolved, "Ord") {
             return;
@@ -25,14 +29,10 @@ impl<'a> TypeChecker<'a> {
                 ),
                 range,
             ),
-            other => self.error(
-                "T0051",
-                format!(
-                    "`{0}` has no `Ord` impl, so `<` is not defined for it; add `when Ord` to `{0}`'s block",
-                    display_type(&other)
-                ),
-                range,
-            ),
+            other => {
+                let message = self.missing_trait_message(&other, "Ord", "<");
+                self.error("T0051", message, range)
+            }
         }
     }
 

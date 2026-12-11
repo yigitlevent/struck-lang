@@ -307,6 +307,19 @@ impl<'a> Analysis<'_, 'a> {
                             *panics |= self.function_effects(key).contains(Effect::Panic);
                         }
                     }
+                    // A derived method panics where a part's method does
+                    // (01 §05.04.07).
+                    if let (false, Type::Named(key, _)) = (found, ty) {
+                        let key = SymbolKey {
+                            kind: SymbolKind::Type,
+                            ..key.clone()
+                        };
+                        let member = key.member(name, SymbolKind::Method);
+                        if let Some(derived) = self.derived_effects(&member, &mut Vec::new()) {
+                            found = true;
+                            *panics |= derived.contains(Effect::Panic);
+                        }
+                    }
                     // A named type's method with no body of its own comes
                     // from an impl it can't name, such as a blanket impl:
                     // it may panic. A scalar's is builtin and never does.

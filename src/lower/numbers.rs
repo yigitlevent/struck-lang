@@ -154,6 +154,7 @@ impl<'a> FnLowerer<'_, 'a> {
                 plans: std::collections::HashMap::new(),
                 chains: Vec::new(),
                 bind_log: None,
+                derived: None,
             };
             let at = body.loc(call.span);
             body.new_block();
@@ -259,7 +260,7 @@ impl<'a> FnLowerer<'_, 'a> {
     }
 
     /// A local set to `yes` when `condition` holds and to `no` otherwise.
-    fn pick(
+    pub(super) fn pick(
         &mut self,
         ty: IrType,
         condition: Operand,

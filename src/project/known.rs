@@ -827,6 +827,30 @@ pub const THREAD_FACTS: &[ThreadFact] = &[
     },
 ];
 
+/// The prelude types that have `Clone`, `Eq`, `Ord` and `Show` from their
+/// parts, as a project's types do (01 §05.04.07). The other prelude types'
+/// fields are the compiler's representation, so they have only the impls
+/// the prelude writes or builds in.
+pub const DERIVING_PRELUDE_TYPES: &[&str] = &["Option", "Result", "Ordering"];
+
+/// The names a `@derive(…)` written from habit may give that a type has
+/// with nothing written (01 §05.04.07): such an attribute is W0005, and
+/// `struck format` removes it.
+pub const DERIVED_ATTRIBUTE_NAMES: &[&str] = &["clone", "eq", "ord", "show"];
+
+/// Whether `attribute` is a `@derive` naming only traits a type has from
+/// its parts (W0005).
+pub fn is_redundant_derive(attribute: &crate::ast::Attribute) -> bool {
+    attribute.name == "derive"
+        && attribute.arguments.iter().all(|argument| {
+            matches!(
+                argument,
+                crate::ast::AttributeArgument::Identifier(name)
+                    if DERIVED_ATTRIBUTE_NAMES.contains(&name.as_str())
+            )
+        })
+}
+
 /// The prelude types only the standard library may name (R0023): its own
 /// way to reach memory (04 §11.01).
 pub const PRIVATE_TYPES: &[&str] = &[

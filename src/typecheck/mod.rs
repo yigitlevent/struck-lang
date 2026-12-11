@@ -18,6 +18,7 @@ mod constants;
 mod constraints;
 mod copy;
 mod defaults;
+pub(crate) mod derived;
 mod fn_bounds;
 mod funcs;
 pub(crate) mod generic_impls;
@@ -448,6 +449,9 @@ pub struct TypeCheckOutput {
     /// Each declared type's `Send` and `Sync` (03 §10.01), its type
     /// parameters with only their declared bounds.
     pub thread_safety: BTreeMap<SymbolKey, threads::ThreadSafety>,
+    /// Each record's and union's derived traits (01 §05.04.07): those no
+    /// impl writes.
+    pub derived_traits: BTreeMap<SymbolKey, Vec<derived::DerivedTrait>>,
     /// Each lambda's `Send` and `Sync`, from its final captures.
     pub closure_thread_safety: BTreeMap<NodeKey, threads::ThreadSafety>,
     /// Each method an impl inherits from its trait's default,
@@ -590,6 +594,7 @@ impl<'a> TypeChecker<'a> {
         self.convert_bounds();
         self.check_dyn_traits();
         self.check_trait_impls();
+        self.collect_derived_parts();
         self.check_global_bindings();
         self.check_global_cycles();
         self.check_functions();
@@ -608,6 +613,7 @@ impl<'a> TypeChecker<'a> {
         self.check_capabilities();
         let thread_safety = self.thread_safety_of_types();
         let closure_thread_safety = self.thread_safety_of_closures();
+        let derived_traits = self.derived_traits_of_types();
 
         self.output.expressions = std::mem::take(&mut self.output.expressions)
             .into_iter()
@@ -718,6 +724,7 @@ impl<'a> TypeChecker<'a> {
             parameter_modes: self.output.parameter_modes,
             dynamic_traits,
             thread_safety,
+            derived_traits,
             closure_thread_safety,
             inherited,
             diagnostics: self.output.diagnostics,

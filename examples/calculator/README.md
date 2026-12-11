@@ -26,7 +26,7 @@ examples/calculator/
     ├── parser.sr       Vec<Token> → Statement (recursive descent, boxed tree)
     ├── eval.sr         Statement → N, generic over `N: Arith + Ord + Copy`
     ├── arith.sr        checked i64 arithmetic
-    ├── fraction.sr     exact rationals: operators, Eq, Ord
+    ├── fraction.sr     exact rationals: operators, Ord (Eq derived)
     ├── format.sr       errors and results → text
     └── list.sr         `pushed`, a by-value Vec.push
 ```
@@ -37,7 +37,7 @@ examples/calculator/
 | --- | --- |
 | `Expr` with `Box<Expr>` children | Recursive unions, `Box`, `ref` patterns, `&**inner` |
 | One tree, two number types | A user trait (`Arith`) with an `i64` impl, generic functions with bounds |
-| `Fraction` | Private fields, inherent `impl`, `Eq`, `Ord`, operator traits with `Output = Option<Fraction>` |
+| `Fraction` | Private fields, inherent `impl`, a derived `Eq`, a written `Ord`, operator traits with `Output = Option<Fraction>` |
 | Variables and `ans` | Generic records (`Session<N>`), closures in `Slice.find` and `Vec.retain` |
 | `max`, `min`, `abs` | `Ordering`, arity checks |
 | `Symbol` | A payload-free union compared through its numeric codes (`Symbol.toRepr`) |

@@ -169,6 +169,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             plans: HashMap::new(),
             chains: Vec::new(),
             bind_log: None,
+            derived: None,
         };
         let loc = body.loc(span);
         body.new_block();

@@ -205,7 +205,7 @@ pub(super) fn vec_value<'a>(items: Vec<Value<'a>>, buffer: Buffer) -> Value<'a> 
     }
 }
 
-fn prelude_type(name: &str) -> SymbolKey {
+pub(in crate::interp) fn prelude_type(name: &str) -> SymbolKey {
     SymbolKey {
         module: vec![crate::project::PRELUDE_MODULE.to_owned()],
         name: name.to_owned(),

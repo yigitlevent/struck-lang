@@ -9,9 +9,9 @@ use std::collections::BTreeMap;
 
 pub const SCHEMA_VERSION: &str = "1.11.0";
 pub const SUPPORTED_SCHEMA_VERSIONS: &[&str] = &[
-    "1.23.0", "1.22.0", "1.21.0", "1.20.0", "1.19.0", "1.18.0", "1.17.0", "1.16.0", "1.15.0",
-    "1.14.0", "1.13.0", "1.12.0", "1.11.0", "1.10.0", "1.9.0", "1.8.0", "1.7.0", "1.6.0", "1.5.0",
-    "1.4.0", "1.3.0", "1.2.0", "1.1.0", "1.0.0",
+    "1.24.0", "1.23.0", "1.22.0", "1.21.0", "1.20.0", "1.19.0", "1.18.0", "1.17.0", "1.16.0",
+    "1.15.0", "1.14.0", "1.13.0", "1.12.0", "1.11.0", "1.10.0", "1.9.0", "1.8.0", "1.7.0", "1.6.0",
+    "1.5.0", "1.4.0", "1.3.0", "1.2.0", "1.1.0", "1.0.0",
 ];
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -310,6 +310,25 @@ pub struct TypeInfo {
     /// absent for a primitive and a trait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_safety: Option<ThreadSafetyInfo>,
+    /// A record's or union's derived traits, those no impl writes, in the
+    /// order `Clone`, `Eq`, `Ord`, `Show` (SAI 1.24.0, 01 §05.04.07);
+    /// absent when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub derived_traits: Vec<DerivedTraitInfo>,
+}
+
+/// One trait a type has, or lacks, from its parts (01 §05.04.07).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DerivedTraitInfo {
+    pub r#trait: String,
+    /// Whether every part has it: for a generic type, where its arguments
+    /// do.
+    pub derived: bool,
+    /// The part that lacks it, when the type lacks it: "its field `owner`
+    /// (`String`) has none".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_by: Option<String>,
 }
 
 /// Whether values may move to (`send`) or be shared between (`sync`)
@@ -486,6 +505,7 @@ pub fn build_semantic_model(resolved: &ResolvedProject, analysis: Checked<'_>) -
             traits: Vec::new(),
             table: None,
             thread_safety: None,
+            derived_traits: Vec::new(),
         })
         .collect::<Vec<_>>();
     types.extend(
@@ -522,6 +542,17 @@ pub fn build_semantic_model(resolved: &ResolvedProject, analysis: Checked<'_>) -
                 kind: SymbolKind::Type,
             };
             info.thread_safety = checked.thread_safety.get(&key).map(ThreadSafetyInfo::from);
+            info.derived_traits = checked
+                .derived_traits
+                .get(&key)
+                .into_iter()
+                .flatten()
+                .map(|derived| DerivedTraitInfo {
+                    r#trait: derived.name.to_owned(),
+                    derived: derived.blocked_by.is_none(),
+                    blocked_by: derived.blocked_by.clone(),
+                })
+                .collect();
         }
     }
     // Each implementation, listed on its type in trait order; `Copy` only

@@ -37,9 +37,9 @@ pub fn format(source: &SourceFile) -> Result<String, FormatError> {
     if !errors.is_empty() {
         return Err(FormatError::Syntax(errors));
     }
-    // A redundant `@effects` goes first; the rest is laid out from the
-    // text without it, and checked against that text's tree.
-    let stripped = without_redundant_effects(source, &parsed.module);
+    // A redundant `@effects` or `@derive` goes first; the rest is laid out
+    // from the text without it, and checked against that text's tree.
+    let stripped = without_redundant_attributes(source, &parsed.module);
     let (source, parsed) = match &stripped {
         Some(text) => {
             let file = SourceFile::new(source.path(), text)
@@ -55,27 +55,24 @@ pub fn format(source: &SourceFile) -> Result<String, FormatError> {
     Ok(text)
 }
 
-/// The text of a `.sr` file without the `@effects` its functions with a
-/// body state (06 §15.15 rule 3): their effects are computed (03
-/// §09.03.01). A trait's methods, `extern` items and every `.srd`
-/// signature keep theirs, and so does a placeholder body, whose stated set
-/// is the only one (04 §11.02). The space after each removed attribute
-/// goes with it, as the W0006 repair removes it.
-fn without_redundant_effects(source: &SourceFile, module: &Module) -> Option<String> {
-    if !source.path().ends_with(".sr") {
-        return None;
-    }
-    let mut spans: Vec<(usize, usize)> = Vec::new();
+/// The text of a file without its redundant attributes, or `None` when
+/// it has none (06 §15.15 rule 3):
+/// - in a `.sr` file, the `@effects` its functions with a body state:
+///   their effects are computed (03 §09.03.01). A trait's methods,
+///   `extern` items and every `.srd` signature keep theirs, and so does a
+///   placeholder body, whose stated set is the only one (04 §11.02);
+/// - a `@derive` naming only traits a type has from its parts (W0005,
+///   01 §05.04.07).
+///
+/// The space after each removed attribute goes with it, as the W0006 and
+/// W0005 repairs remove it.
+fn without_redundant_attributes(source: &SourceFile, module: &Module) -> Option<String> {
+    let in_source = source.path().ends_with(".sr");
     let text = source.text();
-    let mut remove = |function: &crate::ast::Function| {
-        let Some(effects) = &function.effects else {
-            return;
-        };
-        if function.body.is_none() || crate::project::is_placeholder_body(function) {
-            return;
-        }
-        let start = effects.span.start as usize;
-        let mut end = effects.span.end as usize;
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut remove = |span: crate::source::Span| {
+        let start = span.start as usize;
+        let mut end = span.end as usize;
         while text
             .as_bytes()
             .get(end)
@@ -85,10 +82,26 @@ fn without_redundant_effects(source: &SourceFile, module: &Module) -> Option<Str
         }
         spans.push((start, end));
     };
-    // A method body states none: its effects are the `.srd` signature's.
     for declaration in &module.declarations {
-        if let DeclarationKind::Function(function) = &declaration.kind {
-            remove(function);
+        match &declaration.kind {
+            // A method body states none: its effects are the `.srd`
+            // signature's.
+            DeclarationKind::Function(function) if in_source => {
+                let Some(effects) = &function.effects else {
+                    continue;
+                };
+                if function.body.is_some() && !crate::project::is_placeholder_body(function) {
+                    remove(effects.span);
+                }
+            }
+            DeclarationKind::Type(_) => {
+                for attribute in &declaration.attributes {
+                    if crate::project::known::is_redundant_derive(attribute) {
+                        remove(attribute.span);
+                    }
+                }
+            }
+            _ => {}
         }
     }
     if spans.is_empty() {

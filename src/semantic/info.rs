@@ -539,6 +539,7 @@ pub(super) fn type_infos_for_module(
                     fields: Vec::new(),
                     variants: Vec::new(),
                     thread_safety: None,
+                    derived_traits: Vec::new(),
                     associated_types: trait_decl
                         .associated_types
                         .iter()
@@ -624,6 +625,7 @@ pub(super) fn type_infos_for_module(
                         .then(|| "soa-per-variant".to_owned()),
                 }),
                 thread_safety: None,
+                derived_traits: Vec::new(),
             })
         })
         .collect()

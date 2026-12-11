@@ -1299,6 +1299,25 @@ impl<'a> FnLowerer<'_, 'a> {
         let Some(receiver_ty) = receiver_ty else {
             return Err(self.error(receiver.span, "a receiver with no checked type"));
         };
+        // A record's, a union's or a tuple's derived method (01 §05.04.07).
+        if self.cx.derives(&receiver_ty, name) {
+            let symbol = self
+                .cx
+                .derived_symbol(&receiver_ty, name, self.module, call.span)?;
+            let Some((place, place_ty)) = self.place_or_temporary(receiver, loc)? else {
+                return Ok(None);
+            };
+            let (place, place_ty) = self.deref_all(place, place_ty);
+            let this = self.temp(
+                IrType::ptr(false, place_ty),
+                Rvalue::Ref {
+                    mutable: false,
+                    place,
+                },
+                loc,
+            );
+            return self.call_with(call, symbol, vec![this], arguments, loc);
+        }
         let (mut ty, mut receiver_arguments) = match &receiver_ty {
             Type::Named(key, arguments) => (super::Lowerer::union_of(key), arguments.clone()),
             other => match crate::typecheck::method_owner(other) {

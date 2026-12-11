@@ -24,6 +24,7 @@ mod compare;
 #[cfg(test)]
 pub(crate) mod crosscheck;
 mod data;
+mod derived;
 mod drops;
 mod dynamic;
 mod flatten;
@@ -169,6 +170,7 @@ pub fn lower_from(checked: &CheckedProject, entry: Option<&str>) -> Lowered<Prog
             let lowerer = match queued.body {
                 Body::Function(function) => FnLowerer::new(&mut cx, queued, function)?,
                 Body::Lambda(_) => FnLowerer::lambda(&mut cx, queued)?,
+                Body::Derived(_) => FnLowerer::derived(&mut cx, queued)?,
             };
             let mut lowered = lowerer.lower()?;
             lowered.instance = instance;
@@ -225,6 +227,8 @@ struct Queued<'a> {
 enum Body<'a> {
     Function(&'a Function),
     Lambda(closures::LambdaBody<'a>),
+    /// A derived method (01 §05.04.07).
+    Derived(derived::DerivedBody),
 }
 
 /// A nested function seen so far, under the instantiation of the bodies
@@ -1048,6 +1052,8 @@ struct FnLowerer<'l, 'a> {
     /// each binding's node, its local and the place a value binding copied
     /// (06 §15.05 "Guards").
     bind_log: Option<Vec<(NodeKey, u32, Option<Place>)>>,
+    /// The derived method being lowered, if this is one.
+    derived: Option<derived::DerivedBody>,
 }
 
 /// `None` when the code diverged: the current block ended in a return,
@@ -1085,6 +1091,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             plans: HashMap::new(),
             chains: Vec::new(),
             bind_log: None,
+            derived: None,
         };
         let key = this.key(function.id);
         let typed = &this.cx.checked.analysis.types;
@@ -1163,11 +1170,19 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
         global: String,
         flag: String,
     ) -> Self {
+        let mut this = Self::initializer_like(cx, symbol, module);
+        this.initializer = Some((binding, global, flag));
+        this
+    }
+
+    /// A lowerer of a body that is not a function's or a lambda's: it has
+    /// no parameters until its maker adds them.
+    fn initializer_like(cx: &'l mut Lowerer<'a>, symbol: String, module: ModuleId) -> Self {
         FnLowerer {
             cx,
             module,
             function: None,
-            initializer: Some((binding, global, flag)),
+            initializer: None,
             symbol,
             params: 0,
             locals: Vec::new(),
@@ -1183,6 +1198,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             plans: HashMap::new(),
             chains: Vec::new(),
             bind_log: None,
+            derived: None,
         }
     }
 
@@ -1243,6 +1259,10 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
         // A lambda called once has its entry block already.
         if self.blocks.is_empty() {
             self.new_block();
+        }
+        if let Some(body) = self.derived.clone() {
+            self.lower_derived(&body)?;
+            return self.finish(body.span);
         }
         let span = match (self.function, self.initializer.clone()) {
             (None, None) if self.lambda.is_some() => {

@@ -658,7 +658,8 @@ fn rejects_mutating_methods_on_receivers_that_cannot_be_written() {
 const OPERATORS: &str = "type Vec2 = { x: f32; y: f32; }\
      type Version = { major: i32; }\
      type Grid = { cell: i32; }\
-     type Plain = { value: i32; }\
+     @dyn trait Area = { let area(this): f32; }\
+     type Plain = { value: i32; shape: Box<dyn Area>; }\
      impl Vec2 = { when Add { type Output = Vec2; let add(move this: Self, move other: Self): Vec2; } }\
      impl Vec2 = { when Mul<f32> { type Output = Vec2; let mul(move this: Self, other: f32): Vec2; } }\
      impl Vec2 = { when Neg { type Output = Vec2; let neg(move this: Self): Vec2; } }\
@@ -1240,8 +1241,9 @@ fn rejects_two_reference_impls_that_overlap() {
 #[test]
 fn rejects_string_with_for_a_type_without_show() {
     let codes = check_codes(
-        "type Point = { x: i32; }",
-        "let main() { let p = Point { x: 1; }; let s = String.with(String.new(), p); }",
+        "@dyn trait Area = { let area(this): f32; }\
+         type Point = { x: i32; shape: Box<dyn Area>; }",
+        "let main(p: Point) { let s = String.with(String.new(), p); }",
     );
     assert_eq!(codes, ["T0037"], "{codes:?}");
 }

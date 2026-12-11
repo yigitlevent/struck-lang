@@ -64,6 +64,10 @@ pub struct SymbolAt {
     /// (01 §05.04.06): the hover shows it in place of the declaration.
     #[serde(skip)]
     pub derived_signature: Option<String>,
+    /// A type's derived traits (01 §05.04.07): the hover lists them and
+    /// the part that blocks a missing one.
+    #[serde(skip)]
+    pub derived_traits: Vec<crate::semantic::DerivedTraitInfo>,
     /// How a local holds its value (02 §06.01.04, 02 §06.01.06; 1.20.0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding: Option<LocalBinding>,
@@ -259,6 +263,7 @@ impl Finder<'_> {
                 effects: Vec::new(),
                 effects_computed: false,
                 derived_signature: None,
+                derived_traits: Vec::new(),
                 binding: None,
                 mode: None,
             }),
@@ -319,6 +324,7 @@ impl Finder<'_> {
                 effects: Vec::new(),
                 effects_computed: false,
                 derived_signature: None,
+                derived_traits: Vec::new(),
                 binding: None,
                 mode: None,
             },
@@ -379,6 +385,7 @@ impl Finder<'_> {
             effects: Vec::new(),
             effects_computed: false,
             derived_signature: None,
+            derived_traits: Vec::new(),
             binding: None,
             mode: None,
         })
@@ -478,6 +485,7 @@ impl Finder<'_> {
             effects: Vec::new(),
             effects_computed: false,
             derived_signature: None,
+            derived_traits: Vec::new(),
             binding: None,
             mode: None,
         })
@@ -536,6 +544,7 @@ impl Finder<'_> {
                 effects: Vec::new(),
                 effects_computed: false,
                 derived_signature: None,
+                derived_traits: Vec::new(),
                 binding: None,
                 mode: None,
             });
@@ -560,6 +569,7 @@ impl Finder<'_> {
                         effects: Vec::new(),
                         effects_computed: false,
                         derived_signature: None,
+                        derived_traits: Vec::new(),
                         binding: None,
                         mode: None,
                     })
@@ -609,6 +619,18 @@ impl Finder<'_> {
             .find(|info| info.symbol == symbol)
             .map(|info| (info.effects.names.clone(), info.effects_computed))
             .unwrap_or_default();
+        let derived_traits = self
+            .checked
+            .model
+            .types
+            .iter()
+            .find(|info| {
+                kind == SemanticSymbolKind::Type
+                    && info.r#type.module == symbol.module
+                    && info.r#type.name == symbol.name
+            })
+            .map(|info| info.derived_traits.clone())
+            .unwrap_or_default();
         SymbolAt {
             name: word.to_owned(),
             kind: match kind {
@@ -630,6 +652,7 @@ impl Finder<'_> {
             effects,
             effects_computed,
             derived_signature: self.derived_signature(key),
+            derived_traits,
             binding: None,
             mode: None,
         }

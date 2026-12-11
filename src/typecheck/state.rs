@@ -69,6 +69,11 @@ pub(super) struct Declarations {
     /// The function node of each generic, for its `where` predicates.
     pub(super) generic_nodes: BTreeMap<Generic, NodeKey>,
     pub(super) inherited: BTreeMap<(NodeKey, String), Vec<(NodeKey, Type)>>,
+    /// Each type's parts that a derived impl reaches (01 §05.04.07).
+    pub(super) derived_parts: BTreeMap<SymbolKey, Vec<derived::DerivedPart>>,
+    /// The types and traits being answered, each assumed to hold while its
+    /// parts are checked, so a recursive type qualifies.
+    pub(super) derived_assumed: std::cell::RefCell<Vec<(Type, String)>>,
 }
 
 /// The state of the check in progress: the locals and type variables of

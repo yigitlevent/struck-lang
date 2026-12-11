@@ -944,6 +944,12 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         cause: "`.Name` names a variant of the union expected where it stands (01 §05.03 \"Cheap variants\"), and that union has no variant of that name. The message lists its variants.",
     },
     DiagnosticCode {
+        code: "T0095",
+        summary: "`@derive` names `copy` or a name that isn't a derived trait",
+        rule: "type.derive_not_inferred",
+        cause: "`@derive` is not an attribute: `Clone`, `Eq`, `Ord` and `Show` come from a type's parts with nothing written, `Copy` is stated with `when Copy;` in the type's block, and no other trait is derived (01 §05.04.07).",
+    },
+    DiagnosticCode {
         code: "O0001",
         summary: "Use of moved value",
         rule: "ownership.use_after_move",
@@ -1194,6 +1200,12 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         summary: "Blocks nested deeply",
         rule: "lint.nesting_depth",
         cause: "A function's blocks nest more than 3 levels deep (06 §15.17). Each block of an `if`, an `else`, a loop, an `unsafe`, a `match` arm, a lambda or a nested function that holds a statement is one level. Move the inner part into a function, or return early; past 5 levels it is the error P0027.",
+    },
+    DiagnosticCode {
+        code: "W0005",
+        summary: "`@derive` names traits the type has with nothing written",
+        rule: "type.derive_inferred",
+        cause: "A record, a union or a tuple has `Clone`, `Eq`, `Ord` and `Show` when every part has them (01 §05.04.07), so `@derive(eq, show)` adds nothing. The proven repair removes the attribute; `struck format` removes it from a `.srd` file.",
     },
     DiagnosticCode {
         code: "W0006",

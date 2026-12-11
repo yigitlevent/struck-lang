@@ -12,6 +12,7 @@ use crate::source::Span;
 mod cell;
 pub(super) mod collections;
 mod convert;
+mod derived;
 mod fused;
 mod pointer;
 pub(super) mod sequence;
@@ -825,6 +826,11 @@ impl<'a> Interpreter<'a> {
             .iter()
             .find_map(|owner| self.index.methods.get(&(owner.clone(), name.to_owned())))
             .or_else(|| {
+                // A record, a union or a tuple without its own method has
+                // the derived one, not a blanket impl's (01 §05.04.07).
+                if derived::is_derived(value, name) {
+                    return None;
+                }
                 let blanket = self.index.blankets.get(name)?;
                 self.index.methods.get(&(blanket.clone(), name.to_owned()))
             })
@@ -1325,7 +1331,14 @@ impl<'a> Interpreter<'a> {
         // would keep a share of what `release` destroys.
         drop(value);
         let Some(method) = user else {
-            return unsupported(format!("method `{name}`"));
+            // A record's or a union's derived method (01 §05.04.07).
+            let this = Value::Ref(place);
+            let values = self.arguments(vec![this], first, arguments)?;
+            let values = values.into_iter().flatten().collect();
+            return match self.derived_call(name, values, range)? {
+                Some(result) => Ok(result),
+                None => unsupported(format!("method `{name}`")),
+            };
         };
         let mode = method
             .signature
@@ -1374,6 +1387,12 @@ impl<'a> Interpreter<'a> {
         values: Vec<Value<'a>>,
         range: SourceRange,
     ) -> Eval<'a, Value<'a>> {
+        // A tuple's derived method (01 §05.04.07).
+        if matches!(values.first(), Some(Value::Tuple(_))) {
+            if let Some(result) = self.derived_call(name, values.clone(), range)? {
+                return Ok(result);
+            }
+        }
         let values: Vec<Value<'a>> = values
             .into_iter()
             .map(|value| match value {
@@ -2601,14 +2620,16 @@ impl<'a> Interpreter<'a> {
         b: Value<'a>,
         range: SourceRange,
     ) -> Eval<'a, Option<std::cmp::Ordering>> {
+        let equality = matches!(operator, BinaryOperator::Equal | BinaryOperator::NotEqual);
         let ty = match &a {
             Value::Record { ty, .. } | Value::Variant { ty, .. } => ty.clone(),
+            Value::Tuple(_) => return self.derived_order(a, b, equality, &range),
             _ => return compare(&a, &b),
         };
-        let equality = matches!(operator, BinaryOperator::Equal | BinaryOperator::NotEqual);
         let name = if equality { "eq" } else { "cmp" };
         let Ok(method) = self.method(&ty, name) else {
-            return compare(&a, &b);
+            // The derived `eq` or `cmp` (01 §05.04.07).
+            return self.derived_order(a, b, equality, &range);
         };
         let arguments = vec![Value::Ref(Place {
             slot: slot(a),

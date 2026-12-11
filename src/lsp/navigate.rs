@@ -34,6 +34,26 @@ fn parameter_text(target: &SymbolAt) -> String {
     }
 }
 
+/// A type's derived traits (01 §05.04.07): "derived: `Clone`, `Eq`,
+/// `Show`; no `Ord`: its field `owner` (`String`) has none".
+fn derived_text(traits: &[crate::semantic::DerivedTraitInfo]) -> Option<String> {
+    let has: Vec<String> = traits
+        .iter()
+        .filter(|derived| derived.derived)
+        .map(|derived| format!("`{}`", derived.r#trait))
+        .collect();
+    let mut parts = Vec::new();
+    if !has.is_empty() {
+        parts.push(format!("derived: {}", has.join(", ")));
+    }
+    for derived in traits {
+        if let Some(blocked_by) = &derived.blocked_by {
+            parts.push(format!("no `{}`: {blocked_by}", derived.r#trait));
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("; "))
+}
+
 /// What hovering `target` shows: its declaration as code, then the
 /// comment above the declaration.
 pub fn hover(target: &SymbolAt, texts: &mut Texts, encoding: Encoding) -> Hover {
@@ -96,6 +116,10 @@ pub fn hover(target: &SymbolAt, texts: &mut Texts, encoding: Encoding) -> Hover 
     let mut value = format!("```struck\n{code}\n```");
     if target.binding == Some(LocalBinding::View) {
         value.push_str("\n\na view of its place: using it moves nothing");
+    }
+    if let Some(derived) = derived_text(&target.derived_traits) {
+        value.push_str("\n\n");
+        value.push_str(&derived);
     }
     // The comments right above each declaration: the `.srd` one, then the
     // `.sr` body's, each once.

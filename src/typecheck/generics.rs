@@ -674,10 +674,11 @@ impl<'a> TypeChecker<'a> {
                         self.error(
                             "T0037",
                             format!(
-                                "`{}` does not satisfy the bound `{name}: {}` of `{}`",
+                                "`{}` does not satisfy the bound `{name}: {}` of `{}`{}",
                                 display_type(argument),
                                 self.bound_text(&bound),
-                                pending.name
+                                pending.name,
+                                self.derived_bound_note(argument, &bound.trait_key)
                             ),
                             pending.range.clone(),
                         );
@@ -687,7 +688,7 @@ impl<'a> TypeChecker<'a> {
             // `where Pair<T>: Show`.
             for (ty, bound) in self.predicates_of(&pending.generic) {
                 let actual = self.resolve_type(&substitute(&ty, &map));
-                let (holds, text) = match &bound {
+                let (holds, text, note) = match &bound {
                     super::bounds::PredicateBound::Trait(bound) => {
                         let bound = super::bounds::substitute_bound(bound, &map);
                         (
@@ -698,17 +699,20 @@ impl<'a> TypeChecker<'a> {
                                     &bound,
                                 ),
                             self.bound_text(&bound),
+                            self.derived_bound_note(&actual, &bound.trait_key),
                         )
                     }
-                    super::bounds::PredicateBound::Builtin(name) => {
-                        (self.satisfies_builtin_bound(&actual, name), name.clone())
-                    }
+                    super::bounds::PredicateBound::Builtin(name) => (
+                        self.satisfies_builtin_bound(&actual, name),
+                        name.clone(),
+                        String::new(),
+                    ),
                 };
                 if !holds {
                     self.error(
                         "T0037",
                         format!(
-                            "`{}` does not satisfy the bound `{}: {text}` of `{}`",
+                            "`{}` does not satisfy the bound `{}: {text}` of `{}`{note}",
                             display_type(&actual),
                             display_type(&ty),
                             pending.name

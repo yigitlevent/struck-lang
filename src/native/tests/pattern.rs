@@ -122,8 +122,9 @@ fn accepts_equality_and_ordering_of_records_and_unions_natively() {
               + bit(o != none, 512) + bit(sp == sq, 1024)
               + bit((1, 2.0) == (1, 2.0), 2048) + bit((1, 2.0) != (1, 3.0), 4096);
         }",
-        // `o == o` is false: its NaN field is unordered.
-        "6895",
+        // `Option<P>`'s derived `eq` compares through `P`'s own, which
+        // reads `x` alone: `o == o` and `sp == sq` (01 §05.04.07).
+        "8175",
     );
 }
 

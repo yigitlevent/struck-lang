@@ -19,7 +19,7 @@ pub(crate) const CONVERSIONS: [&str; 3] = ["from", "fromLossy", "tryFrom"];
 
 /// The prelude traits a builtin type may have built in, whose methods it
 /// takes by name: `a.cmp(&b)`, `n.clone()`, `a.wrappingAdd(b)`.
-const BUILTIN_TRAITS: [&str; 18] = [
+const BUILTIN_TRAITS: [&str; 19] = [
     "Add",
     "Sub",
     "Mul",
@@ -35,6 +35,7 @@ const BUILTIN_TRAITS: [&str; 18] = [
     "Eq",
     "Ord",
     "Clone",
+    "Show",
     "WrappingArithmetic",
     "SaturatingArithmetic",
     "CheckedArithmetic",
@@ -174,7 +175,12 @@ impl<'a> TypeChecker<'a> {
         range: &SourceRange,
         site: NodeKey,
     ) -> Option<Candidate> {
-        if operators::takes_operator_traits(ty) {
+        // A record or a union has only the traits it derives (01 §05.04.07).
+        let derived_only = match ty {
+            Type::Named(key, _) => self.is_derived_named(key),
+            _ => false,
+        };
+        if operators::takes_operator_traits(ty) && !derived_only {
             return None;
         }
         // `let n = 1; n.addAssign(2);`: the literal takes its default type.

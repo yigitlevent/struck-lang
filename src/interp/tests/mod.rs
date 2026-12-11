@@ -7,6 +7,7 @@ mod alloc;
 mod basics;
 mod closure;
 mod collections;
+mod derived;
 mod destructor;
 mod limits;
 mod literals;

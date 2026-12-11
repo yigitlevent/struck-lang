@@ -10,3 +10,4 @@ Traits provide shared behavior without class inheritance. Static dispatch and mo
 4. [Static dispatch](./05.04.04-static-dispatch.md): which impl a call runs, and monomorphization.
 5. [`dyn`](./05.04.05-dyn.md): `@dyn` traits, `dyn` types, their drop effects and coercion.
 6. [`when` sections](./05.04.06-when-sections.md): a type's one `impl` block, and what a section takes from its trait.
+7. [Derived impls](./05.04.07-derived-impls.md): the `Clone`, `Eq`, `Ord` and `Show` a type has from its parts, with nothing written.

@@ -69,6 +69,7 @@ let totalHealth(players: Table<Player>): f32 {
   - [§05.04.04 Static dispatch](./01-foundation/05.04-traits-and-dispatch/05.04.04-static-dispatch.md)
   - [§05.04.05 `dyn`](./01-foundation/05.04-traits-and-dispatch/05.04.05-dyn.md)
   - [§05.04.06 `when` sections](./01-foundation/05.04-traits-and-dispatch/05.04.06-when-sections.md)
+  - [§05.04.07 Derived impls](./01-foundation/05.04-traits-and-dispatch/05.04.07-derived-impls.md)
 - [§05.05 Generic type identity](./01-foundation/05.05-generic-type-identity.md)
 - [§05.06 Type substitution](./01-foundation/05.06-type-substitution/index.md)
   - [§05.06.01 Instantiation](./01-foundation/05.06-type-substitution/05.06.01-instantiation.md)

@@ -24,6 +24,7 @@
       - [§05.04.04 Static dispatch](design/01-foundation/05.04-traits-and-dispatch/05.04.04-static-dispatch.md)
       - [§05.04.05 `dyn`](design/01-foundation/05.04-traits-and-dispatch/05.04.05-dyn.md)
       - [§05.04.06 `when` sections](design/01-foundation/05.04-traits-and-dispatch/05.04.06-when-sections.md)
+      - [§05.04.07 Derived impls](design/01-foundation/05.04-traits-and-dispatch/05.04.07-derived-impls.md)
     - [§05.05 Generic type identity](design/01-foundation/05.05-generic-type-identity.md)
     - [§05.06 Type substitution](design/01-foundation/05.06-type-substitution/index.md)
       - [§05.06.01 Instantiation](design/01-foundation/05.06-type-substitution/05.06.01-instantiation.md)

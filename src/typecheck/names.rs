@@ -60,8 +60,9 @@ impl<'a> TypeChecker<'a> {
             self.error(
                 "T0006",
                 format!(
-                    "type `{}` has no qualified variant or method `{name}`",
-                    display_type(&resolved)
+                    "type `{}` has no qualified variant or method `{name}`{}",
+                    display_type(&resolved),
+                    self.derived_method_note(&resolved, name)
                 ),
                 module.source.range(span),
             );
@@ -100,9 +101,13 @@ impl<'a> TypeChecker<'a> {
         if let Some(field) = fields.iter().find(|field| field.name == name) {
             self.type_from_expression_for_field(&resolved, field)
         } else {
+            let note = self.derived_method_note(&resolved, name);
             self.error(
                 "T0006",
-                format!("type `{}` has no field `{name}`", display_type(&resolved)),
+                format!(
+                    "type `{}` has no field `{name}`{note}",
+                    display_type(&resolved)
+                ),
                 module.source.range(span),
             );
             Type::Error

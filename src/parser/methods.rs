@@ -598,6 +598,11 @@ impl<'a> Parser<'a> {
         if self.take_keyword(Keyword::Unsafe) {
             return Some(AttributeArgument::Identifier("unsafe".to_owned()));
         }
+        // `@derive(copy)`, written from habit: the type checker says how
+        // `Copy` is stated (01 §05.04.07).
+        if self.take_keyword(Keyword::Copy) {
+            return Some(AttributeArgument::Identifier("copy".to_owned()));
+        }
         self.plain_literal_only("an attribute's argument");
         self.parse_literal().map(AttributeArgument::Literal)
     }
