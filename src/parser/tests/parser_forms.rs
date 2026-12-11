@@ -32,7 +32,7 @@ fn returned(block: &Block) -> &Expression {
     }
 }
 
-fn text<'a>(source: &'a str, span: Span) -> &'a str {
+fn text(source: &str, span: Span) -> &str {
     &source[span.start as usize..span.end as usize]
 }
 

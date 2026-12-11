@@ -546,7 +546,7 @@ impl<'a> TypeChecker<'a> {
         let variant = union.key.member(name, SymbolKind::Variant);
         let node = module.key(pattern.id);
         self.output.pattern_references.insert(
-            node.clone(),
+            node,
             crate::resolver::ResolvedReference {
                 name: variant.name.clone(),
                 range: module.source.range(span),

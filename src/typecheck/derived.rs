@@ -50,7 +50,7 @@ pub(crate) enum Derived {
     /// It has the trait from its parts.
     Has,
     /// The part, with its type, that lacks the trait.
-    Lacks(DerivedPart, Type),
+    Lacks(Box<DerivedPart>, Type),
     /// The rule doesn't reach the type.
     Outside,
 }
@@ -249,7 +249,7 @@ impl<'a> TypeChecker<'a> {
             .find(|(_, part_ty)| !self.has_operator(part_ty, name));
         self.declarations.derived_assumed.borrow_mut().pop();
         match lacking {
-            Some((part, part_ty)) => Derived::Lacks(part, part_ty),
+            Some((part, part_ty)) => Derived::Lacks(Box::new(part), part_ty),
             None => Derived::Has,
         }
     }
