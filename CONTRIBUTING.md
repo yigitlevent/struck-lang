@@ -44,7 +44,7 @@ cargo test --all-targets --locked
 
 For the VS Code extension, run `npm run typecheck` and `npm run build` in `editors/vscode/`.
 
-A change to markdown alone needs no test run, except the design pages and the site's table of contents (`docs/design/`, `docs/book/`, `docs/SUMMARY.md`), which `cargo test --test docs` checks.
+A change to markdown alone needs no test run, except the design pages and the site's table of contents (`docs/design/`, `docs/learn/`, `docs/SUMMARY.md`), which `cargo test --test docs` checks.
 
 ## Commit messages
 

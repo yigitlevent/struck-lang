@@ -16,8 +16,8 @@
 ## Layout
 
 - `src/<stage>/`: one folder per stage. Order: lexer → parser → project → resolver → typecheck → ownership (cfg/build/flow) → effects (declared effects, fusion) → ffi/layout. `driver::analyze` runs them all. `sai/` + `jsonrpc/` serve the semantic model.
-- `docs/design/`: language reference, the source of truth. Code follows the docs. `00-intro.md` lists every page. One folder per document (`02-memory/`), one page per section (`06.03-allocation.md`), and a folder with numbered pages for a long section (`06.01-ownership-and-borrowing/06.01.02-moves.md`).
-- Docs site: `docs/introduction.md` is its entry page, `docs/SUMMARY.md` its table of contents (a test checks it lists every page of `docs/book/`, `docs/design/` and `docs/roadmap/`), `docs/book.toml` its mdBook config. `.github/workflows/docs-site.yml` deploys it to GitHub Pages on its own whenever a push to `main` changes `docs/`; there is no manual run. `docs/plan/` is not on the site.
+- `docs/design/`: language reference, the source of truth. Code follows the docs. One folder per document (`02-memory/`), one page per section (`06.03-allocation.md`), and a folder with numbered pages for a long section (`06.01-ownership-and-borrowing/06.01.02-moves.md`).
+- Docs site: `docs/introduction.md` is its entry page, `docs/SUMMARY.md` its table of contents (a test checks it lists every page of `docs/learn/`, `docs/design/` and `docs/roadmap/`), `docs/book.toml` its mdBook config. `.github/workflows/docs-site.yml` deploys it to GitHub Pages on its own whenever a push to `main` changes `docs/`; there is no manual run. `docs/plan/` is not on the site.
 - `docs/roadmap/11-drafts.md`: the designs that roadmap rows link, deleted section by section as rows are done. Not normative. An idea with no row is a line of the roadmap's "Maybe" table, and one that was turned down a line of its "Not planned" section.
 - `docs/roadmap/`: the work still to do, on the docs site. `00-index.md` holds the contents table (rows per table) and the columns and rules, and links one page per area (`01-language.md`, `07-tooling.md`), with `09-maybe.md`, `10-not-planned.md` and `11-drafts.md` beside them.
 - `docs/plan/planNNN.md`: the plan of the rows it names, deleted when they are done. Not on the site.
@@ -76,7 +76,7 @@
 | Ownership rule | `docs/design/02-memory/` |
 | FFI/layout rule | `docs/design/04-compiler/` |
 | Standard library abstraction | `docs/design/02-memory/` |
-| New, renamed or removed design page | `docs/design/00-intro.md`, the folder's `index.md` and `docs/SUMMARY.md` |
+| New, renamed or removed design page | The folder's `index.md` and `docs/SUMMARY.md` |
 | Keyword, literal or operator syntax | `editors/vscode/syntaxes/struck.tmLanguage.json` |
 
 ## Fuzzing

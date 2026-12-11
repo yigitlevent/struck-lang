@@ -87,11 +87,11 @@ Two complete projects are in the repository:
 
 ## Learn more
 
-The book and the design documents are also a website: [yigitlevent.github.io/struck-lang](https://yigitlevent.github.io/struck-lang/), with search and a sidebar.
+The tutorial and the design documents are also a website: [yigitlevent.github.io/struck-lang](https://yigitlevent.github.io/struck-lang/), with search and a sidebar.
 
 | You want | Read |
 | --- | --- |
-| To learn the language step by step | [The book](./docs/book/intro.md). It is being written: the introduction and the contents exist. |
+| To learn the language step by step | [The tutorial](./docs/learn/intro.md). It is being written: the introduction and the contents exist. |
 | The exact rules | [The design documents](./docs/design/00-intro.md). They are the reference, and the code follows them. |
 | The commands and the manifest | [05 §14.01](./docs/design/05-tooling/14.01-command-line-interface/index.md) |
 | SAI's operations and schemas | [04 §11.03](./docs/design/04-compiler/11.03-semantic-analysis-and-the-agent-interface/index.md) |
@@ -104,7 +104,7 @@ The book and the design documents are also a website: [yigitlevent.github.io/str
 | [`stl/`](./stl/) | The standard library, written in Struck. |
 | [`runtime/`](./runtime/) | The small C runtime that built programs link. |
 | [`docs/design/`](./docs/design/) | The language reference. |
-| [`docs/book/`](./docs/book/) | The book. |
+| [`docs/learn/`](./docs/learn/) | The tutorial. |
 | [`examples/`](./examples/) | The two example projects. |
 | [`editors/`](./editors/) | Editor support. |
 | [`tests/`](./tests/) | The conformance suite and the other fixtures. |

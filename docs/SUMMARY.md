@@ -2,11 +2,11 @@
 
 # Struck
 
-- [Struck](introduction.md)
+- [Introduction](introduction.md)
 
 - [Changelog](changelog.md)
 
-- [Learn](book/intro.md)
+- [Learn](learn/intro.md)
 
 - [Roadmap](roadmap/00-index.md)
   - [Language](roadmap/01-language.md)
@@ -21,9 +21,7 @@
   - [Not planned](roadmap/10-not-planned.md)
   - [Drafts](roadmap/11-drafts.md)
 
-# Reference
-
-- [Design documents](design/00-intro.md)
+- [Design](design/00-intro.md)
   - [01 Design foundation](design/01-foundation/index.md)
     - [§01.01 Executive summary](design/01-foundation/01.01-executive-summary.md)
     - [§02.01 Design goals](design/01-foundation/02.01-design-goals.md)
