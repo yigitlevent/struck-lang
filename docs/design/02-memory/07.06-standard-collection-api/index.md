@@ -40,5 +40,5 @@ let main(): i32 {
 ## See also
 
 - [§07.04 Safety requirements](../07.04-safety-requirements/index.md): what each length- or order-changing operation does to indices, handles and destruction
-- [§08.02 Standard library layers](../08.02-standard-library-layers.md): the layer of each prelude name, and `Option` and `Result`
+- [§08.02 Standard library layers](../08.02-standard-library-layers/index.md): the layer of each prelude name, and `Option` and `Result`
 - [03 §09.04 Pipelines and transformations](../../03-functional/09.04-pipelines-and-transformations/index.md)

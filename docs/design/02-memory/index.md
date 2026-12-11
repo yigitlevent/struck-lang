@@ -25,5 +25,5 @@ This folder holds Struck's memory model: ownership and borrowing, mutability, al
 ## §08 Runtime and standard library
 
 - [§08.01 No mandatory runtime](./08.01-no-mandatory-runtime.md): no garbage collector, virtual machine or managed scheduler; freestanding environments.
-- [§08.02 Standard library layers](./08.02-standard-library-layers.md): `core`, `alloc`, `collections`, `io`, `platform`, `wasm` and `concurrent`; the prelude; one toolchain install.
+- [§08.02 Standard library layers](./08.02-standard-library-layers/index.md): `core`, `alloc`, `collections`, `io`, `platform`, `wasm` and `concurrent`; the prelude; one toolchain install.
 - [§08.03 Portability](./08.03-portability.md): portable functionality apart from target-specific capabilities.

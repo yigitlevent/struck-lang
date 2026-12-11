@@ -39,4 +39,4 @@ What `Send` and `Sync` mean is in [03 §10.01](../../03-functional/10.01-concurr
 ## See also
 
 - [§06.05 Destruction](../06.05-destruction.md): when a shared value is destroyed, and why a cycle is not.
-- [§08.02 Standard library layers](../08.02-standard-library-layers.md): the `concurrent` layer.
+- [§08.02 Standard library layers](../08.02-standard-library-layers/index.md): the `concurrent` layer.
