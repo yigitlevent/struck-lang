@@ -1108,6 +1108,9 @@ fn display_type_with(ty: &Type, text: &TypeText<'_>) -> String {
                 || matches!(&**target, Type::Named(key, _) if key.name == "Slice");
             if unsized_view && !*mutable {
                 inner
+            } else if unsized_view && matches!(&**target, Type::Named(..)) {
+                // 02 §06.01.07: a writable slice is `SliceMut<T>`.
+                inner.replacen("Slice<", "SliceMut<", 1)
             } else if *mutable {
                 format!("ViewMut<{inner}>")
             } else {

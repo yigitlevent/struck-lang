@@ -402,3 +402,27 @@ fn accepts_str_equal_to_string() {
         "101",
     );
 }
+
+// 02 §06.01.07 "`SliceMut<T>`": the halves of `splitAtMut`, the parts of
+// `chunksMut` and a `SliceMut<T>` result write the list, natively as
+// interpreted.
+#[test]
+fn accepts_slice_mut_writes_natively() {
+    returns(
+        "let front(mut items: Vec<i32>, n: usize): SliceMut<i32> { return items[0..n]; }\
+         let main(): i32 {\
+           let mut v: Vec<i32> = Vec.new();\
+           for (let mut k: i32 = 1; k < 7; k = k + 1) { Vec.push(mut v, k); }\
+           let (left, right) = Slice.splitAtMut(mut v, 3);\
+           for (let mut x in left) { x = x * 10; }\
+           right[0] = 0;\
+           for (let c in Slice.chunksMut(mut v, 2)) { c[0] = c[0] + 1; }\
+           let head = front(mut v, 1);\
+           head[0] = head[0] + 100;\
+           let mut total = 0;\
+           for (let x in v) { total = total + x; }\
+           return total;\
+         }",
+        "174",
+    );
+}

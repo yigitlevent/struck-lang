@@ -63,7 +63,7 @@ fn accepts_table_columns_rows_and_flattened_fields() {
            Table.push(mut t, Player { health: 20; id: 2; position: Vec2 { x: 3; y: 4; }; });\
            t.health[0] = t.health[0] + 5;\
            t.position[1] = t.position[0];\
-           let hs: ViewMut<Slice<i32>> = t.health;\
+           let hs: SliceMut<i32> = t.health;\
            hs[1] = hs[1] * 2;\
            let r = Table.rowMut(mut t, 1);\
            r.position.x = 7;\

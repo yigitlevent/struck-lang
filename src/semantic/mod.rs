@@ -751,6 +751,13 @@ pub fn type_expr_text(ty: &TypeExpr) -> String {
             mutable: false,
             target,
         } if is_unsized_view(target) => type_expr_text(target),
+        // 02 §06.01.07: a writable slice is `SliceMut<T>`.
+        TypeExpr::Reference {
+            mutable: true,
+            target,
+        } if matches!(&**target, TypeExpr::Named { name, .. } if name == "Slice") => {
+            type_expr_text(target).replacen("Slice<", "SliceMut<", 1)
+        }
         TypeExpr::Reference { mutable, target } => format!(
             "{}<{}>",
             if *mutable { "ViewMut" } else { "View" },

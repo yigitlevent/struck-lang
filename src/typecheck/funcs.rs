@@ -299,7 +299,7 @@ impl<'a> TypeChecker<'a> {
                 _ => ty.clone(),
             })
         };
-        // `let hs: ViewMut<Slice<i32>> = t.health;` views its value, so a
+        // `let hs: SliceMut<i32> = t.health;` views its value, so a
         // column or a sub-slice may be named whole (02 §06.01.07).
         let viewed = binding.mode == BindingMode::Value
             && annotation_type

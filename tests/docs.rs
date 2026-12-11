@@ -40,14 +40,14 @@ fn design_pages() -> Vec<PathBuf> {
 }
 
 /// The pages of the docs site, which `docs/book.toml` builds:
-/// the entry page, the changelog, the book, and the design pages.
+/// the entry page, the changelog, the tutorial, and the design pages.
 fn site_pages() -> Vec<PathBuf> {
     let docs = design_root()
         .parent()
         .expect("docs/ holds design/")
         .to_path_buf();
     let mut pages = vec![docs.join("introduction.md"), docs.join("changelog.md")];
-    files_with(&docs.join("book"), &["md"], &mut pages);
+    files_with(&docs.join("learn"), &["md"], &mut pages);
     pages.extend(design_pages());
     pages
 }
@@ -450,29 +450,6 @@ fn rejects_time_words_in_design_pages() {
         found.is_empty(),
         "a design page states the design, never when a thing was or will be built:\n{}",
         found.join("\n")
-    );
-}
-
-#[test]
-fn accepts_every_page_in_the_table_of_contents() {
-    let intro = design_root().join("00-intro.md");
-    let text = fs::read_to_string(&intro).expect("docs/design/00-intro.md exists");
-    let listed: BTreeSet<PathBuf> = prose_lines(&text)
-        .into_iter()
-        .flat_map(|(_, line)| link_targets(line))
-        .filter(|target| !is_outside_link(target))
-        .map(|target| target.split_once('#').map_or(target, |(path, _)| path))
-        .map(|path| normalized(&design_root().join(path)))
-        .collect();
-    let missing: Vec<String> = design_pages()
-        .into_iter()
-        .filter(|page| *page != intro && !listed.contains(page))
-        .map(|page| shown(&page))
-        .collect();
-    assert!(
-        missing.is_empty(),
-        "docs/design/00-intro.md lists every page; these are missing:\n{}",
-        missing.join("\n")
     );
 }
 

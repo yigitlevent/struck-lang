@@ -231,3 +231,22 @@ fn accepts_hints_in_a_file_with_a_type_error() {
         "{placed:?}"
     );
 }
+
+// 02 §06.01.07 "`SliceMut<T>`": a writable slice shows as `SliceMut<T>`.
+#[test]
+fn accepts_a_slice_mut_hint() {
+    let source = "let main(): i32 {
+  let mut v: Vec<i32> = Vec.new();
+  let (left, right) = Slice.splitAtMut(mut v, 0);
+  return 0;
+}
+";
+    let project = TempProject::with_source("sai-hints-slice-mut", source);
+    let sai = sai(&project);
+    let placed = placed(&hints(&sai, json!({ "path": "src/main.sr" })), source);
+    assert_eq!(
+        label_after(&placed, "left").as_deref(),
+        Some(": SliceMut<i32>"),
+        "{placed:?}"
+    );
+}

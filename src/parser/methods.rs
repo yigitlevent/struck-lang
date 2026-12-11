@@ -1700,6 +1700,9 @@ impl<'a> Parser<'a> {
             };
             if let Some(kind) = kind {
                 let mut viewed = arguments.into_iter().next().expect("one argument");
+                if kind == ReferenceKind::Mutable {
+                    self.view_mut_of_slice(span, &viewed);
+                }
                 match viewed.references.first_mut() {
                     Some(inner) => {
                         if kind == ReferenceKind::Shared {
@@ -1714,6 +1717,15 @@ impl<'a> Parser<'a> {
                 viewed.span = span;
                 return Some(viewed);
             }
+        }
+        // `SliceMut<T>` is the writable view of a slice (02 §06.01.07).
+        if !dynamic
+            && associated.is_empty()
+            && arguments.len() == 1
+            && matches!(path.as_slice(), [name] if name == "SliceMut")
+        {
+            path = vec!["Slice".to_owned()];
+            references.push(ReferenceKind::Mutable);
         }
         if !parameter_head {
             self.reference_in_type(span);

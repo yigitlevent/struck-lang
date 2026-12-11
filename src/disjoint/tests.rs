@@ -78,7 +78,7 @@ fn accepts_a_proof_for_each_listed_pattern() {
         Pattern::ConstantOffset,
     );
     proven(
-        "let f(mut v: Vec<i32>, k: usize, n: usize) { let a: ViewMut<Slice<i32>> = v[0..k]; let b: Slice<i32> = v[k..n]; use2(a, b); }",
+        "let f(mut v: Vec<i32>, k: usize, n: usize) { let a: SliceMut<i32> = v[0..k]; let b: Slice<i32> = v[k..n]; use2(a, b); }",
         Pattern::SplitRanges,
     );
     proven(
@@ -113,7 +113,7 @@ fn rejects_pairs_no_listed_pattern_proves() {
     unknown("let f(mut v: Vec<i32>, i: usize, j: usize) { let a: ViewMut<i32> = v[i]; let b: View<i32> = v[j]; use2(a, b); }");
     unknown("let f(mut v: Vec<i32>, i: usize, j: usize) { let a: ViewMut<i32> = v[i]; let b: View<i32> = v[j + 1]; use2(a, b); }");
     // Overlapping ranges, and an element inside a range.
-    unknown("let f(mut v: Vec<i32>, k: usize) { let a: ViewMut<Slice<i32>> = v[0..k + 1]; let b: Slice<i32> = v[k..k + 2]; use2(a, b); }");
+    unknown("let f(mut v: Vec<i32>, k: usize) { let a: SliceMut<i32> = v[0..k + 1]; let b: Slice<i32> = v[k..k + 2]; use2(a, b); }");
     unknown("let f(mut v: Vec<i32>, i: usize, n: usize) { let a: ViewMut<i32> = v[i]; let b: Slice<i32> = v[i..n]; use2(a, b); }");
     // A variable that may change between the two borrows: `k + 1` then
     // `k` after `k += 1` is the same element.
@@ -203,7 +203,7 @@ impl Index {
     fn view_mut(self) -> &'static str {
         match self {
             Index::Element(_) => "ViewMut<i32>",
-            Index::Range(..) => "ViewMut<Slice<i32>>",
+            Index::Range(..) => "SliceMut<i32>",
         }
     }
 

@@ -737,3 +737,31 @@ fn accepts_no_table_facts_for_a_table_of_a_union_before_1_11_0() {
     assert!(table.get("table").is_none(), "{table}");
     assert_eq!(table["size"], 48, "{table}");
 }
+
+// 02 §06.01.07 "`SliceMut<T>`": `code.fix` writes `SliceMut<T>` for each
+// `ViewMut<Slice<T>>`: a result, a type argument and a local.
+#[test]
+fn accepts_fixing_view_mut_of_a_slice() {
+    let project = TempProject::with_files(
+        "sai",
+        "table Body { mass: f32; }",
+        "let left(mut v: Vec<i32>): ViewMut<Slice<i32>> { return v[0..1]; }\n\
+         let parts(mut v: Vec<i32>): Sequence<ViewMut<Slice<i32>>> { return Slice.chunksMut(mut v, 1); }\n\
+         let main(): i32 {\n\
+           let mut t: Table<Body> = Table.new();\n\
+           let m: ViewMut<Slice<f32>> = t.mass;\n\
+           return 0;\n\
+         }\n",
+    );
+    let sai = sai(&project);
+    let fixed = call(&sai, "code.fix", json!({}));
+    assert_eq!(fixed["diagnostics"], json!([]), "{fixed}");
+    let source = fs::read_to_string(project.path().join("src/main.sr")).unwrap();
+    assert!(
+        source.contains("): SliceMut<i32> {")
+            && source.contains("Sequence<SliceMut<i32>>")
+            && source.contains("let m: SliceMut<f32> = t.mass;")
+            && !source.contains("ViewMut"),
+        "{source}"
+    );
+}

@@ -29,7 +29,7 @@ fn accepts_table_columns_rows_and_handles() {
            let first: f32 = t.health[0];\
            t.health[0] = first + 1.0;\
            t.position[0] = t.velocity[1];\
-           let ps: ViewMut<Slice<Vec2>> = t.position;\
+           let ps: SliceMut<Vec2> = t.position;\
            ps[0] = v;\
            let k: usize = Slice.len(t.velocity);\
            let r: Row<Player> = Table.row(t, 0);\
@@ -52,7 +52,7 @@ fn accepts_table_columns_rows_and_handles() {
            t.position[0] = p;\
            t.position.x[0] = 3.0;\
            t.position[0].y = 4.0;\
-           let xs: ViewMut<Slice<f32>> = t.position.x;\
+           let xs: SliceMut<f32> = t.position.x;\
            xs[0] = 1.0;\
            let r = Table.rowMut(mut t, 0);\
            r.position = p;\

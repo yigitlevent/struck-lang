@@ -25,7 +25,7 @@
 | [Testing §3](#testing-3-tests-with-parameters), [Testing §4](#testing-4-what-struck-test-does-by-itself) | 44 |
 | [Testing §5](#testing-5-trait-laws-for-free) | 45 |
 | [Testing §6](#testing-6-the-report) | 46 |
-| [Testing §8](#testing-8-sai) | 69 |
+| [Testing §8](#testing-8-sai) | 28 |
 | [Testing §9](#testing-9-token-cost-for-agents) | 70 |
 | [Invariants on nominal types](#invariants-on-nominal-types) | 79 |
 | [Renaming variants, methods and fields](#renaming-variants-methods-and-fields) | 76 |

@@ -122,7 +122,7 @@ const SEEDS: &[(&str, &str)] = &[
          let main(): i32 { let mut v: Vec<i32> = Vec.new(); \
          for (let i in 0..8) { Vec.push(mut v, 1); } \
          let mut total = 0; let middle: Slice<i32> = v[2..5]; for (let x in middle) { total = total + x; } \
-         let front: ViewMut<Slice<i32>> = v[0..2]; for (let mut x in front) { x = total; } \
+         let front: SliceMut<i32> = v[0..2]; for (let mut x in front) { x = total; } \
          let (lo, hi) = Slice.splitAtMut(mut v[1..7], 3); \
          for (let pair in Slice.zipMut(lo, hi)) { let (x, y) = pair; x = y; } \
          let back = tail(v, 4); \

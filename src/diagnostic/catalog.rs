@@ -917,7 +917,7 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         code: "T0084",
         summary: "A view type as a parameter type",
         rule: "type.view_parameter",
-        cause: "`View<T>` and `ViewMut<T>` are results, never parameters (02 §06.01.07): a parameter that reads is `x: T`, and one that writes is `mut x: T`. The proven repair removes `View`, or writes `mut` in place of `ViewMut`.",
+        cause: "`View<T>`, `ViewMut<T>` and `SliceMut<T>` are results, never parameters (02 §06.01.07): a parameter that reads is `x: T`, and one that writes is `mut x: T`. The proven repair removes `View`, or writes `mut` in place of `ViewMut`, or `mut s: Slice<T>` in place of `s: SliceMut<T>`.",
     },
     DiagnosticCode {
         code: "T0085",
@@ -978,6 +978,12 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         summary: "`@derive` names `copy` or a name that isn't a derived trait",
         rule: "type.derive_not_inferred",
         cause: "`@derive` is not an attribute: `Clone`, `Eq`, `Ord` and `Show` come from a type's parts with nothing written, `Copy` is stated with `when Copy;` in the type's block, and no other trait is derived (01 §05.04.07).",
+    },
+    DiagnosticCode {
+        code: "T0097",
+        summary: "A writable view of a slice written `ViewMut<Slice<T>>`",
+        rule: "type.slice_mut_name",
+        cause: "`Slice<T>` is a view type, and a view of a view is a view, so its writable twin has one name, `SliceMut<T>` (02 §06.01.07). The proven repair writes `SliceMut<T>`.",
     },
     DiagnosticCode {
         code: "O0001",

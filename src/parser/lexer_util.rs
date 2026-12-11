@@ -124,12 +124,14 @@ impl<'a> Parser<'a> {
         first: ReferenceKind,
     ) -> bool {
         let text = self.source.slice(ty.span).unwrap_or_default();
-        let Some(open) = ["View<", "ViewMut<"]
+        let Some(open) = ["View<", "ViewMut<", "SliceMut<"]
             .into_iter()
             .find_map(|prefix| text.starts_with(prefix).then_some(prefix.len()))
         else {
             return false;
         };
+        // `s: SliceMut<T>` becomes `mut s: Slice<T>`.
+        let slice = text.starts_with("SliceMut<");
         let range = self.source.range(ty.span);
         let mut diagnostic = Diagnostic::error(
             "T0084",
@@ -137,7 +139,12 @@ impl<'a> Parser<'a> {
             range.clone(),
         );
         if mode == ParameterMode::Read && text.ends_with('>') {
-            let inner = text[open..text.len() - 1].trim().to_owned();
+            let inner = text[open..text.len() - 1].trim();
+            let inner = if slice {
+                format!("Slice<{inner}>")
+            } else {
+                inner.to_owned()
+            };
             let mut edits = vec![crate::diagnostic::TextEdit {
                 range,
                 replacement: inner,
@@ -155,13 +162,49 @@ impl<'a> Parser<'a> {
                 }
             }
             diagnostic.repairs.push(crate::diagnostic::Repair {
-                label: "remove `View`".to_owned(),
+                label: if slice {
+                    "write `mut` and `Slice`".to_owned()
+                } else {
+                    "remove `View`".to_owned()
+                },
                 certainty: crate::diagnostic::RepairCertainty::Proven,
                 edits,
             });
         }
         self.diagnostics.push(diagnostic);
         true
+    }
+
+    /// `ViewMut<Slice<T>>`: T0097, whose repair writes `SliceMut<T>`
+    /// (02 §06.01.07).
+    pub(crate) fn view_mut_of_slice(&mut self, span: Span, viewed: &TypeExpression) {
+        let slice = viewed.references.is_empty()
+            && !viewed.dynamic
+            && viewed.arguments.len() == 1
+            && matches!(viewed.path.as_slice(), [name] if name == "Slice");
+        if !slice {
+            return;
+        }
+        let element = self
+            .source
+            .slice(viewed.arguments[0].span)
+            .unwrap_or_default()
+            .to_owned();
+        let range = self.source.range(span);
+        let mut diagnostic = Diagnostic::error(
+            "T0097",
+            format!("a writable view of a slice is `SliceMut<{element}>`, not `ViewMut<Slice<{element}>>`"),
+            range.clone(),
+        );
+        diagnostic.repairs.push(crate::diagnostic::Repair {
+            label: format!("write `SliceMut<{element}>`"),
+            certainty: crate::diagnostic::RepairCertainty::Proven,
+            edits: vec![crate::diagnostic::TextEdit {
+                range,
+                replacement: format!("SliceMut<{element}>"),
+            }],
+        });
+        self.diagnostics.push(diagnostic);
     }
 
     /// `&T` or `&mut T` written as a parameter's type: `&` is no type, so
