@@ -7,6 +7,7 @@ use crate::semantic::SCHEMA_VERSION;
 mod basics;
 mod borrow;
 mod ffi;
+mod field_shorthand;
 mod format;
 mod generic;
 mod layout;

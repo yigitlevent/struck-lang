@@ -626,7 +626,7 @@ impl<'a> FnLowerer<'_, 'a> {
         Ok(Some(place))
     }
 
-    /// `try value`: `Some` and `Ok` give their `value`; `None` returns
+    /// `value |> try`: `Some` and `Ok` give their `value`; `None` returns
     /// `None`, and `Err` returns an `Err` of the function's own result
     /// type that carries the same `error`. Every path moves the whole
     /// operand, so it is never dropped.

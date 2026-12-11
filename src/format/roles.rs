@@ -370,7 +370,10 @@ impl Walk<'_> {
                         self.ty(ty);
                     }
                 }
-                self.block(body);
+                match body.expression_body() {
+                    Some(value) => self.expression(value),
+                    None => self.block(body),
+                }
             }
             ExpressionKind::If {
                 condition,

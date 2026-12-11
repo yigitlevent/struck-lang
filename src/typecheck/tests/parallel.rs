@@ -65,7 +65,7 @@ fn rejects_try_leaving_parallel_for() {
     let diagnostics = check_source(
         "",
         "let parse(n: usize): Result<usize, bool> {\
-           parallel for (let i in 0..n) { let x = try Result.Ok { value: i; }; }\
+           parallel for (let i in 0..n) { let x = Result.Ok { value: i; } |> try; }\
            return Result.Ok { value: n; };\
          }",
     );

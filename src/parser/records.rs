@@ -485,7 +485,21 @@ impl<'a> Parser<'a> {
 
         // consume `=>`
         self.expect_symbol(Symbol::FatArrow, "expected `=>` after lambda parameters");
-        let body = self.parse_block(true)?;
+        // `=> expression` is a body of that one trailing expression (06
+        // §15.08 "Lambdas").
+        let body = if self.at_symbol(Symbol::LeftBrace) {
+            self.parse_block(true)?
+        } else {
+            let value = self.parse_expression()?;
+            Block {
+                span: value.span,
+                statements: vec![Statement::Return {
+                    span: value.span,
+                    value: Some(Box::new(value)),
+                }],
+                tail: None,
+            }
+        };
         let span = Span::new(start, body.span.end).unwrap_or(body.span);
 
         Some(Expression {

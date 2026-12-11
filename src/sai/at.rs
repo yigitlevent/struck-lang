@@ -344,17 +344,24 @@ impl Finder<'_> {
                 .expressions
                 .iter()
                 .find_map(|expression| {
+                    let from = expression.range.start_byte as usize;
                     if expression.range.path != self.path
                         || expression.range.end_byte as usize != end
-                        || (expression.range.start_byte as usize) + 1 >= start
+                        || from >= start
                     {
                         return None;
                     }
+                    // A field shorthand's parameter is written as its dot
+                    // (06 §15.08 "Field shorthand").
+                    let receiver_end = if from + 1 == start { start } else { start - 1 };
                     let receiver = SourceRange {
                         path: self.path.to_owned(),
                         start_byte: expression.range.start_byte,
-                        end_byte: (start - 1) as u32,
+                        end_byte: receiver_end as u32,
                     };
+                    if matches!(expression.r#type, Some(TypeExpr::Closure { .. })) {
+                        return None;
+                    }
                     let (module, owner) = self.expression_type(&receiver).and_then(named)?;
                     Some((expression, module, owner))
                 })?;

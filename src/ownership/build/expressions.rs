@@ -140,7 +140,7 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
                     }
                 }
             }
-            // `try e` takes `e` by value, then either continues with its
+            // `e |> try` takes `e` by value, then either continues with its
             // `Ok`/`Some` value or returns its `Err`/`None` (03 §09.05).
             ExpressionKind::Unary {
                 operator: UnaryOperator::Try,

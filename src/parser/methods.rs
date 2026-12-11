@@ -18,6 +18,7 @@ impl<'a> Parser<'a> {
             parameter_head: false,
             viewed_argument: false,
             sections: Vec::new(),
+            shorthand: None,
             tests: 0,
         }
     }

@@ -581,6 +581,27 @@ pub struct Block {
     pub span: Span,
 }
 
+impl Block {
+    /// Whether the block holds only a value: a tail, or a lambda's
+    /// `=> expression` body.
+    pub fn holds_only_value(&self) -> bool {
+        self.statements.is_empty() || self.expression_body().is_some()
+    }
+
+    /// The expression of a lambda written `=> expression`, with no braces:
+    /// the parser makes it a `return` with the expression's span (06 §15.08
+    /// "Lambdas"). A written `return` starts at its keyword.
+    pub fn expression_body(&self) -> Option<&Expression> {
+        match self.statements.as_slice() {
+            [Statement::Return {
+                value: Some(value),
+                span,
+            }] if *span == value.span && self.span == value.span => Some(value),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Statement {
     Binding(Box<Binding>),

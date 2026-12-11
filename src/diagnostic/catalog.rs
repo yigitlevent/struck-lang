@@ -245,13 +245,31 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         code: "P0027",
         summary: "Blocks nested too deeply",
         rule: "syntax.nesting_depth",
-        cause: "A function's blocks nest more than 4 levels deep (06 §15.17). Each block of an `if`, an `else`, a loop, an `unsafe`, a `match` arm, a lambda or a nested function that holds a statement is one level. Move the inner part into a function, or return early.",
+        cause: "A function's blocks nest more than 5 levels deep (06 §15.17). Each block of an `if`, an `else`, a loop, an `unsafe`, a `match` arm, a lambda or a nested function that holds a statement is one level. Move the inner part into a function, or return early.",
     },
     DiagnosticCode {
         code: "P0028",
         summary: "`impl Trait for Type`",
         rule: "syntax.impl_long_form",
         cause: "A type implements a trait in a `when Trait` section of its `impl` block (01 §05.04.06): `impl Type = { when Trait { … } }`, and a blanket impl in a block on its type parameter, `impl<T: Show> T = { when Loud; }`. The proven repair writes the impl as a section in a block of its own; `struck fix` applies it.",
+    },
+    DiagnosticCode {
+        code: "P0029",
+        summary: "Field shorthand outside a call's argument",
+        rule: "syntax.field_shorthand_position",
+        cause: "An argument that starts with `.field` is a lambda of one parameter (06 §15.08 \"Field shorthand\"), whose type the call gives. Anywhere else nothing gives it, so `let f = .health;` is an error. The proven repair writes the lambda: `(p) => p.health`.",
+    },
+    DiagnosticCode {
+        code: "P0030",
+        summary: "Field shorthand that reads its value twice",
+        rule: "syntax.field_shorthand_reuse",
+        cause: "A field shorthand reads its one value once (06 §15.08 \"Field shorthand\"): in `.x * .x`, the second `.x` would read as a second parameter. The proven repair writes the lambda: `(p) => p.x * p.x`.",
+    },
+    DiagnosticCode {
+        code: "P0031",
+        summary: "Prefix `try`",
+        rule: "syntax.prefix_try",
+        cause: "`try` is a pipeline stage (03 §09.05 \"Propagation with `try`\"): `parse(text) |> try`, not `try parse(text)`. The proven repair writes the stage, with parentheses where an operator beside it binds tighter; `struck fix` applies it.",
     },
     DiagnosticCode {
         code: "R0001",
@@ -737,7 +755,7 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         code: "T0057",
         summary: "`try` does not match the function's result",
         rule: "type.try_result",
-        cause: "`try` returns an `Err` or `None` early, so it is valid only in a function returning the same kind, and on a `Result` only with exactly the same error type. There is no implicit conversion: write `try Result.mapErr(e, convert)` (03 §09.05).",
+        cause: "`try` returns an `Err` or `None` early, so it is valid only in a function returning the same kind, and on a `Result` only with exactly the same error type. There is no implicit conversion: write `Result.mapErr(e, convert) |> try` (03 §09.05).",
     },
     DiagnosticCode {
         code: "T0058",
@@ -1145,7 +1163,7 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         code: "W0003",
         summary: "Blocks nested deeply",
         rule: "lint.nesting_depth",
-        cause: "A function's blocks nest more than 2 levels deep (06 §15.17). Each block of an `if`, an `else`, a loop, an `unsafe`, a `match` arm, a lambda or a nested function that holds a statement is one level. Move the inner part into a function, or return early; past 4 levels it is the error P0027.",
+        cause: "A function's blocks nest more than 3 levels deep (06 §15.17). Each block of an `if`, an `else`, a loop, an `unsafe`, a `match` arm, a lambda or a nested function that holds a statement is one level. Move the inner part into a function, or return early; past 5 levels it is the error P0027.",
     },
     DiagnosticCode {
         code: "W0006",

@@ -76,9 +76,9 @@ const SEEDS: &[(&str, &str)] = &[
         "let parse(n: i32): Result<i32, i32> { if (n < 0) { return Result.Err { error: n }; } return Result.Ok { value: n }; }\
          let toAppError(code: i32): AppError { return AppError.Parse { code: code }; }\
          let half(n: i32): Option<i32> { if (n % 2 == 0) { return Option.Some { value: n / 2 }; } return Option.None; }\
-         let wide(n: i32): Result<i64, AppError> { let v = try (parse(n) |> Result.mapErr($, toAppError)); \
+         let wide(n: i32): Result<i64, AppError> { let v = parse(n) |> Result.mapErr($, toAppError) |> try; \
          return Result.Ok { value: i64.from(v) }; }\
-         let halved(n: i32): Option<i32> { let h = try half(n); return Option.Some { value: h }; }",
+         let halved(n: i32): Option<i32> { let h = half(n) |> try; return Option.Some { value: h }; }",
     ),
     (
         "",

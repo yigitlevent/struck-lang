@@ -7,6 +7,7 @@ mod effects;
 mod expressions;
 mod modes;
 mod nesting;
+mod parser_forms;
 mod pattern;
 mod recovery;
 mod testing;

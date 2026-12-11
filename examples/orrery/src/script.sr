@@ -79,7 +79,7 @@ export let lex(bytes: Slice<u8>, mut tokens: Vec<Token, Arena>): Result<usize, S
   let mut at: usize = 0;
 
   while (at < size) {
-    at = try lexAt(bytes, at, tokens);
+    at = lexAt(bytes, at, tokens) |> try;
   }
 
   Vec.push(tokens, Token { kind: TokenKind.End; at: size });
@@ -96,7 +96,7 @@ let lexAt(bytes: Slice<u8>, at: usize, mut tokens: Vec<Token, Arena>): Result<us
   }
 
   if (b == HASH) {
-    return Result.Ok { value: skipWhile(bytes, at, (c: u8) => { return c != NEWLINE; }) };
+    return Result.Ok { value: skipWhile(bytes, at, (c: u8) => c != NEWLINE) };
   }
 
   if (isLetter(b)) {
@@ -159,10 +159,9 @@ let number(tokens: Slice<Token>, pos: usize): Result<(f64, usize), ScriptError> 
 let count(tokens: Slice<Token>, pos: usize): Result<(u32, usize), ScriptError> {
   let wrong = missing(Wanted.Count, tokens[pos]);
 
-  let (value, next) = try (number(tokens, pos)
-    |> mapErr((e: ScriptError) => { return wrong; }));
+  let (value, next) = number(tokens, pos) |> mapErr((e: ScriptError) => wrong) |> try;
 
-  let whole = try (u32.tryFrom(value) |> okOr(wrong));
+  let whole = u32.tryFrom(value) |> okOr(wrong) |> try;
 
   return
     whole >= 1 && f64.from(whole) == value
@@ -182,9 +181,9 @@ let name(text: str, tokens: Slice<Token>, pos: usize): Result<(String, usize), S
 
 // `label x y`, as in `at 100 0`.
 let vector(text: str, tokens: Slice<Token>, pos: usize, label: str): Result<(Vec2, usize), ScriptError> {
-  let first = try keyword(text, tokens, pos, label);
-  let (x, second) = try number(tokens, first);
-  let (y, next) = try number(tokens, second);
+  let first = keyword(text, tokens, pos, label) |> try;
+  let (x, second) = number(tokens, first) |> try;
+  let (y, next) = number(tokens, second) |> try;
   return Result.Ok { value: (Vec2 { x: x; y: y }, next) };
 }
 
@@ -196,8 +195,8 @@ let order(text: str, tokens: Slice<Token>, pos: usize): Result<(Order, usize), S
   }
 
   if (word == "chase") {
-    let (target, afterName) = try name(text, tokens, pos + 1);
-    let (gain, next) = try number(tokens, try keyword(text, tokens, afterName, "gain"));
+    let (target, afterName) = name(text, tokens, pos + 1) |> try;
+    let (gain, next) = number(tokens, keyword(text, tokens, afterName, "gain") |> try) |> try;
 
     return Result.Ok {
       value: (Order.Chase { target: target; gain: gain; at: tokens[pos + 1].at }, next);
@@ -205,7 +204,7 @@ let order(text: str, tokens: Slice<Token>, pos: usize): Result<(Order, usize), S
   }
 
   if (word == "brake") {
-    let (target, next) = try name(text, tokens, pos + 1);
+    let (target, next) = name(text, tokens, pos + 1) |> try;
     return Result.Ok { value: (Order.Brake { target: target; at: tokens[pos + 1].at }, next) };
   }
 
@@ -214,10 +213,10 @@ let order(text: str, tokens: Slice<Token>, pos: usize): Result<(Order, usize), S
 
 // A star or planet (`kind`), from the name on.
 let massive(text: str, tokens: Slice<Token>, pos: usize, kind: BodyKind): Result<(Command, usize), ScriptError> {
-  let (called, afterName) = try name(text, tokens, pos);
-  let (mass, afterMass) = try number(tokens, try keyword(text, tokens, afterName, "mass"));
-  let (position, afterAt) = try vector(text, tokens, afterMass, "at");
-  let (velocity, next) = try vector(text, tokens, afterAt, "vel");
+  let (called, afterName) = name(text, tokens, pos) |> try;
+  let (mass, afterMass) = number(tokens, keyword(text, tokens, afterName, "mass") |> try) |> try;
+  let (position, afterAt) = vector(text, tokens, afterMass, "at") |> try;
+  let (velocity, next) = vector(text, tokens, afterAt, "vel") |> try;
 
   let spawn = Command.Spawn {
     kind: kind;
@@ -233,11 +232,11 @@ let massive(text: str, tokens: Slice<Token>, pos: usize, kind: BodyKind): Result
 
 // A ship has no mass: it is pulled, and pulls nothing.
 let ship(text: str, tokens: Slice<Token>, pos: usize): Result<(Command, usize), ScriptError> {
-  let (called, afterName) = try name(text, tokens, pos);
-  let (position, afterAt) = try vector(text, tokens, afterName, "at");
-  let (velocity, afterVel) = try vector(text, tokens, afterAt, "vel");
-  let (fuel, afterFuel) = try number(tokens, try keyword(text, tokens, afterVel, "fuel"));
-  let (orders, next) = try order(text, tokens, afterFuel);
+  let (called, afterName) = name(text, tokens, pos) |> try;
+  let (position, afterAt) = vector(text, tokens, afterName, "at") |> try;
+  let (velocity, afterVel) = vector(text, tokens, afterAt, "vel") |> try;
+  let (fuel, afterFuel) = number(tokens, keyword(text, tokens, afterVel, "fuel") |> try) |> try;
+  let (orders, next) = order(text, tokens, afterFuel) |> try;
 
   // A ship's `mass` field carries its fuel until it is spawned.
   let spawn = Command.Spawn {
@@ -272,13 +271,13 @@ let rec command(text: str, tokens: Slice<Token>, pos: usize): Result<(Command, u
   }
 
   if (word == "run") {
-    let (ticks, next) = try count(tokens, pos + 1);
+    let (ticks, next) = count(tokens, pos + 1) |> try;
     return Result.Ok { value: (Command.Run { ticks: ticks }, next) };
   }
 
   if (word == "repeat") {
-    let (times, open) = try count(tokens, pos + 1);
-    let (body, next) = try block(text, tokens, open);
+    let (times, open) = count(tokens, pos + 1) |> try;
+    let (body, next) = block(text, tokens, open) |> try;
     return Result.Ok { value: (Command.Repeat { count: times; body: body }, next) };
   }
 
@@ -306,7 +305,7 @@ let rec commands(text: str, tokens: Slice<Token>, start: usize, nested: bool): R
       open = false;
     }
     else {
-      let (next, after) = try command(text, tokens, pos);
+      let (next, after) = command(text, tokens, pos) |> try;
       Vec.push(mut list, move next);
       pos = after;
     }
@@ -329,7 +328,7 @@ let rec block(text: str, tokens: Slice<Token>, pos: usize): Result<(Vec<Command>
     return Result.Err { error: missing(Wanted.Block, tokens[pos]) };
   }
 
-  let (body, end) = try commands(text, tokens, pos + 1, true);
+  let (body, end) = commands(text, tokens, pos + 1, true) |> try;
 
   return match (tokens[end].kind) {
     TokenKind.Close => {
@@ -351,7 +350,7 @@ let rec block(text: str, tokens: Slice<Token>, pos: usize): Result<(Vec<Command>
 }
 
 export let parse(text: str, tokens: Slice<Token>): Result<Vec<Command>, ScriptError> {
-  let (list, end) = try commands(text, tokens, 0, false);
+  let (list, end) = commands(text, tokens, 0, false) |> try;
 
   // Outside a block, `commands` stops only at `End`.
   return match (tokens[end].kind) {

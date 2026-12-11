@@ -200,6 +200,11 @@ impl Builder<'_> {
     pub(super) fn expression(&mut self, expression: &Expression, out: &mut Vec<Doc>) {
         match &expression.kind {
             ExpressionKind::Record { fields, .. } => self.record(expression, fields, out),
+            ExpressionKind::Lambda { body, .. } if body.expression_body().is_some() => {
+                if let Some(value) = body.expression_body() {
+                    self.child(value, out);
+                }
+            }
             ExpressionKind::Lambda { body, .. } => {
                 let returns = matches!(
                     single(body),

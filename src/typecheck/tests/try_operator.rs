@@ -71,19 +71,19 @@ fn accepts_try_with_the_functions_error_type() {
         "",
         "let parse(n: i32): Result<i32, str> { return Result.Ok { value: n; }; }\
          let twice(n: i32): Result<i32, str> {\
-            let a = try parse(n);\
-            let b: i32 = try parse(a);\
+            let a = parse(n) |> try;\
+            let b: i32 = parse(a) |> try;\
             return Result.Ok { value: a + b; };\
          }\
          let flag(n: i32): Result<bool, str> {\
-            return Result.Ok { value: (try parse(n)) > 0; };\
+            return Result.Ok { value: (parse(n) |> try) > 0; };\
          }\
          let widen(n: i32): Result<i32, bool> {\
-            let a = try Result.mapErr(parse(n), (e) => { return true; });\
+            let a = Result.mapErr(parse(n), (e) => { return true; }) |> try;\
             return Result.Ok { value: a; };\
          }\
          let next(o: Option<i32>): Option<bool> {\
-            let v = try o;\
+            let v = o |> try;\
             return Option.Some { value: v > 0; };\
          }",
     );
@@ -97,20 +97,20 @@ fn rejects_try_with_another_error_type_or_kind() {
     let parse = "let parse(n: i32): Result<i32, str> { return Result.Ok { value: n; }; }";
     for (code, expected) in [
         (
-            "let g(n: i32): Result<i32, bool> { let a = try parse(n); return Result.Ok { value: a; }; }",
+            "let g(n: i32): Result<i32, bool> { let a = parse(n) |> try; return Result.Ok { value: a; }; }",
             "T0057",
         ),
         (
-            "let g(n: i32): Option<i32> { let a = try parse(n); return Option.Some { value: a; }; }",
+            "let g(n: i32): Option<i32> { let a = parse(n) |> try; return Option.Some { value: a; }; }",
             "T0057",
         ),
         (
-            "let g(o: Option<i32>): Result<i32, str> { let a = try o; return Result.Ok { value: a; }; }",
+            "let g(o: Option<i32>): Result<i32, str> { let a = o |> try; return Result.Ok { value: a; }; }",
             "T0057",
         ),
-        ("let g(n: i32): i32 { return try parse(n); }", "T0057"),
+        ("let g(n: i32): i32 { return parse(n) |> try; }", "T0057"),
         (
-            "let g(n: i32): Result<i32, str> { let a = try n; return Result.Ok { value: a; }; }",
+            "let g(n: i32): Result<i32, str> { let a = n |> try; return Result.Ok { value: a; }; }",
             "T0056",
         ),
     ] {

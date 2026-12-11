@@ -91,32 +91,6 @@ fn rejects_schema_as_a_parameter_name() {
     );
 }
 
-// Prefix `try` is a unary operator, binding like `!`.
-#[test]
-fn accepts_prefix_try() {
-    let output = parse_code("let main() { let x = try g() + 1; }");
-    assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
-    let DeclarationKind::Function(main) = &output.module.declarations[0].kind else {
-        panic!("expected main function");
-    };
-    let Statement::Binding(binding) = &main.body.as_ref().unwrap().statements[0] else {
-        panic!("expected a binding");
-    };
-    let ExpressionKind::Binary { left, .. } = &binding.value.kind else {
-        panic!("expected `(try g()) + 1`: {:?}", binding.value);
-    };
-    assert!(
-        matches!(
-            left.kind,
-            ExpressionKind::Unary {
-                operator: UnaryOperator::Try,
-                ..
-            }
-        ),
-        "{left:?}"
-    );
-}
-
 // `from` names a method after `let` in a trait or impl
 // and after `.`, as in `trait From<T>` and `i32.from(x)`; a `from` clause
 // still parses.

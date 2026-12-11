@@ -16,6 +16,23 @@ impl<'a> Parser<'a> {
                 self.leave(levels);
                 return None;
             }
+            // `x |> try` is the `try` of `x` (03 §09.05 "Propagation with
+            // `try`").
+            if self.take_keyword(Keyword::Try) {
+                let span = Span {
+                    start: expression.span.start,
+                    end: self.previous().span.end,
+                };
+                expression = Expression {
+                    id: self.node_id(),
+                    kind: ExpressionKind::Unary {
+                        operator: UnaryOperator::Try,
+                        operand: Box::new(expression),
+                    },
+                    span,
+                };
+                continue;
+            }
             let Some(mut right) = self.parse_logical_or() else {
                 self.leave(levels);
                 return None;
@@ -228,7 +245,7 @@ impl<'a> Parser<'a> {
             TokenKind::Symbol(Symbol::Minus) => {
                 (Some(UnaryOperator::Negative), self.bump().span.start)
             }
-            TokenKind::Keyword(Keyword::Try) => (Some(UnaryOperator::Try), self.bump().span.start),
+            TokenKind::Keyword(Keyword::Try) => return self.parse_prefix_try(),
             _ => (None, self.current().span.start),
         };
         if let Some(operator) = operator {
@@ -250,6 +267,102 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// `try expr`, the removed prefix form of `expr |> try` (03 §09.05
+    /// "Propagation with `try`"): P0031, whose proven repair writes the
+    /// stage. The tree is the stage's, so the rest of the file checks.
+    fn parse_prefix_try(&mut self) -> Option<Expression> {
+        let before = self
+            .position
+            .checked_sub(1)
+            .map(|at| self.tokens[at].kind.clone());
+        let word = self.bump().span;
+        let operand = self.nested(Self::parse_unary)?;
+        let span = Span {
+            start: word.start,
+            end: operand.span.end,
+        };
+        let text = self.source.text();
+        let written = &text[operand.span.start as usize..operand.span.end as usize];
+        // `try (a |> b)` is `a |> b |> try`: the pipe is left-associative.
+        let value = match &operand.kind {
+            ExpressionKind::Binary {
+                operator: BinaryOperator::Pipeline,
+                ..
+            } if written.starts_with('(') && written.ends_with(')') => {
+                written[1..written.len() - 1].trim()
+            }
+            _ => written,
+        };
+        // The stage binds looser than any operator next to it but `?`, `:`,
+        // `|>` and the separators.
+        let loose_before = match &before {
+            None => true,
+            Some(TokenKind::Symbol(symbol)) => matches!(
+                symbol,
+                Symbol::LeftParen
+                    | Symbol::LeftBrace
+                    | Symbol::LeftBracket
+                    | Symbol::Comma
+                    | Symbol::Semicolon
+                    | Symbol::RightBrace
+                    | Symbol::Assign
+                    | Symbol::PlusEqual
+                    | Symbol::MinusEqual
+                    | Symbol::StarEqual
+                    | Symbol::SlashEqual
+                    | Symbol::PercentEqual
+                    | Symbol::FatArrow
+                    | Symbol::Question
+                    | Symbol::Colon
+                    | Symbol::Pipeline
+            ),
+            Some(TokenKind::Keyword(keyword)) => matches!(keyword, Keyword::Return),
+            Some(_) => false,
+        };
+        let loose_after = match &self.current().kind {
+            TokenKind::Eof => true,
+            TokenKind::Symbol(symbol) => matches!(
+                symbol,
+                Symbol::RightParen
+                    | Symbol::RightBrace
+                    | Symbol::RightBracket
+                    | Symbol::Comma
+                    | Symbol::Semicolon
+                    | Symbol::Question
+                    | Symbol::Colon
+                    | Symbol::Pipeline
+            ),
+            _ => false,
+        };
+        let replacement = if loose_before && loose_after {
+            format!("{value} |> try")
+        } else {
+            format!("({value} |> try)")
+        };
+        let mut diagnostic = Diagnostic::error(
+            "P0031",
+            format!("`try` is a pipeline stage: write `{replacement}`"),
+            self.source.range(word),
+        );
+        diagnostic.repairs.push(Repair {
+            label: format!("write `{replacement}`"),
+            certainty: RepairCertainty::Proven,
+            edits: vec![TextEdit {
+                range: self.source.range(span),
+                replacement,
+            }],
+        });
+        self.diagnostics.push(diagnostic);
+        Some(Expression {
+            id: self.node_id(),
+            kind: ExpressionKind::Unary {
+                operator: UnaryOperator::Try,
+                operand: Box::new(operand),
+            },
+            span,
+        })
+    }
+
     /// One call argument: `[mut | move] ($ | expression)` (06 §15.16
     /// `argument`). `move` followed by a lambda is a `move` lambda.
     fn parse_argument(&mut self) -> Option<Expression> {
@@ -264,7 +377,9 @@ impl<'a> Parser<'a> {
         if mark.is_some() {
             self.bump();
         }
-        let operand = if self.at_symbol(Symbol::Dollar) {
+        let operand = if mark.is_none() && self.starts_field_shorthand() {
+            self.parse_field_shorthand(true)?
+        } else if self.at_symbol(Symbol::Dollar) {
             let span = self.bump().span;
             Expression {
                 id: self.node_id(),
@@ -289,6 +404,117 @@ impl<'a> Parser<'a> {
             },
             span,
         })
+    }
+
+    /// Whether the cursor is at `.field`: a field is named in lower case,
+    /// and `.Variant` is a variant (06 §15.08 "Field shorthand").
+    fn starts_field_shorthand(&self) -> bool {
+        self.at_symbol(Symbol::Dot)
+            && self.peek_n(1).kind == TokenKind::Identifier
+            && self
+                .source
+                .slice(self.peek_n(1).span)
+                .and_then(|name| name.chars().next())
+                .is_some_and(|first| first.is_lowercase() || first == '_')
+    }
+
+    /// An expression that starts with `.field`: the lambda of one
+    /// parameter whose body is the whole expression, with its span (06
+    /// §15.08 "Field shorthand"). Only a call's argument may be one
+    /// (P0029), and it reads the parameter once (P0030); the repair of
+    /// each writes the lambda.
+    fn parse_field_shorthand(&mut self, argument: bool) -> Option<Expression> {
+        let start = self.current().span.start;
+        let outer = self.shorthand.replace(Shorthand { dots: Vec::new() });
+        let body = self.parse_expression();
+        let shorthand = std::mem::replace(&mut self.shorthand, outer)?;
+        let body = body?;
+        let span = Span {
+            start,
+            end: body.span.end,
+        };
+        let dot = Span {
+            start,
+            end: start + 1,
+        };
+        if !argument || shorthand.dots.len() > 1 {
+            let lambda = self.shorthand_lambda(span, &shorthand.dots);
+            let (code, message, at) = if argument {
+                (
+                    "P0030",
+                    format!("a field shorthand reads its value once; write the lambda: `{lambda}`"),
+                    Span {
+                        start: shorthand.dots[1],
+                        end: shorthand.dots[1] + 1,
+                    },
+                )
+            } else {
+                (
+                    "P0029",
+                    format!("a field shorthand is a call's argument; write the lambda: `{lambda}`"),
+                    dot,
+                )
+            };
+            let mut diagnostic = Diagnostic::error(code, message, self.source.range(at));
+            diagnostic.repairs.push(Repair {
+                label: format!("write `{lambda}`"),
+                certainty: RepairCertainty::Proven,
+                edits: vec![TextEdit {
+                    range: self.source.range(span),
+                    replacement: lambda,
+                }],
+            });
+            self.diagnostics.push(diagnostic);
+        }
+        let parameter = Parameter {
+            id: self.node_id(),
+            name: SHORTHAND_PARAMETER.to_owned(),
+            ty: None,
+            mode: ParameterMode::Read,
+            mutable: false,
+            span: dot,
+        };
+        Some(Expression {
+            id: self.node_id(),
+            kind: ExpressionKind::Lambda {
+                is_move: false,
+                parameters: vec![parameter],
+                body: Block {
+                    span: body.span,
+                    statements: vec![Statement::Return {
+                        span: body.span,
+                        value: Some(Box::new(body)),
+                    }],
+                    tail: None,
+                },
+                parameter_spans: span,
+            },
+            span,
+        })
+    }
+
+    /// The lambda a field shorthand at `span` is: `(p) => p.health`, with
+    /// a parameter name the text doesn't use.
+    fn shorthand_lambda(&self, span: Span, dots: &[u32]) -> String {
+        let text = &self.source.text()[span.start as usize..span.end as usize];
+        let used = |name: &str| {
+            text.split(|c: char| !c.is_alphanumeric() && c != '_')
+                .any(|word| word == name)
+        };
+        let name = ["p", "q", "r", "item", "value"]
+            .into_iter()
+            .find(|name| !used(name))
+            .unwrap_or("item0");
+        let mut body = String::new();
+        let mut from = 0;
+        for dot in dots {
+            let at = (dot - span.start) as usize;
+            body.push_str(&text[from..at]);
+            body.push_str(name);
+            from = at;
+        }
+        body.push_str(&text[from..]);
+        format!("({name}) => {body}")
     }
 
     /// Whether the `move` at the cursor starts a `move` lambda.
@@ -552,6 +778,19 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Keyword(Keyword::If) => self.parse_if_expression(),
             TokenKind::Keyword(Keyword::Match) => self.parse_match_expression(),
+            TokenKind::Symbol(Symbol::Dot) if self.starts_field_shorthand() => {
+                match &mut self.shorthand {
+                    Some(shorthand) => {
+                        shorthand.dots.push(token.span.start);
+                        Some(Expression {
+                            id: self.node_id(),
+                            kind: ExpressionKind::Name(SHORTHAND_PARAMETER.to_owned()),
+                            span: token.span,
+                        })
+                    }
+                    None => self.parse_field_shorthand(false),
+                }
+            }
             TokenKind::Symbol(Symbol::Dollar) => {
                 self.unexpected("`$` is a placeholder only as a call argument, as in `f($, 1)`");
                 self.bump();

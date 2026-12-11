@@ -1,6 +1,6 @@
-//! The nesting limit (06 §15.17): a function's blocks may nest 2
+//! The nesting limit (06 §15.17): a function's blocks may nest 3
 //! levels deep without comment; deeper is the warning W0003, and deeper
-//! than 4 the error P0027. Each block of an `if`, an `else`, a loop, an
+//! than 5 the error P0027. Each block of an `if`, an `else`, a loop, an
 //! `unsafe`, a `match` arm, a lambda or a nested function is one level; a
 //! function's own body, a block with no statements (`{ side * side }`), a
 //! `match` and `? :` are none.
@@ -10,9 +10,9 @@ use crate::diagnostic::{Diagnostic, Severity};
 use crate::source::SourceFile;
 
 /// Levels past which a block is the warning W0003.
-const NESTING_WARNING: usize = 2;
+const NESTING_WARNING: usize = 3;
 /// Levels past which a block is the error P0027.
-const NESTING_LIMIT: usize = 4;
+const NESTING_LIMIT: usize = 5;
 
 /// One diagnostic per function of `module` that nests too deeply, at its
 /// deepest block.
@@ -70,7 +70,7 @@ struct Depth {
 impl<'ast> Visitor<'ast> for Depth {
     fn visit_block(&mut self, block: &'ast Block) {
         // A block that holds only a value nests nothing.
-        let level = usize::from(!block.statements.is_empty());
+        let level = usize::from(!block.holds_only_value());
         self.level += level;
         if self.deepest.is_none_or(|(levels, _)| self.level > levels) {
             self.deepest = Some((self.level, block.span));

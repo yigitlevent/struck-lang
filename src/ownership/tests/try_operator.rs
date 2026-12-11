@@ -42,8 +42,8 @@ fn rejects_using_a_result_after_try_moved_it() {
         "let parse(n: i32): Result<i32, String> { return Result.Ok { value: n; }; }\
          let twice(n: i32): Result<i32, String> {\
             let r = parse(n);\
-            let a = try r;\
-            let b = try r;\
+            let a = r |> try;\
+            let b = r |> try;\
             return Result.Ok { value: a + b; };\
          }",
     );
@@ -64,7 +64,7 @@ fn rejects_a_use_after_move_following_try() {
         "let parse(n: i32): Result<i32, str> { return Result.Ok { value: n; }; }\
          let keep(move bin: Bin): i32 { return bin.value; }\
          let run(move bin: Bin): Result<i32, str> {\
-            let a = try parse(bin.value);\
+            let a = parse(bin.value) |> try;\
             let b = keep(move bin);\
             return Result.Ok { value: keep(move bin) + a + b; };\
          }",
