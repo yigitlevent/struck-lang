@@ -4,6 +4,7 @@
 //! shows that SAI can't answer is added to SAI first.
 
 pub mod diagnostics;
+mod inlay_hints;
 mod navigate;
 pub mod position;
 mod semantic_tokens;
@@ -58,6 +59,16 @@ pub fn serve(connection: &Connection) -> Result<(), String> {
     let params: InitializeParams =
         serde_json::from_value(params).map_err(|error| format!("bad initialize: {error}"))?;
     let encoding = negotiate_encoding(&params);
+    // A client that can't be asked to fetch hints again sees new settings
+    // at its next request.
+    let refreshes = params
+        .capabilities
+        .workspace
+        .as_ref()
+        .and_then(|workspace| workspace.inlay_hint.as_ref())
+        .and_then(|hints| hints.refresh_support)
+        .unwrap_or(false);
+    let options = params.initialization_options.clone().unwrap_or_default();
     let result = InitializeResult {
         capabilities: capabilities(encoding),
         server_info: Some(ServerInfo {
@@ -90,6 +101,8 @@ pub fn serve(connection: &Connection) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
 
     let mut server = Server::new(encoding);
+    server.hint_settings.update(&options);
+    let mut refreshes_sent = 0;
     let send = |message: Message| {
         connection
             .sender
@@ -138,6 +151,14 @@ pub fn serve(connection: &Connection) -> Result<(), String> {
                 for notification in server.flush() {
                     send(Message::Notification(notification))?;
                 }
+                if std::mem::take(&mut server.hints_changed) && refreshes {
+                    refreshes_sent += 1;
+                    send(Message::Request(Request::new(
+                        format!("struck-inlay-hint-refresh-{refreshes_sent}").into(),
+                        "workspace/inlayHint/refresh".to_owned(),
+                        serde_json::Value::Null,
+                    )))?;
+                }
             }
         }
     }
@@ -172,6 +193,7 @@ fn capabilities(encoding: Encoding) -> ServerCapabilities {
         document_formatting_provider: Some(OneOf::Left(true)),
         document_symbol_provider: Some(OneOf::Left(true)),
         workspace_symbol_provider: Some(OneOf::Left(true)),
+        inlay_hint_provider: Some(OneOf::Left(true)),
         semantic_tokens_provider: Some(
             lsp_types::SemanticTokensServerCapabilities::SemanticTokensOptions(
                 lsp_types::SemanticTokensOptions {
@@ -221,6 +243,10 @@ pub(crate) struct Server {
     /// Log lines waiting for the next `flush`.
     logs: Vec<Notification>,
     checks: usize,
+    /// Which kinds of inlay hint to send, from the client's settings.
+    pub(crate) hint_settings: inlay_hints::HintSettings,
+    /// Whether the settings changed since the client last fetched hints.
+    pub(crate) hints_changed: bool,
 }
 
 impl Server {
@@ -233,6 +259,8 @@ impl Server {
             published: BTreeMap::new(),
             logs: Vec::new(),
             checks: 0,
+            hint_settings: inlay_hints::HintSettings::default(),
+            hints_changed: false,
         }
     }
 
@@ -269,6 +297,7 @@ impl Server {
             "textDocument/signatureHelp" => self.signature_help(request.params),
             "textDocument/documentSymbol" => self.document_symbols(request.params),
             "textDocument/semanticTokens/full" => self.semantic_tokens(request.params),
+            "textDocument/inlayHint" => self.inlay_hints(request.params),
             "workspace/symbol" => self.workspace_symbols(request.params),
             "textDocument/codeAction" => self.code_actions(request.params),
             method => {
@@ -659,8 +688,50 @@ impl Server {
         serde_json::to_value(actions).map_err(|error| error.to_string())
     }
 
-    /// `textDocument/documentSymbol`, over SAI `symbol.outline`: the
-    /// file's declarations, a test by its written name (05 §13.08).
+    /// `textDocument/inlayHint`: SAI `hints.list` over the visible range,
+    /// the kinds the settings turn on (04 §11.03.17).
+    fn inlay_hints(&mut self, params: serde_json::Value) -> Result<serde_json::Value, String> {
+        let params = serde_json::from_value::<lsp_types::InlayHintParams>(params)
+            .map_err(|error| error.to_string())?;
+        let settings = self.hint_settings;
+        if !settings.types && !settings.chains {
+            return Ok(serde_json::json!([]));
+        }
+        let Some(document) = self.documents.get(params.text_document.uri.as_str()) else {
+            return Ok(serde_json::Value::Null);
+        };
+        let Some((root, path)) = document.place.clone() else {
+            return Ok(serde_json::Value::Null);
+        };
+        let text = document.text.clone();
+        let Open {
+            texts: open, parts, ..
+        } = self.open_in(&root);
+        let (path, first) = match parts.joined(&path) {
+            Some((joined, part)) => (joined.to_owned(), part.start),
+            None => (path, 0),
+        };
+        let byte = |at| (position::offset_of(&text, at, self.encoding) + first) as u32;
+        let range = crate::source::SourceRange {
+            path: path.clone(),
+            start_byte: byte(params.range.start),
+            end_byte: byte(params.range.end),
+        };
+        let request = SaiRequest::HintsList(crate::sai::HintsListParams {
+            path,
+            range: Some(range),
+            sources: Some(overlays(&open)),
+            expected_snapshot: None,
+        });
+        let hints = match self.session(&root).call(request) {
+            Ok(SaiResponse::HintsList(result)) => result.hints,
+            Ok(_) => return Ok(serde_json::Value::Null),
+            Err(error) => return Err(crate::sai::sai_error(&error)),
+        };
+        let hints = inlay_hints::encode(&text, first, &hints, settings, self.encoding);
+        serde_json::to_value(hints).map_err(|error| error.to_string())
+    }
+
     /// `textDocument/semanticTokens/full`: SAI `tokens.classify` of the
     /// document, each name colored by what it resolves to (04 §11.03.16).
     /// A layer file of the prelude gets the tokens of its own bytes.
@@ -699,6 +770,8 @@ impl Server {
         .map_err(|error| error.to_string())
     }
 
+    /// `textDocument/documentSymbol`, over SAI `symbol.outline`: the
+    /// file's declarations, a test by its written name (05 §13.08).
     fn document_symbols(&mut self, params: serde_json::Value) -> Result<serde_json::Value, String> {
         let params = serde_json::from_value::<lsp_types::DocumentSymbolParams>(params)
             .map_err(|error| error.to_string())?;
@@ -939,6 +1012,11 @@ impl Server {
                         self.mark(&document.place);
                     }
                 }
+            }
+            "workspace/didChangeConfiguration" => {
+                let before = self.hint_settings;
+                self.hint_settings.update(&params["settings"]["struck"]);
+                self.hints_changed |= self.hint_settings != before;
             }
             _ => {}
         }

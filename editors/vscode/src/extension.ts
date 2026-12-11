@@ -65,6 +65,15 @@ async function startServer(): Promise<boolean> {
   const clientOptions: LanguageClientOptions = {
     documentSelector: [{ scheme: "file", language: "struck" }],
     outputChannelName: "Struck",
+    // The `struck` settings, at start and on each change: the server reads
+    // `struck.inlayHints.*` at each request.
+    initializationOptions: {
+      inlayHints: {
+        types: vscode.workspace.getConfiguration("struck").get<boolean>("inlayHints.types", true),
+        chains: vscode.workspace.getConfiguration("struck").get<boolean>("inlayHints.chains", false),
+      },
+    },
+    synchronize: { configurationSection: "struck" },
   };
   const started = new LanguageClient("struck", "Struck", serverOptions, clientOptions);
   try {

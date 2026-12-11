@@ -22,3 +22,4 @@ The compiler is the source of truth for AI agents, not merely a binary producer.
 14. [Schema: `signature.help`](./11.03.14-schema-signature-help.md): the signature of the call at a cursor, for editors.
 15. [Schemas: `symbol.search`, `symbol.implementations`](./11.03.15-schemas-symbol-search-symbol-implementations.md): finding a declaration by name, and a trait's impls, for editors.
 16. [Schema: `tokens.classify`](./11.03.16-schema-tokens-classify.md): what each name in a file resolves to, for semantic highlighting.
+17. [Schema: `hints.list`](./11.03.17-schema-hints-list.md): the inferred types and pipeline facts an editor shows beside the code.

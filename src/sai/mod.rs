@@ -17,6 +17,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 pub use at::{LocalBinding, SymbolAt, SymbolAtKind, SymbolAtParams, SymbolAtResult};
+pub use hints::{Hint, HintKind, HintsListParams, HintsListResult};
 pub use implementations::{
     Implementation, SymbolImplementationsParams, SymbolImplementationsResult,
 };
@@ -49,6 +50,7 @@ pub const METHODS: &[&str] = &[
     "symbol.search",
     "symbol.implementations",
     "tokens.classify",
+    "hints.list",
 ];
 
 const DEFAULT_MAX_BYTES: u32 = 262_144;
@@ -592,6 +594,8 @@ pub enum SaiRequest {
     SymbolImplementations(SymbolImplementationsParams),
     #[serde(rename = "tokens.classify")]
     TokensClassify(TokensClassifyParams),
+    #[serde(rename = "hints.list")]
+    HintsList(HintsListParams),
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -633,6 +637,8 @@ pub enum SaiResponse {
     SymbolImplementations(SymbolImplementationsResult),
     #[serde(rename = "tokens.classify")]
     TokensClassify(TokensClassifyResult),
+    #[serde(rename = "hints.list")]
+    HintsList(HintsListResult),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -711,6 +717,7 @@ mod format;
 mod fuzz_tests;
 mod handlers;
 mod helpers;
+mod hints;
 mod implementations;
 mod outline;
 mod references;

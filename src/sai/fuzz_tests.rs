@@ -475,6 +475,16 @@ fn requests(
         }),
     ));
     requests.push((
+        "hints.list",
+        json!({
+            "path": "src/main.sr",
+            "sources": [
+                { "path": "types/main.srd", "source": types },
+                { "path": "src/main.sr", "source": code }
+            ]
+        }),
+    ));
+    requests.push((
         "symbol.outline",
         json!({
             "path": "src/main.sr",

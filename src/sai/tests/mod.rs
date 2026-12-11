@@ -11,6 +11,7 @@ mod ffi;
 mod field_shorthand;
 mod format;
 mod generic;
+mod hints;
 mod implementations;
 mod layout;
 mod modes;

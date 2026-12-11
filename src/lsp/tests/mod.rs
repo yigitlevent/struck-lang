@@ -1525,3 +1525,5 @@ fn accepts_semantic_tokens_with_their_legend() {
     ]);
     assert!(data == expected, "tokens {data}");
 }
+
+mod inlay_hints;
