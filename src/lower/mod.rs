@@ -27,6 +27,7 @@ mod data;
 mod drops;
 mod dynamic;
 mod flatten;
+mod foreign_tables;
 mod memory;
 pub use memory::PANIC_VALUE;
 mod numbers;
@@ -292,6 +293,9 @@ struct Lowerer<'a> {
     /// Each row view type (`Row<T>`, `RowMut<T>`) made so far, with its
     /// row record's index.
     row_views: HashMap<u32, u32>,
+    /// Each imported function's table and row view parameters, by symbol
+    /// (04 §12.06).
+    foreign_tables: HashMap<String, Vec<Option<foreign_tables::TableArgument>>>,
     /// Each row record of a sub-table of a table of a union, by its
     /// variant: the variant's fields (02 §07.01).
     variant_row_ids: BTreeMap<SymbolKey, u32>,
@@ -334,6 +338,7 @@ impl<'a> Lowerer<'a> {
             sequence_dyns: BTreeMap::new(),
             vtables: BTreeMap::new(),
             row_views: HashMap::new(),
+            foreign_tables: HashMap::new(),
             variant_row_ids: BTreeMap::new(),
             variant_rows: HashMap::new(),
             coercions: checked
@@ -571,13 +576,18 @@ impl<'a> Lowerer<'a> {
                 key.name
             )));
         };
-        let params = params
-            .iter()
-            .map(|ty| self.ir_type(ty))
-            .collect::<Result<_, _>>()
-            .map_err(error)?;
+        let mut ir_params = Vec::new();
+        let mut tables = Vec::new();
+        for ty in &params {
+            let (ty, table) = self.foreign_parameter(ty).map_err(error)?;
+            ir_params.push(ty);
+            tables.push(table);
+        }
+        if tables.iter().any(Option::is_some) {
+            self.foreign_tables.insert(symbol.clone(), tables);
+        }
         let result = self.ir_type(&result).map_err(error)?;
-        self.runtime_extern(&symbol, params, result);
+        self.runtime_extern(&symbol, ir_params, result);
         Ok(symbol)
     }
 
@@ -2994,6 +3004,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
         loc: Loc,
     ) -> Value {
         let args = self.loaded_copy_reads(&callee, args);
+        let args = self.columns_arguments(&callee, args, loc);
         match ty {
             IrType::Never => {
                 self.terminate(

@@ -213,6 +213,7 @@ let totalHealth(players: Table<Player>): f32 {
 - [§12.03 WASI](./04-compiler/12.03-wasi.md)
 - [§12.04 Cross-compilation interface](./04-compiler/12.04-cross-compilation-interface.md)
 - [§12.05 C compatibility and FFI](./04-compiler/12.05-c-compatibility-and-ffi.md)
+- [§12.06 Tables across the C ABI](./04-compiler/12.06-tables-across-the-c-abi.md)
 
 ### [05 AI-native design and developer tooling](./05-tooling/index.md)
 

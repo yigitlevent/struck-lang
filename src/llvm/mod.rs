@@ -39,7 +39,8 @@ use crate::ir::{
 };
 
 use types::{
-    bytes_text, c_params, c_result, int_text, is_text, param_type, quote, return_type, shown_name,
+    bytes_text, c_params, c_result, c_word, int_text, is_text, param_type, quote, return_type,
+    shown_name,
 };
 pub use types::{is_memory, llvm_type};
 
@@ -235,14 +236,14 @@ pub fn emit_for(
             .signature
             .params
             .iter()
-            .map(c_params)
+            .map(|ty| c_params(ty, module))
             .collect::<Result<Vec<_>, _>>()?
             .concat()
             .join(", ");
         let _ = writeln!(
             out,
             "declare {} @{}({params})",
-            c_result(&item.signature.result)?,
+            c_result(&item.signature.result, module)?,
             quote(&item.symbol)
         );
     }
@@ -460,8 +461,8 @@ impl<'m> Emitter<'m> {
             if c && is_text(ty) {
                 params.push(format!("ptr %a{index}.p, i64 %a{index}.n"));
             } else if c && is_memory(ty) {
-                // `Option` of a raw pointer, as its address (02 §06.06).
-                params.push(format!("ptr %a{index}"));
+                // One word: a raw pointer's address or a handle (04 §12.06).
+                params.push(format!("{} %a{index}", c_word(ty, f.emitter.module)));
             } else if c {
                 params.push(format!("{}{} %a{index}", llvm_type(ty)?, c_extension(ty)));
             } else {
@@ -536,7 +537,8 @@ impl<'m> Emitter<'m> {
                 );
             }
             if c && is_memory(&ty) {
-                let _ = writeln!(start, "  store ptr %a{index}, ptr %l{index}");
+                let word = c_word(&ty, f.emitter.module);
+                let _ = writeln!(start, "  store {word} %a{index}, ptr %l{index}");
             } else if is_memory(&ty) {
                 let size = f.emitter.layout(&ty)?.size;
                 if size > 0 {
@@ -630,7 +632,7 @@ impl<'m> Emitter<'m> {
             out,
             "define {linkage}{} @{}({}){attributes} !dbg !{scope} {{",
             if c {
-                c_result(&function.result)?
+                c_result(&function.result, f.emitter.module)?
             } else {
                 return_type(&function.result)?
             },

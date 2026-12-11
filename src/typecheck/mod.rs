@@ -1260,6 +1260,44 @@ pub(crate) fn crossing_raw_pointer(ty: &Type) -> Option<(bool, &Type)> {
     raw_pointer(ty)
 }
 
+/// Whether `ty` is a `Handle<T>` or `Option` of one: either crosses to C
+/// by value as one `u64`, 0 for `None` (04 §12.06).
+pub(crate) fn crossing_handle(ty: &Type) -> bool {
+    let handle = |ty: &Type| matches!(ty, Type::Named(key, _) if is_prelude_type(key, "Handle"));
+    match ty {
+        Type::Named(key, arguments) if is_prelude_type(key, "Option") => {
+            arguments.first().is_some_and(handle)
+        }
+        ty => handle(ty),
+    }
+}
+
+/// What C sees of `ty` when it is a table or a row view (04 §12.06): its
+/// row type, and for a row view whether it is `RowMut`.
+pub(crate) fn crossing_table(ty: &Type) -> Option<(TableCrossing, &Type)> {
+    let Type::Named(key, arguments) = ty else {
+        return None;
+    };
+    let crossing = if is_prelude_type(key, "Table") {
+        TableCrossing::Table
+    } else if is_prelude_type(key, "Row") {
+        TableCrossing::Row
+    } else if is_prelude_type(key, "RowMut") {
+        TableCrossing::RowMut
+    } else {
+        return None;
+    };
+    Some((crossing, arguments.first()?))
+}
+
+/// How a table-shaped value crosses to C (04 §12.06).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TableCrossing {
+    Table,
+    Row,
+    RowMut,
+}
+
 pub(crate) fn is_box(key: &SymbolKey) -> bool {
     key.kind == crate::resolver::SymbolKind::Type
         && key.name == "Box"

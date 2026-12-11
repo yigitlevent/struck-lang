@@ -19,6 +19,7 @@ mod basics;
 mod closure;
 mod collections;
 mod destructor;
+mod ffi_tables;
 mod generic;
 mod literals;
 mod loops;

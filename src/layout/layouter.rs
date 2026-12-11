@@ -429,7 +429,7 @@ impl Layouter<'_> {
 }
 
 /// Maps each type parameter of `name` to its argument.
-fn instantiate(
+pub(super) fn instantiate(
     name: &str,
     parameters: &[NodeKey],
     arguments: &[Type],

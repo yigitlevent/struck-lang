@@ -753,6 +753,16 @@ uint64_t struck_handles_find(const struck_handles *h, uint32_t slot, uint32_t ge
   return h->slots[slot].row;
 }
 
+/* For C code that reads a table (04 §12.06): the row of `handle`, packed
+ * as `slot | generation << 32`, or UINT64_MAX when it is stale, is 0
+ * (`None`), or there are no handles (a row view's record). */
+uint64_t struck_handle_row(const struck_handles *h, uint64_t handle)
+{
+  if (h == NULL)
+    return UINT64_MAX;
+  return struck_handles_find(h, (uint32_t)handle, (uint32_t)(handle >> 32));
+}
+
 void struck_handles_insert_at(struck_handles *h, uint64_t at, uint64_t count)
 {
   h->rows = grown(h->rows, count, count + 1, sizeof(uint32_t));

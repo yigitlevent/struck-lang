@@ -390,6 +390,14 @@ pub(crate) fn layout_inspect(
             result["table"] = json!(table);
         }
     }
+    // What C sees of a table (04 §12.06).
+    if let Some((crate::typecheck::TableCrossing::Table, row)) =
+        crate::typecheck::crossing_table(&ty).filter(|_| session.at_least("1.23.0"))
+    {
+        if let Ok(c_table) = layout::c_table(row, &table) {
+            result["c_declaration"] = json!(c_table.declaration());
+        }
+    }
     output_options(
         "layout.inspect",
         original_params,

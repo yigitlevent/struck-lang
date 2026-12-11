@@ -1088,6 +1088,12 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         cause: "The parameter, result, or data type has no supported mapping to the C ABI.",
     },
     DiagnosticCode {
+        code: "A0003",
+        summary: "Column left out of a table's C record",
+        rule: "abi.column_left_out",
+        cause: "A note: a table crosses to C as a record of column pointers (04 §12.06), and a column whose type has no C mapping (a `String`, a `Box`) is not in it. C can't read that column; the others cross.",
+    },
+    DiagnosticCode {
         code: "M0001",
         summary: "Manifest is not valid JSON",
         rule: "manifest.syntax",

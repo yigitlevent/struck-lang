@@ -162,6 +162,7 @@
     - [§12.03 WASI](design/04-compiler/12.03-wasi.md)
     - [§12.04 Cross-compilation interface](design/04-compiler/12.04-cross-compilation-interface.md)
     - [§12.05 C compatibility and FFI](design/04-compiler/12.05-c-compatibility-and-ffi.md)
+    - [§12.06 Tables across the C ABI](design/04-compiler/12.06-tables-across-the-c-abi.md)
   - [05 AI-native design and developer tooling](design/05-tooling/index.md)
     - [§13.01 Source-level requirements](design/05-tooling/13.01-source-level-requirements.md)
     - [§13.02 Semantic budget](design/05-tooling/13.02-semantic-budget.md)

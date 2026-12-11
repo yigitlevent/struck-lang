@@ -368,8 +368,10 @@ pub fn type_table(project: &ResolvedProject, types: &TypeCheckOutput) -> TypeTab
 }
 
 pub use crate::typecheck::primitive_type;
+pub use c_columns::{c_table, CColumn, CColumns, CTable};
 
 mod algorithms;
+mod c_columns;
 mod helpers;
 mod layouter;
 

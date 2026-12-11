@@ -2,9 +2,9 @@
 //! terminators.
 
 use super::{
-    c_extension, c_result, int_text, is_memory, is_text, llvm_type, param_type, quote, return_type,
-    FnEmitter, ABORT_BOUNDARY, ABORT_BOUNDS, ABORT_DIVIDE_BY_ZERO, ABORT_OVERFLOW, ABORT_PANIC,
-    ABORT_UNREACHABLE,
+    c_extension, c_result, c_word, int_text, is_memory, is_text, llvm_type, param_type, quote,
+    return_type, FnEmitter, ABORT_BOUNDARY, ABORT_BOUNDS, ABORT_DIVIDE_BY_ZERO, ABORT_OVERFLOW,
+    ABORT_PANIC, ABORT_UNREACHABLE,
 };
 use crate::ir::layout;
 use crate::ir::{
@@ -755,9 +755,10 @@ impl FnEmitter<'_, '_> {
                         values.push(format!("ptr {address}"));
                         values.push(format!("i64 {length}"));
                     } else if c && is_memory(ty) {
-                        // `Option` of a raw pointer: its one word (02 §06.06).
-                        let address = self.value(format!("load ptr, ptr {value}"));
-                        values.push(format!("ptr {address}"));
+                        // One word: a raw pointer or a handle (04 §12.06).
+                        let word = c_word(ty, self.emitter.module);
+                        let loaded = self.value(format!("load {word}, ptr {value}"));
+                        values.push(format!("{word} {loaded}"));
                     } else if c {
                         values.push(format!("{}{} {value}", llvm_type(ty)?, c_extension(ty)));
                     } else {
@@ -765,7 +766,7 @@ impl FnEmitter<'_, '_> {
                     }
                 }
                 let result = if c {
-                    c_result(&signature.result)?
+                    c_result(&signature.result, self.emitter.module)?
                 } else {
                     return_type(&signature.result)?
                 };
@@ -784,9 +785,10 @@ impl FnEmitter<'_, '_> {
                         }
                     }
                     (Some(place), false) if c && is_memory(&signature.result) => {
+                        let word = c_word(&signature.result, self.emitter.module);
                         let result = self.value(call);
                         let (address, _) = self.address(place)?;
-                        self.line(format!("store ptr {result}, ptr {address}"));
+                        self.line(format!("store {word} {result}, ptr {address}"));
                     }
                     (Some(place), false) => {
                         let result = self.value(call);
@@ -810,9 +812,10 @@ impl FnEmitter<'_, '_> {
             TerminatorKind::Return(Operand::Copy(place) | Operand::Move(place))
                 if self.function.abi == Abi::C && is_memory(&self.function.result) =>
             {
+                let word = c_word(&self.function.result, self.emitter.module);
                 let (address, _) = self.address(place)?;
-                let value = self.value(format!("load ptr, ptr {address}"));
-                self.line(format!("ret ptr {value}"));
+                let value = self.value(format!("load {word}, ptr {address}"));
+                self.line(format!("ret {word} {value}"));
             }
             TerminatorKind::Return(operand) => {
                 if is_memory(&self.function.result) {

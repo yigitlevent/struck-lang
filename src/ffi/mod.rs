@@ -17,7 +17,7 @@ use crate::ast::{
     ExternItem, Function, ReceiverMode, Statement, TypeExpression,
 };
 use crate::diagnostic::Diagnostic;
-use crate::layout::{primitive_type, record_table, type_name, RecordEntry};
+use crate::layout::{primitive_type, type_name, RecordEntry, TypeTable};
 use crate::resolver::{
     NodeKey, ReferenceTarget, ResolvedModule, ResolvedProject, SymbolKey, SymbolKind,
 };
@@ -41,7 +41,7 @@ pub fn validate_ffi_for(
     target: &crate::layout::Target,
 ) -> Vec<Diagnostic> {
     let references = &project.reference_index;
-    let records = record_table(project, checked);
+    let layout = crate::layout::type_table(project, checked);
     let foreign = foreign_import_symbols(project);
     let mut diagnostics = Vec::new();
 
@@ -58,7 +58,7 @@ pub fn validate_ffi_for(
                 target,
                 extern_decl,
                 references,
-                &records,
+                &layout,
                 checked,
                 &mut diagnostics,
             );

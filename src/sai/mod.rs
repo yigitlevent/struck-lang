@@ -415,6 +415,9 @@ pub struct LayoutInspectResult {
     /// A `Table<T>`'s columns (1.6.0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub table: Option<crate::layout::TableFacts>,
+    /// The C text of a `Table<T>`'s columns records (1.23.0; 04 §12.06).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c_declaration: Option<String>,
     pub meta: ResultMeta,
 }
 
