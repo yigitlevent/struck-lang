@@ -13,13 +13,19 @@ Thanks for wanting to help. This page says how to set up, what a change must inc
 
 You need:
 
-- Rust 1.85 or newer, with `rustfmt` and `clippy`.
+- rustup. `rust-toolchain.toml` picks the version (the crate still builds on 1.85, its minimum).
 - `clang`. CI uses clang 23, and the vectorizer tests pin what that version vectorizes. Without `clang`, the native tests are skipped.
 - Node.js, only if you change the VS Code extension in [`editors/vscode/`](./editors/vscode/).
 
 ```sh
 cargo build
 cargo run -- --help        # the commands, from source
+```
+
+Turn on the pre-commit hook once per clone. It runs CI's checks on the staged files: format and Clippy when the commit stages Rust files, and JSON and the type check when it stages files of the VS Code extension:
+
+```sh
+git config core.hooksPath .githooks
 ```
 
 ## Make the change
