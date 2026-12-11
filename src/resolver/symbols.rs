@@ -152,6 +152,8 @@ impl<'a> ModuleResolver<'a> {
                                 }
                             }
                         }
+                    } else if let TypeDefinition::Nominal(base) = &type_decl.definition {
+                        self.resolve_type(base);
                     }
                     self.type_parameters.pop();
                 }

@@ -18,12 +18,14 @@ pub(super) fn contents(
             let DeclarationKind::Type(declaration) = &declaration.kind else {
                 continue;
             };
-            let fields: Vec<&crate::ast::FieldDeclaration> = match &declaration.definition {
-                TypeDefinition::Record(fields) => fields.iter().collect(),
+            let fields: Vec<&crate::ast::TypeExpression> = match &declaration.definition {
+                TypeDefinition::Record(fields) => fields.iter().map(|field| &field.ty).collect(),
                 TypeDefinition::Union(variants) => variants
                     .iter()
                     .flat_map(|variant| variant.fields.iter().flatten())
+                    .map(|field| &field.ty)
                     .collect(),
+                TypeDefinition::Nominal(base) => vec![base],
                 TypeDefinition::Schema(_) => continue,
             };
             let key = SymbolKey {
@@ -38,7 +40,7 @@ pub(super) fn contents(
                 .collect();
             let types = fields
                 .iter()
-                .filter_map(|field| context.written_type(module.id, &field.ty))
+                .filter_map(|ty| context.written_type(module.id, ty))
                 .collect();
             found.insert(key, (parameters, types));
         }

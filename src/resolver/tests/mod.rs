@@ -1025,7 +1025,7 @@ const TRAITS: &str = "type Circle = { radius: f32; }\
      type Counter = { count: i32; }\
      trait Shape2d = { let area(this): f32; }\
      trait Stream = { type Item; let next(mut this): Option<Self.Item>; }\
-     trait From<T> = { let from(value: T): Self; }";
+     trait Convert<T> = { let from(value: T): Self; }";
 
 #[test]
 fn accepts_traits_self_and_associated_types() {
@@ -1150,13 +1150,13 @@ fn accepts_two_impls_of_a_generic_trait_for_one_type() {
         &format!(
             "{TRAITS}\
              trait Into<T> = {{ type Unit; let into(this): T; }}\
-             impl Circle = {{ when From<i32> {{ }} }}\
-             impl Circle = {{ when From<f32> {{ }} }}\
+             impl Circle = {{ when Convert<i32> {{ }} }}\
+             impl Circle = {{ when Convert<f32> {{ }} }}\
              impl Circle = {{ when Into<i32> {{ type Unit = i32; }} }}\
              impl Circle = {{ when Into<f32> {{ type Unit = f32; }} }}"
         ),
-        "impl Circle = { when From<i32> { let from(value) { return { radius: 1.0 }; } } }\
-         impl Circle = { when From<f32> { let from(value) { return { radius: value }; } } }\
+        "impl Circle = { when Convert<i32> { let from(value) { return { radius: 1.0 }; } } }\
+         impl Circle = { when Convert<f32> { let from(value) { return { radius: value }; } } }\
          impl Circle = { when Into<i32> { let into(this) { let unit: Self.Unit = 1; return unit; } } }\
          impl Circle = { when Into<f32> { let into(this) { let unit: Self.Unit = 1.0; return unit; } } }",
     );
@@ -1185,7 +1185,7 @@ fn accepts_trait_bounds_and_calls_through_a_type_parameter() {
     let resolved = resolve_with(
         TRAITS,
         "let first<S: Stream<Item = E>, E>(mut s: S): Option<E> { return s.next(); }\
-         let convert<T>(value: f32): T where T: From<f32> { return T.from(value); }",
+         let convert<T>(value: f32): T where T: Convert<f32> { return T.from(value); }",
     );
     assert!(
         resolved.diagnostics.is_empty(),
@@ -1204,7 +1204,7 @@ fn accepts_trait_bounds_and_calls_through_a_type_parameter() {
             _ => None,
         })
         .collect();
-    assert_eq!(traits, ["Stream", "From"], "{:?}", resolved.references);
+    assert_eq!(traits, ["Stream", "Convert"], "{:?}", resolved.references);
     let mut bounds: Vec<String> = resolved
         .type_parameters
         .iter()
@@ -1212,7 +1212,7 @@ fn accepts_trait_bounds_and_calls_through_a_type_parameter() {
         .flat_map(|(_, info)| info.bounds.clone())
         .collect();
     bounds.sort();
-    assert_eq!(bounds, ["From<f32>", "Stream<Item = E>"]);
+    assert_eq!(bounds, ["Convert<f32>", "Stream<Item = E>"]);
     assert_eq!(
         resolved
             .trait_bounds

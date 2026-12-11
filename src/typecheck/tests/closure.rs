@@ -541,11 +541,11 @@ fn rejects_a_name_that_is_neither_variant_nor_method() {
 #[test]
 fn rejects_an_overloaded_method_value_without_an_expected_type() {
     let types = format!(
-        "{TRAITS} impl Meters = {{ when From<i32> {{ }} }}\
-         impl Meters = {{ when From<f32> {{ }} }}"
+        "{TRAITS} impl Meters = {{ when Convert<i32> {{ }} }}\
+         impl Meters = {{ when Convert<f32> {{ }} }}"
     );
-    let bodies = "impl Meters = { when From<i32> { let from(value) { return { value: 1.0 }; } } }\
-                  impl Meters = { when From<f32> { let from(value) { return { value: value }; } } }";
+    let bodies = "impl Meters = { when Convert<i32> { let from(value) { return { value: 1.0 }; } } }\
+                  impl Meters = { when Convert<f32> { let from(value) { return { value: value }; } } }";
     let diagnostics = check_source(
         &types,
         &format!("{bodies} let main(): unit {{ let f = Meters.from; }}"),

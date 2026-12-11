@@ -14,6 +14,7 @@ mod generic;
 mod implementations;
 mod layout;
 mod modes;
+mod nominal;
 mod pipeline_names;
 mod protocol;
 mod raw_pointers;

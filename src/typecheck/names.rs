@@ -143,7 +143,7 @@ impl<'a> TypeChecker<'a> {
             return match &declaration.definition {
                 TypeDefinition::Record(fields) => Some(fields.clone()),
                 TypeDefinition::Schema(fields) => Some(fields.clone()),
-                TypeDefinition::Union(_) => None,
+                TypeDefinition::Union(_) | TypeDefinition::Nominal(_) => None,
             };
         }
         if key.kind == SymbolKind::Variant {

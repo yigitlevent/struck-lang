@@ -106,7 +106,11 @@ pub(super) fn check_function_item(
         };
         // A `mut` parameter passes a pointer, a record read a pointer to a
         // constant, and a `move` parameter is refused (04 §12.05).
-        let written = resolve_type_expr(module, references, ty_expr);
+        // A nominal type crosses as its base (01 §05.07).
+        let written = crate::typecheck::crossing_base(
+            &resolve_type_expr(module, references, ty_expr),
+            &checked.copy_types,
+        );
         // A `mut` parameter's type may be written `&mut Table<T>` already.
         let bare = match &written {
             Type::Reference { target, .. } => target.as_ref(),
@@ -173,7 +177,10 @@ pub(super) fn check_function_item(
         );
         parameter_types.push(ty);
     }
-    let result = resolve_type_expr(module, references, &function.result);
+    let result = crate::typecheck::crossing_base(
+        &resolve_type_expr(module, references, &function.result),
+        &checked.copy_types,
+    );
     check_crossing_type(
         module,
         function.span,
@@ -199,7 +206,10 @@ pub(super) fn check_data_item(
     checked: &TypeCheckOutput,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    let ty = resolve_type_expr(module, references, &data.ty);
+    let ty = crate::typecheck::crossing_base(
+        &resolve_type_expr(module, references, &data.ty),
+        &checked.copy_types,
+    );
     check_data_type(module, &data.name, data.span, &ty, records, diagnostics);
     if data.direction == ExternDirection::Export {
         check_export_data(module, data, &ty, checked, diagnostics);

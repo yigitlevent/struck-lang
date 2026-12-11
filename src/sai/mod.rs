@@ -409,6 +409,9 @@ pub struct TypeInspectResult {
     /// missing one (1.24.0; 01 §05.04.07).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub derived_traits: Vec<crate::semantic::DerivedTraitInfo>,
+    /// A nominal type's base type (1.28.0; 01 §05.07).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<crate::semantic::TypeExpr>,
     pub meta: ResultMeta,
 }
 

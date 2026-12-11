@@ -540,6 +540,7 @@ pub(super) fn type_infos_for_module(
                     variants: Vec::new(),
                     thread_safety: None,
                     derived_traits: Vec::new(),
+                    base: None,
                     associated_types: trait_decl
                         .associated_types
                         .iter()
@@ -594,6 +595,11 @@ pub(super) fn type_infos_for_module(
                     field_infos(resolved, module, fields),
                     Vec::new(),
                 ),
+                TypeDefinition::Nominal(_) => (TypeDefinitionKind::Nominal, Vec::new(), Vec::new()),
+            };
+            let base = match &type_declaration.definition {
+                TypeDefinition::Nominal(base) => type_expr_for_expression(resolved, module, base),
+                _ => None,
             };
             let mut fields = fields;
             fields.sort_by(|left, right| left.name.cmp(&right.name));
@@ -631,6 +637,7 @@ pub(super) fn type_infos_for_module(
                 }),
                 thread_safety: None,
                 derived_traits: Vec::new(),
+                base,
             })
         })
         .collect()

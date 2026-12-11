@@ -22,6 +22,19 @@ impl<'a> TypeChecker<'a> {
             {
                 self.state.pretyped[&module.key(expression.id)].clone()
             }
+            // An argument a nominal type's call inferred, then left
+            // (01 §05.07).
+            _ if !self.state.inferred_ahead.is_empty()
+                && self
+                    .state
+                    .inferred_ahead
+                    .contains_key(&module.key(expression.id)) =>
+            {
+                self.state
+                    .inferred_ahead
+                    .remove(&module.key(expression.id))
+                    .unwrap_or(Type::Error)
+            }
             // `let c: Code = 42;` builds the union's literal variant `42`.
             _ if literal_variant.is_some() => literal_variant.unwrap_or(Type::Error),
             // A `$` has the type of the parameter it stands for.
@@ -222,6 +235,9 @@ impl<'a> TypeChecker<'a> {
         literal: &Literal,
         expected: Option<&Type>,
     ) -> Type {
+        if let Some(ty) = self.literal_as_nominal(module_index, expression, expected) {
+            return ty;
+        }
         let ty = match self.open_literal_type(literal, expected) {
             Some(open) => open,
             None => self.literal_type_expecting(literal, expected),
@@ -1225,6 +1241,19 @@ impl<'a> TypeChecker<'a> {
     ) -> Result<Type, Type> {
         let span = call.span;
         let module = &self.project.modules[module_index];
+        // `Length.from(x)`, `f32.from(len)`, `Vec.view(s)`: the calls a
+        // nominal type answers (01 §05.07).
+        if let ExpressionKind::Field { value, name } = &callee.kind {
+            if explicit.is_none() && self.may_be_nominal_call(module_index, value, name, arguments)
+            {
+                if let Some(ty) =
+                    self.infer_nominal_call(module_index, call, value, name, &arguments[0])
+                {
+                    self.expect_call_result(&ty, expected, module.source.range(span));
+                    return Err(ty);
+                }
+            }
+        }
         let ty = match &callee.kind {
             // `Box.new(value)` and its allocator-aware forms: the only ways
             // to build a box (02 §07.06).

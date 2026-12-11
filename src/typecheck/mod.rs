@@ -35,6 +35,8 @@ mod literals;
 mod match_arm;
 mod modes;
 mod names;
+mod nominal;
+pub use nominal::{crossing_base, nominal_layers, NominalCall};
 mod operators;
 mod parallel;
 mod places;
@@ -55,6 +57,11 @@ pub use traits::Implementation;
 pub fn check_types(project: &ResolvedProject) -> TypeCheckOutput {
     TypeChecker::new(project).check()
 }
+/// The one field a nominal value has after the check (01 §05.07): the
+/// stages after the checker see `type X = nominal T;` as a record of a `T`.
+/// The checker gives it no field, so no source names it.
+pub const NOMINAL_FIELD: &str = "base";
+
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Type {
     Unit,
@@ -462,6 +469,9 @@ pub struct TypeCheckOutput {
     /// the impl's type for each parameter of the default body (`Self`, the
     /// trait's own, its associated types), in terms of the impl's own.
     pub inherited: BTreeMap<(NodeKey, String), Vec<(NodeKey, Type)>>,
+    /// Each call a nominal type answers (01 §05.07), keyed by the call:
+    /// `elaborate` turns it into a record form.
+    pub nominal_calls: BTreeMap<NodeKey, NominalCall>,
     pub diagnostics: Vec<Diagnostic>,
 }
 #[derive(Clone)]
@@ -597,6 +607,7 @@ impl<'a> TypeChecker<'a> {
         self.convert_bounds();
         self.check_dyn_traits();
         self.check_trait_impls();
+        self.check_given_from_impls();
         self.collect_derived_parts();
         self.check_global_bindings();
         self.check_global_cycles();
@@ -732,6 +743,7 @@ impl<'a> TypeChecker<'a> {
             sort_keys,
             closure_thread_safety,
             inherited,
+            nominal_calls: self.output.nominal_calls,
             diagnostics: self.output.diagnostics,
         }
     }

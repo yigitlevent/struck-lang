@@ -47,11 +47,11 @@ fn accepts_inspecting_the_bounds_of_a_generic_function() {
     let project = temp_project(
         "type Meters = { value: f32; }\
          trait Stream = { type Item; let next(mut this): Option<Self.Item>; }\
-         trait From<T> = { let from(move value: T): Self; }\
-         impl Meters = { when From<i32>; }\
-         impl Meters = { when From<f32>; }",
-        "impl Meters = { when From<i32> { let from(value) { return { value: 1.0 }; } } }\
-         impl Meters = { when From<f32> { let from(value) { return { value: value }; } } }\
+         trait Convert<T> = { let from(move value: T): Self; }\
+         impl Meters = { when Convert<i32>; }\
+         impl Meters = { when Convert<f32>; }",
+        "impl Meters = { when Convert<i32> { let from(value) { return { value: 1.0 }; } } }\
+         impl Meters = { when Convert<f32> { let from(value) { return { value: value }; } } }\
          let first<S: Stream<Item = E>, E>(mut s: S): Option<E> where E: Copy { return s.next(); }",
     );
     let sai = sai(&project);

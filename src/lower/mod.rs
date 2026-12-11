@@ -28,6 +28,7 @@ mod derived;
 mod drops;
 mod dynamic;
 mod flatten;
+mod foreign_nominals;
 mod foreign_tables;
 mod memory;
 pub use memory::PANIC_VALUE;
@@ -300,6 +301,10 @@ struct Lowerer<'a> {
     /// Each imported function's table and row view parameters, by symbol
     /// (04 §12.06).
     foreign_tables: HashMap<String, Vec<Option<foreign_tables::TableArgument>>>,
+    /// Each imported function with a nominal parameter or result, by
+    /// symbol: the nominal layers each parameter is unwrapped from and the
+    /// result is wrapped in (04 §12.05).
+    foreign_nominals: HashMap<String, foreign_nominals::NominalCrossing>,
     /// Each row record of a sub-table of a table of a union, by its
     /// variant: the variant's fields (02 §07.01).
     variant_row_ids: BTreeMap<SymbolKey, u32>,
@@ -343,6 +348,7 @@ impl<'a> Lowerer<'a> {
             vtables: BTreeMap::new(),
             row_views: HashMap::new(),
             foreign_tables: HashMap::new(),
+            foreign_nominals: HashMap::new(),
             variant_row_ids: BTreeMap::new(),
             variant_rows: HashMap::new(),
             coercions: checked
@@ -561,6 +567,21 @@ impl<'a> Lowerer<'a> {
         });
     }
 
+    /// The IR record types of the nominal layers of `ty`, outermost
+    /// first, and the type it crosses the C ABI as (04 §12.05).
+    fn nominal_crossing(&mut self, ty: &Type) -> Result<(Vec<u32>, Type), String> {
+        let (layers, base) =
+            crate::typecheck::nominal_layers(ty, &self.checked.analysis.types.copy_types);
+        let mut records = Vec::new();
+        for layer in &layers {
+            let IrType::Named(record) = self.ir_type(layer)? else {
+                return Err("a nominal type that isn't a record".to_owned());
+            };
+            records.push(record);
+        }
+        Ok((records, base))
+    }
+
     /// An imported C function (04 §12.05): an extern under its C name,
     /// declared the first time it is called or named.
     fn foreign_function(&mut self, key: &SymbolKey, function: &ExternFunction) -> Lowered<String> {
@@ -582,15 +603,29 @@ impl<'a> Lowerer<'a> {
         };
         let mut ir_params = Vec::new();
         let mut tables = Vec::new();
+        let mut unwrapped = Vec::new();
         for ty in &params {
-            let (ty, table) = self.foreign_parameter(ty).map_err(error)?;
+            let (layers, base) = self.nominal_crossing(ty).map_err(error)?;
+            let (ty, table) = self.foreign_parameter(&base).map_err(error)?;
             ir_params.push(ty);
             tables.push(table);
+            unwrapped.push(layers);
         }
         if tables.iter().any(Option::is_some) {
             self.foreign_tables.insert(symbol.clone(), tables);
         }
+        let (wrapped, result) = self.nominal_crossing(&result).map_err(error)?;
         let result = self.ir_type(&result).map_err(error)?;
+        if !wrapped.is_empty() || unwrapped.iter().any(|layers| !layers.is_empty()) {
+            self.foreign_nominals.insert(
+                symbol.clone(),
+                foreign_nominals::NominalCrossing {
+                    parameters: unwrapped,
+                    result: wrapped,
+                    base: result.clone(),
+                },
+            );
+        }
         self.runtime_extern(&symbol, ir_params, result);
         Ok(symbol)
     }
@@ -613,18 +648,51 @@ impl<'a> Lowerer<'a> {
             )));
         };
         let mut locals = Vec::new();
+        let mut unwrapped = Vec::new();
         for param in &params {
+            let (layers, base) = self.nominal_crossing(param).map_err(error)?;
             locals.push(ir::Local {
-                ty: self.ir_type(param).map_err(error)?,
+                ty: self.ir_type(&base).map_err(error)?,
                 name: None,
             });
+            unwrapped.push(layers);
         }
-        let result = self.ir_type(&result).map_err(error)?;
+        let (wrapped, base_result) = self.nominal_crossing(&result).map_err(error)?;
+        let inner_result = self.ir_type(&result).map_err(error)?;
+        let result = self.ir_type(&base_result).map_err(error)?;
         let count = locals.len() as u32;
         locals.push(ir::Local {
-            ty: result.clone(),
+            ty: inner_result,
             name: None,
         });
+        // A nominal parameter arrives as its base and is wrapped, layer by
+        // layer, before the call; a nominal result leaves as its base
+        // (04 §12.05).
+        let mut statements = Vec::new();
+        let mut args = Vec::new();
+        for (index, layers) in unwrapped.iter().enumerate() {
+            let mut value = Operand::Copy(Place::local(index as u32));
+            for layer in layers.iter().rev() {
+                let local = locals.len() as u32;
+                locals.push(ir::Local {
+                    ty: IrType::Named(*layer),
+                    name: None,
+                });
+                statements.push(ir::Statement {
+                    kind: StatementKind::Assign(
+                        Place::local(local),
+                        Rvalue::Aggregate(ir::AggregateKind::Record(*layer), vec![value]),
+                    ),
+                    loc: None,
+                });
+                value = Operand::Move(Place::local(local));
+            }
+            args.push(value);
+        }
+        let mut returned = Place::local(count);
+        for _ in &wrapped {
+            returned.projections.push(ir::Projection::Field(0));
+        }
         let terminator = |kind| ir::Terminator { kind, loc: None };
         self.module.functions.push(ir::Function {
             symbol: name.to_owned(),
@@ -635,21 +703,17 @@ impl<'a> Lowerer<'a> {
             result,
             blocks: vec![
                 ir::Block {
-                    statements: Vec::new(),
+                    statements,
                     terminator: terminator(ir::TerminatorKind::Call {
                         callee: ir::Callee::Direct(internal),
-                        args: (0..count)
-                            .map(|at| Operand::Copy(Place::local(at)))
-                            .collect(),
+                        args,
                         destination: Some(Place::local(count)),
                         next: Some(1),
                     }),
                 },
                 ir::Block {
                     statements: Vec::new(),
-                    terminator: terminator(ir::TerminatorKind::Return(Operand::Move(
-                        Place::local(count),
-                    ))),
+                    terminator: terminator(ir::TerminatorKind::Return(Operand::Move(returned))),
                 },
             ],
             loc: None,
@@ -3026,6 +3090,10 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
     ) -> Value {
         let args = self.loaded_copy_reads(&callee, args);
         let args = self.columns_arguments(&callee, args, loc);
+        let (args, wrapped) = self.nominal_arguments(&callee, args);
+        if let Some((records, base)) = wrapped {
+            return self.finish_nominal_call(callee, args, &records, base, loc);
+        }
         match ty {
             IrType::Never => {
                 self.terminate(

@@ -9,9 +9,10 @@ use std::collections::BTreeMap;
 
 pub const SCHEMA_VERSION: &str = "1.11.0";
 pub const SUPPORTED_SCHEMA_VERSIONS: &[&str] = &[
-    "1.27.0", "1.26.0", "1.25.0", "1.24.0", "1.23.0", "1.22.0", "1.21.0", "1.20.0", "1.19.0",
-    "1.18.0", "1.17.0", "1.16.0", "1.15.0", "1.14.0", "1.13.0", "1.12.0", "1.11.0", "1.10.0",
-    "1.9.0", "1.8.0", "1.7.0", "1.6.0", "1.5.0", "1.4.0", "1.3.0", "1.2.0", "1.1.0", "1.0.0",
+    "1.28.0", "1.27.0", "1.26.0", "1.25.0", "1.24.0", "1.23.0", "1.22.0", "1.21.0", "1.20.0",
+    "1.19.0", "1.18.0", "1.17.0", "1.16.0", "1.15.0", "1.14.0", "1.13.0", "1.12.0", "1.11.0",
+    "1.10.0", "1.9.0", "1.8.0", "1.7.0", "1.6.0", "1.5.0", "1.4.0", "1.3.0", "1.2.0", "1.1.0",
+    "1.0.0",
 ];
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -315,6 +316,10 @@ pub struct TypeInfo {
     /// absent when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub derived_traits: Vec<DerivedTraitInfo>,
+    /// A nominal type's base type (schema 1.28.0, 01 §05.07); absent for
+    /// every other type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<TypeExpr>,
 }
 
 /// One trait a type has, or lacks, from its parts (01 §05.04.07).
@@ -386,6 +391,8 @@ pub enum TypeDefinitionKind {
     Schema,
     /// A `trait` (schema 1.4.0).
     Trait,
+    /// `type X = nominal T;` (schema 1.28.0, 01 §05.07).
+    Nominal,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -510,6 +517,7 @@ pub fn build_semantic_model(resolved: &ResolvedProject, analysis: Checked<'_>) -
             table: None,
             thread_safety: None,
             derived_traits: Vec::new(),
+            base: None,
         })
         .collect::<Vec<_>>();
     types.extend(
@@ -538,7 +546,7 @@ pub fn build_semantic_model(resolved: &ResolvedProject, analysis: Checked<'_>) -
     for info in &mut types {
         if matches!(
             info.kind,
-            TypeDefinitionKind::Record | TypeDefinitionKind::Union
+            TypeDefinitionKind::Record | TypeDefinitionKind::Union | TypeDefinitionKind::Nominal
         ) {
             let key = SymbolKey {
                 module: info.r#type.module.split(':').map(str::to_owned).collect(),

@@ -32,12 +32,10 @@ fn files_with(folder: &Path, extensions: &[&str], files: &mut Vec<PathBuf>) {
     }
 }
 
-/// The pages of the reference: every Markdown file under `docs/design/`
-/// except the drafts, which are not normative.
+/// The pages of the reference: every Markdown file under `docs/design/`.
 fn design_pages() -> Vec<PathBuf> {
     let mut pages = Vec::new();
     files_with(&design_root(), &["md"], &mut pages);
-    pages.retain(|page| !file_name(page).starts_with("xx-"));
     pages
 }
 
@@ -288,18 +286,13 @@ fn problem_with(citation: &Citation) -> Option<String> {
 }
 
 #[test]
-fn rejects_design_links_to_plans_and_drafts() {
+fn rejects_design_links_to_plans_and_the_roadmap() {
     let mut found = Vec::new();
     for page in site_pages() {
         let text = fs::read_to_string(&page).expect("the page is text");
         for (number, line) in prose_lines(&text) {
             for target in link_targets(line) {
-                let draft = target
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or(target)
-                    .starts_with("xx-");
-                if target.contains("plan/") || target.contains("roadmap") || draft {
+                if target.contains("plan/") || target.contains("roadmap") {
                     found.push(format!("{}:{number}: {target}", shown(&page)));
                 }
             }
@@ -307,7 +300,7 @@ fn rejects_design_links_to_plans_and_drafts() {
     }
     assert!(
         found.is_empty(),
-        "plans, the roadmap and the drafts change all the time; a design page links none of them:\n{}",
+        "plans and the roadmap change all the time; a design page links neither:\n{}",
         found.join("\n")
     );
 }

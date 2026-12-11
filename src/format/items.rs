@@ -284,6 +284,8 @@ impl Builder<'_> {
                 });
                 out.push(list);
             }
+            // `nominal T` stays on the declaration's line.
+            TypeDefinition::Nominal(_) => {}
         }
     }
 

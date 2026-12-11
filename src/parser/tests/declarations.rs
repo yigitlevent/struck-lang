@@ -1160,3 +1160,42 @@ fn rejects_a_when_section_in_a_trait_impl() {
 fn accepts_when_as_a_reserved_word() {
     assert!(crate::lexer::is_reserved_word("when"));
 }
+
+#[test]
+fn accepts_a_nominal_type_over_a_plain_and_a_generic_base() {
+    let output = parse_files(
+        "type Length = nominal f32;\
+         type Stack<T> = nominal Vec<T>;",
+        "",
+    );
+    assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    let DeclarationKind::Type(length) = &output.module.declarations[0].kind else {
+        panic!("expected a type declaration");
+    };
+    let TypeDefinition::Nominal(base) = &length.definition else {
+        panic!("expected a nominal type {:?}", length.definition);
+    };
+    assert_eq!(base.path, ["f32"], "the base {base:?}");
+    let DeclarationKind::Type(stack) = &output.module.declarations[1].kind else {
+        panic!("expected a type declaration");
+    };
+    let TypeDefinition::Nominal(base) = &stack.definition else {
+        panic!("expected a nominal type {:?}", stack.definition);
+    };
+    assert_eq!(stack.type_parameters.len(), 1, "{stack:?}");
+    assert!(
+        base.path == ["Vec"] && base.arguments.len() == 1,
+        "the base {base:?}"
+    );
+}
+
+#[test]
+fn rejects_nominal_with_no_base_type() {
+    let output = parse_files("type Length = nominal;", "");
+    let codes: Vec<&str> = output
+        .diagnostics
+        .iter()
+        .map(|diagnostic| diagnostic.code.as_str())
+        .collect();
+    assert_eq!(codes, ["P0001"], "{:?}", output.diagnostics);
+}

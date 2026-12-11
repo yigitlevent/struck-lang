@@ -34,6 +34,9 @@ impl DerivedPart {
                 self.name,
                 display_type(ty)
             ),
+            None if self.name == NOMINAL_FIELD => {
+                format!("its base type `{}`", display_type(ty))
+            }
             None if self.name.parse::<usize>().is_ok() => {
                 format!("its element {} (`{}`)", self.name, display_type(ty))
             }
@@ -86,6 +89,16 @@ impl<'a> TypeChecker<'a> {
                             ty,
                         });
                     }
+                }
+                // Its base is its one part; `Show` is not derived for it
+                // (01 §05.07).
+                TypeDefinition::Nominal(base) => {
+                    let ty = self.declared_type(module_index, base);
+                    parts.push(DerivedPart {
+                        variant: None,
+                        name: NOMINAL_FIELD.to_owned(),
+                        ty,
+                    });
                 }
                 TypeDefinition::Union(variants) => {
                     for variant in variants {
@@ -204,6 +217,10 @@ impl<'a> TypeChecker<'a> {
             Type::Named(key, arguments) => {
                 let key = self.variant_parent_key(key).unwrap_or_else(|| key.clone());
                 if !derives(&key) {
+                    return Derived::Outside;
+                }
+                // A nominal type shows itself only through its own impl.
+                if name == "Show" && self.declarations.nominal_bases.contains_key(&key) {
                     return Derived::Outside;
                 }
                 let Some(parts) = self.declarations.derived_parts.get(&key) else {

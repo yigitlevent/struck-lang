@@ -326,6 +326,9 @@ impl Walker<'_> {
         self.write_variant(expression);
         self.children(expression);
         let key = self.key(expression.id);
+        if let Some(call) = self.types.nominal_calls.get(&key).copied() {
+            self.nominal_call(expression, call);
+        }
         let marked = matches!(
             expression.kind,
             ExpressionKind::Unary {
@@ -585,6 +588,64 @@ impl Walker<'_> {
         self.known
             .get(&key)
             .map_or(Type::Error, |(ty, _)| ty.clone())
+    }
+
+    /// A call a nominal type answers (01 §05.07), as the record of one
+    /// field the stages after the checker see: `X.from(t)` becomes
+    /// `{ base: t }`, `T.from(x)` becomes `x.base`, and `B.view(x)`
+    /// becomes `&x.base`. The call's node keeps its type.
+    fn nominal_call(&mut self, expression: &mut Expression, call: super::NominalCall) {
+        let ExpressionKind::Call { arguments, .. } = &mut expression.kind else {
+            return;
+        };
+        let Some(argument) = arguments.pop() else {
+            return;
+        };
+        let field = |value: Expression| ExpressionKind::Field {
+            value: Box::new(value),
+            name: super::NOMINAL_FIELD.to_owned(),
+        };
+        match call {
+            super::NominalCall::Wrap => {
+                expression.kind = ExpressionKind::Record {
+                    type_path: None,
+                    fields: vec![RecordInitializer::Field {
+                        name: super::NOMINAL_FIELD.to_owned(),
+                        name_span: crate::source::Span { start: 0, end: 0 },
+                        value: argument,
+                    }],
+                };
+            }
+            super::NominalCall::Unwrap => expression.kind = field(argument),
+            super::NominalCall::View => {
+                let key = self.key(expression.id);
+                let base = match self.type_of(key) {
+                    Type::Reference { target, .. } => *target,
+                    other => other,
+                };
+                let id = crate::ast::NodeId(self.next);
+                self.next += 1;
+                let inner = Expression {
+                    id,
+                    kind: field(argument),
+                    span: expression.span,
+                };
+                let new = self.key(id);
+                self.types.elaborated.insert(new);
+                if let Some((_, range)) = self.known.get(&key) {
+                    self.added.insert(new, range.clone());
+                    self.types.expressions.push(TypedExpression {
+                        node: new,
+                        range: range.clone(),
+                        ty: base,
+                    });
+                }
+                expression.kind = ExpressionKind::Unary {
+                    operator: UnaryOperator::BorrowShared,
+                    operand: Box::new(inner),
+                };
+            }
+        }
     }
 
     /// Replaces `expression` with `operator expression`, of type `ty`. A

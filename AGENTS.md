@@ -11,15 +11,15 @@
 
 ## Status
 
-[docs/plan/roadmap.md](docs/plan/roadmap.md) lists the work still to do, in order, with dependencies and estimates.
+[docs/plan/roadmap.md](docs/plan/roadmap.md) links the pages of `docs/plan/roadmap/`, which list the work still to do, in order, with dependencies and estimates.
 
 ## Layout
 
 - `src/<stage>/`: one folder per stage. Order: lexer → parser → project → resolver → typecheck → ownership (cfg/build/flow) → effects (declared effects, fusion) → ffi/layout. `driver::analyze` runs them all. `sai/` + `jsonrpc/` serve the semantic model.
 - `docs/design/`: language reference, the source of truth. Code follows the docs. `00-intro.md` lists every page. One folder per document (`02-memory/`), one page per section (`06.03-allocation.md`), and a folder with numbered pages for a long section (`06.01-ownership-and-borrowing/06.01.02-moves.md`).
-- Docs site: `docs/introduction.md` is its entry page, `docs/SUMMARY.md` its table of contents (a test checks it lists every page of `docs/book/` and `docs/design/` except the `xx-` drafts), `docs/book.toml` its mdBook config. `.github/workflows/docs-site.yml` deploys it to GitHub Pages on its own whenever a push to `main` changes `docs/`; there is no manual run. `docs/plan/` and the drafts are not on the site.
-- `docs/design/xx-roadmapped.md`: drafts that roadmap rows link, deleted section by section as rows are done. `docs/design/xx-not-roadmapped.md`: ideas, findings and post-1.0 extensions with no row. Neither is normative.
-- `docs/plan/roadmap.md`: the work still to do. `docs/plan/planNNN.md`: the plan of the row in progress, deleted when it is done.
+- Docs site: `docs/introduction.md` is its entry page, `docs/SUMMARY.md` its table of contents (a test checks it lists every page of `docs/book/` and `docs/design/`), `docs/book.toml` its mdBook config. `.github/workflows/docs-site.yml` deploys it to GitHub Pages on its own whenever a push to `main` changes `docs/`; there is no manual run. `docs/plan/` is not on the site.
+- `docs/plan/roadmap-rows-details.md`: the designs that roadmap rows link, deleted section by section as rows are done. Not normative. An idea with no row is a line of the roadmap's "Maybe" table, and one that was turned down a line of its "Not planned" section.
+- `docs/plan/roadmap.md`: the work still to do. It holds the contents table (rows per table) and the columns and rules, and links one page per area in `docs/plan/roadmap/` (`language.md`, `tooling.md`), with `maybe.md` and `not-planned.md` beside them. `docs/plan/planNNN.md`: the plan of the row in progress, deleted when it is done.
 - `editors/`: editor support, one folder per editor (`vscode/`).
 - `stl/types/core/<layer>.srd` + `stl/src/core/<layer>.sr`: the standard library's sources (02 §08.02), one file per layer (`core`, `alloc`, `collections`, `io`, `concurrent`), laid out as a Struck package with no manifest. `src/project/prelude.rs` joins them in that order into the two prelude texts, `<core>/prelude.srd` and `<core>/prelude.sr`, which are the one module `core`. Put a declaration in its layer's file. Every library name is ambient: no `import` names one. The manifest field that picks layers is `stl`. A change to these files moves the positions in `tests/fixtures/ir/source/*.ir`: re-pin them.
 - `src/project/known.rs`: the one table of what the compiler knows about prelude operations by name (allocates, destroys elements, chain role). Add an operation's facts there, never as a name list in a stage.
@@ -38,6 +38,7 @@
   - If it can't: the plan has one step for each stage the form reaches: typecheck, ownership, interpreter, lowering, LLVM, SAI.
 - **New inference rule:** the plan names the type-checker phase that decides the new form and, if it can't be decided where it is seen, the deferred list it joins (04 §11.01 "Type checker phases"). `infer_expression`, `infer_call` and `check_statement` are each a `match` that names one method per form: a new form gets its own method, never an inline arm.
 - **Open items:** nothing "Not done" or deferred may live only in a plan. Add it to the roadmap as a row, with its prerequisites, estimate and description, after the rows it needs.
+- **Bugs found along the way:** when work turns up a bug it wasn't looking for, fix it then if the fix is small (about an hour: one cause, one place, a failing test first), and say so in the report. Otherwise report it and add it as a row of `docs/plan/roadmap/bugs.md`, with the smallest program that shows it, the code it gives and the section it breaks.
 - **Test-first:** every new rule starts as a failing test.
 - **Diagnostics:** `Diagnostic::error(code, message, range)`; the catalog gives the rule, so a code has one rule. In a checker, `self.error(code, message, range)` pushes it. Codes are `XNNNN` (L lexer, P parse, R resolution, T type, O ownership, U unsafe, A ABI, B layout, F FFI, M manifest, V verification: a test that failed, W lint warning). Rules use dot form (`ownership.destructor_effect`). Every emitted code must be registered in `src/diagnostic/catalog.rs` (a test checks this). Tests assert pinned codes. No conformance golden may break unless the change intends it.
 - **Names as values:** an effect is an `effect::Effect`, never a string: compare `Effect::Panic`, and turn a set into names only in a message or the semantic model. Build a method's or variant's key with `SymbolKey::member` and split it with `split_member`, never with `format!` or `split`.
@@ -48,7 +49,7 @@
   - A rule about code is shown by an example that `struck check` accepts, or rejects with the stated code.
   - One home per concept: explain it on one page and link to that page from the others.
   - No word about time (`today`, `yet`, `planned`, `already`): a page states the design, and what isn't built is a roadmap row. Only the SAI changelog says when.
-  - No link to a plan, the roadmap or an `xx-` draft.
+  - No link to a plan, the roadmap or `roadmap-rows-details.md`.
   - Code cites a section as `02 §06.01`, with a heading in quotes when it helps (`04 §11.01 "Check time"`). Renaming a heading the code cites breaks the test.
 - **Keywords:** add them only in `src/lexer/helpers.rs`. Project paths check them through `lexer::is_reserved_word`.
 - **SAI:** every feature exposes its model through SAI. A new entry point that checks outside source must run on `driver::on_large_stack`.

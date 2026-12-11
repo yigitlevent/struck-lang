@@ -280,6 +280,10 @@ pub(crate) fn type_inspect(
             table.sorted.clear();
         }
     }
+    if !session.at_least("1.28.0") && info.kind == crate::semantic::TypeDefinitionKind::Nominal {
+        info.kind = crate::semantic::TypeDefinitionKind::Record;
+        info.base = None;
+    }
     output_options(
         "type.inspect",
         original_params,

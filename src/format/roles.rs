@@ -105,6 +105,7 @@ impl Walk<'_> {
                     TypeDefinition::Record(fields) | TypeDefinition::Schema(fields) => {
                         self.fields(fields)
                     }
+                    TypeDefinition::Nominal(base) => self.ty(base),
                     TypeDefinition::Union(variants) => {
                         for variant in variants {
                             if let Some(fields) = &variant.fields {

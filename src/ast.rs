@@ -92,6 +92,9 @@ pub enum TypeDefinition {
     Record(Vec<FieldDeclaration>),
     Union(Vec<VariantDeclaration>),
     Schema(Vec<FieldDeclaration>),
+    /// `type X = nominal T;`: `T`'s representation with its own identity
+    /// (01 §05.07).
+    Nominal(TypeExpression),
 }
 
 #[derive(Clone, Debug, PartialEq)]

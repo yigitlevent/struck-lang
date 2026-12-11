@@ -257,8 +257,12 @@ pub fn record_table(
             let crate::ast::DeclarationKind::Type(type_decl) = &declaration.kind else {
                 continue;
             };
-            let crate::ast::TypeDefinition::Record(fields) = &type_decl.definition else {
-                continue;
+            // A nominal type is laid out as a record of its base, the one
+            // field its checked shape has (01 §05.07).
+            let fields: &[crate::ast::FieldDeclaration] = match &type_decl.definition {
+                crate::ast::TypeDefinition::Record(fields) => fields,
+                crate::ast::TypeDefinition::Nominal(_) => &[],
+                _ => continue,
             };
             let type_fields = fields;
             let key = SymbolKey {

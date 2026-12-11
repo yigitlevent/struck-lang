@@ -92,7 +92,7 @@ const TRAITS: &str = "type Circle = { radius: f32; }\
      type Meters = { value: f32; }\
      trait Shape2d = { let area(this): f32; }\
      trait Stream = { type Item; let next(mut this): Option<Self.Item>; }\
-     trait From<T> = { let from(move value: T): Self; }";
+     trait Convert<T> = { let from(move value: T): Self; }";
 
 // `Fn` bounds pass functions and closures to
 // generic code.

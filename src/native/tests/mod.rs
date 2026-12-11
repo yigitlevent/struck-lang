@@ -26,6 +26,7 @@ mod ffi_tables;
 mod generic;
 mod literals;
 mod loops;
+mod nominal;
 mod parallel;
 mod pattern;
 mod performance;

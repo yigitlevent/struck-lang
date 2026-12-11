@@ -71,6 +71,9 @@ pub(super) struct Declarations {
     pub(super) inherited: BTreeMap<(NodeKey, String), Vec<(NodeKey, Type)>>,
     /// Each type's parts that a derived impl reaches (01 §05.04.07).
     pub(super) derived_parts: BTreeMap<SymbolKey, Vec<derived::DerivedPart>>,
+    /// Each nominal type's parameters and base type, in those parameters
+    /// (01 §05.07).
+    pub(super) nominal_bases: BTreeMap<SymbolKey, (Vec<NodeKey>, Type)>,
     /// The types and traits being answered, each assumed to hold while its
     /// parts are checked, so a recursive type qualifies.
     pub(super) derived_assumed: std::cell::RefCell<Vec<(Type, String)>>,
@@ -85,6 +88,10 @@ pub(super) struct InferenceState {
     /// value is checked once, and its stage's call reads the type here
     /// (06 §15.08 "Pipeline-directed names").
     pub(super) pretyped: HashMap<NodeKey, Type>,
+    /// The type of a call's argument inferred to decide whether a nominal
+    /// type answers the call (01 §05.07), by node: the call that goes on
+    /// reads it here, once.
+    pub(super) inferred_ahead: HashMap<NodeKey, Type>,
     /// The next fresh node id of each module, for the qualifiers of short
     /// stages.
     pub(super) next_nodes: HashMap<crate::resolver::ModuleId, u32>,
@@ -232,6 +239,7 @@ pub(super) struct Output {
     /// `TypeCheckOutput::parameter_modes`.
     pub(super) parameter_modes: BTreeMap<NodeKey, crate::ast::ParameterMode>,
     pub(super) owned_lets: BTreeMap<NodeKey, NodeKey>,
+    pub(super) nominal_calls: BTreeMap<NodeKey, super::NominalCall>,
     /// The field accesses that name a flattened field of a table.
     pub(super) flattened_columns: BTreeSet<NodeKey>,
 }

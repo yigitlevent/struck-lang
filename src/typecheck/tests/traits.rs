@@ -221,7 +221,7 @@ fn accepts_calling_trait_methods_on_a_concrete_type() {
             "{TRAITS}\
              impl Circle = {{ when Shape2d {{ }} }}\
              impl Counter = {{ when Stream {{ type Item = i32; }} }}\
-             impl Meters = {{ when From<f32> {{ }} }}"
+             impl Meters = {{ when Convert<f32> {{ }} }}"
         ),
         "impl Circle = { when Shape2d { let area(this) { return this.radius * this.radius; } } }\
          impl Counter = { when Stream { let next(this) {\
@@ -229,7 +229,7 @@ fn accepts_calling_trait_methods_on_a_concrete_type() {
             let item: Self.Item = this.count;\
             return Option.Some { value: item };\
          } } }\
-         impl Meters = { when From<f32> { let from(value) { return { value: value }; } } }\
+         impl Meters = { when Convert<f32> { let from(value) { return { value: value }; } } }\
          let main(): f32 {\
             let circle: Circle = { radius: 2.0; };\
             let mut counter: Counter = { count: 0; };\
@@ -311,12 +311,12 @@ fn rejects_an_impl_method_whose_signature_differs_from_the_trait() {
 fn rejects_wrong_trait_argument_counts() {
     for (trait_ref, signature, body) in [
         (
-            "From",
+            "Convert",
             "let from(value: f32): Self;",
             "let from(value) { return { value: value }; }",
         ),
         (
-            "From<f32, i32>",
+            "Convert<f32, i32>",
             "let from(value: f32): Self;",
             "let from(value) { return { value: value }; }",
         ),
@@ -347,10 +347,10 @@ fn rejects_a_trait_used_as_a_type() {
 // several impls of one generic trait, and associated type bounds.
 const BOUND_IMPLS: &str = "impl Circle = { when Shape2d; }\
      impl Counter = { when Stream { type Item = i32; } }\
-     impl Meters = { when From<f32>; }";
+     impl Meters = { when Convert<f32>; }";
 const BOUND_BODIES: &str = "impl Circle = { when Shape2d { let area(this) { return this.radius; } } }\
      impl Counter = { when Stream { let next(this) { return Option.Some { value: this.count }; } } }\
-     impl Meters = { when From<f32> { let from(value) { return { value: value }; } } }";
+     impl Meters = { when Convert<f32> { let from(value) { return { value: value }; } } }";
 
 #[test]
 fn accepts_calling_trait_methods_through_bounds() {
@@ -360,7 +360,7 @@ fn accepts_calling_trait_methods_through_bounds() {
             "{BOUND_BODIES}\
              let area<S: Shape2d>(shape: S): f32 {{ return shape.area(); }}\
              let first<S: Stream<Item = E>, E>(mut s: S): Option<E> {{ return s.next(); }}\
-             let convert<T>(value: f32): T where T: From<f32> {{ return T.from(value); }}\
+             let convert<T>(value: f32): T where T: Convert<f32> {{ return T.from(value); }}\
              let main(): f32 {{\
                 let circle: Circle = {{ radius: 2.0; }};\
                 let mut counter: Counter = {{ count: 0; }};\
@@ -429,11 +429,11 @@ fn rejects_a_call_no_impl_or_several_impls_accept() {
     let diagnostics = check_source(
         &format!(
             "{TRAITS}\
-             impl Meters = {{ when From<i32> {{ }} }}\
-             impl Meters = {{ when From<i64>; }}"
+             impl Meters = {{ when Convert<i32> {{ }} }}\
+             impl Meters = {{ when Convert<i64>; }}"
         ),
-        "impl Meters = { when From<i32> { let from(value) { return { value: 1.0 }; } } }\
-         impl Meters = { when From<i64> { let from(value) { return { value: 2.0 }; } } }\
+        "impl Meters = { when Convert<i32> { let from(value) { return { value: 1.0 }; } } }\
+         impl Meters = { when Convert<i64> { let from(value) { return { value: 2.0 }; } } }\
          let main() {\
             let none = Meters.from(true);\
             let both = Meters.from(1);\
@@ -442,8 +442,8 @@ fn rejects_a_call_no_impl_or_several_impls_accept() {
     );
     assert_eq!(codes(&diagnostics), ["T0045", "T0046"], "{diagnostics:?}");
     assert!(
-        diagnostics[0].message.contains("From<i32>")
-            && diagnostics[1].message.contains("From<i64>"),
+        diagnostics[0].message.contains("Convert<i32>")
+            && diagnostics[1].message.contains("Convert<i64>"),
         "{diagnostics:?}"
     );
 }
@@ -472,14 +472,14 @@ fn rejects_two_impls_of_one_trait_for_one_type() {
              trait Pair<T, U = T> = {{ let left(this): T; }}\
              impl Circle = {{ when Shape2d {{ }} }}\
              impl Circle = {{ when Shape2d {{ }} }}\
-             impl Meters = {{ when From<f32> {{ }} }}\
-             impl Meters = {{ when From<bool>; }}\
+             impl Meters = {{ when Convert<f32> {{ }} }}\
+             impl Meters = {{ when Convert<bool>; }}\
              impl Counter = {{ when Pair<i32> {{ }} }}\
              impl Counter = {{ when Pair<i32, i32> {{ }} }}"
         ),
         "impl Circle = { when Shape2d { let area(this) { return this.radius; } } }\
-         impl Meters = { when From<f32> { let from(value) { return { value: value }; } } }\
-         impl Meters = { when From<bool> { let from(value) { return { value: 1.0 }; } } }\
+         impl Meters = { when Convert<f32> { let from(value) { return { value: value }; } } }\
+         impl Meters = { when Convert<bool> { let from(value) { return { value: 1.0 }; } } }\
          impl Counter = { when Pair<i32> { let left(this) { return this.count; } } }\
          impl Counter = { when Pair<i32, i32> { let left(this) { return this.count; } } }",
     );

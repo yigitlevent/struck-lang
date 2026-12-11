@@ -194,11 +194,11 @@ fn accepts_inspecting_traits_and_the_traits_a_type_implements() {
     let project = temp_project(
         "type Counter = { count: i32; }\
          trait Stream = { type Item; let next(mut this): Option<Self.Item>; }\
-         trait From<T> = { let from(move value: T): Self; }\
+         trait Convert<T> = { let from(move value: T): Self; }\
          impl Counter = { when Stream { type Item = i32; } }\
-         impl Counter = { when From<i32>; }",
+         impl Counter = { when Convert<i32>; }",
         "impl Counter = { when Stream { let next(this) { return Option.None; } } }\
-         impl Counter = { when From<i32> { let from(value) { return { count: value }; } } }",
+         impl Counter = { when Convert<i32> { let from(value) { return { count: value }; } } }",
     );
     let sai = sai(&project);
     let sequence = call(
@@ -211,7 +211,7 @@ fn accepts_inspecting_traits_and_the_traits_a_type_implements() {
     let from = call(
         &sai,
         "type.inspect",
-        json!({ "type": { "module": "main", "name": "From" } }),
+        json!({ "type": { "module": "main", "name": "Convert" } }),
     );
     assert_eq!(from["type_parameters"], json!(["T"]), "{from}");
     let counter = call(
@@ -225,7 +225,7 @@ fn accepts_inspecting_traits_and_the_traits_a_type_implements() {
             {
                 "kind": "named",
                 "module": "main",
-                "name": "From",
+                "name": "Convert",
                 "arguments": [{ "kind": "primitive", "name": "i32" }]
             },
             { "kind": "named", "module": "main", "name": "Stream", "arguments": [] }

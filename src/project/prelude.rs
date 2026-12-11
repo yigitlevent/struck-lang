@@ -42,6 +42,7 @@ pub const PRELUDE_NAMES: &[&str] = &[
     "Send",
     "Sync",
     "Clone",
+    "From",
     "Show",
     "Ord",
     "Fn",

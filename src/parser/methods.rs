@@ -685,8 +685,10 @@ impl<'a> Parser<'a> {
             }
         } else if self.at_symbol(Symbol::Pipe) {
             TypeDefinition::Union(self.parse_variants()?)
+        } else if !is_schema && self.take_keyword(Keyword::Nominal) {
+            TypeDefinition::Nominal(self.parse_type_expression()?)
         } else {
-            self.unexpected("expected a record body or union variant list");
+            self.unexpected("expected a record body, union variant list or `nominal` and a type");
             return None;
         };
         self.end_declaration("expected `;` after type declaration");

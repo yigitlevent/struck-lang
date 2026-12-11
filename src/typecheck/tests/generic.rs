@@ -281,12 +281,12 @@ fn accepts_impls_of_one_generic_trait_picked_by_argument_type() {
     let diagnostics = check_source(
         &format!(
             "{TRAITS}\
-             impl Meters = {{ when From<f32> {{ }} }}\
-             impl Meters = {{ when From<bool> {{ }} }}"
+             impl Meters = {{ when Convert<f32> {{ }} }}\
+             impl Meters = {{ when Convert<bool> {{ }} }}"
         ),
-        "impl Meters = { when From<f32> { let from(value) { return { value: value }; } } }\
-         impl Meters = { when From<bool> { let from(value) { if (value) { return { value: 1.0 }; } return { value: 0.0 }; } } }\
-         let both<T>(flag: bool, size: f32): T where T: From<bool> + From<f32> {\
+        "impl Meters = { when Convert<f32> { let from(value) { return { value: value }; } } }\
+         impl Meters = { when Convert<bool> { let from(value) { if (value) { return { value: 1.0 }; } return { value: 0.0 }; } } }\
+         let both<T>(flag: bool, size: f32): T where T: Convert<bool> + Convert<f32> {\
             if (flag) { return T.from(size); }\
             return T.from(flag);\
          }\
