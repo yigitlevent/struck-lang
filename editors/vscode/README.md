@@ -49,4 +49,4 @@ code --install-extension struck.vsix --force
 - **Keywords:** the `keywords` patterns in `syntaxes/struck.tmLanguage.json` must list every keyword in `src/lexer/helpers.rs`. The test `lexer::tests::accepts_every_keyword_in_vscode_grammar` fails if they drift.
 - **Other syntax** (operators, literals, comments): update the grammar in the same commit as the lexer or parser change.
 
-The client is `src/extension.ts`, bundled into `out/extension.js` by `npm run build` (`npm run watch` while developing). The server gives diagnostics, quick fixes, hover, go to definition, find references, rename, completion and Format Document; [05 §14.01](../../docs/design/05-tooling/14.01-command-line-interface/index.md) describes them.
+The client is `src/extension.ts`, bundled into `out/extension.js` by `npm run build` (`npm run watch` while developing). The server gives diagnostics, quick fixes, hover, go to definition and implementation, find references, rename, completion, document and workspace symbols, and Format Document; [05 §14.01](../../docs/design/05-tooling/14.01-command-line-interface/index.md) describes them.

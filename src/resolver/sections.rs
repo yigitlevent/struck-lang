@@ -364,7 +364,9 @@ fn repeated_signature(
 }
 
 /// The trait a section names: by its path, or by its name in the section's
-/// module, then among the module's imports, then in the prelude.
+/// module, then among the module's imports, then in any schema module of
+/// the package, where traits are global (06 §15.12), then in the prelude.
+/// The prelude sees only its own.
 fn find_trait<'t>(
     traits: &'t BTreeMap<(Vec<String>, String), TraitDeclaration>,
     module_path: &[String],
@@ -385,7 +387,16 @@ fn find_trait<'t>(
             }
         }
     }
-    traits.get(&(vec![PRELUDE_MODULE.to_owned()], name.clone()))
+    let prelude = vec![PRELUDE_MODULE.to_owned()];
+    if module_path != prelude.as_slice() {
+        if let Some((_, found)) = traits
+            .iter()
+            .find(|((module, trait_name), _)| trait_name == name && *module != prelude)
+        {
+            return Some(found);
+        }
+    }
+    traits.get(&(prelude, name.clone()))
 }
 
 /// A trait method's signature with the trait's type parameters replaced by

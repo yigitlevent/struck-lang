@@ -19,7 +19,7 @@ fn rejects_initializing_version_and_unknown_parameter_fields() {
     );
     assert_eq!(older["schema_version"], "1.3.0");
     assert_eq!(result["compiler_version"], crate::VERSION);
-    assert_eq!(result["methods"].as_array().unwrap().len(), 15);
+    assert_eq!(result["methods"].as_array().unwrap().len(), 17);
     assert_eq!(result["limits"]["default_output_budget"]["max_items"], 200);
     assert_eq!(result["meta"]["truncated"], false);
     assert!(matches!(

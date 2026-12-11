@@ -19,6 +19,24 @@ fn accepts_a_section_whose_signatures_come_from_the_trait() {
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
+// A trait declared in another module's `.srd` is global within the
+// package (06 §15.12), so a section takes its signatures from it.
+#[test]
+fn accepts_a_section_of_a_trait_another_module_declares() {
+    let diagnostics = project_diagnostics(&[
+        ("types/main.srd", SIZE),
+        (
+            "types/geo.srd",
+            "type Tile = { n: i64; } impl Tile = { when Size; }",
+        ),
+        (
+            "src/geo.sr",
+            "impl Tile = { when Size { let size(this) { return this.n; } } }",
+        ),
+    ]);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
 // A section derives only the signatures of the bodies it writes: a
 // required method neither file writes is T0040, as for any impl.
 #[test]

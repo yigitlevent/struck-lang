@@ -1363,3 +1363,120 @@ fn accepts_hover_shows_derived_traits() {
         "the derived traits and the blocker {ledger}"
     );
 }
+
+#[test]
+fn accepts_hover_on_a_variant_shows_its_union() {
+    let types = "type Shape = | Circle { r: i32 } | Dot;";
+    let source = "let area(move shape: Shape): i32 {\n    return match (shape) {\n        .Circle { r } => { r }\n        .Dot => { 0 }\n    };\n}\n";
+    let project = TempProject::with_files("lsp-hover-variant", types, source);
+    let uri = main_uri(&project);
+    let mut server = Server::new(Encoding::Utf16);
+    open(&mut server, &uri, source);
+    let dot = hover_in(&mut server, &uri, source, "Dot =>");
+    assert!(
+        dot.contains("```struck\nShape.Dot\n```"),
+        "the variant with its union {dot}"
+    );
+    let circle = hover_in(&mut server, &uri, source, "Circle {");
+    assert!(
+        circle.contains("```struck\nShape.Circle { r: i32 }\n```"),
+        "the variant with its union and payload {circle}"
+    );
+}
+
+// `workspace/symbol` over SAI `symbol.search`: the open projects'
+// declarations, ranked, each at its file (04 §11.03.15).
+#[test]
+fn accepts_workspace_symbols_of_an_open_project() {
+    let (client, handle) = start();
+    let reply = initialize(&client, json!({}));
+    assert_eq!(
+        reply["result"]["capabilities"]["workspaceSymbolProvider"],
+        json!(true),
+        "{reply}"
+    );
+    shut_down(client, handle);
+
+    let code = "let makeCircle(): Circle {\n    return Circle { radius: 1.0 };\n}\n";
+    let project = crate::test_support::TempProject::with_files(
+        "lsp-workspace-symbols",
+        "type Circle = { radius: f64; }\n",
+        code,
+    );
+    let uri = super::uri::file_uri(&project.path().join("src/main.sr"));
+    let schema_uri = super::uri::file_uri(&project.path().join("types/main.srd"));
+    let mut server = Server::new(Encoding::Utf16);
+    open(&mut server, &uri, code);
+    let response = server.request(Request::new(
+        RequestId::from(30),
+        "workspace/symbol".to_owned(),
+        json!({ "query": "circ" }),
+    ));
+    let symbols = response.result.unwrap_or(Value::Null);
+    assert!(
+        symbols[0]["name"] == "Circle"
+            && symbols[0]["location"]["uri"] == json!(schema_uri)
+            && symbols[1]["name"] == "makeCircle"
+            && symbols[1]["location"]["uri"] == json!(uri)
+            && symbols[1]["location"]["range"]["start"] == json!({ "line": 0, "character": 4 }),
+        "the type, then the function, each at its name {symbols}"
+    );
+    assert!(
+        symbols
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|symbol| !symbol["location"]["uri"].as_str().unwrap().contains('<')),
+        "the prelude has no file to open {symbols}"
+    );
+}
+
+// Go to implementation over SAI `symbol.implementations`: from a trait to
+// each impl's section, and from a trait's method to each impl's method
+// (04 §11.03.15).
+#[test]
+fn accepts_go_to_implementation_of_a_trait_and_its_method() {
+    let (client, handle) = start();
+    let reply = initialize(&client, json!({}));
+    assert_eq!(
+        reply["result"]["capabilities"]["implementationProvider"],
+        json!(true),
+        "{reply}"
+    );
+    shut_down(client, handle);
+
+    let types = "trait Shape = {\n  let area(this): f64;\n}\ntype Circle = { r: f64; }\nimpl Circle = { when Shape; }\ntype Square = { s: f64; }\nimpl Square = { when Shape; }\n";
+    let code = "impl Circle = {\n  when Shape {\n    let area(this) { return this.r; }\n  }\n}\nimpl Square = {\n  when Shape {\n    let area(this) { return this.s; }\n  }\n}\n";
+    let project = crate::test_support::TempProject::with_files("lsp-implementation", types, code);
+    let schema_uri = super::uri::file_uri(&project.path().join("types/main.srd"));
+    let uri = super::uri::file_uri(&project.path().join("src/main.sr"));
+    let mut server = Server::new(Encoding::Utf16);
+    open(&mut server, &schema_uri, types);
+    let at = |line: u64, character: u64| json!({ "textDocument": { "uri": schema_uri }, "position": { "line": line, "character": character } });
+    let response = server.request(Request::new(
+        RequestId::from(31),
+        "textDocument/implementation".to_owned(),
+        at(0, 7),
+    ));
+    let locations = response.result.unwrap_or(Value::Null);
+    assert!(
+        locations.as_array().map(Vec::len) == Some(2)
+            && locations[0]["uri"] == json!(schema_uri)
+            && locations[0]["range"]["start"] == json!({ "line": 4, "character": 21 })
+            && locations[1]["range"]["start"] == json!({ "line": 6, "character": 21 }),
+        "each impl's section, at its trait {locations}"
+    );
+    let response = server.request(Request::new(
+        RequestId::from(32),
+        "textDocument/implementation".to_owned(),
+        at(1, 7),
+    ));
+    let locations = response.result.unwrap_or(Value::Null);
+    assert!(
+        locations.as_array().map(Vec::len) == Some(2)
+            && locations[0]["uri"] == json!(uri)
+            && locations[0]["range"]["start"] == json!({ "line": 2, "character": 8 })
+            && locations[1]["range"]["start"] == json!({ "line": 7, "character": 8 }),
+        "each impl's method {locations}"
+    );
+}

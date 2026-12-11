@@ -500,6 +500,9 @@ impl Finder<'_> {
         word: &str,
         range: &SourceRange,
     ) -> Option<SymbolAt> {
+        if let Some(method) = self.trait_method_here(start, word, range) {
+            return Some(method);
+        }
         let resolved = &self.checked.resolved;
         if let Some(symbol) = resolved
             .symbols
@@ -575,6 +578,51 @@ impl Finder<'_> {
                     })
                 }
                 _ => None,
+            })
+    }
+
+    /// A trait's own method where it is declared: `Trait.method`, which
+    /// no impl's symbol stands for, not the body an impl inherits from it
+    /// (04 §11.03.15).
+    fn trait_method_here(&self, start: usize, word: &str, range: &SourceRange) -> Option<SymbolAt> {
+        let module = self
+            .checked
+            .resolved
+            .modules
+            .iter()
+            .find(|module| module.source_path == self.path)?;
+        module
+            .ast
+            .declarations
+            .iter()
+            .find_map(|declaration| match &declaration.kind {
+                crate::ast::DeclarationKind::Trait(declared) => declared
+                    .methods
+                    .iter()
+                    .find(|method| {
+                        method.name == word
+                            && self.first_in(&module.source.range(method.span), word) == Some(start)
+                    })
+                    .map(|method| (declared, method)),
+                _ => None,
+            })
+            .map(|(declared, method)| SymbolAt {
+                name: word.to_owned(),
+                kind: SymbolAtKind::Method,
+                range: range.clone(),
+                symbol: Some(SymbolRef {
+                    module: module.module_path.join(":"),
+                    name: SymbolKey::member_name(&declared.name, word),
+                    kind: SemanticSymbolKind::Method,
+                }),
+                r#type: None,
+                declarations: vec![module.source.range(method.span)],
+                effects: Vec::new(),
+                effects_computed: false,
+                derived_signature: None,
+                derived_traits: Vec::new(),
+                binding: None,
+                mode: None,
             })
     }
 

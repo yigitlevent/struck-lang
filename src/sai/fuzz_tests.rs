@@ -474,6 +474,35 @@ fn requests(
             ]
         }),
     ));
+    for name in names {
+        for (symbol, kind) in [
+            (name.clone(), "trait"),
+            (format!("{name}.{name}"), "method"),
+        ] {
+            requests.push((
+                "symbol.implementations",
+                json!({
+                    "symbol": { "module": "main", "name": symbol, "kind": kind },
+                    "sources": [
+                        { "path": "types/main.srd", "source": types },
+                        { "path": "src/main.sr", "source": code }
+                    ]
+                }),
+            ));
+        }
+        let query: String = name.chars().step_by(2).collect();
+        requests.push((
+            "symbol.search",
+            json!({
+                "query": query,
+                "limit": 3,
+                "sources": [
+                    { "path": "types/main.srd", "source": types },
+                    { "path": "src/main.sr", "source": code }
+                ]
+            }),
+        ));
+    }
     for &offset in offsets {
         for method in ["symbol.at", "symbol.references", "scope.names"] {
             requests.push((

@@ -85,13 +85,16 @@ pub(crate) fn symbol_references(
             let Some(found) = finder.at(start) else {
                 continue;
             };
-            if !same(&found, &target) {
-                continue;
-            }
+            // Where the target is declared counts whatever is declared
+            // there: an inherited method's is its trait's default, which
+            // `symbol.at` names as the trait's method.
             let declaration = target
                 .declarations
                 .iter()
                 .any(|declared| finder.first_in(declared, &target.name) == Some(start));
+            if !declaration && !same(&found, &target) {
+                continue;
+            }
             references.push(SymbolReference {
                 range: found.range,
                 declaration,

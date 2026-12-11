@@ -165,10 +165,12 @@ fn capabilities(encoding: Encoding) -> ServerCapabilities {
         text_document_sync: Some(TextDocumentSyncCapability::Kind(TextDocumentSyncKind::FULL)),
         hover_provider: Some(HoverProviderCapability::Simple(true)),
         definition_provider: Some(OneOf::Left(true)),
+        implementation_provider: Some(lsp_types::ImplementationProviderCapability::Simple(true)),
         references_provider: Some(OneOf::Left(true)),
         rename_provider: Some(OneOf::Left(true)),
         document_formatting_provider: Some(OneOf::Left(true)),
         document_symbol_provider: Some(OneOf::Left(true)),
+        workspace_symbol_provider: Some(OneOf::Left(true)),
         code_action_provider: Some(CodeActionProviderCapability::Options(CodeActionOptions {
             code_action_kinds: Some(vec![CodeActionKind::QUICKFIX]),
             ..CodeActionOptions::default()
@@ -249,11 +251,13 @@ impl Server {
                 })
             }
             "textDocument/references" => self.references(request.params),
+            "textDocument/implementation" => self.implementations(request.params),
             "textDocument/rename" => self.rename(request.params),
             "textDocument/formatting" => self.formatting(request.params),
             "textDocument/completion" => self.completion(request.params),
             "textDocument/signatureHelp" => self.signature_help(request.params),
             "textDocument/documentSymbol" => self.document_symbols(request.params),
+            "workspace/symbol" => self.workspace_symbols(request.params),
             "textDocument/codeAction" => self.code_actions(request.params),
             method => {
                 return Response::new_err(
@@ -391,6 +395,36 @@ impl Server {
             .iter()
             .filter(|reference| params.context.include_declaration || !reference.declaration)
             .filter_map(|reference| texts.range(&reference.range, self.encoding))
+            .map(|(uri, range)| Location { uri, range })
+            .collect::<Vec<_>>();
+        serde_json::to_value(locations).map_err(|error| error.to_string())
+    }
+
+    /// `textDocument/implementation`: SAI `symbol.implementations` of the
+    /// trait or trait's method at the cursor, each impl's section or method.
+    fn implementations(&mut self, params: serde_json::Value) -> Result<serde_json::Value, String> {
+        let params = serde_json::from_value::<TextDocumentPositionParams>(params)
+            .map_err(|error| error.to_string())?;
+        let Some(cursor) = self.cursor(&params) else {
+            return Ok(serde_json::Value::Null);
+        };
+        let Some(symbol) = self.target(&cursor).and_then(|target| target.symbol) else {
+            return Ok(serde_json::Value::Null);
+        };
+        let request = SaiRequest::SymbolImplementations(crate::sai::SymbolImplementationsParams {
+            symbol,
+            sources: Some(overlays(&cursor.open)),
+            expected_snapshot: None,
+        });
+        let found = match self.session(&cursor.root).call(request) {
+            Ok(SaiResponse::SymbolImplementations(result)) => result.implementations,
+            Ok(_) => return Ok(serde_json::Value::Null),
+            Err(error) => return Err(crate::sai::sai_error(&error)),
+        };
+        let mut texts = cursor.texts();
+        let locations = found
+            .iter()
+            .filter_map(|implementation| texts.range(&implementation.range, self.encoding))
             .map(|(uri, range)| Location { uri, range })
             .collect::<Vec<_>>();
         serde_json::to_value(locations).map_err(|error| error.to_string())
@@ -658,18 +692,7 @@ impl Server {
                 lsp_types::DocumentSymbol {
                     name: symbol.name.clone(),
                     detail: (symbol.kind == SymbolAtKind::Test).then(|| "test".to_owned()),
-                    kind: match symbol.kind {
-                        SymbolAtKind::Type => lsp_types::SymbolKind::STRUCT,
-                        SymbolAtKind::Trait => lsp_types::SymbolKind::INTERFACE,
-                        SymbolAtKind::Method => lsp_types::SymbolKind::METHOD,
-                        SymbolAtKind::Value => lsp_types::SymbolKind::CONSTANT,
-                        SymbolAtKind::Variant => lsp_types::SymbolKind::ENUM_MEMBER,
-                        SymbolAtKind::Field => lsp_types::SymbolKind::FIELD,
-                        SymbolAtKind::Local => lsp_types::SymbolKind::VARIABLE,
-                        SymbolAtKind::Function | SymbolAtKind::Test => {
-                            lsp_types::SymbolKind::FUNCTION
-                        }
-                    },
+                    kind: symbol_kind(symbol.kind),
                     tags: None,
                     deprecated: None,
                     range: range(&symbol.range),
@@ -678,6 +701,59 @@ impl Server {
                 }
             })
             .collect::<Vec<_>>();
+        serde_json::to_value(symbols).map_err(|error| error.to_string())
+    }
+
+    /// `workspace/symbol`: SAI `symbol.search` in each project with an
+    /// open file, at the name of each declaration. The prelude's have no
+    /// file to open, unless the prelude is the project.
+    fn workspace_symbols(
+        &mut self,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let params = serde_json::from_value::<lsp_types::WorkspaceSymbolParams>(params)
+            .map_err(|error| error.to_string())?;
+        let roots = self
+            .documents
+            .values()
+            .filter_map(|document| document.place.as_ref().map(|(root, _)| root.clone()))
+            .collect::<BTreeSet<_>>();
+        let mut symbols = Vec::new();
+        for root in roots {
+            let Open {
+                texts: open, parts, ..
+            } = self.open_in(&root);
+            let request = SaiRequest::SymbolSearch(crate::sai::SymbolSearchParams {
+                query: params.query.clone(),
+                limit: None,
+                sources: Some(overlays(&open)),
+            });
+            let found = match self.session(&root).call(request) {
+                Ok(SaiResponse::SymbolSearch(result)) => result.symbols,
+                Ok(_) => continue,
+                Err(error) => return Err(crate::sai::sai_error(&error)),
+            };
+            let mut texts = diagnostics::Texts {
+                root: &root,
+                open: &open,
+                parts: &parts,
+                read: BTreeMap::new(),
+            };
+            for symbol in found {
+                let Some((uri, range)) = texts.range(&symbol.name_range, self.encoding) else {
+                    continue;
+                };
+                #[allow(deprecated)]
+                symbols.push(lsp_types::SymbolInformation {
+                    name: symbol.name,
+                    kind: symbol_kind(symbol.kind),
+                    tags: None,
+                    deprecated: None,
+                    location: Location { uri, range },
+                    container_name: symbol.container,
+                });
+            }
+        }
         serde_json::to_value(symbols).map_err(|error| error.to_string())
     }
 
@@ -983,6 +1059,20 @@ impl Cursor {
             parts: &self.parts,
             read: BTreeMap::new(),
         }
+    }
+}
+
+/// The LSP kind of a declaration SAI names.
+fn symbol_kind(kind: SymbolAtKind) -> lsp_types::SymbolKind {
+    match kind {
+        SymbolAtKind::Type => lsp_types::SymbolKind::STRUCT,
+        SymbolAtKind::Trait => lsp_types::SymbolKind::INTERFACE,
+        SymbolAtKind::Method => lsp_types::SymbolKind::METHOD,
+        SymbolAtKind::Value => lsp_types::SymbolKind::CONSTANT,
+        SymbolAtKind::Variant => lsp_types::SymbolKind::ENUM_MEMBER,
+        SymbolAtKind::Field => lsp_types::SymbolKind::FIELD,
+        SymbolAtKind::Local => lsp_types::SymbolKind::VARIABLE,
+        SymbolAtKind::Function | SymbolAtKind::Test => lsp_types::SymbolKind::FUNCTION,
     }
 }
 

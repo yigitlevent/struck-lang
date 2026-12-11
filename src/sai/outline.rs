@@ -79,13 +79,13 @@ pub(crate) fn symbol_outline(
     })
 }
 
-struct Outline<'a> {
-    path: &'a str,
-    text: &'a str,
+pub(super) struct Outline<'a> {
+    pub(super) path: &'a str,
+    pub(super) text: &'a str,
 }
 
 impl Outline<'_> {
-    fn declaration(&self, declaration: &Declaration, symbols: &mut Vec<OutlineSymbol>) {
+    pub(super) fn declaration(&self, declaration: &Declaration, symbols: &mut Vec<OutlineSymbol>) {
         let start = declaration
             .attributes
             .iter()
@@ -147,7 +147,13 @@ impl Outline<'_> {
     }
 
     /// A declaration whose name is its first whole word `name` in `span`.
-    fn named(&self, name: &str, kind: SymbolAtKind, span: Span, symbols: &mut Vec<OutlineSymbol>) {
+    pub(super) fn named(
+        &self,
+        name: &str,
+        kind: SymbolAtKind,
+        span: Span,
+        symbols: &mut Vec<OutlineSymbol>,
+    ) {
         let (from, to) = (
             span.start as usize,
             (span.end as usize).min(self.text.len()),

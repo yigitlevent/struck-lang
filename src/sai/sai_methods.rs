@@ -52,6 +52,8 @@ impl Sai {
             "scope.names" => SaiRequest::ScopeNames(decode_params(params)?),
             "symbol.outline" => SaiRequest::SymbolOutline(decode_params(params)?),
             "signature.help" => SaiRequest::SignatureHelp(decode_params(params)?),
+            "symbol.search" => SaiRequest::SymbolSearch(decode_params(params)?),
+            "symbol.implementations" => SaiRequest::SymbolImplementations(decode_params(params)?),
             _ => return Err(SaiCallError::MethodNotFound),
         };
         let result = match self.call(request)? {
@@ -70,6 +72,8 @@ impl Sai {
             SaiResponse::ScopeNames(result) => serde_json::to_value(result),
             SaiResponse::SymbolOutline(result) => serde_json::to_value(result),
             SaiResponse::SignatureHelp(result) => serde_json::to_value(result),
+            SaiResponse::SymbolSearch(result) => serde_json::to_value(result),
+            SaiResponse::SymbolImplementations(result) => serde_json::to_value(result),
         };
         result.map_err(internal_error)
     }
@@ -157,6 +161,12 @@ impl Sai {
             SaiRequest::SignatureHelp(params) => {
                 SaiResponse::SignatureHelp(crate::sai::signature::signature_help(session, params)?)
             }
+            SaiRequest::SymbolSearch(params) => {
+                SaiResponse::SymbolSearch(crate::sai::search::symbol_search(session, params)?)
+            }
+            SaiRequest::SymbolImplementations(params) => SaiResponse::SymbolImplementations(
+                crate::sai::implementations::symbol_implementations(session, params)?,
+            ),
         })
     }
 }

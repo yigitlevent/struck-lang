@@ -150,6 +150,7 @@
       - [§11.03.12 Schema: `layout.inspect`](design/04-compiler/11.03-semantic-analysis-and-the-agent-interface/11.03.12-schema-layout-inspect.md)
       - [§11.03.13 Changelog](design/04-compiler/11.03-semantic-analysis-and-the-agent-interface/11.03.13-changelog.md)
       - [§11.03.14 Schema: `signature.help`](design/04-compiler/11.03-semantic-analysis-and-the-agent-interface/11.03.14-schema-signature-help.md)
+      - [§11.03.15 Schemas: `symbol.search`, `symbol.implementations`](design/04-compiler/11.03-semantic-analysis-and-the-agent-interface/11.03.15-schemas-symbol-search-symbol-implementations.md)
     - [§11.04 Optimization priorities](design/04-compiler/11.04-optimization-priorities/index.md)
       - [§11.04.01 How the passes run](design/04-compiler/11.04-optimization-priorities/11.04.01-how-the-passes-run.md)
       - [§11.04.02 Constant folding and propagation](design/04-compiler/11.04-optimization-priorities/11.04.02-constant-folding-and-propagation.md)

@@ -17,10 +17,14 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 pub use at::{LocalBinding, SymbolAt, SymbolAtKind, SymbolAtParams, SymbolAtResult};
+pub use implementations::{
+    Implementation, SymbolImplementationsParams, SymbolImplementationsResult,
+};
 pub use outline::{OutlineSymbol, SymbolOutlineParams, SymbolOutlineResult};
 pub use references::{SymbolReference, SymbolReferencesParams, SymbolReferencesResult};
 pub(crate) use rename::invalid_name;
 pub use scope::{ScopeContext, ScopeName, ScopeNamesParams, ScopeNamesResult};
+pub use search::{FoundSymbol, SymbolSearchParams, SymbolSearchResult};
 pub use signature::{CallSignature, SignatureHelpParams, SignatureHelpResult, SignatureParameter};
 
 pub const METHODS: &[&str] = &[
@@ -39,6 +43,8 @@ pub const METHODS: &[&str] = &[
     "scope.names",
     "symbol.outline",
     "signature.help",
+    "symbol.search",
+    "symbol.implementations",
 ];
 
 const DEFAULT_MAX_BYTES: u32 = 262_144;
@@ -573,6 +579,10 @@ pub enum SaiRequest {
     SymbolOutline(SymbolOutlineParams),
     #[serde(rename = "signature.help")]
     SignatureHelp(SignatureHelpParams),
+    #[serde(rename = "symbol.search")]
+    SymbolSearch(SymbolSearchParams),
+    #[serde(rename = "symbol.implementations")]
+    SymbolImplementations(SymbolImplementationsParams),
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -608,6 +618,10 @@ pub enum SaiResponse {
     SymbolOutline(SymbolOutlineResult),
     #[serde(rename = "signature.help")]
     SignatureHelp(SignatureHelpResult),
+    #[serde(rename = "symbol.search")]
+    SymbolSearch(SymbolSearchResult),
+    #[serde(rename = "symbol.implementations")]
+    SymbolImplementations(SymbolImplementationsResult),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -686,11 +700,13 @@ mod format;
 mod fuzz_tests;
 mod handlers;
 mod helpers;
+mod implementations;
 mod outline;
 mod references;
 mod rename;
 mod sai_methods;
 mod scope;
+mod search;
 mod signature;
 #[cfg(test)]
 mod test_helpers;

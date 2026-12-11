@@ -77,6 +77,10 @@ pub fn hover(target: &SymbolAt, texts: &mut Texts, encoding: Encoding) -> Hover 
         _ => declared
             .as_ref()
             .and_then(|(declaration, text)| signature(text, declaration))
+            .map(|code| match (target.kind, &target.symbol) {
+                (SymbolAtKind::Variant, Some(symbol)) => variant_text(&code, &symbol.name),
+                _ => code,
+            })
             .unwrap_or_else(|| {
                 let name = target
                     .symbol
@@ -185,6 +189,17 @@ fn signature(text: &str, declaration: &SourceRange) -> Option<String> {
         shown.push_str("\n…");
     }
     (!shown.is_empty()).then_some(shown)
+}
+
+/// A variant's declaration (`| Circle { r: i32 }`) named with its union,
+/// `qualified` (`Shape.Circle { r: i32 }`).
+fn variant_text(declared: &str, qualified: &str) -> String {
+    let written = declared.trim_start().trim_start_matches('|').trim_start();
+    let short = qualified.rsplit('.').next().unwrap_or(qualified);
+    match written.strip_prefix(short) {
+        Some(payload) => format!("{qualified}{payload}"),
+        None => qualified.to_owned(),
+    }
 }
 
 /// The `//` lines right above the declaration, without their markers,
