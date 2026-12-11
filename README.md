@@ -1,4 +1,10 @@
-# Struck
+# <img src="./editors/vscode/icon.png" alt="" width="40" align="top"> Struck
+
+[![CI](https://github.com/yigitlevent/struck-lang/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/yigitlevent/struck-lang/actions/workflows/ci.yml)
+[![Compiler release](https://img.shields.io/github/v/release/yigitlevent/struck-lang?filter=struck-v*&label=struck)](https://github.com/yigitlevent/struck-lang/releases)
+[![VS Code extension](https://img.shields.io/visual-studio-marketplace/v/struck-lang.struck?label=VS%20Code)](https://marketplace.visualstudio.com/items?itemName=struck-lang.struck)
+[![Docs](https://img.shields.io/badge/docs-website-blue)](https://yigitlevent.github.io/struck-lang/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 
 Struck is a compiled programming language with various memory-safety features (no GC), with an helpful compiler that can answer and help your and your agent's workflow. It is very opinionated and will get more opinionated as the time goes on. I wanted this language to be performant, cross-platform, memory-safe, and agent-friendly.
 
@@ -111,7 +117,7 @@ cargo fmt -- --check       # formatting
 cargo run -- --help        # the commands, from source
 ```
 
-[AGENTS.md](./AGENTS.md) has the layout, the rules and the code style, for people and for coding agents.
+[AGENTS.md](./AGENTS.md) has the layout, the rules and the code style, for people and for coding agents. [CONTRIBUTING.md](./CONTRIBUTING.md) says how to send a change.
 
 To talk to SAI directly, start the server in a project folder and send one JSON-RPC message per line:
 
