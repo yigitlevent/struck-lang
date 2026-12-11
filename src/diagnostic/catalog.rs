@@ -401,7 +401,7 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         code: "R0022",
         summary: "Impl of a sealed trait",
         rule: "resolution.sealed_trait",
-        cause: "`Allocator` is sealed: only the toolchain's `Global` and `Arena` implement it (02 §06.03). A user allocator needs raw pointers, which the language doesn't have yet; opening the trait later is additive.",
+        cause: "Three prelude traits are sealed. `Allocator`: only the toolchain's `Global` and `Arena` implement it (02 §06.03). `Number`: only the numeric types satisfy it (03 §09.04). `Float`: only `f32` and `f64` satisfy it (01 §05.04.02).",
     },
     DiagnosticCode {
         code: "R0023",

@@ -1627,3 +1627,25 @@ fn rejects_an_unknown_name_outside_a_stage_in_the_resolver() {
     );
     assert!(resolved.open_stages.is_empty());
 }
+
+// `Float` is sealed (01 §05.04.02): only `f32` and `f64` satisfy it.
+#[test]
+fn rejects_implementing_the_sealed_float_trait() {
+    let project = TempProject::with_files(
+        "resolver",
+        "type Meters = { value: f64; } impl Meters = { when Float; }",
+        "let main() { }",
+    );
+    let resolved = resolve_project(&load_project(project.path()).unwrap());
+    assert_eq!(
+        resolver_codes(&resolved),
+        ["R0022"],
+        "{:?}",
+        resolved.diagnostics
+    );
+    let message = &resolved.diagnostics[0].message;
+    assert!(
+        message.contains("`f32`") && message.contains("`f64`"),
+        "the message names who satisfies it: {message:?}"
+    );
+}

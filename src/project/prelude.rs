@@ -64,6 +64,7 @@ pub const PRELUDE_NAMES: &[&str] = &[
     "WrappingArithmetic",
     "SaturatingArithmetic",
     "CheckedArithmetic",
+    "Float",
     "Wrapping",
     "Saturating",
     "RawBuffer",

@@ -92,6 +92,7 @@ impl<'a> TypeChecker<'a> {
             }
             "Not" if *ty == Type::Bool => Some((Vec::new(), output(ty))),
             "Ord" | "Number" if numeric => Some((Vec::new(), Vec::new())),
+            "Float" if matches!(ty, Type::Float { .. }) => Some((Vec::new(), Vec::new())),
             "WrappingArithmetic" | "SaturatingArithmetic" | "CheckedArithmetic"
                 if matches!(ty, Type::Integer { .. } | Type::Isize | Type::Usize) =>
             {

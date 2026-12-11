@@ -509,3 +509,14 @@ fn accepts_an_impl_for_a_record_reference_natively() {
         "40",
     );
 }
+
+// A `Float` bound takes `f32` and `f64`, each instance with its own
+// arithmetic (01 §05.04.02).
+#[test]
+fn accepts_a_float_bound_for_both_float_types_natively() {
+    returns(
+        "let half<T: Float + Div<Output = T> + Copy>(x: T, two: T): T { return x / two; }\
+         let main(): f64 { let a: f32 = half(3.0, 2.0); let b: f64 = half(5.0, 2.0); return f64.from(a) * 10.0 + b; }",
+        "17.5",
+    );
+}
