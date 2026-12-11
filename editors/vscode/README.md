@@ -8,6 +8,10 @@ The extension starts `struck --lsp` for each window. Install `struck` with `scri
 
 After installing a new `struck`, run **Struck: Restart Language Server** from the Command Palette (Ctrl+Shift+P): it stops the running server and starts the installed one, with no window reload. Changing `struck.serverPath` restarts the server too.
 
+## Semantic highlighting
+
+The server colors each name by what the compiler resolved it to: a type, a trait, a type parameter, a variant, a function, a method, a parameter, a local, a field or a module. A declaration, a read-only local or parameter (no `mut`), and a name from the standard library each get a modifier, which a theme can style. Keywords, literals, operators and comments keep the grammar's colors, and so does a name that resolves to nothing. While a file has a syntax error, the grammar colors it whole. It is on for Struck files (`editor.semanticHighlighting.enabled`); turn it off in the settings.
+
 ## A diagnostic's explanation
 
 A diagnostic's code (`T0002`) is a link, in the Problems view and in the hover. It opens a read-only document with the code's summary, rule, cause and repairs, from `struck explain <code> --json`.
@@ -49,4 +53,4 @@ code --install-extension struck.vsix --force
 - **Keywords:** the `keywords` patterns in `syntaxes/struck.tmLanguage.json` must list every keyword in `src/lexer/helpers.rs`. The test `lexer::tests::accepts_every_keyword_in_vscode_grammar` fails if they drift.
 - **Other syntax** (operators, literals, comments): update the grammar in the same commit as the lexer or parser change.
 
-The client is `src/extension.ts`, bundled into `out/extension.js` by `npm run build` (`npm run watch` while developing). The server gives diagnostics, quick fixes, hover, go to definition and implementation, find references, rename, completion, document and workspace symbols, and Format Document; [05 §14.01](../../docs/design/05-tooling/14.01-command-line-interface/index.md) describes them.
+The client is `src/extension.ts`, bundled into `out/extension.js` by `npm run build` (`npm run watch` while developing). The server gives diagnostics, quick fixes, hover, go to definition and implementation, find references, rename, completion, document and workspace symbols, semantic highlighting, and Format Document; [05 §14.01](../../docs/design/05-tooling/14.01-command-line-interface/index.md) describes them.

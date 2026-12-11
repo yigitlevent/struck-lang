@@ -279,6 +279,7 @@ impl TypeChecker<'_> {
     ) -> Type {
         let initializers = [RecordInitializer::Field {
             name: field.to_owned(),
+            name_span: crate::source::Span { start: 0, end: 0 },
             value: value.clone(),
         }];
         self.infer_record_of(

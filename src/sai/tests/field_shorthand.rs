@@ -69,7 +69,11 @@ fn accepts_references_that_find_the_shorthand_and_the_access() {
         .collect();
     assert_eq!(
         uses,
-        [("src/main.sr", "health"), ("src/main.sr", "health")],
-        "`p.health` and `.health`: {result}"
+        [
+            ("src/main.sr", "health"),
+            ("src/main.sr", "health"),
+            ("src/main.sr", "health")
+        ],
+        "`p.health`, the literal's `health` and `.health`: {result}"
     );
 }

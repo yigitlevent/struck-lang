@@ -26,6 +26,9 @@ pub(crate) use rename::invalid_name;
 pub use scope::{ScopeContext, ScopeName, ScopeNamesParams, ScopeNamesResult};
 pub use search::{FoundSymbol, SymbolSearchParams, SymbolSearchResult};
 pub use signature::{CallSignature, SignatureHelpParams, SignatureHelpResult, SignatureParameter};
+pub use tokens::{
+    ClassifiedToken, NameKind, NameModifier, TokensClassifyParams, TokensClassifyResult,
+};
 
 pub const METHODS: &[&str] = &[
     "sai.initialize",
@@ -45,6 +48,7 @@ pub const METHODS: &[&str] = &[
     "signature.help",
     "symbol.search",
     "symbol.implementations",
+    "tokens.classify",
 ];
 
 const DEFAULT_MAX_BYTES: u32 = 262_144;
@@ -583,6 +587,8 @@ pub enum SaiRequest {
     SymbolSearch(SymbolSearchParams),
     #[serde(rename = "symbol.implementations")]
     SymbolImplementations(SymbolImplementationsParams),
+    #[serde(rename = "tokens.classify")]
+    TokensClassify(TokensClassifyParams),
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -622,6 +628,8 @@ pub enum SaiResponse {
     SymbolSearch(SymbolSearchResult),
     #[serde(rename = "symbol.implementations")]
     SymbolImplementations(SymbolImplementationsResult),
+    #[serde(rename = "tokens.classify")]
+    TokensClassify(TokensClassifyResult),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -712,3 +720,4 @@ mod signature;
 mod test_helpers;
 #[cfg(test)]
 mod tests;
+mod tokens;

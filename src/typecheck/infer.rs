@@ -2026,7 +2026,7 @@ impl<'a> TypeChecker<'a> {
         let mut has_update = false;
         for initializer in initializers {
             match initializer {
-                RecordInitializer::Field { name, value } => {
+                RecordInitializer::Field { name, value, .. } => {
                     if seen.insert(name.clone(), value.span).is_some() {
                         self.error(
                             "T0020",

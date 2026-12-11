@@ -54,6 +54,7 @@ impl Sai {
             "signature.help" => SaiRequest::SignatureHelp(decode_params(params)?),
             "symbol.search" => SaiRequest::SymbolSearch(decode_params(params)?),
             "symbol.implementations" => SaiRequest::SymbolImplementations(decode_params(params)?),
+            "tokens.classify" => SaiRequest::TokensClassify(decode_params(params)?),
             _ => return Err(SaiCallError::MethodNotFound),
         };
         let result = match self.call(request)? {
@@ -74,6 +75,7 @@ impl Sai {
             SaiResponse::SignatureHelp(result) => serde_json::to_value(result),
             SaiResponse::SymbolSearch(result) => serde_json::to_value(result),
             SaiResponse::SymbolImplementations(result) => serde_json::to_value(result),
+            SaiResponse::TokensClassify(result) => serde_json::to_value(result),
         };
         result.map_err(internal_error)
     }
@@ -167,6 +169,9 @@ impl Sai {
             SaiRequest::SymbolImplementations(params) => SaiResponse::SymbolImplementations(
                 crate::sai::implementations::symbol_implementations(session, params)?,
             ),
+            SaiRequest::TokensClassify(params) => {
+                SaiResponse::TokensClassify(crate::sai::tokens::tokens_classify(session, params)?)
+            }
         })
     }
 }

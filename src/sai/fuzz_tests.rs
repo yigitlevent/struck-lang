@@ -465,6 +465,16 @@ fn requests(
     requests.push(("code.fix", json!({})));
     requests.push(("code.format", json!({ "dry_run": true })));
     requests.push((
+        "tokens.classify",
+        json!({
+            "path": "src/main.sr",
+            "sources": [
+                { "path": "types/main.srd", "source": types },
+                { "path": "src/main.sr", "source": code }
+            ]
+        }),
+    ));
+    requests.push((
         "symbol.outline",
         json!({
             "path": "src/main.sr",

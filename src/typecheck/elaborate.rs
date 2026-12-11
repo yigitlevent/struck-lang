@@ -533,6 +533,7 @@ impl Walker<'_> {
             let value = values.remove(0);
             vec![RecordInitializer::Field {
                 name: field.unwrap_or_default(),
+                name_span: crate::source::Span { start: 0, end: 0 },
                 value,
             }]
         };

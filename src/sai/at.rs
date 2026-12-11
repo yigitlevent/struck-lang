@@ -143,11 +143,7 @@ pub(super) fn target_at(
             params.path,
         )));
     };
-    let finder = Finder {
-        checked: &checked,
-        path: &path,
-        text: module.source.text(),
-    };
+    let finder = Finder::new(&checked, &path, module.source.text());
     let target = finder
         .at(params.offset as usize)
         .map(|target| finder.with_binding(target, session.at_least("1.20.0")));
@@ -158,9 +154,219 @@ pub(super) struct Finder<'a> {
     pub(super) checked: &'a CheckedProject,
     pub(super) path: &'a str,
     pub(super) text: &'a str,
+    /// The records of this file, gathered on the first question: a file
+    /// asks about each of its names, and the project's records are mostly
+    /// the prelude's.
+    file: std::cell::OnceCell<FileRecords<'a>>,
+    /// Each symbol's declarations and its methods' `.srd` signatures.
+    declarations: std::cell::OnceCell<BTreeMap<&'a SymbolKey, Vec<SourceRange>>>,
+    /// Leave out what only a hover shows: effects, derived traits and a
+    /// derived signature.
+    brief: bool,
 }
 
-impl Finder<'_> {
+/// One file's share of the checker's records.
+struct FileRecords<'a> {
+    references: Vec<&'a crate::resolver::ResolvedReference>,
+    /// The references that hold a word, by the word's first byte.
+    references_at: std::collections::HashMap<usize, Vec<&'a crate::resolver::ResolvedReference>>,
+    expressions: Vec<&'a crate::semantic::ExpressionInfo>,
+    /// The first expression with each range.
+    expression_at: std::collections::HashMap<(u32, u32), &'a crate::semantic::ExpressionInfo>,
+    method_calls: Vec<&'a crate::typecheck::MethodCall>,
+    pipeline_names: Vec<&'a crate::typecheck::PipelineName>,
+    /// The symbols declared in this file.
+    symbols: Vec<&'a crate::resolver::Symbol>,
+    /// Each field name a record literal writes, by its first byte: the
+    /// literal's bytes and the variant it builds, when it names one.
+    record_fields: std::collections::HashMap<usize, (crate::source::Span, Option<&'a str>)>,
+}
+
+/// The field names of the record literals in a file (06 §15.07).
+#[derive(Default)]
+struct RecordFields<'a> {
+    found: std::collections::HashMap<usize, (crate::source::Span, Option<&'a str>)>,
+}
+
+impl<'a> RecordFields<'a> {
+    fn add(
+        &mut self,
+        literal: crate::source::Span,
+        variant: Option<&'a str>,
+        fields: &'a [crate::ast::RecordInitializer],
+    ) {
+        for field in fields {
+            if let crate::ast::RecordInitializer::Field { name_span, .. } = field {
+                if name_span.end > name_span.start {
+                    self.found
+                        .insert(name_span.start as usize, (literal, variant));
+                }
+            }
+        }
+    }
+}
+
+impl<'a> crate::ast::Visitor<'a> for RecordFields<'a> {
+    fn visit_expression(&mut self, expression: &'a crate::ast::Expression) {
+        match &expression.kind {
+            crate::ast::ExpressionKind::Record { type_path, fields } => {
+                let variant = type_path
+                    .as_ref()
+                    .filter(|path| path.len() > 1)
+                    .and_then(|path| path.last())
+                    .map(String::as_str);
+                self.add(expression.span, variant, fields);
+            }
+            crate::ast::ExpressionKind::Variant {
+                name,
+                payload: crate::ast::VariantArguments::Record(fields),
+            } => self.add(expression.span, Some(name), fields),
+            _ => {}
+        }
+        crate::ast::walk_expression(self, expression);
+    }
+}
+
+impl<'a> Finder<'a> {
+    pub(super) fn new(checked: &'a CheckedProject, path: &'a str, text: &'a str) -> Self {
+        Finder {
+            checked,
+            path,
+            text,
+            file: std::cell::OnceCell::new(),
+            declarations: std::cell::OnceCell::new(),
+            brief: false,
+        }
+    }
+
+    /// A finder for what a name is, without what a hover adds.
+    pub(super) fn brief(checked: &'a CheckedProject, path: &'a str, text: &'a str) -> Self {
+        Finder {
+            brief: true,
+            ..Finder::new(checked, path, text)
+        }
+    }
+
+    fn declarations_of(&self, key: &SymbolKey) -> Vec<SourceRange> {
+        let index = self.declarations.get_or_init(|| {
+            let resolved = &self.checked.resolved;
+            let at =
+                |range: &'a SourceRange| (range.path.as_str(), range.start_byte, range.end_byte);
+            let mut signatures: std::collections::HashMap<_, Vec<&SourceRange>> =
+                std::collections::HashMap::new();
+            for (body, signature) in &resolved.method_signatures {
+                signatures.entry(at(body)).or_default().push(signature);
+            }
+            let mut index: BTreeMap<&SymbolKey, Vec<SourceRange>> = BTreeMap::new();
+            for symbol in &resolved.symbols {
+                let Some(declaration) = &symbol.declaration else {
+                    continue;
+                };
+                let entry = index.entry(&symbol.key).or_default();
+                entry.push(declaration.clone());
+                for signature in signatures.get(&at(declaration)).into_iter().flatten() {
+                    entry.push((*signature).clone());
+                }
+            }
+            index
+        });
+        index.get(key).cloned().unwrap_or_default()
+    }
+
+    fn file(&self) -> &FileRecords<'a> {
+        self.file.get_or_init(|| {
+            let checked = self.checked;
+            let here = |range: &SourceRange| range.path == self.path;
+            let expressions: Vec<_> = checked
+                .model
+                .expressions
+                .iter()
+                .filter(|expression| here(&expression.range))
+                .collect();
+            let mut expression_at = std::collections::HashMap::new();
+            for expression in &expressions {
+                expression_at
+                    .entry((expression.range.start_byte, expression.range.end_byte))
+                    .or_insert(*expression);
+            }
+            let references: Vec<_> = checked
+                .resolved
+                .references
+                .iter()
+                .filter(|reference| here(&reference.range))
+                .collect();
+            let bytes = self.text.as_bytes();
+            let is_word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+            let mut references_at: std::collections::HashMap<usize, Vec<_>> =
+                std::collections::HashMap::new();
+            for reference in &references {
+                let from = reference.range.start_byte as usize;
+                let to = (reference.range.end_byte as usize).min(bytes.len());
+                for at in from..to {
+                    if is_word(bytes[at]) && (at == 0 || !is_word(bytes[at - 1])) {
+                        references_at.entry(at).or_default().push(*reference);
+                    }
+                }
+            }
+            let mut record_fields = RecordFields::default();
+            if let Some(module) = checked
+                .resolved
+                .modules
+                .iter()
+                .find(|module| module.source_path == self.path)
+            {
+                use crate::ast::Visitor;
+                for declaration in &module.ast.declarations {
+                    match &declaration.kind {
+                        crate::ast::DeclarationKind::Function(function) => {
+                            record_fields.visit_function(function);
+                        }
+                        crate::ast::DeclarationKind::Binding(binding) => {
+                            record_fields.visit_expression(&binding.value);
+                        }
+                        crate::ast::DeclarationKind::Impl(implementation) => {
+                            for method in &implementation.methods {
+                                record_fields.visit_function(method);
+                            }
+                        }
+                        crate::ast::DeclarationKind::Trait(declared) => {
+                            for method in &declared.methods {
+                                record_fields.visit_function(method);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            FileRecords {
+                record_fields: record_fields.found,
+                references,
+                references_at,
+                expressions,
+                expression_at,
+                method_calls: checked
+                    .analysis
+                    .types
+                    .method_calls
+                    .values()
+                    .filter(|call| here(&call.range))
+                    .collect(),
+                pipeline_names: checked
+                    .analysis
+                    .types
+                    .pipeline_names
+                    .values()
+                    .filter(|stage| here(&stage.range))
+                    .collect(),
+                symbols: checked
+                    .resolved
+                    .symbols
+                    .iter()
+                    .filter(|symbol| symbol.declaration.as_ref().is_some_and(here))
+                    .collect(),
+            }
+        })
+    }
     pub(super) fn at(&self, offset: usize) -> Option<SymbolAt> {
         if let Some(test) = self.test_name(offset) {
             return Some(test);
@@ -177,6 +383,7 @@ impl Finder<'_> {
             .or_else(|| self.method_call(start, end, word, &range))
             .or_else(|| self.field_access(start, end, word, &range))
             .or_else(|| self.builtin_path(start, end, word, &range))
+            .or_else(|| self.record_field(start, word, &range))
             .or_else(|| self.declared_here(start, end, word, &range))
     }
 
@@ -230,9 +437,9 @@ impl Finder<'_> {
         range: &SourceRange,
     ) -> Option<SymbolAt> {
         let reference = self
-            .checked
-            .resolved
-            .references
+            .file()
+            .references_at
+            .get(&start)?
             .iter()
             .filter(|reference| {
                 self.holds(&reference.range, start, end)
@@ -275,9 +482,9 @@ impl Finder<'_> {
     /// "Pipeline-directed names").
     fn pipeline_stage(&self, word: &str, range: &SourceRange) -> Option<SymbolAt> {
         let stage = self
-            .types()
+            .file()
             .pipeline_names
-            .values()
+            .iter()
             .find(|stage| stage.range == *range)?;
         let key = stage.owner.member(word, SymbolKind::Method);
         Some(self.global(&key, word, range, self.expression_type(range)))
@@ -292,7 +499,7 @@ impl Finder<'_> {
         word: &str,
         range: &SourceRange,
     ) -> Option<SymbolAt> {
-        let call = self.types().method_calls.values().find(|call| {
+        let call = self.file().method_calls.iter().find(|call| {
             call.range.path == self.path && call.range.end_byte as usize == end && call.name == word
         })?;
         let receiver = SourceRange {
@@ -344,33 +551,28 @@ impl Finder<'_> {
         }
         // `s + p.x` ends where `p.x` does: the access is the one whose
         // receiver, before the `.`, is a typed expression.
-        let (access, module, owner) =
-            self.checked
-                .model
-                .expressions
-                .iter()
-                .find_map(|expression| {
-                    let from = expression.range.start_byte as usize;
-                    if expression.range.path != self.path
-                        || expression.range.end_byte as usize != end
-                        || from >= start
-                    {
-                        return None;
-                    }
-                    // A field shorthand's parameter is written as its dot
-                    // (06 §15.08 "Field shorthand").
-                    let receiver_end = if from + 1 == start { start } else { start - 1 };
-                    let receiver = SourceRange {
-                        path: self.path.to_owned(),
-                        start_byte: expression.range.start_byte,
-                        end_byte: receiver_end as u32,
-                    };
-                    if matches!(expression.r#type, Some(TypeExpr::Closure { .. })) {
-                        return None;
-                    }
-                    let (module, owner) = self.expression_type(&receiver).and_then(named)?;
-                    Some((expression, module, owner))
-                })?;
+        let (access, module, owner) = self.file().expressions.iter().find_map(|expression| {
+            let from = expression.range.start_byte as usize;
+            if expression.range.path != self.path
+                || expression.range.end_byte as usize != end
+                || from >= start
+            {
+                return None;
+            }
+            // A field shorthand's parameter is written as its dot
+            // (06 §15.08 "Field shorthand").
+            let receiver_end = if from + 1 == start { start } else { start - 1 };
+            let receiver = SourceRange {
+                path: self.path.to_owned(),
+                start_byte: expression.range.start_byte,
+                end_byte: receiver_end as u32,
+            };
+            if matches!(expression.r#type, Some(TypeExpr::Closure { .. })) {
+                return None;
+            }
+            let (module, owner) = self.expression_type(&receiver).and_then(named)?;
+            Some((expression, module, owner))
+        })?;
         if let Some(variant) = self.sub_table_variant(access.r#type.as_ref(), word) {
             return Some(self.global(&variant, word, range, access.r#type.clone()));
         }
@@ -389,6 +591,53 @@ impl Finder<'_> {
             binding: None,
             mode: None,
         })
+    }
+
+    /// A field a record literal writes, `x` in `Point { x: 1 }` or `r` in
+    /// `.Circle { r: 1 }`: the field the record or the variant declares.
+    fn record_field(&self, start: usize, word: &str, range: &SourceRange) -> Option<SymbolAt> {
+        let (literal, variant) = *self.file().record_fields.get(&start)?;
+        let ty = self.expression_type(&SourceRange {
+            path: self.path.to_owned(),
+            start_byte: literal.start,
+            end_byte: literal.end,
+        });
+        let (module, owner) = ty.and_then(named)?;
+        // A variant's literal has the variant's type, `Shape.Circle`.
+        let key = SymbolKey {
+            module: Vec::new(),
+            name: owner.clone(),
+            kind: SymbolKind::Variant,
+        };
+        if let Some((union, variant)) = key.split_member() {
+            return self
+                .variant_field_declaration(&module, union, variant, word)
+                .map(|declaration| self.field_at(word, range, declaration));
+        }
+        let declaration = match variant {
+            Some(variant) => self
+                .variant_field_declaration(&module, &owner, variant, word)
+                .or_else(|| self.field_declaration(&module, &owner, word)),
+            None => self.field_declaration(&module, &owner, word),
+        }?;
+        Some(self.field_at(word, range, declaration))
+    }
+
+    fn field_at(&self, word: &str, range: &SourceRange, declaration: SourceRange) -> SymbolAt {
+        SymbolAt {
+            name: word.to_owned(),
+            kind: SymbolAtKind::Field,
+            range: range.clone(),
+            symbol: None,
+            r#type: None,
+            declarations: vec![declaration],
+            effects: Vec::new(),
+            effects_computed: false,
+            derived_signature: None,
+            derived_traits: Vec::new(),
+            binding: None,
+            mode: None,
+        }
     }
 
     /// The variant a sub-table names, `Circle` in `shapes.Circle` of type
@@ -439,7 +688,7 @@ impl Finder<'_> {
         }
         let (owner_start, _) = word_at(self.text, owner_end)?;
         let owner = &self.text[owner_start..owner_end];
-        let reference = self.checked.resolved.references.iter().find(|reference| {
+        let reference = self.file().references.iter().find(|reference| {
             reference.range.path == self.path
                 && reference.range.start_byte as usize == owner_start
                 && matches!(&reference.target, ReferenceTarget::Global(key) if key.module == ["builtin"])
@@ -450,7 +699,7 @@ impl Finder<'_> {
         if self.text.as_bytes().get(end) != Some(&b'(') {
             return None;
         }
-        let expressions = &self.checked.model.expressions;
+        let expressions = &self.file().expressions;
         let call = expressions.iter().find(|expression| {
             expression.range.path == self.path
                 && expression.range.start_byte as usize == owner_start
@@ -504,21 +753,21 @@ impl Finder<'_> {
             return Some(method);
         }
         let resolved = &self.checked.resolved;
-        if let Some(symbol) = resolved
-            .symbols
-            .iter()
-            .filter(|symbol| {
-                symbol.key.name.rsplit('.').next() == Some(word)
-                    && symbol
-                        .declaration
-                        .as_ref()
-                        .is_some_and(|declaration| self.first_in(declaration, word) == Some(start))
-            })
-            .min_by_key(|symbol| {
-                symbol.declaration.as_ref().map_or(u32::MAX, |declaration| {
-                    declaration.end_byte - declaration.start_byte
+        if let Some(symbol) =
+            self.file()
+                .symbols
+                .iter()
+                .filter(|symbol| {
+                    symbol.key.name.rsplit('.').next() == Some(word)
+                        && symbol.declaration.as_ref().is_some_and(|declaration| {
+                            self.first_in(declaration, word) == Some(start)
+                        })
                 })
-            })
+                .min_by_key(|symbol| {
+                    symbol.declaration.as_ref().map_or(u32::MAX, |declaration| {
+                        declaration.end_byte - declaration.start_byte
+                    })
+                })
         {
             return Some(self.global(&symbol.key, word, range, None));
         }
@@ -553,7 +802,7 @@ impl Finder<'_> {
             });
         }
         let _ = end;
-        resolved
+        self.file()
             .references
             .iter()
             .find_map(|reference| match &reference.target {
@@ -578,6 +827,29 @@ impl Finder<'_> {
                     })
                 }
                 _ => None,
+            })
+            .or_else(|| {
+                // A local nothing uses is declared all the same.
+                resolved
+                    .locals
+                    .iter()
+                    .find(|local| {
+                        local.name == word && self.first_in(&local.declaration, word) == Some(start)
+                    })
+                    .map(|local| SymbolAt {
+                        name: local.name.clone(),
+                        kind: SymbolAtKind::Local,
+                        range: range.clone(),
+                        symbol: None,
+                        r#type: self.local_type(&local.node),
+                        declarations: vec![local.declaration.clone()],
+                        effects: Vec::new(),
+                        effects_computed: false,
+                        derived_signature: None,
+                        derived_traits: Vec::new(),
+                        binding: None,
+                        mode: None,
+                    })
             })
     }
 
@@ -633,24 +905,9 @@ impl Finder<'_> {
         range: &SourceRange,
         ty: Option<TypeExpr>,
     ) -> SymbolAt {
-        let mut declarations = self
-            .checked
-            .resolved
-            .symbols
-            .iter()
-            .filter(|symbol| symbol.key == *key)
-            .filter_map(|symbol| symbol.declaration.clone())
-            .collect::<Vec<_>>();
-        // A method's `.srd` signature, which the resolver pairs with its body.
-        let signatures = self
-            .checked
-            .resolved
-            .method_signatures
-            .iter()
-            .filter(|(body, _)| declarations.contains(body))
-            .map(|(_, signature)| signature.clone())
-            .collect::<Vec<_>>();
-        declarations.extend(signatures);
+        // With a method's `.srd` signature, which the resolver pairs with
+        // its body.
+        let mut declarations = self.declarations_of(key);
         declarations.sort_by_key(|declaration| !declaration.path.ends_with(".srd"));
         declarations.dedup();
         let kind = crate::semantic::symbol_kind(key.kind);
@@ -659,19 +916,16 @@ impl Finder<'_> {
             name: key.name.clone(),
             kind,
         };
-        let (effects, effects_computed) = self
-            .checked
-            .model
-            .symbols
-            .iter()
-            .find(|info| info.symbol == symbol)
+        let model = &self.checked.model;
+        let (effects, effects_computed) = (!self.brief)
+            .then(|| model.symbols.iter().find(|info| info.symbol == symbol))
+            .flatten()
             .map(|info| (info.effects.names.clone(), info.effects_computed))
             .unwrap_or_default();
-        let derived_traits = self
-            .checked
-            .model
-            .types
-            .iter()
+        let derived_traits = (!self.brief && kind == SemanticSymbolKind::Type)
+            .then(|| model.types.iter())
+            .into_iter()
+            .flatten()
             .find(|info| {
                 kind == SemanticSymbolKind::Type
                     && info.r#type.module == symbol.module
@@ -699,7 +953,7 @@ impl Finder<'_> {
             declarations,
             effects,
             effects_computed,
-            derived_signature: self.derived_signature(key),
+            derived_signature: (!self.brief).then(|| self.derived_signature(key)).flatten(),
             derived_traits,
             binding: None,
             mode: None,
@@ -774,6 +1028,42 @@ impl Finder<'_> {
             })
     }
 
+    /// The field `name` of the variant `variant` of the union `owner` in
+    /// `module`, where the union declares it.
+    fn variant_field_declaration(
+        &self,
+        module: &str,
+        owner: &str,
+        variant: &str,
+        name: &str,
+    ) -> Option<SourceRange> {
+        self.checked
+            .resolved
+            .modules
+            .iter()
+            .filter(|candidate| candidate.module_path.join(":") == module)
+            .find_map(|candidate| {
+                candidate
+                    .ast
+                    .declarations
+                    .iter()
+                    .find_map(|declaration| match &declaration.kind {
+                        crate::ast::DeclarationKind::Type(ty) if ty.name == owner => {
+                            match &ty.definition {
+                                crate::ast::TypeDefinition::Union(variants) => variants
+                                    .iter()
+                                    .filter(|declared| declared.name == variant)
+                                    .flat_map(|declared| declared.fields.iter().flatten())
+                                    .find(|field| field.name == name)
+                                    .map(|field| candidate.source.range(field.span)),
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    })
+            })
+    }
+
     /// A record field declared at `start` in this file.
     fn record_field_at(&self, start: usize, word: &str) -> Option<SourceRange> {
         let module = self
@@ -811,8 +1101,7 @@ impl Finder<'_> {
             return target;
         };
         let node = self
-            .checked
-            .resolved
+            .file()
             .references
             .iter()
             .find_map(|reference| match &reference.target {
@@ -845,11 +1134,12 @@ impl Finder<'_> {
     }
 
     fn expression_type(&self, range: &SourceRange) -> Option<TypeExpr> {
-        self.checked
-            .model
-            .expressions
-            .iter()
-            .find(|expression| expression.range == *range)
+        if range.path != self.path {
+            return None;
+        }
+        self.file()
+            .expression_at
+            .get(&(range.start_byte, range.end_byte))
             .and_then(|expression| expression.r#type.clone())
     }
 

@@ -395,7 +395,7 @@ impl<'a> FnLowerer<'_, 'a> {
         let declared = self.cx.field_names(&ty, variant);
         let mut values: Vec<(String, Operand)> = Vec::new();
         for field in fields {
-            if let RecordInitializer::Field { name, value } = field {
+            if let RecordInitializer::Field { name, value, .. } = field {
                 let Some(value) = self.expression(value)? else {
                     return Ok(None);
                 };

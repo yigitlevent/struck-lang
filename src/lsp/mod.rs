@@ -6,6 +6,7 @@
 pub mod diagnostics;
 mod navigate;
 pub mod position;
+mod semantic_tokens;
 pub mod uri;
 
 use crate::diagnostic::RepairCertainty;
@@ -171,6 +172,16 @@ fn capabilities(encoding: Encoding) -> ServerCapabilities {
         document_formatting_provider: Some(OneOf::Left(true)),
         document_symbol_provider: Some(OneOf::Left(true)),
         workspace_symbol_provider: Some(OneOf::Left(true)),
+        semantic_tokens_provider: Some(
+            lsp_types::SemanticTokensServerCapabilities::SemanticTokensOptions(
+                lsp_types::SemanticTokensOptions {
+                    legend: semantic_tokens::legend(),
+                    full: Some(lsp_types::SemanticTokensFullOptions::Bool(true)),
+                    range: None,
+                    ..lsp_types::SemanticTokensOptions::default()
+                },
+            ),
+        ),
         code_action_provider: Some(CodeActionProviderCapability::Options(CodeActionOptions {
             code_action_kinds: Some(vec![CodeActionKind::QUICKFIX]),
             ..CodeActionOptions::default()
@@ -257,6 +268,7 @@ impl Server {
             "textDocument/completion" => self.completion(request.params),
             "textDocument/signatureHelp" => self.signature_help(request.params),
             "textDocument/documentSymbol" => self.document_symbols(request.params),
+            "textDocument/semanticTokens/full" => self.semantic_tokens(request.params),
             "workspace/symbol" => self.workspace_symbols(request.params),
             "textDocument/codeAction" => self.code_actions(request.params),
             method => {
@@ -649,6 +661,44 @@ impl Server {
 
     /// `textDocument/documentSymbol`, over SAI `symbol.outline`: the
     /// file's declarations, a test by its written name (05 §13.08).
+    /// `textDocument/semanticTokens/full`: SAI `tokens.classify` of the
+    /// document, each name colored by what it resolves to (04 §11.03.16).
+    /// A layer file of the prelude gets the tokens of its own bytes.
+    fn semantic_tokens(&mut self, params: serde_json::Value) -> Result<serde_json::Value, String> {
+        let params = serde_json::from_value::<lsp_types::SemanticTokensParams>(params)
+            .map_err(|error| error.to_string())?;
+        let Some(document) = self.documents.get(params.text_document.uri.as_str()) else {
+            return Ok(serde_json::Value::Null);
+        };
+        let Some((root, path)) = document.place.clone() else {
+            return Ok(serde_json::Value::Null);
+        };
+        let text = document.text.clone();
+        let Open {
+            texts: open, parts, ..
+        } = self.open_in(&root);
+        let (path, first) = match parts.joined(&path) {
+            Some((joined, part)) => (joined.to_owned(), part.start),
+            None => (path, 0),
+        };
+        let request = SaiRequest::TokensClassify(crate::sai::TokensClassifyParams {
+            path,
+            sources: Some(overlays(&open)),
+            expected_snapshot: None,
+        });
+        let tokens = match self.session(&root).call(request) {
+            Ok(SaiResponse::TokensClassify(result)) => result.tokens,
+            Ok(_) => return Ok(serde_json::Value::Null),
+            Err(error) => return Err(crate::sai::sai_error(&error)),
+        };
+        let data = semantic_tokens::encode(&text, first, &tokens, self.encoding);
+        serde_json::to_value(lsp_types::SemanticTokens {
+            result_id: None,
+            data,
+        })
+        .map_err(|error| error.to_string())
+    }
+
     fn document_symbols(&mut self, params: serde_json::Value) -> Result<serde_json::Value, String> {
         let params = serde_json::from_value::<lsp_types::DocumentSymbolParams>(params)
             .map_err(|error| error.to_string())?;

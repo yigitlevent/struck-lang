@@ -2301,7 +2301,7 @@ impl<'a> Interpreter<'a> {
         let shape = self.shape(key, &names)?;
         let mut values = Vec::new();
         for field in fields {
-            if let RecordInitializer::Field { name, value } = field {
+            if let RecordInitializer::Field { name, value, .. } = field {
                 match self.expression(value) {
                     Ok(value) => values.push((name.clone(), value)),
                     Err(flow) => {

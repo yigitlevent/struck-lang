@@ -225,10 +225,11 @@ impl<'a> Parser<'a> {
                 fields.push(RecordInitializer::Update(self.parse_expression()?));
                 has_update = true;
             } else {
-                let (name, _) = self.expect_identifier("expected a field name")?;
+                let (name, name_span) = self.expect_identifier("expected a field name")?;
                 self.expect_symbol(Symbol::Colon, "expected `:` after field name");
                 fields.push(RecordInitializer::Field {
                     name,
+                    name_span,
                     value: self.parse_expression()?,
                 });
             }

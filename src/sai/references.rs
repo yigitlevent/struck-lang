@@ -72,11 +72,7 @@ pub(crate) fn symbol_references(
         if module.source_path.starts_with('<') {
             continue;
         }
-        let finder = Finder {
-            checked: &checked,
-            path: &module.source_path,
-            text: module.source.text(),
-        };
+        let finder = Finder::new(&checked, &module.source_path, module.source.text());
         for (start, _) in finder.text.match_indices(target.name.as_str()) {
             let end = start + target.name.len();
             if word_at(finder.text, start) != Some((start, end)) {

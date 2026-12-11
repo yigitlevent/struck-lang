@@ -26,6 +26,7 @@ mod sorted_tables;
 mod symbols;
 mod testing;
 mod threads;
+mod tokens;
 mod traits;
 mod variants_and_patterns;
 

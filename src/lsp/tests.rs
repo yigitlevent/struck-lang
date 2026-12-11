@@ -1480,3 +1480,48 @@ fn accepts_go_to_implementation_of_a_trait_and_its_method() {
         "each impl's method {locations}"
     );
 }
+
+// Semantic tokens over SAI `tokens.classify`: each name colored by what it
+// resolves to, relative to the one before, in the legend's numbers
+// (04 §11.03.16).
+#[test]
+fn accepts_semantic_tokens_with_their_legend() {
+    let (client, handle) = start();
+    let reply = initialize(&client, json!({}));
+    let provider = &reply["result"]["capabilities"]["semanticTokensProvider"];
+    assert!(
+        provider["full"] == json!(true)
+            && provider["legend"]["tokenTypes"][1] == "type"
+            && provider["legend"]["tokenTypes"][8] == "variable"
+            && provider["legend"]["tokenModifiers"]
+                == json!(["declaration", "readonly", "defaultLibrary"]),
+        "full tokens, with the legend {reply}"
+    );
+    shut_down(client, handle);
+
+    // `😀` is two UTF-16 units and four bytes, before `p` on its line.
+    let code = "let main(): i64 {\n  let s = \"😀\"; let p = Point { x: 1 };\n  return p.x;\n}\n";
+    let project = crate::test_support::TempProject::with_files(
+        "lsp-semantic-tokens",
+        "type Point = { x: i64; }\n",
+        code,
+    );
+    let uri = super::uri::file_uri(&project.path().join("src/main.sr"));
+    let mut server = Server::new(Encoding::Utf16);
+    open(&mut server, &uri, code);
+    let response = server.request(Request::new(
+        RequestId::from(40),
+        "textDocument/semanticTokens/full".to_owned(),
+        json!({ "textDocument": { "uri": uri } }),
+    ));
+    let data = response.result.unwrap_or(Value::Null)["data"].clone();
+    // (delta line, delta start, length, type, modifiers): `main` a
+    // declared function, `i64` a library type, `s` and `p` read-only
+    // declared locals (`p` 14 UTF-16 units after `s`), `Point` a type,
+    // the literal's field `x`, then `p` and its field `x`.
+    let expected = json!([
+        0, 4, 4, 5, 1, 0, 8, 3, 1, 4, 1, 6, 1, 8, 3, 0, 14, 1, 8, 3, 0, 4, 5, 1, 0, 0, 8, 1, 9, 0,
+        1, 9, 1, 8, 2, 0, 2, 1, 9, 0
+    ]);
+    assert!(data == expected, "tokens {data}");
+}

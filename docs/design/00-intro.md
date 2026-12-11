@@ -204,6 +204,7 @@ let totalHealth(players: Table<Player>): f32 {
   - [§11.03.13 Changelog](./04-compiler/11.03-semantic-analysis-and-the-agent-interface/11.03.13-changelog.md)
   - [§11.03.14 Schema: `signature.help`](./04-compiler/11.03-semantic-analysis-and-the-agent-interface/11.03.14-schema-signature-help.md)
   - [§11.03.15 Schemas: `symbol.search`, `symbol.implementations`](./04-compiler/11.03-semantic-analysis-and-the-agent-interface/11.03.15-schemas-symbol-search-symbol-implementations.md)
+  - [§11.03.16 Schema: `tokens.classify`](./04-compiler/11.03-semantic-analysis-and-the-agent-interface/11.03.16-schema-tokens-classify.md)
 - [§11.04 Optimization priorities](./04-compiler/11.04-optimization-priorities/index.md)
   - [§11.04.01 How the passes run](./04-compiler/11.04-optimization-priorities/11.04.01-how-the-passes-run.md)
   - [§11.04.02 Constant folding and propagation](./04-compiler/11.04-optimization-priorities/11.04.02-constant-folding-and-propagation.md)

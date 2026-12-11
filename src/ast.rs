@@ -886,7 +886,12 @@ pub struct FieldPattern {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum RecordInitializer {
-    Field { name: String, value: Expression },
+    Field {
+        name: String,
+        /// The field's name as written; empty where the checker built it.
+        name_span: Span,
+        value: Expression,
+    },
     Update(Expression),
 }
 
