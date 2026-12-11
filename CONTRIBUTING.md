@@ -69,9 +69,19 @@ A commit counts for the component whose folder it changes: the compiler (the cra
 ## Send the pull request
 
 1. Fork the repository and branch from `dev`.
-2. Open the pull request against **`dev`**. A pull request to `main` is closed automatically.
+2. Open the pull request against **`dev`**. Only the maintainer merges into `main`.
 3. Say what the change does and why. Link the issue if there is one.
 4. Keep one concern per pull request. A fix and an unrelated cleanup are two pull requests.
+
+CI runs on every push to an open pull request, and the pull request must pass it and have the maintainer's review before it merges.
+
+## Branches and releases
+
+`dev` holds the work, `main` holds what is ready, and releases are made from `main`:
+
+1. **Work lands on `dev`**, through pull requests like yours.
+2. **`dev` goes to `main`** through a pull request from `dev`, once its CI passes.
+3. **A release is made from `main`.** release-please keeps a release pull request open on `main`, with the next versions and the changelogs drawn from the commit messages. Merging it tags each changed component, publishes the release, and merges `main` back into `dev`.
 
 ## License
 
