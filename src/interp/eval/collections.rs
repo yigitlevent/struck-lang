@@ -26,6 +26,8 @@ pub(super) fn is_collection(ty: &SymbolKey) -> bool {
         "RawShared",
         "RawCell",
         "RawThread",
+        "Pointer",
+        "PointerMut",
     ]
     .iter()
     .any(|name| crate::typecheck::is_prelude_type(ty, name))
@@ -698,6 +700,7 @@ impl<'a> Interpreter<'a> {
                 Primitive::Shared(op) => self.raw_shared(op, values, range),
                 Primitive::Cell(op) => self.raw_cell(op, values),
                 Primitive::Thread(op) => self.raw_thread(op, values, range),
+                Primitive::Pointer(op) => self.raw_pointer(op, values),
             };
         }
         if super::sequence::is_sequence_operation(ty, name) {

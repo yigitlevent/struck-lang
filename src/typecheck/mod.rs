@@ -1233,6 +1233,33 @@ pub(crate) fn writes_through(key: &SymbolKey) -> bool {
     read_through(key) == Some(true)
 }
 
+/// `Some((writable, target))` when `ty` is a raw pointer, `Pointer<T>`
+/// or `PointerMut<T>` (02 §06.06).
+pub(crate) fn raw_pointer(ty: &Type) -> Option<(bool, &Type)> {
+    let Type::Named(key, arguments) = ty else {
+        return None;
+    };
+    let writable = if is_prelude_type(key, "PointerMut") {
+        true
+    } else if is_prelude_type(key, "Pointer") {
+        false
+    } else {
+        return None;
+    };
+    arguments.first().map(|target| (writable, target))
+}
+
+/// The raw pointer `ty` is or, for `Option` of one, holds: either crosses
+/// to C as one address, null for `None` (02 §06.06).
+pub(crate) fn crossing_raw_pointer(ty: &Type) -> Option<(bool, &Type)> {
+    if let Type::Named(key, arguments) = ty {
+        if is_prelude_type(key, "Option") {
+            return arguments.first().and_then(raw_pointer);
+        }
+    }
+    raw_pointer(ty)
+}
+
 pub(crate) fn is_box(key: &SymbolKey) -> bool {
     key.kind == crate::resolver::SymbolKind::Type
         && key.name == "Box"
@@ -1258,6 +1285,14 @@ pub(crate) fn allocates(key: &SymbolKey) -> bool {
 pub(crate) fn blocks(key: &SymbolKey) -> bool {
     key.module == [crate::project::PRELUDE_MODULE]
         && crate::project::known_qualified(&key.name).is_some_and(|known| known.blocks)
+}
+
+/// Whether calling `key` is unsafe, the `unsafe` effect: a raw pointer's
+/// `read`, `write`, `offset` or `cast` (02 §06.06). The operations are
+/// listed in `project::KNOWN`.
+pub(crate) fn is_unsafe_operation(key: &SymbolKey) -> bool {
+    key.module == [crate::project::PRELUDE_MODULE]
+        && crate::project::known_qualified(&key.name).is_some_and(|known| known.is_unsafe)
 }
 
 fn callable_parts(ty: &Type) -> Option<(Vec<Type>, Type)> {

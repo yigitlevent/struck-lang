@@ -13,6 +13,7 @@ mod cell;
 pub(super) mod collections;
 mod convert;
 mod fused;
+mod pointer;
 pub(super) mod sequence;
 mod shared;
 mod threads;
@@ -980,6 +981,15 @@ impl<'a> Interpreter<'a> {
                     && !self.index.methods.contains_key(&(ty.clone(), name.clone()))
                 {
                     return self.repr_call(&ty, name, first, arguments);
+                }
+                if name == "of"
+                    && first.is_none()
+                    && (crate::typecheck::is_prelude_type(&ty, "Pointer")
+                        || crate::typecheck::is_prelude_type(&ty, "PointerMut"))
+                {
+                    if let [argument] = arguments {
+                        return self.pointer_of(argument);
+                    }
                 }
                 let method = self.method(&ty, name)?;
                 let arguments = self.arguments(Vec::new(), first, arguments)?;
@@ -2944,6 +2954,10 @@ fn compare<'a>(a: &Value<'a>, b: &Value<'a>) -> Eval<'a, Option<std::cmp::Orderi
                 generation: y,
             },
         ) => (a == b && x == y).then_some(Ordering::Equal),
+        // Two pointers are equal when they hold the same place (02 §06.06).
+        (Value::Pointer(a), Value::Pointer(b)) => {
+            (Rc::ptr_eq(&a.slot, &b.slot) && a.path == b.path).then_some(Ordering::Equal)
+        }
         (Value::Ref(a), b) => return compare(&peek(a)?, b),
         (a, Value::Ref(b)) => return compare(a, &peek(b)?),
         (

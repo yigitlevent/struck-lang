@@ -459,6 +459,9 @@ impl<'m> Emitter<'m> {
             let ty = &function.locals[index as usize].ty;
             if c && is_text(ty) {
                 params.push(format!("ptr %a{index}.p, i64 %a{index}.n"));
+            } else if c && is_memory(ty) {
+                // `Option` of a raw pointer, as its address (02 §06.06).
+                params.push(format!("ptr %a{index}"));
             } else if c {
                 params.push(format!("{}{} %a{index}", llvm_type(ty)?, c_extension(ty)));
             } else {
@@ -532,7 +535,9 @@ impl<'m> Emitter<'m> {
                     "  %a{index}.t = insertvalue {{ ptr, i64 }} poison, ptr %a{index}.p, 0\n  %a{index} = insertvalue {{ ptr, i64 }} %a{index}.t, i64 %a{index}.n, 1"
                 );
             }
-            if is_memory(&ty) {
+            if c && is_memory(&ty) {
+                let _ = writeln!(start, "  store ptr %a{index}, ptr %l{index}");
+            } else if is_memory(&ty) {
                 let size = f.emitter.layout(&ty)?.size;
                 if size > 0 {
                     let _ = writeln!(

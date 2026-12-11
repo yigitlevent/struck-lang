@@ -112,6 +112,8 @@ impl<'a> TypeChecker<'a> {
         match ty {
             Type::Unit | Type::Bool | Type::Char | Type::Str => true,
             Type::Reference { target, .. } => self.has_operator(target, "Eq"),
+            // Pointers compare addresses, whatever they point at (02 §06.06).
+            ty if super::raw_pointer(ty).is_some() => true,
             Type::Named(key, arguments) if key.module == [PRELUDE_MODULE] => arguments
                 .iter()
                 .all(|argument| self.has_operator(argument, "Eq")),

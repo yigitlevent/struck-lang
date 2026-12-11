@@ -11,6 +11,7 @@ This folder holds Struck's memory model: ownership and borrowing, mutability, al
 - [§06.03 Allocation](./06.03-allocation.md): the allocator model, `Global` and `Arena`, out of memory, removed allocations and allocation sites.
 - [§06.04 Shared ownership](./06.04-shared-ownership/index.md): `Rc`, `Arc`, their weak handles, `Cell`, `RefCell`, atomics, `Mutex` and `RwLock`.
 - [§06.05 Destruction](./06.05-destruction.md): destruction order, and destructors, which may not allocate or block.
+- [§06.06 Raw pointers](./06.06-raw-pointers.md): `Pointer` and `PointerMut`, their unsafe operations and how they cross to C.
 
 ## §07 Data-oriented architecture
 

@@ -506,6 +506,8 @@ impl FnEmitter<'_, '_> {
                             .insert(format!("declare {to} {intrinsic}({from})"));
                         self.value(format!("call {to} {intrinsic}({from} {value})"))
                     }
+                    // Both are `ptr`.
+                    (CastKind::Address, _, _) => value,
                     (CastKind::FloatToFloat, _, _) if source == *target => value,
                     (CastKind::FloatToFloat, IrType::Float(FloatKind::F32), _) => {
                         self.value(format!("fpext float {value} to double"))
@@ -726,7 +728,8 @@ impl FnEmitter<'_, '_> {
                     }
                 };
                 let mut values = Vec::new();
-                let in_memory = is_memory(&signature.result);
+                // C returns `Option` of a raw pointer as its address.
+                let in_memory = is_memory(&signature.result) && !c;
                 let mut result_at = None;
                 if in_memory {
                     // The callee writes its result where the caller says.
@@ -751,6 +754,10 @@ impl FnEmitter<'_, '_> {
                         let length = self.value(format!("extractvalue {{ ptr, i64 }} {value}, 1"));
                         values.push(format!("ptr {address}"));
                         values.push(format!("i64 {length}"));
+                    } else if c && is_memory(ty) {
+                        // `Option` of a raw pointer: its one word (02 §06.06).
+                        let address = self.value(format!("load ptr, ptr {value}"));
+                        values.push(format!("ptr {address}"));
                     } else if c {
                         values.push(format!("{}{} {value}", llvm_type(ty)?, c_extension(ty)));
                     } else {
@@ -776,6 +783,11 @@ impl FnEmitter<'_, '_> {
                             }
                         }
                     }
+                    (Some(place), false) if c && is_memory(&signature.result) => {
+                        let result = self.value(call);
+                        let (address, _) = self.address(place)?;
+                        self.line(format!("store ptr {result}, ptr {address}"));
+                    }
                     (Some(place), false) => {
                         let result = self.value(call);
                         let (address, ty) = self.address(place)?;
@@ -794,6 +806,13 @@ impl FnEmitter<'_, '_> {
                 if self.function.abi == Abi::C && self.function.result == IrType::Unit =>
             {
                 self.line("ret void".to_owned());
+            }
+            TerminatorKind::Return(Operand::Copy(place) | Operand::Move(place))
+                if self.function.abi == Abi::C && is_memory(&self.function.result) =>
+            {
+                let (address, _) = self.address(place)?;
+                let value = self.value(format!("load ptr, ptr {address}"));
+                self.line(format!("ret ptr {value}"));
             }
             TerminatorKind::Return(operand) => {
                 if is_memory(&self.function.result) {

@@ -323,3 +323,24 @@ fn rejects_a_run_pin_with_the_wrong_printed_messages() {
         "a wrong `printed` must fail"
     );
 }
+
+// A raw pointer is a place the interpreter made (02 §06.06): an address
+// from C can't reach it, because a foreign call doesn't run here.
+#[test]
+fn rejects_running_a_foreign_call_that_gives_a_pointer() {
+    let run = run_main(
+        "",
+        "extern \"C\" { @effects() import let cGive(): Option<Pointer<i32>>; }
+        let main(): i32 {
+            unsafe {
+                if (cGive() is .Some(p)) { return Pointer.read(p); }
+            }
+            return 0;
+        }",
+    );
+    assert!(
+        matches!(&run.outcome, Outcome::Unsupported(_)),
+        "the foreign call doesn't run {:?}",
+        run.outcome
+    );
+}

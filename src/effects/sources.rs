@@ -167,7 +167,7 @@ impl<'a> Analysis<'_, 'a> {
         if crate::typecheck::blocks(key) {
             effects.insert(Effect::Block);
         }
-        if self.foreign.contains(key) {
+        if self.foreign.contains(key) || crate::typecheck::is_unsafe_operation(key) {
             effects.insert(Effect::Unsafe);
         }
         if self.panics.contains(key) {

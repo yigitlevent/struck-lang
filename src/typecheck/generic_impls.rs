@@ -545,6 +545,7 @@ impl<'a> TypeChecker<'a> {
                 .push(generics::PendingInstantiation {
                     generic: Generic::Method(method.node),
                     name: method.name.clone(),
+                    written: own.len(),
                     parameters,
                     arguments,
                     range: range.clone(),
@@ -834,6 +835,7 @@ impl<'a> TypeChecker<'a> {
             .push(generics::PendingInstantiation {
                 generic: Generic::Method(declaring.key(method.id)),
                 name: method.name.clone(),
+                written: own.len(),
                 parameters,
                 arguments,
                 range,

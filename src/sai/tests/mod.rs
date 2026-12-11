@@ -14,6 +14,7 @@ mod layout;
 mod modes;
 mod pipeline_names;
 mod protocol;
+mod raw_pointers;
 mod rename;
 mod scope;
 mod signature;

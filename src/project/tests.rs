@@ -328,12 +328,12 @@ fn accepts_every_known_operation_declared_in_the_prelude() {
 }
 
 // The primitives are exactly the operations the prelude declares on its
-// three raw types (04 §11.02).
+// raw types and its pointers (04 §11.02, 02 §06.06).
 #[test]
 fn accepts_the_operations_of_the_raw_types_as_the_primitives() {
     let mut declared: Vec<(String, String)> = prelude_operations()
         .into_iter()
-        .filter(|(ty, _)| ty.starts_with("Raw"))
+        .filter(|(ty, _)| ty.starts_with("Raw") || ty.starts_with("Pointer"))
         .collect();
     declared.sort();
     let mut listed: Vec<(String, String)> = crate::project::PRIMITIVES

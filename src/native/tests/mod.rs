@@ -26,6 +26,7 @@ mod parallel;
 mod pattern;
 mod performance;
 mod pipelines;
+mod pointers;
 mod sequences;
 mod shared;
 mod show;

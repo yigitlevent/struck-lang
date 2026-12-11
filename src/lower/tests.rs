@@ -440,6 +440,15 @@ const PLACEHOLDER_SAMPLES: &[(&str, &str, &str)] = &[
     ("Sequence", "count", "let m = Vec.drain(mut v) |> Sequence.count();"),
     ("Sequence", "collect", "let m: Vec<i64> = Vec.drain(mut v) |> Sequence.collect();"),
     ("Sequence", "sum", "let m = Vec.drain(mut v) |> Sequence.sum();"),
+    ("Pointer", "of", "let m = Pointer.of(w[0]);"),
+    ("Pointer", "read", "let p = Pointer.of(w[0]); let mut m = 0i64; unsafe { m = Pointer.read(p); }"),
+    ("Pointer", "offset", "let p = Pointer.of(v[0]); let mut m = 0i64; unsafe { m = Pointer.read(Pointer.offset(p, 1)); }"),
+    ("Pointer", "cast", "let p = Pointer.of(w[0]); let mut m = 0u8; unsafe { m = Pointer.read(Pointer.cast::<u8>(p)); }"),
+    ("PointerMut", "of", "let m = PointerMut.of(mut w[0]);"),
+    ("PointerMut", "read", "let p = PointerMut.of(mut w[0]); let mut m = 0i64; unsafe { m = PointerMut.read(p); }"),
+    ("PointerMut", "write", "let p = PointerMut.of(mut w[0]); unsafe { PointerMut.write(p, 5); }"),
+    ("PointerMut", "offset", "let p = PointerMut.of(mut v[0]); unsafe { PointerMut.write(PointerMut.offset(p, 1), 5); }"),
+    ("PointerMut", "cast", "let p = PointerMut.of(mut w[0]); unsafe { PointerMut.write(PointerMut.cast::<u8>(p), 5); }"),
 ];
 
 /// The types whose placeholder bodies only the prelude's own bodies call:

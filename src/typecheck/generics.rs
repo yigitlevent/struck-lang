@@ -30,6 +30,9 @@ pub(crate) struct PendingInstantiation {
     pub(crate) range: SourceRange,
     /// A function is called (`make::<T>()`); a type is written.
     pub(crate) is_function: bool,
+    /// How many of `arguments` a turbofish writes: a method's own type
+    /// parameters, after its impl's, which the receiver gives.
+    pub(crate) written: usize,
     /// The name expression that uses a generic function, whose type
     /// arguments ownership reads (02 §06.01 rule 3).
     pub(crate) site: Option<NodeKey>,
@@ -218,6 +221,7 @@ impl<'a> TypeChecker<'a> {
                 arguments: arguments.clone(),
                 range,
                 is_function: false,
+                written: arguments.len(),
                 site: None,
                 enclosing: self.enclosing_generic(),
             });
@@ -300,6 +304,7 @@ impl<'a> TypeChecker<'a> {
                     arguments: arguments.clone(),
                     range: module.source.range(expression.span),
                     is_function: false,
+                    written: arguments.len(),
                     site: None,
                     enclosing: self.enclosing_generic(),
                 });
@@ -404,6 +409,7 @@ impl<'a> TypeChecker<'a> {
                 generic,
                 name,
                 parameters: nodes,
+                written: arguments.len(),
                 arguments,
                 range,
                 is_function: true,
@@ -522,7 +528,7 @@ impl<'a> TypeChecker<'a> {
                     continue;
                 }
                 self.state.ambiguous_variables.extend(variables);
-                let placeholders = vec!["_"; arguments.len()].join(", ");
+                let placeholders = vec!["_"; pending.written].join(", ");
                 let message = if pending.is_function {
                     format!(
                         "cannot infer the type arguments of `{}`; write them with the turbofish: `{}::<{placeholders}>(…)`",

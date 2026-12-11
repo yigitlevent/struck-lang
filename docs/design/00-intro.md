@@ -94,6 +94,7 @@ let totalHealth(players: Table<Player>): f32 {
   - [§06.04.02 Cells](./02-memory/06.04-shared-ownership/06.04.02-cells.md)
   - [§06.04.03 Atomics and locks](./02-memory/06.04-shared-ownership/06.04.03-atomics-and-locks.md)
 - [§06.05 Destruction](./02-memory/06.05-destruction.md)
+- [§06.06 Raw pointers](./02-memory/06.06-raw-pointers.md)
 - [§07.01 SoA-first collections](./02-memory/07.01-soa-first-collections.md)
 - [§07.02 Column and row access](./02-memory/07.02-column-and-row-access/index.md)
   - [§07.02.01 Columns](./02-memory/07.02-column-and-row-access/07.02.01-columns.md)

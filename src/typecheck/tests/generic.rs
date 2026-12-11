@@ -587,3 +587,22 @@ fn accepts_an_inherited_method_of_a_generic_impl() {
     );
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
+
+// A method's turbofish writes its own type parameters only: the receiver
+// gives its impl's (06 §15.08 "Function calls").
+#[test]
+fn rejects_a_method_call_with_a_hint_for_its_own_type_parameters() {
+    let diagnostics = check_source(
+        "type Boxed<T> = { value: T; }\
+         impl<T> Boxed<T> = { let pick<U>(b: Self): i32; }",
+        "impl<T> Boxed<T> = {\
+           let pick<U>(b) { return 1; }\
+         }\
+         let main(): i32 { let b = Boxed { value: 1 }; return Boxed.pick(b); }",
+    );
+    assert_eq!(codes(&diagnostics), ["T0003"], "{diagnostics:?}");
+    assert!(
+        diagnostics[0].message.contains("pick::<_>("),
+        "one placeholder, for `U` alone {diagnostics:?}"
+    );
+}

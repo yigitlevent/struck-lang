@@ -482,6 +482,8 @@ fn accepts_laying_out_unions_with_tags_niches_and_codes() {
     for (name, size) in [
         ("Option<View<i32>>", 8),
         ("Option<Box<i32>>", 8),
+        ("Option<Pointer<i32>>", 8),
+        ("Option<PointerMut<u8>>", 8),
         ("Option<Handle<Player>>", 8),
         ("Option<str>", 16),
     ] {

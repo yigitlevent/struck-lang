@@ -121,6 +121,10 @@ pub(super) fn check_function_item(
                 mutable: true,
                 target: Box::new(ty),
             },
+            // A raw pointer is itself the address (02 §06.06).
+            (ParameterMode::Read, ty) if crate::typecheck::crossing_raw_pointer(&ty).is_some() => {
+                ty
+            }
             (ParameterMode::Read, ty @ Type::Named(..)) => Type::Reference {
                 mutable: false,
                 target: Box::new(ty),
@@ -265,6 +269,11 @@ pub(super) fn check_crossing_type(
                 diagnostics,
             ),
         },
+        Type::Named(..) if crate::typecheck::crossing_raw_pointer(ty).is_some() => {
+            if let Some((_, target)) = crate::typecheck::crossing_raw_pointer(ty) {
+                check_pointee(module, span, label, ty, target, records, diagnostics);
+            }
+        }
         Type::Named(..) => push_abi(
             module,
             span,
@@ -294,5 +303,54 @@ pub(super) fn check_crossing_type(
                 diagnostics,
             );
         }
+    }
+}
+
+/// What a raw pointer crossing to C points at: a scalar, or a `@repr(C)`
+/// record (02 §06.06).
+fn check_pointee(
+    module: &ResolvedModule,
+    span: Span,
+    label: &str,
+    ty: &Type,
+    target: &Type,
+    records: &BTreeMap<SymbolKey, RecordEntry>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    match target {
+        Type::Error | Type::Variable(_) | Type::Parameter { .. } | Type::Projection { .. } => {}
+        Type::Bool
+        | Type::Char
+        | Type::Integer { .. }
+        | Type::Isize
+        | Type::Usize
+        | Type::Float { .. } => {}
+        Type::Named(key, arguments) if arguments.is_empty() && records.contains_key(key) => {
+            if let Some(code) = records
+                .get(key)
+                .and_then(|entry| record_crossing_code(entry, records))
+            {
+                push_record(
+                    module,
+                    span,
+                    code,
+                    format!(
+                        "{label} `{}` requires a deterministic C layout",
+                        type_name(ty)
+                    ),
+                    diagnostics,
+                );
+            }
+        }
+        _ => push_abi(
+            module,
+            span,
+            format!(
+                "{label} `{}` points at `{}`, which has no C mapping",
+                type_name(ty),
+                type_name(target)
+            ),
+            diagnostics,
+        ),
     }
 }

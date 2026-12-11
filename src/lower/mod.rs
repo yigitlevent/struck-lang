@@ -31,6 +31,7 @@ mod memory;
 pub use memory::PANIC_VALUE;
 mod numbers;
 mod parallel;
+mod pointer;
 mod reorder;
 mod sequences;
 mod shared;
@@ -2449,16 +2450,22 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
                     return self.compare_string_with_str(operator, left, right, string_left, loc);
                 }
                 let ty = self.type_of(left)?;
+                // Raw pointers compare their addresses (02 §06.06).
+                let addresses = self
+                    .checked_type(self.key(left.id))
+                    .is_some_and(|checked| crate::typecheck::raw_pointer(&checked).is_some());
                 let (_, looked) = self.deref_all(Place::local(0), ty.clone());
                 // A box compares the value it holds (02 §06.02).
-                if matches!(looked, IrType::Named(_) | IrType::Tuple(_))
-                    || matches!(ty, IrType::Box(_) | IrType::ArenaBox(_))
+                if !addresses
+                    && (matches!(looked, IrType::Named(_) | IrType::Tuple(_))
+                        || matches!(ty, IrType::Box(_) | IrType::ArenaBox(_)))
                 {
                     return self.compare_values(operator, left, right, expression, loc);
                 }
                 let text = ty == IrType::ptr(false, IrType::Str)
                     && matches!(operator, BinaryOperator::Equal | BinaryOperator::NotEqual);
                 if !text
+                    && !addresses
                     && !matches!(
                         ty,
                         IrType::Int(_) | IrType::Float(_) | IrType::Bool | IrType::Char
@@ -2716,6 +2723,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
                         Primitive::Shared(op) => self.raw_shared(call, op, arguments, loc),
                         Primitive::Cell(op) => self.raw_cell(call, op, arguments, loc),
                         Primitive::Thread(op) => self.raw_thread(call, op, arguments, loc),
+                        Primitive::Pointer(op) => self.raw_pointer(call, op, arguments, loc),
                     };
                 }
                 if crate::typecheck::is_prelude_type(&ty, "Table")

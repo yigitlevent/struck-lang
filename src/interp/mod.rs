@@ -510,6 +510,10 @@ pub(crate) enum Value<'a> {
         fields: Vec<(String, Value<'a>)>,
     },
     Ref(Place<'a>),
+    /// A raw pointer (02 §06.06): the place it was made from. It holds no
+    /// loan; `==` compares places, and an address the interpreter didn't
+    /// make can't be one.
+    Pointer(Place<'a>),
     Function(ModuleId, &'a Function),
     Closure(Rc<Closure<'a>>),
     /// `f($, 1)`: the callee and the arguments, `None` for each `$`.
@@ -672,6 +676,7 @@ impl fmt::Display for Value<'_> {
                 }
                 write!(f, ")")
             }
+            Value::Pointer(_) => write!(f, "pointer"),
             Value::Ref(place) => match eval::peek(place) {
                 Ok(value) => write!(f, "&{value}"),
                 Err(_) => write!(f, "&<invalid>"),

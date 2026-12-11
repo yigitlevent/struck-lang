@@ -50,6 +50,9 @@ pub struct Known {
     pub allocates: bool,
     /// The call has the `block` effect: it may wait (03 §09.03).
     pub blocks: bool,
+    /// The call has the `unsafe` effect and is made only inside an
+    /// `unsafe` block (02 §06.06).
+    pub is_unsafe: bool,
     /// The call runs its first argument, a closure, on another thread,
     /// which may outlive the caller: the closure holds no borrow (03 §10.01).
     pub on_a_thread: bool,
@@ -116,6 +119,11 @@ impl Known {
         self
     }
 
+    const fn unsafe_op(mut self) -> Self {
+        self.is_unsafe = true;
+        self
+    }
+
     const fn block(mut self) -> Self {
         self.blocks = true;
         self
@@ -168,6 +176,7 @@ const fn op(ty: &'static str, name: &'static str) -> Known {
         name,
         allocates: false,
         blocks: false,
+        is_unsafe: false,
         on_a_thread: false,
         calls_once: false,
         stores_into_receiver: false,
@@ -206,6 +215,14 @@ pub const KNOWN: &[Known] = &[
     op("RawThread", "new").alloc(),
     op("RawThread", "join").block(),
     op("RawCell", "wait").block(),
+    // The raw pointer operations the checker can't vouch for.
+    op("Pointer", "read").unsafe_op(),
+    op("Pointer", "offset").unsafe_op(),
+    op("Pointer", "cast").unsafe_op(),
+    op("PointerMut", "read").unsafe_op(),
+    op("PointerMut", "write").unsafe_op(),
+    op("PointerMut", "offset").unsafe_op(),
+    op("PointerMut", "cast").unsafe_op(),
     op("Mutex", "lock").locks(true),
     op("Mutex", "tryLock").locks(false),
     op("RwLock", "read").locks(true),
@@ -424,6 +441,17 @@ pub enum ThreadOp {
     Join,
 }
 
+/// The raw pointers' operations (02 §06.06), the same for `Pointer` and
+/// `PointerMut`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PointerOp {
+    Of,
+    Read,
+    Write,
+    Offset,
+    Cast,
+}
+
 /// An operation the prelude declares and the compiler implements: the
 /// prelude's bodies are written over these (04 §11.02). The interpreter and
 /// lowering each `match` on it, so a new one is handled in both.
@@ -435,6 +463,7 @@ pub enum Primitive {
     Shared(SharedOp),
     Cell(CellOp),
     Thread(ThreadOp),
+    Pointer(PointerOp),
 }
 
 /// Every primitive, with the type and the name the prelude declares it by.
@@ -581,6 +610,19 @@ pub const PRIMITIVES: &[(&str, &str, Primitive)] = &[
     ("RawCell", "fetchOr", Primitive::Cell(CellOp::FetchOr)),
     ("RawCell", "wait", Primitive::Cell(CellOp::Wait)),
     ("RawCell", "wake", Primitive::Cell(CellOp::Wake)),
+    ("Pointer", "of", Primitive::Pointer(PointerOp::Of)),
+    ("Pointer", "read", Primitive::Pointer(PointerOp::Read)),
+    ("Pointer", "offset", Primitive::Pointer(PointerOp::Offset)),
+    ("Pointer", "cast", Primitive::Pointer(PointerOp::Cast)),
+    ("PointerMut", "of", Primitive::Pointer(PointerOp::Of)),
+    ("PointerMut", "read", Primitive::Pointer(PointerOp::Read)),
+    ("PointerMut", "write", Primitive::Pointer(PointerOp::Write)),
+    (
+        "PointerMut",
+        "offset",
+        Primitive::Pointer(PointerOp::Offset),
+    ),
+    ("PointerMut", "cast", Primitive::Pointer(PointerOp::Cast)),
 ];
 
 /// The primitive `ty.name` of the prelude, if it is one.

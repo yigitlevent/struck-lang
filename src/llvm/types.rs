@@ -64,10 +64,15 @@ pub(super) fn is_text(ty: &IrType) -> bool {
 }
 
 /// A C-ABI parameter's LLVM types and attributes: `&str` is two, a
-/// pointer and a length; every other bridge type is one.
+/// pointer and a length; every other bridge type is one. The one value in
+/// memory that crosses by value is `Option` of a raw pointer, one address
+/// with null as `None` (02 §06.06).
 pub(super) fn c_params(ty: &IrType) -> Result<Vec<String>, String> {
     if is_text(ty) {
         return Ok(vec!["ptr".to_owned(), "i64".to_owned()]);
+    }
+    if is_memory(ty) {
+        return Ok(vec!["ptr".to_owned()]);
     }
     Ok(vec![format!("{}{}", llvm_type(ty)?, c_extension(ty))])
 }
@@ -76,6 +81,8 @@ pub(super) fn c_params(ty: &IrType) -> Result<Vec<String>, String> {
 pub(super) fn c_result(ty: &IrType) -> Result<String, String> {
     match ty {
         IrType::Unit | IrType::Never => Ok("void".to_owned()),
+        // `Option` of a raw pointer (02 §06.06).
+        ty if is_memory(ty) => Ok("ptr".to_owned()),
         ty => {
             let text = llvm_type(ty)?;
             Ok(match c_extension(ty) {
