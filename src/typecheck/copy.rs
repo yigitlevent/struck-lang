@@ -23,7 +23,10 @@ impl<'a> TypeChecker<'a> {
             })
             .collect();
         loop {
-            self.declarations.copy_types = CopyTypes::default();
+            self.declarations.copy_types = CopyTypes {
+                nominal: self.declarations.nominal_bases.clone(),
+                ..CopyTypes::default()
+            };
             for (key, arguments, parameters, _) in &pending {
                 self.declare_copy_impl(key, arguments, parameters);
             }
@@ -65,6 +68,7 @@ impl<'a> TypeChecker<'a> {
     /// them.
     pub(crate) fn declare_copy_facts(&mut self) {
         let reported = self.output.diagnostics.len();
+        self.declarations.copy_types.nominal = self.declarations.nominal_bases.clone();
         let project = self.project;
         let copy = operators::prelude_trait("Copy");
         for module in &project.modules {
@@ -205,6 +209,17 @@ impl<'a> TypeChecker<'a> {
                 .iter()
                 .map(|field| (None, module_index, field.clone()))
                 .collect(),
+            TypeDefinition::Nominal(base) => vec![(
+                None,
+                module_index,
+                FieldDeclaration {
+                    name: NOMINAL_FIELD.to_owned(),
+                    ty: base.clone(),
+                    span: declaration.span,
+                    is_pub: false,
+                    flatten: false,
+                },
+            )],
             TypeDefinition::Union(variants) => variants
                 .iter()
                 .flat_map(|variant| {

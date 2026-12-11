@@ -91,32 +91,6 @@ fn rejects_schema_as_a_parameter_name() {
     );
 }
 
-// Prefix `try` is a unary operator, binding like `!`.
-#[test]
-fn accepts_prefix_try() {
-    let output = parse_code("let main() { let x = try g() + 1; }");
-    assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
-    let DeclarationKind::Function(main) = &output.module.declarations[0].kind else {
-        panic!("expected main function");
-    };
-    let Statement::Binding(binding) = &main.body.as_ref().unwrap().statements[0] else {
-        panic!("expected a binding");
-    };
-    let ExpressionKind::Binary { left, .. } = &binding.value.kind else {
-        panic!("expected `(try g()) + 1`: {:?}", binding.value);
-    };
-    assert!(
-        matches!(
-            left.kind,
-            ExpressionKind::Unary {
-                operator: UnaryOperator::Try,
-                ..
-            }
-        ),
-        "{left:?}"
-    );
-}
-
 // `from` names a method after `let` in a trait or impl
 // and after `.`, as in `trait From<T>` and `i32.from(x)`; a `from` clause
 // still parses.
@@ -124,7 +98,7 @@ fn accepts_prefix_try() {
 fn accepts_from_as_a_method_name() {
     let schema = parse_schema(
         "trait From<T> = { let from(move value: T): Self; }\
-         impl From<i32> for Meters = { let from(value: i32): Self; }",
+         impl Meters = { when From<i32> { let from(value: i32): Self; } }",
     );
     assert!(schema.diagnostics.is_empty(), "{:?}", schema.diagnostics);
     let DeclarationKind::Trait(declaration) = &schema.module.declarations[0].kind else {
@@ -209,9 +183,9 @@ fn rejects_two_placeholders_in_one_pipeline_stage() {
 #[test]
 fn accepts_generic_impl_blocks_and_generic_methods() {
     let output = parse_schema(
-        "impl<T: Show> Show for Pair<T> = { let show(this): str; }\
+        "impl<T: Show> Pair<T> = { when Show { let show(this): str; } }\
          impl<T> Pair<T> = { let pick<U>(this, other: U): U; }\
-         impl<T> Loud for T = {}\
+         impl<T> T = { when Loud; }\
          impl Pair<i32> = {}",
     );
     assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
@@ -228,9 +202,10 @@ fn accepts_generic_impl_blocks_and_generic_methods() {
         .iter()
         .map(|implementation| implementation.type_parameters.len())
         .collect();
-    assert_eq!(counts, [1, 1, 1, 0], "{impls:?}");
+    // Each `when` section follows its block with the block's parameters.
+    assert_eq!(counts, [1, 1, 1, 1, 1, 0], "{impls:?}");
     assert_eq!(impls[0].type_parameters[0].bounds.len(), 1, "{impls:?}");
-    assert_eq!(impls[1].methods[0].type_parameters.len(), 1, "{impls:?}");
+    assert_eq!(impls[2].methods[0].type_parameters.len(), 1, "{impls:?}");
 }
 
 #[test]
@@ -277,6 +252,13 @@ fn rejects_misplaced_table_syntax() {
         ("table P { @flatten(x) a: Vec2; }", "`@flatten`"),
         ("@handles type P = { a: i32; }", "`@handles`"),
         ("@handles(x) table P { a: i32; }", "`@handles`"),
+        ("@sorted(a) type P = { a: i32; }", "`@sorted`"),
+        ("@sorted(a) let f(): i32;", "`@sorted`"),
+        (
+            "@sorted(1) table P { a: i32; }",
+            "`@sorted` takes the names",
+        ),
+        ("@sorted(a) @sorted(a) table P { a: i32; }", "one `@sorted`"),
         ("table P<T> { a: T; };", "expected `{`"),
         ("table P = { a: i32; };", "expected `{`"),
     ] {

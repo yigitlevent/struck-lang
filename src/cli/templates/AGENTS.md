@@ -71,7 +71,7 @@ let area(shape: Shape): i32 {
 
 - A parameter reads its argument. `mut x: T` may change it, and the call writes `mut value`; the value must be declared `let mut`, and while it is lent so, nothing else may use it (O0004).
 - `move x: T` takes the value, and the call writes `move value`: the caller can't use it afterward (O0001). Types that are `Copy`, such as `i32`, are copied instead.
-- A function that allocates (`Vec.push`, `Box.new`, …) declares it with `@effects(alloc)`; `print` needs `@effects(io)`.
+- A function's effects (`alloc`, `io`, …) are computed from its body: don't write `@effects` on a function or test with a body (W0006). It is written only where there is no body to read: a trait method, an `Fn` bound, an `extern` item.
 - Collection operations are called through their type: `Vec.push(mut values, 4)`, or piped: `values |> Vec.len()`.
 
 ```struck
@@ -86,7 +86,6 @@ let firstOr(values: Vec<i32>, fallback: i32): i32 {
   };
 }
 
-@effects(alloc)
 let example(): i32 {
   let mut point: Point = Point { x: 1; y: 2 };
   point.moveBy(3);
@@ -102,14 +101,13 @@ After `consume(move point)`, `point` has moved, so `point.sum()` there would be 
 
 ## Tests
 
-A test is a name and a body in `tests/main.tests.sr`. `assert` takes a condition; when a comparison fails, the report shows both sides. A test that allocates or prints declares it, as a function does:
+A test is a name and a body in `tests/main.tests.sr`. `assert` takes a condition; when a comparison fails, the report shows both sides. Its effects are computed from its body, as a function's are:
 
 ```struck-tests
 test "a square's area" {
   assert(area(Shape.Square { side: 3 }) == 9);
 }
 
-@effects(alloc)
 test "the example adds up" {
   assert(example() == 18);
 }

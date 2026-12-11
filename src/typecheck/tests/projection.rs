@@ -86,10 +86,10 @@ fn rejects_a_projection_on_a_concrete_type() {
 // A `Stream` over `Counter`, and a generic one over `Wrap<T>`.
 const STREAM_IMPLS: &str =
     "type Wrap<T> = { value: T; } type Holder<S: Stream> = { item: S.Item; }\
-     impl Stream for Counter = { type Item = i32; let next(mut this): Option<Self.Item>; }\
-     impl<T: Copy> Stream for Wrap<T> = { type Item = T; let next(mut this): Option<Self.Item>; }";
-const STREAM_BODIES: &str = "impl Stream for Counter = { let next(this) { return Option.Some { value: this.count }; } }\
-     impl<T: Copy> Stream for Wrap<T> = { let next(this) { return Option.Some { value: this.value }; } }";
+     impl Counter = { when Stream { type Item = i32; } }\
+     impl<T: Copy> Wrap<T> = { when Stream { type Item = T; } }";
+const STREAM_BODIES: &str = "impl Counter = { when Stream { let next(this) { return Option.Some { value: this.count }; } } }\
+     impl<T: Copy> Wrap<T> = { when Stream { let next(this) { return Option.Some { value: this.value }; } } }";
 
 fn check_streams(source: &str) -> Vec<Diagnostic> {
     check_source(
@@ -210,14 +210,14 @@ fn accepts_an_operator_whose_bound_leaves_output_open() {
 
 // A blanket impl over streams, and a stream that wraps another.
 const BLANKET: &str = "trait Peek = { let peekSome(mut this): bool; }\
-     impl<T: Stream> Peek for T = { let peekSome(mut this): bool; }\
+     impl<T: Stream> T = { when Peek; }\
      type Loud<S> = { inner: S; }\
-     impl<S: Stream> Stream for Loud<S> = { type Item = S.Item; let next(mut this): Option<Self.Item>; }";
-const BLANKET_BODIES: &str = "impl<T: Stream> Peek for T = { let peekSome(this) {\
+     impl<S: Stream> Loud<S> = { when Stream { type Item = S.Item; } }";
+const BLANKET_BODIES: &str = "impl<T: Stream> T = { when Peek { let peekSome(this) {\
         let item: Option<Self.Item> = this.next();\
         return match (item) { Option.Some some => { true } Option.None => { false } };\
-     } }\
-     impl<S: Stream> Stream for Loud<S> = { let next(this) { return this.inner.next(); } }";
+     } } }\
+     impl<S: Stream> Loud<S> = { when Stream { let next(this) { return this.inner.next(); } } }";
 
 fn check_blanket(source: &str) -> Vec<Diagnostic> {
     check_source(
@@ -252,14 +252,14 @@ fn accepts_a_blanket_impl_binding_an_associated_type_to_a_projection() {
 
 #[test]
 fn rejects_self_projection_no_bound_declares() {
-    let source = "impl<T: Shape2d> Peek for T = { let peekSome(this) {\
+    let source = "impl<T: Shape2d> T = { when Peek { let peekSome(this) {\
                      let item: Self.Item = this.area();\
                      return false;\
-                  } }";
+                  } } }";
     let diagnostics = check_source(
         &format!(
             "{TRAITS}trait Peek = {{ let peekSome(mut this): bool; }}\
-             impl<T: Shape2d> Peek for T = {{ let peekSome(mut this): bool; }}"
+             impl<T: Shape2d> T = {{ when Peek {{ }} }}"
         ),
         source,
     );

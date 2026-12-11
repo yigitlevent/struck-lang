@@ -6,6 +6,33 @@ impl<'a> Parser<'a> {
         self.parse_pattern_at(false)
     }
 
+    /// An arm's or an `is` test's patterns: one, or several joined by `|`
+    /// (06 §15.05 "Or-patterns"). A name bound in each takes the node of
+    /// its first binding, so every stage sees one local.
+    pub(crate) fn parse_or_pattern(&mut self) -> Option<Pattern> {
+        let first = self.parse_pattern()?;
+        if !self.at_symbol(Symbol::Pipe) {
+            return Some(first);
+        }
+        let start = first.span.start;
+        let mut alternatives = vec![first];
+        while self.take_symbol(Symbol::Pipe).is_some() {
+            alternatives.push(self.parse_pattern()?);
+        }
+        let mut nodes = std::collections::HashMap::new();
+        for alternative in &mut alternatives {
+            share_binding_nodes(alternative, &mut nodes);
+        }
+        Some(Pattern {
+            id: self.node_id(),
+            kind: PatternKind::Or(alternatives),
+            span: Span {
+                start,
+                end: self.previous().span.end,
+            },
+        })
+    }
+
     /// A pattern; `nested` inside a field or element, where a lone name
     /// binds and `_` ignores.
     fn parse_pattern_at(&mut self, nested: bool) -> Option<Pattern> {
@@ -86,15 +113,22 @@ impl<'a> Parser<'a> {
             return Some(PatternKind::Record(self.parse_field_patterns()?));
         }
 
-        let (first, first_span) = self.expect_identifier("expected a pattern")?;
+        // `.Name`: a variant of the matched value's union, also where a lone
+        // name would bind (01 §05.03 "Cheap variants").
+        let dotted = self.take_symbol(Symbol::Dot).is_some();
+        let (first, _) = self.expect_identifier("expected a pattern")?;
         let mut path = vec![first];
-        while self.take_symbol(Symbol::Dot).is_some() {
+        while !dotted && self.take_symbol(Symbol::Dot).is_some() {
             path.push(self.expect_identifier("expected path segment after `.`")?.0);
         }
 
-        // `Circle(r)` is not in the grammar: suggest `Circle r`.
-        if self.at_symbol(Symbol::LeftParen) {
-            return self.reject_call_pattern(path, first_span.start);
+        // `Some(n)`: the variant's one field, by position.
+        if self.take_symbol(Symbol::LeftParen).is_some() {
+            let elements = self.parse_pattern_list()?;
+            return Some(PatternKind::Variant {
+                path,
+                payload: VariantPayload::Positional(elements),
+            });
         }
         if self.at_symbol(Symbol::LeftBrace) {
             return Some(PatternKind::Variant {
@@ -110,7 +144,7 @@ impl<'a> Parser<'a> {
                 payload: VariantPayload::Binding(name, self.node_id(), span),
             });
         }
-        if nested && path.len() == 1 {
+        if nested && !dotted && path.len() == 1 {
             return Some(PatternKind::Binding {
                 name: path.remove(0),
             });
@@ -163,51 +197,6 @@ impl<'a> Parser<'a> {
         Some(fields)
     }
 
-    /// Reports `Path(...)`, with a repair to `Path name` when the parentheses
-    /// hold one name, and parses it as that payload binding.
-    fn reject_call_pattern(&mut self, path: Vec<String>, start: u32) -> Option<PatternKind> {
-        self.bump();
-        let elements = self.parse_pattern_list()?;
-        let span = Span {
-            start,
-            end: self.previous().span.end,
-        };
-        let joined = path.join(".");
-        let mut diagnostic = Diagnostic::error(
-            "P0018",
-            format!(
-                "`{joined}(...)` is not a pattern: bind the payload with `{joined} name` or destructure it with `{joined} {{ field }}`"
-            ),
-            self.source.range(span),
-        );
-        let single = match elements.as_slice() {
-            [Pattern {
-                id,
-                kind: PatternKind::Binding { name },
-                span,
-            }] => Some((name.clone(), *id, *span)),
-            _ => None,
-        };
-        if let Some((name, _, _)) = &single {
-            diagnostic.repairs.push(Repair {
-                label: format!("bind the payload: `{joined} {name}`"),
-                certainty: RepairCertainty::Suggested,
-                edits: vec![TextEdit {
-                    range: self.source.range(span),
-                    replacement: format!("{joined} {name}"),
-                }],
-            });
-        }
-        self.diagnostics.push(diagnostic);
-        Some(PatternKind::Variant {
-            path,
-            payload: match single {
-                Some((name, id, span)) => VariantPayload::Binding(name, id, span),
-                None => VariantPayload::None,
-            },
-        })
-    }
-
     pub(crate) fn parse_record_expression(
         &mut self,
         start: u32,
@@ -236,10 +225,11 @@ impl<'a> Parser<'a> {
                 fields.push(RecordInitializer::Update(self.parse_expression()?));
                 has_update = true;
             } else {
-                let (name, _) = self.expect_identifier("expected a field name")?;
+                let (name, name_span) = self.expect_identifier("expected a field name")?;
                 self.expect_symbol(Symbol::Colon, "expected `:` after field name");
                 fields.push(RecordInitializer::Field {
                     name,
+                    name_span,
                     value: self.parse_expression()?,
                 });
             }
@@ -340,7 +330,13 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn parse_path(&mut self) -> Option<Vec<String>> {
-        let (first, _) = self.expect_identifier("expected a type or value path")?;
+        // `Self.Circle { … }` and `Self { … }` (01 §05.04.01).
+        let (first, _) = if self.at_keyword(Keyword::Self_) {
+            let span = self.bump().span;
+            ("Self".to_owned(), span)
+        } else {
+            self.expect_identifier("expected a type or value path")?
+        };
         let mut path = vec![first];
         while self.at_symbol(Symbol::Dot) && matches!(self.peek_n(1).kind, TokenKind::Identifier) {
             self.bump();
@@ -350,7 +346,10 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn looks_like_typed_record(&self) -> bool {
-        if !matches!(self.current().kind, TokenKind::Identifier) {
+        if !matches!(
+            self.current().kind,
+            TokenKind::Identifier | TokenKind::Keyword(Keyword::Self_)
+        ) {
             return false;
         }
         let mut offset = 1;
@@ -485,7 +484,21 @@ impl<'a> Parser<'a> {
 
         // consume `=>`
         self.expect_symbol(Symbol::FatArrow, "expected `=>` after lambda parameters");
-        let body = self.parse_block(true)?;
+        // `=> expression` is a body of that one trailing expression (06
+        // §15.08 "Lambdas").
+        let body = if self.at_symbol(Symbol::LeftBrace) {
+            self.parse_block(true)?
+        } else {
+            let value = self.parse_expression()?;
+            Block {
+                span: value.span,
+                statements: vec![Statement::Return {
+                    span: value.span,
+                    value: Some(Box::new(value)),
+                }],
+                tail: None,
+            }
+        };
         let span = Span::new(start, body.span.end).unwrap_or(body.span);
 
         Some(Expression {
@@ -498,5 +511,57 @@ impl<'a> Parser<'a> {
             },
             span,
         })
+    }
+}
+
+/// Gives each name `pattern` binds the node `nodes` holds for it, or holds
+/// its own: the alternatives of an or-pattern bind one local.
+fn share_binding_nodes(
+    pattern: &mut Pattern,
+    nodes: &mut std::collections::HashMap<String, NodeId>,
+) {
+    let mut share = |name: &str, node: &mut NodeId| {
+        *node = *nodes.entry(name.to_owned()).or_insert(*node);
+    };
+    match &mut pattern.kind {
+        PatternKind::Binding { name } | PatternKind::Reference { name, .. } => {
+            let name = name.clone();
+            share(&name, &mut pattern.id);
+        }
+        PatternKind::Variant { payload, .. } => match payload {
+            VariantPayload::None => {}
+            VariantPayload::Binding(name, node, _) => {
+                let name = name.clone();
+                share(&name, node);
+            }
+            VariantPayload::Record(fields) => share_field_nodes(fields, nodes),
+            VariantPayload::Positional(elements) => {
+                for element in elements {
+                    share_binding_nodes(element, nodes);
+                }
+            }
+        },
+        PatternKind::Record(fields) => share_field_nodes(fields, nodes),
+        PatternKind::Tuple(elements) | PatternKind::Or(elements) => {
+            for element in elements {
+                share_binding_nodes(element, nodes);
+            }
+        }
+        PatternKind::Move(inner) | PatternKind::Copy(inner) => share_binding_nodes(inner, nodes),
+        PatternKind::Literal(_) | PatternKind::Ignore => {}
+    }
+}
+
+fn share_field_nodes(
+    fields: &mut [FieldPattern],
+    nodes: &mut std::collections::HashMap<String, NodeId>,
+) {
+    for field in fields {
+        match &mut field.pattern {
+            Some(pattern) => share_binding_nodes(pattern, nodes),
+            None => {
+                field.id = *nodes.entry(field.name.clone()).or_insert(field.id);
+            }
+        }
     }
 }

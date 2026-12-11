@@ -8,9 +8,9 @@ use super::*;
 const PERFORMANCE_SCHEMA: &str = "type Pair = { a: i64; b: i64; c: i64; }\
      @dyn trait Shape = { let area(this): i32; }\
      type Square = { side: i32; }\
-     impl Shape for Square = { let area(this): i32; }";
+     impl Square = { when Shape; }";
 const PERFORMANCE_SOURCE: &str =
-    "impl Shape for Square = { let area(this) { return this.side * this.side; } }\n\
+    "impl Square = { when Shape { let area(this) { return this.side * this.side; } } }\n\
      let twice(x: i32): i32 { return x * 2; }\n\
      let swap(move p: Pair): Pair { return Pair { a: p.b; b: p.a; c: p.c; }; }\n\
      @effects(alloc) let main(): i32 {\n\
@@ -134,7 +134,7 @@ fn accepts_the_same_semantic_report_from_two_builds() {
 /// Every benchmark with a Rust twin, and the sizes its timed runs use
 /// (07 §16.01). Each Rust twin takes its sizes the
 /// same way, so both sides fold the same constants.
-const BENCHMARKS: [Benchmark; 10] = [
+const BENCHMARKS: [Benchmark; 11] = [
     Benchmark {
         name: "numeric-kernels",
         sizes: &[("size", 2_000_000), ("steps", 40)],
@@ -174,6 +174,10 @@ const BENCHMARKS: [Benchmark; 10] = [
     Benchmark {
         name: "table-shapes",
         sizes: &[("size", 3_000_000), ("steps", 40)],
+    },
+    Benchmark {
+        name: "sorted-lookup",
+        sizes: &[("size", 1_000_000), ("steps", 4_000_000)],
     },
 ];
 
@@ -448,11 +452,11 @@ fn accepts_a_vectorized_loop_with_one_overflow_check() {
 /// are read once, before them (04 §11.04).
 #[test]
 fn accepts_the_vectorizer_remarks_of_the_table_benchmark() {
-    // Line 21 is the `rowsMut` loop, 26 the column loop; 35 and 41 sum in
+    // Line 20 is the `rowsMut` loop, 25 the column loop; 34 and 40 sum in
     // `f64`, which LLVM keeps in order, as it does for Rust's twin.
     assert_vectorized(
         "table-iteration",
-        &[(21, true), (26, true), (35, false), (41, false)],
+        &[(20, true), (25, true), (34, false), (40, false)],
     );
 }
 
@@ -495,8 +499,8 @@ fn accepts_the_performance_report_of_a_removed_allocation() {
         "native",
         "type Guard = { id: i32; }\
          @dyn trait Shape = { let area(this): i32; }\
-         impl Shape for Guard = { let area(this): i32; }",
-        "impl Shape for Guard = { let area(this) { return this.id; } }\
+         impl Guard = { when Shape; }",
+        "impl Guard = { when Shape { let area(this) { return this.id; } } }\
          let total(s: dyn Shape): i32 { return s.area(); }\
          @effects(alloc) let main(): i32 {\
            let shape: Box<dyn Shape> = Box.new(Guard { id: 5; });\
@@ -595,8 +599,8 @@ fn accepts_the_column_loop_bounds_checks_as_tested_once() {
         project.write(entry, &std::fs::read_to_string(root.join(entry)).unwrap());
     }
     let report = performance_of(&project, "-O2");
-    // Lines 27 and 28 are the column loop's body.
-    let checks: Vec<_> = [27, 28]
+    // Lines 26 and 27 are the column loop's body.
+    let checks: Vec<_> = [26, 27]
         .into_iter()
         .flat_map(|line| bounds_checks_on(&report, line))
         .collect();

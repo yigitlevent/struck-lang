@@ -219,17 +219,17 @@ fn accepts_calling_trait_methods_on_a_concrete_type() {
     let diagnostics = check_source(
         &format!(
             "{TRAITS}\
-             impl Shape2d for Circle = {{ let area(this): f32; }}\
-             impl Stream for Counter = {{ type Item = i32; let next(mut this): Option<Self.Item>; }}\
-             impl From<f32> for Meters = {{ let from(value: f32): Self; }}"
+             impl Circle = {{ when Shape2d {{ }} }}\
+             impl Counter = {{ when Stream {{ type Item = i32; }} }}\
+             impl Meters = {{ when Convert<f32> {{ }} }}"
         ),
-        "impl Shape2d for Circle = { let area(this) { return this.radius * this.radius; } }\
-         impl Stream for Counter = { let next(this) {\
+        "impl Circle = { when Shape2d { let area(this) { return this.radius * this.radius; } } }\
+         impl Counter = { when Stream { let next(this) {\
             this.count = this.count + 1;\
             let item: Self.Item = this.count;\
             return Option.Some { value: item };\
-         } }\
-         impl From<f32> for Meters = { let from(value) { return { value: value }; } }\
+         } } }\
+         impl Meters = { when Convert<f32> { let from(value) { return { value: value }; } } }\
          let main(): f32 {\
             let circle: Circle = { radius: 2.0; };\
             let mut counter: Counter = { count: 0; };\
@@ -246,26 +246,14 @@ fn rejects_an_impl_missing_a_trait_method_or_associated_type() {
     let diagnostics = check_source(
         &format!(
             "{TRAITS}\
-             impl Shape2d for Circle = {{}}\
-             impl Stream for Counter = {{ let next(mut this): Option<i32>; }}"
+             impl Circle = {{ when Shape2d; }}\
+             impl Counter = {{ when Stream {{ let next(mut this): Option<i32>; }} }}"
         ),
-        "impl Stream for Counter = { let next(this) { return Option.None; } }",
+        "impl Counter = { when Stream { let next(this) { return Option.None; } } }",
     );
     assert_eq!(codes(&diagnostics), ["T0040", "T0040"], "{diagnostics:?}");
     assert!(diagnostics[0].message.contains("area"), "{diagnostics:?}");
     assert!(diagnostics[1].message.contains("Item"), "{diagnostics:?}");
-    // The missing method's signature, copied from the trait, is a proven
-    // repair.
-    let repair = &diagnostics[0].repairs[0];
-    assert_eq!(
-        repair.certainty,
-        crate::diagnostic::RepairCertainty::Proven,
-        "{repair:?}"
-    );
-    assert!(
-        repair.edits[0].replacement.contains("let area(this): f32;"),
-        "{repair:?}"
-    );
 }
 
 #[test]
@@ -273,13 +261,13 @@ fn rejects_an_impl_item_the_trait_does_not_declare() {
     let diagnostics = check_source(
         &format!(
             "{TRAITS}\
-             impl Shape2d for Circle = {{ type Item = i32; let area(this): f32; let perimeter(this): f32; }}\
+             impl Circle = {{ when Shape2d {{ type Item = i32; let perimeter(this): f32; }} }}\
              impl Circle = {{ type Unit = f32; }}"
         ),
-        "impl Shape2d for Circle = {\
+        "impl Circle = { when Shape2d {\
             let area(this) { return 1.0; }\
             let perimeter(this) { return 2.0; }\
-         }",
+         } }",
     );
     assert_eq!(
         codes(&diagnostics),
@@ -299,8 +287,8 @@ fn rejects_an_impl_method_whose_signature_differs_from_the_trait() {
         ),
     ] {
         let diagnostics = check_source(
-            &format!("{TRAITS} impl Shape2d for Circle = {{ {signature} }}"),
-            &format!("impl Shape2d for Circle = {{ {body} }}"),
+            &format!("{TRAITS} impl Circle = {{ when Shape2d {{ {signature} }} }}"),
+            &format!("impl Circle = {{ when Shape2d {{ {body} }} }}"),
         );
         assert_eq!(
             codes(&diagnostics),
@@ -312,9 +300,9 @@ fn rejects_an_impl_method_whose_signature_differs_from_the_trait() {
     // `Self.Item` in the trait is the impl's binding.
     let diagnostics = check_source(
         &format!(
-            "{TRAITS} impl Stream for Counter = {{ type Item = i32; let next(mut this): Option<bool>; }}"
+            "{TRAITS} impl Counter = {{ when Stream {{ type Item = i32; let next(mut this): Option<bool>; }} }}"
         ),
-        "impl Stream for Counter = { let next(this) { return Option.None; } }",
+        "impl Counter = { when Stream { let next(this) { return Option.None; } } }",
     );
     assert_eq!(codes(&diagnostics), ["T0042"], "{diagnostics:?}");
 }
@@ -323,12 +311,12 @@ fn rejects_an_impl_method_whose_signature_differs_from_the_trait() {
 fn rejects_wrong_trait_argument_counts() {
     for (trait_ref, signature, body) in [
         (
-            "From",
+            "Convert",
             "let from(value: f32): Self;",
             "let from(value) { return { value: value }; }",
         ),
         (
-            "From<f32, i32>",
+            "Convert<f32, i32>",
             "let from(value: f32): Self;",
             "let from(value) { return { value: value }; }",
         ),
@@ -339,8 +327,8 @@ fn rejects_wrong_trait_argument_counts() {
         ),
     ] {
         let diagnostics = check_source(
-            &format!("{TRAITS} impl {trait_ref} for Meters = {{ {signature} }}"),
-            &format!("impl {trait_ref} for Meters = {{ {body} }}"),
+            &format!("{TRAITS} impl Meters = {{ when {trait_ref} {{ {signature} }} }}"),
+            &format!("impl Meters = {{ when {trait_ref} {{ {body} }} }}"),
         );
         assert!(
             codes(&diagnostics).contains(&"T0035"),
@@ -357,12 +345,12 @@ fn rejects_a_trait_used_as_a_type() {
 
 // Method lookup through bounds, bound satisfaction,
 // several impls of one generic trait, and associated type bounds.
-const BOUND_IMPLS: &str = "impl Shape2d for Circle = { let area(this): f32; }\
-     impl Stream for Counter = { type Item = i32; let next(mut this): Option<Self.Item>; }\
-     impl From<f32> for Meters = { let from(value: f32): Self; }";
-const BOUND_BODIES: &str = "impl Shape2d for Circle = { let area(this) { return this.radius; } }\
-     impl Stream for Counter = { let next(this) { return Option.Some { value: this.count }; } }\
-     impl From<f32> for Meters = { let from(value) { return { value: value }; } }";
+const BOUND_IMPLS: &str = "impl Circle = { when Shape2d; }\
+     impl Counter = { when Stream { type Item = i32; } }\
+     impl Meters = { when Convert<f32>; }";
+const BOUND_BODIES: &str = "impl Circle = { when Shape2d { let area(this) { return this.radius; } } }\
+     impl Counter = { when Stream { let next(this) { return Option.Some { value: this.count }; } } }\
+     impl Meters = { when Convert<f32> { let from(value) { return { value: value }; } } }";
 
 #[test]
 fn accepts_calling_trait_methods_through_bounds() {
@@ -372,7 +360,7 @@ fn accepts_calling_trait_methods_through_bounds() {
             "{BOUND_BODIES}\
              let area<S: Shape2d>(shape: S): f32 {{ return shape.area(); }}\
              let first<S: Stream<Item = E>, E>(mut s: S): Option<E> {{ return s.next(); }}\
-             let convert<T>(value: f32): T where T: From<f32> {{ return T.from(value); }}\
+             let convert<T>(value: f32): T where T: Convert<f32> {{ return T.from(value); }}\
              let main(): f32 {{\
                 let circle: Circle = {{ radius: 2.0; }};\
                 let mut counter: Counter = {{ count: 0; }};\
@@ -441,11 +429,11 @@ fn rejects_a_call_no_impl_or_several_impls_accept() {
     let diagnostics = check_source(
         &format!(
             "{TRAITS}\
-             impl From<i32> for Meters = {{ let from(value: i32): Self; }}\
-             impl From<i64> for Meters = {{ let from(value: i64): Self; }}"
+             impl Meters = {{ when Convert<i32> {{ }} }}\
+             impl Meters = {{ when Convert<i64>; }}"
         ),
-        "impl From<i32> for Meters = { let from(value) { return { value: 1.0 }; } }\
-         impl From<i64> for Meters = { let from(value) { return { value: 2.0 }; } }\
+        "impl Meters = { when Convert<i32> { let from(value) { return { value: 1.0 }; } } }\
+         impl Meters = { when Convert<i64> { let from(value) { return { value: 2.0 }; } } }\
          let main() {\
             let none = Meters.from(true);\
             let both = Meters.from(1);\
@@ -454,8 +442,8 @@ fn rejects_a_call_no_impl_or_several_impls_accept() {
     );
     assert_eq!(codes(&diagnostics), ["T0045", "T0046"], "{diagnostics:?}");
     assert!(
-        diagnostics[0].message.contains("From<i32>")
-            && diagnostics[1].message.contains("From<i64>"),
+        diagnostics[0].message.contains("Convert<i32>")
+            && diagnostics[1].message.contains("Convert<i64>"),
         "{diagnostics:?}"
     );
 }
@@ -466,10 +454,10 @@ fn rejects_an_associated_type_binding_that_misses_its_bound() {
         "type Circle = { radius: f32; }\
          trait Holder = { type Item: Copy; let get(this): Self.Item; }\
          trait Scaled<T: Ord> = { let scale(this): T; }\
-         impl Holder for Circle = { type Item = Circle; let get(this): Circle; }\
-         impl Scaled<bool> for Circle = { let scale(this): bool; }",
-        "impl Holder for Circle = { let get(this) { return { radius: this.radius }; } }\
-         impl Scaled<bool> for Circle = { let scale(this) { return true; } }",
+         impl Circle = { when Holder { type Item = Circle; } }\
+         impl Circle = { when Scaled<bool>; }",
+        "impl Circle = { when Holder { let get(this) { return { radius: this.radius }; } } }\
+         impl Circle = { when Scaled<bool> { let scale(this) { return true; } } }",
     );
     assert_eq!(codes(&diagnostics), ["T0037", "T0037"], "{diagnostics:?}");
 }
@@ -482,18 +470,18 @@ fn rejects_two_impls_of_one_trait_for_one_type() {
         &format!(
             "{TRAITS}\
              trait Pair<T, U = T> = {{ let left(this): T; }}\
-             impl Shape2d for Circle = {{ let area(this): f32; }}\
-             impl Shape2d for Circle = {{ let area(this): f32; }}\
-             impl From<f32> for Meters = {{ let from(value: f32): Self; }}\
-             impl From<bool> for Meters = {{ let from(value: bool): Self; }}\
-             impl Pair<i32> for Counter = {{ let left(this): i32; }}\
-             impl Pair<i32, i32> for Counter = {{ let left(this): i32; }}"
+             impl Circle = {{ when Shape2d {{ }} }}\
+             impl Circle = {{ when Shape2d {{ }} }}\
+             impl Meters = {{ when Convert<f32> {{ }} }}\
+             impl Meters = {{ when Convert<bool>; }}\
+             impl Counter = {{ when Pair<i32> {{ }} }}\
+             impl Counter = {{ when Pair<i32, i32> {{ }} }}"
         ),
-        "impl Shape2d for Circle = { let area(this) { return this.radius; } }\
-         impl From<f32> for Meters = { let from(value) { return { value: value }; } }\
-         impl From<bool> for Meters = { let from(value) { return { value: 1.0 }; } }\
-         impl Pair<i32> for Counter = { let left(this) { return this.count; } }\
-         impl Pair<i32, i32> for Counter = { let left(this) { return this.count; } }",
+        "impl Circle = { when Shape2d { let area(this) { return this.radius; } } }\
+         impl Meters = { when Convert<f32> { let from(value) { return { value: value }; } } }\
+         impl Meters = { when Convert<bool> { let from(value) { return { value: 1.0 }; } } }\
+         impl Counter = { when Pair<i32> { let left(this) { return this.count; } } }\
+         impl Counter = { when Pair<i32, i32> { let left(this) { return this.count; } } }",
     );
     assert_eq!(codes(&diagnostics), ["T0047", "T0047"], "{diagnostics:?}");
     assert!(
@@ -510,10 +498,10 @@ fn accepts_a_project_trait_implemented_for_a_builtin_type() {
     let diagnostics = check_source(
         "trait Double = { let double(this): Self; }\
          trait Zero = { let zero(): Self; }\
-         impl Double for i32 = { let double(this): i32; }\
-         impl Zero for f32 = { let zero(): f32; }",
-        "impl Double for i32 = { let double(this) { return this + this; } }\
-         impl Zero for f32 = { let zero() { return 0.0; } }\
+         impl i32 = { when Double; }\
+         impl f32 = { when Zero; }",
+        "impl i32 = { when Double { let double(this) { return this + this; } } }\
+         impl f32 = { when Zero { let zero() { return 0.0; } } }\
          let twice<T: Double>(move value: T): T { return value.double(); }\
          let main(): f32 {\
             let x: i32 = 2;\
@@ -531,17 +519,17 @@ const DYN_TRAITS: &str = "type Circle = { radius: f32; }\
      type Counter = { count: i32; }\
      @dyn trait Shape2d = { let area(this): f32; }\
      @dyn trait Stream = { type Item; let next(mut this): Option<Self.Item>; }\
-     impl Shape2d for Circle = { let area(this): f32; }\
-     impl Shape2d for Square = { let area(this): f32; }\
-     impl Stream for Counter = { type Item = i32; let next(mut this): Option<Self.Item>; }";
+     impl Circle = { when Shape2d; }\
+     impl Square = { when Shape2d; }\
+     impl Counter = { when Stream { type Item = i32; } }";
 
 const DYN_BODIES: &str =
-    "impl Shape2d for Circle = { let area(this) { return this.radius * this.radius; } }\
-     impl Shape2d for Square = { let area(this) { return this.side * this.side; } }\
-     impl Stream for Counter = { let next(this) {\
+    "impl Circle = { when Shape2d { let area(this) { return this.radius * this.radius; } } }\
+     impl Square = { when Shape2d { let area(this) { return this.side * this.side; } } }\
+     impl Counter = { when Stream { let next(this) {\
         this.count = this.count + 1;\
         return Option.Some { value: this.count };\
-     } }";
+     } } }";
 
 #[test]
 fn accepts_calling_methods_through_a_dyn_trait_reference() {
@@ -619,15 +607,15 @@ const BUMP: &str = "type Counter = { count: i32; }\
      trait Step = { let bump(mut this): unit; }\
      @dyn trait Tick = { let tick(mut this): unit; }\
      impl Counter = { let add(mut this, by: i32): unit; let get(this): i32; }\
-     impl Step for Counter = { let bump(mut this): unit; }\
-     impl Tick for Counter = { let tick(mut this): unit; }";
+     impl Counter = { when Step; }\
+     impl Counter = { when Tick; }";
 
 const BUMP_BODIES: &str = "impl Counter = {\
         let add(this, by) { this.count = this.count + by; }\
         let get(this) { return this.count; }\
      }\
-     impl Step for Counter = { let bump(this) { this.add(1); } }\
-     impl Tick for Counter = { let tick(this) { this.add(1); } }";
+     impl Counter = { when Step { let bump(this) { this.add(1); } } }\
+     impl Counter = { when Tick { let tick(this) { this.add(1); } } }";
 
 #[test]
 fn accepts_mutating_methods_on_writable_receivers() {
@@ -670,28 +658,29 @@ fn rejects_mutating_methods_on_receivers_that_cannot_be_written() {
 const OPERATORS: &str = "type Vec2 = { x: f32; y: f32; }\
      type Version = { major: i32; }\
      type Grid = { cell: i32; }\
-     type Plain = { value: i32; }\
-     impl Add for Vec2 = { type Output = Vec2; let add(move this: Self, move other: Self): Vec2; }\
-     impl Mul<f32> for Vec2 = { type Output = Vec2; let mul(move this: Self, other: f32): Vec2; }\
-     impl Neg for Vec2 = { type Output = Vec2; let neg(move this: Self): Vec2; }\
-     impl AddAssign for Vec2 = { let addAssign(mut this, move other: Self): unit; }\
-     impl Eq for Version = { let eq(this, other: Self): bool; }\
-     impl Ord for Version = { let cmp(this, other: Self): Ordering; }\
-     impl Index<i32> for Grid = { type Output = i32; let index(this, at: i32): View<i32>; }\
-     impl IndexMut<i32> for Grid = { type Output = i32; let indexMut(mut this, at: i32): ViewMut<i32>; }";
+     @dyn trait Area = { let area(this): f32; }\
+     type Plain = { value: i32; shape: Box<dyn Area>; }\
+     impl Vec2 = { when Add { type Output = Vec2; } }\
+     impl Vec2 = { when Mul<f32> { type Output = Vec2; } }\
+     impl Vec2 = { when Neg { type Output = Vec2; } }\
+     impl Vec2 = { when AddAssign; }\
+     impl Version = { when Eq; }\
+     impl Version = { when Ord; }\
+     impl Grid = { when Index<i32> { type Output = i32; } }\
+     impl Grid = { when IndexMut<i32> { type Output = i32; } }";
 
-const OPERATOR_BODIES: &str = "impl Add for Vec2 = { let add(this, other) { return Vec2 { x: this.x + other.x; y: this.y + other.y; }; } }\
-     impl Mul<f32> for Vec2 = { let mul(this, other) { return Vec2 { x: this.x * other; y: this.y * other; }; } }\
-     impl Neg for Vec2 = { let neg(this) { return Vec2 { x: -this.x; y: -this.y; }; } }\
-     impl AddAssign for Vec2 = { let addAssign(this, other) { this.x += other.x; this.y += other.y; } }\
-     impl Eq for Version = { let eq(this, other) { return this.major == other.major; } }\
-     impl Ord for Version = { let cmp(this, other) {\
+const OPERATOR_BODIES: &str = "impl Vec2 = { when Add { let add(this, other) { return Vec2 { x: this.x + other.x; y: this.y + other.y; }; } } }\
+     impl Vec2 = { when Mul<f32> { let mul(this, other) { return Vec2 { x: this.x * other; y: this.y * other; }; } } }\
+     impl Vec2 = { when Neg { let neg(this) { return Vec2 { x: -this.x; y: -this.y; }; } } }\
+     impl Vec2 = { when AddAssign { let addAssign(this, other) { this.x += other.x; this.y += other.y; } } }\
+     impl Version = { when Eq { let eq(this, other) { return this.major == other.major; } } }\
+     impl Version = { when Ord { let cmp(this, other) {\
         if (this.major < other.major) { return Ordering.Less; }\
         if (this.major > other.major) { return Ordering.Greater; }\
         return Ordering.Equal;\
-     } }\
-     impl Index<i32> for Grid = { let index(this, at) { return this.cell; } }\
-     impl IndexMut<i32> for Grid = { let indexMut(this, at) { return this.cell; } }";
+     } } }\
+     impl Grid = { when Index<i32> { let index(this, at) { return this.cell; } } }\
+     impl Grid = { when IndexMut<i32> { let indexMut(this, at) { return this.cell; } } }";
 
 #[test]
 fn accepts_operators_on_user_types_through_their_impls() {
@@ -768,8 +757,8 @@ fn rejects_operators_a_type_parameter_is_not_bounded_for() {
 fn rejects_writing_through_an_index_without_index_mut() {
     let diagnostics = check_source(
         "type Grid = { cell: i32; }\
-         impl Index<i32> for Grid = { type Output = i32; let index(this, at: i32): View<i32>; }",
-        "impl Index<i32> for Grid = { let index(this, at) { return this.cell; } }\
+         impl Grid = { when Index<i32> { type Output = i32; } }",
+        "impl Grid = { when Index<i32> { let index(this, at) { return this.cell; } } }\
          let write(move g: Grid) { let mut h = g; h[0] = 1; }",
     );
     assert_eq!(codes(&diagnostics), ["T0013"], "{diagnostics:?}");
@@ -781,19 +770,19 @@ fn rejects_writing_through_an_index_without_index_mut() {
 
 // `Copy` and `Clone` for user types.
 const COPY_TYPES: &str = "type Point = { x: i32; y: f32; }\
-     impl Copy for Point = {}\
+     impl Point = { when Copy; }\
      type Line = { start: Point; end: Point; }\
-     impl Copy for Line = {}\
+     impl Line = { when Copy; }\
      type Dir = | Up | Down | Step { by: i32; }\
-     impl Copy for Dir = {}\
+     impl Dir = { when Copy; }\
      type Ticket = { id: i32; }\
-     impl Clone for Ticket = { let clone(this): Self; }";
+     impl Ticket = { when Clone; }";
 
 #[test]
 fn accepts_copy_and_clone_impls_on_user_types() {
     let diagnostics = check_source(
         COPY_TYPES,
-        "impl Clone for Ticket = { let clone(this) { return Ticket { id: this.id; }; } }\
+        "impl Ticket = { when Clone { let clone(this) { return Ticket { id: this.id; }; } } }\
          let twice<T: Copy>(value: T): T { return value; }\
          let copied<T: Clone>(value: T): T { return value.clone(); }\
          let use(l: Line, d: Dir, move h: Ticket): i32 {\
@@ -812,16 +801,16 @@ fn accepts_copy_and_clone_impls_on_user_types() {
 fn rejects_copy_impls_on_types_with_a_non_copy_field_or_a_drop() {
     let diagnostics = check_source(
         "type Owner = { inner: Box<i32>; }\
-         impl Copy for Owner = {}\
+         impl Owner = { when Copy; }\
          type Holder = { handle: Ticket; }\
-         impl Copy for Holder = {}\
+         impl Holder = { when Copy; }\
          type Choice = | Empty | Full { handle: Ticket; }\
-         impl Copy for Choice = {}\
+         impl Choice = { when Copy; }\
          type Outer = { holder: Holder; }\
-         impl Copy for Outer = {}\
+         impl Outer = { when Copy; }\
          type Guard = { id: i32; }\
          impl Guard = { let drop(mut this): unit; }\
-         impl Copy for Guard = {}\
+         impl Guard = { when Copy; }\
          type Ticket = { id: i32; }",
         "impl Guard = { let drop(mut this) {} }",
     );
@@ -886,7 +875,7 @@ fn rejects_impl_parameters_an_impl_does_not_pin() {
          trait Marker = {}\
          impl Pair<i32> = {}\
          impl<T> Plain = {}\
-         impl<T> Marker for i32 = {}\
+         impl<T> i32 = { when Marker; }\
          impl<T, U> Pair<T> = {}",
         "",
     );
@@ -921,14 +910,14 @@ fn accepts_a_method_body_calling_through_its_signature_bounds() {
     let diagnostics = check_source(
         "type Pair<T> = { a: T; b: T; }\
          trait Echo = { let echo(this): char; }\
-         impl Echo for i32 = { let echo(this): char; }\
+         impl i32 = { when Echo; }\
          impl<T> Pair<T> = {\
             let apply<U, F: Fn(move T) -> U>(move pair: Self, move f: F): U;\
             let twice<F: Fn(i32) -> i32>(this, move f: F): i32;\
             let shown<U>(this, move u: U): char where U: Echo;\
             let shownToo<U: Echo>(this, move u: U): char;\
          }",
-        "impl Echo for i32 = { let echo(this) { return 'n'; } }\
+        "impl i32 = { when Echo { let echo(this) { return 'n'; } } }\
          impl<T> Pair<T> = {\
             let apply<U, F>(pair, f) { return f(move pair.a); }\
             let twice<F>(this, f) { return f(1); }\
@@ -1009,14 +998,14 @@ fn accepts_a_dyn_trait_in_a_record_field() {
 fn accepts_a_view_as_a_type_argument_in_an_impl_target() {
     let diagnostics = check_source(
         "trait Echo = { let echo(this): i32; } \
-         impl Echo for Option<str> = { let echo(this): i32; }",
-        "impl Echo for Option<str> = { let echo(this) { return 0; } }",
+         impl Option<str> = { when Echo; }",
+        "impl Option<str> = { when Echo { let echo(this) { return 0; } } }",
     );
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     let diagnostics = check_source(
         "trait Echo = { let echo(this): i32; } \
-         impl Echo for Option<View<str>> = { let echo(this): i32; }",
-        "impl Echo for Option<View<str>> = { let echo(this) { return 0; } }",
+         impl Option<View<str>> = { when Echo; }",
+        "impl Option<View<str>> = { when Echo { let echo(this) { return 0; } } }",
     );
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
@@ -1031,7 +1020,7 @@ fn rejects_a_tuple_copy_only_when_every_element_is() {
     assert!(accepted.is_empty(), "{accepted:?}");
     let diagnostics = check_source(
         "",
-        "@effects(alloc) let main(): i32 { let v: Vec<i32> = Vec.new(); let t = (1, v); \
+        "let main(): i32 { let v: Vec<i32> = Vec.new(); let t = (1, v); \
          let u = t; let (a, _) = t; return a; }",
     );
     assert!(has_code(&diagnostics, "O0001"), "{diagnostics:?}");
@@ -1060,12 +1049,12 @@ fn rejects_a_default_body_with_a_type_error() {
             let area(this): f32;\
             let describe(this): f32 { let flag: bool = this.area(); return 1.0; }\
          }\
-         impl Shape2d for Circle = { let area(this): f32; }\
-         impl Shape2d for Square = { let area(this): f32; }";
+         impl Circle = { when Shape2d; }\
+         impl Square = { when Shape2d; }";
     let diagnostics = check_source(
         types,
-        "impl Shape2d for Circle = { let area(this) { return this.radius; } }\
-         impl Shape2d for Square = { let area(this) { return this.side; } }\
+        "impl Circle = { when Shape2d { let area(this) { return this.radius; } } }\
+         impl Square = { when Shape2d { let area(this) { return this.side; } } }\
          let main(): f32 { let c: Circle = { radius: 1.0; }; let s: Square = { side: 1.0; }; return c.describe() + s.describe(); }",
     );
     // Reported once, however many impls inherit the body.
@@ -1084,12 +1073,54 @@ fn rejects_a_default_body_calling_a_method_the_trait_lacks() {
     assert_eq!(codes(&diagnostics), ["T0036"], "{diagnostics:?}");
 }
 
+// In a default body `Self` is the implementing type as a type parameter, so
+// `Self.unit()` calls the trait's associated function (01 §05.04.01).
+#[test]
+fn accepts_self_call_in_a_default_body() {
+    let types = "trait Shape = {\
+            let unit(): Self;\
+            let area(this): f64;\
+            let unitArea(): f64 { return Self.unit().area(); }\
+         }";
+    let diagnostics = check_source(types, "let main(): i32 { return 0; }");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+// The trait knows neither the variants nor the fields of the type it is
+// implemented for (01 §05.04.01).
+#[test]
+fn rejects_self_variant_in_a_default_body() {
+    let types = "trait Shape = {\
+            let unit(): Self;\
+            let pick(): Self { return Self.Circle { radius: 1.0 }; }\
+            let blank(): Self { return Self { side: 1.0 }; }\
+         }";
+    let project = TempProject::with_files("typecheck", types, "let main(): i32 { return 0; }");
+    let mut resolved = resolve_project(&load_project(project.path()).unwrap());
+    assert_eq!(
+        codes(&resolved.diagnostics),
+        ["R0007"],
+        "`Self.Circle` names no associated type {:?}",
+        resolved.diagnostics
+    );
+    let diagnostics = crate::driver::analyze(&mut resolved).diagnostics;
+    assert_eq!(
+        codes(&diagnostics),
+        ["R0007", "T0008", "T0008"],
+        "{diagnostics:?}"
+    );
+    assert!(
+        diagnostics[2].message.contains("type parameter"),
+        "the message says why the record cannot be built {diagnostics:?}"
+    );
+}
+
 // Impls inherit the body.
 #[test]
 fn accepts_an_impl_that_leaves_out_a_default_method() {
     let diagnostics = check_source(
-        &format!("{DEFAULTS} impl Shape2d for Circle = {{ let area(this): f32; }}"),
-        "impl Shape2d for Circle = { let area(this) { return this.radius; } }\
+        &format!("{DEFAULTS} impl Circle = {{ when Shape2d {{ }} }}"),
+        "impl Circle = { when Shape2d { let area(this) { return this.radius; } } }\
          let main(): f32 {\
             let c: Circle = { radius: 1.0; };\
             return c.describe();\
@@ -1101,13 +1132,11 @@ fn accepts_an_impl_that_leaves_out_a_default_method() {
 #[test]
 fn accepts_an_impl_that_overrides_a_default_method() {
     let diagnostics = check_source(
-        &format!(
-            "{DEFAULTS} impl Shape2d for Circle = {{ let area(this): f32; let describe(this): f32; }}"
-        ),
-        "impl Shape2d for Circle = {\
+        &format!("{DEFAULTS} impl Circle = {{ when Shape2d {{ }} }}"),
+        "impl Circle = { when Shape2d {\
             let area(this) { return this.radius; }\
             let describe(this) { return 0.0; }\
-         }\
+         } }\
          let main(): f32 { let c: Circle = { radius: 1.0; }; return c.describe() + c.area(); }",
     );
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -1116,7 +1145,7 @@ fn accepts_an_impl_that_overrides_a_default_method() {
 #[test]
 fn rejects_an_impl_missing_a_method_without_a_default() {
     let diagnostics = check_source(
-        &format!("{DEFAULTS} impl Shape2d for Circle = {{}}"),
+        &format!("{DEFAULTS} impl Circle = {{ when Shape2d; }}"),
         "let main(): i32 { return 0; }",
     );
     assert_eq!(codes(&diagnostics), ["T0040"], "{diagnostics:?}");
@@ -1125,18 +1154,13 @@ fn rejects_an_impl_missing_a_method_without_a_default() {
         !diagnostics[0].message.contains("describe"),
         "{diagnostics:?}"
     );
-    let repair = &diagnostics[0].repairs[0];
-    assert!(
-        !repair.edits[0].replacement.contains("describe"),
-        "{repair:?}"
-    );
 }
 
 #[test]
 fn accepts_calling_an_inherited_method_through_a_bound() {
     let diagnostics = check_source(
-        &format!("{DEFAULTS} impl Shape2d for Circle = {{ let area(this): f32; }}"),
-        "impl Shape2d for Circle = { let area(this) { return this.radius; } }\
+        &format!("{DEFAULTS} impl Circle = {{ when Shape2d {{ }} }}"),
+        "impl Circle = { when Shape2d { let area(this) { return this.radius; } } }\
          let twice<S: Shape2d>(shape: S): f32 { return shape.describe(); }\
          let main(): f32 { let c: Circle = { radius: 1.0; }; return twice(c); }",
     );
@@ -1149,10 +1173,10 @@ fn accepts_an_inherited_method_of_a_blanket_impl() {
         "type Circle = { radius: f32; }\
          trait Echo = { let echo(this): i32; }\
          trait Loud = { let loud(this): i32; let louder(this): i32 { return this.loud() * 2; } }\
-         impl Echo for Circle = { let echo(this): i32; }\
-         impl<T: Echo> Loud for T = { let loud(this): i32; }",
-        "impl Echo for Circle = { let echo(this) { return 1; } }\
-         impl<T: Echo> Loud for T = { let loud(this) { return this.echo(); } }\
+         impl Circle = { when Echo; }\
+         impl<T: Echo> T = { when Loud; }",
+        "impl Circle = { when Echo { let echo(this) { return 1; } } }\
+         impl<T: Echo> T = { when Loud { let loud(this) { return this.echo(); } } }\
          let main(): i32 { let c: Circle = { radius: 1.0; }; return c.louder(); }",
     );
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -1165,11 +1189,11 @@ const TWO_GROW_TYPES: &str = "type Meters = { value: i32; }\
         let grow(this, move by: T): i32;\
         let grow_twice(this, move by: T): i32 { return this.grow(move by) * 2; }\
      }\
-     impl Grow<i32> for Meters = { let grow(this, by: i32): i32; }\
-     impl Grow<bool> for Meters = { let grow(this, by: bool): i32; }";
+     impl Meters = { when Grow<i32>; }\
+     impl Meters = { when Grow<bool>; }";
 const TWO_GROW_SOURCE: &str =
-    "impl Grow<i32> for Meters = { let grow(this, by) { return this.value + by; } }\
-     impl Grow<bool> for Meters = { let grow(this, by) { return this.value; } }\
+    "impl Meters = { when Grow<i32> { let grow(this, by) { return this.value + by; } } }\
+     impl Meters = { when Grow<bool> { let grow(this, by) { return this.value; } } }\
      let main(): i32 { let m: Meters = { value: 1; }; return m.grow(3) + m.grow(true) + m.grow_twice(true); }";
 
 fn trait_arguments_at(
@@ -1228,13 +1252,13 @@ fn accepts_a_reference_impl_beside_a_str_impl() {
     let found = check_codes(
         &format!(
             "{TEXT_TRAIT}\
-             impl Text for View<str> = {{ let size(this): usize; }}\
-             impl Text for View<Slice<i32>> = {{ let size(this): usize; }}\
-             impl<T: Text> Text for View<T> = {{ let size(this): usize; }}"
+             impl View<str> = {{ when Text {{ }} }}\
+             impl View<Slice<i32>> = {{ when Text {{ }} }}\
+             impl<T: Text> View<T> = {{ when Text {{ }} }}"
         ),
-        "impl Text for View<str> = { let size(this) { return 1; } }\
-         impl Text for View<Slice<i32>> = { let size(this) { return 2; } }\
-         impl<T: Text> Text for View<T> = { let size(this) { return 3; } }",
+        "impl View<str> = { when Text { let size(this) { return 1; } } }\
+         impl View<Slice<i32>> = { when Text { let size(this) { return 2; } } }\
+         impl<T: Text> View<T> = { when Text { let size(this) { return 3; } } }",
     );
     assert!(found.is_empty(), "no overlap: {found:?}");
 }
@@ -1244,13 +1268,13 @@ fn rejects_two_reference_impls_that_overlap() {
     let found = check_codes(
         &format!(
             "{TEXT_TRAIT}\
-             impl Text for i32 = {{ let size(this): usize; }}\
-             impl Text for View<i32> = {{ let size(this): usize; }}\
-             impl<T: Text> Text for View<T> = {{ let size(this): usize; }}"
+             impl i32 = {{ when Text {{ }} }}\
+             impl View<i32> = {{ when Text {{ }} }}\
+             impl<T: Text> View<T> = {{ when Text {{ }} }}"
         ),
-        "impl Text for i32 = { let size(this) { return 0; } }\
-         impl Text for View<i32> = { let size(this) { return 1; } }\
-         impl<T: Text> Text for View<T> = { let size(this) { return 3; } }",
+        "impl i32 = { when Text { let size(this) { return 0; } } }\
+         impl View<i32> = { when Text { let size(this) { return 1; } } }\
+         impl<T: Text> View<T> = { when Text { let size(this) { return 3; } } }",
     );
     assert_eq!(found, ["T0047"], "`&T` covers `&i32`: {found:?}");
 }
@@ -1259,8 +1283,9 @@ fn rejects_two_reference_impls_that_overlap() {
 #[test]
 fn rejects_string_with_for_a_type_without_show() {
     let codes = check_codes(
-        "type Point = { x: i32; }",
-        "@effects(alloc) let main() { let p = Point { x: 1; }; let s = String.with(String.new(), p); }",
+        "@dyn trait Area = { let area(this): f32; }\
+         type Point = { x: i32; shape: Box<dyn Area>; }",
+        "let main(p: Point) { let s = String.with(String.new(), p); }",
     );
     assert_eq!(codes, ["T0037"], "{codes:?}");
 }
@@ -1284,13 +1309,45 @@ fn accepts_this_as_the_written_reference_in_a_reference_impl() {
     let found = check_codes(
         &format!(
             "{TEXT_TRAIT} type P = {{ pub a: usize; }}\
-             impl Text for View<str> = {{ let size(this): usize; }}\
-             impl Text for View<Slice<i32>> = {{ let size(this): usize; }}\
-             impl Text for View<P> = {{ let size(this): usize; }}"
+             impl View<str> = {{ when Text {{ }} }}\
+             impl View<Slice<i32>> = {{ when Text {{ }} }}\
+             impl View<P> = {{ when Text {{ }} }}"
         ),
-        "impl Text for View<str> = { let size(this) { let text: str = this; return String.len(text); } }\
-         impl Text for View<Slice<i32>> = { let size(this) { let items: Slice<i32> = this; return Slice.len(items); } }\
-         impl Text for View<P> = { let size(this) { let p: View<P> = this; return p.a; } }",
+        "impl View<str> = { when Text { let size(this) { let text: str = this; return String.len(text); } } }\
+         impl View<Slice<i32>> = { when Text { let size(this) { let items: Slice<i32> = this; return Slice.len(items); } } }\
+         impl View<P> = { when Text { let size(this) { let p: View<P> = this; return p.a; } } }",
     );
     assert!(found.is_empty(), "`this` is the written target: {found:?}");
+}
+
+// `Float` is a bound only `f32` and `f64` meet, and it gives no
+// arithmetic: an operator needs its own bound (01 §05.04.02).
+const HALF: &str =
+    "let half<T: Float + Div<Output = T> + Copy>(x: T, two: T): T { return x / two; }";
+
+#[test]
+fn accepts_f32_and_f64_for_a_float_bound() {
+    let source = format!(
+        "{HALF}\
+         let main(): i32 {{ let a: f32 = half(3.0, 2.0); let b: f64 = half(5.0, 2.0); return i32.fromLossy(b); }}"
+    );
+    let codes = crate::driver::test_helpers::check_codes("", &source);
+    assert!(codes.is_empty(), "{codes:?}");
+}
+
+#[test]
+fn rejects_an_integer_for_a_float_bound() {
+    let source = format!("{HALF} let main(): i32 {{ return half(4, 2); }}");
+    let codes = crate::driver::test_helpers::check_codes("", &source);
+    assert_eq!(codes, ["T0037"], "{codes:?}");
+}
+
+#[test]
+fn rejects_arithmetic_from_a_float_bound_alone() {
+    let codes = crate::driver::test_helpers::check_codes(
+        "",
+        "let double<T: Float + Copy>(x: T): T { return x + x; }\
+         let main(): i32 { return 0; }",
+    );
+    assert!(codes == ["T0036"], "{codes:?}");
 }

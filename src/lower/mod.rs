@@ -24,13 +24,17 @@ mod compare;
 #[cfg(test)]
 pub(crate) mod crosscheck;
 mod data;
+mod derived;
 mod drops;
 mod dynamic;
 mod flatten;
+mod foreign_nominals;
+mod foreign_tables;
 mod memory;
 pub use memory::PANIC_VALUE;
 mod numbers;
 mod parallel;
+mod pointer;
 mod reorder;
 mod sequences;
 mod shared;
@@ -167,6 +171,7 @@ pub fn lower_from(checked: &CheckedProject, entry: Option<&str>) -> Lowered<Prog
             let lowerer = match queued.body {
                 Body::Function(function) => FnLowerer::new(&mut cx, queued, function)?,
                 Body::Lambda(_) => FnLowerer::lambda(&mut cx, queued)?,
+                Body::Derived(_) => FnLowerer::derived(&mut cx, queued)?,
             };
             let mut lowered = lowerer.lower()?;
             lowered.instance = instance;
@@ -223,6 +228,8 @@ struct Queued<'a> {
 enum Body<'a> {
     Function(&'a Function),
     Lambda(closures::LambdaBody<'a>),
+    /// A derived method (01 §05.04.07).
+    Derived(derived::DerivedBody),
 }
 
 /// A nested function seen so far, under the instantiation of the bodies
@@ -291,6 +298,13 @@ struct Lowerer<'a> {
     /// Each row view type (`Row<T>`, `RowMut<T>`) made so far, with its
     /// row record's index.
     row_views: HashMap<u32, u32>,
+    /// Each imported function's table and row view parameters, by symbol
+    /// (04 §12.06).
+    foreign_tables: HashMap<String, Vec<Option<foreign_tables::TableArgument>>>,
+    /// Each imported function with a nominal parameter or result, by
+    /// symbol: the nominal layers each parameter is unwrapped from and the
+    /// result is wrapped in (04 §12.05).
+    foreign_nominals: HashMap<String, foreign_nominals::NominalCrossing>,
     /// Each row record of a sub-table of a table of a union, by its
     /// variant: the variant's fields (02 §07.01).
     variant_row_ids: BTreeMap<SymbolKey, u32>,
@@ -333,6 +347,8 @@ impl<'a> Lowerer<'a> {
             sequence_dyns: BTreeMap::new(),
             vtables: BTreeMap::new(),
             row_views: HashMap::new(),
+            foreign_tables: HashMap::new(),
+            foreign_nominals: HashMap::new(),
             variant_row_ids: BTreeMap::new(),
             variant_rows: HashMap::new(),
             coercions: checked
@@ -551,6 +567,21 @@ impl<'a> Lowerer<'a> {
         });
     }
 
+    /// The IR record types of the nominal layers of `ty`, outermost
+    /// first, and the type it crosses the C ABI as (04 §12.05).
+    fn nominal_crossing(&mut self, ty: &Type) -> Result<(Vec<u32>, Type), String> {
+        let (layers, base) =
+            crate::typecheck::nominal_layers(ty, &self.checked.analysis.types.copy_types);
+        let mut records = Vec::new();
+        for layer in &layers {
+            let IrType::Named(record) = self.ir_type(layer)? else {
+                return Err("a nominal type that isn't a record".to_owned());
+            };
+            records.push(record);
+        }
+        Ok((records, base))
+    }
+
     /// An imported C function (04 §12.05): an extern under its C name,
     /// declared the first time it is called or named.
     fn foreign_function(&mut self, key: &SymbolKey, function: &ExternFunction) -> Lowered<String> {
@@ -570,13 +601,32 @@ impl<'a> Lowerer<'a> {
                 key.name
             )));
         };
-        let params = params
-            .iter()
-            .map(|ty| self.ir_type(ty))
-            .collect::<Result<_, _>>()
-            .map_err(error)?;
+        let mut ir_params = Vec::new();
+        let mut tables = Vec::new();
+        let mut unwrapped = Vec::new();
+        for ty in &params {
+            let (layers, base) = self.nominal_crossing(ty).map_err(error)?;
+            let (ty, table) = self.foreign_parameter(&base).map_err(error)?;
+            ir_params.push(ty);
+            tables.push(table);
+            unwrapped.push(layers);
+        }
+        if tables.iter().any(Option::is_some) {
+            self.foreign_tables.insert(symbol.clone(), tables);
+        }
+        let (wrapped, result) = self.nominal_crossing(&result).map_err(error)?;
         let result = self.ir_type(&result).map_err(error)?;
-        self.runtime_extern(&symbol, params, result);
+        if !wrapped.is_empty() || unwrapped.iter().any(|layers| !layers.is_empty()) {
+            self.foreign_nominals.insert(
+                symbol.clone(),
+                foreign_nominals::NominalCrossing {
+                    parameters: unwrapped,
+                    result: wrapped,
+                    base: result.clone(),
+                },
+            );
+        }
+        self.runtime_extern(&symbol, ir_params, result);
         Ok(symbol)
     }
 
@@ -598,18 +648,51 @@ impl<'a> Lowerer<'a> {
             )));
         };
         let mut locals = Vec::new();
+        let mut unwrapped = Vec::new();
         for param in &params {
+            let (layers, base) = self.nominal_crossing(param).map_err(error)?;
             locals.push(ir::Local {
-                ty: self.ir_type(param).map_err(error)?,
+                ty: self.ir_type(&base).map_err(error)?,
                 name: None,
             });
+            unwrapped.push(layers);
         }
-        let result = self.ir_type(&result).map_err(error)?;
+        let (wrapped, base_result) = self.nominal_crossing(&result).map_err(error)?;
+        let inner_result = self.ir_type(&result).map_err(error)?;
+        let result = self.ir_type(&base_result).map_err(error)?;
         let count = locals.len() as u32;
         locals.push(ir::Local {
-            ty: result.clone(),
+            ty: inner_result,
             name: None,
         });
+        // A nominal parameter arrives as its base and is wrapped, layer by
+        // layer, before the call; a nominal result leaves as its base
+        // (04 §12.05).
+        let mut statements = Vec::new();
+        let mut args = Vec::new();
+        for (index, layers) in unwrapped.iter().enumerate() {
+            let mut value = Operand::Copy(Place::local(index as u32));
+            for layer in layers.iter().rev() {
+                let local = locals.len() as u32;
+                locals.push(ir::Local {
+                    ty: IrType::Named(*layer),
+                    name: None,
+                });
+                statements.push(ir::Statement {
+                    kind: StatementKind::Assign(
+                        Place::local(local),
+                        Rvalue::Aggregate(ir::AggregateKind::Record(*layer), vec![value]),
+                    ),
+                    loc: None,
+                });
+                value = Operand::Move(Place::local(local));
+            }
+            args.push(value);
+        }
+        let mut returned = Place::local(count);
+        for _ in &wrapped {
+            returned.projections.push(ir::Projection::Field(0));
+        }
         let terminator = |kind| ir::Terminator { kind, loc: None };
         self.module.functions.push(ir::Function {
             symbol: name.to_owned(),
@@ -620,21 +703,17 @@ impl<'a> Lowerer<'a> {
             result,
             blocks: vec![
                 ir::Block {
-                    statements: Vec::new(),
+                    statements,
                     terminator: terminator(ir::TerminatorKind::Call {
                         callee: ir::Callee::Direct(internal),
-                        args: (0..count)
-                            .map(|at| Operand::Copy(Place::local(at)))
-                            .collect(),
+                        args,
                         destination: Some(Place::local(count)),
                         next: Some(1),
                     }),
                 },
                 ir::Block {
                     statements: Vec::new(),
-                    terminator: terminator(ir::TerminatorKind::Return(Operand::Move(
-                        Place::local(count),
-                    ))),
+                    terminator: terminator(ir::TerminatorKind::Return(Operand::Move(returned))),
                 },
             ],
             loc: None,
@@ -858,7 +937,7 @@ fn is_prelude(key: &SymbolKey) -> bool {
 /// or call methods of numbers.
 /// Their bodies are lowered, except the ones that only call themselves:
 /// those operations are compiler-known and wait for a later slice.
-const LOWERED_PRELUDE_TYPES: [&str; 36] = [
+const LOWERED_PRELUDE_TYPES: [&str; 39] = [
     "Box",
     "Wrapping",
     "Saturating",
@@ -895,6 +974,9 @@ const LOWERED_PRELUDE_TYPES: [&str; 36] = [
     "RwLock",
     "ReadGuard",
     "WriteGuard",
+    "Hex",
+    "Base64",
+    "Base32",
 ];
 
 /// A prelude type whose methods are not lowered yet.
@@ -1033,6 +1115,12 @@ struct FnLowerer<'l, 'a> {
     /// `return` destroys what each hasn't reached after the locals above
     /// that mark.
     chains: Vec<(usize, chains::Plan)>,
+    /// While a pattern binds for a guard or one pattern of an or-pattern:
+    /// each binding's node, its local and the place a value binding copied
+    /// (06 §15.05 "Guards").
+    bind_log: Option<Vec<(NodeKey, u32, Option<Place>)>>,
+    /// The derived method being lowered, if this is one.
+    derived: Option<derived::DerivedBody>,
 }
 
 /// `None` when the code diverged: the current block ended in a return,
@@ -1069,6 +1157,8 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             piped: None,
             plans: HashMap::new(),
             chains: Vec::new(),
+            bind_log: None,
+            derived: None,
         };
         let key = this.key(function.id);
         let typed = &this.cx.checked.analysis.types;
@@ -1147,11 +1237,19 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
         global: String,
         flag: String,
     ) -> Self {
+        let mut this = Self::initializer_like(cx, symbol, module);
+        this.initializer = Some((binding, global, flag));
+        this
+    }
+
+    /// A lowerer of a body that is not a function's or a lambda's: it has
+    /// no parameters until its maker adds them.
+    fn initializer_like(cx: &'l mut Lowerer<'a>, symbol: String, module: ModuleId) -> Self {
         FnLowerer {
             cx,
             module,
             function: None,
-            initializer: Some((binding, global, flag)),
+            initializer: None,
             symbol,
             params: 0,
             locals: Vec::new(),
@@ -1166,6 +1264,8 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             piped: None,
             plans: HashMap::new(),
             chains: Vec::new(),
+            bind_log: None,
+            derived: None,
         }
     }
 
@@ -1226,6 +1326,10 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
         // A lambda called once has its entry block already.
         if self.blocks.is_empty() {
             self.new_block();
+        }
+        if let Some(body) = self.derived.clone() {
+            self.lower_derived(&body)?;
+            return self.finish(body.span);
         }
         let span = match (self.function, self.initializer.clone()) {
             (None, None) if self.lambda.is_some() => {
@@ -1837,20 +1941,10 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
                 else_block,
                 span,
             } => {
-                let Some(condition) = self.expression(condition)? else {
+                let loc = self.loc(*span);
+                let Some((then, otherwise)) = self.branch_blocks(condition, loc)? else {
                     return Ok(false);
                 };
-                let loc = self.loc(*span);
-                let then = self.new_block();
-                let otherwise = self.new_block();
-                self.terminate(
-                    TerminatorKind::Branch {
-                        condition,
-                        then,
-                        otherwise,
-                    },
-                    loc,
-                );
                 let mut join = None;
                 self.switch_to(then);
                 if self.block(then_block)?.is_some() {
@@ -2215,9 +2309,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             }
             ExpressionKind::Field { value, name } => self.field(expression, value, name, loc),
             ExpressionKind::Index { value, index } => self.index_value(expression, value, index),
-            ExpressionKind::Range { .. } => {
-                Err(self.unsupported(expression.span, "a range outside a `for` loop"))
-            }
+            ExpressionKind::Range { .. } => self.range_value(expression),
             ExpressionKind::Tuple(elements) => self.tuple(expression, elements, loc),
             ExpressionKind::Record { fields, .. } => self.record(expression, fields, loc),
             ExpressionKind::Lambda {
@@ -2229,6 +2321,11 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             ExpressionKind::Placeholder => {
                 Err(self.unsupported(expression.span, "a partial application"))
             }
+            ExpressionKind::Is { .. } => self.condition_value(expression, loc),
+            ExpressionKind::Variant { .. } => Err(self.error(
+                expression.span,
+                "a cheap variant the checker didn't write out",
+            )),
             // `id::<i32>` as a value: the name, with the turbofish's
             // arguments, which the checker keys by the name.
             ExpressionKind::Turbofish { value, .. } => match &value.kind {
@@ -2406,6 +2503,9 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
     ) -> Lowered<Value> {
         match operator {
             BinaryOperator::Pipeline => self.pipeline(left, right, expression, loc),
+            BinaryOperator::And | BinaryOperator::Or if expression.tests_pattern() => {
+                self.condition_value(expression, loc)
+            }
             BinaryOperator::And | BinaryOperator::Or => {
                 let result = self.local(IrType::Bool, None);
                 let Some(first) = self.expression(left)? else {
@@ -2445,16 +2545,22 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
                     return self.compare_string_with_str(operator, left, right, string_left, loc);
                 }
                 let ty = self.type_of(left)?;
+                // Raw pointers compare their addresses (02 §06.06).
+                let addresses = self
+                    .checked_type(self.key(left.id))
+                    .is_some_and(|checked| crate::typecheck::raw_pointer(&checked).is_some());
                 let (_, looked) = self.deref_all(Place::local(0), ty.clone());
                 // A box compares the value it holds (02 §06.02).
-                if matches!(looked, IrType::Named(_) | IrType::Tuple(_))
-                    || matches!(ty, IrType::Box(_) | IrType::ArenaBox(_))
+                if !addresses
+                    && (matches!(looked, IrType::Named(_) | IrType::Tuple(_))
+                        || matches!(ty, IrType::Box(_) | IrType::ArenaBox(_)))
                 {
                     return self.compare_values(operator, left, right, expression, loc);
                 }
                 let text = ty == IrType::ptr(false, IrType::Str)
                     && matches!(operator, BinaryOperator::Equal | BinaryOperator::NotEqual);
                 if !text
+                    && !addresses
                     && !matches!(
                         ty,
                         IrType::Int(_) | IrType::Float(_) | IrType::Bool | IrType::Char
@@ -2609,23 +2715,13 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
         loc: Loc,
     ) -> Lowered<Value> {
         let ty = self.type_of(expression)?;
-        let Some(condition) = self.expression(condition)? else {
+        let Some((then, otherwise)) = self.branch_blocks(condition, loc)? else {
             return Ok(None);
         };
         let result = match ty {
             IrType::Unit | IrType::Never => None,
             ty => Some(self.local(ty, None)),
         };
-        let then = self.new_block();
-        let otherwise = self.new_block();
-        self.terminate(
-            TerminatorKind::Branch {
-                condition,
-                then,
-                otherwise,
-            },
-            loc,
-        );
         let mut join = None;
         for (block, arm) in [(then, then_arm), (otherwise, else_arm)] {
             self.switch_to(block);
@@ -2722,6 +2818,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
                         Primitive::Shared(op) => self.raw_shared(call, op, arguments, loc),
                         Primitive::Cell(op) => self.raw_cell(call, op, arguments, loc),
                         Primitive::Thread(op) => self.raw_thread(call, op, arguments, loc),
+                        Primitive::Pointer(op) => self.raw_pointer(call, op, arguments, loc),
                     };
                 }
                 if crate::typecheck::is_prelude_type(&ty, "Table")
@@ -2992,6 +3089,11 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
         loc: Loc,
     ) -> Value {
         let args = self.loaded_copy_reads(&callee, args);
+        let args = self.columns_arguments(&callee, args, loc);
+        let (args, wrapped) = self.nominal_arguments(&callee, args);
+        if let Some((records, base)) = wrapped {
+            return self.finish_nominal_call(callee, args, &records, base, loc);
+        }
         match ty {
             IrType::Never => {
                 self.terminate(

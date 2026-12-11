@@ -51,6 +51,14 @@ impl<'a> Lowerer<'a> {
                 let element = arguments.first().ok_or("a sequence without a type")?;
                 IrType::Box(Box::new(IrType::Dyn(self.sequence_dyn(element)?)))
             }
+            // A raw pointer is an address no checker tracks (02 §06.06).
+            Type::Named(key, arguments)
+                if crate::typecheck::is_prelude_type(key, "Pointer")
+                    || crate::typecheck::is_prelude_type(key, "PointerMut") =>
+            {
+                let target = self.ir_type(arguments.first().ok_or("a pointer without a type")?)?;
+                IrType::ptr(crate::typecheck::is_prelude_type(key, "PointerMut"), target)
+            }
             // The standard library's memory and views.
             Type::Named(key, arguments) if crate::typecheck::is_prelude_type(key, "RawBuffer") => {
                 let element =

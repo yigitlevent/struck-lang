@@ -121,6 +121,60 @@ impl<'a> Interpreter<'a> {
                 self.release(f)?;
                 Ok(acc.expect("an accumulator"))
             }
+            // The first `Err` stops the chain and is the result (02
+            // §07.06.07).
+            "tryFold" | "tryForEach" => {
+                let folds = operation == "tryFold";
+                let mut acc = if folds { Some(next()?) } else { None };
+                let f = next()?;
+                let mut failed = None;
+                self.pull(&mut chain, &range, &mut |this, value, range| {
+                    let arguments = match acc.take() {
+                        Some(last) => vec![last, value],
+                        None => vec![value],
+                    };
+                    match this.call_callee(f.clone(), arguments, range.clone(), false)? {
+                        Value::Variant {
+                            variant,
+                            mut fields,
+                            ..
+                        } if variant == "Ok" => {
+                            let kept = fields.pop().map(|(_, value)| value);
+                            if folds {
+                                acc = kept;
+                            }
+                            Ok(true)
+                        }
+                        other => {
+                            failed = Some(other);
+                            Ok(false)
+                        }
+                    }
+                })?;
+                self.release(f)?;
+                if let Some(error) = failed {
+                    return Ok(error);
+                }
+                let value = if folds {
+                    acc.map_or_else(|| fault("a `tryFold` without its accumulator"), Ok)?
+                } else {
+                    Value::Unit
+                };
+                Ok(Value::Variant {
+                    ty: self.type_named("Result")?,
+                    variant: "Ok".to_owned(),
+                    fields: vec![("value".to_owned(), value)],
+                })
+            }
+            "forEach" => {
+                let f = next()?;
+                self.pull(&mut chain, &range, &mut |this, value, range| {
+                    this.call_callee(f.clone(), vec![value], range.clone(), false)?;
+                    Ok(true)
+                })?;
+                self.release(f)?;
+                Ok(Value::Unit)
+            }
             "sum" => {
                 let mut values = Vec::new();
                 self.pull(&mut chain, &range, &mut |_, value, _| {

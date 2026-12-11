@@ -48,7 +48,7 @@ impl<T, A: Allocator> RawBuffer<T, A> = {
   let atMut(mut b: Self, i: usize): ViewMut<T>;
   // The first `n` slots.
   let slice(b: Self, n: usize): Slice<T>;
-  let sliceMut(mut b: Self, n: usize): ViewMut<Slice<T>>;
+  let sliceMut(mut b: Self, n: usize): SliceMut<T>;
 }
 
 // Collections (02 §07.03, §07.06). Each is compiler-known: built by its own
@@ -75,6 +75,11 @@ type Array<T, N> = {}
 impl<T> Vec<T> = {
   let new(): Vec<T>;
   let withCapacity(n: usize): Vec<T>;
+}
+
+// A clone holds a clone of each element, in a new buffer (01 §05.04.07).
+impl<T: Clone> Vec<T> = {
+  when Clone;
 }
 
 impl<T, A: Allocator> Vec<T, A> = {
@@ -105,6 +110,10 @@ impl<T, A: Allocator> Vec<T, A> = {
   let zip<U, B: Allocator>(move v: Self, move other: Vec<U, B>): Vec<(T, U), A>;
   let enumerate(move v: Self): Vec<(usize, T), A>;
   let fold<Acc, F: Fn(move Acc, move T) -> Acc>(move v: Self, move init: Acc, move f: F): Acc;
+  // Stop at the first `Err` and give it back; the elements after it are
+  // destroyed in index order.
+  let tryFold<Acc, E, F: Fn(move Acc, move T) -> Result<Acc, E>>(move v: Self, move init: Acc, move f: F): Result<Acc, E>;
+  let tryForEach<E, F: Fn(move T) -> Result<unit, E>>(move v: Self, move f: F): Result<unit, E>;
   let find<F: Fn(T) -> bool>(move v: Self, move keep: F): Option<T>;
   let any<F: Fn(T) -> bool>(move v: Self, move keep: F): bool;
   let all<F: Fn(T) -> bool>(move v: Self, move keep: F): bool;
@@ -114,46 +123,40 @@ impl<T, A: Allocator> Vec<T, A> = {
   // the ones a consumer never reaches are destroyed with the sequence
   // (02 §07.04).
   let drain(mut v: Self): Sequence<T>;
+
+  // `v[i]` aborts when `i >= len`; `v[a..b]` is compiler-known.
+  when Index<usize> {
+    type Output = T;
+  }
+
+  when IndexMut<usize> {
+    type Output = T;
+  }
 }
 
 impl<T: Number, A: Allocator> Vec<T, A> = {
   let sum(move v: Self): T;
 }
 
-// `v[i]` aborts when `i >= len`; `v[a..b]` is compiler-known.
-impl<T, A: Allocator> Index<usize> for Vec<T, A> = {
-  type Output = T;
-  let index(this, at: usize): View<T>;
-}
-
-impl<T, A: Allocator> IndexMut<usize> for Vec<T, A> = {
-  type Output = T;
-  let indexMut(mut this, at: usize): ViewMut<T>;
-}
-
-impl<T, N> Index<usize> for Array<T, N> = {
-  type Output = T;
-  let index(this, at: usize): View<T>;
-}
-
-impl<T, N> IndexMut<usize> for Array<T, N> = {
-  type Output = T;
-  let indexMut(mut this, at: usize): ViewMut<T>;
-}
-
 impl<T: Copy, N> Array<T, N> = {
   let filled(x: T): Array<T, N>;
+  when Copy;
 }
-
-impl<T: Copy, N> Copy for Array<T, N> = {}
 
 impl<T, N> Array<T, N> = {
   let len(a: Self): usize;
+
+  when Index<usize> {
+    type Output = T;
+  }
+
+  when IndexMut<usize> {
+    type Output = T;
+  }
 }
 
 impl String = {
   let new(): String;
-  @effects(alloc)
   let from (s: str): String;
   let len(s: str): usize;
   @effects(alloc)
@@ -165,8 +168,8 @@ impl String = {
   // effects of `Show.show`.
   let of<T: Show>(value: T): String;
   let with<T: Show>(move text: String, value: T): String;
-  @effects(alloc)
   let withText(move text: String, more: str): String;
+  when Clone;
 }
 
 impl<A: Allocator> String<A> = {
@@ -174,10 +177,7 @@ impl<A: Allocator> String<A> = {
   let push(mut s: Self, text: str): unit;
   let tryPush(mut s: Self, text: str): Result<unit, AllocError<unit>>;
   let fromUtf8(move b: Vec<u8, A>): Result<String<A>, Vec<u8, A>>;
-}
-
-impl<A: Allocator> Show for String<A> = {
-  let show(this, mut out: String): unit;
+  when Show;
 }
 
 // Tables (02 §07.01, §07.02). `table Player { … };` declares the row record;
@@ -226,6 +226,13 @@ impl<T> RawTable<T> = {
   // Destroys the first `n` rows, as a whole table is: columns last first,
   // rows last first within each.
   let destroy<A: Allocator>(mut t: Table<T, A>, n: usize): unit;
+  // Row `i`'s key columns against `prefix`, the first one or more of them:
+  // a tuple, or one column's value (02 §07.02.06).
+  let compareKey<A: Allocator, K>(t: Table<T, A>, i: usize, prefix: K): Ordering;
+  // Row `i`'s key columns against `row`'s.
+  let compareRow<A: Allocator>(t: Table<T, A>, i: usize, row: T): Ordering;
+  // Whether `T` is declared `@sorted`.
+  let isSorted<A: Allocator>(t: Table<T, A>): bool;
 }
 
 // A table's handle bookkeeping (02 §07.02): compiler-known, and only `core`
@@ -254,11 +261,13 @@ impl<T> RawHandles<T> = {
   let clear(mut h: Self, count: usize): unit;
 }
 
-impl<T> Copy for Row<T> = {}
-impl<T> Copy for Handle<T> = {}
+impl<T> Row<T> = {
+  when Copy;
+}
 
-impl<T> Eq for Handle<T> = {
-  let eq(this, other: Self): bool;
+impl<T> Handle<T> = {
+  when Copy;
+  when Eq;
 }
 
 impl<T> Table<T> = {
@@ -294,9 +303,95 @@ impl<T, A: Allocator> Table<T, A> = {
   let clear(mut t: Self): unit;
   let rows(t: Self): Sequence<Row<T>>;
   let rowsMut(mut t: Self): Sequence<RowMut<T>>;
+  // A `@sorted` table's own (02 §07.02.06): `K` is its key or a prefix of
+  // it, which the type checker fixes from the table's row type.
+  let add(mut t: Self, move row: T): usize;
+  let tryAdd(mut t: Self, move row: T): Result<usize, AllocError<T>>;
+  let addHandle(mut t: Self, move row: T): Handle<T>;
+  let tryAddHandle(mut t: Self, move row: T): Result<Handle<T>, AllocError<T>>;
+  let find<K>(t: Self, key: K): Option<Row<T>>;
+  let range<K>(t: Self, prefix: K): (usize, usize);
 }
 
 // The only copy of a whole row: `T`'s `clone` on the gathered fields.
 impl<T: Clone> Row<T> = {
   let toOwned(r: Self): T;
+}
+
+// `T.write(mut vec, value, order)` appends `value`'s bytes in `order`
+// (02 §07.06.08).
+impl u8 = {
+  let write(mut into: Vec<u8>, value: u8, order: ByteOrder): unit;
+}
+
+impl u16 = {
+  let write(mut into: Vec<u8>, value: u16, order: ByteOrder): unit;
+}
+
+impl u32 = {
+  let write(mut into: Vec<u8>, value: u32, order: ByteOrder): unit;
+}
+
+impl u64 = {
+  let write(mut into: Vec<u8>, value: u64, order: ByteOrder): unit;
+}
+
+impl u128 = {
+  let write(mut into: Vec<u8>, value: u128, order: ByteOrder): unit;
+}
+
+impl i8 = {
+  let write(mut into: Vec<u8>, value: i8, order: ByteOrder): unit;
+}
+
+impl i16 = {
+  let write(mut into: Vec<u8>, value: i16, order: ByteOrder): unit;
+}
+
+impl i32 = {
+  let write(mut into: Vec<u8>, value: i32, order: ByteOrder): unit;
+}
+
+impl i64 = {
+  let write(mut into: Vec<u8>, value: i64, order: ByteOrder): unit;
+}
+
+impl i128 = {
+  let write(mut into: Vec<u8>, value: i128, order: ByteOrder): unit;
+}
+
+// Bytes as text (02 §07.06.08): `encode` never fails; `decode` reads every
+// character, white space included, and gives the first error.
+type DecodeError =
+  | InvalidCharacter { at: usize }
+  | InvalidLength
+  | InvalidPadding;
+
+type Base64Alphabet =
+  | Standard
+  | Url;
+
+type Base32Alphabet =
+  | Standard
+  | Crockford;
+
+type Hex = {}
+
+type Base64 = {}
+
+type Base32 = {}
+
+impl Hex = {
+  let encode(bytes: Slice<u8>): String;
+  let decode(text: str): Result<Vec<u8>, DecodeError>;
+}
+
+impl Base64 = {
+  let encode(bytes: Slice<u8>, alphabet: Base64Alphabet): String;
+  let decode(text: str, alphabet: Base64Alphabet): Result<Vec<u8>, DecodeError>;
+}
+
+impl Base32 = {
+  let encode(bytes: Slice<u8>, alphabet: Base32Alphabet): String;
+  let decode(text: str, alphabet: Base32Alphabet): Result<Vec<u8>, DecodeError>;
 }

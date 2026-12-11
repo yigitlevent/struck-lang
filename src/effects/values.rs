@@ -2,16 +2,12 @@
 //! to `dyn`, and trait methods.
 
 use super::calls::{classify_callee, CallSite, Callee};
-use super::{
-    effect_set, effects_file, is_partial_application, listed, referent, without, Analysis, Member,
-};
+use super::{is_partial_application, listed, referent, without, Analysis, Member, Source};
 use crate::ast::{Expression, ExpressionKind, Function, UnaryOperator};
 use crate::diagnostic::Diagnostic;
 use crate::effect::{Effect, EffectSet};
 use crate::project::PRELUDE_MODULE;
-use crate::resolver::{
-    ModuleId, NodeKey, ReferenceTarget, ResolvedModule, ResolvedProject, SymbolKey, SymbolKind,
-};
+use crate::resolver::{ModuleId, NodeKey, ReferenceTarget, ResolvedModule, SymbolKey, SymbolKind};
 use crate::source::SourceRange;
 use crate::typecheck::Type;
 use std::collections::{BTreeMap, BTreeSet};
@@ -102,7 +98,12 @@ impl<'a> Analysis<'_, 'a> {
                 Some(self.closures.get(lambda).cloned().unwrap_or_default())
             }
             Type::DynamicFunction { effects, .. } => Some(*effects),
-            Type::Parameter { node, .. } => self.fn_bounds.get(node).cloned(),
+            // A bound that states no effects adds none here: the call of
+            // the generic adds those of the function it was given.
+            Type::Parameter { node, .. } => self
+                .fn_bounds
+                .get(node)
+                .map(|stated| stated.unwrap_or_default()),
             _ => None,
         }
     }
@@ -235,7 +236,7 @@ impl<'a> Analysis<'_, 'a> {
             if extra.is_empty() {
                 continue;
             }
-            let diagnostic = Diagnostic::error(
+            let mut diagnostic = Diagnostic::error(
                 "O0017",
                 format!(
                     "this callable has effects its `dyn Fn` type does not state: {}",
@@ -243,6 +244,9 @@ impl<'a> Analysis<'_, 'a> {
                 ),
                 coercion.range.clone(),
             );
+            if let Some(expression) = expression {
+                diagnostic.related = self.value_chains(module, expression, &extra);
+            }
             let width = |range: &SourceRange| range.end_byte - range.start_byte;
             match identity.and_then(|identity| reported.get(&identity).copied()) {
                 Some(index) if width(&found[index].primary) >= width(&coercion.range) => {}
@@ -289,7 +293,6 @@ impl<'a> Analysis<'_, 'a> {
     /// declares.
     pub(super) fn check_trait_method(
         &self,
-        project: &ResolvedProject,
         module: &ResolvedModule,
         member: &Member,
     ) -> Option<Diagnostic> {
@@ -298,22 +301,22 @@ impl<'a> Analysis<'_, 'a> {
             .trait_methods
             .get(trait_key)?
             .get(&member.function.name)?;
-        let own = if member.generic {
-            self.computed.get(&member.key).cloned().unwrap_or_default()
-        } else {
-            effect_set(member.function.effects.as_ref())
-        };
+        let own = self.computed.get(&member.key).cloned().unwrap_or_default();
         let extra = without(&own, allowed);
         if extra.is_empty() {
             return None;
         }
-        let range = match &member.function.effects {
-            Some(effects) => effects_file(project, module, member.function)
-                .source
-                .range(effects.span),
+        // The place in the body where an extra effect enters.
+        let sources: Vec<Source> = self
+            .body_sources(module.id, member.function)
+            .into_iter()
+            .filter(|source| !without(&source.effects, allowed).is_empty())
+            .collect();
+        let range = match sources.first() {
+            Some(source) => module.source.range(source.span),
             None => module.source.range(member.function.span),
         };
-        Some(Diagnostic::error(
+        let mut diagnostic = Diagnostic::error(
             "O0018",
             format!(
                 "`{}` has effects trait method `{}.{}` does not declare: {}",
@@ -323,6 +326,16 @@ impl<'a> Analysis<'_, 'a> {
                 listed(&extra)
             ),
             range,
-        ))
+        );
+        for source in &sources {
+            for effect in without(&source.effects, allowed).iter() {
+                diagnostic.related.extend(
+                    self.chain(module.id, source, effect, Some(&member.key))
+                        .into_iter()
+                        .map(|link| link.related),
+                );
+            }
+        }
+        Some(diagnostic)
     }
 }

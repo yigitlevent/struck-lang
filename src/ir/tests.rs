@@ -488,6 +488,7 @@ fn rvalue_constructs(rvalue: &Rvalue, add: &mut impl FnMut(&'static str)) {
                 CastKind::FloatToInt => "cast_float_to_int",
                 CastKind::FloatToFloat => "cast_float_to_float",
                 CastKind::ArrayToSlice => "cast_array_to_slice",
+                CastKind::Address => "cast_address",
             });
             vec![operand]
         }

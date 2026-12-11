@@ -131,11 +131,7 @@ pub(crate) fn signature_help(
         .modules
         .sort_by(|left, right| left.source_path.cmp(&right.source_path));
     let (checked, snapshot) = session.check_unrecorded(attempt, None)?;
-    let finder = Finder {
-        checked: &checked,
-        path: &path,
-        text: &checked_text,
-    };
+    let finder = Finder::new(&checked, &path, &checked_text);
     let signature = call.and_then(|call| signature_of(&finder, &call));
     Ok(SignatureHelpResult {
         signature,

@@ -5,13 +5,13 @@ fn accepts_methods_and_operator_traits() {
     let got = returns(
         "type Vec2 = { x: i32; y: i32; }\
          impl Vec2 = { let dot(this, other: Vec2): i32; let scale(mut this, by: i32): unit; }\
-         impl Copy for Vec2 = {}\
-         impl Add for Vec2 = { type Output = Vec2; let add(this: Self, other: Self): Vec2; }",
+         impl Vec2 = { when Copy; }\
+         impl Vec2 = { when Add { type Output = Vec2; let add(this: Self, other: Self): Vec2; } }",
  "impl Vec2 = {\
            let dot(this, other) { return this.x * other.x + this.y * other.y; }\
            let scale(this, by) { this.x = this.x * by; this.y *= by; }\
          }\
-         impl Add for Vec2 = { let add(this, other) { return Vec2 { x: this.x + other.x; y: this.y + other.y; }; } }\
+         impl Vec2 = { when Add { let add(this, other) { return Vec2 { x: this.x + other.x; y: this.y + other.y; }; } } }\
          let main(): i32 {\
            let mut a = Vec2 { x: 1; y: 2; };\
            a.scale(2);\
@@ -28,14 +28,14 @@ fn accepts_methods_and_operator_traits() {
 fn accepts_indexing_a_user_type_through_its_impls() {
     let got = returns(
         "type Grid = { a: i32; b: i32; c: i32; }\
-         impl Index<usize> for Grid = { type Output = i32; let index(this, at: usize): View<i32>; }\
-         impl IndexMut<usize> for Grid = { type Output = i32; let indexMut(mut this, at: usize): ViewMut<i32>; }",
-        "impl Index<usize> for Grid = { let index(this, at) {\
+         impl Grid = { when Index<usize> { type Output = i32; let index(this, at: usize): View<i32>; } }\
+         impl Grid = { when IndexMut<usize> { type Output = i32; let indexMut(mut this, at: usize): ViewMut<i32>; } }",
+        "impl Grid = { when Index<usize> { let index(this, at) {\
            return at == 0 ? this.a : (at == 1 ? this.b : this.c);\
-         } }\
-         impl IndexMut<usize> for Grid = { let indexMut(this, at) {\
+         } } }\
+         impl Grid = { when IndexMut<usize> { let indexMut(this, at) {\
            return at == 0 ? this.a : (at == 1 ? this.b : this.c);\
-         } }\
+         } } }\
          let main(): i32 {\
            let mut g = Grid { a: 10; b: 20; c: 30; };\
            g[2] = 7;\
@@ -51,7 +51,7 @@ fn accepts_indexing_a_user_type_through_its_impls() {
 fn accepts_print_logging_each_message_in_call_order() {
     let run = run_main(
         "",
-        "@effects(alloc, io) let main(): i32 { print(\"one\"); let s = String.from(\"two\"); print(s); return 3; }",
+        "let main(): i32 { print(\"one\"); let s = String.from(\"two\"); print(s); return 3; }",
     );
     assert_eq!(run.outcome, Outcome::Returned("3".to_owned()), "{run:?}");
     assert_eq!(run.printed, ["one", "two"], "{run:?}");
@@ -59,7 +59,7 @@ fn accepts_print_logging_each_message_in_call_order() {
     let run = run_main(
         "",
         "let bump(x: u8): u8 { return x + 1; }\
-         @effects(io) let main(): u8 { print(\"before\"); let y = bump(255); print(\"after\"); return y; }",
+         let main(): u8 { print(\"before\"); let y = bump(255); print(\"after\"); return y; }",
     );
     assert_eq!(run.printed, ["before"], "{run:?}");
     assert!(
@@ -76,8 +76,8 @@ fn accepts_print_logging_each_message_in_call_order() {
 fn accepts_a_call_through_a_box_of_dyn_fn() {
     let got = returns(
         "",
-        "@effects(alloc) let make(n: i32): Box<dyn Fn(i32) -> i32> { return Box.new(move (k: i32) => { return n * k; }); }\
-         @effects(alloc) let main(): i32 { let f = make(3); return f(2) * 10 + f(1); }",
+        "let make(n: i32): Box<dyn Fn(i32) -> i32> { return Box.new(move (k: i32) => { return n * k; }); }\
+         let main(): i32 { let f = make(3); return f(2) * 10 + f(1); }",
     );
     assert_eq!(got, "63", "a boxed closure is called twice: {got}");
 }
@@ -110,21 +110,21 @@ const MEASURE_SCHEMA: &str = "trait Measure = { let size(this): i32; let unit():
      type Square = { side: i32; }\
      type Token = | Word { length: i32 } | Blank;\
      type Twice<T> = { inner: T; }\
-     impl Measure for Square = { let size(this): i32; let unit(): Self; }\
-     impl Measure for Token = { let size(this): i32; let unit(): Self; }\
-     impl<T: Measure> Measure for Twice<T> = { let size(this): i32; let unit(): Self; }";
-const MEASURE_SOURCE: &str = "impl Measure for Square = {\
+     impl Square = { when Measure; }\
+     impl Token = { when Measure; }\
+     impl<T: Measure> Twice<T> = { when Measure; }";
+const MEASURE_SOURCE: &str = "impl Square = { when Measure {\
        let size(this) { return this.side * this.side; }\
        let unit() { return Square { side: 1; }; }\
-     }\
-     impl Measure for Token = {\
+     } }\
+     impl Token = { when Measure {\
        let size(this) { return match (this) { Word { length } => { length } Blank => { 0 } }; }\
        let unit() { return Token.Blank; }\
-     }\
-     impl<T: Measure> Measure for Twice<T> = {\
+     } }\
+     impl<T: Measure> Twice<T> = { when Measure {\
        let size(this) { return 2 * this.inner.size(); }\
        let unit() { return Twice { inner: T.unit(); }; }\
-     }";
+     } }";
 
 #[test]
 fn accepts_static_calls_through_a_type_parameter() {
@@ -145,10 +145,10 @@ fn accepts_same_named_methods_of_two_partly_fixed_impls() {
     let got = returns(
         "trait Echo = { let echo(this): i64; } \
          type Tagged<T, U> = { value: T; tag: U; } \
-         impl<T> Echo for Tagged<T, i32> = { let echo(this): i64; } \
-         impl<T> Echo for Tagged<T, bool> = { let echo(this): i64; }",
-        "impl<T> Echo for Tagged<T, i32> = { let echo(this) { return i64.from(this.tag) * 10; } } \
-         impl<T> Echo for Tagged<T, bool> = { let echo(this) { return this.tag ? 1 : 2; } } \
+         impl<T> Tagged<T, i32> = { when Echo; } \
+         impl<T> Tagged<T, bool> = { when Echo; }",
+        "impl<T> Tagged<T, i32> = { when Echo { let echo(this) { return i64.from(this.tag) * 10; } } } \
+         impl<T> Tagged<T, bool> = { when Echo { let echo(this) { return this.tag ? 1 : 2; } } } \
          let through<S: Echo>(s: S): i64 { return s.echo(); } \
          let main(): i64 { \
              let a = Tagged { value: 5; tag: 7; }; \
@@ -167,11 +167,11 @@ const TWO_GROW_TYPES: &str = "type Meters = { value: i32; }\
         let grow(this, move by: T): i32;\
         let grow_twice(this, move by: T): i32 { return this.grow(move by) * 2; }\
      }\
-     impl Grow<i32> for Meters = { let grow(this, by: i32): i32; }\
-     impl Grow<bool> for Meters = { let grow(this, by: bool): i32; }";
+     impl Meters = { when Grow<i32> { let grow(this, by: i32): i32; } }\
+     impl Meters = { when Grow<bool> { let grow(this, by: bool): i32; } }";
 const TWO_GROW_IMPLS: &str =
-    "impl Grow<i32> for Meters = { let grow(this, by) { return this.value + by; } }\
-     impl Grow<bool> for Meters = { let grow(this, by) { return this.value; } }";
+    "impl Meters = { when Grow<i32> { let grow(this, by) { return this.value + by; } } }\
+     impl Meters = { when Grow<bool> { let grow(this, by) { return this.value; } } }";
 
 #[test]
 fn accepts_running_the_impl_each_call_picks() {

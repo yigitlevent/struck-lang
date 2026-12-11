@@ -31,16 +31,16 @@ fn accepts_copying_a_value_of_a_copy_bounded_type_parameter() {
 #[test]
 fn accepts_a_returned_box_dyn_fn_capturing_a_borrow() {
     let used = checked(
-        "@effects(alloc) let reader(b: Bin): Box<dyn Fn() -> i32> { return Box.new(() => { return b.value; }); }\
-         @effects(alloc) let main() { let mut bin = Bin { value: 1; }; let read = reader(bin); read(); bin.value = 2; }",
+        "let reader(b: Bin): Box<dyn Fn() -> i32> { return Box.new(() => { return b.value; }); }\
+         let main() { let mut bin = Bin { value: 1; }; let read = reader(bin); read(); bin.value = 2; }",
     );
     assert!(used.is_empty(), "{used:?}");
     let owned = checked(
-        "@effects(alloc) let counter(start: i32): Box<dyn Fn() -> i32> { return Box.new(move () => { return start; }); }",
+        "let counter(start: i32): Box<dyn Fn() -> i32> { return Box.new(move () => { return start; }); }",
     );
     assert!(owned.is_empty(), "{owned:?}");
     let local = checked(
-        "@effects(alloc) let reader(): Box<dyn Fn() -> i32> { let bin = Bin { value: 1; }; return Box.new(() => { return bin.value; }); }",
+        "let reader(): Box<dyn Fn() -> i32> { let bin = Bin { value: 1; }; return Box.new(() => { return bin.value; }); }",
     );
     // A returned closure moves the locals it captures (02 §06.01.06 "Modes").
     assert!(local.is_empty(), "{local:?}");
@@ -71,7 +71,7 @@ fn rejects_mutating_a_source_while_a_box_dyn_fn_borrowing_it_is_live() {
 fn accepts_reporting_each_index_and_sub_slice_as_a_bounds_check() {
     let project = temp_project(
         "",
-        "@effects(alloc) let main(): i32 { let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1);\
+        "let main(): i32 { let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1);\
          let a: Array<i32, 2> = Array.filled(0);\
          let x = v[0]; v[0] = 4; let r: View<i32> = v[0]; let s: Slice<i32> = v[0..1]; let y = a[1];\
          for (let e in v) { } for (let i in 0..2) { }\
@@ -96,17 +96,17 @@ fn rejects_a_borrowing_box_dyn_fn_stored_passed_or_assigned() {
     let types = "type Bin = { value: i32; } type H = { f: Box<dyn Fn() -> i32>; }";
     let source = "let take(move f: Box<dyn Fn() -> i32>) { }";
     for body in [
-        "@effects(alloc) let main() { let bin = Bin { value: 1; }; let h = H { f: Box.new(() => { return bin.value; }); }; }",
-        "@effects(alloc) let main() { let bin = Bin { value: 1; }; let f = Box.new(() => { return bin.value; }); take(move f); }",
-        "@effects(alloc) let keep(b: Bin): H { return H { f: Box.new(() => { return b.value; }) }; }",
-        "@effects(alloc) let main() { let bin = Bin { value: 1; }; let mut f: Box<dyn Fn() -> i32> = Box.new(move () => { return 1; });\
+        "let main() { let bin = Bin { value: 1; }; let h = H { f: Box.new(() => { return bin.value; }); }; }",
+        "let main() { let bin = Bin { value: 1; }; let f = Box.new(() => { return bin.value; }); take(move f); }",
+        "let keep(b: Bin): H { return H { f: Box.new(() => { return b.value; }) }; }",
+        "let main() { let bin = Bin { value: 1; }; let mut f: Box<dyn Fn() -> i32> = Box.new(move () => { return 1; });\
              f = Box.new(() => { return bin.value; }); }",
     ] {
         let diagnostics = check_source(types, &format!("{source} {body}"));
         assert_eq!(count_code(&diagnostics, "O0005"), 1, "{body}: {diagnostics:?}");
     }
     let owned = check_source(types, &format!(
-        "{source} @effects(alloc) let main() {{ let h = H {{ f: Box.new(move () => {{ return 1; }}); }}; take(Box.new(move () => {{ return 2; }})); }}"
+        "{source} let main() {{ let h = H {{ f: Box.new(move () => {{ return 1; }}); }}; take(Box.new(move () => {{ return 2; }})); }}"
     ));
     assert!(owned.is_empty(), "{owned:?}");
 }
@@ -135,11 +135,11 @@ fn rejects_using_a_value_after_a_consuming_method_called_through_a_bound() {
 const DYN_SHAPES_TYPES: &str = "type Circle = { radius: f32; } type Counter = { count: i32; }\
      @dyn trait Shape2d = { let area(this): f32; }\
      @dyn trait Step = { let step(mut this): i32; }\
-     impl Shape2d for Circle = { let area(this): f32; }\
-     impl Step for Counter = { let step(mut this): i32; }";
+     impl Circle = { when Shape2d; }\
+     impl Counter = { when Step; }";
 
-const DYN_SHAPES: &str = "impl Shape2d for Circle = { let area(this) { return this.radius; } }\
-     impl Step for Counter = { let step(this) { this.count = this.count + 1; return this.count; } }";
+const DYN_SHAPES: &str = "impl Circle = { when Shape2d { let area(this) { return this.radius; } } }\
+     impl Counter = { when Step { let step(this) { this.count = this.count + 1; return this.count; } } }";
 
 #[test]
 fn accepts_reporting_each_call_through_a_dyn_trait_as_a_dynamic_call() {
@@ -203,8 +203,8 @@ fn rejects_using_a_value_an_operator_moved() {
 #[test]
 fn accepts_reusing_a_value_of_a_copy_user_type() {
     let codes: Vec<String> = check_source(
-        "type Point = { x: i32; y: i32; } impl Copy for Point = {}\
-         type Dir = | Up | Down; impl Copy for Dir = {}",
+        "type Point = { x: i32; y: i32; } impl Point = { when Copy; }\
+         type Dir = | Up | Down; impl Dir = { when Copy; }",
         "let main(p: Point, d: Dir): i32 {\
             let q = p; let e = d; let f = d;\
             let r: View<Point> = p; let s = r.x;\

@@ -113,35 +113,52 @@ fn accepts_parsing_this_as_expression_name() {
         output.diagnostics
     );
 }
+/// `Self` heads a path in an expression as a type name does: a name with
+/// the keyword's span, and a record's type path (01 §05.04.01).
 #[test]
-fn accepts_parsing_self_as_expression_name() {
-    let source = SourceFile::new("test.sr", "let x = Self;").unwrap();
-    let output = parse(&source);
-    assert!(
-        output
-            .diagnostics
-            .iter()
-            .any(|d| d.message.contains("expected an expression")),
-        "should reject Self as expression; got {:?}",
-        output.diagnostics
-    );
-}
-
-// `Circle(r)` is not in the grammar.
-#[test]
-fn rejects_a_call_style_payload_pattern_with_a_repair() {
-    let output = parse_code("let f(s: Shape): i32 { return match (s) { Circle(r) => { 1 } }; }");
-    let diagnostic = output
-        .diagnostics
+fn accepts_self_as_the_head_of_an_expression_path() {
+    let text = "let a = Self.from(0);\nlet b = Self.Circle { radius: 1.0 };\n\
+                let c = Self { value: 0.0 };\nlet d = Self;";
+    let output = parse_code(text);
+    assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    let values: Vec<&Expression> = output
+        .module
+        .declarations
         .iter()
-        .find(|d| d.rule == "syntax.call_pattern")
-        .unwrap_or_else(|| panic!("{:?}", output.diagnostics));
+        .map(|declaration| match &declaration.kind {
+            DeclarationKind::Binding(binding) => &binding.value,
+            other => panic!("expected a binding, got {other:?}"),
+        })
+        .collect();
+    let spelled = |expression: &Expression| {
+        text[expression.span.start as usize..expression.span.end as usize].to_owned()
+    };
+    let ExpressionKind::Call { callee, .. } = &values[0].kind else {
+        panic!("expected a call, got {:?}", values[0]);
+    };
+    let ExpressionKind::Field { value, name } = &callee.kind else {
+        panic!("expected `Self.from`, got {callee:?}");
+    };
     assert!(
-        diagnostic.repairs.iter().any(|repair| repair
-            .edits
-            .iter()
-            .any(|edit| edit.replacement == "Circle r")),
-        "{diagnostic:?}"
+        matches!(&value.kind, ExpressionKind::Name(head) if head == "Self")
+            && spelled(value) == "Self"
+            && name == "from",
+        "{callee:?}"
+    );
+    for (expression, path) in [
+        (values[1], vec!["Self", "Circle"]),
+        (values[2], vec!["Self"]),
+    ] {
+        assert!(
+            matches!(&expression.kind, ExpressionKind::Record { type_path: Some(written), .. } if *written == path),
+            "{expression:?}"
+        );
+    }
+    assert!(
+        matches!(&values[3].kind, ExpressionKind::Name(head) if head == "Self")
+            && spelled(values[3]) == "Self",
+        "{:?}",
+        values[3]
     );
 }
 

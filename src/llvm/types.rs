@@ -2,7 +2,7 @@
 //! returned, and how constants are spelled.
 
 use super::c_extension;
-use crate::ir::{FloatKind, IntKind, IrType};
+use crate::ir::{Collection, FloatKind, IntKind, IrType, Module, TypeDefKind};
 use std::fmt::Write as _;
 
 /// A symbol, quoted: Struck symbols hold dots.
@@ -63,19 +63,51 @@ pub(super) fn is_text(ty: &IrType) -> bool {
     matches!(ty, IrType::Ptr { target, .. } if **target == IrType::Str)
 }
 
+/// The one word a value in memory crosses to C as: a `u64` for a handle
+/// or `Option` of one, 0 for `None` (04 §12.06), and otherwise `Option` of
+/// a raw pointer's address, null for `None` (02 §06.06).
+pub(super) fn c_word(ty: &IrType, module: &Module) -> &'static str {
+    let is_handle = |ty: &IrType| {
+        matches!(ty, IrType::Named(index)
+            if module.types.get(*index as usize).is_some_and(|def| def.collection == Some(Collection::Handle)))
+    };
+    let IrType::Named(index) = ty else {
+        return "ptr";
+    };
+    let Some(def) = module.types.get(*index as usize) else {
+        return "ptr";
+    };
+    let holds_handle = match &def.kind {
+        TypeDefKind::Union(variants) => variants
+            .iter()
+            .any(|variant| variant.fields.iter().any(|field| is_handle(&field.ty))),
+        TypeDefKind::Record(_) => is_handle(ty),
+    };
+    if holds_handle {
+        "i64"
+    } else {
+        "ptr"
+    }
+}
+
 /// A C-ABI parameter's LLVM types and attributes: `&str` is two, a
-/// pointer and a length; every other bridge type is one.
-pub(super) fn c_params(ty: &IrType) -> Result<Vec<String>, String> {
+/// pointer and a length; every other bridge type is one. A value in
+/// memory crosses by value as one word (`c_word`).
+pub(super) fn c_params(ty: &IrType, module: &Module) -> Result<Vec<String>, String> {
     if is_text(ty) {
         return Ok(vec!["ptr".to_owned(), "i64".to_owned()]);
+    }
+    if is_memory(ty) {
+        return Ok(vec![c_word(ty, module).to_owned()]);
     }
     Ok(vec![format!("{}{}", llvm_type(ty)?, c_extension(ty))])
 }
 
 /// A C-ABI result's LLVM type, its attribute first: `void` for `()`.
-pub(super) fn c_result(ty: &IrType) -> Result<String, String> {
+pub(super) fn c_result(ty: &IrType, module: &Module) -> Result<String, String> {
     match ty {
         IrType::Unit | IrType::Never => Ok("void".to_owned()),
+        ty if is_memory(ty) => Ok(c_word(ty, module).to_owned()),
         ty => {
             let text = llvm_type(ty)?;
             Ok(match c_extension(ty) {

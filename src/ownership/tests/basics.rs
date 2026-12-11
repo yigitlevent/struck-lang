@@ -35,13 +35,13 @@ fn accepts_wrapping_values_used_twice() {
 }
 
 #[test]
-fn accepts_a_body_within_its_declared_effects() {
+fn accepts_calls_of_an_effectful_function_without_stating_effects() {
     let diagnostics = check_source(
         "",
         &format!(
             "{PUTS}\
-         @effects(io, unsafe) let log(n: i32) {{ unsafe {{ puts(n); }} }}\
-         @effects(alloc, io, unsafe) let twice(n: i32) {{ log(n); log(n); }}"
+         let log(n: i32) {{ unsafe {{ puts(n); }} }}\
+         let twice(n: i32) {{ log(n); log(n); }}"
         ),
     );
     assert!(diagnostics.is_empty(), "{diagnostics:?}");

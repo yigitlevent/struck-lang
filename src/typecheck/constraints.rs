@@ -3,7 +3,16 @@ use super::*;
 impl<'a> TypeChecker<'a> {
     pub(crate) fn check_field_constraints(&mut self) {
         let constraints = std::mem::take(&mut self.deferred.field_constraints);
-        for constraint in constraints {
+        for mut constraint in constraints {
+            if let Some(stage) = constraint.stage.take() {
+                self.check_deferred_stage(
+                    constraint.module_index,
+                    *stage,
+                    &constraint.receiver,
+                    constraint.result,
+                );
+                continue;
+            }
             let receiver = self.resolve_type(&constraint.receiver);
             if matches!(receiver, Type::Variable(_) | Type::Error) {
                 continue;

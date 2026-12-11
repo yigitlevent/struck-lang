@@ -23,8 +23,8 @@ fn accepts_closures_that_capture_by_copy_borrow_and_move() {
 #[test]
 fn accepts_a_move_capture_or_record_update_that_copies_a_copy_record() {
     let got = returns(
-        "type In = { a: i32; } impl Copy for In = {}\
-         type P = { x: i32; i: In; } impl Copy for P = {}",
+        "type In = { a: i32; } impl In = { when Copy; }\
+         type P = { x: i32; i: In; } impl P = { when Copy; }",
         "let main(): i32 {\
            let p = P { x: 1; i: In { a: 5; }; };\
            let f = move () => { return p.x; };\
@@ -107,7 +107,7 @@ fn accepts_a_record_update_that_destroys_replaced_fields_in_reverse_base_order()
 fn accepts_a_tuple_typed_lambda_parameter_and_destructuring_an_owned_for_element() {
     let (outcome, log) = drops(
         "",
-        "@effects(alloc) let main(): i32 {\
+        "let main(): i32 {\
            let first = (move p: (Guard, i32)) => { let (g, k) = p; return g.id * 10 + k; };\
            let mut q: Vec<(Guard, i32)> = Vec.new();\
            Vec.push(mut q, (Guard { id: 1; }, 2)); Vec.push(mut q, (Guard { id: 3; }, 4));\

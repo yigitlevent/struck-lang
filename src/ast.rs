@@ -45,6 +45,8 @@ pub enum DeclarationKind {
 pub struct Attribute {
     pub name: String,
     pub arguments: Vec<AttributeArgument>,
+    /// The span of each argument, in step with `arguments`.
+    pub argument_spans: Vec<Span>,
     pub span: Span,
 }
 
@@ -67,10 +69,22 @@ pub struct TypeDeclaration {
 }
 
 /// The storage options a `table` declaration takes (02 §07.01).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TableOptions {
     /// `@handles`: rows have stable generational handles.
     pub handles: bool,
+    /// `@sorted(column, …)`: the key columns, in order, each with the span
+    /// of its name; empty for a table that is not sorted (02 §07.02.06).
+    pub sorted: Vec<SortColumn>,
+    /// The span of the `@sorted` attribute, when there is one.
+    pub sorted_span: Option<Span>,
+}
+
+/// A key column of a sorted table (02 §07.02.06).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SortColumn {
+    pub name: String,
+    pub span: Span,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -78,6 +92,9 @@ pub enum TypeDefinition {
     Record(Vec<FieldDeclaration>),
     Union(Vec<VariantDeclaration>),
     Schema(Vec<FieldDeclaration>),
+    /// `type X = nominal T;`: `T`'s representation with its own identity
+    /// (01 §05.07).
+    Nominal(TypeExpression),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -294,6 +311,10 @@ pub struct CallableType {
     pub result: TypeExpression,
     /// The effects in `@effects(...)`; the effects stage checks them.
     pub effects: EffectSet,
+    /// Whether `@effects(...)` is written. An `Fn` bound without it takes
+    /// any function; a `dyn Fn` or function type without it has none
+    /// (03 §09.03.03).
+    pub effects_stated: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -361,6 +382,15 @@ pub struct SignatureSite {
     /// Each type node the body copied from the signature, with the span
     /// of the type it copies, in `path`.
     pub copied_types: Vec<(NodeId, Span)>,
+    /// The signature comes from a `when` section's trait (01 §05.04.06):
+    /// the `.srd` doesn't write it.
+    pub derived: bool,
+    /// The signature with its attributes, in `path`.
+    pub span: Span,
+    /// For a signature a `when` section writes as its one member, with no
+    /// associated type beside it: the section's span and its trait as
+    /// written, so removing the signature leaves `when Trait;`.
+    pub alone_in: Option<(Span, String)>,
 }
 
 /// `@effects(io, unsafe)` on a function, method signature or extern item.
@@ -463,10 +493,17 @@ pub struct ImplDeclaration {
     /// `type Item = i32;`: the trait's associated types, in `.srd` only.
     pub associated_types: Vec<AssociatedTypeBinding>,
     pub methods: Vec<Function>,
-    /// `unsafe impl Send for Handle`: only for `Send` and `Sync`, whose
+    /// `unsafe when Send`: only for `Send` and `Sync`, whose
     /// impl the checker can't verify (03 §10.01). The span starts at
     /// `unsafe`.
     pub is_unsafe: bool,
+    /// Written as a `when Trait` section of the type's own block (01
+    /// §05.04): the parser gives each section its own impl, with a copy of
+    /// the block's type parameters and target, and the section's span.
+    pub section: bool,
+    /// A block that holds `when` sections and nothing else: on a type the
+    /// package doesn't own, it adds no methods of its own (01 §05.04).
+    pub only_sections: bool,
     pub span: Span,
 }
 
@@ -567,6 +604,27 @@ pub struct Block {
     pub span: Span,
 }
 
+impl Block {
+    /// Whether the block holds only a value: a tail, or a lambda's
+    /// `=> expression` body.
+    pub fn holds_only_value(&self) -> bool {
+        self.statements.is_empty() || self.expression_body().is_some()
+    }
+
+    /// The expression of a lambda written `=> expression`, with no braces:
+    /// the parser makes it a `return` with the expression's span (06 §15.08
+    /// "Lambdas"). A written `return` starts at its keyword.
+    pub fn expression_body(&self) -> Option<&Expression> {
+        match self.statements.as_slice() {
+            [Statement::Return {
+                value: Some(value),
+                span,
+            }] if *span == value.span && self.span == value.span => Some(value),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Statement {
     Binding(Box<Binding>),
@@ -648,6 +706,24 @@ pub struct Expression {
     pub span: Span,
 }
 
+impl Expression {
+    /// Whether this condition tests a pattern with `is` where its bindings
+    /// reach: alone, or through `&&` and `||` (01 §05.03 "`is`
+    /// expressions").
+    #[must_use]
+    pub fn tests_pattern(&self) -> bool {
+        match &self.kind {
+            ExpressionKind::Is { .. } => true,
+            ExpressionKind::Binary {
+                operator: BinaryOperator::And | BinaryOperator::Or,
+                left,
+                right,
+            } => left.tests_pattern() || right.tests_pattern(),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExpressionKind {
     Literal(Literal),
@@ -715,11 +791,40 @@ pub enum ExpressionKind {
         value: Box<Expression>,
         arguments: Vec<TypeExpression>,
     },
+    /// `.None`, `.Some(n)`, `.Overflow { at: at }`: a variant of the union
+    /// the context expects (01 §05.03 "Cheap variants"). The type checker
+    /// finds the union, and elaboration writes the qualified form.
+    Variant {
+        name: String,
+        payload: VariantArguments,
+    },
+    /// `value is pattern`: whether the value matches (01 §05.03 "`is`
+    /// expressions"). The names the pattern binds are in scope after `&&`
+    /// and in the then-block of the `if` it tests.
+    Is {
+        value: Box<Expression>,
+        pattern: Pattern,
+    },
+}
+
+/// What follows a variant's name where it is built.
+#[derive(Clone, Debug, PartialEq)]
+pub enum VariantArguments {
+    /// `.None`.
+    None,
+    /// `.Some(n)`: the one field, by position.
+    Positional(Vec<Expression>),
+    /// `.Overflow { at: at }`.
+    Record(Vec<RecordInitializer>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct MatchArm {
+    /// One pattern, or a [`PatternKind::Or`] of several.
     pub pattern: Pattern,
+    /// `if (condition)`: the arm is taken only when it holds (06 §15.05
+    /// "Guards").
+    pub guard: Option<Expression>,
     pub block: Block,
     pub span: Span,
 }
@@ -756,6 +861,9 @@ pub enum PatternKind {
     },
     Move(Box<Pattern>),
     Copy(Box<Pattern>),
+    /// `A | B { x } | C`: an arm's or an `is` test's patterns, each tried
+    /// in order. A name bound in one is bound in all, on one node.
+    Or(Vec<Pattern>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -764,6 +872,9 @@ pub enum VariantPayload {
     /// `Circle c`: the binding's name, node and span.
     Binding(String, NodeId, Span),
     Record(Vec<FieldPattern>),
+    /// `Some(n)`: the variant's one field, by position. Elaboration writes
+    /// it as a record payload naming the field.
+    Positional(Vec<Pattern>),
 }
 
 /// One field of a record pattern: `radius` (binds `radius`) or `radius: p`.
@@ -778,7 +889,12 @@ pub struct FieldPattern {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum RecordInitializer {
-    Field { name: String, value: Expression },
+    Field {
+        name: String,
+        /// The field's name as written; empty where the checker built it.
+        name_span: Span,
+        value: Expression,
+    },
     Update(Expression),
 }
 
@@ -981,9 +1097,31 @@ pub fn walk_expression<'ast, V: Visitor<'ast> + ?Sized>(
         ExpressionKind::Match { scrutinee, arms } => {
             visitor.visit_expression(scrutinee);
             for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    visitor.visit_expression(guard);
+                }
                 visitor.visit_block(&arm.block);
             }
         }
+        ExpressionKind::Variant { payload, .. } => match payload {
+            VariantArguments::None => {}
+            VariantArguments::Positional(arguments) => {
+                for argument in arguments {
+                    visitor.visit_expression(argument);
+                }
+            }
+            VariantArguments::Record(fields) => {
+                for field in fields {
+                    match field {
+                        RecordInitializer::Field { value, .. }
+                        | RecordInitializer::Update(value) => {
+                            visitor.visit_expression(value);
+                        }
+                    }
+                }
+            }
+        },
+        ExpressionKind::Is { value, .. } => visitor.visit_expression(value),
         ExpressionKind::Lambda { body, .. } => visitor.visit_block(body),
     }
 }

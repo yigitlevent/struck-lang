@@ -113,6 +113,34 @@ fn accepts_scope_names_lists_missing_match_variants() {
 }
 
 #[test]
+fn accepts_scope_names_after_a_leading_dot_lists_missing_match_variants() {
+    let types = "type Shape = | Circle { r: i32 } | Square { s: i32 } | Dot;";
+    for typed in [".", ".Sq"] {
+        let source = format!(
+            "let area(move shape: Shape): i32 {{\n    return match (shape) {{\n        .Dot => {{ 0 }}\n        {typed}\n    }};\n}}\n"
+        );
+        let project = temp_project(types, &source);
+        let sai = sai(&project);
+        let offset = source.find(&format!("{typed}\n")).unwrap() + typed.len();
+        let result = scope_names(&sai, types, &source, offset);
+        let names = listed(&result);
+        assert!(
+            result["context"] == "match_arm",
+            "`{typed}` in a match {result:?}"
+        );
+        assert!(
+            names.contains(&("Circle".to_owned(), "variant".to_owned()))
+                && names.contains(&("Square".to_owned(), "variant".to_owned())),
+            "`{typed}` lists the missing variants by name {names:?}"
+        );
+        assert!(
+            !names.iter().any(|(name, _)| name == "Dot"),
+            "not the listed one {names:?}"
+        );
+    }
+}
+
+#[test]
 fn accepts_scope_names_after_a_type_name_lists_its_functions() {
     let source =
         "let main(): i32 {\n    let v: Vec<i32> = Vec.new();\n    Vec.\n    return 0;\n}\n";

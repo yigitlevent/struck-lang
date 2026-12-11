@@ -24,7 +24,7 @@ fn accepts_parallel_for_over_each_source() {
     ] {
         let codes = codes_of(
             TABLE,
-            &format!("@effects(alloc, block) let main() {{ {body} }}"),
+            &format!("let main() {{ {body} }}"),
         );
         assert!(codes.is_empty(), "{body}: {codes:?}");
     }
@@ -36,10 +36,7 @@ fn rejects_parallel_for_over_a_lazy_sequence_of_unknown_length() {
         "let mut v: Vec<i64> = Vec.new(); parallel for (let x in Vec.drain(mut v)) { let y = x; }",
         "let v: Vec<i64> = Vec.new(); parallel for (let x in v) { let y = x; }",
     ] {
-        let diagnostics = check_source(
-            "",
-            &format!("@effects(alloc, block) let main() {{ {body} }}"),
-        );
+        let diagnostics = check_source("", &format!("let main() {{ {body} }}"));
         let codes: Vec<&str> = diagnostics.iter().map(|d| d.code.as_str()).collect();
         assert_eq!(codes, ["T0081"], "{body}: {diagnostics:?}");
         assert!(
@@ -53,7 +50,7 @@ fn rejects_parallel_for_over_a_lazy_sequence_of_unknown_length() {
 fn rejects_return_in_parallel_for() {
     let diagnostics = check_source(
         "",
-        "@effects(alloc, block) let main(): usize {\
+        "let main(): usize {\
            let n: usize = 4;\
            parallel for (let i in 0..n) { if (i == 2) { return i; } }\
            return 0;\
@@ -67,8 +64,8 @@ fn rejects_return_in_parallel_for() {
 fn rejects_try_leaving_parallel_for() {
     let diagnostics = check_source(
         "",
-        "@effects(alloc, block) let parse(n: usize): Result<usize, bool> {\
-           parallel for (let i in 0..n) { let x = try Result.Ok { value: i; }; }\
+        "let parse(n: usize): Result<usize, bool> {\
+           parallel for (let i in 0..n) { let x = Result.Ok { value: i; } |> try; }\
            return Result.Ok { value: n; };\
          }",
     );
@@ -80,7 +77,7 @@ fn rejects_try_leaving_parallel_for() {
 fn accepts_return_and_try_inside_a_lambda_in_parallel_for() {
     let codes = codes_of(
         "",
-        "@effects(alloc, block) let main() {\
+        "let main() {\
            let n: usize = 4;\
            parallel for (let i in 0..n) { let f = (x: usize) => { return x + 1; }; let y = f(i); }\
          }",
@@ -105,7 +102,7 @@ fn rejects_parallel_for_reading_a_value_that_is_not_sync() {
         let diagnostics = check_source(
             "",
             &format!(
-                "@effects(alloc, block) let main() {{ let one: i64 = 1; {setup}\
+                "let main() {{ let one: i64 = 1; {setup}\
                    parallel for (let i in 0..4) {{ {read} }}\
                  }}"
             ),
@@ -132,7 +129,7 @@ fn rejects_parallel_for_reading_a_value_that_is_not_sync() {
 fn rejects_parallel_for_writing_elements_that_are_not_send() {
     let diagnostics = check_source(
         "",
-        "@effects(alloc, block) let fill(mut out: Vec<Rc<i64>>, n: usize) {\
+        "let fill(mut out: Vec<Rc<i64>>, n: usize) {\
            parallel for (let i in 0..n) { out[i] = Rc.new(1); }\
          }",
     );
@@ -151,7 +148,7 @@ fn rejects_parallel_for_writing_elements_that_are_not_send() {
 fn accepts_parallel_for_reading_an_arc_and_locking_a_mutex() {
     let diagnostics = check_source(
         "type Count = { v: i64; }",
-        "@effects(alloc, block) let main(): i64 {\
+        "let main(): i64 {\
            let shared = Arc.new(Count { v: 1; });\
            let total = Mutex.new(Count { v: 0; });\
            parallel for (let i in 0..4) { let mut g = total.lock(); g.v = g.v + shared.v; }\

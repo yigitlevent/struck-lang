@@ -71,19 +71,19 @@ fn accepts_try_with_the_functions_error_type() {
         "",
         "let parse(n: i32): Result<i32, str> { return Result.Ok { value: n; }; }\
          let twice(n: i32): Result<i32, str> {\
-            let a = try parse(n);\
-            let b: i32 = try parse(a);\
+            let a = parse(n) |> try;\
+            let b: i32 = parse(a) |> try;\
             return Result.Ok { value: a + b; };\
          }\
          let flag(n: i32): Result<bool, str> {\
-            return Result.Ok { value: (try parse(n)) > 0; };\
+            return Result.Ok { value: (parse(n) |> try) > 0; };\
          }\
          let widen(n: i32): Result<i32, bool> {\
-            let a = try Result.mapErr(parse(n), (e) => { return true; });\
+            let a = Result.mapErr(parse(n), (e) => { return true; }) |> try;\
             return Result.Ok { value: a; };\
          }\
          let next(o: Option<i32>): Option<bool> {\
-            let v = try o;\
+            let v = o |> try;\
             return Option.Some { value: v > 0; };\
          }",
     );
@@ -97,20 +97,20 @@ fn rejects_try_with_another_error_type_or_kind() {
     let parse = "let parse(n: i32): Result<i32, str> { return Result.Ok { value: n; }; }";
     for (code, expected) in [
         (
-            "let g(n: i32): Result<i32, bool> { let a = try parse(n); return Result.Ok { value: a; }; }",
+            "let g(n: i32): Result<i32, bool> { let a = parse(n) |> try; return Result.Ok { value: a; }; }",
             "T0057",
         ),
         (
-            "let g(n: i32): Option<i32> { let a = try parse(n); return Option.Some { value: a; }; }",
+            "let g(n: i32): Option<i32> { let a = parse(n) |> try; return Option.Some { value: a; }; }",
             "T0057",
         ),
         (
-            "let g(o: Option<i32>): Result<i32, str> { let a = try o; return Result.Ok { value: a; }; }",
+            "let g(o: Option<i32>): Result<i32, str> { let a = o |> try; return Result.Ok { value: a; }; }",
             "T0057",
         ),
-        ("let g(n: i32): i32 { return try parse(n); }", "T0057"),
+        ("let g(n: i32): i32 { return parse(n) |> try; }", "T0057"),
         (
-            "let g(n: i32): Result<i32, str> { let a = try n; return Result.Ok { value: a; }; }",
+            "let g(n: i32): Result<i32, str> { let a = n |> try; return Result.Ok { value: a; }; }",
             "T0056",
         ),
     ] {
@@ -159,21 +159,21 @@ fn rejects_misuse_of_the_prelude_option_api() {
 fn accepts_panic_as_a_value_of_any_type() {
     let diagnostics = check_source(
         "",
-        "@effects(panic) let get(o: Option<i32>): i32 {\
+        "let get(o: Option<i32>): i32 {\
             return match (o) { Option.Some s => { s.value } Option.None => { panic(\"none\") } };\
          }\
-         @effects(panic) let fail(message: str): never { return panic(message); }\
-         @effects(panic) let first(o: Option<bool>): bool {\
+         let fail(message: str): never { return panic(message); }\
+         let first(o: Option<bool>): bool {\
             return match (o) { Option.None => { fail(\"none\") } Option.Some s => { s.value } };\
          }\
-         @effects(panic) let stop(): i32 { panic(\"stop\"); }",
+         let stop(): i32 { panic(\"stop\"); }",
     );
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
 #[test]
 fn rejects_panic_with_a_non_string_message() {
-    let diagnostics = check_source("", "@effects(panic) let f(): i32 { return panic(1); }");
+    let diagnostics = check_source("", "let f(): i32 { return panic(1); }");
     assert!(
         diagnostics.iter().any(|d| d.code == "T0002"),
         "{diagnostics:?}"
@@ -185,7 +185,7 @@ fn rejects_panic_with_a_non_string_message() {
 fn accepts_unwrap_and_expect_typed_as_the_value() {
     let diagnostics = check_source(
         "",
-        "@effects(panic) let main(n: i32): i32 {\
+        "let main(n: i32): i32 {\
             let a: i32 = Option.unwrap(Option.Some { value: n; });\
             let b: i32 = Option.Some { value: n; } |> Option.expect(\"no value\");\
             let r: Result<i32, bool> = Result.Ok { value: n; };\

@@ -875,9 +875,9 @@ fn accepts_trait_declarations_with_methods_associated_types_and_parameters() {
 #[test]
 fn accepts_impl_trait_for_type_with_associated_types() {
     let output = parse_schema(
-        "impl Sequence for Counter = { type Item = i32; let next(mut this): Option<Self.Item>; }\
-         impl From<i32> for Meters = { let make(value: i32): Self; }\
-         impl Copy for Vec2 = {}",
+        "impl Counter = { when Sequence { type Item = i32; let next(mut this): Option<Self.Item>; } }\
+         impl Meters = { when From<i32> { let make(value: i32): Self; } }\
+         impl Vec2 = { when Copy; }",
     );
     assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
     let impls: Vec<&ImplDeclaration> = output
@@ -885,7 +885,7 @@ fn accepts_impl_trait_for_type_with_associated_types() {
         .declarations
         .iter()
         .filter_map(|declaration| match &declaration.kind {
-            DeclarationKind::Impl(implementation) => Some(implementation),
+            DeclarationKind::Impl(implementation) if implementation.section => Some(implementation),
             _ => None,
         })
         .collect();
@@ -900,7 +900,7 @@ fn accepts_impl_trait_for_type_with_associated_types() {
     assert_eq!(impls[1].trait_ref.as_ref().unwrap().arguments.len(), 1);
     assert!(impls[2].methods.is_empty());
 
-    let output = parse_code("impl Shape2d for Circle = { let area(this) { return 1.0; } }");
+    let output = parse_code("impl Circle = { when Shape2d { let area(this) { return 1.0; } } }");
     assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
 }
 
@@ -908,7 +908,7 @@ fn accepts_impl_trait_for_type_with_associated_types() {
 fn rejects_a_trait_declaration_or_associated_type_in_a_code_module() {
     for text in [
         "trait Shape2d = { let area(this): f32; }",
-        "impl Sequence for Counter = { type Item = i32; }",
+        "impl Counter = { when Sequence { type Item = i32; } }",
     ] {
         let output = parse(&SourceFile::new("test.sr", text).unwrap());
         let codes: Vec<_> = output.diagnostics.iter().map(|d| d.code.as_str()).collect();
@@ -1002,6 +1002,34 @@ fn rejects_a_one_element_tuple_type_and_a_refutable_let_pattern() {
 }
 
 // `table Player { … };` declares the row record `Player`,
+// `@sorted(column, …)` names the key columns, each with the span of its
+// name, beside `@handles` (02 §07.02.06).
+#[test]
+fn accepts_a_sorted_table_declaration() {
+    let text = "@handles @sorted(market, seller) table Offer { market: u32; seller: u32; }";
+    let output = parse_schema(text);
+    assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    let DeclarationKind::Type(offer) = &output.module.declarations[0].kind else {
+        panic!("expected a type declaration");
+    };
+    let options = offer.table.as_ref().expect("a table declaration");
+    assert!(options.handles, "@handles kept {options:?}");
+    let columns: Vec<(&str, &str)> = options
+        .sorted
+        .iter()
+        .map(|column| {
+            let span = column.span.start as usize..column.span.end as usize;
+            (column.name.as_str(), &text[span])
+        })
+        .collect();
+    assert_eq!(columns, [("market", "market"), ("seller", "seller")]);
+    let span = options.sorted_span.expect("the attribute's span");
+    assert_eq!(
+        &text[span.start as usize..span.end as usize],
+        "@sorted(market, seller)"
+    );
+}
+
 // with `@handles` before it and `@flatten` on a field (02 §07.01).
 #[test]
 fn accepts_a_table_declaration_with_handles_and_flatten() {
@@ -1015,7 +1043,13 @@ fn accepts_a_table_declaration_with_handles_and_flatten() {
         panic!("expected a type declaration");
     };
     assert_eq!(player.name, "Player");
-    assert_eq!(player.table, Some(TableOptions { handles: true }));
+    assert_eq!(
+        player.table,
+        Some(TableOptions {
+            handles: true,
+            ..TableOptions::default()
+        })
+    );
     let TypeDefinition::Record(fields) = &player.definition else {
         panic!("expected a record, got {:?}", player.definition);
     };
@@ -1034,9 +1068,134 @@ fn accepts_a_table_declaration_with_handles_and_flatten() {
     let DeclarationKind::Type(plain) = &output.module.declarations[2].kind else {
         panic!("expected a type declaration");
     };
-    assert_eq!(plain.table, Some(TableOptions { handles: false }));
+    assert_eq!(plain.table, Some(TableOptions::default()));
     let DeclarationKind::Type(vec2) = &output.module.declarations[0].kind else {
         panic!("expected a type declaration");
     };
     assert_eq!(vec2.table, None);
+}
+
+fn impls(output: &crate::parser::ParseOutput) -> Vec<&ImplDeclaration> {
+    output
+        .module
+        .declarations
+        .iter()
+        .filter_map(|declaration| match &declaration.kind {
+            DeclarationKind::Impl(implementation) => Some(implementation),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn accepts_when_sections_as_trait_impls_of_the_block_type() {
+    // 01 §05.04: each section is the type's impl of its trait.
+    let text = "impl Fraction = {\
+         let whole(n: i64): Fraction;\
+         when Ord;\
+         when Add<i64> { type Output = Option<Fraction>; }\
+         when Show { let show(this, mut out: String): unit; }\
+       }";
+    let output = parse_schema(text);
+    assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    let impls = impls(&output);
+    assert_eq!(impls.len(), 4, "the block and three sections {impls:?}");
+    assert!(
+        impls[0].trait_ref.is_none() && !impls[0].section,
+        "the block"
+    );
+    assert_eq!(impls[0].methods.len(), 1, "its own method only");
+    let traits: Vec<&str> = impls[1..]
+        .iter()
+        .map(|implementation| implementation.trait_ref.as_ref().unwrap().path[0].as_str())
+        .collect();
+    assert_eq!(traits, ["Ord", "Add", "Show"]);
+    for section in &impls[1..] {
+        assert!(section.section, "marked as a section {section:?}");
+        assert_eq!(section.target.path, ["Fraction"]);
+        assert_ne!(section.target.id, impls[0].target.id, "its own node");
+        assert_eq!(
+            section.target.span, impls[0].target.span,
+            "the written target"
+        );
+    }
+    assert_eq!(impls[2].trait_ref.as_ref().unwrap().arguments.len(), 1);
+    assert_eq!(impls[2].associated_types[0].name, "Output");
+    assert_eq!(impls[3].methods[0].name, "show");
+    let when = text.find("when Ord").unwrap() as u32;
+    assert_eq!(impls[1].span.start, when, "the section's own text");
+}
+
+#[test]
+fn accepts_a_when_section_with_bodies_in_a_generic_block() {
+    let output = parse_code("impl<T> Pair<T> = { when Show { let show(this, out) { } } }");
+    assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    let impls = impls(&output);
+    assert_eq!(impls.len(), 2, "{impls:?}");
+    assert_eq!(
+        impls[1].type_parameters[0].name, "T",
+        "the block's parameters"
+    );
+    assert_ne!(
+        impls[1].type_parameters[0].id,
+        impls[0].type_parameters[0].id
+    );
+    assert!(impls[1].methods[0].body.is_some(), "a body");
+}
+
+#[test]
+fn rejects_a_when_section_in_a_trait_impl() {
+    let output = parse_schema("impl Fraction = { when Show { when Ord; } }");
+    assert!(
+        output
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "P0001"),
+        "{:?}",
+        output.diagnostics
+    );
+}
+
+#[test]
+fn accepts_when_as_a_reserved_word() {
+    assert!(crate::lexer::is_reserved_word("when"));
+}
+
+#[test]
+fn accepts_a_nominal_type_over_a_plain_and_a_generic_base() {
+    let output = parse_files(
+        "type Length = nominal f32;\
+         type Stack<T> = nominal Vec<T>;",
+        "",
+    );
+    assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    let DeclarationKind::Type(length) = &output.module.declarations[0].kind else {
+        panic!("expected a type declaration");
+    };
+    let TypeDefinition::Nominal(base) = &length.definition else {
+        panic!("expected a nominal type {:?}", length.definition);
+    };
+    assert_eq!(base.path, ["f32"], "the base {base:?}");
+    let DeclarationKind::Type(stack) = &output.module.declarations[1].kind else {
+        panic!("expected a type declaration");
+    };
+    let TypeDefinition::Nominal(base) = &stack.definition else {
+        panic!("expected a nominal type {:?}", stack.definition);
+    };
+    assert_eq!(stack.type_parameters.len(), 1, "{stack:?}");
+    assert!(
+        base.path == ["Vec"] && base.arguments.len() == 1,
+        "the base {base:?}"
+    );
+}
+
+#[test]
+fn rejects_nominal_with_no_base_type() {
+    let output = parse_files("type Length = nominal;", "");
+    let codes: Vec<&str> = output
+        .diagnostics
+        .iter()
+        .map(|diagnostic| diagnostic.code.as_str())
+        .collect();
+    assert_eq!(codes, ["P0001"], "{:?}", output.diagnostics);
 }

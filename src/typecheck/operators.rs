@@ -92,6 +92,7 @@ impl<'a> TypeChecker<'a> {
             }
             "Not" if *ty == Type::Bool => Some((Vec::new(), output(ty))),
             "Ord" | "Number" if numeric => Some((Vec::new(), Vec::new())),
+            "Float" if matches!(ty, Type::Float { .. }) => Some((Vec::new(), Vec::new())),
             "WrappingArithmetic" | "SaturatingArithmetic" | "CheckedArithmetic"
                 if matches!(ty, Type::Integer { .. } | Type::Isize | Type::Usize) =>
             {
@@ -100,11 +101,17 @@ impl<'a> TypeChecker<'a> {
             "Eq" if self.builtin_eq(ty) => Some((Vec::new(), Vec::new())),
             "Clone"
                 if !takes_operator_traits(ty)
+                    && !matches!(ty, Type::Tuple(_))
                     && is_copy_type(ty, &self.declarations.copy_types) =>
             {
                 Some((Vec::new(), Vec::new()))
             }
-            _ => None,
+            // A record, a union or a tuple has these from its parts
+            // (01 §05.04.07).
+            name => match self.derived(ty, name) {
+                derived::Derived::Has => Some((Vec::new(), Vec::new())),
+                _ => None,
+            },
         }
     }
 
@@ -112,6 +119,8 @@ impl<'a> TypeChecker<'a> {
         match ty {
             Type::Unit | Type::Bool | Type::Char | Type::Str => true,
             Type::Reference { target, .. } => self.has_operator(target, "Eq"),
+            // Pointers compare addresses, whatever they point at (02 §06.06).
+            ty if super::raw_pointer(ty).is_some() => true,
             Type::Named(key, arguments) if key.module == [PRELUDE_MODULE] => arguments
                 .iter()
                 .all(|argument| self.has_operator(argument, "Eq")),
@@ -241,7 +250,7 @@ impl<'a> TypeChecker<'a> {
             });
         let message = match (argument, views.is_empty()) {
             _ if views.is_empty() && unmet.is_some() => format!(
-                "`{shown}` does not meet the bounds of `impl {trait_name} for {}`, so `{symbol}` is not defined for it",
+                "`{shown}` does not meet the bounds of the `when {trait_name}` section of `{}`, so `{symbol}` is not defined for it",
                 display_type(&unmet.expect("checked").target)
             ),
             (Some(argument), false) => format!(
@@ -249,9 +258,7 @@ impl<'a> TypeChecker<'a> {
                 display_type(&self.resolve_type(argument)),
                 display_type(&self.resolve_type(argument)),
             ),
-            _ => format!(
-                "`{shown}` has no `{trait_name}` impl, so `{symbol}` is not defined for it; add `impl {trait_name} for {shown}`"
-            ),
+            _ => self.missing_trait_message(operand, trait_name, symbol),
         };
         self.error("T0051", message, range);
     }
@@ -305,17 +312,54 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Why `symbol` is not defined for `ty`: the part that blocks a derived
+    /// trait (01 §05.04.07), or the impl to write.
+    pub(crate) fn missing_trait_message(
+        &self,
+        ty: &Type,
+        trait_name: &str,
+        symbol: &str,
+    ) -> String {
+        let mut base = self.resolve_type(ty);
+        while let Type::Reference { target, .. } = base {
+            base = self.resolve_type(&target);
+        }
+        let shown = display_type(&base);
+        match self.derived_blocker(&base, trait_name) {
+            Some(blocker) => format!(
+                "`{shown}` has no `{trait_name}`, so `{symbol}` is not defined for it: {blocker}"
+            ),
+            None => format!(
+                "`{shown}` has no `{trait_name}` impl, so `{symbol}` is not defined for it; add `when {trait_name}` to `{shown}`'s block"
+            ),
+        }
+    }
+
     /// `a == b`: the operands' common type must have `Eq`.
     pub(crate) fn require_eq(&mut self, ty: &Type, range: SourceRange) {
         let ty = self.resolve_type(ty);
         if matches!(ty, Type::Variable(_) | Type::Error)
-            || (!takes_operator_traits(&ty) && !matches!(ty, Type::Reference { .. }))
+            || (!takes_operator_traits(&ty)
+                && !matches!(ty, Type::Reference { .. } | Type::Tuple(_)))
         {
             return;
         }
-        if !self.has_operator(&ty, "Eq") {
+        if !self.has_operator(&ty, "Eq") && !self.is_payload_free_union(&ty) {
             self.report_missing_operator(&ty, "Eq", "==", None, &[], range);
         }
+    }
+
+    /// Whether `ty` is a union none of whose variants holds a value, which
+    /// compares with `==` without an `Eq` impl (01 §05.03 "Cheap
+    /// variants").
+    fn is_payload_free_union(&mut self, ty: &Type) -> bool {
+        let Some(union) = self.union_of(ty) else {
+            return false;
+        };
+        (0..union.variants.len()).all(|index| {
+            union.variants[index].fields.is_none()
+                && self.variant_field_types(&union, index).is_empty()
+        })
     }
 
     /// `g[i]` on a type that takes operator traits, through references:

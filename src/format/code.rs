@@ -200,6 +200,11 @@ impl Builder<'_> {
     pub(super) fn expression(&mut self, expression: &Expression, out: &mut Vec<Doc>) {
         match &expression.kind {
             ExpressionKind::Record { fields, .. } => self.record(expression, fields, out),
+            ExpressionKind::Lambda { body, .. } if body.expression_body().is_some() => {
+                if let Some(value) = body.expression_body() {
+                    self.child(value, out);
+                }
+            }
             ExpressionKind::Lambda { body, .. } => {
                 let returns = matches!(
                     single(body),
@@ -211,6 +216,9 @@ impl Builder<'_> {
                 } else {
                     self.block(body, out);
                 }
+            }
+            ExpressionKind::Match { .. } if self.is_match_stage(expression) => {
+                self.pipeline(expression, out)
             }
             ExpressionKind::Match { scrutinee, arms } => {
                 self.match_expression(expression, scrutinee, arms, out)
@@ -252,7 +260,23 @@ impl Builder<'_> {
                     self.child(element, out);
                 }
             }
-            ExpressionKind::Literal(_) | ExpressionKind::Name(_) | ExpressionKind::Placeholder => {}
+            ExpressionKind::Variant {
+                payload: VariantArguments::Record(fields),
+                ..
+            } => self.record(expression, fields, out),
+            ExpressionKind::Variant {
+                payload: VariantArguments::Positional(arguments),
+                ..
+            } => {
+                for argument in arguments {
+                    self.child(argument, out);
+                }
+            }
+            ExpressionKind::Is { value, .. } => self.child(value, out),
+            ExpressionKind::Literal(_)
+            | ExpressionKind::Name(_)
+            | ExpressionKind::Placeholder
+            | ExpressionKind::Variant { .. } => {}
         }
         let (_, end) = self.range(expression.span);
         self.to(end, out);
@@ -325,6 +349,19 @@ impl Builder<'_> {
         out: &mut Vec<Doc>,
     ) {
         self.child(scrutinee, out);
+        self.match_body(expression, arms, out);
+    }
+
+    /// Whether `expression` is a `match` stage, `x |> match ($) { … }`,
+    /// whose range starts at the piped value (06 §15.08 "Pipelines").
+    fn is_match_stage(&self, expression: &Expression) -> bool {
+        matches!(expression.kind, ExpressionKind::Match { .. })
+            && !self.is_keyword(self.first(expression.span.start), Keyword::Match)
+    }
+
+    /// A `match` from the tokens after its subject: `match (…) {`, the
+    /// arms, `}`.
+    fn match_body(&mut self, expression: &Expression, arms: &[MatchArm], out: &mut Vec<Doc>) {
         let (_, end) = self.range(expression.span);
         let Some(open) = self.find(Symbol::LeftBrace, end) else {
             return;
@@ -341,7 +378,22 @@ impl Builder<'_> {
                 let (lead, _) = builder.lead(builder.cursor);
                 builder.last = super::build::Last::Start;
                 let mut pattern = Vec::new();
-                let (_, pattern_end) = builder.range(arm.pattern.span);
+                // A guard aligns with the patterns (06 §15.05 "Guards").
+                let pattern_end = match &arm.guard {
+                    Some(guard) => builder.first(guard.span.end) + 1,
+                    None => builder.range(arm.pattern.span).1,
+                };
+                // A long or-pattern breaks before each `|` (06 §15.15).
+                if let PatternKind::Or(alternatives) = &arm.pattern.kind {
+                    let mut group = Vec::new();
+                    for alternative in &alternatives[1..] {
+                        let bar = builder.first(alternative.span.start) - 1;
+                        builder.to(bar, &mut group);
+                        builder.line(Doc::Line, &mut group);
+                    }
+                    builder.to(builder.range(arm.pattern.span).1, &mut group);
+                    pattern.push(Doc::group(group, Fit::Width));
+                }
                 builder.to(pattern_end, &mut pattern);
                 let rendered = render(&pattern, 0);
                 let width = (!rendered.contains('\n')).then(|| rendered.chars().count());
@@ -445,43 +497,77 @@ impl Builder<'_> {
     fn pipeline(&mut self, expression: &Expression, out: &mut Vec<Doc>) {
         let mut stages = Vec::new();
         let mut current = expression;
-        while let ExpressionKind::Binary {
-            operator: BinaryOperator::Pipeline,
-            left,
-            right,
-        } = &current.kind
-        {
-            stages.push(right.as_ref());
-            current = left;
-            let nested = matches!(
-                current.kind,
+        loop {
+            match &current.kind {
                 ExpressionKind::Binary {
                     operator: BinaryOperator::Pipeline,
-                    ..
+                    left,
+                    right,
+                } => {
+                    stages.push(Stage::Call(right.as_ref()));
+                    current = left;
                 }
-            );
+                ExpressionKind::Match { scrutinee, arms } if self.is_match_stage(current) => {
+                    stages.push(Stage::Match(current, scrutinee, arms));
+                    current = scrutinee;
+                }
+                _ => break,
+            }
+            let nested = self.is_match_stage(current)
+                || matches!(
+                    current.kind,
+                    ExpressionKind::Binary {
+                        operator: BinaryOperator::Pipeline,
+                        ..
+                    }
+                );
             if nested && self.is(self.first(current.span.start), Symbol::LeftParen) {
                 break;
             }
         }
-        stages.push(current);
+        stages.push(Stage::Call(current));
         stages.reverse();
         let lead = self.leads(expression);
         let mut group = Vec::new();
         if !lead {
-            self.child(stages[0], &mut group);
+            self.stage(&stages[0], &mut group);
         }
         let inner = self.indented(|builder, docs| {
             if lead {
                 builder.line(Doc::Line, docs);
-                builder.child(stages[0], docs);
+                builder.stage(&stages[0], docs);
             }
             for stage in &stages[1..] {
                 builder.line(Doc::Line, docs);
-                builder.child(stage, docs);
+                builder.stage(stage, docs);
             }
         });
         group.push(inner);
         out.push(Doc::group(group, Fit::Width));
     }
+
+    /// The tokens before `stage`, then the stage; a `match` stage from its
+    /// `|>`, as its subject is the stages before it.
+    fn stage(&mut self, stage: &Stage, out: &mut Vec<Doc>) {
+        match stage {
+            Stage::Call(expression) => self.child(expression, out),
+            Stage::Match(expression, subject, arms) => {
+                let (_, end) = self.range(expression.span);
+                let (_, start) = self.range(subject.span);
+                let keyword = (start..end)
+                    .find(|&at| self.is_keyword(at, Keyword::Match))
+                    .unwrap_or(start);
+                self.to(keyword, out);
+                self.match_body(expression, arms, out);
+                self.to(end, out);
+            }
+        }
+    }
+}
+
+/// One stage of a pipeline the formatter lays out.
+enum Stage<'a> {
+    Call(&'a Expression),
+    /// The `match`, its subject (the stages before it) and its arms.
+    Match(&'a Expression, &'a Expression, &'a [MatchArm]),
 }

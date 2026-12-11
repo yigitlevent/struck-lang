@@ -105,6 +105,7 @@ impl Walk<'_> {
                     TypeDefinition::Record(fields) | TypeDefinition::Schema(fields) => {
                         self.fields(fields)
                     }
+                    TypeDefinition::Nominal(base) => self.ty(base),
                     TypeDefinition::Union(variants) => {
                         for variant in variants {
                             if let Some(fields) = &variant.fields {
@@ -370,7 +371,10 @@ impl Walk<'_> {
                         self.ty(ty);
                     }
                 }
-                self.block(body);
+                match body.expression_body() {
+                    Some(value) => self.expression(value),
+                    None => self.block(body),
+                }
             }
             ExpressionKind::If {
                 condition,
@@ -384,6 +388,9 @@ impl Walk<'_> {
             ExpressionKind::Match { scrutinee, arms } => {
                 self.expression(scrutinee);
                 for arm in arms {
+                    if let Some(guard) = &arm.guard {
+                        self.expression(guard);
+                    }
                     self.block(&arm.block);
                     self.skip_semicolon_after(arm.block.span.end);
                 }
@@ -394,6 +401,23 @@ impl Walk<'_> {
                     self.ty(argument);
                 }
             }
+            ExpressionKind::Variant { payload, .. } => match payload {
+                VariantArguments::None => {}
+                VariantArguments::Positional(arguments) => {
+                    for argument in arguments {
+                        self.expression(argument);
+                    }
+                }
+                VariantArguments::Record(fields) => {
+                    for field in fields {
+                        match field {
+                            RecordInitializer::Field { value, .. }
+                            | RecordInitializer::Update(value) => self.expression(value),
+                        }
+                    }
+                }
+            },
+            ExpressionKind::Is { value, .. } => self.expression(value),
         }
     }
 }

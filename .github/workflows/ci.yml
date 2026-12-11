@@ -1,7 +1,10 @@
 name: CI
 
 on:
+  # Branches only: publishing a release pushes its tag, and the commit it
+  # tags has already passed.
   push:
+    branches: ["**"]
   pull_request:
 
 permissions:
@@ -21,16 +24,20 @@ jobs:
           - host: ubuntu-latest
             target: x86_64-unknown-linux-gnu
     steps:
-      - uses: actions/checkout@v4
-      - name: Install stable Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
-          targets: ${{ matrix.target }}
+      - uses: actions/checkout@v7
+      # rust-toolchain.toml names the version and its components.
+      - name: Install the pinned Rust
+        run: rustup toolchain install
       # The native backend builds with clang: without it the native,
-      # differential and C-checked ABI tests would skip.
+      # differential and C-checked ABI tests would skip. The vectorizer
+      # tests pin what LLVM 23 vectorizes, so this installs that version
+      # rather than the runner's older clang.
       - name: Install clang
-        run: sudo apt-get update && sudo apt-get install -y clang && clang --version
+        run: |
+          wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
+          sudo bash /tmp/llvm.sh 23
+          echo "/usr/lib/llvm-23/bin" >> "$GITHUB_PATH"
+          /usr/lib/llvm-23/bin/clang --version
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run Clippy
@@ -48,7 +55,7 @@ jobs:
           ./target/debug/struck --version | grep -q '^struck '
           project="$RUNNER_TEMP/smoke"
           mkdir -p "$project/src"
-          echo 'let main(): i32 { return 0; };' > "$project/src/main.sr"
+          echo 'let main(): i32 { return 0; }' > "$project/src/main.sr"
           cd "$project"
           printf '%s\n' \
             '{"jsonrpc":"2.0","id":1,"method":"sai.initialize","params":{"supported_schema_versions":["1.0.0"]}}' \
@@ -57,12 +64,32 @@ jobs:
           grep -q '"id":1,"result"' responses.jsonl
           grep -q '"id":2,"result":{"diagnostics":\[\]' responses.jsonl
 
+  extension:
+    name: VS Code extension
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: editors/vscode
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Install dependencies
+        run: npm ci
+      - name: Type check
+        run: npm run typecheck
+      - name: Build
+        run: npm run build
+
   msrv:
     name: Minimum supported Rust version (1.85)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Rust 1.85
         uses: dtolnay/rust-toolchain@1.85.0
+      # `+1.85.0` overrides rust-toolchain.toml, which would otherwise
+      # build this job with the pinned version.
       - name: Check the build
-        run: cargo check --all-targets --locked
+        run: cargo +1.85.0 check --all-targets --locked

@@ -154,8 +154,23 @@ pub(crate) fn scope_names(
         path: &path,
         text: &text,
     };
+    // A `.` with no receiver before it, between a `match`'s arms, starts a
+    // variant pattern (06 §15.05).
+    let leading = dot.filter(|&dot| text[..dot].trim_end().ends_with(['{', '}', ',']));
     let (context, mut names) = match dot {
-        Some(dot) => (ScopeContext::Member, names.members(dot)),
+        Some(dot) => match leading.and_then(|_| names.missing_variants(dot)) {
+            Some(variants) => (
+                ScopeContext::MatchArm,
+                variants
+                    .into_iter()
+                    .map(|mut name| {
+                        name.name = name.name.rsplit('.').next().unwrap_or_default().to_owned();
+                        name
+                    })
+                    .collect(),
+            ),
+            None => (ScopeContext::Member, names.members(dot)),
+        },
         None => match names.missing_variants(from) {
             Some(variants) => (ScopeContext::MatchArm, variants),
             None => (ScopeContext::Scope, names.in_scope(from)),

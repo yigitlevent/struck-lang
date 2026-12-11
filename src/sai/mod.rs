@@ -17,11 +17,19 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 pub use at::{LocalBinding, SymbolAt, SymbolAtKind, SymbolAtParams, SymbolAtResult};
+pub use hints::{Hint, HintKind, HintsListParams, HintsListResult};
+pub use implementations::{
+    Implementation, SymbolImplementationsParams, SymbolImplementationsResult,
+};
 pub use outline::{OutlineSymbol, SymbolOutlineParams, SymbolOutlineResult};
 pub use references::{SymbolReference, SymbolReferencesParams, SymbolReferencesResult};
 pub(crate) use rename::invalid_name;
 pub use scope::{ScopeContext, ScopeName, ScopeNamesParams, ScopeNamesResult};
+pub use search::{FoundSymbol, SymbolSearchParams, SymbolSearchResult};
 pub use signature::{CallSignature, SignatureHelpParams, SignatureHelpResult, SignatureParameter};
+pub use tokens::{
+    ClassifiedToken, NameKind, NameModifier, TokensClassifyParams, TokensClassifyResult,
+};
 
 pub const METHODS: &[&str] = &[
     "sai.initialize",
@@ -39,6 +47,10 @@ pub const METHODS: &[&str] = &[
     "scope.names",
     "symbol.outline",
     "signature.help",
+    "symbol.search",
+    "symbol.implementations",
+    "tokens.classify",
+    "hints.list",
 ];
 
 const DEFAULT_MAX_BYTES: u32 = 262_144;
@@ -327,12 +339,20 @@ pub struct SymbolInspectResult {
     pub signature: Option<Signature>,
     pub ownership: crate::semantic::OwnershipInfo,
     pub effects: crate::semantic::EffectInfo,
+    /// Whether an `@effects` states the known effects, or the compiler
+    /// computed them from a body (1.21.0; 03 §09.03.01).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effects_declared: Option<bool>,
     pub constraints: Vec<String>,
     pub declaration: Option<crate::source::SourceRange>,
     /// The trait whose default body an impl inherits for this method
     /// (1.9.0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inherited_from: Option<SymbolRef>,
+    /// The trait a `when` section's method signature comes from, when the
+    /// `.srd` doesn't write it (1.22.0; 01 §05.04.06).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_from: Option<SymbolRef>,
     /// The lambdas in the symbol's declaration and their captures.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub closures: Vec<crate::semantic::ClosureInfo>,
@@ -387,6 +407,13 @@ pub struct TypeInspectResult {
     /// primitive and a trait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_safety: Option<crate::semantic::ThreadSafetyInfo>,
+    /// A record's or union's derived traits, and the part that blocks a
+    /// missing one (1.24.0; 01 §05.04.07).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub derived_traits: Vec<crate::semantic::DerivedTraitInfo>,
+    /// A nominal type's base type (1.28.0; 01 §05.07).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<crate::semantic::TypeExpr>,
     pub meta: ResultMeta,
 }
 
@@ -407,6 +434,9 @@ pub struct LayoutInspectResult {
     /// A `Table<T>`'s columns (1.6.0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub table: Option<crate::layout::TableFacts>,
+    /// The C text of a `Table<T>`'s columns records (1.23.0; 04 §12.06).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c_declaration: Option<String>,
     pub meta: ResultMeta,
 }
 
@@ -558,6 +588,14 @@ pub enum SaiRequest {
     SymbolOutline(SymbolOutlineParams),
     #[serde(rename = "signature.help")]
     SignatureHelp(SignatureHelpParams),
+    #[serde(rename = "symbol.search")]
+    SymbolSearch(SymbolSearchParams),
+    #[serde(rename = "symbol.implementations")]
+    SymbolImplementations(SymbolImplementationsParams),
+    #[serde(rename = "tokens.classify")]
+    TokensClassify(TokensClassifyParams),
+    #[serde(rename = "hints.list")]
+    HintsList(HintsListParams),
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -593,6 +631,14 @@ pub enum SaiResponse {
     SymbolOutline(SymbolOutlineResult),
     #[serde(rename = "signature.help")]
     SignatureHelp(SignatureHelpResult),
+    #[serde(rename = "symbol.search")]
+    SymbolSearch(SymbolSearchResult),
+    #[serde(rename = "symbol.implementations")]
+    SymbolImplementations(SymbolImplementationsResult),
+    #[serde(rename = "tokens.classify")]
+    TokensClassify(TokensClassifyResult),
+    #[serde(rename = "hints.list")]
+    HintsList(HintsListResult),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -671,13 +717,17 @@ mod format;
 mod fuzz_tests;
 mod handlers;
 mod helpers;
+mod hints;
+mod implementations;
 mod outline;
 mod references;
 mod rename;
 mod sai_methods;
 mod scope;
+mod search;
 mod signature;
 #[cfg(test)]
 mod test_helpers;
 #[cfg(test)]
 mod tests;
+mod tokens;

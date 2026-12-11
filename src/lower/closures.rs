@@ -170,6 +170,8 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             piped: None,
             plans: HashMap::new(),
             chains: Vec::new(),
+            bind_log: None,
+            derived: None,
             captured: std::collections::HashMap::new(),
         };
         let env = this.local(

@@ -1,4 +1,4 @@
-//! Prefix `try` and the unused-`Result` rule (03 §09.05). `try e` is the
+//! `|> try` and the unused-`Result` rule (03 §09.05). `e |> try` is the
 //! `Ok`/`Some` value of `e`, or an early return
 //! of its `Err`/`None`; the enclosing function must return the same kind,
 //! with exactly the same error type. There is no implicit conversion.
@@ -18,7 +18,7 @@ enum Fallible {
 }
 
 impl<'a> TypeChecker<'a> {
-    /// The type of `try operand`: the `Ok`/`Some` value.
+    /// The type of `operand |> try`: the `Ok`/`Some` value.
     pub(crate) fn infer_try(
         &mut self,
         module_index: usize,
@@ -29,7 +29,18 @@ impl<'a> TypeChecker<'a> {
         // A `Copy` `Option` or `Result` read through its reference.
         let operand_type = self.read_operand(module_index, operand, operand_type);
         let module = &self.project.modules[module_index];
-        let range = module.source.range(expression.span);
+        // `operand |> try` is reported at its `try` (03 §09.05 "Propagation
+        // with `try`"); written in parentheses, at the whole stage.
+        let span = match module.source.slice(expression.span) {
+            Some(text) if text.ends_with("try") && expression.span.start == operand.span.start => {
+                Span {
+                    start: expression.span.end - 3,
+                    end: expression.span.end,
+                }
+            }
+            _ => expression.span,
+        };
+        let range = module.source.range(span);
         let returned = self
             .state
             .return_state

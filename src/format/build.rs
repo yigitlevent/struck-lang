@@ -487,8 +487,18 @@ impl<'a> Builder<'a> {
         let previous_symbol = self.symbol(previous);
         if matches!(
             next_symbol,
-            Some(RightParen | RightBracket | Comma | Semicolon | Dot | DotDot)
+            Some(RightParen | RightBracket | Comma | Semicolon | DotDot)
         ) {
+            return false;
+        }
+        // A `.` after a value reads a member; any other begins a variant
+        // or a field shorthand, `.None` or `.mass` (01 §05.03 "Cheap
+        // variants"), and is spaced as a word.
+        if next_symbol == Some(Dot)
+            && (self.word(previous)
+                || matches!(previous_symbol, Some(RightParen | RightBracket))
+                || self.generic(previous, Greater))
+        {
             return false;
         }
         if matches!(

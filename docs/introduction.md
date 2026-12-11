@@ -17,7 +17,7 @@ let best(entries: Slice<Entry>): i32 {
 
 | If you want to | Read |
 | --- | --- |
-| Learn the language step by step | [Learning Struck](./book/intro.md) |
+| Learn the language step by step | [Learning Struck](./learn/intro.md) |
 | Look up how a feature works | [The design documents](./design/00-intro.md) |
 | Read the compiler and the standard library | [The repository on GitHub](https://github.com/yigitlevent/struck-lang) |
 

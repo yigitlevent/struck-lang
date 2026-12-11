@@ -360,7 +360,7 @@ fn rejects_using_a_value_moved_in_an_assignment_index() {
     let diagnostics = check_source(
         "",
         "let take(move v: Vec<usize>): usize { return 0; } \
-         @effects(alloc) let main(): usize { let mut v: Vec<usize> = Vec.new(); \
+         let main(): usize { let mut v: Vec<usize> = Vec.new(); \
          Vec.push(mut v, 1); let w: Vec<usize> = Vec.new(); \
          v[take(move w)] = 2; return take(move w); }",
     );
@@ -382,7 +382,7 @@ fn rejects_using_a_value_moved_in_a_nested_index() {
             types,
             &format!(
                 "let take(move v: Vec<usize>): usize {{ return 0; }} \
-                 @effects(alloc) let main(): usize {{ let mut v: Vec<P> = Vec.new(); \
+                 let main(): usize {{ let mut v: Vec<P> = Vec.new(); \
                  Vec.push(mut v, P {{ x: 1; }}); let w: Vec<usize> = Vec.new(); \
                  {text} return take(move w); }}"
             ),
@@ -493,7 +493,7 @@ fn accepts_a_result_of_copy_payloads_used_twice() {
 fn rejects_use_after_move_of_an_option_of_string() {
     let diagnostics = check_source(
         "",
-        "@effects(alloc) let main(): usize {\
+        "let main(): usize {\
            let o: Option<String> = Option.Some { value: String.from(\"a\") };\
            let p = o;\
            let q = o;\

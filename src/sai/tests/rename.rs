@@ -165,12 +165,12 @@ fn accepts_inspecting_how_each_method_call_resolves() {
         "type Counter = { count: i32; }\
          impl Counter = { let get(this): i32; }\
          @dyn trait Echo = { let echo(this): i32; }\
-         impl Echo for Counter = { let echo(this): i32; }\
+         impl Counter = { when Echo; }\
          type Pair<T> = { a: T; b: T; }\
-         impl<T: Echo> Echo for Pair<T> = { let echo(this): i32; }",
+         impl<T: Echo> Pair<T> = { when Echo; }",
         "impl Counter = { let get(this) { return this.count; } }\
-         impl Echo for Counter = { let echo(this) { return this.count; } }\
-         impl<T: Echo> Echo for Pair<T> = { let echo(this) { return this.a.echo(); } }\
+         impl Counter = { when Echo { let echo(this) { return this.count; } } }\
+         impl<T: Echo> Pair<T> = { when Echo { let echo(this) { return this.a.echo(); } } }\
          let total<T: Echo>(c: Counter, t: T, d: dyn Echo, p: Pair<Counter>): i32 {\
             return c.get() + c.echo() + t.echo() + d.echo() + p.echo();\
          }",
@@ -281,4 +281,23 @@ fn rejects_renaming_a_method_named_as_a_value() {
     let error = rename_error(&sai, "main", "Square.area", "method", "size");
     assert_eq!(error.sai_code, "rename.unsupported", "{error:?}");
     assert_eq!(read(&project, "src/main.sr"), source);
+}
+
+// A `.sr` body that leaves out its types takes them from the `.srd`
+// signature: a rename of the type edits the signature's text, which the
+// body copies (06 §15.06 "Signatures in `.srd`, bodies in `.sr`").
+#[test]
+fn accepts_renaming_a_type_named_in_a_signature_the_body_copies() {
+    let project = TempProject::with_files(
+        "sai",
+        "type Square = { side: f64; }\nimpl Square = { let double(): Square; }\n",
+        "impl Square = {\n  let double() { return Square { side: 2.0 }; }\n}\n",
+    );
+    let sai = sai(&project);
+    rename(&sai, "main", "Square", "type", "Block").unwrap();
+    let types = read(&project, "types/main.srd");
+    assert!(
+        !types.contains("Square") && types.matches("Block").count() == 3,
+        "{types}"
+    );
 }

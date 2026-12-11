@@ -317,3 +317,53 @@ fn accepts_a_broken_conditional_with_question_and_colon_level() {
         "let h(name: str): Option<i32> {\n  return\n    name == \"maximum value\"\n    ? Option.Some { value: 1000000000 }\n    : name == \"minimum value\"\n    ? Option.Some { value: 0 }\n    : Option.None;\n}\n",
     );
 }
+
+#[test]
+fn accepts_removing_effects_from_a_function_with_a_body() {
+    // 06 §15.15 rule 3: a body's effects are computed (03 §09.03.01).
+    expect_formatted(
+        "@effects(io)\nlet main(): unit { print(\"x\"); }\n",
+        "let main(): unit {\n  print(\"x\");\n}\n",
+    );
+}
+
+#[test]
+fn accepts_removing_effects_and_keeping_the_comment_beside_it() {
+    expect_formatted(
+        "@effects(io) // says hello\nexport let main(): unit { print(\"x\"); }\n",
+        "// says hello\nexport let main(): unit {\n  print(\"x\");\n}\n",
+    );
+}
+
+#[test]
+fn accepts_keeping_effects_where_there_is_no_body() {
+    // A trait's method, an `extern` item, and any `.srd` signature.
+    for (path, text) in [
+        (
+            "src/main.sr",
+            "extern \"C\" {\n  @effects(io)\n  import let emit(x: i32): i32;\n}\n",
+        ),
+        (
+            "types/main.srd",
+            "trait Sink = {\n  @effects(io)\n  let write(this, text: str): unit;\n}\n",
+        ),
+        (
+            "types/main.srd",
+            "impl Counter = {\n  @effects(io)\n  let report(this): i32;\n}\n",
+        ),
+    ] {
+        let got = formatted(path, text);
+        assert!(got.as_deref() == Ok(text), "kept in {path}: {got:#?}");
+    }
+}
+
+#[test]
+fn accepts_keeping_effects_on_a_trait_default() {
+    let text =
+        "trait Sink = {\n  @effects(io)\n  let write(this): unit {\n    print(\"x\");\n  }\n}\n";
+    let got = formatted("types/main.srd", text);
+    assert!(
+        got.as_deref() == Ok(text),
+        "a trait's default keeps it: {got:#?}"
+    );
+}

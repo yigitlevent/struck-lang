@@ -799,6 +799,9 @@ pub enum CastKind {
     FloatToFloat,
     /// `&[T; N]` to `&[T]`.
     ArrayToSlice,
+    /// The same address as another pointer to a sized type, or a buffer:
+    /// a raw pointer's `cast` and `offset` (02 §06.06).
+    Address,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -835,10 +838,11 @@ pub(crate) const CMP_OPS: [(CmpOp, &str); 6] = [
     (CmpOp::Ge, "ge"),
 ];
 
-pub(crate) const CASTS: [(CastKind, &str); 5] = [
+pub(crate) const CASTS: [(CastKind, &str); 6] = [
     (CastKind::IntToInt, "int_to_int"),
     (CastKind::IntToFloat, "int_to_float"),
     (CastKind::FloatToInt, "float_to_int"),
     (CastKind::FloatToFloat, "float_to_float"),
     (CastKind::ArrayToSlice, "array_to_slice"),
+    (CastKind::Address, "address"),
 ];

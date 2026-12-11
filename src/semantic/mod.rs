@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 
 pub const SCHEMA_VERSION: &str = "1.11.0";
 pub const SUPPORTED_SCHEMA_VERSIONS: &[&str] = &[
+    "1.29.0", "1.28.0", "1.27.0", "1.26.0", "1.25.0", "1.24.0", "1.23.0", "1.22.0", "1.21.0",
     "1.20.0", "1.19.0", "1.18.0", "1.17.0", "1.16.0", "1.15.0", "1.14.0", "1.13.0", "1.12.0",
     "1.11.0", "1.10.0", "1.9.0", "1.8.0", "1.7.0", "1.6.0", "1.5.0", "1.4.0", "1.3.0", "1.2.0",
     "1.1.0", "1.0.0",
@@ -98,12 +99,20 @@ pub struct SymbolInfo {
     pub signature: Option<Signature>,
     pub ownership: OwnershipInfo,
     pub effects: EffectInfo,
+    /// The effects were computed from a body, not stated by an `@effects`;
+    /// `symbol.inspect` gives it as `effects_declared` (1.21.0).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub effects_computed: bool,
     pub constraints: Vec<String>,
     pub declaration: Option<SourceRange>,
     /// The trait whose default body an impl inherits for this method
     /// (1.9.0, left out otherwise).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inherited_from: Option<SymbolRef>,
+    /// The trait a `when` section's method signature comes from, when the
+    /// `.srd` doesn't write it (1.22.0, left out otherwise).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_from: Option<SymbolRef>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -302,6 +311,29 @@ pub struct TypeInfo {
     /// absent for a primitive and a trait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_safety: Option<ThreadSafetyInfo>,
+    /// A record's or union's derived traits, those no impl writes, in the
+    /// order `Clone`, `Eq`, `Ord`, `Show` (SAI 1.24.0, 01 §05.04.07);
+    /// absent when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub derived_traits: Vec<DerivedTraitInfo>,
+    /// A nominal type's base type (schema 1.28.0, 01 §05.07); absent for
+    /// every other type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<TypeExpr>,
+}
+
+/// One trait a type has, or lacks, from its parts (01 §05.04.07).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DerivedTraitInfo {
+    pub r#trait: String,
+    /// Whether every part has it: for a generic type, where its arguments
+    /// do.
+    pub derived: bool,
+    /// The part that lacks it, when the type lacks it: "its field `owner`
+    /// (`String`) has none".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_by: Option<String>,
 }
 
 /// Whether values may move to (`send`) or be shared between (`sync`)
@@ -337,6 +369,10 @@ pub struct TableInfo {
     /// variant; absent for a table of a record (schema 1.11.0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage: Option<String>,
+    /// `@sorted`: the key columns, in the order it names them; absent
+    /// for a table that is not sorted (schema 1.25.0, 02 §07.02.06).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sorted: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -355,6 +391,8 @@ pub enum TypeDefinitionKind {
     Schema,
     /// A `trait` (schema 1.4.0).
     Trait,
+    /// `type X = nominal T;` (schema 1.28.0, 01 §05.07).
+    Nominal,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -426,6 +464,8 @@ pub struct Checked<'a> {
     pub types: &'a TypeCheckOutput,
     /// Each function's effects, where they are known.
     pub effects: &'a BTreeMap<SymbolKey, crate::effect::EffectSet>,
+    /// The functions whose set was computed from a body (03 §09.03.01).
+    pub computed_effects: &'a std::collections::BTreeSet<SymbolKey>,
     /// The parameters each returned view views, by index.
     pub result_sources: &'a BTreeMap<SymbolKey, Vec<usize>>,
     pub safety_facts: &'a [SafetyFact],
@@ -476,6 +516,8 @@ pub fn build_semantic_model(resolved: &ResolvedProject, analysis: Checked<'_>) -
             traits: Vec::new(),
             table: None,
             thread_safety: None,
+            derived_traits: Vec::new(),
+            base: None,
         })
         .collect::<Vec<_>>();
     types.extend(
@@ -504,7 +546,7 @@ pub fn build_semantic_model(resolved: &ResolvedProject, analysis: Checked<'_>) -
     for info in &mut types {
         if matches!(
             info.kind,
-            TypeDefinitionKind::Record | TypeDefinitionKind::Union
+            TypeDefinitionKind::Record | TypeDefinitionKind::Union | TypeDefinitionKind::Nominal
         ) {
             let key = SymbolKey {
                 module: info.r#type.module.split(':').map(str::to_owned).collect(),
@@ -512,6 +554,17 @@ pub fn build_semantic_model(resolved: &ResolvedProject, analysis: Checked<'_>) -
                 kind: SymbolKind::Type,
             };
             info.thread_safety = checked.thread_safety.get(&key).map(ThreadSafetyInfo::from);
+            info.derived_traits = checked
+                .derived_traits
+                .get(&key)
+                .into_iter()
+                .flatten()
+                .map(|derived| DerivedTraitInfo {
+                    r#trait: derived.name.to_owned(),
+                    derived: derived.blocked_by.is_none(),
+                    blocked_by: derived.blocked_by.clone(),
+                })
+                .collect();
         }
     }
     // Each implementation, listed on its type in trait order; `Copy` only
@@ -698,6 +751,13 @@ pub fn type_expr_text(ty: &TypeExpr) -> String {
             mutable: false,
             target,
         } if is_unsized_view(target) => type_expr_text(target),
+        // 02 §06.01.07: a writable slice is `SliceMut<T>`.
+        TypeExpr::Reference {
+            mutable: true,
+            target,
+        } if matches!(&**target, TypeExpr::Named { name, .. } if name == "Slice") => {
+            type_expr_text(target).replacen("Slice<", "SliceMut<", 1)
+        }
         TypeExpr::Reference { mutable, target } => format!(
             "{}<{}>",
             if *mutable { "ViewMut" } else { "View" },
@@ -775,5 +835,5 @@ pub use closures::{
     capture_copy_warnings, closure_facts, CaptureInfo, CaptureKindInfo, ClosureInfo,
     CAPTURE_COPY_THRESHOLD,
 };
-pub(crate) use info::symbol_kind;
+pub(crate) use info::{function_for_symbol, signature_from, symbol_kind};
 use info::{symbol_info, type_expr_from_type, type_infos_for_module};

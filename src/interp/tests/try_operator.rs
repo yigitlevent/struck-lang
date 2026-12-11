@@ -7,7 +7,7 @@ fn accepts_option_and_result_through_the_prelude() {
         "let half(n: i32): Result<i32, i32> {\
            return n % 2 == 0 ? Result.Ok { value: n / 2; } : Result.Err { error: n; };\
          }\
-         let twice(n: i32): Result<i32, i32> { let h = try half(n); return half(h); }\
+         let twice(n: i32): Result<i32, i32> { let h = half(n) |> try; return half(h); }\
          let main(): i32 {\
            let some = Option.Some { value: 4; };\
            let none: Option<i32> = Option.None;\
@@ -53,7 +53,7 @@ fn accepts_a_try_early_return_that_destroys_only_what_was_initialized() {
         "let check(ok: bool): Result<i32, i32> { return ok ? Result.Ok { value: 1; } : Result.Err { error: 0; }; }\
          let work(ok: bool): Result<i32, i32> {\
            let first = Guard { id: 1; };\
-           let n = try check(ok);\
+           let n = check(ok) |> try;\
            let second = Guard { id: 2; };\
            return Result.Ok { value: n; };\
          }\
@@ -72,7 +72,7 @@ fn accepts_a_try_inside_a_record_that_destroys_the_fields_already_built() {
         "type Pair = { a: Guard; b: Guard; }",
         "let fail(): Result<Guard, i32> { return Result.Err { error: 0; }; }\
          let build(): Result<Pair, i32> {\
-           return Result.Ok { value: Pair { a: Guard { id: 1; }; b: try fail(); }; };\
+           return Result.Ok { value: Pair { a: Guard { id: 1; }; b: fail() |> try; }; };\
          }\
          let main(): i32 { let built = build(); return 0; }",
     );
@@ -98,8 +98,8 @@ fn accepts_a_try_after_a_consuming_receiver_or_piped_value_that_destroys_it() {
         "impl Guard = { let consume(this, n) { return this.id + n; } }\
          let fail(): Result<i32, i32> { return Result.Err { error: 0; }; }\
          let pass(move guard: Guard, n: i32): i32 { return n; }\
-         let viaReceiver(): Result<i32, i32> { let g = Guard { id: 1; }; return Result.Ok { value: g.consume(try fail()); }; }\
-         let viaPipe(): Result<i32, i32> { let g = Guard { id: 2; }; return Result.Ok { value: g |> pass(try fail()); }; }\
+         let viaReceiver(): Result<i32, i32> { let g = Guard { id: 1; }; return Result.Ok { value: g.consume(fail() |> try); }; }\
+         let viaPipe(): Result<i32, i32> { let g = Guard { id: 2; }; return Result.Ok { value: g |> pass(fail() |> try); }; }\
          let main(): i32 { let a = viaReceiver(); let b = viaPipe(); return 0; }",
     );
     assert_eq!(log, ["Guard { id: 1 }", "Guard { id: 2 }"], "{log:?}");
@@ -111,7 +111,7 @@ fn accepts_a_try_after_a_consuming_receiver_or_piped_value_that_destroys_it() {
 fn accepts_a_failed_try_allocation_returning_the_value() {
     let run = run_with_budget(
         "type Bin = { value: i32; }",
-        "@effects(alloc) let main(): i32 {\
+        "let main(): i32 {\
            let held = Box.new(1);\
            let arena = Arena.new();\
            let a = match (Box.tryNew(Bin { value: 7; })) { Ok ok => { 0 } Err err => { err.error.value.value } };\

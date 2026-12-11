@@ -164,12 +164,22 @@ pub(crate) fn symbol_inspect(
     if !closures.is_empty() {
         result["closures"] = json!(closures);
     }
+    if info.effects.status == crate::semantic::EffectStatus::Known && session.at_least("1.21.0") {
+        result["effects_declared"] = json!(!info.effects_computed);
+    }
     if let Some(inherited_from) = info
         .inherited_from
         .as_ref()
         .filter(|_| session.at_least("1.9.0"))
     {
         result["inherited_from"] = json!(inherited_from);
+    }
+    if let Some(signature_from) = info
+        .signature_from
+        .as_ref()
+        .filter(|_| session.at_least("1.22.0"))
+    {
+        result["signature_from"] = json!(signature_from);
     }
     let method_calls = info
         .declaration
@@ -261,11 +271,24 @@ pub(crate) fn type_inspect(
             json!({ "type": params.r#type }),
         )));
     };
+    let mut info = info.clone();
+    if !session.at_least("1.24.0") {
+        info.derived_traits.clear();
+    }
+    if !session.at_least("1.25.0") {
+        if let Some(table) = info.table.as_mut() {
+            table.sorted.clear();
+        }
+    }
+    if !session.at_least("1.28.0") && info.kind == crate::semantic::TypeDefinitionKind::Nominal {
+        info.kind = crate::semantic::TypeDefinitionKind::Record;
+        info.base = None;
+    }
     output_options(
         "type.inspect",
         original_params,
         &session.query(params.output_budget, params.continuation, Some(&snapshot)),
-        serde_json::to_value(info).map_err(internal_error)?,
+        serde_json::to_value(&info).map_err(internal_error)?,
     )
 }
 
@@ -378,6 +401,14 @@ pub(crate) fn layout_inspect(
             .filter(|table| table.variants.is_empty() || session.at_least("1.11.0"))
         {
             result["table"] = json!(table);
+        }
+    }
+    // What C sees of a table (04 §12.06).
+    if let Some((crate::typecheck::TableCrossing::Table, row)) =
+        crate::typecheck::crossing_table(&ty).filter(|_| session.at_least("1.23.0"))
+    {
+        if let Ok(c_table) = layout::c_table(row, &table) {
+            result["c_declaration"] = json!(c_table.declaration());
         }
     }
     output_options(

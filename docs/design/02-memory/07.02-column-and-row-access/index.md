@@ -6,7 +6,7 @@ A table is reached in three ways: through a column, a contiguous `Slice` of one 
 
 ```struck
 let simulate(mut players: Table<Player>, dt: f32) {
-  let positions: ViewMut<Slice<Vec2>> = players.position;
+  let positions: SliceMut<Vec2> = players.position;
   let velocities: Slice<Vec2> = players.velocity;
   for (let (mut p, v) in Slice.zipMut(mut positions, velocities)) {
     p = p + v * dt;
@@ -21,6 +21,7 @@ let simulate(mut players: Table<Player>, dt: f32) {
 3. [Row views](./07.02.03-row-views.md): `Row<T>` and `RowMut<T>`, and what they borrow.
 4. [Handles](./07.02.04-handles.md): stable generational row identities in a `@handles` table.
 5. [Tables of a union](./07.02.05-tables-of-a-union.md): sub-tables per variant and the operations on the whole table.
+6. [Sorted tables](./07.02.06-sorted-tables.md): rows kept in key order, and lookup by a key or a prefix of it.
 
 ## See also
 

@@ -11,9 +11,8 @@ import lexer(lex);
 import parser(parse);
 
 
-@effects(alloc)
 let read(text: str): Result<Statement, CalcError> {
-  let tokens = try lex(text);
+  let tokens = lex(text) |> try;
   return parse(text, move tokens);
 }
 
@@ -22,7 +21,6 @@ let same(got: String, want: str): bool {
   return text == want;
 }
 
-@effects(alloc, io)
 let report(parts: (str, View<String>, View<String>)): unit {
   let (text, integer, exact) = parts;
   let line = "{text}  =>  {integer}  |  exact: {exact}";
@@ -31,16 +29,15 @@ let report(parts: (str, View<String>, View<String>)): unit {
 
 // Runs `text` in both sessions, prints the line, records an integer result
 // in `history`, and returns 1 when either answer is not the expected one.
-@effects(alloc, io)
 let check(mut ints: Session<i64>, mut exact: Session<Fraction>, mut history: Table<Entry>, text: str, wantInteger: str, wantExact: str): i32 {
   let (integer, fraction) = match (read(text)) {
-    Result.Ok { value } => {
+    .Ok(value) => {
       let i = run(ints, value);
       let f = run(exact, value);
       (i, f)
     }
-    Result.Err { error } => {
-      (Result.Err { error: error }, Result.Err { error: error })
+    .Err(error) => {
+      (.Err(error), .Err(error))
     }
   };
 
@@ -48,10 +45,10 @@ let check(mut ints: Session<i64>, mut exact: Session<Fraction>, mut history: Tab
   let shownExact = describe(fraction);
 
   match (integer) {
-    Result.Ok { value } => {
+    .Ok(value) => {
       Table.push(history, Entry { value: value; agrees: shownInteger == shownExact });
     }
-    Result.Err { error } => {}
+    .Err(error) => {}
   };
 
   report((text, shownInteger, shownExact));
@@ -59,20 +56,15 @@ let check(mut ints: Session<i64>, mut exact: Session<Fraction>, mut history: Tab
 }
 
 // Prints what the integer results add up to, using the history's columns.
-@effects(alloc, io)
 let summarize(mut history: Table<Entry>): unit {
   let count = Table.len(history);
   let total = Slice.sum(history.value);
-  let largest = Slice.fold(history.value, 0, (best: i64, x: i64) => {
-    return best > x ? best : x;
-  });
 
-  let agreeing =
-    Table.rows(history)
-    |> Sequence.filter((r: Row<Entry>) => { return r.agrees; })
-    |> Sequence.count();
+  let largest = Slice.fold(history.value, 0, (best: i64, x: i64) => best > x ? best : x);
 
-  Table.sortBy(history, (r: Row<Entry>) => { return r.value; });
+  let agreeing = Table.rows(history) |> filter(.agrees) |> Sequence.count();
+
+  Table.sortBy(history, .value);
   let median = Table.row(history, count / 2).value;
 
   let line = "{count} results, sum {total}, largest {largest}, median {median}";
@@ -81,7 +73,6 @@ let summarize(mut history: Table<Entry>): unit {
   print(agree);
 }
 
-@effects(alloc, io)
 let main(): i32 {
   let mut ints: Session<i64> = Session { bindings: Vec.new() };
   let mut exact: Session<Fraction> = Session { bindings: Vec.new() };

@@ -162,8 +162,8 @@ mod scan;
 pub(crate) use known::prelude_methods;
 pub use known::{
     acts_on_whole_union_table, chain_role, index_check, is_placeholder_body, known,
-    known_qualified, primitive, BufferOp, CellOp, Chain, HandlesOp, IndexCheck, Known, Primitive,
-    SharedOp, TableOp, ThreadOp, ThreadSite, KNOWN, PRIMITIVES,
+    known_qualified, primitive, BufferOp, CellOp, Chain, HandlesOp, IndexCheck, Known, PointerOp,
+    Primitive, SharedOp, TableOp, ThreadOp, ThreadSite, KNOWN, PRIMITIVES,
 };
 pub use known::{layer_of, read_through, LAYERS, PRIVATE_TYPES, READ_THROUGH};
 pub use path::module_path_for_source;
@@ -171,8 +171,8 @@ pub use path::normalize_source_path;
 #[cfg(test)]
 pub(crate) use prelude::set_test_prelude;
 pub use prelude::{
-    prelude_modules, prelude_text, PreludeOverride, PRELUDE_CODE_PATH, PRELUDE_LAYERS,
-    PRELUDE_MODULE, PRELUDE_NAMES, PRELUDE_PATH,
+    layered_prelude, loaded_layers, prelude_modules, prelude_text, PreludeOverride, LAYER_NEEDS,
+    PRELUDE_CODE_PATH, PRELUDE_LAYERS, PRELUDE_MODULE, PRELUDE_NAMES, PRELUDE_PATH,
 };
 pub use scan::load_project;
 

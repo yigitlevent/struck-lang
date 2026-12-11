@@ -5,11 +5,13 @@
 //! forms they saw before modes.
 
 use crate::ast::{
-    Block, DeclarationKind, Expression, ExpressionKind, Function, Parameter, ParameterMode,
-    Pattern, PatternKind, RecordInitializer, ReferenceKind, Statement, UnaryOperator,
-    VariantPayload,
+    BinaryOperator, Block, DeclarationKind, Expression, ExpressionKind, FieldPattern, Function,
+    Parameter, ParameterMode, Pattern, PatternKind, RecordInitializer, ReferenceKind, Statement,
+    UnaryOperator, VariantArguments, VariantPayload,
 };
-use crate::resolver::{ModuleId, NodeKey, ResolvedProject};
+use crate::resolver::{
+    ModuleId, NodeKey, ReferenceTarget, ResolvedProject, ResolvedReference, SymbolKey, SymbolKind,
+};
 
 use super::{Elaboration, Type, TypeCheckOutput, TypedExpression};
 use crate::source::SourceRange;
@@ -24,6 +26,8 @@ pub fn elaborate(project: &mut ResolvedProject, types: &mut TypeCheckOutput) {
         .elaborations
         .keys()
         .chain(types.local_types.keys())
+        .chain(types.written_variants.keys())
+        .chain(types.positional_patterns.keys())
         .map(|key| key.module)
         .collect();
     // The last record of a node wins, as in the stages that read them.
@@ -37,15 +41,32 @@ pub fn elaborate(project: &mut ResolvedProject, types: &mut TypeCheckOutput) {
             )
         })
         .collect();
+    // The qualifiers of short pipeline stages (06 §15.08
+    // "Pipeline-directed names") took fresh nodes in the checker.
+    let mut taken: HashMap<ModuleId, u32> = HashMap::new();
+    for (key, name) in &types.pipeline_names {
+        let last = name
+            .call
+            .map_or(name.qualifier.0, |call| call.0.max(name.qualifier.0));
+        let next = taken.entry(key.module).or_default();
+        *next = (*next).max(last + 1);
+    }
+    let mut qualifiers = Vec::new();
+    let mut written = Vec::new();
     for module in &mut project.modules {
         if !modules.contains(&module.id) {
             continue;
         }
         let mut walker = Walker {
             module: module.id,
-            next: module.ast.node_count,
+            next: module
+                .ast
+                .node_count
+                .max(taken.get(&module.id).copied().unwrap_or(0)),
             known: &known,
             added: HashMap::new(),
+            qualifiers: Vec::new(),
+            written: Vec::new(),
             types,
         };
         for declaration in &mut module.ast.declarations {
@@ -68,7 +89,14 @@ pub fn elaborate(project: &mut ResolvedProject, types: &mut TypeCheckOutput) {
             }
         }
         module.ast.node_count = walker.next;
+        qualifiers.append(&mut walker.qualifiers);
+        written.append(&mut walker.written);
     }
+    project.reference_index.extend(qualifiers);
+    project.references.extend(written);
+    project
+        .references
+        .extend(types.pattern_references.values().cloned());
 }
 
 struct Walker<'t> {
@@ -79,6 +107,10 @@ struct Walker<'t> {
     known: &'t HashMap<NodeKey, (Type, SourceRange)>,
     /// The range of each node the walk added.
     added: HashMap<NodeKey, SourceRange>,
+    /// The type each short stage's qualifier names.
+    qualifiers: Vec<(NodeKey, ReferenceTarget)>,
+    /// The variant each `.Name` names, at the name, for the tools.
+    written: Vec<ResolvedReference>,
     types: &'t mut TypeCheckOutput,
 }
 
@@ -201,10 +233,40 @@ impl Walker<'_> {
 
     fn pattern(&mut self, pattern: &mut Pattern) {
         match &mut pattern.kind {
-            PatternKind::Tuple(elements) => {
+            PatternKind::Tuple(elements) | PatternKind::Or(elements) => {
                 for element in elements {
                     self.pattern(element);
                 }
+            }
+            PatternKind::Variant {
+                payload: payload @ VariantPayload::Positional(_),
+                ..
+            } => {
+                // `Some(n)` is `Some { value: n }` (01 §05.03 "Cheap
+                // variants").
+                let Some(field) = self
+                    .types
+                    .positional_patterns
+                    .get(&self.key(pattern.id))
+                    .cloned()
+                else {
+                    return;
+                };
+                let VariantPayload::Positional(mut elements) =
+                    std::mem::replace(payload, VariantPayload::None)
+                else {
+                    return;
+                };
+                let element = elements.remove(0);
+                let id = crate::ast::NodeId(self.next);
+                self.next += 1;
+                *payload = VariantPayload::Record(vec![FieldPattern {
+                    id,
+                    name: field,
+                    span: element.span,
+                    pattern: Some(element),
+                }]);
+                self.pattern(pattern);
             }
             PatternKind::Record(fields)
             | PatternKind::Variant {
@@ -253,8 +315,20 @@ impl Walker<'_> {
     }
 
     fn expression(&mut self, expression: &mut Expression) {
+        if let ExpressionKind::Binary {
+            operator: BinaryOperator::Pipeline,
+            right,
+            ..
+        } = &mut expression.kind
+        {
+            self.qualify_stage(right);
+        }
+        self.write_variant(expression);
         self.children(expression);
         let key = self.key(expression.id);
+        if let Some(call) = self.types.nominal_calls.get(&key).copied() {
+            self.nominal_call(expression, call);
+        }
         let marked = matches!(
             expression.kind,
             ExpressionKind::Unary {
@@ -375,11 +449,203 @@ impl Walker<'_> {
         }
     }
 
+    /// A short stage written as the call the checker found: `v |> sum`
+    /// becomes `v |> Vec.sum()` (06 §15.08 "Pipeline-directed names").
+    fn qualify_stage(&mut self, stage: &mut Expression) {
+        let callee_id = match &stage.kind {
+            ExpressionKind::Call { callee, .. } => callee.id,
+            _ => stage.id,
+        };
+        let Some(entry) = self.types.pipeline_names.get(&self.key(callee_id)).cloned() else {
+            return;
+        };
+        let qualify = |callee: &mut Expression| {
+            let ExpressionKind::Name(name) = &mut callee.kind else {
+                return;
+            };
+            let name = std::mem::take(name);
+            callee.kind = ExpressionKind::Field {
+                value: Box::new(Expression {
+                    id: entry.qualifier,
+                    kind: ExpressionKind::Name(entry.owner.name.clone()),
+                    span: callee.span,
+                }),
+                name,
+            };
+        };
+        match (&mut stage.kind, entry.call) {
+            (ExpressionKind::Call { callee, .. }, _) => qualify(callee),
+            (_, Some(call)) => {
+                let span = stage.span;
+                let mut callee = std::mem::replace(
+                    stage,
+                    Expression {
+                        id: call,
+                        kind: ExpressionKind::Placeholder,
+                        span,
+                    },
+                );
+                qualify(&mut callee);
+                stage.kind = ExpressionKind::Call {
+                    callee: Box::new(callee),
+                    arguments: Vec::new(),
+                };
+            }
+            (_, None) => return,
+        }
+        self.qualifiers.push((
+            self.key(entry.qualifier),
+            ReferenceTarget::Global(entry.owner),
+        ));
+    }
+
+    /// A cheap variant written as the qualified form (01 §05.03 "Cheap
+    /// variants"): `.None` becomes `Option.None`, and `.Some(n)` or
+    /// `Option.Some(n)` becomes `Option.Some { value: n }`.
+    fn write_variant(&mut self, expression: &mut Expression) {
+        let key = self.key(expression.id);
+        let Some(written) = self.types.written_variants.get(&key).cloned() else {
+            return;
+        };
+        let Some((owner, name)) = written.variant.split_member() else {
+            return;
+        };
+        let (owner, name) = (owner.to_owned(), name.to_owned());
+        if matches!(expression.kind, ExpressionKind::Variant { .. }) {
+            if let Some((_, range)) = self.known.get(&key) {
+                let start = expression.span.start + 1;
+                self.written.push(ResolvedReference {
+                    name: written.variant.name.clone(),
+                    range: SourceRange {
+                        path: range.path.clone(),
+                        start_byte: start,
+                        end_byte: start + name.len() as u32,
+                    },
+                    node: key,
+                    target: ReferenceTarget::Global(written.variant.clone()),
+                });
+            }
+        }
+        let owner_key = SymbolKey {
+            module: written.variant.module.clone(),
+            name: owner.clone(),
+            kind: SymbolKind::Type,
+        };
+        let kind = std::mem::replace(&mut expression.kind, ExpressionKind::Placeholder);
+        let positional = |mut values: Vec<Expression>, field: Option<String>| {
+            let value = values.remove(0);
+            vec![RecordInitializer::Field {
+                name: field.unwrap_or_default(),
+                name_span: crate::source::Span { start: 0, end: 0 },
+                value,
+            }]
+        };
+        let fields = match kind {
+            ExpressionKind::Variant {
+                payload: VariantArguments::None,
+                ..
+            } => {
+                let id = crate::ast::NodeId(self.next);
+                self.next += 1;
+                expression.kind = ExpressionKind::Field {
+                    value: Box::new(Expression {
+                        id,
+                        kind: ExpressionKind::Name(owner),
+                        span: expression.span,
+                    }),
+                    name,
+                };
+                self.qualifiers
+                    .push((self.key(id), ReferenceTarget::Global(owner_key)));
+                return;
+            }
+            ExpressionKind::Variant {
+                payload: VariantArguments::Record(fields),
+                ..
+            } => fields,
+            ExpressionKind::Variant {
+                payload: VariantArguments::Positional(values),
+                ..
+            }
+            | ExpressionKind::Call {
+                arguments: values, ..
+            } => positional(values, written.field),
+            other => {
+                expression.kind = other;
+                return;
+            }
+        };
+        expression.kind = ExpressionKind::Record {
+            type_path: Some(vec![owner, name]),
+            fields,
+        };
+        self.qualifiers
+            .push((key, ReferenceTarget::Global(written.variant)));
+    }
+
     /// The checked type of `key`.
     fn type_of(&self, key: NodeKey) -> Type {
         self.known
             .get(&key)
             .map_or(Type::Error, |(ty, _)| ty.clone())
+    }
+
+    /// A call a nominal type answers (01 §05.07), as the record of one
+    /// field the stages after the checker see: `X.from(t)` becomes
+    /// `{ base: t }`, `T.from(x)` becomes `x.base`, and `B.view(x)`
+    /// becomes `&x.base`. The call's node keeps its type.
+    fn nominal_call(&mut self, expression: &mut Expression, call: super::NominalCall) {
+        let ExpressionKind::Call { arguments, .. } = &mut expression.kind else {
+            return;
+        };
+        let Some(argument) = arguments.pop() else {
+            return;
+        };
+        let field = |value: Expression| ExpressionKind::Field {
+            value: Box::new(value),
+            name: super::NOMINAL_FIELD.to_owned(),
+        };
+        match call {
+            super::NominalCall::Wrap => {
+                expression.kind = ExpressionKind::Record {
+                    type_path: None,
+                    fields: vec![RecordInitializer::Field {
+                        name: super::NOMINAL_FIELD.to_owned(),
+                        name_span: crate::source::Span { start: 0, end: 0 },
+                        value: argument,
+                    }],
+                };
+            }
+            super::NominalCall::Unwrap => expression.kind = field(argument),
+            super::NominalCall::View => {
+                let key = self.key(expression.id);
+                let base = match self.type_of(key) {
+                    Type::Reference { target, .. } => *target,
+                    other => other,
+                };
+                let id = crate::ast::NodeId(self.next);
+                self.next += 1;
+                let inner = Expression {
+                    id,
+                    kind: field(argument),
+                    span: expression.span,
+                };
+                let new = self.key(id);
+                self.types.elaborated.insert(new);
+                if let Some((_, range)) = self.known.get(&key) {
+                    self.added.insert(new, range.clone());
+                    self.types.expressions.push(TypedExpression {
+                        node: new,
+                        range: range.clone(),
+                        ty: base,
+                    });
+                }
+                expression.kind = ExpressionKind::Unary {
+                    operator: UnaryOperator::BorrowShared,
+                    operand: Box::new(inner),
+                };
+            }
+        }
     }
 
     /// Replaces `expression` with `operator expression`, of type `ty`. A
@@ -510,9 +776,32 @@ impl Walker<'_> {
                 self.expression(scrutinee);
                 for arm in arms {
                     self.pattern(&mut arm.pattern);
+                    if let Some(guard) = &mut arm.guard {
+                        self.expression(guard);
+                    }
                     self.block(&mut arm.block);
                 }
             }
+            ExpressionKind::Is { value, pattern } => {
+                self.expression(value);
+                self.pattern(pattern);
+            }
+            ExpressionKind::Variant { payload, .. } => match payload {
+                VariantArguments::None => {}
+                VariantArguments::Positional(values) => {
+                    for value in values {
+                        self.expression(value);
+                    }
+                }
+                VariantArguments::Record(fields) => {
+                    for field in fields {
+                        match field {
+                            RecordInitializer::Field { value, .. }
+                            | RecordInitializer::Update(value) => self.expression(value),
+                        }
+                    }
+                }
+            },
             ExpressionKind::Lambda {
                 parameters, body, ..
             } => {

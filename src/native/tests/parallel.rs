@@ -74,7 +74,7 @@ fn accepts_each_parallel_run_fixture_with_one_two_and_eight_workers() {
 #[test]
 fn accepts_a_parallel_for_over_many_elements() {
     returns(
-        "@effects(alloc, block) let main(): i64 {\
+        "let main(): i64 {\
            let n: usize = 100000;\
            let mut out: Vec<i64> = Vec.new();\
            let mut k: usize = 0;\
@@ -108,7 +108,7 @@ fn accepts_one_abort_report_when_an_iteration_aborts() {
 #[test]
 fn accepts_a_parallel_for_inside_a_parallel_for() {
     returns(
-        "@effects(alloc, block) let main(): i64 {\
+        "let main(): i64 {\
            let mut out: Vec<i64> = Vec.new();\
            let mut k = 0;\
            while (k < 8) { Vec.push(mut out, 0); k = k + 1; }\

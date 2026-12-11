@@ -27,7 +27,7 @@ fn accepts_closures_and_their_environments_natively() {
 fn accepts_a_tuple_typed_lambda_parameter_and_destructuring_an_owned_for_element_natively() {
     logs(
         "",
-        "@effects(alloc) let main(): i32 {\
+        "let main(): i32 {\
            let first = (move p: (Guard, i32)) => { let (g, k) = p; return g.id * 10 + k; };\
            let mut q: Vec<(Guard, i32)> = Vec.new();\
            Vec.push(mut q, (Guard { id: 1; }, 2)); Vec.push(mut q, (Guard { id: 3; }, 4));\
@@ -72,7 +72,7 @@ fn accepts_recording_the_capture_copy_costs() {
     let copy_program = |elements: usize, operations: usize| {
         format!(
             "let size(): usize {{ return {operations}; }}
-            @effects(alloc) let main(): i64 {{
+            let main(): i64 {{
                 let mut source: Array<i64, {elements}> = Array.filled(1);
                 let mut ring: Vec<Array<i64, {elements}>> = Vec.new();
                 for (let j in 0..16) {{ Vec.push(&mut ring, source); }}
@@ -89,7 +89,7 @@ fn accepts_recording_the_capture_copy_costs() {
     let box_program = |operations: usize| {
         format!(
             "let size(): usize {{ return {operations}; }}
-            @effects(alloc) let main(): i64 {{
+            let main(): i64 {{
                 let zero: i64 = 0;
                 let mut ring: Vec<Box<i64>> = Vec.new();
                 for (let j in 0..16) {{ Vec.push(&mut ring, Box.new(zero)); }}
@@ -243,6 +243,76 @@ fn accepts_an_object_file_that_a_c_program_links() {
     );
 }
 
+/// The symbols an executable built from `source` defines and imports,
+/// as `nm` lists them; `None` without `clang` or `nm`.
+fn linked_symbols(source: &str, options: BuildOptions) -> Option<(String, String)> {
+    let nm = |args: &[&str], exe: &std::path::Path| {
+        std::process::Command::new("nm")
+            .args(args)
+            .arg(exe)
+            .output()
+            .ok()
+            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+    };
+    if !clang_available() || nm(&["--version"], std::path::Path::new("")).is_none() {
+        eprintln!("skipping native symbols: clang or nm is not on PATH");
+        return None;
+    }
+    let project = TempProject::with_source("native-symbols", source);
+    let loaded = load_project(project.path()).unwrap();
+    let exe = project.path().join("program");
+    let built = on_large_stack({
+        let exe = exe.clone();
+        move || build_for(&check_project(loaded), Some("main"), &options, &exe)
+    });
+    built.unwrap_or_else(|error| panic!("the program builds: {error}"));
+    Some((nm(&["--defined-only"], &exe)?, nm(&["-u"], &exe)?))
+}
+
+/// The link keeps only the runtime functions a program reaches
+/// (04 §11.02.01): a program that starts no thread imports no thread
+/// library function, in every build mode.
+#[test]
+fn accepts_a_program_without_threads_linked_without_the_thread_code() {
+    for mode in [Mode::Debug, Mode::Release, Mode::Small] {
+        let options = BuildOptions {
+            standalone: true,
+            ..BuildOptions::for_mode(mode)
+        };
+        let Some((defined, imported)) =
+            linked_symbols("let main(): i32 { print(\"hello\"); return 0; }", options)
+        else {
+            return;
+        };
+        assert!(
+            !imported.contains("pthread_create") && !defined.contains("struck_thread_start"),
+            "{mode:?} links the thread code: {imported}"
+        );
+        assert!(
+            !defined.contains("struck_arena_alloc"),
+            "{mode:?} links functions it doesn't call: {defined}"
+        );
+    }
+}
+
+/// A program that starts a thread keeps the thread code.
+#[test]
+fn accepts_a_program_with_a_thread_linked_with_the_thread_code() {
+    let Some((defined, imported)) = linked_symbols(
+        "let main(): i32 {\
+           let handle = Thread.spawn(move () => { return 2; });\
+           return JoinHandle.join(move handle);\
+         }",
+        BuildOptions::default(),
+    ) else {
+        return;
+    };
+    assert!(
+        imported.contains("pthread_create") && defined.contains("struck_thread_start"),
+        "the thread code is linked: {defined}"
+    );
+}
+
 /// An executable needs an entry function; an object doesn't.
 #[test]
 fn rejects_an_executable_without_an_entry() {
@@ -279,7 +349,7 @@ fn accepts_method_values_natively() {
 #[test]
 fn accepts_a_closure_called_once_that_moves_a_capture_out() {
     returns(
-        "@effects(alloc) let main(): usize {\
+        "let main(): usize {\
            let mut v: Vec<i32> = Vec.new();\
            Vec.push(mut v, 1);\
            let mut kept: Vec<i32> = Vec.new();\
@@ -296,13 +366,13 @@ fn accepts_a_closure_called_once_that_moves_a_capture_out() {
 #[test]
 fn accepts_a_returned_closure_that_moves_a_local_natively() {
     returns(
-        "@effects(alloc) let make(): Box<dyn Fn() -> usize> {\
+        "let make(): Box<dyn Fn() -> usize> {\
            let mut v: Vec<i32> = Vec.new();\
            Vec.push(mut v, 4);\
            Vec.push(mut v, 5);\
            return Box.new(() => { return Vec.len(v); });\
          }\
-         @effects(alloc) let main(): usize { let f = make(); return f(); }",
+         let main(): usize { let f = make(); return f(); }",
         "2",
     );
 }

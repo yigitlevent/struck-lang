@@ -8,7 +8,7 @@ fn accepts_vectors_natively() {
     logs(
         "type Bag = { items: Vec<Guard>; } impl Bag = { let drop(mut this): unit; }",
         "impl Bag = { let drop(this) { } }\
-         @effects(alloc) let main(): usize {\
+         let main(): usize {\
            let mut v: Vec<i32> = Vec.new();\
            for (let mut k = 0; k < 10; k = k + 1) { Vec.push(mut v, k); }\
            let mut guards: Vec<Guard> = Vec.new();\
@@ -40,7 +40,7 @@ fn accepts_indexes_ranges_and_loops_over_vectors_natively() {
            for (let x in s) { sum = sum + x; }\
            return sum;\
          }\
-         @effects(alloc) let main(): i32 {\
+         let main(): i32 {\
            let mut v: Vec<i32> = Vec.new();\
            for (let mut k = 1; k < 5; k = k + 1) { Vec.push(mut v, k); }\
            v[0] = 10;\
@@ -79,7 +79,7 @@ fn rejects_an_index_past_the_end_natively() {
 #[test]
 fn accepts_vector_slice_and_string_operations_natively() {
     returns(
-        "@effects(alloc) let main(): usize {\
+        "let main(): usize {\
            let mut v: Vec<usize> = Vec.withCapacity(2);\
            for (let mut k: usize = 0; k < 6; k = k + 1) { Vec.push(mut v, k); }\
            Vec.insert(mut v, 0, 9);\
@@ -151,7 +151,7 @@ fn accepts_strings_and_text_views_natively() {
 fn accepts_clearing_and_removing_guards_natively() {
     logs(
         "",
-        "@effects(alloc) let main(): i32 {\
+        "let main(): i32 {\
            let mut guards: Vec<Guard> = Vec.new();\
            for (let mut k = 1; k < 5; k = k + 1) { Vec.push(mut guards, Guard { id: k; }); }\
            let second = Vec.remove(mut guards, 1);\
@@ -209,8 +209,8 @@ fn accepts_arrays_natively() {
 fn accepts_vec_transformations_alone_in_the_interpreters_order_natively() {
     logs(
         "",
-        "@effects(alloc) let make(n: i32): Vec<Guard> { let mut v: Vec<Guard> = Vec.new(); for (let mut k = 0; k < n; k = k + 1) { Vec.push(mut v, Guard { id: k; }); } return v; }\
-         @effects(alloc) let main(): i32 {\
+        "let make(n: i32): Vec<Guard> { let mut v: Vec<Guard> = Vec.new(); for (let mut k = 0; k < n; k = k + 1) { Vec.push(mut v, Guard { id: k; }); } return v; }\
+         let main(): i32 {\
            let kept = Vec.filter(make(5), (g: Guard) => { return g.id % 2 == 0; });\
            let f = Vec.find(make(4), (g: Guard) => { return g.id == 2; });\
            let a = Vec.any(make(4), (g: Guard) => { return g.id == 1; });\
@@ -236,9 +236,9 @@ fn accepts_vec_transformations_alone_in_the_interpreters_order_natively() {
 #[test]
 fn accepts_vec_sort_by_and_retain_natively() {
     logs(
-        "impl Ord for Guard = { let cmp(this, other: Self): Ordering; }",
-        "impl Ord for Guard = { let cmp(this, other) { return this.id < other.id ? Ordering.Less : (this.id == other.id ? Ordering.Equal : Ordering.Greater); } }\
-         @effects(alloc) let main(): i32 {\
+        "impl Guard = { when Ord; }",
+        "impl Guard = { when Ord { let cmp(this, other) { return this.id < other.id ? Ordering.Less : (this.id == other.id ? Ordering.Equal : Ordering.Greater); } } }\
+         let main(): i32 {\
            let mut v: Vec<Guard> = Vec.new();\
            Vec.push(mut v, Guard { id: 3; }); Vec.push(mut v, Guard { id: 1; });\
            Vec.push(mut v, Guard { id: 4; }); Vec.push(mut v, Guard { id: 1; });\
@@ -267,7 +267,7 @@ fn accepts_vec_map_and_sort_by_within_the_interpreters_budget_natively() {
     for (budget, source, value) in [
         (
             2,
-            "@effects(alloc) let main(): i32 {\
+            "let main(): i32 {\
                let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1); Vec.push(mut v, 2);\
                let w: Vec<i32> = Vec.map(move v, (x: i32) => { return x * 2; });\
                return w[0] * 10 + w[1];\
@@ -276,7 +276,7 @@ fn accepts_vec_map_and_sort_by_within_the_interpreters_budget_natively() {
         ),
         (
             1,
-            "@effects(alloc) let main(): i32 {\
+            "let main(): i32 {\
                let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 3); Vec.push(mut v, 1); Vec.push(mut v, 2);\
                Vec.sortBy(mut v, (x: i32) => { return x; });\
                return v[0] * 100 + v[1] * 10 + v[2];\
@@ -297,7 +297,6 @@ fn accepts_vec_map_and_sort_by_within_the_interpreters_budget_natively() {
 fn accepts_string_equality_natively() {
     returns(
         r#"let flag(b: bool, at: i32): i32 { return b ? at : 0; }
-        @effects(alloc)
         let main(): i32 {
             let a = String.from("ab");
             let b = String.from("ab");
@@ -372,7 +371,7 @@ fn accepts_an_out_of_memory_abort_in_a_prelude_body_naming_the_call_natively() {
 #[test]
 fn accepts_string_equal_to_str() {
     returns(
-        "@effects(alloc) let main(): i32 {\
+        "let main(): i32 {\
            let s = String.from(\"red\");\
            let mut n = 0;\
            if (s == \"red\") { n = n + 1; }\
@@ -390,7 +389,7 @@ fn accepts_string_equal_to_str() {
 #[test]
 fn accepts_str_equal_to_string() {
     returns(
-        "@effects(alloc) let main(): i32 {\
+        "let main(): i32 {\
            let s = String.from(\"red\");\
            let word: str = \"red\";\
            let mut n = 0;\
@@ -401,5 +400,29 @@ fn accepts_str_equal_to_string() {
            return s == \"red\" ? n : 0;\
          }",
         "101",
+    );
+}
+
+// 02 §06.01.07 "`SliceMut<T>`": the halves of `splitAtMut`, the parts of
+// `chunksMut` and a `SliceMut<T>` result write the list, natively as
+// interpreted.
+#[test]
+fn accepts_slice_mut_writes_natively() {
+    returns(
+        "let front(mut items: Vec<i32>, n: usize): SliceMut<i32> { return items[0..n]; }\
+         let main(): i32 {\
+           let mut v: Vec<i32> = Vec.new();\
+           for (let mut k: i32 = 1; k < 7; k = k + 1) { Vec.push(mut v, k); }\
+           let (left, right) = Slice.splitAtMut(mut v, 3);\
+           for (let mut x in left) { x = x * 10; }\
+           right[0] = 0;\
+           for (let c in Slice.chunksMut(mut v, 2)) { c[0] = c[0] + 1; }\
+           let head = front(mut v, 1);\
+           head[0] = head[0] + 100;\
+           let mut total = 0;\
+           for (let x in v) { total = total + x; }\
+           return total;\
+         }",
+        "174",
     );
 }

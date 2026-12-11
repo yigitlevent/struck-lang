@@ -67,7 +67,7 @@ fn accepts_a_pure_test_that_passes() {
 fn accepts_an_effectful_test_not_run_by_check() {
     let (diagnostics, left) = checked(
         SQUARE,
-        "@effects(io) test \"printed\" {\n    print(\"x\");\n    assert(square(3) == 10);\n}\n",
+        "test \"printed\" {\n    print(\"x\");\n    assert(square(3) == 10);\n}\n",
     );
     assert!(
         diagnostics.is_empty() && left == 0,

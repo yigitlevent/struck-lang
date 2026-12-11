@@ -26,13 +26,15 @@ pub(super) fn is_collection(ty: &SymbolKey) -> bool {
         "RawShared",
         "RawCell",
         "RawThread",
+        "Pointer",
+        "PointerMut",
     ]
     .iter()
     .any(|name| crate::typecheck::is_prelude_type(ty, name))
 }
 
 /// A `usize` argument.
-fn index_of<'a>(value: &Value<'a>) -> Eval<'a, usize> {
+pub(super) fn index_of<'a>(value: &Value<'a>) -> Eval<'a, usize> {
     match value {
         Value::Int(value, _) => usize::try_from(*value)
             .map_or_else(|_| fault(format!("index {value} is not a `usize`")), Ok),
@@ -203,7 +205,7 @@ pub(super) fn vec_value<'a>(items: Vec<Value<'a>>, buffer: Buffer) -> Value<'a> 
     }
 }
 
-fn prelude_type(name: &str) -> SymbolKey {
+pub(in crate::interp) fn prelude_type(name: &str) -> SymbolKey {
     SymbolKey {
         module: vec![crate::project::PRELUDE_MODULE.to_owned()],
         name: name.to_owned(),
@@ -698,6 +700,7 @@ impl<'a> Interpreter<'a> {
                 Primitive::Shared(op) => self.raw_shared(op, values, range),
                 Primitive::Cell(op) => self.raw_cell(op, values),
                 Primitive::Thread(op) => self.raw_thread(op, values, range),
+                Primitive::Pointer(op) => self.raw_pointer(op, values),
             };
         }
         if super::sequence::is_sequence_operation(ty, name) {
@@ -1251,7 +1254,92 @@ impl<'a> Interpreter<'a> {
                 self.release_rows(rows)?;
                 Ok(Value::Unit)
             }
+            TableOp::CompareKey | TableOp::CompareRow => {
+                let columns = self.target(&next()?)?.field("columns")?;
+                let at = index_of(&next()?)?;
+                let other = derived::settled(next()?)?;
+                let row = self
+                    .with_items(&columns, |rows, _| rows.get(at).cloned())?
+                    .map_or_else(|| fault(format!("a key of row {at} past the table")), Ok)?;
+                self.compare_key(row, other, op == TableOp::CompareRow, &range)
+            }
+            // A table with no row has no order to keep.
+            TableOp::IsSorted => {
+                let columns = self.target(&next()?)?.field("columns")?;
+                let row = self.with_items(&columns, |rows, _| rows.first().cloned())?;
+                let sorted = row.is_some_and(|row| !self.sort_key(&row).is_empty());
+                Ok(Value::Bool(sorted))
+            }
         }
+    }
+
+    /// The key columns of a row's type, in order (02 §07.02.06).
+    fn sort_key(&self, row: &Value<'a>) -> Vec<String> {
+        let Value::Record { ty, .. } = row else {
+            return Vec::new();
+        };
+        self.index
+            .type_declarations
+            .get(ty)
+            .and_then(|declaration| declaration.table.as_ref())
+            .map(|options| {
+                options
+                    .sorted
+                    .iter()
+                    .map(|column| column.name.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// `row`'s key columns against `other`: a whole row's (`whole`), or a
+    /// key or a prefix of it, a tuple, or one column's value alone. Each
+    /// column by its type's `cmp`; a NaN faults, as `f64.cmp`'s does.
+    fn compare_key(
+        &mut self,
+        row: Value<'a>,
+        other: Value<'a>,
+        whole: bool,
+        range: &SourceRange,
+    ) -> Eval<'a, Value<'a>> {
+        let key = self.sort_key(&row);
+        let Value::Record { fields, .. } = row else {
+            return fault("a key of a row that is not a record");
+        };
+        let field = |fields: &[(String, Value<'a>)], name: &str| {
+            fields
+                .iter()
+                .find(|(field, _)| field == name)
+                .map(|(_, value)| value.clone())
+        };
+        let parts: Vec<(Value<'a>, Value<'a>)> = if whole {
+            let Value::Record { fields: others, .. } = other else {
+                return fault("a key of a row that is not a record");
+            };
+            key.iter()
+                .filter_map(|name| Some((field(&fields, name)?, field(&others, name)?)))
+                .collect()
+        } else {
+            let first = key.first().and_then(|name| field(&fields, name));
+            let prefix = match other {
+                Value::Tuple(parts) if !matches!(first, Some(Value::Tuple(_))) => {
+                    parts.into_iter().map(|(_, part)| part).collect()
+                }
+                other => vec![other],
+            };
+            key.iter()
+                .zip(prefix)
+                .filter_map(|(name, part)| Some((field(&fields, name)?, part)))
+                .collect()
+        };
+        for (mine, theirs) in parts {
+            match self.derived_order(mine, theirs, false, range)? {
+                Some(std::cmp::Ordering::Equal) => {}
+                Some(order) => return self.unit_variant("Ordering", ordering_name(order)),
+                None => return fault("a sorted table's key column holds NaN, which has no order"),
+            }
+        }
+        self.unit_variant("Ordering", "Equal")
     }
 
     /// A `RawHandles` operation: a table's handle bookkeeping (02 §07.02).
@@ -1497,5 +1585,14 @@ impl<'a> Interpreter<'a> {
             Some(crate::ast::TypeDefinition::Record(fields)) => fields,
             _ => &[],
         }
+    }
+}
+
+/// The variant of `Ordering` that names `order`.
+fn ordering_name(order: std::cmp::Ordering) -> &'static str {
+    match order {
+        std::cmp::Ordering::Less => "Less",
+        std::cmp::Ordering::Equal => "Equal",
+        std::cmp::Ordering::Greater => "Greater",
     }
 }

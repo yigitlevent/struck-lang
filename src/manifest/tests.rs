@@ -241,7 +241,7 @@ fn rejects_blessing_a_fixture_the_manifest_does_not_list() {
 /// an impl block with methods, bindings, generics and a loop.
 fn sample_source() -> String {
     [
-        "@effects(alloc) let make(value: i32): i32 {",
+        "let make(value: i32): i32 {",
         "    let held = Box.new(value);",
         "    return value;",
         "};",
@@ -380,8 +380,10 @@ fn accepts_the_owner_of_a_generic_impl() {
         "impl<T> Pair<T> = {",
         "    let first(this): T { return this.a; }",
         "};",
-        "impl<T: Show> Show for Pair<T> = {",
-        "    let show(this): i32 { return 1; }",
+        "impl<T: Show> Pair<T> = {",
+        "    when Show {",
+        "        let show(this): i32 { return 1; }",
+        "    }",
         "};",
         "impl<T> Wrap<T> where T: From<i32> = { let get(this): i32 { return 1; }; };",
     ]

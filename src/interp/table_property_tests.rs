@@ -27,7 +27,7 @@ const BATCH: usize = 10;
 /// Operations per case.
 const STEPS: usize = 16;
 
-const TYPES: &str = "type Vec2 = { x: i32; y: i32; } impl Copy for Vec2 = {}\
+const TYPES: &str = "type Vec2 = { x: i32; y: i32; } impl Vec2 = { when Copy; }\
      @handles table Player { id: i32; position: Vec2; health: i32; }";
 
 /// `make(n)` builds row `n`. `check(t)` returns the hash of the `id` column
@@ -226,7 +226,7 @@ fn case(rng: &mut Rng, k: usize) -> (String, Vec<String>) {
         }
     }
     let function = format!(
-        "@effects(alloc) let case{k}(): i32 {{ let mut t: Table<Player> = Table.new(); {body} return 0; }}"
+        "let case{k}(): i32 {{ let mut t: Table<Player> = Table.new(); {body} return 0; }}"
     );
     (function, ops)
 }
@@ -240,7 +240,7 @@ fn accepts_random_table_operations_keeping_rows_and_handles_together() {
     while done < cases {
         let count = BATCH.min(cases - done);
         let mut source = HELPERS.to_string();
-        let mut main = String::from("@effects(alloc) let main(): i32 {");
+        let mut main = String::from("let main(): i32 {");
         let mut traces = Vec::new();
         for k in 0..count {
             let (function, ops) = case(&mut rng, k);
@@ -375,9 +375,8 @@ fn union_case(rng: &mut Rng, k: usize) -> (String, Vec<String>) {
             model.hash()
         );
     }
-    let function = format!(
-        "@effects(alloc) let case{k}(): i32 {{ let mut t: Table<Item> = Table.new(); {body} return 0; }}"
-    );
+    let function =
+        format!("let case{k}(): i32 {{ let mut t: Table<Item> = Table.new(); {body} return 0; }}");
     (function, ops)
 }
 
@@ -390,7 +389,7 @@ fn accepts_random_union_table_operations_keeping_each_variant_together() {
     while done < cases {
         let count = BATCH.min(cases - done);
         let mut source = UNION_HELPERS.to_string();
-        let mut main = String::from("@effects(alloc) let main(): i32 {");
+        let mut main = String::from("let main(): i32 {");
         let mut traces = Vec::new();
         for k in 0..count {
             let (function, ops) = union_case(&mut rng, k);

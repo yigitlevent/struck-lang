@@ -86,6 +86,7 @@ pub(super) struct ModuleResolver<'a> {
     pub(super) references: Vec<ResolvedReference>,
     pub(super) locals: Vec<super::LocalBinding>,
     pub(super) captures: BTreeMap<NodeKey, Vec<Capture>>,
+    pub(super) open_stages: BTreeSet<NodeKey>,
     pub(super) diagnostics: Vec<Diagnostic>,
 }
 
@@ -127,6 +128,7 @@ impl<'a> ModuleResolver<'a> {
             references: Vec::new(),
             locals: Vec::new(),
             captures: BTreeMap::new(),
+            open_stages: BTreeSet::new(),
             diagnostics: Vec::new(),
         }
     }
@@ -150,6 +152,8 @@ impl<'a> ModuleResolver<'a> {
                                 }
                             }
                         }
+                    } else if let TypeDefinition::Nominal(base) = &type_decl.definition {
+                        self.resolve_type(base);
                     }
                     self.type_parameters.pop();
                 }
@@ -389,7 +393,7 @@ impl<'a> ModuleResolver<'a> {
             self.error(
                 "R0020",
                 format!(
-                    "`{}` is not a trait; `impl X for Type` names a trait",
+                    "`{}` is not a trait; `when X` names a trait",
                     trait_ref.path.join(".")
                 ),
                 self.module.source.range(trait_ref.path_span),
@@ -696,7 +700,7 @@ impl<'a> ModuleResolver<'a> {
                     ..
                 } => {
                     self.resolve_expression(condition);
-                    self.resolve_block(then_block);
+                    self.resolve_then_block(condition, then_block);
                     if let Some(else_block) = else_block {
                         self.resolve_block(else_block);
                     }
@@ -766,6 +770,47 @@ impl<'a> ModuleResolver<'a> {
                 self.resolve_value_name(name, expression.span, expression.id)
             }
             ExpressionKind::Unary { operand, .. } => self.resolve_expression(operand),
+            ExpressionKind::Binary {
+                operator: crate::ast::BinaryOperator::Pipeline,
+                left,
+                right,
+            } => {
+                self.resolve_expression(left);
+                self.resolve_stage(right);
+            }
+            // What an `is` on the left binds is in scope on the right (01
+            // §05.03 "`is` expressions").
+            ExpressionKind::Binary {
+                operator: crate::ast::BinaryOperator::And,
+                left,
+                right,
+            } => {
+                self.resolve_expression(left);
+                self.push_scope();
+                self.declare_condition_bindings(left);
+                self.resolve_expression(right);
+                self.pop_scope(right.span);
+            }
+            ExpressionKind::Is { value, pattern } => {
+                self.resolve_expression(value);
+                self.resolve_pattern(pattern);
+            }
+            ExpressionKind::Variant { payload, .. } => match payload {
+                crate::ast::VariantArguments::None => {}
+                crate::ast::VariantArguments::Positional(arguments) => {
+                    for argument in arguments {
+                        self.resolve_expression(argument);
+                    }
+                }
+                crate::ast::VariantArguments::Record(fields) => {
+                    for field in fields {
+                        match field {
+                            RecordInitializer::Field { value, .. }
+                            | RecordInitializer::Update(value) => self.resolve_expression(value),
+                        }
+                    }
+                }
+            },
             ExpressionKind::Tuple(elements) => {
                 for element in elements {
                     self.resolve_expression(element);
@@ -807,7 +852,7 @@ impl<'a> ModuleResolver<'a> {
             }
             ExpressionKind::Record { type_path, fields } => {
                 if let Some(path) = type_path {
-                    self.resolve_type_path(path, expression.span, expression.id);
+                    self.resolve_expression_path(path, expression.span, expression.id);
                 }
                 for field in fields {
                     match field {
@@ -822,7 +867,7 @@ impl<'a> ModuleResolver<'a> {
                 else_block,
             } => {
                 self.resolve_expression(condition);
-                self.resolve_block(then_block);
+                self.resolve_then_block(condition, then_block);
                 self.resolve_block(else_block);
             }
             ExpressionKind::Match { scrutinee, arms } => {
@@ -841,6 +886,9 @@ impl<'a> ModuleResolver<'a> {
                             self.module.source.range(span),
                             node,
                         );
+                    }
+                    if let Some(guard) = &arm.guard {
+                        self.resolve_expression(guard);
                     }
                     self.resolve_block(&arm.block);
                     self.pop_scope(arm.block.span);
@@ -895,8 +943,19 @@ impl<'a> ModuleResolver<'a> {
                         target: ReferenceTarget::GlobalVariant(ty.clone(), variant.clone()),
                     });
                 }
-                if let VariantPayload::Record(fields) = payload {
-                    self.resolve_field_patterns(fields);
+                match payload {
+                    VariantPayload::Record(fields) => self.resolve_field_patterns(fields),
+                    VariantPayload::Positional(elements) => {
+                        for element in elements {
+                            self.resolve_pattern(element);
+                        }
+                    }
+                    VariantPayload::None | VariantPayload::Binding(..) => {}
+                }
+            }
+            PatternKind::Or(alternatives) => {
+                for alternative in alternatives {
+                    self.resolve_pattern(alternative);
                 }
             }
             PatternKind::Record(fields) => self.resolve_field_patterns(fields),
@@ -942,6 +1001,45 @@ impl<'a> ModuleResolver<'a> {
         }
         for argument in &ty.associated {
             self.resolve_type(&argument.ty);
+        }
+    }
+
+    /// The type path at the head of an expression: `Self` in an impl is the
+    /// impl's type by name, as if the name were written, and `Self.Circle`
+    /// its variant (01 §05.04.01). Any other path, and `Self` in a trait or
+    /// outside an impl, is a type path.
+    fn resolve_expression_path(&mut self, path: &[String], span: Span, node: NodeId) {
+        let target = match (path.first(), &self.self_type) {
+            (Some(head), Some(target)) if head == "Self" && self.trait_self.is_none() => {
+                target.clone()
+            }
+            _ => return self.resolve_type_path(path, span, node),
+        };
+        let key = match path {
+            [_] => Some(target.clone()),
+            [_, name] => self
+                .symbols
+                .get(&(
+                    module_id(&target.module),
+                    Namespace::Variant,
+                    SymbolKey::member_name(&target.name, name),
+                ))
+                .map(|symbol| symbol.key.clone()),
+            _ => None,
+        };
+        let range = self.module.source.range(span);
+        match key {
+            Some(key) => self.references.push(ResolvedReference {
+                name: path.join("."),
+                range,
+                node: self.module.key(node),
+                target: ReferenceTarget::Global(key),
+            }),
+            None => self.error(
+                "R0007",
+                format!("`{}` is not a variant of `{}`", path.join("."), target.name),
+                range,
+            ),
         }
     }
 
@@ -1113,6 +1211,12 @@ impl<'a> ModuleResolver<'a> {
             self.resolve_expression(value);
             return;
         };
+        // `Self.from(x)`: the impl's type, or the trait's `Self` in a
+        // default body (01 §05.04.01).
+        if name == "Self" {
+            self.resolve_expression_path(std::slice::from_ref(name), value.span, value.id);
+            return;
+        }
         let has_local = self
             .scopes
             .iter()
@@ -1168,6 +1272,43 @@ impl<'a> ModuleResolver<'a> {
     }
 
     pub(super) fn resolve_value_name(&mut self, name: &str, span: Span, node: NodeId) {
+        if name == "Self" {
+            self.error(
+                "R0005",
+                "`Self` names a type, not a value: call one of its functions, as in `Self.from(x)`",
+                self.module.source.range(span),
+            );
+            return;
+        }
+        if !self.find_value_name(name, span, node) {
+            let range = self.module.source.range(span);
+            self.error("R0005", format!("name `{name}` is not declared"), range);
+        }
+    }
+
+    /// A pipeline stage: a callee that is an unqualified name found nowhere
+    /// in scope is left open for the type checker (06 §15.08
+    /// "Pipeline-directed names").
+    fn resolve_stage(&mut self, stage: &Expression) {
+        let (callee, arguments) = match &stage.kind {
+            ExpressionKind::Call { callee, arguments } => (callee.as_ref(), arguments.as_slice()),
+            _ => (stage, &[][..]),
+        };
+        let ExpressionKind::Name(name) = &callee.kind else {
+            self.resolve_expression(stage);
+            return;
+        };
+        if !self.find_value_name(name, callee.span, callee.id) {
+            self.open_stages.insert(self.module.key(callee.id));
+        }
+        for argument in arguments {
+            self.resolve_expression(argument);
+        }
+    }
+
+    /// Records the reference `name` makes when it is in scope; `false`
+    /// when it is found nowhere.
+    fn find_value_name(&mut self, name: &str, span: Span, node: NodeId) -> bool {
         let range = self.module.source.range(span);
         let reference = self.module.key(node);
         if let Some((depth, local)) = self
@@ -1215,7 +1356,7 @@ impl<'a> ModuleResolver<'a> {
                     declaration,
                 });
             }
-            return;
+            return true;
         }
 
         let current_module = module_id(&self.module.module_path);
@@ -1257,7 +1398,7 @@ impl<'a> ModuleResolver<'a> {
                 node: reference,
                 target: ReferenceTarget::Global(symbol.key.clone()),
             });
-            return;
+            return true;
         }
 
         // For unqualified names, also check variants — a bare variant name like
@@ -1282,10 +1423,33 @@ impl<'a> ModuleResolver<'a> {
                     target: ReferenceTarget::GlobalVariant(module_part, variant_name.to_owned()),
                 });
             }
-            return;
+            return true;
         }
+        false
+    }
 
-        self.error("R0005", format!("name `{name}` is not declared"), range);
+    /// A then-block, with the names the condition's `is` tests bind when
+    /// it holds (01 §05.03 "`is` expressions").
+    fn resolve_then_block(&mut self, condition: &Expression, then_block: &crate::ast::Block) {
+        self.push_scope();
+        self.declare_condition_bindings(condition);
+        self.resolve_block(then_block);
+        self.pop_scope(then_block.span);
+    }
+
+    /// Declares what `condition` binds when it holds: an `is` test's names,
+    /// through `&&`, and never under `!` or `||`.
+    fn declare_condition_bindings(&mut self, condition: &Expression) {
+        let mut bindings = Vec::new();
+        condition_bindings(condition, &mut bindings);
+        for (name, span, node) in bindings {
+            self.insert_local(
+                name,
+                LocalKind::MatchBinding,
+                self.module.source.range(span),
+                node,
+            );
+        }
     }
 
     /// R0011: `this` is valid only as a method's first parameter (06 §15.06).
@@ -1412,7 +1576,26 @@ fn collect_pattern_bindings(pattern: &Pattern, bindings: &mut Vec<(String, Span,
                 bindings.push((name.clone(), *span, *node))
             }
             VariantPayload::Record(fields) => collect_field_bindings(fields, bindings),
+            VariantPayload::Positional(elements) => {
+                for element in elements {
+                    collect_pattern_bindings(element, bindings);
+                }
+            }
         },
+        // The alternatives bind the same names on the same nodes; the type
+        // checker reports one that differs.
+        PatternKind::Or(alternatives) => {
+            let mut seen = std::collections::HashSet::new();
+            for alternative in alternatives {
+                let mut each = Vec::new();
+                collect_pattern_bindings(alternative, &mut each);
+                for binding in each {
+                    if seen.insert(binding.2) {
+                        bindings.push(binding);
+                    }
+                }
+            }
+        }
         PatternKind::Record(fields) => collect_field_bindings(fields, bindings),
         PatternKind::Binding { name } | PatternKind::Reference { name, .. } => {
             bindings.push((name.clone(), pattern.span, pattern.id))
@@ -1481,6 +1664,26 @@ fn escaping_lambdas(value: &Expression, escaping: &mut BTreeSet<NodeId>) {
                     escaping_lambdas(argument, escaping);
                 }
             }
+        }
+        _ => {}
+    }
+}
+
+/// The names `condition` binds when it holds (01 §05.03 "`is`
+/// expressions"): an `is` test's, and those of both sides of `&&`.
+pub(crate) fn condition_bindings(
+    condition: &Expression,
+    bindings: &mut Vec<(String, Span, NodeId)>,
+) {
+    match &condition.kind {
+        ExpressionKind::Is { pattern, .. } => collect_pattern_bindings(pattern, bindings),
+        ExpressionKind::Binary {
+            operator: crate::ast::BinaryOperator::And,
+            left,
+            right,
+        } => {
+            condition_bindings(left, bindings);
+            condition_bindings(right, bindings);
         }
         _ => {}
     }

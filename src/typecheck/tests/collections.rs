@@ -68,7 +68,7 @@ fn accepts_string_literals_as_borrowed_text() {
         "let name(): str { return \"struck\"; }\
          let same(a: str, b: str): bool { return a == b; }\
          let again(a: str): str { return a; }\
-         @effects(panic) let main(): i32 { let s: str = \"hi\"; let o = Option.Some { value: 1; }; \
+         let main(): i32 { let s: str = \"hi\"; let o = Option.Some { value: 1; }; \
            if (same(s, name())) { panic(\"x\"); } return o |> Option.expect(\"none\"); }",
     );
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -113,10 +113,7 @@ fn accepts_vectors_and_arrays_as_slices_and_strings_as_str() {
             "T0002",
         ),
         ("let g(v: Vec<bool>) { let s: Slice<i32> = v; }", "T0002"),
-        (
-            "let g(v: Vec<i32>) { let s: ViewMut<Slice<i32>> = v; }",
-            "T0002",
-        ),
+        ("let g(v: Vec<i32>) { let s: SliceMut<i32> = v; }", "T0002"),
         ("let g(mut t: String) { let s: ViewMut<str> = t; }", "T0002"),
     ] {
         let diagnostics = check_source("", source);
@@ -131,7 +128,7 @@ fn accepts_vectors_and_arrays_as_slices_and_strings_as_str() {
 fn accepts_indexing_slicing_and_iterating_collections() {
     let diagnostics = check_source(
         "",
-        "@effects(alloc) let main(): i32 {\
+        "let main(): i32 {\
            let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1);\
            v[0] = 5;\
            let a: Array<i32, 3> = Array.filled(2);\
@@ -140,7 +137,7 @@ fn accepts_indexing_slicing_and_iterating_collections() {
            let t: Slice<i32> = a[1..3];\
            let u: Slice<i32> = s[0..1];\
            let w: i32 = s[0] + t[0] + u[0];\
-           let m: ViewMut<Slice<i32>> = v[0..1];\
+           let m: SliceMut<i32> = v[0..1];\
            m[0] = 2;\
            let mut total = 0;\
            for (let x in v) { total = total + x; }\
@@ -154,7 +151,7 @@ fn accepts_indexing_slicing_and_iterating_collections() {
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     let body = |text: &str| {
         format!(
-            "@effects(alloc) let main() {{ let mut v: Vec<i32> = Vec.new(); \
+            "let main() {{ let mut v: Vec<i32> = Vec.new(); \
              let w: Vec<i32> = Vec.new(); let n: i32 = 3; {text} }}"
         )
     };
@@ -177,7 +174,7 @@ fn accepts_indexing_slicing_and_iterating_collections() {
 fn accepts_the_collection_operations_with_their_types() {
     let diagnostics = check_source(
         "type P = { x: i32; }",
-        "@effects(alloc) let main(): usize {\
+        "let main(): usize {\
            let mut v: Vec<P> = Vec.new();\
            Vec.push(mut v, P { x: 1; });\
            Vec.insert(mut v, 0, P { x: 2; });\
@@ -271,7 +268,7 @@ fn rejects_a_vec_callback_where_a_slice_callback_is_expected() {
 fn rejects_string_ordered_against_str() {
     let diagnostics = check_source(
         "",
-        "@effects(alloc) let main(): bool { let s = String.from(\"a\"); return s < \"b\"; }",
+        "let main(): bool { let s = String.from(\"a\"); return s < \"b\"; }",
     );
     assert!(has_code(&diagnostics, "T0002"), "{diagnostics:?}");
 }
@@ -280,7 +277,62 @@ fn rejects_string_ordered_against_str() {
 fn accepts_string_and_str_in_equality_only() {
     let diagnostics = check_source(
         "",
-        "@effects(alloc) let main(): bool { let s = String.from(\"a\"); return s == \"a\" && \"b\" != s; }",
+        "let main(): bool { let s = String.from(\"a\"); return s == \"a\" && \"b\" != s; }",
     );
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+// 02 §06.01.07 "`SliceMut<T>`": `ViewMut<Slice<T>>` is T0097, and its
+// proven repair writes `SliceMut<T>`.
+#[test]
+fn rejects_view_mut_of_a_slice_with_a_repair() {
+    let diagnostics =
+        parse_diagnostics("let left(mut v: Vec<i32>): ViewMut<Slice<i32>> { return v[0..1]; }");
+    assert_eq!(codes(&diagnostics), ["T0097"], "{diagnostics:?}");
+    let edits: Vec<&str> = diagnostics[0].repairs[0]
+        .edits
+        .iter()
+        .map(|edit| edit.replacement.as_str())
+        .collect();
+    assert_eq!(edits, ["SliceMut<i32>"], "{diagnostics:?}");
+}
+
+// 02 §06.01.07 "`SliceMut<T>`": a `SliceMut<T>` parameter is T0084, and
+// its repair writes `mut s: Slice<T>`.
+#[test]
+fn rejects_a_slice_mut_parameter_with_a_repair() {
+    let diagnostics = parse_diagnostics("let fill(s: SliceMut<i32>) { }");
+    assert_eq!(codes(&diagnostics), ["T0084"], "{diagnostics:?}");
+    let edits: Vec<&str> = diagnostics[0].repairs[0]
+        .edits
+        .iter()
+        .map(|edit| edit.replacement.as_str())
+        .collect();
+    assert_eq!(edits, ["Slice<i32>", "mut "], "{diagnostics:?}");
+}
+
+// 02 §06.01.07 "`SliceMut<T>`": a `SliceMut<T>` reads where a `Slice<T>`
+// is wanted, with no mark for a read parameter and `mut` for a writing one.
+#[test]
+fn accepts_a_slice_mut_read_as_a_slice() {
+    let diagnostics = check_source(
+        "",
+        "let total(s: Slice<i32>): i32 { return s[0]; }\
+         let zero(mut s: Slice<i32>) { s[0] = 0; }\
+         let main(): i32 {\
+           let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1);\
+           let m: SliceMut<i32> = v[0..1];\
+           zero(mut m);\
+           let read: Slice<i32> = m;\
+           return total(m) + read[0] + i32.fromLossy(Slice.len(m));\
+         }",
+    );
+    assert!(codes(&diagnostics).is_empty(), "{diagnostics:?}");
+}
+
+/// The diagnostics the parser and resolver give `source`.
+fn parse_diagnostics(source: &str) -> Vec<crate::diagnostic::Diagnostic> {
+    let project = TempProject::with_source("slice-mut", source);
+    let loaded = crate::project::load_project(project.path()).unwrap();
+    crate::resolver::resolve_project(&loaded).diagnostics
 }

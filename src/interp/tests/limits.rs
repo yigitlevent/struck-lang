@@ -66,7 +66,7 @@ fn accepts_vec_try_push_past_the_budget_returning_the_element() {
     let source = "type P = { x: i32; }";
     let given_back = run_with_budget(
         source,
-        "@effects(alloc) let main(): i32 { let mut v: Vec<P> = Vec.new();\
+        "let main(): i32 { let mut v: Vec<P> = Vec.new();\
            let r = Vec.tryPush(mut v, P { x: 7; });\
            return match (r) { Result.Ok ok => { 0 } Result.Err err => { err.error.value.x } }; }",
         0,
@@ -78,7 +78,7 @@ fn accepts_vec_try_push_past_the_budget_returning_the_element() {
     );
     let aborted = run_with_budget(
         source,
-        "@effects(alloc) let main() { let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1); }",
+        "let main() { let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1); }",
         0,
     );
     assert!(
@@ -88,8 +88,8 @@ fn accepts_vec_try_push_past_the_budget_returning_the_element() {
     // One buffer each, freed with its owner: two in turn fit a budget of 1.
     let reused = run_with_budget(
         source,
-        "@effects(alloc) let fill(): usize { let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1); Vec.push(mut v, 2); return Vec.len(v); }\
-         @effects(alloc) let main(): usize { let a = fill(); let b = fill(); \
+        "let fill(): usize { let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1); Vec.push(mut v, 2); return Vec.len(v); }\
+         let main(): usize { let a = fill(); let b = fill(); \
            let arena = Arena.new(); let mut s = String.newIn(arena); String.push(mut s, \"x\"); return a + b + String.len(s); }",
         1,
     );
@@ -100,7 +100,7 @@ fn accepts_vec_try_push_past_the_budget_returning_the_element() {
 fn accepts_a_loop_over_a_range_of_indexes() {
     let got = returns(
         "",
-        "@effects(alloc) let main(): i32 { let mut v: Vec<i32> = Vec.withCapacity(3);\
+        "let main(): i32 { let mut v: Vec<i32> = Vec.withCapacity(3);\
            Vec.push(mut v, 5); Vec.push(mut v, 6); Vec.push(mut v, 7);\
            let mut sum = 0; for (let i in 1..Vec.len(v)) { sum = sum + v[i]; }\
            for (let i in 2..2) { sum = 100; }\
@@ -141,7 +141,7 @@ fn accepts_table_try_forms_past_the_budget_giving_the_rows_back() {
         TABLES,
         &format!(
             "{TABLE_IDS}\
-             @effects(alloc) let main(): i32 {{\
+             let main(): i32 {{\
                let mut t: Table<Player> = Table.new();\
                let a = match (Table.tryPush(mut t, make(1))) {{ Result.Ok ok => {{ 0 }} Result.Err err => {{ err.error.value.id }} }};\
                let b = match (Table.tryPushHandle(mut t, make(2))) {{ Result.Ok ok => {{ 0 }} Result.Err err => {{ err.error.value.id }} }};\
@@ -162,7 +162,7 @@ fn accepts_table_try_forms_past_the_budget_giving_the_rows_back() {
     );
     let aborted = run_with_budget(
         TABLES,
-        &format!("{TABLE_IDS} @effects(alloc) let main() {{ let mut t: Table<Player> = Table.new(); Table.insert(mut t, 0, make(1)); }}"),
+        &format!("{TABLE_IDS} let main() {{ let mut t: Table<Player> = Table.new(); Table.insert(mut t, 0, make(1)); }}"),
         0,
     );
     assert!(

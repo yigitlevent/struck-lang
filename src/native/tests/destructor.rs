@@ -105,7 +105,7 @@ fn accepts_a_borrow_of_a_module_level_string() {
         "let greeting = String.from(\"hi\");\
          let limit = 3;\
          let first(n: i32): i32 { return n; }\
-         @effects(io) let main(): unit {\
+         let main(): unit {\
            print(greeting);\
            let again: View<String<Global>> = greeting;\
            print(again);\
@@ -121,7 +121,7 @@ fn accepts_an_interpolated_literal_at_module_level() {
     prints(
         "let name = \"world\";\
          let greeting: String = \"hello {name}!\";\
-         @effects(io) let main(): unit { print(greeting); }",
+         let main(): unit { print(greeting); }",
         &["hello world!"],
     );
 }
@@ -132,7 +132,7 @@ fn accepts_a_borrow_of_a_field_of_a_module_level_record() {
         "type Config = { pub name: String; pub level: i32; }",
         "let config = Config { name: String.from(\"prod\"); level: 2; };\
          let level(n: i32): i32 { return n; }\
-         @effects(io) let main(): unit {\
+         let main(): unit {\
            print(config.name);\
            if (level(config.level) == 2) { print(\"two\"); }\
          }",

@@ -667,10 +667,14 @@ impl<'a> TypeChecker<'a> {
                     let written = ty.references.is_empty();
                     match self.mode_parameter_type(module, mode, &ty) {
                         // A record read crosses by address, `Copy` or not
-                        // (04 §12.05).
+                        // (04 §12.05); a raw pointer is an address itself
+                        // (02 §06.06) and a handle a `u64` (04 §12.06).
                         Type::Named(key, arguments)
                             if mode == ParameterMode::Read
                                 && written
+                                && !super::is_prelude_type(&key, "Pointer")
+                                && !super::is_prelude_type(&key, "PointerMut")
+                                && !super::is_prelude_type(&key, "Handle")
                                 && matches!(
                                     self.declarations.type_definitions.get(&key),
                                     Some((_, declaration))

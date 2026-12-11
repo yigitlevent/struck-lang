@@ -20,7 +20,7 @@ let main(): i32 {
 
 1. [`Send` and `Sync`](./10.01.01-send-and-sync.md): the two capabilities, and which types have them.
 2. [Capabilities of `dyn` types](./10.01.02-capabilities-of-dyn-types.md): `dyn Trait + Send + Sync`.
-3. [Manual capabilities](./10.01.03-manual-capabilities.md): `unsafe impl Send` and `unsafe impl Sync`.
+3. [Manual capabilities](./10.01.03-manual-capabilities.md): `unsafe when Send` and `unsafe when Sync`.
 4. [Threads](./10.01.04-threads.md): `Thread.spawn`, `JoinHandle.join`, message passing.
 5. [`parallel for` shares its body](./10.01.05-parallel-for-shares-its-body.md): what a parallel loop's body must be `Sync` and `Send` for.
 6. [Scoped threads](./10.01.06-scoped-threads.md): `Thread.scope`, threads that borrow from the stack.
@@ -43,7 +43,7 @@ let main(): i32 {
 | --- | --- |
 | T0079 | A type lacks a `Send` or `Sync` bound it needs |
 | P0022 | A name other than `Send` or `Sync` follows `+` in a `dyn` type |
-| T0080 | `impl Send` or `impl Sync` without `unsafe`, or `unsafe impl` of another trait or of an impl without a trait |
+| T0080 | `when Send` or `when Sync` without `unsafe`, or `unsafe` on another section or on a block |
 | O0005 | A spawned closure borrows, or a scoped thread borrows what ends before the join |
 | O0004 | Two scoped threads write one local, or the scope writes a local a thread borrows |
 

@@ -1,0 +1,54 @@
+#!/bin/sh
+# Runs CI's checks on the staged files before a commit: format and lints
+# for Rust, JSON and the type check for the VS Code extension. Unstaged
+# changes are left out. Skip with --no-verify.
+set -e
+root="$(git rev-parse --show-toplevel)"
+cd "$root"
+
+staged="$(git diff --cached --name-only --diff-filter=ACMRD)"
+rust=no
+extension=no
+if echo "$staged" | grep -qE '\.rs$|^Cargo\.(toml|lock)$|^rust-toolchain\.toml$'; then
+    rust=yes
+fi
+if echo "$staged" | grep -q '^editors/vscode/'; then
+    extension=yes
+fi
+# A commit that stages none of these can't break the checks.
+if [ "$rust" = no ] && [ "$extension" = no ]; then
+    exit 0
+fi
+
+# Copy the staged files out of the working tree; the build folder is kept
+# between commits.
+dir="$root/target/pre-commit"
+rm -rf "$dir/src"
+mkdir -p "$dir"
+git checkout-index --all --prefix="$dir/src/"
+
+if [ "$rust" = yes ]; then
+    cd "$dir/src"
+    export CARGO_TARGET_DIR="$dir/build"
+    echo "pre-commit: cargo fmt --check (staged files)"
+    cargo fmt --all -- --check
+    echo "pre-commit: cargo clippy (staged files)"
+    cargo clippy --all-targets --locked -- -D warnings
+fi
+
+if [ "$extension" = yes ]; then
+    cd "$dir/src/editors/vscode"
+    echo "pre-commit: extension JSON (staged files)"
+    find . -name '*.json' -exec node -e '
+        for (const file of process.argv.slice(1)) {
+            try { JSON.parse(require("fs").readFileSync(file, "utf8")); }
+            catch (error) { console.error(file + ": " + error.message); process.exitCode = 1; }
+        }' {} +
+    if [ ! -d "$root/editors/vscode/node_modules" ]; then
+        echo "pre-commit: run npm ci in editors/vscode first" >&2
+        exit 1
+    fi
+    ln -sfn "$root/editors/vscode/node_modules" node_modules
+    echo "pre-commit: extension type check (staged files)"
+    npm run --silent typecheck
+fi

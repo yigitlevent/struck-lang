@@ -194,11 +194,11 @@ fn accepts_inspecting_traits_and_the_traits_a_type_implements() {
     let project = temp_project(
         "type Counter = { count: i32; }\
          trait Stream = { type Item; let next(mut this): Option<Self.Item>; }\
-         trait From<T> = { let from(move value: T): Self; }\
-         impl Stream for Counter = { type Item = i32; let next(mut this): Option<Self.Item>; }\
-         impl From<i32> for Counter = { let from(value: i32): Self; }",
-        "impl Stream for Counter = { let next(this) { return Option.None; } }\
-         impl From<i32> for Counter = { let from(value) { return { count: value }; } }",
+         trait Convert<T> = { let from(move value: T): Self; }\
+         impl Counter = { when Stream { type Item = i32; } }\
+         impl Counter = { when Convert<i32>; }",
+        "impl Counter = { when Stream { let next(this) { return Option.None; } } }\
+         impl Counter = { when Convert<i32> { let from(value) { return { count: value }; } } }",
     );
     let sai = sai(&project);
     let sequence = call(
@@ -211,7 +211,7 @@ fn accepts_inspecting_traits_and_the_traits_a_type_implements() {
     let from = call(
         &sai,
         "type.inspect",
-        json!({ "type": { "module": "main", "name": "From" } }),
+        json!({ "type": { "module": "main", "name": "Convert" } }),
     );
     assert_eq!(from["type_parameters"], json!(["T"]), "{from}");
     let counter = call(
@@ -225,7 +225,7 @@ fn accepts_inspecting_traits_and_the_traits_a_type_implements() {
             {
                 "kind": "named",
                 "module": "main",
-                "name": "From",
+                "name": "Convert",
                 "arguments": [{ "kind": "primitive", "name": "i32" }]
             },
             { "kind": "named", "module": "main", "name": "Stream", "arguments": [] }
@@ -267,8 +267,8 @@ fn accepts_inspecting_a_where_predicate_on_another_type() {
     let project = temp_project(
         "type Pair<T> = { a: T; b: T; }\
          trait Echo = { let echo(this): i32; }\
-         impl<T: Echo> Echo for Pair<T> = { let echo(this): i32; }",
-        "impl<T: Echo> Echo for Pair<T> = { let echo(this) { return this.a.echo(); } }\
+         impl<T: Echo> Pair<T> = { when Echo; }",
+        "impl<T: Echo> Pair<T> = { when Echo { let echo(this) { return this.a.echo(); } } }\
          let both<T>(move p: Pair<T>): i32 where T: Copy, Pair<T>: Echo { return p.echo(); }",
     );
     let sai = sai(&project);
@@ -354,10 +354,10 @@ fn accepts_inspecting_operator_traits_and_a_types_operator_impls() {
     let project = TempProject::with_files(
         "sai",
         "type Vec2 = { x: f32; y: f32; }\
-         impl Add for Vec2 = { type Output = Vec2; let add(move this: Self, move other: Self): Vec2; }\
-         impl Eq for Vec2 = { let eq(this, other: Self): bool; }",
- "impl Add for Vec2 = { let add(this, other) { return Vec2 { x: this.x + other.x; y: this.y + other.y; }; } }\
-         impl Eq for Vec2 = { let eq(this, other) { return this.x == other.x && this.y == other.y; } }",
+         impl Vec2 = { when Add { type Output = Vec2; let add(move this: Self, move other: Self): Vec2; } }\
+         impl Vec2 = { when Eq; }",
+ "impl Vec2 = { when Add { let add(this, other) { return Vec2 { x: this.x + other.x; y: this.y + other.y; }; } } }\
+         impl Vec2 = { when Eq { let eq(this, other) { return this.x == other.x && this.y == other.y; } } }",
     );
     let sai = sai(&project);
     let add = call(
@@ -394,9 +394,9 @@ fn accepts_inspecting_operator_traits_and_a_types_operator_impls() {
 fn accepts_inspecting_which_user_types_are_copy() {
     let project = TempProject::with_files(
         "sai",
-        "type Point = { x: i32; } impl Copy for Point = {}\
+        "type Point = { x: i32; } impl Point = { when Copy; }\
          type Guard = { id: i32; } impl Guard = { let drop(mut this): unit; }\
-         impl Copy for Guard = {}",
+         impl Guard = { when Copy; }",
         "impl Guard = { let drop(mut this) {} }",
     );
     let sai = sai(&project);
@@ -428,10 +428,10 @@ fn rejects_a_false_pure_through_a_bound_or_a_dyn() {
         "@dyn trait Check = { let check(this): i32; }\
          type Calm = { v: i32; }\
          type Wild = { v: i32; }\
-         impl Check for Calm = { let check(this): i32; }\
-         impl Check for Wild = { let check(this): i32; }",
-        "impl Check for Calm = { let check(this) { return this.v; } }\
-         impl Check for Wild = { let check(this) { panic(\"wild\"); return 0; } }\
+         impl Calm = { when Check; }\
+         impl Wild = { when Check; }",
+        "impl Calm = { when Check { let check(this) { return this.v; } } }\
+         impl Wild = { when Check { let check(this) { panic(\"wild\"); return 0; } } }\
          let apply<F>(move f: F): i32 where F: Fn() -> i32 { return f(); }\
          let forward<G>(move g: G): i32 where G: Fn() -> i32 { return apply(move g); }\
          let viaBound<C>(item: C): i32 where C: Check { return item.check(); }\
@@ -505,5 +505,53 @@ fn accepts_inspecting_an_inherited_method() {
     assert!(
         own.get("inherited_from").is_none_or(Value::is_null),
         "a written method isn't inherited {own}"
+    );
+}
+
+#[test]
+fn accepts_inspecting_an_inherited_method_as_declared_and_an_impl_method_as_computed() {
+    // 03 §09.03.01: a trait states its methods' effects; an impl's body is
+    // computed.
+    let project = temp_project(INHERITED_TYPES, INHERITED_SOURCE);
+    let sai = sai(&project);
+    initialize_at(&sai, "1.21.0");
+    for (name, declared) in [("Square.doubled", true), ("Square.area", false)] {
+        let inspected = call(
+            &sai,
+            "symbol.inspect",
+            json!({ "symbol": { "module": "main", "name": name, "kind": "method" } }),
+        );
+        assert_eq!(
+            inspected["effects_declared"],
+            json!(declared),
+            "`{name}`: {inspected}"
+        );
+    }
+}
+
+#[test]
+fn accepts_inspecting_a_section_method_with_the_trait_as_its_signature_source() {
+    // 01 §05.04.06: the `.srd` section doesn't write the signature.
+    let project = temp_project(
+        "type Point = { x: i64; } trait Size = { let size(this): i64; } impl Point = { when Size; }",
+        "impl Point = { when Size { let size(this) { return this.x; } } }\nlet main(): i64 { return Point { x: 1 }.size(); }",
+    );
+    let sai = sai(&project);
+    let symbol = json!({ "symbol": { "module": "main", "name": "Point.size", "kind": "method" } });
+    let before = call(&sai, "symbol.inspect", symbol.clone());
+    assert!(
+        before.get("signature_from").is_none(),
+        "not before 1.22.0 {before}"
+    );
+    initialize_at(&sai, "1.22.0");
+    let inspected = call(&sai, "symbol.inspect", symbol);
+    assert_eq!(
+        inspected["signature"]["result"]["name"], "i64",
+        "{inspected}"
+    );
+    assert_eq!(
+        inspected["signature_from"],
+        json!({ "module": "main", "name": "Size", "kind": "trait" }),
+        "{inspected}"
     );
 }

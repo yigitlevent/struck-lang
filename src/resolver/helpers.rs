@@ -285,6 +285,22 @@ pub(super) fn collect_methods(
         // toolchain's too, so the project must own the trait.
         let blanket = matches!(implementation.target.path.as_slice(), [name]
             if implementation.type_parameters.iter().any(|parameter| &parameter.name == name));
+        // A block on a type parameter adds sections to every type its
+        // bounds admit, and nothing else (01 §05.04.06).
+        if blanket && implementation.trait_ref.is_none() {
+            for method in &implementation.methods {
+                diagnostics.push(Diagnostic::error(
+                    "R0028",
+                    format!(
+                        "`{}` is a method on every type `{}` stands for; a block on a type parameter holds only `when` sections",
+                        method.name,
+                        implementation.target.written()
+                    ),
+                    module.source.range(method.span),
+                ));
+            }
+            continue;
+        }
         if blanket && module.kind == ModuleKind::Schema {
             let trait_key = implementation.trait_ref.as_ref().and_then(|trait_ref| {
                 resolve_type_key(&module.module_path, &trait_ref.path, index, &module_imports)
@@ -296,8 +312,7 @@ pub(super) fn collect_methods(
                     diagnostics.push(Diagnostic::error(
                         "R0021",
                         format!(
-                            "`impl<{}> {} for {}` implements a toolchain trait for every type; the project implements its own traits that way",
-                            implementation.target.written(),
+                            "`when {}` in a block on `{}` implements a toolchain trait for every type; the project implements its own traits that way",
                             trait_ref.written(),
                             implementation.target.written(),
                         ),
@@ -322,11 +337,11 @@ pub(super) fn collect_methods(
         let orphan_check = module.kind == ModuleKind::Schema
             && !is_toolchain_module(&module.module_path)
             && is_toolchain_module(&target.module);
-        if orphan_check && implementation.trait_ref.is_none() {
+        if orphan_check && implementation.trait_ref.is_none() && !implementation.only_sections {
             diagnostics.push(Diagnostic::error(
                 "R0021",
                 format!(
-                    "`impl {}` adds methods to a toolchain type; the project adds them through a trait of its own (`impl MyTrait for {}`)",
+                    "`impl {}` adds methods to a toolchain type; the project adds them through a trait of its own (`impl {} = {{ when MyTrait {{ … }} }}`)",
                     implementation.target.written(),
                     implementation.target.written(),
                 ),
@@ -334,25 +349,17 @@ pub(super) fn collect_methods(
             ));
         }
         if let (Some(trait_key), Some(trait_ref)) = (&trait_key, &implementation.trait_ref) {
-            // `Allocator` is sealed (02 §06.03): only the toolchain's
-            // `Global` and `Arena` implement it. `Number` is sealed
-            // (03 §09.04): only the numeric types satisfy it.
-            if module.kind == ModuleKind::Schema
-                && !is_toolchain_module(&module.module_path)
-                && is_toolchain_module(&trait_key.module)
-                && SEALED_TRAITS.contains(&trait_key.name.as_str())
-            {
+            let sealed = SEALED_TRAITS
+                .iter()
+                .find(|(name, _)| *name == trait_key.name);
+            if let Some((_, why)) = sealed.filter(|_| {
+                module.kind == ModuleKind::Schema
+                    && !is_toolchain_module(&module.module_path)
+                    && is_toolchain_module(&trait_key.module)
+            }) {
                 diagnostics.push(Diagnostic::error(
                     "R0022",
-                    format!(
-                        "`{}` is sealed: {}",
-                        trait_ref.written(),
-                        if trait_key.name == "Number" {
-                            "only the numeric types satisfy it"
-                        } else {
-                            "only the toolchain's `Global` and `Arena` implement it"
-                        },
-                    ),
+                    format!("`{}` is sealed: {why}", trait_ref.written()),
                     module.source.range(trait_ref.span),
                 ));
             }
@@ -360,7 +367,7 @@ pub(super) fn collect_methods(
                 diagnostics.push(Diagnostic::error(
                     "R0021",
                     format!(
-                        "`{}` for `{}` implements a toolchain trait for a toolchain type; the project must own the trait or the type, so wrap the type in one of its own (`type My{} = {{ value: {}; }};`)",
+                        "`when {}` in `{}`'s block implements a toolchain trait for a toolchain type; the project must own the trait or the type, so wrap the type in one of its own (`type My{} = {{ value: {}; }};`)",
                         trait_ref.written(),
                         implementation.target.written(),
                         target.name,
@@ -613,5 +620,14 @@ fn is_toolchain_module(module: &[String]) -> bool {
     matches!(module, [name] if name == crate::project::PRELUDE_MODULE || name == "builtin")
 }
 
-/// Toolchain traits a project may not implement (02 §06.03).
-const SEALED_TRAITS: [&str; 2] = ["Allocator", "Number"];
+/// Toolchain traits a project may not implement, each with who does:
+/// `Allocator` (02 §06.03), `Number` (03 §09.04) and `Float`
+/// (01 §05.04.02).
+const SEALED_TRAITS: [(&str, &str); 3] = [
+    (
+        "Allocator",
+        "only the toolchain's `Global` and `Arena` implement it",
+    ),
+    ("Number", "only the numeric types satisfy it"),
+    ("Float", "only `f32` and `f64` satisfy it"),
+];

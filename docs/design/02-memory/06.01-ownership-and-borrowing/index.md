@@ -9,7 +9,7 @@ let find(registry: Slice<Named>, name: str): Option<View<Named>> {
   return Slice.find(registry, (entry: Named) => { return entry.name == name; });
 }
 
-@effects(alloc) let remember(mut history: Vec<Named>, move entry: Named) {
+let remember(mut history: Vec<Named>, move entry: Named) {
   Vec.push(mut history, move entry);
 }
 ```

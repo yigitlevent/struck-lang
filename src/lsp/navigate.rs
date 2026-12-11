@@ -34,6 +34,26 @@ fn parameter_text(target: &SymbolAt) -> String {
     }
 }
 
+/// A type's derived traits (01 §05.04.07): "derived: `Clone`, `Eq`,
+/// `Show`; no `Ord`: its field `owner` (`String`) has none".
+fn derived_text(traits: &[crate::semantic::DerivedTraitInfo]) -> Option<String> {
+    let has: Vec<String> = traits
+        .iter()
+        .filter(|derived| derived.derived)
+        .map(|derived| format!("`{}`", derived.r#trait))
+        .collect();
+    let mut parts = Vec::new();
+    if !has.is_empty() {
+        parts.push(format!("derived: {}", has.join(", ")));
+    }
+    for derived in traits {
+        if let Some(blocked_by) = &derived.blocked_by {
+            parts.push(format!("no `{}`: {blocked_by}", derived.r#trait));
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("; "))
+}
+
 /// What hovering `target` shows: its declaration as code, then the
 /// comment above the declaration.
 pub fn hover(target: &SymbolAt, texts: &mut Texts, encoding: Encoding) -> Hover {
@@ -51,9 +71,16 @@ pub fn hover(target: &SymbolAt, texts: &mut Texts, encoding: Encoding) -> Hover 
         }
         SymbolAtKind::Local => format!("let {}{}", target.name, ty.unwrap_or_default()),
         SymbolAtKind::Field => format!("{}{}", target.name, ty.unwrap_or_default()),
+        _ if target.derived_signature.is_some() => {
+            target.derived_signature.clone().unwrap_or_default()
+        }
         _ => declared
             .as_ref()
             .and_then(|(declaration, text)| signature(text, declaration))
+            .map(|code| match (target.kind, &target.symbol) {
+                (SymbolAtKind::Variant, Some(symbol)) => variant_text(&code, &symbol.name),
+                _ => code,
+            })
             .unwrap_or_else(|| {
                 let name = target
                     .symbol
@@ -78,15 +105,25 @@ pub fn hover(target: &SymbolAt, texts: &mut Texts, encoding: Encoding) -> Hover 
                 }
             }),
     };
-    // Effects the declaration doesn't spell, such as inferred ones.
+    // Effects the declaration doesn't spell: computed ones are marked
+    // (03 §09.03.01).
     let code = if target.effects.is_empty() || code.contains("@effects") {
         code
+    } else if target.effects_computed {
+        format!(
+            "@effects({}) // computed\n{code}",
+            target.effects.join(", ")
+        )
     } else {
         format!("@effects({})\n{code}", target.effects.join(", "))
     };
     let mut value = format!("```struck\n{code}\n```");
     if target.binding == Some(LocalBinding::View) {
         value.push_str("\n\na view of its place: using it moves nothing");
+    }
+    if let Some(derived) = derived_text(&target.derived_traits) {
+        value.push_str("\n\n");
+        value.push_str(&derived);
     }
     // The comments right above each declaration: the `.srd` one, then the
     // `.sr` body's, each once.
@@ -152,6 +189,17 @@ fn signature(text: &str, declaration: &SourceRange) -> Option<String> {
         shown.push_str("\n…");
     }
     (!shown.is_empty()).then_some(shown)
+}
+
+/// A variant's declaration (`| Circle { r: i32 }`) named with its union,
+/// `qualified` (`Shape.Circle { r: i32 }`).
+fn variant_text(declared: &str, qualified: &str) -> String {
+    let written = declared.trim_start().trim_start_matches('|').trim_start();
+    let short = qualified.rsplit('.').next().unwrap_or(qualified);
+    match written.strip_prefix(short) {
+        Some(payload) => format!("{qualified}{payload}"),
+        None => qualified.to_owned(),
+    }
 }
 
 /// The `//` lines right above the declaration, without their markers,

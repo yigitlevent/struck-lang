@@ -1,6 +1,6 @@
 //! The prelude's `Show` impls (02 §07.06), natively and interpreted.
 
-use super::{prints, prints_project};
+use super::{prints, prints_project, returns_project};
 
 // Each line shows one value through `Show.show` and prints it.
 fn shown(values: &[(&str, &str)]) -> String {
@@ -10,7 +10,7 @@ fn shown(values: &[(&str, &str)]) -> String {
             "let v{i}: {ty} = {value}; let mut out{i} = String.new(); v{i}.show(mut out{i}); print(out{i});\n"
         ));
     }
-    format!("@effects(alloc, io) let main(): i32 {{\n{body}return 0;\n}}")
+    format!("let main(): i32 {{\n{body}return 0;\n}}")
 }
 
 // The bounds of each type.
@@ -65,7 +65,7 @@ fn accepts_show_for_every_integer_type() {
 #[test]
 fn accepts_show_for_bool_char_and_text() {
     prints(
-        "@effects(alloc, io) let main(): i32 {
+        "let main(): i32 {
             let mut out = String.new();
             true.show(mut out);
             false.show(mut out);
@@ -87,7 +87,7 @@ fn accepts_show_for_bool_char_and_text() {
 #[test]
 fn accepts_show_through_a_reference_and_a_box() {
     prints(
-        "@effects(alloc, io) let main(): i32 {
+        "let main(): i32 {
             let mut out = String.new();
             let n = 42;
             let r: View<i32> = n;
@@ -109,13 +109,13 @@ fn accepts_show_through_a_reference_and_a_box() {
 #[test]
 fn accepts_show_for_a_project_type() {
     prints_project(
-        "type Point = { x: i32; y: i32; } impl Show for Point = { @effects(alloc) let show(this, mut out: String): unit; }",
-        "impl Show for Point = { let show(this, out) {
+        "type Point = { x: i32; y: i32; } impl Point = { when Show; }",
+        "impl Point = { when Show { let show(this, out) {
             this.x.show(out);
             String.push(out, \",\");
             this.y.show(out);
-        } }
-        @effects(alloc, io) let main(): i32 {
+        } } }
+        let main(): i32 {
             let p = Point { x: 3; y: -4; };
             let r: View<Point> = p;
             let mut out = String.new();
@@ -177,7 +177,7 @@ fn accepts_show_for_floats() {
 #[test]
 fn accepts_string_of_and_with() {
     prints(
-        "@effects(alloc, io) let main(): i32 {
+        "let main(): i32 {
             let n = 42;
             let word: str = \"ab\";
             let x = 2.5;
@@ -198,7 +198,7 @@ fn accepts_string_of_and_with() {
 fn accepts_an_interpolated_string() {
     prints_project(
         "type Disk = { name: String; size: i32; }",
-        "@effects(alloc, io) let main(): i32 {
+        "let main(): i32 {
             let abc = \"Aaaa\";
             let s: String = \"{abc} is awesome!\";
             print(s);
@@ -218,7 +218,7 @@ fn accepts_an_interpolated_string() {
 #[test]
 fn accepts_parts_evaluated_left_to_right() {
     prints(
-        "@effects(alloc, io) let main(): i32 {
+        "let main(): i32 {
             let mut n = 1;
             let first = \"{n}\";
             n = n + 1;
@@ -227,5 +227,21 @@ fn accepts_parts_evaluated_left_to_right() {
             return 0;
         }",
         &["1 then 2, 22"],
+    );
+}
+
+// `IoError` shows and compares from its parts natively as interpreted
+// (02 §08.02, 01 §05.04.07).
+#[test]
+fn accepts_io_error_shown_and_compared_natively() {
+    let source = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/conformance/run/valid/io-error-variants/src/main.sr"),
+    )
+    .unwrap();
+    returns_project(
+        "",
+        &source,
+        "\"NotFound PermissionDenied EndOfInput Interrupted Other { code: 28 } true false false\"",
     );
 }

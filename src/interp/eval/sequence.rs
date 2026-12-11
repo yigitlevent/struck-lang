@@ -34,6 +34,21 @@ fn sequence<'a>(items: Vec<Value<'a>>, owned: bool) -> Value<'a> {
 }
 
 impl<'a> Interpreter<'a> {
+    /// `(a..b)` as a value: the `usize` values from `a` up to `b`
+    /// (02 §07.06.04 "Sequences").
+    pub(super) fn range_sequence(
+        &mut self,
+        start: &'a Expression,
+        end: &'a Expression,
+    ) -> Eval<'a, Value<'a>> {
+        let low = super::collections::index_of(&self.expression(start)?)?;
+        let high = super::collections::index_of(&self.expression(end)?)?;
+        let items = (low..high.max(low))
+            .map(super::transform::usize_value)
+            .collect();
+        Ok(sequence(items, false))
+    }
+
     /// `ty.name` for a name [`is_sequence_operation`] accepts, on argument
     /// values already evaluated.
     pub(super) fn sequence_operation(

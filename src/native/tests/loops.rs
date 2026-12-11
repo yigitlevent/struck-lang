@@ -4,7 +4,7 @@ use super::*;
 
 fn two_vectors(x_length: usize, y_length: usize) -> String {
     format!(
-        "@effects(alloc) let main(): i32 {{\
+        "let main(): i32 {{\
            let mut x: Vec<i32> = Vec.new();\
            let mut y: Vec<i32> = Vec.new();\
            for (let k in 0..{x_length}) {{ Vec.push(mut x, i32.fromLossy(k)); }}\
@@ -51,7 +51,7 @@ fn vectors_loop(x: &[i32], y: &[i32], body: &str) -> String {
             .collect::<String>()
     };
     format!(
-        "@effects(alloc) let main(): i32 {{\
+        "let main(): i32 {{\
            let mut x: Vec<i32> = Vec.new();\
            let mut y: Vec<i32> = Vec.new();\
            {}{}\
@@ -104,14 +104,14 @@ fn rejects_two_overflowing_sites_with_the_earlier_iteration() {
 }
 
 const BODIES: &str = "type Vec2 = { x: f32; y: f32; }\n\
-     impl Copy for Vec2 = {}\n\
+     impl Vec2 = { when Copy; }\n\
      table Body { position: Vec2; velocity: Vec2; mass: f32; }\n";
 
 /// A `rowsMut` loop whose body is `body`, over four rows, returning the
 /// sum of the positions.
 fn rows_loop(body: &str) -> String {
     format!(
-        "@effects(alloc) let main(): i64 {{\
+        "let main(): i64 {{\
            let mut bodies: Table<Body> = Table.new();\
            for (let k in 0..4) {{\
              let p = Vec2 {{ x: f32.fromLossy(k); y: 0.5; }};\

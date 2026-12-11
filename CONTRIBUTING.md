@@ -1,0 +1,78 @@
+# Contributing to Struck
+
+Thanks for wanting to help. This page says how to set up, what a change must include, and how to send it. Everyone who takes part follows the [Code of Conduct](./CODE_OF_CONDUCT.md).
+
+## Before you start
+
+- **Small fix** (a bug, a typo, a wrong diagnostic message): send a pull request.
+- **Anything larger** (new syntax, a new rule, a new library abstraction): open an issue first. Struck is opinionated, and a change to the language is decided in the design documents before it is coded.
+- **A bug report** is a contribution too. Include the source that shows it, the command you ran, and the output of `struck --version`.
+- **A security problem** is reported in private. [SECURITY.md](./SECURITY.md) says what counts and how.
+
+## Set up
+
+You need:
+
+- rustup. `rust-toolchain.toml` picks the version (the crate still builds on 1.85, its minimum).
+- `clang`. CI uses clang 23, and the vectorizer tests pin what that version vectorizes. Without `clang`, the native tests are skipped.
+- Node.js, only if you change the VS Code extension in [`editors/vscode/`](./editors/vscode/).
+
+```sh
+cargo build
+cargo run -- --help        # the commands, from source
+```
+
+Turn on the pre-commit hook once per clone. It runs CI's checks on the staged files: format and Clippy when the commit stages Rust files, and JSON and the type check when it stages files of the VS Code extension:
+
+```sh
+git config core.hooksPath .githooks
+```
+
+## Make the change
+
+[AGENTS.md](./AGENTS.md) holds the layout of the repository, the rules and the code style. It is written for people and for coding agents. The rules that matter most:
+
+1. **The design documents are the source of truth.** [`docs/design/`](./docs/design/00-intro.md) is the language reference, and the code follows it. A change to a rule changes its page in the same pull request. The table "Docs to update with code" in AGENTS.md says which folder.
+2. **Tests come first.** Every new rule starts as a failing test. Language rules are pinned as conformance fixtures in `tests/fixtures/conformance/<concern>/{valid,invalid}/`.
+3. **Every diagnostic has a code.** Register a new code in `src/diagnostic/catalog.rs`. A code has one rule.
+4. **No golden may break by accident.** If your change is meant to move a pinned output, re-pin it with `scripts/bless.sh` (`scripts/bless.sh all` for the conformance pins too) and review every file that changed.
+5. **Never bump a version or edit a `CHANGELOG.md`.** The release tooling writes both from the commit messages.
+
+## Check it
+
+CI runs these, and a pull request must pass all of them:
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --all-targets --locked
+```
+
+For the VS Code extension, run `npm run typecheck` and `npm run build` in `editors/vscode/`.
+
+A change to markdown alone needs no test run, except the design pages and the site's table of contents (`docs/design/`, `docs/learn/`, `docs/SUMMARY.md`), which `cargo test --test docs` checks.
+
+## Commit messages
+
+Commits follow [Conventional Commits](https://www.conventionalcommits.org/). The type decides the next version, so pick it with care:
+
+| Type | Use it for | Release |
+| --- | --- | --- |
+| `fix:` | A bug fix | Patch |
+| `feat:` | A new feature | Minor |
+| `feat!:` or a `BREAKING CHANGE:` footer | A change that breaks existing programs | Major (minor while below 1.0) |
+| `perf:`, `revert:` | A speed-up, a revert | Listed in the notes |
+| `docs:`, `refactor:`, `test:`, `ci:`, `chore:` | Everything else | None |
+
+A commit counts for the component whose folder it changes: the compiler (the crate at the root) or the VS Code extension (`editors/vscode/`).
+
+## Send the pull request
+
+1. Fork the repository and branch from `dev`.
+2. Open the pull request against **`dev`**. A pull request to `main` is closed automatically.
+3. Say what the change does and why. Link the issue if there is one.
+4. Keep one concern per pull request. A fix and an unrelated cleanup are two pull requests.
+
+## License
+
+Struck is under the [MIT license](./LICENSE). By contributing, you agree that your contribution is under the same license.

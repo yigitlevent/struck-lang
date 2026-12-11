@@ -5,7 +5,7 @@
 Exclusive ownership and borrowing are preferred. Reference counting is never implicit. Shared mutable state always goes through one of the types below. Locks are not poisoned, because a panic aborts the process ([03 §09.05](../../03-functional/09.05-error-handling-and-panic-model.md)).
 
 ```struck
-@effects(alloc) let main(): i32 {
+let main(): i32 {
   let shared = Rc.new(Cell.new(1));
   let other = shared.clone();
   Cell.set(other, 5);
@@ -39,4 +39,4 @@ What `Send` and `Sync` mean is in [03 §10.01](../../03-functional/10.01-concurr
 ## See also
 
 - [§06.05 Destruction](../06.05-destruction.md): when a shared value is destroyed, and why a cycle is not.
-- [§08.02 Standard library layers](../08.02-standard-library-layers.md): the `concurrent` layer.
+- [§08.02 Standard library layers](../08.02-standard-library-layers/index.md): the `concurrent` layer.

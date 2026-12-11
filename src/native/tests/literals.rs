@@ -348,7 +348,7 @@ fn accepts_literals_typed_by_a_later_use_natively() {
         "let total(values: Slice<i64>): i64 {\
            return Slice.fold(values, 0, (sum: i64, x: i64) => { return sum + x; });\
          }\
-         @effects(alloc) let main(): i64 {\
+         let main(): i64 {\
            let v = Option.Some { value: 4000000000; };\
            let wide: Option<i64> = v;\
            let f = () => { return 3000000000; };\
@@ -364,7 +364,7 @@ fn accepts_literals_typed_by_a_later_use_natively() {
 #[test]
 fn accepts_a_literal_from_a_spawned_closure_typed_by_its_join_natively() {
     returns(
-        "@effects(alloc, io, panic, block) let main(): i64 {\
+        "let main(): i64 {\
            let h = Thread.spawn(move () => { return 5000000000; });\
            return JoinHandle.join(move h);\
          }",

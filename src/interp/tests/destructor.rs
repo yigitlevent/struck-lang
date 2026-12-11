@@ -60,9 +60,9 @@ fn accepts_a_record_update_that_destroys_the_replaced_fields_of_its_base() {
 fn accepts_dropped_elements_destroyed_in_index_order() {
     let (outcome, log) = drops(
         "",
-        "@effects(alloc) let make(): Vec<Guard> { let mut v: Vec<Guard> = Vec.new();\
+        "let make(): Vec<Guard> { let mut v: Vec<Guard> = Vec.new();\
            for (let mut k = 0; k < 4; k = k + 1) { Vec.push(mut v, Guard { id: k; }); } return v; }\
-         @effects(alloc) let main(): i32 {\
+         let main(): i32 {\
            let kept: Vec<Guard> = Vec.filter(make(), (g: Guard) => { return g.id == 1; });\
            let found = match (Vec.find(make(), (g: Guard) => { return g.id == 2; })) { Some { value: g } => { g.id } None => { 9 } };\
            return found; }",

@@ -551,7 +551,128 @@ impl<'a> FnLowerer<'_, 'a> {
                 }
                 Ok(unit)
             }
+            TableOp::CompareKey | TableOp::CompareRow => {
+                let index = next(self)?;
+                let index = self.usize_local(index, call.span);
+                let other = next(self)?;
+                let result =
+                    self.compare_key(call, (&table, row, index), other, op, arguments, loc)?;
+                Ok(Some(result))
+            }
+            TableOp::IsSorted => {
+                let sorted = !self.sort_key_of(&arguments[0]).is_empty();
+                Ok(Some(Operand::Const(Constant::Bool(sorted))))
+            }
         }
+    }
+
+    /// The key columns of the table `table` (an expression whose type is
+    /// a table or a reference to one), in order; none when it is not
+    /// sorted (02 §07.02.06).
+    fn sort_key_of(&self, table: &Expression) -> Vec<String> {
+        let Some(row) = self.table_row_type(table) else {
+            return Vec::new();
+        };
+        let Type::Named(key, _) = row else {
+            return Vec::new();
+        };
+        self.cx
+            .checked
+            .analysis
+            .types
+            .sort_keys
+            .get(&key)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The row type of the table `table` names, in this instantiation.
+    fn table_row_type(&self, table: &Expression) -> Option<Type> {
+        let mut ty = self.checked_type(self.key(table.id))?;
+        while let Type::Reference { target, .. } = ty {
+            ty = *target;
+        }
+        match ty {
+            Type::Named(key, mut arguments)
+                if crate::typecheck::is_prelude_type(&key, "Table") && !arguments.is_empty() =>
+            {
+                Some(arguments.swap_remove(0))
+            }
+            _ => None,
+        }
+    }
+
+    /// `RawTable.compareKey(t, i, prefix)` or `RawTable.compareRow(t, i,
+    /// row)`: row `i`'s key columns, where they are, against the first
+    /// columns of a key (a tuple, or one column's value alone) or against
+    /// another row's (02 §07.02.06).
+    fn compare_key(
+        &mut self,
+        call: &'a Expression,
+        (table, row, index): (&Place, u32, u32),
+        other: Operand,
+        op: TableOp,
+        arguments: &'a [Expression],
+        loc: Loc,
+    ) -> Lowered<Operand> {
+        let span = call.span;
+        let Some(row_type) = self.table_row_type(&arguments[0]) else {
+            return Err(self.error(span, "a key of a table with no row type"));
+        };
+        let key = self.sort_key_of(&arguments[0]);
+        let parts = self.record_parts(&row_type);
+        let other_type = self.type_of(&arguments[2])?;
+        let other = match other_type {
+            IrType::Ptr { .. } => {
+                let holder = self.local(other_type, None);
+                self.assign(Place::local(holder), Rvalue::Use(other), loc);
+                let mut place = Place::local(holder);
+                place.projections.push(Projection::Deref);
+                place
+            }
+            ty => self.operand_place(other, ty, loc),
+        };
+        let mut prefix = self.checked_type(self.key(arguments[2].id));
+        while let Some(Type::Reference { target, .. }) = prefix {
+            prefix = Some(*target);
+        }
+        let columns = self.cx.table_columns(row);
+        let mut pairs = Vec::new();
+        for (position, name) in key.iter().enumerate() {
+            let Some((_, field, ty)) = parts.iter().find(|(part, ..)| part == name) else {
+                return Err(self.error(span, format!("no key column `{name}`")));
+            };
+            let theirs = if op == TableOp::CompareRow {
+                Self::field_of(&other, *field)
+            } else {
+                match &prefix {
+                    // A tuple prefix, unless the first column is itself a
+                    // tuple and the prefix is that column's value.
+                    Some(Type::Tuple(elements))
+                        if !matches!(
+                            parts.iter().find(|(part, ..)| *part == key[0]),
+                            Some((_, _, Type::Tuple(_)))
+                        ) =>
+                    {
+                        if position >= elements.len() {
+                            break;
+                        }
+                        Self::field_of(&other, position as u32)
+                    }
+                    _ if position > 0 => break,
+                    _ => other.clone(),
+                }
+            };
+            let Some(column) = columns
+                .iter()
+                .position(|column| column.field == *field && column.sub.is_none())
+            else {
+                return Err(self.error(span, format!("no column for the key `{name}`")));
+            };
+            let items = self.column(table, row, column as u32, loc);
+            pairs.push((Self::slot_at(&items, index), theirs, ty.clone()));
+        }
+        self.order_key(pairs, span, loc)
     }
 
     /// `Table.new`, `push`, `tryPush`, `len` and `clear` on a table of a

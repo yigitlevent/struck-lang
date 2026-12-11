@@ -11,10 +11,7 @@ fn rejects_writing_through_a_shared_reference_in_a_box() {
         "let p = Bin { v: 1; }; let rp: View<Bin> = p; let mut b = Box.new(Box.new(rp)); b.v = 2;",
         "let p = Bin { v: 1; }; let rp: View<Bin> = p; let mut b = Box.new(rp); b.bump();",
     ] {
-        let diagnostics = check_source(
-            types,
-            &format!("{bump} @effects(alloc) let main() {{ {body} }}"),
-        );
+        let diagnostics = check_source(types, &format!("{bump} let main() {{ {body} }}"));
         assert!(
             codes(&diagnostics)
                 .iter()
@@ -27,7 +24,7 @@ fn rejects_writing_through_a_shared_reference_in_a_box() {
     let diagnostics = check_source(
         types,
         &format!(
-            "{bump} @effects(alloc) let main() {{ let mut p = Bin {{ v: 1; }}; \
+            "{bump} let main() {{ let mut p = Bin {{ v: 1; }}; \
              let b = Box.new(mut p); b.v = 2; b.bump(); }}"
         ),
     );
@@ -46,10 +43,7 @@ fn rejects_a_write_through_rc() {
         "let mut r = Rc.new(Bin { v: 1; }); let m: ViewMut<Rc<Bin>> = r; m.v = 2;",
         "let mut r = Rc.new(Box.new(Bin { v: 1; })); r.v = 2;",
     ] {
-        let diagnostics = check_source(
-            types,
-            &format!("{bump} @effects(alloc) let main() {{ {body} }}"),
-        );
+        let diagnostics = check_source(types, &format!("{bump} let main() {{ {body} }}"));
         assert!(
             codes(&diagnostics)
                 .iter()
@@ -62,7 +56,7 @@ fn rejects_a_write_through_rc() {
     let diagnostics = check_source(
         types,
         &format!(
-            "{bump} @effects(alloc) let main(): i32 {{ let r = Rc.new(Bin {{ v: 1; }}); \
+            "{bump} let main(): i32 {{ let r = Rc.new(Bin {{ v: 1; }}); \
              let s = r.clone(); return r.v + s.v + r.v; }}"
         ),
     );
@@ -82,7 +76,7 @@ fn rejects_a_box_in_a_non_allocator_or_a_literal_allocator() {
         let source = if body.starts_with("let f") {
             body.to_owned()
         } else {
-            format!("@effects(alloc) let main() {{ {body} }}")
+            format!("let main() {{ {body} }}")
         };
         let diagnostics = check_source(BOX_TYPE, &source);
         assert_eq!(codes(&diagnostics), [code], "{body}: {diagnostics:?}");
@@ -98,7 +92,7 @@ fn accepts_allocator_aware_boxes_read_and_written_through_them() {
         "type Bin = { value: i32; }\
          impl Bin = { let get(this): i32; }",
         "impl Bin = { let get(this): i32 { return this.value; } }\
-         @effects(alloc) let main(): i32 {\
+         let main(): i32 {\
              let mut b = Box.new(1);\
              b = 2;\
              let g: Box<i32, Global> = Box.new(3);\
@@ -117,9 +111,9 @@ fn accepts_allocator_aware_boxes_read_and_written_through_them() {
 #[test]
 fn rejects_writing_through_a_box_that_is_not_writable() {
     for code in [
-        "@effects(alloc) let main() { let b = Box.new(1); b = 2; }",
+        "let main() { let b = Box.new(1); b = 2; }",
         "let set(r: Box<i32>) { r = 2; }",
-        "@effects(alloc) let main() { let b = Box.new(Bin { value: 1; }); b.value = 2; }",
+        "let main() { let b = Box.new(Bin { value: 1; }); b.value = 2; }",
     ] {
         let diagnostics = check_source("type Bin = { value: i32; }", code);
         assert_eq!(codes(&diagnostics), ["T0013"], "{code}: {diagnostics:?}");
@@ -201,10 +195,7 @@ fn accepts_globals_that_read_other_globals_through_calls() {
 // `Cell<T>` holds only a `Copy` value: `get` copies it out (02 §06.04).
 #[test]
 fn rejects_a_cell_of_a_type_that_is_not_copy() {
-    let diagnostics = check_source(
-        "",
-        "@effects(alloc) let main() { let c = Cell.new(Box.new(1)); }",
-    );
+    let diagnostics = check_source("", "let main() { let c = Cell.new(Box.new(1)); }");
     assert!(
         !diagnostics.is_empty() && diagnostics.iter().all(|d| d.message.contains("Copy")),
         "{diagnostics:?}"

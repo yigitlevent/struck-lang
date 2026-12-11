@@ -980,6 +980,14 @@ impl<'a> Verifier<'a> {
                         (IrType::Array(a, _), IrType::Slice(b)) => a == b && (*from || !*to),
                         _ => false,
                     },
+                    (CastKind::Address, from, to) => {
+                        let address = |ty: &IrType| match ty {
+                            IrType::Ptr { target, .. } => target.is_sized(),
+                            IrType::Buffer(_) => true,
+                            _ => false,
+                        };
+                        address(from) && address(to)
+                    }
                     _ => false,
                 };
                 if !fits {

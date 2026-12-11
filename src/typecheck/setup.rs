@@ -62,6 +62,25 @@ impl<'a> TypeChecker<'a> {
                 TypeDefinition::Record(fields) | TypeDefinition::Schema(fields) => {
                     super::ShapeBody::Record(convert(self, fields))
                 }
+                // After the check, a nominal value is a record of one
+                // field, its base (01 §05.07): its layout is the base's.
+                TypeDefinition::Nominal(base) => {
+                    let base = self.declared_type(module_index, base);
+                    let module = &self.project.modules[module_index];
+                    let parameters = declaration
+                        .type_parameters
+                        .iter()
+                        .map(|parameter| module.key(parameter.id))
+                        .collect();
+                    self.declarations
+                        .nominal_bases
+                        .insert(key.clone(), (parameters, base.clone()));
+                    super::ShapeBody::Record(vec![super::ShapeField {
+                        name: super::NOMINAL_FIELD.to_owned(),
+                        ty: base,
+                        flatten: false,
+                    }])
+                }
                 TypeDefinition::Union(variants) => super::ShapeBody::Union(
                     variants
                         .iter()
@@ -138,28 +157,30 @@ impl<'a> TypeChecker<'a> {
         let mut edges: BTreeMap<SymbolKey, Vec<(SymbolKey, Span)>> = BTreeMap::new();
         for (key, (module_index, declaration)) in &self.declarations.type_definitions {
             let module = &self.project.modules[*module_index];
-            let fields: Vec<&FieldDeclaration> = match &declaration.definition {
+            let fields: Vec<(&TypeExpression, Span)> = match &declaration.definition {
                 TypeDefinition::Record(fields) | TypeDefinition::Schema(fields) => {
-                    fields.iter().collect()
+                    fields.iter().map(|field| (&field.ty, field.span)).collect()
                 }
                 TypeDefinition::Union(variants) => variants
                     .iter()
                     .filter_map(|variant| variant.fields.as_ref())
                     .flatten()
+                    .map(|field| (&field.ty, field.span))
                     .collect(),
+                TypeDefinition::Nominal(base) => vec![(base, declaration.span)],
             };
             let targets = fields
                 .into_iter()
-                .filter(|field| field.ty.references.is_empty())
-                .filter_map(|field| {
+                .filter(|(ty, _)| ty.references.is_empty())
+                .filter_map(|(ty, span)| {
                     let target = self
                         .references
-                        .get(&module.key(field.ty.id))
+                        .get(&module.key(ty.id))
                         .and_then(global_reference)?;
                     self.declarations
                         .type_definitions
                         .contains_key(target)
-                        .then(|| (target.clone(), field.span))
+                        .then(|| (target.clone(), span))
                 })
                 .collect();
             edges.insert(key.clone(), targets);
@@ -243,6 +264,7 @@ impl<'a> TypeChecker<'a> {
                 TypeDefinition::Schema(fields) => {
                     self.validate_field_declarations(module, fields);
                 }
+                TypeDefinition::Nominal(_) => {}
             }
         }
     }

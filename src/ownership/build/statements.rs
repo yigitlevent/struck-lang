@@ -5,7 +5,7 @@ use super::{
     call_parts, collect_bindings, is_static_text, BindingKind, CfgBuilder, PatternBinding, Scope,
     Sides, BORROW, BOTH, OWNERSHIP,
 };
-use crate::ast::{Binding, BindingMode, Block, MatchArm, Pattern, Statement};
+use crate::ast::{Binding, BindingMode, Block, Expression, Pattern, Statement};
 use crate::ownership::*;
 use crate::typecheck::is_copy_type;
 
@@ -92,14 +92,17 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
                 condition,
                 then_block,
                 else_block,
-                ..
+                span,
             } => {
-                self.expression(condition, false, BOTH);
-                let arms: Vec<Option<&'a Block>> = vec![Some(then_block), else_block.as_deref()];
-                self.branch(&arms, |builder, arm| {
-                    if let Some(block) = arm {
-                        builder.block_scope(block);
-                    }
+                self.condition_scope(condition, *span, |builder| {
+                    builder.expression(condition, false, BOTH);
+                    let arms: Vec<Option<&'a Block>> =
+                        vec![Some(then_block), else_block.as_deref()];
+                    builder.branch(&arms, |builder, arm| {
+                        if let Some(block) = arm {
+                            builder.block_scope(block);
+                        }
+                    });
                 });
             }
             Statement::ForEach { .. } => self.for_each(statement),
@@ -439,14 +442,73 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
     /// until its last use, after the moves, so its loan is checked against
     /// them. A binding nested in record or payload fields reaches only that
     /// field; one in a tuple reaches the whole scrutinee.
+    /// Runs `lower` in a scope of its own when `condition` tests a pattern
+    /// with `is`: its bindings, and the loans they hold, end with the `if`
+    /// (01 §05.03 "`is` expressions").
+    pub(super) fn condition_scope(
+        &mut self,
+        condition: &Expression,
+        span: crate::source::Span,
+        lower: impl FnOnce(&mut Self),
+    ) {
+        if !condition.tests_pattern() {
+            lower(self);
+            return;
+        }
+        self.scopes.push(Scope {
+            range: span_range(self.path, span),
+            locals: Vec::new(),
+            loans: Vec::new(),
+        });
+        lower(self);
+        let scope = self.scopes.pop().expect("scope pushed above");
+        self.exit_scope(&scope);
+    }
+
+    /// `value is pattern`: reads which case the value holds and binds views
+    /// of its parts.
+    pub(super) fn is_test(&mut self, value: &'a Expression, pattern: &Pattern, sides: Sides) {
+        self.inspect_scrutinee(value, sides);
+        self.pattern_bindings(value, pattern, sides);
+    }
+
+    /// Evaluates a match's or an `is` test's scrutinee. It doesn't move: a
+    /// temporary one is dropped like a local one, and a place is read for
+    /// which case it holds, so a place whose payload an earlier arm moved
+    /// out can be matched again.
+    pub(super) fn inspect_scrutinee(&mut self, scrutinee: &'a Expression, sides: Sides) {
+        if sides.ownership {
+            self.temporary(scrutinee);
+        }
+        match self.place(scrutinee) {
+            Some(place) if sides.ownership && !place.projections.contains(&Projection::Index) => {
+                self.push(Op::Inspect {
+                    place,
+                    range: self.range(scrutinee),
+                });
+                let borrow = Sides {
+                    ownership: false,
+                    ..sides
+                };
+                self.expression(scrutinee, false, borrow);
+            }
+            _ => self.expression(scrutinee, false, sides),
+        }
+    }
+
     pub(super) fn pattern_bindings(
         &mut self,
         scrutinee: &'a Expression,
-        arm: &MatchArm,
+        pattern: &Pattern,
         sides: Sides,
-    ) {
+    ) -> Vec<NodeKey> {
         let mut bindings = Vec::new();
-        collect_bindings(&arm.pattern, Some(Vec::new()), false, &mut bindings);
+        collect_bindings(pattern, Some(Vec::new()), false, &mut bindings);
+        let values = bindings
+            .iter()
+            .filter(|binding| binding.mode == BindingKind::Value)
+            .map(|binding| self.key(binding.node))
+            .collect();
         let mut moved_whole = false;
         for binding in &bindings {
             let owner = self.key(binding.node);
@@ -526,6 +588,7 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
             }
             self.bind_loan(owner, place, mutable, range, through);
         }
+        values
     }
 
     /// Moves the field `binding` binds out of `scrutinee`, as a use of

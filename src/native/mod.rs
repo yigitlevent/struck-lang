@@ -320,6 +320,28 @@ pub fn build_and_run_linked(
     run(&exe, budget)
 }
 
+/// [`build_and_run`], the program given `inputs` (04 §11.01.06 "Run
+/// inputs").
+pub fn build_and_run_given(
+    checked: &CheckedProject,
+    entry: &str,
+    optimize: &str,
+    budget: Option<usize>,
+    inputs: &ProcessInputs,
+) -> Result<NativeRun, NativeError> {
+    let dir = Scratch::new()?;
+    let exe = dir.path().join("program");
+    build(
+        checked,
+        entry,
+        optimize,
+        Passes::for_level(optimize),
+        &Link::default(),
+        &exe,
+    )?;
+    run_given(&exe, budget, None, inputs)
+}
+
 /// Builds `checked`'s entry function `entry` at optimization level
 /// `optimize`, after the IR passes `passes`, into the executable
 /// `exe`, linking `link`'s files and
@@ -472,6 +494,16 @@ pub fn build_for(
     compile(&ir, &imports, options, out)
 }
 
+/// The linker flag that drops the sections nothing reaches: Apple's linker
+/// spells it `-dead_strip`; GNU `ld`, LLD and `wasm-ld` `--gc-sections`.
+fn unreached_sections_flag(triple: &str) -> &'static str {
+    if triple.contains("-apple-") {
+        "-Wl,-dead_strip"
+    } else {
+        "-Wl,--gc-sections"
+    }
+}
+
 /// Compiles the LLVM IR `ir` with the runtime and the options' link files
 /// into `out`, with `clang` at the options' level for their target.
 /// `imports` names the `extern` item of each imported symbol, for link
@@ -500,11 +532,17 @@ pub fn compile(
         .arg(optimize)
         .arg(format!("--target={}", options.target.triple))
         .arg("-w")
-        .arg("-pthread");
+        .arg("-pthread")
+        // One section per function and per datum, so the link can drop
+        // what nothing reaches (04 §11.02.01 "The standard library and the
+        // C runtime").
+        .args(["-ffunction-sections", "-fdata-sections"]);
     if output == Output::Object {
         // A relocatable link: one object with the program and the runtime,
-        // without the runtime's `main`.
+        // without the runtime's `main`. Its user's link drops the rest.
         command.args(["-r", "-DSTRUCK_NO_MAIN"]);
+    } else {
+        command.arg(unreached_sections_flag(options.target.triple));
     }
     if options.standalone {
         command.arg("-DSTRUCK_STANDALONE");
@@ -617,6 +655,19 @@ fn run(exe: &Path, budget: Option<usize>) -> Result<NativeRun, NativeError> {
     run_with_workers(exe, budget, None)
 }
 
+/// What a test gives a native run (04 §11.01.06 "Run inputs"): its standard
+/// input, the files of the folder it runs in, its arguments and its
+/// environment, the only variables it sees.
+#[derive(Clone, Debug, Default)]
+pub struct ProcessInputs {
+    pub stdin: String,
+    /// Each file's path, relative to the folder the program runs in, and
+    /// its text.
+    pub files: Vec<(String, String)>,
+    pub arguments: Vec<String>,
+    pub environment: Vec<(String, String)>,
+}
+
 /// [`run`] with `workers` threads running each `parallel for`, the
 /// caller's included, instead of one for each core (03 §10.02).
 fn run_with_workers(
@@ -624,20 +675,56 @@ fn run_with_workers(
     budget: Option<usize>,
     workers: Option<usize>,
 ) -> Result<NativeRun, NativeError> {
+    run_given(exe, budget, workers, &ProcessInputs::default())
+}
+
+/// [`run_with_workers`], the program given `inputs`. It runs in a folder
+/// of its own holding only `inputs.files`, and sees no variable of the
+/// caller's environment.
+fn run_given(
+    exe: &Path,
+    budget: Option<usize>,
+    workers: Option<usize>,
+    inputs: &ProcessInputs,
+) -> Result<NativeRun, NativeError> {
+    let folder = Scratch::new()?;
+    for (path, text) in &inputs.files {
+        let path = folder.path().join(path);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                NativeError::Tool(format!("couldn't make {}: {error}", parent.display()))
+            })?;
+        }
+        write(&path, text)?;
+    }
+    let exe = &std::path::absolute(exe)
+        .map_err(|error| NativeError::Tool(format!("couldn't find {}: {error}", exe.display())))?;
     let mut command = Command::new(exe);
-    match budget {
-        Some(budget) => command.env("STRUCK_BUDGET", budget.to_string()),
-        None => command.env_remove("STRUCK_BUDGET"),
-    };
-    match workers {
-        Some(workers) => command.env("STRUCK_WORKERS", workers.to_string()),
-        None => command.env_remove("STRUCK_WORKERS"),
-    };
+    command
+        .current_dir(folder.path())
+        .args(&inputs.arguments)
+        .env_clear()
+        .envs(inputs.environment.iter().map(|(name, value)| (name, value)));
+    if let Some(budget) = budget {
+        command.env("STRUCK_BUDGET", budget.to_string());
+    }
+    if let Some(workers) = workers {
+        command.env("STRUCK_WORKERS", workers.to_string());
+    }
     let mut child = command
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| NativeError::Tool(format!("couldn't run {}: {error}", exe.display())))?;
+    let mut stdin = child.stdin.take().expect("piped");
+    let lines = inputs.stdin.clone();
+    // Written from a thread of its own, so a program that reads no input
+    // and a full pipe can't block each other.
+    let feed = std::thread::spawn(move || {
+        use std::io::Write as _;
+        let _ = stdin.write_all(lines.as_bytes());
+    });
     let mut stdout = child.stdout.take().expect("piped");
     let mut stderr = child.stderr.take().expect("piped");
     let out = std::thread::spawn(move || {
@@ -672,6 +759,7 @@ fn run_with_workers(
     };
     let stdout = out.join().unwrap_or_default();
     let stderr = err.join().unwrap_or_default();
+    let _ = feed.join();
     Ok(NativeRun {
         status: status.code(),
         stdout: String::from_utf8_lossy(&stdout).into_owned(),

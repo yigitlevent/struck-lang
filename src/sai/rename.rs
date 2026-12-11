@@ -267,6 +267,43 @@ fn targets(
         .collect()
 }
 
+/// Where each type a method body copied from its `.srd` signature is
+/// written (06 §15.06 "Signatures in `.srd`, bodies in `.sr`"): the
+/// signature's own types are resolved only through these copies, so a
+/// rename edits the `.srd` text they stand for.
+fn copied_types(
+    project: &ResolvedProject,
+) -> BTreeMap<crate::resolver::NodeKey, crate::source::SourceRange> {
+    let mut copies = BTreeMap::new();
+    for module in &project.modules {
+        let functions = module
+            .ast
+            .declarations
+            .iter()
+            .flat_map(|item| match &item.kind {
+                crate::ast::DeclarationKind::Function(function) => std::slice::from_ref(function),
+                crate::ast::DeclarationKind::Impl(block) => block.methods.as_slice(),
+                _ => &[],
+            });
+        for function in functions {
+            let Some(site) = function.signature.as_ref().filter(|site| !site.derived) else {
+                continue;
+            };
+            let Some(schema) = project
+                .modules
+                .iter()
+                .find(|schema| schema.source_path == site.path)
+            else {
+                continue;
+            };
+            for (node, span) in &site.copied_types {
+                copies.insert(module.key(*node), schema.source.range(*span));
+            }
+        }
+    }
+    copies
+}
+
 struct Renaming<'a> {
     key: &'a SymbolKey,
     new_name: &'a str,
@@ -336,13 +373,19 @@ impl Renaming<'_> {
         project: &ResolvedProject,
         declaration: &crate::source::SourceRange,
     ) -> Vec<TextEdit> {
+        let copies = copied_types(project);
         let mut ranges = vec![declaration.clone()];
         ranges.extend(
             project
                 .references
                 .iter()
                 .filter(|reference| self.names_it(&reference.target))
-                .map(|reference| reference.range.clone()),
+                .map(|reference| {
+                    copies
+                        .get(&reference.node)
+                        .unwrap_or(&reference.range)
+                        .clone()
+                }),
         );
         for module in &project.modules {
             for item in &module.ast.declarations {

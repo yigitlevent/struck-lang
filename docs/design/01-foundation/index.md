@@ -28,3 +28,4 @@ This folder states what Struck is for and the decisions the rest of the design r
 - [§05.04 Traits and dispatch](./05.04-traits-and-dispatch/index.md): traits and impls, operators, coherence and the orphan rule, static dispatch, `dyn`.
 - [§05.05 Generic type identity](./05.05-generic-type-identity.md): when two generic types are equal, and how type parameters are identified.
 - [§05.06 Type substitution](./05.06-type-substitution/index.md): instantiation, generic bodies, bounds, projection types and local inference.
+- [§05.07 Nominal types](./05.07-nominal-types.md): a type with its base type's representation and its own identity, `From` conversions and a read-only view of the base.

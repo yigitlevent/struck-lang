@@ -32,7 +32,7 @@ pub(super) struct Declarations {
     /// Each trait method's type, converted once.
     pub(super) trait_method_types: HashMap<NodeKey, Type>,
     pub(super) implementations: BTreeSet<Implementation>,
-    /// `unsafe impl Send for T`: the capabilities written for each type,
+    /// `unsafe when Send`: the capabilities written for each type,
     /// in place of those its parts give (03 §10.01).
     pub(super) manual_capabilities: BTreeMap<SymbolKey, BTreeSet<threads::Capability>>,
     /// Each type parameter's trait bounds, converted.
@@ -69,6 +69,14 @@ pub(super) struct Declarations {
     /// The function node of each generic, for its `where` predicates.
     pub(super) generic_nodes: BTreeMap<Generic, NodeKey>,
     pub(super) inherited: BTreeMap<(NodeKey, String), Vec<(NodeKey, Type)>>,
+    /// Each type's parts that a derived impl reaches (01 §05.04.07).
+    pub(super) derived_parts: BTreeMap<SymbolKey, Vec<derived::DerivedPart>>,
+    /// Each nominal type's parameters and base type, in those parameters
+    /// (01 §05.07).
+    pub(super) nominal_bases: BTreeMap<SymbolKey, (Vec<NodeKey>, Type)>,
+    /// The types and traits being answered, each assumed to hold while its
+    /// parts are checked, so a recursive type qualifies.
+    pub(super) derived_assumed: std::cell::RefCell<Vec<(Type, String)>>,
 }
 
 /// The state of the check in progress: the locals and type variables of
@@ -76,6 +84,17 @@ pub(super) struct Declarations {
 /// in.
 #[derive(Default)]
 pub(super) struct InferenceState {
+    /// The type of a piped value checked before its stage, by node: the
+    /// value is checked once, and its stage's call reads the type here
+    /// (06 §15.08 "Pipeline-directed names").
+    pub(super) pretyped: HashMap<NodeKey, Type>,
+    /// The type of a call's argument inferred to decide whether a nominal
+    /// type answers the call (01 §05.07), by node: the call that goes on
+    /// reads it here, once.
+    pub(super) inferred_ahead: HashMap<NodeKey, Type>,
+    /// The next fresh node id of each module, for the qualifiers of short
+    /// stages.
+    pub(super) next_nodes: HashMap<crate::resolver::ModuleId, u32>,
     pub(super) local_types: BTreeMap<NodeKey, Type>,
     pub(super) local_mutability: BTreeMap<NodeKey, bool>,
     pub(super) substitutions: HashMap<u32, Type>,
@@ -120,6 +139,9 @@ pub(super) struct InferenceState {
     /// binding of a part that isn't `Copy` views it (02 §06.01.06 "`for`
     /// bindings and patterns").
     pub(super) matched_through: bool,
+    /// The `if`s already counted in a chain of `is` tests (W0008), by
+    /// where they start.
+    pub(super) is_chain_members: std::collections::BTreeSet<(usize, u32)>,
     /// Each `let` that views its place (02 §06.01.03 "A `let` from a
     /// place"): the binding's range and the place's text, for the error
     /// when a use takes it.
@@ -185,6 +207,7 @@ pub(super) struct Output {
     pub(super) type_arguments: BTreeMap<NodeKey, Vec<(NodeKey, Type)>>,
     pub(super) bound_receivers: BTreeMap<NodeKey, ReceiverMode>,
     pub(super) method_calls: BTreeMap<NodeKey, MethodCall>,
+    pub(super) pipeline_names: BTreeMap<NodeKey, super::PipelineName>,
     pub(super) allocations: BTreeMap<NodeKey, Allocation>,
     pub(super) fn_bound_arguments: BTreeSet<NodeKey>,
     /// Expression statements of type `never` (`panic("…");`): a body
@@ -205,11 +228,18 @@ pub(super) struct Output {
     pub(super) by_value_parameters: Vec<(NodeKey, Type)>,
     /// What `elaborate` changes in the tree (02 §06.01.06).
     pub(super) elaborations: BTreeMap<NodeKey, Elaboration>,
+    /// `TypeCheckOutput::written_variants`.
+    pub(super) written_variants: BTreeMap<NodeKey, super::WrittenVariant>,
+    /// `TypeCheckOutput::positional_patterns`.
+    pub(super) positional_patterns: BTreeMap<NodeKey, String>,
+    /// `TypeCheckOutput::pattern_references`.
+    pub(super) pattern_references: BTreeMap<NodeKey, crate::resolver::ResolvedReference>,
     /// Each `let` from a place its function owns, with the local the place
     /// is rooted at: `elaborate` makes it a view when no use takes it.
     /// `TypeCheckOutput::parameter_modes`.
     pub(super) parameter_modes: BTreeMap<NodeKey, crate::ast::ParameterMode>,
     pub(super) owned_lets: BTreeMap<NodeKey, NodeKey>,
+    pub(super) nominal_calls: BTreeMap<NodeKey, super::NominalCall>,
     /// The field accesses that name a flattened field of a table.
     pub(super) flattened_columns: BTreeSet<NodeKey>,
 }

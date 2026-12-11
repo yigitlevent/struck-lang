@@ -192,10 +192,10 @@ const PUTS: &str = "extern \"C\" { @effects(io) import let puts(n: i32): i32; }"
 // `code.fix` writes every proven repair to disk and
 // reports what it fixed, what is left and the new snapshot.
 #[test]
-fn accepts_fixing_a_missing_effects_on_disk() {
+fn accepts_fixing_a_redundant_effects_on_disk() {
     let source = format!(
         "{PUTS}\
-         @effects(io, unsafe) let log(n: i32) {{ unsafe {{ puts(n); }} }}\
+         @effects(unsafe) let log(n: i32) {{ unsafe {{ puts(n); }} }}\
          let shout(n: i32) {{ log(n); }}"
     );
     let project = TempProject::with_source("sai", &source);
@@ -203,7 +203,7 @@ fn accepts_fixing_a_missing_effects_on_disk() {
     let fixed = call(&sai, "code.fix", json!({}));
     let on_disk = fs::read_to_string(project.path().join("src/main.sr")).unwrap();
     assert!(
-        on_disk.contains("@effects(io, unsafe) let shout"),
+        !on_disk.contains("@effects(unsafe) let log") && on_disk.contains("let log"),
         "{on_disk}"
     );
     assert_eq!(fixed["edits"].as_array().unwrap().len(), 1, "{fixed}");
@@ -213,7 +213,7 @@ fn accepts_fixing_a_missing_effects_on_disk() {
         .iter()
         .map(|diagnostic| diagnostic["code"].as_str().unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(codes, ["O0014"], "{fixed}");
+    assert_eq!(codes, ["W0006"], "{fixed}");
     assert_eq!(fixed["diagnostics"], json!([]), "{fixed}");
     let snapshot = fixed["snapshot"].as_str().unwrap().to_owned();
     assert!(!snapshot.is_empty(), "{fixed}");
@@ -228,6 +228,35 @@ fn accepts_fixing_a_missing_effects_on_disk() {
     project.write("src/other.sr", "let one(): i32 { return 1; }");
     let changed = call(&sai, "code.fix", json!({}));
     assert_ne!(changed["snapshot"], json!(snapshot), "{changed}");
+}
+
+// A section's signature and its body's types both restate the trait
+// (01 §05.04.06): `code.fix` removes them, in the `.srd` and the `.sr`.
+#[test]
+fn accepts_fixing_a_section_that_restates_its_trait() {
+    let project = TempProject::with_files(
+        "sai",
+        "type Point = { x: i64; }\
+         trait Join = { let join(this, other: Self): i64; }\
+         impl Point = { when Copy; when Join { let join(this, other: Point): i64; } }",
+        "impl Point = { when Join { let join(this, other: Point): i64 { return this.x + other.x; } } }\
+         let main(): i64 { let p = Point { x: 1 }; return p.join(p); }",
+    );
+    let sai = sai(&project);
+    let fixed = call(&sai, "code.fix", json!({}));
+    let mut codes = fixed["fixed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|diagnostic| diagnostic["code"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    codes.sort_unstable();
+    assert_eq!(codes, ["W0007", "W0009", "W0009"], "{fixed}");
+    assert_eq!(fixed["diagnostics"], json!([]), "{fixed}");
+    let schema = fs::read_to_string(project.path().join("types/main.srd")).unwrap();
+    assert!(schema.contains("when Join;"), "{schema}");
+    let source = fs::read_to_string(project.path().join("src/main.sr")).unwrap();
+    assert!(source.contains("let join(this, other) {"), "{source}");
 }
 
 #[test]
@@ -252,7 +281,7 @@ fn accepts_code_fix_leaves_a_diagnostic_without_a_proven_repair() {
 fn accepts_inspecting_the_effects_of_each_lambda() {
     let project = temp_project(
         "",
-        "@effects(alloc) let main(): i32 {\
+        "let main(): i32 {\
             let boxed = () => { let b = Box.new(1); return 1; };\
             let pure = (x: i32) => { return x + 1; };\
             return boxed() + pure(1);\
@@ -321,7 +350,7 @@ fn accepts_reporting_only_the_diagnostics_that_changed_since_a_snapshot() {
 fn accepts_inspecting_each_allocation_site() {
     let project = temp_project(
         "type Bin = { value: i32; }",
-        "@effects(alloc) let build(): i32 {\
+        "let build(): i32 {\
             let arena = Arena.new();\
             let a = Box.new(Bin { value: 1; });\
             let b = Box.newIn(2, arena);\
@@ -377,7 +406,7 @@ fn accepts_inspecting_each_pipeline_and_whether_it_fuses() {
     let project = temp_project(
         "",
         "let double(x: i32): i32 { return x * 2; }\
-         @effects(alloc) let totals(move v: Vec<i32>, move w: Vec<i32>): i32 {\
+         let totals(move v: Vec<i32>, move w: Vec<i32>): i32 {\
             let fused = v |> Vec.map(double) |> Vec.sum();\
             let kept: Vec<i32> = Vec.map(move w, double);\
             return fused + Vec.sum(move kept);\
@@ -482,6 +511,8 @@ fn accepts_laying_out_unions_with_tags_niches_and_codes() {
     for (name, size) in [
         ("Option<View<i32>>", 8),
         ("Option<Box<i32>>", 8),
+        ("Option<Pointer<i32>>", 8),
+        ("Option<PointerMut<u8>>", 8),
         ("Option<Handle<Player>>", 8),
         ("Option<str>", 16),
     ] {
@@ -705,4 +736,32 @@ fn accepts_no_table_facts_for_a_table_of_a_union_before_1_11_0() {
     let table = layout_of(&sai, "Table<Shape>");
     assert!(table.get("table").is_none(), "{table}");
     assert_eq!(table["size"], 48, "{table}");
+}
+
+// 02 §06.01.07 "`SliceMut<T>`": `code.fix` writes `SliceMut<T>` for each
+// `ViewMut<Slice<T>>`: a result, a type argument and a local.
+#[test]
+fn accepts_fixing_view_mut_of_a_slice() {
+    let project = TempProject::with_files(
+        "sai",
+        "table Body { mass: f32; }",
+        "let left(mut v: Vec<i32>): ViewMut<Slice<i32>> { return v[0..1]; }\n\
+         let parts(mut v: Vec<i32>): Sequence<ViewMut<Slice<i32>>> { return Slice.chunksMut(mut v, 1); }\n\
+         let main(): i32 {\n\
+           let mut t: Table<Body> = Table.new();\n\
+           let m: ViewMut<Slice<f32>> = t.mass;\n\
+           return 0;\n\
+         }\n",
+    );
+    let sai = sai(&project);
+    let fixed = call(&sai, "code.fix", json!({}));
+    assert_eq!(fixed["diagnostics"], json!([]), "{fixed}");
+    let source = fs::read_to_string(project.path().join("src/main.sr")).unwrap();
+    assert!(
+        source.contains("): SliceMut<i32> {")
+            && source.contains("Sequence<SliceMut<i32>>")
+            && source.contains("let m: SliceMut<f32> = t.mass;")
+            && !source.contains("ViewMut"),
+        "{source}"
+    );
 }

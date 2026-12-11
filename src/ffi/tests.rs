@@ -250,20 +250,23 @@ fn rejects_a_generic_record_crossing_the_boundary() {
     assert!(errors[0].message.contains("Holder<i32>"), "{all:?}");
 }
 
-// Tables, row views and handles have no C layout,
-// so none of them crosses the ABI.
+// A table or a row view crosses only as a read parameter, never
+// as a result, and a handle crosses both ways (04 §12.06).
 #[test]
-fn rejects_tables_rows_and_handles_across_the_c_abi() {
+fn rejects_tables_and_row_views_as_foreign_results() {
+    for ty in ["Table<P>", "Row<P>", "RowMut<P>"] {
+        let all = diagnostics(
+            "table P { x: i32; }",
+            &format!("extern \"C\" {{\n    import let f(): {ty};\n    }}"),
+        );
+        assert_eq!(by_code(&all, "A0001").len(), 1, "{ty}: {all:?}");
+    }
     for ty in ["Table<P>", "Row<P>", "RowMut<P>", "Handle<P>"] {
         let all = diagnostics(
-            "@repr(C) type P = { x: i32; }",
+            "@handles table P { x: i32; }",
             &format!("extern \"C\" {{\n    import let f(p: {ty}): i32;\n    }}"),
         );
-        let codes: Vec<_> = all.iter().map(|d| d.code.as_str()).collect();
-        assert!(
-            codes.iter().any(|code| ["A0001", "B0001"].contains(code)),
-            "{ty}: {all:?}"
-        );
+        assert!(by_code(&all, "A0001").is_empty(), "{ty}: {all:?}");
     }
 }
 
@@ -306,4 +309,27 @@ fn accepts_a_foreign_function_that_returns_unit_or_never() {
         "extern \"C\" {\n    import let done(): unit;\n    import let abort(): never;\n    }",
     );
     assert!(by_code(&all, "A0001").is_empty(), "{all:?}");
+}
+
+#[test]
+fn accepts_a_table_with_a_note_for_each_column_left_out() {
+    let all = diagnostics(
+        "type Vec2 = { x: f64; y: f64; }\n\
+         table Body { name: String; @flatten position: Vec2; tags: Vec<u8>; mass: f64; }",
+        "extern \"C\" {\n\
+             @effects()\n\
+             import let weigh(bodies: Table<Body>): f64;\n\
+         }",
+    );
+    let notes = by_code(&all, "A0003");
+    assert_eq!(notes.len(), 2, "a note per column left out {all:?}");
+    assert!(
+        notes.iter().all(|note| note.severity == Severity::Note),
+        "notes, not errors {notes:?}"
+    );
+    assert!(
+        notes[0].message.contains("`name`") && notes[0].message.contains("BodyColumns"),
+        "names the column and the record {notes:?}"
+    );
+    assert_eq!(all.len(), 2, "nothing else {all:?}");
 }

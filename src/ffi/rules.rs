@@ -167,7 +167,7 @@ pub(super) fn check_export_function(
     let Some(source_ty) = checked.symbol_types.get(&key) else {
         return;
     };
-    if source_ty != declared {
+    if crate::typecheck::crossing_base(source_ty, &checked.copy_types) != *declared {
         diagnostics.push(Diagnostic::error(
             "T0002",
             format!(
@@ -210,7 +210,7 @@ pub(super) fn check_export_data(
     let Some(source_ty) = checked.symbol_types.get(&key) else {
         return;
     };
-    if source_ty != declared {
+    if crate::typecheck::crossing_base(source_ty, &checked.copy_types) != *declared {
         diagnostics.push(Diagnostic::error(
             "T0002",
             format!(

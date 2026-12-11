@@ -11,10 +11,11 @@ pub(super) fn check_extern_declaration(
     target: &crate::layout::Target,
     extern_decl: &crate::ast::ExternDeclaration,
     references: &BTreeMap<NodeKey, ReferenceTarget>,
-    records: &BTreeMap<SymbolKey, RecordEntry>,
+    layout: &TypeTable,
     checked: &TypeCheckOutput,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
+    let records = &layout.records;
     if !target.c_abis.contains(&extern_decl.abi.as_str()) {
         let range = module.source.range(extern_decl.span);
         let abis: Vec<String> = target
@@ -43,7 +44,7 @@ pub(super) fn check_extern_declaration(
                     function.link_name.as_deref(),
                     diagnostics,
                 );
-                check_function_item(module, function, references, records, checked, diagnostics);
+                check_function_item(module, function, references, layout, checked, diagnostics);
             }
             ExternItem::Data(data) => {
                 check_link_name(module, data.span, data.link_name.as_deref(), diagnostics);
@@ -84,11 +85,13 @@ pub(super) fn check_function_item(
     module: &ResolvedModule,
     function: &ExternFunction,
     references: &BTreeMap<NodeKey, ReferenceTarget>,
-    records: &BTreeMap<SymbolKey, RecordEntry>,
+    layout: &TypeTable,
     checked: &TypeCheckOutput,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
+    let records = &layout.records;
     let mut parameter_types = Vec::with_capacity(function.parameters.len());
+    let mut tables = false;
     for parameter in &function.parameters {
         let Some(ty_expr) = &parameter.ty else {
             diagnostics.push(Diagnostic::error(
@@ -103,7 +106,35 @@ pub(super) fn check_function_item(
         };
         // A `mut` parameter passes a pointer, a record read a pointer to a
         // constant, and a `move` parameter is refused (04 §12.05).
-        let written = resolve_type_expr(module, references, ty_expr);
+        // A nominal type crosses as its base (01 §05.07).
+        let written = crate::typecheck::crossing_base(
+            &resolve_type_expr(module, references, ty_expr),
+            &checked.copy_types,
+        );
+        // A `mut` parameter's type may be written `&mut Table<T>` already.
+        let bare = match &written {
+            Type::Reference { target, .. } => target.as_ref(),
+            ty => ty,
+        };
+        if let Some((crossing, row)) = crate::typecheck::crossing_table(bare) {
+            let written = bare.clone();
+            if parameter.mode != ParameterMode::Move {
+                tables = true;
+                check_table_parameter(
+                    module,
+                    function,
+                    parameter,
+                    (crossing, row, &written),
+                    layout,
+                    diagnostics,
+                );
+                parameter_types.push(Type::Reference {
+                    mutable: parameter.mode == ParameterMode::Mut,
+                    target: Box::new(written),
+                });
+                continue;
+            }
+        }
         let ty = match (parameter.mode, written) {
             (ParameterMode::Move, _) => {
                 diagnostics.push(Diagnostic::error(
@@ -121,6 +152,14 @@ pub(super) fn check_function_item(
                 mutable: true,
                 target: Box::new(ty),
             },
+            // A raw pointer is itself the address (02 §06.06), and a
+            // handle is a `u64` (04 §12.06).
+            (ParameterMode::Read, ty)
+                if crate::typecheck::crossing_raw_pointer(&ty).is_some()
+                    || crate::typecheck::crossing_handle(&ty) =>
+            {
+                ty
+            }
             (ParameterMode::Read, ty @ Type::Named(..)) => Type::Reference {
                 mutable: false,
                 target: Box::new(ty),
@@ -138,7 +177,10 @@ pub(super) fn check_function_item(
         );
         parameter_types.push(ty);
     }
-    let result = resolve_type_expr(module, references, &function.result);
+    let result = crate::typecheck::crossing_base(
+        &resolve_type_expr(module, references, &function.result),
+        &checked.copy_types,
+    );
     check_crossing_type(
         module,
         function.span,
@@ -149,7 +191,8 @@ pub(super) fn check_function_item(
         diagnostics,
     );
 
-    if function.direction == ExternDirection::Export {
+    // A table in an exported function is A0001 already.
+    if function.direction == ExternDirection::Export && !tables {
         let declared = Type::Function(parameter_types, Box::new(result));
         check_export_function(module, function, &declared, records, checked, diagnostics);
     }
@@ -163,7 +206,10 @@ pub(super) fn check_data_item(
     checked: &TypeCheckOutput,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    let ty = resolve_type_expr(module, references, &data.ty);
+    let ty = crate::typecheck::crossing_base(
+        &resolve_type_expr(module, references, &data.ty),
+        &checked.copy_types,
+    );
     check_data_type(module, &data.name, data.span, &ty, records, diagnostics);
     if data.direction == ExternDirection::Export {
         check_export_data(module, data, &ty, checked, diagnostics);
@@ -265,6 +311,21 @@ pub(super) fn check_crossing_type(
                 diagnostics,
             ),
         },
+        Type::Named(..) if crate::typecheck::crossing_handle(ty) => {}
+        Type::Named(..) if crate::typecheck::crossing_table(ty).is_some() => push_abi(
+            module,
+            span,
+            format!(
+                "a foreign function can't give `{}`: C can't make a table or a row view (04 §12.06)",
+                type_name(ty)
+            ),
+            diagnostics,
+        ),
+        Type::Named(..) if crate::typecheck::crossing_raw_pointer(ty).is_some() => {
+            if let Some((_, target)) = crate::typecheck::crossing_raw_pointer(ty) {
+                check_pointee(module, span, label, ty, target, records, diagnostics);
+            }
+        }
         Type::Named(..) => push_abi(
             module,
             span,
@@ -294,5 +355,136 @@ pub(super) fn check_crossing_type(
                 diagnostics,
             );
         }
+    }
+}
+
+/// What a raw pointer crossing to C points at: a scalar, or a `@repr(C)`
+/// record (02 §06.06).
+fn check_pointee(
+    module: &ResolvedModule,
+    span: Span,
+    label: &str,
+    ty: &Type,
+    target: &Type,
+    records: &BTreeMap<SymbolKey, RecordEntry>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    match target {
+        Type::Error | Type::Variable(_) | Type::Parameter { .. } | Type::Projection { .. } => {}
+        Type::Bool
+        | Type::Char
+        | Type::Integer { .. }
+        | Type::Isize
+        | Type::Usize
+        | Type::Float { .. } => {}
+        Type::Named(key, arguments) if arguments.is_empty() && records.contains_key(key) => {
+            if let Some(code) = records
+                .get(key)
+                .and_then(|entry| record_crossing_code(entry, records))
+            {
+                push_record(
+                    module,
+                    span,
+                    code,
+                    format!(
+                        "{label} `{}` requires a deterministic C layout",
+                        type_name(ty)
+                    ),
+                    diagnostics,
+                );
+            }
+        }
+        _ => push_abi(
+            module,
+            span,
+            format!(
+                "{label} `{}` points at `{}`, which has no C mapping",
+                type_name(ty),
+                type_name(target)
+            ),
+            diagnostics,
+        ),
+    }
+}
+
+/// A table or row view parameter (04 §12.06): read or `mut` in an
+/// imported function, a row view read only, and at least one column that
+/// crosses. Each column left out of the record gets a note (A0003).
+fn check_table_parameter(
+    module: &ResolvedModule,
+    function: &ExternFunction,
+    parameter: &crate::ast::Parameter,
+    (crossing, row, written): (crate::typecheck::TableCrossing, &Type, &Type),
+    layout: &TypeTable,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let span = parameter.span;
+    if function.direction == ExternDirection::Export {
+        push_abi(
+            module,
+            span,
+            format!(
+                "exported `{}` can't take `{}`: C can't make a table or a row view (04 §12.06)",
+                function.name,
+                type_name(written)
+            ),
+            diagnostics,
+        );
+        return;
+    }
+    if crossing != crate::typecheck::TableCrossing::Table && parameter.mode == ParameterMode::Mut {
+        push_abi(
+            module,
+            span,
+            format!(
+                "`mut {}`: a row view crosses as a read parameter; a `RowMut` already lets C write the row",
+                parameter.name
+            ),
+            diagnostics,
+        );
+        return;
+    }
+    let table = match crate::layout::c_table(row, layout) {
+        Ok(table) => table,
+        Err(error) => {
+            push_abi(
+                module,
+                span,
+                format!(
+                    "`{}` has no C mapping: {}",
+                    type_name(written),
+                    error.reason
+                ),
+                diagnostics,
+            );
+            return;
+        }
+    };
+    let columns = table.columns();
+    if columns.iter().all(|column| column.c_type.is_none()) {
+        push_abi(
+            module,
+            span,
+            format!(
+                "`{}` has no column C can read: each is a type with no C mapping",
+                type_name(written)
+            ),
+            diagnostics,
+        );
+        return;
+    }
+    for column in columns.iter().filter(|column| column.c_type.is_none()) {
+        let mut note = Diagnostic::error(
+            "A0003",
+            format!(
+                "column `{}` of `{}` has no C mapping, so `{}` leaves it out",
+                column.name,
+                type_name(row),
+                table.name()
+            ),
+            module.source.range(span),
+        );
+        note.severity = crate::diagnostic::Severity::Note;
+        diagnostics.push(note);
     }
 }

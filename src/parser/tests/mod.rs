@@ -7,10 +7,12 @@ mod effects;
 mod expressions;
 mod modes;
 mod nesting;
+mod parser_forms;
 mod pattern;
 mod recovery;
 mod testing;
 mod traits;
+mod variants_and_patterns;
 
 /// Parses a schema module and a code module, as one output.
 fn parse_files(types: &str, code: &str) -> ParseOutput {

@@ -60,7 +60,26 @@ struct Parser<'a> {
     /// Whether the type arguments being parsed are a `View`'s or a
     /// `ViewMut`'s, whose argument is the viewed type itself.
     viewed_argument: bool,
+    /// The impls of the `when` sections of the block being parsed, added
+    /// after it (01 §05.04).
+    sections: Vec<Declaration>,
+    /// The field shorthand argument being parsed, if any (06 §15.08
+    /// "Field shorthand").
+    shorthand: Option<Shorthand>,
+    /// The `$` of each `match ($)` that no pipeline stage has taken yet;
+    /// those left when the module ends are `P0032` (06 §15.08 "Pipelines").
+    match_stages: Vec<Span>,
 }
+
+/// A call argument that starts with `.field`: a lambda of one parameter,
+/// which each `.field` in it reads (06 §15.08 "Field shorthand").
+struct Shorthand {
+    /// Where each `.field` that reads the parameter starts.
+    dots: Vec<u32>,
+}
+
+/// The parameter of a field shorthand's lambda: a name no source can write.
+pub const SHORTHAND_PARAMETER: &str = "$";
 
 /// How deeply code may nest. Every pass walks the syntax tree recursively,
 /// so the limit keeps any source from exhausting the stack. Each expression,

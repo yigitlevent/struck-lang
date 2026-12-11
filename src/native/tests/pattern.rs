@@ -106,11 +106,11 @@ fn accepts_a_loop_update_that_replaces_a_value_natively() {
 fn accepts_equality_and_ordering_of_records_and_unions_natively() {
     returns_project(
         "type P = { x: i32; y: f32; } type S = | Dot | Line { length: i32; }\
-         impl Eq for P = { let eq(this, other: P): bool; } impl Ord for P = { let cmp(this, other: P): Ordering; }\
-         impl Eq for S = { let eq(this, other: S): bool; }",
-        "impl Eq for P = { let eq(this, other) { return this.x == other.x; } }
-        impl Ord for P = { let cmp(this, other) { if (this.x < other.x) { return Ordering.Less; } if (this.x > other.x) { return Ordering.Greater; } return Ordering.Equal; } }
-        impl Eq for S = { let eq(this, other) { return match (this) { Dot => { match (other) { Dot => { true } Line { length } => { false } } } Line { length: a } => { match (other) { Dot => { false } Line { length: b } => { a == b } } } }; } }
+         impl P = { when Eq { let eq(this, other: P): bool; } } impl P = { when Ord { let cmp(this, other: P): Ordering; } }\
+         impl S = { when Eq { let eq(this, other: S): bool; } }",
+        "impl P = { when Eq { let eq(this, other) { return this.x == other.x; } } }
+        impl P = { when Ord { let cmp(this, other) { if (this.x < other.x) { return Ordering.Less; } if (this.x > other.x) { return Ordering.Greater; } return Ordering.Equal; } } }
+        impl S = { when Eq { let eq(this, other) { return match (this) { Dot => { match (other) { Dot => { true } Line { length } => { false } } } Line { length: a } => { match (other) { Dot => { false } Line { length: b } => { a == b } } } }; } } }
         let bit(b: bool, n: i32): i32 { return b ? n : 0; }
         let main(): i32 {
             let p = P { x: 1; y: 2.0; }; let q = P { x: 1; y: 3.0; }; let r = P { x: 2; y: 0.0; };
@@ -122,8 +122,9 @@ fn accepts_equality_and_ordering_of_records_and_unions_natively() {
               + bit(o != none, 512) + bit(sp == sq, 1024)
               + bit((1, 2.0) == (1, 2.0), 2048) + bit((1, 2.0) != (1, 3.0), 4096);
         }",
-        // `o == o` is false: its NaN field is unordered.
-        "6895",
+        // `Option<P>`'s derived `eq` compares through `P`'s own, which
+        // reads `x` alone: `o == o` and `sp == sq` (01 §05.04.07).
+        "8175",
     );
 }
 

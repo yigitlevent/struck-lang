@@ -4,6 +4,7 @@ use crate::resolver::SymbolKind;
 fn attr(name: &str, arg: Option<AttributeArgument>) -> Attribute {
     Attribute {
         name: name.to_owned(),
+        argument_spans: Vec::new(),
         arguments: arg.into_iter().collect(),
         span: crate::source::Span { start: 0, end: 1 },
     }

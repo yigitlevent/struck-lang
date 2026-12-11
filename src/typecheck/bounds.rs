@@ -51,7 +51,7 @@ pub(crate) struct Candidate {
 /// What an argument of an overloaded call says about its type before the
 /// impl is picked: an unsuffixed number literal fits any type of its kind.
 #[derive(Clone)]
-enum ArgumentShape {
+pub(crate) enum ArgumentShape {
     Integer,
     Float,
     Placeholder,
@@ -466,29 +466,34 @@ impl<'a> TypeChecker<'a> {
     /// The impls of one generic trait that each give `receiver` a method
     /// `name`, when there are several; one is picked per call.
     pub(crate) fn impl_overloads(&self, receiver: &Type, name: &str) -> Option<Vec<Candidate>> {
-        let key = method_owner(receiver)?;
+        let candidates = self.impl_candidates(receiver, name);
+        (candidates.len() >= 2).then_some(candidates)
+    }
+
+    /// Every impl of a trait that gives `receiver` a method `name`.
+    pub(crate) fn impl_candidates(&self, receiver: &Type, name: &str) -> Vec<Candidate> {
+        let Some(key) = method_owner(receiver) else {
+            return Vec::new();
+        };
         let method_key = key.member(name, SymbolKind::Method);
-        let overloads = self.declarations.method_overloads.get(&method_key)?;
-        if overloads.len() < 2 {
-            return None;
-        }
-        Some(
-            overloads
-                .iter()
-                .map(|(origin, node, receiver, arguments)| Candidate {
-                    origin: origin.clone(),
-                    ty: self
-                        .declarations
-                        .method_node_types
-                        .get(node)
-                        .cloned()
-                        .unwrap_or(Type::Error),
-                    receiver: *receiver,
-                    via: MethodVia::Impl,
-                    arguments: arguments.clone(),
-                })
-                .collect(),
-        )
+        let Some(overloads) = self.declarations.method_overloads.get(&method_key) else {
+            return Vec::new();
+        };
+        overloads
+            .iter()
+            .map(|(origin, node, receiver, arguments)| Candidate {
+                origin: origin.clone(),
+                ty: self
+                    .declarations
+                    .method_node_types
+                    .get(node)
+                    .cloned()
+                    .unwrap_or(Type::Error),
+                receiver: *receiver,
+                via: MethodVia::Impl,
+                arguments: arguments.clone(),
+            })
+            .collect()
     }
 
     /// A call that several methods could answer: the one whose parameters
@@ -603,7 +608,11 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// The candidates whose parameters take arguments of these shapes.
-    fn fitting_candidates(&self, candidates: &[Candidate], shapes: &[ArgumentShape]) -> Vec<usize> {
+    pub(crate) fn fitting_candidates(
+        &self,
+        candidates: &[Candidate],
+        shapes: &[ArgumentShape],
+    ) -> Vec<usize> {
         candidates
             .iter()
             .enumerate()
@@ -674,7 +683,7 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    fn infer_literal_arguments(
+    pub(crate) fn infer_literal_arguments(
         &mut self,
         module_index: usize,
         arguments: &[Expression],
@@ -1062,7 +1071,7 @@ pub(crate) fn substitute_bound(bound: &Bound, map: &HashMap<NodeKey, Type>) -> B
 }
 
 /// An unsuffixed number literal, possibly negated, or a `$`.
-fn argument_shape(argument: &Expression) -> Option<ArgumentShape> {
+pub(crate) fn argument_shape(argument: &Expression) -> Option<ArgumentShape> {
     let literal = match &argument.kind {
         ExpressionKind::Placeholder => return Some(ArgumentShape::Placeholder),
         ExpressionKind::Unary {

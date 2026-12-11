@@ -833,7 +833,7 @@ fn accepts_match_and_if_values_typed_by_the_expected_type() {
              let b(move c: Color): u64 {{ return match (c) {{ Red => {{ 1 }} Green => {{ 2 }} }}; }}\
              let d(x: bool): u64 {{ let v: u64 = if (x) {{ 1 }} else {{ 2 }}; return v; }}\
              let e(x: bool): u8 {{ return x ? 1 : 2; }}\
-             @effects(alloc) let h(move c: Color): i32 {{\
+             let h(move c: Color): i32 {{\
                 let g: Box<dyn Fn(i32) -> i32> = match (c) {{\
                     Red => {{ Box.new((x) => {{ return x; }}) }}\
                     Green => {{ Box.new((x) => {{ return x + 1; }}) }}\

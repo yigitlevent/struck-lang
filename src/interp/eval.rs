@@ -12,7 +12,9 @@ use crate::source::Span;
 mod cell;
 pub(super) mod collections;
 mod convert;
+mod derived;
 mod fused;
+mod pointer;
 pub(super) mod sequence;
 mod shared;
 mod threads;
@@ -824,6 +826,11 @@ impl<'a> Interpreter<'a> {
             .iter()
             .find_map(|owner| self.index.methods.get(&(owner.clone(), name.to_owned())))
             .or_else(|| {
+                // A record, a union or a tuple without its own method has
+                // the derived one, not a blanket impl's (01 §05.04.07).
+                if derived::is_derived(value, name) {
+                    return None;
+                }
                 let blanket = self.index.blankets.get(name)?;
                 self.index.methods.get(&(blanket.clone(), name.to_owned()))
             })
@@ -955,6 +962,7 @@ impl<'a> Interpreter<'a> {
             if let Some((ty, type_arguments)) = parameter {
                 let method = self.method(&ty, name)?;
                 let mut bindings = self.impl_bindings(&method, &ty, &type_arguments);
+                bindings.extend(self.inherited_bindings(&method, name, &ty, &type_arguments));
                 bindings.extend(self.call_bindings(callee));
                 let arguments = self.arguments(Vec::new(), first, arguments)?;
                 self.bindings = Some(bindings);
@@ -981,6 +989,15 @@ impl<'a> Interpreter<'a> {
                 {
                     return self.repr_call(&ty, name, first, arguments);
                 }
+                if name == "of"
+                    && first.is_none()
+                    && (crate::typecheck::is_prelude_type(&ty, "Pointer")
+                        || crate::typecheck::is_prelude_type(&ty, "PointerMut"))
+                {
+                    if let [argument] = arguments {
+                        return self.pointer_of(argument);
+                    }
+                }
                 let method = self.method(&ty, name)?;
                 let arguments = self.arguments(Vec::new(), first, arguments)?;
                 // A collection operation runs here; a partial application
@@ -989,11 +1006,18 @@ impl<'a> Interpreter<'a> {
                     let values = arguments.into_iter().flatten().collect();
                     return self.collection(call, &ty.name, name, values, range);
                 }
-                return self.apply(
+                // An inherited default body runs with its trait's
+                // parameters bound to this type (01 §05.04.01).
+                let mut bindings = self.inherited_bindings(&method, name, &ty, &[]);
+                bindings.extend(self.call_bindings(callee));
+                self.bindings = (!bindings.is_empty()).then_some(bindings);
+                let result = self.apply(
                     Value::Function(method.module, method.body),
                     arguments,
                     range,
                 );
+                self.bindings = None;
+                return result;
             }
             if self
                 .checked
@@ -1062,6 +1086,37 @@ impl<'a> Interpreter<'a> {
                 (
                     *parameter,
                     self.checked.analysis.types.instantiate(ty, &subst),
+                )
+            })
+            .collect()
+    }
+
+    /// The bindings of an inherited default body (01 §05.04.01): its
+    /// trait's parameters, `Self` among them, as the impl for `ty` with
+    /// `arguments` gives them. None for a method the impl writes.
+    fn inherited_bindings(
+        &self,
+        method: &Method<'a>,
+        name: &str,
+        ty: &SymbolKey,
+        arguments: &[Type],
+    ) -> HashMap<NodeKey, Type> {
+        let Some(inherited) = self
+            .checked
+            .analysis
+            .types
+            .inherited
+            .get(&(method.target, name.to_owned()))
+        else {
+            return HashMap::new();
+        };
+        let impl_bindings = self.impl_bindings(method, ty, arguments);
+        inherited
+            .iter()
+            .map(|(node, ty)| {
+                (
+                    *node,
+                    self.checked.analysis.types.instantiate(ty, &impl_bindings),
                 )
             })
             .collect()
@@ -1315,7 +1370,14 @@ impl<'a> Interpreter<'a> {
         // would keep a share of what `release` destroys.
         drop(value);
         let Some(method) = user else {
-            return unsupported(format!("method `{name}`"));
+            // A record's or a union's derived method (01 §05.04.07).
+            let this = Value::Ref(place);
+            let values = self.arguments(vec![this], first, arguments)?;
+            let values = values.into_iter().flatten().collect();
+            return match self.derived_call(name, values, range)? {
+                Some(result) => Ok(result),
+                None => unsupported(format!("method `{name}`")),
+            };
         };
         let mode = method
             .signature
@@ -1331,25 +1393,8 @@ impl<'a> Interpreter<'a> {
         // A generic method's frame binds the call's type arguments, and an
         // inherited body its trait's parameters as the impl gives them.
         let mut bindings = self.call_bindings(callee);
-        if let Some(inherited) = self
-            .checked
-            .analysis
-            .types
-            .inherited
-            .get(&(method.target, name.to_owned()))
-        {
-            let impl_bindings = match self.receiver_type(receiver) {
-                Some(Type::Named(ty, type_arguments)) => {
-                    self.impl_bindings(&method, &ty, &type_arguments)
-                }
-                _ => HashMap::new(),
-            };
-            bindings.extend(inherited.iter().map(|(node, ty)| {
-                (
-                    *node,
-                    self.checked.analysis.types.instantiate(ty, &impl_bindings),
-                )
-            }));
+        if let Some(Type::Named(ty, type_arguments)) = self.receiver_type(receiver) {
+            bindings.extend(self.inherited_bindings(&method, name, &ty, &type_arguments));
         }
         self.bindings = (!bindings.is_empty()).then_some(bindings);
         let result = self.apply(Value::Function(method.module, method.body), values, range);
@@ -1364,6 +1409,12 @@ impl<'a> Interpreter<'a> {
         values: Vec<Value<'a>>,
         range: SourceRange,
     ) -> Eval<'a, Value<'a>> {
+        // A tuple's derived method (01 §05.04.07).
+        if matches!(values.first(), Some(Value::Tuple(_))) {
+            if let Some(result) = self.derived_call(name, values.clone(), range)? {
+                return Ok(result);
+            }
+        }
         let values: Vec<Value<'a>> = values
             .into_iter()
             .map(|value| match value {
@@ -1984,7 +2035,7 @@ impl<'a> Interpreter<'a> {
                     .map_or_else(|| fault("an index without a place"), Ok)?;
                 self.read(&place, key, Take::Value)
             }
-            ExpressionKind::Range { .. } => fault("a range outside an index or a loop"),
+            ExpressionKind::Range { start, end } => self.range_sequence(start, end),
             ExpressionKind::Record { fields, .. } => self.record(key, fields),
             ExpressionKind::Tuple(elements) => self.tuple(elements),
             ExpressionKind::Lambda {
@@ -2003,6 +2054,8 @@ impl<'a> Interpreter<'a> {
             }
             ExpressionKind::Match { scrutinee, arms } => self.match_expression(scrutinee, arms),
             ExpressionKind::Placeholder => fault("`$` outside a call"),
+            ExpressionKind::Is { value, pattern } => self.is_expression(value, pattern),
+            ExpressionKind::Variant { .. } => fault("a cheap variant the checker didn't write out"),
             ExpressionKind::Turbofish { value, .. } => self.expression(value),
         }
     }
@@ -2248,7 +2301,7 @@ impl<'a> Interpreter<'a> {
         let shape = self.shape(key, &names)?;
         let mut values = Vec::new();
         for field in fields {
-            if let RecordInitializer::Field { name, value } = field {
+            if let RecordInitializer::Field { name, value, .. } = field {
                 match self.expression(value) {
                     Ok(value) => values.push((name.clone(), value)),
                     Err(flow) => {
@@ -2589,14 +2642,16 @@ impl<'a> Interpreter<'a> {
         b: Value<'a>,
         range: SourceRange,
     ) -> Eval<'a, Option<std::cmp::Ordering>> {
+        let equality = matches!(operator, BinaryOperator::Equal | BinaryOperator::NotEqual);
         let ty = match &a {
             Value::Record { ty, .. } | Value::Variant { ty, .. } => ty.clone(),
+            Value::Tuple(_) => return self.derived_order(a, b, equality, &range),
             _ => return compare(&a, &b),
         };
-        let equality = matches!(operator, BinaryOperator::Equal | BinaryOperator::NotEqual);
         let name = if equality { "eq" } else { "cmp" };
         let Ok(method) = self.method(&ty, name) else {
-            return compare(&a, &b);
+            // The derived `eq` or `cmp` (01 §05.04.07).
+            return self.derived_order(a, b, equality, &range);
         };
         let arguments = vec![Value::Ref(Place {
             slot: slot(a),
@@ -2675,7 +2730,20 @@ impl<'a> Interpreter<'a> {
         // out, at the end of the statement.
         let place = self.place_or_temporary(scrutinee)?;
         let value = peek(&place)?;
-        let Some(arm) = arms.iter().find(|arm| self.matches(&arm.pattern, &value)) else {
+        let mut chosen = None;
+        for arm in arms {
+            if !self.matches(&arm.pattern, &value) {
+                continue;
+            }
+            if let Some(guard) = &arm.guard {
+                if !self.guard_holds(&arm.pattern, guard, &place)? {
+                    continue;
+                }
+            }
+            chosen = Some(arm);
+            break;
+        }
+        let Some(arm) = chosen else {
             return fault(format!("no arm matches `{value}`"));
         };
         // The inspected copy must not outlive the arm's bindings: a closure
@@ -2685,6 +2753,44 @@ impl<'a> Interpreter<'a> {
             this.bind(&arm.pattern, &place, Take::Value)?;
             this.block(&arm.block)
         })
+    }
+
+    /// Whether an arm's guard holds (06 §15.05 "Guards"). The guard only
+    /// reads, so it sees copies of the bindings, which are forgotten after
+    /// it: nothing moves out of the scrutinee before the arm is chosen.
+    fn guard_holds(
+        &mut self,
+        pattern: &'a Pattern,
+        guard: &'a Expression,
+        place: &Place<'a>,
+    ) -> Eval<'a, bool> {
+        self.frame().scopes.push(Vec::new());
+        let result = match self.bind(pattern, place, Take::Copied) {
+            Ok(()) => self.expression(guard),
+            Err(flow) => Err(flow),
+        };
+        self.frame().scopes.pop();
+        match result? {
+            Value::Bool(holds) => Ok(holds),
+            other => fault(format!("a guard gave `{other}`")),
+        }
+    }
+
+    /// `value is pattern` (01 §05.03 "`is` expressions"): its bindings are
+    /// views, declared where the condition stands.
+    fn is_expression(
+        &mut self,
+        value: &'a Expression,
+        pattern: &'a Pattern,
+    ) -> Eval<'a, Value<'a>> {
+        let place = self.place_or_temporary(value)?;
+        let inspected = peek(&place)?;
+        if !self.matches(pattern, &inspected) {
+            return Ok(Value::Bool(false));
+        }
+        drop(inspected);
+        self.bind(pattern, &place, Take::Value)?;
+        Ok(Value::Bool(true))
     }
 
     fn matches(&self, pattern: &Pattern, value: &Value<'a>) -> bool {
@@ -2755,6 +2861,9 @@ impl<'a> Interpreter<'a> {
             (PatternKind::Move(inner) | PatternKind::Copy(inner), value) => {
                 self.matches(inner, value)
             }
+            (PatternKind::Or(alternatives), value) => alternatives
+                .iter()
+                .any(|alternative| self.matches(alternative, value)),
             (PatternKind::Tuple(patterns), Value::Tuple(elements)) => {
                 patterns.len() == elements.len()
                     && patterns
@@ -2785,14 +2894,28 @@ impl<'a> Interpreter<'a> {
                     self.declare(*node, value);
                 }
                 VariantPayload::Record(fields) => self.bind_fields(fields, &place, take)?,
+                VariantPayload::Positional(_) => {
+                    return fault("a positional payload the checker didn't write out");
+                }
             },
+            PatternKind::Or(alternatives) => {
+                let value = peek(&place)?;
+                let chosen = alternatives
+                    .iter()
+                    .find(|alternative| self.matches(alternative, &value));
+                drop(value);
+                if let Some(alternative) = chosen {
+                    self.bind(alternative, &place, take)?;
+                }
+            }
             PatternKind::Record(fields) => self.bind_fields(fields, &place, take)?,
             PatternKind::Binding { .. } => {
                 let value = self.read(&place, self.key(pattern.id), take)?;
                 self.declare(pattern.id, value);
             }
             PatternKind::Reference { .. } => self.declare(pattern.id, Value::Ref(place)),
-            PatternKind::Move(inner) => self.bind(inner, &place, Take::Value)?,
+            // A guard's copies stay copies.
+            PatternKind::Move(inner) => self.bind(inner, &place, take)?,
             PatternKind::Copy(inner) => self.bind(inner, &place, Take::Copied)?,
             PatternKind::Literal(_) | PatternKind::Ignore => {}
             PatternKind::Tuple(elements) => {
@@ -2874,6 +2997,10 @@ fn compare<'a>(a: &Value<'a>, b: &Value<'a>) -> Eval<'a, Option<std::cmp::Orderi
                 generation: y,
             },
         ) => (a == b && x == y).then_some(Ordering::Equal),
+        // Two pointers are equal when they hold the same place (02 §06.06).
+        (Value::Pointer(a), Value::Pointer(b)) => {
+            (Rc::ptr_eq(&a.slot, &b.slot) && a.path == b.path).then_some(Ordering::Equal)
+        }
         (Value::Ref(a), b) => return compare(&peek(a)?, b),
         (a, Value::Ref(b)) => return compare(a, &peek(b)?),
         (

@@ -32,6 +32,20 @@ pub enum IndexCheck {
     BelowLength,
 }
 
+/// What an operation of `Table` is to a sorted table (02 §07.02.06).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SortedRole {
+    /// It works on any table, and keeps a sorted table's order.
+    Any,
+    /// It would put a sorted table's rows out of order, so a sorted table
+    /// refuses it (T0089).
+    Unsorts,
+    /// It needs a sorted table: it places or finds a row by its key (T0091).
+    Keyed,
+    /// `Keyed`, and its second argument is the key or a prefix of it.
+    Lookup,
+}
+
 /// A call `symbol.inspect` lists for a function as a thread's start or
 /// a lock's acquisition (03 §10.01).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -50,6 +64,9 @@ pub struct Known {
     pub allocates: bool,
     /// The call has the `block` effect: it may wait (03 §09.03).
     pub blocks: bool,
+    /// The call has the `unsafe` effect and is made only inside an
+    /// `unsafe` block (02 §06.06).
+    pub is_unsafe: bool,
     /// The call runs its first argument, a closure, on another thread,
     /// which may outlive the caller: the closure holds no borrow (03 §10.01).
     pub on_a_thread: bool,
@@ -63,6 +80,12 @@ pub struct Known {
     /// The call may destroy elements of the collection it is passed, so a
     /// destructor of the element type runs in it.
     pub drops_elements: bool,
+    /// The call passes its function argument references valid only for
+    /// that call (02 §07.03 "Callbacks").
+    pub calls_back: bool,
+    /// A consumer that may stop before its last element, so the elements
+    /// it never reaches are destroyed after it (03 §09.04.02).
+    pub stops_early: bool,
     pub site: ThreadSite,
     /// A `parallel for` may iterate over its result: its length is known
     /// before the loop (03 §10.02).
@@ -76,6 +99,7 @@ pub struct Known {
     /// A `Table` operation that acts on a whole table of a union, picking
     /// or visiting its sub-tables itself (02 §07.01).
     pub whole_union: bool,
+    pub sorted: SortedRole,
 }
 
 impl Known {
@@ -116,8 +140,23 @@ impl Known {
         self
     }
 
+    const fn unsafe_op(mut self) -> Self {
+        self.is_unsafe = true;
+        self
+    }
+
     const fn block(mut self) -> Self {
         self.blocks = true;
+        self
+    }
+
+    const fn callback(mut self) -> Self {
+        self.calls_back = true;
+        self
+    }
+
+    const fn stops(mut self) -> Self {
+        self.stops_early = true;
         self
     }
 
@@ -160,6 +199,21 @@ impl Known {
         self.whole_union = true;
         self
     }
+
+    const fn unsorts(mut self) -> Self {
+        self.sorted = SortedRole::Unsorts;
+        self
+    }
+
+    const fn keyed(mut self) -> Self {
+        self.sorted = SortedRole::Keyed;
+        self
+    }
+
+    const fn lookup(mut self) -> Self {
+        self.sorted = SortedRole::Lookup;
+        self
+    }
 }
 
 const fn op(ty: &'static str, name: &'static str) -> Known {
@@ -168,16 +222,20 @@ const fn op(ty: &'static str, name: &'static str) -> Known {
         name,
         allocates: false,
         blocks: false,
+        is_unsafe: false,
         on_a_thread: false,
         calls_once: false,
         stores_into_receiver: false,
         drops_elements: false,
+        calls_back: false,
+        stops_early: false,
         site: ThreadSite::None,
         parallel_source: false,
         chain: Chain::None,
         index: IndexCheck::None,
         declared: true,
         whole_union: false,
+        sorted: SortedRole::Any,
     }
 }
 
@@ -206,6 +264,14 @@ pub const KNOWN: &[Known] = &[
     op("RawThread", "new").alloc(),
     op("RawThread", "join").block(),
     op("RawCell", "wait").block(),
+    // The raw pointer operations the checker can't vouch for.
+    op("Pointer", "read").unsafe_op(),
+    op("Pointer", "offset").unsafe_op(),
+    op("Pointer", "cast").unsafe_op(),
+    op("PointerMut", "read").unsafe_op(),
+    op("PointerMut", "write").unsafe_op(),
+    op("PointerMut", "offset").unsafe_op(),
+    op("PointerMut", "cast").unsafe_op(),
     op("Mutex", "lock").locks(true),
     op("Mutex", "tryLock").locks(false),
     op("RwLock", "read").locks(true),
@@ -213,15 +279,17 @@ pub const KNOWN: &[Known] = &[
     op("RwLock", "tryRead").locks(false),
     op("RwLock", "tryWrite").locks(false),
     op("RawShared", "destroy").drops(),
-    op("Slice", "map").alloc().step(),
-    op("Slice", "filter").alloc().step(),
+    op("Slice", "map").alloc().step().callback(),
+    op("Slice", "filter").alloc().step().callback(),
     op("Slice", "zip").alloc().step(),
     op("Slice", "zipMut").alloc().step(),
     op("Slice", "enumerate").alloc().step(),
-    op("Slice", "fold").consumer(),
-    op("Slice", "find").consumer(),
-    op("Slice", "any").consumer(),
-    op("Slice", "all").consumer(),
+    op("Slice", "fold").consumer().callback(),
+    op("Slice", "tryFold").consumer().callback().stops(),
+    op("Slice", "tryForEach").consumer().callback().stops(),
+    op("Slice", "find").consumer().callback().stops(),
+    op("Slice", "any").consumer().callback().stops(),
+    op("Slice", "all").consumer().callback().stops(),
     op("Slice", "count").consumer(),
     op("Slice", "sum").consumer(),
     op("Slice", "sequence").source().parallel(),
@@ -240,15 +308,22 @@ pub const KNOWN: &[Known] = &[
     op("Vec", "extend").alloc(),
     op("Vec", "tryExtend").alloc(),
     op("Vec", "clear").drops(),
-    op("Vec", "retain").drops(),
-    op("Vec", "map").alloc().step(),
-    op("Vec", "filter").drops().step(),
+    op("Vec", "retain").drops().callback(),
+    op("Vec", "sortBy").callback(),
+    op("Vec", "map").alloc().step().callback(),
+    op("Vec", "filter").drops().step().callback(),
     op("Vec", "zip").alloc().drops().step(),
     op("Vec", "enumerate").alloc().step(),
-    op("Vec", "fold").consumer(),
-    op("Vec", "find").drops().consumer(),
-    op("Vec", "any").drops().consumer(),
-    op("Vec", "all").drops().consumer(),
+    op("Vec", "fold").consumer().callback(),
+    op("Vec", "tryFold").drops().consumer().callback().stops(),
+    op("Vec", "tryForEach")
+        .drops()
+        .consumer()
+        .callback()
+        .stops(),
+    op("Vec", "find").drops().consumer().callback().stops(),
+    op("Vec", "any").drops().consumer().callback().stops(),
+    op("Vec", "all").drops().consumer().callback().stops(),
     op("Vec", "count").drops().consumer(),
     op("Vec", "sum").consumer(),
     op("Vec", "collect").alloc().consumer(),
@@ -262,20 +337,28 @@ pub const KNOWN: &[Known] = &[
     op("Table", "new").whole_union(),
     op("Table", "len").whole_union(),
     op("Table", "clear").whole_union(),
-    op("Table", "push").alloc().whole_union(),
-    op("Table", "pushHandle").alloc(),
-    op("Table", "tryPush").alloc().whole_union(),
-    op("Table", "tryPushHandle").alloc(),
-    op("Table", "insert").alloc().index_at_most(),
-    op("Table", "tryInsert").alloc().index_at_most(),
+    op("Table", "push").alloc().whole_union().unsorts(),
+    op("Table", "pushHandle").alloc().unsorts(),
+    op("Table", "tryPush").alloc().whole_union().unsorts(),
+    op("Table", "tryPushHandle").alloc().unsorts(),
+    op("Table", "insert").alloc().index_at_most().unsorts(),
+    op("Table", "tryInsert").alloc().index_at_most().unsorts(),
     op("Table", "remove").index_below(),
-    op("Table", "swapRemove").index_below(),
+    op("Table", "swapRemove").index_below().unsorts(),
+    op("Table", "sortBy").unsorts().callback(),
+    op("Table", "retain").callback(),
     op("Table", "reserve").alloc(),
     op("Table", "tryReserve").alloc(),
-    op("Table", "extend").alloc(),
-    op("Table", "tryExtend").alloc(),
-    op("Table", "extendRows").alloc(),
-    op("Table", "tryExtendRows").alloc(),
+    op("Table", "extend").alloc().unsorts(),
+    op("Table", "tryExtend").alloc().unsorts(),
+    op("Table", "extendRows").alloc().unsorts(),
+    op("Table", "tryExtendRows").alloc().unsorts(),
+    op("Table", "add").alloc().keyed(),
+    op("Table", "tryAdd").alloc().keyed(),
+    op("Table", "addHandle").alloc().keyed(),
+    op("Table", "tryAddHandle").alloc().keyed(),
+    op("Table", "find").lookup(),
+    op("Table", "range").lookup(),
     op("Table", "rows").source().parallel(),
     op("Table", "rowsMut").source().parallel(),
     op("Sequence", "map").step(),
@@ -283,9 +366,12 @@ pub const KNOWN: &[Known] = &[
     op("Sequence", "zip").drops().step(),
     op("Sequence", "enumerate").step(),
     op("Sequence", "fold").consumer(),
-    op("Sequence", "find").drops().consumer(),
-    op("Sequence", "any").drops().consumer(),
-    op("Sequence", "all").drops().consumer(),
+    op("Sequence", "tryFold").drops().consumer().stops(),
+    op("Sequence", "tryForEach").drops().consumer().stops(),
+    op("Sequence", "forEach").consumer(),
+    op("Sequence", "find").drops().consumer().stops(),
+    op("Sequence", "any").drops().consumer().stops(),
+    op("Sequence", "all").drops().consumer().stops(),
     op("Sequence", "count").drops().consumer(),
     op("Sequence", "sum").consumer(),
     op("Sequence", "collect").consumer(),
@@ -294,6 +380,11 @@ pub const KNOWN: &[Known] = &[
 /// Whether `Table.name` acts on a whole table of a union (02 §07.01).
 pub fn acts_on_whole_union_table(name: &str) -> bool {
     known("Table", name).is_some_and(|known| known.whole_union)
+}
+
+/// What `Table.name` is to a sorted table (02 §07.02.06).
+pub fn sorted_role(name: &str) -> SortedRole {
+    known("Table", name).map_or(SortedRole::Any, |known| known.sorted)
 }
 
 /// The entry of `ty.name`, if the compiler knows the operation.
@@ -350,6 +441,12 @@ pub enum TableOp {
     Resize,
     TryResize,
     Destroy,
+    /// Row `i`'s key columns against a key or a prefix of it (02 §07.02.06).
+    CompareKey,
+    /// Row `i`'s key columns against a whole row's.
+    CompareRow,
+    /// Whether the row type is declared `@sorted`.
+    IsSorted,
 }
 
 /// An operation of `RawHandles`: a table's handle bookkeeping.
@@ -424,6 +521,17 @@ pub enum ThreadOp {
     Join,
 }
 
+/// The raw pointers' operations (02 §06.06), the same for `Pointer` and
+/// `PointerMut`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PointerOp {
+    Of,
+    Read,
+    Write,
+    Offset,
+    Cast,
+}
+
 /// An operation the prelude declares and the compiler implements: the
 /// prelude's bodies are written over these (04 §11.02). The interpreter and
 /// lowering each `match` on it, so a new one is handled in both.
@@ -435,6 +543,7 @@ pub enum Primitive {
     Shared(SharedOp),
     Cell(CellOp),
     Thread(ThreadOp),
+    Pointer(PointerOp),
 }
 
 /// Every primitive, with the type and the name the prelude declares it by.
@@ -490,6 +599,17 @@ pub const PRIMITIVES: &[(&str, &str, Primitive)] = &[
         Primitive::Table(TableOp::TryResize),
     ),
     ("RawTable", "destroy", Primitive::Table(TableOp::Destroy)),
+    (
+        "RawTable",
+        "compareKey",
+        Primitive::Table(TableOp::CompareKey),
+    ),
+    (
+        "RawTable",
+        "compareRow",
+        Primitive::Table(TableOp::CompareRow),
+    ),
+    ("RawTable", "isSorted", Primitive::Table(TableOp::IsSorted)),
     ("RawHandles", "empty", Primitive::Handles(HandlesOp::Empty)),
     ("RawHandles", "push", Primitive::Handles(HandlesOp::Push)),
     ("RawHandles", "issue", Primitive::Handles(HandlesOp::Issue)),
@@ -581,6 +701,19 @@ pub const PRIMITIVES: &[(&str, &str, Primitive)] = &[
     ("RawCell", "fetchOr", Primitive::Cell(CellOp::FetchOr)),
     ("RawCell", "wait", Primitive::Cell(CellOp::Wait)),
     ("RawCell", "wake", Primitive::Cell(CellOp::Wake)),
+    ("Pointer", "of", Primitive::Pointer(PointerOp::Of)),
+    ("Pointer", "read", Primitive::Pointer(PointerOp::Read)),
+    ("Pointer", "offset", Primitive::Pointer(PointerOp::Offset)),
+    ("Pointer", "cast", Primitive::Pointer(PointerOp::Cast)),
+    ("PointerMut", "of", Primitive::Pointer(PointerOp::Of)),
+    ("PointerMut", "read", Primitive::Pointer(PointerOp::Read)),
+    ("PointerMut", "write", Primitive::Pointer(PointerOp::Write)),
+    (
+        "PointerMut",
+        "offset",
+        Primitive::Pointer(PointerOp::Offset),
+    ),
+    ("PointerMut", "cast", Primitive::Pointer(PointerOp::Cast)),
 ];
 
 /// The primitive `ty.name` of the prelude, if it is one.
@@ -785,6 +918,39 @@ pub const THREAD_FACTS: &[ThreadFact] = &[
     },
 ];
 
+/// The prelude types that have `Clone`, `Eq`, `Ord` and `Show` from their
+/// parts, as a project's types do (01 §05.04.07). The other prelude types'
+/// fields are the compiler's representation, so they have only the impls
+/// the prelude writes or builds in.
+pub const DERIVING_PRELUDE_TYPES: &[&str] = &[
+    "Option",
+    "Result",
+    "Ordering",
+    "IoError",
+    "ByteOrder",
+    "DecodeError",
+    "Base64Alphabet",
+    "Base32Alphabet",
+];
+
+/// The names a `@derive(…)` written from habit may give that a type has
+/// with nothing written (01 §05.04.07): such an attribute is W0005, and
+/// `struck format` removes it.
+pub const DERIVED_ATTRIBUTE_NAMES: &[&str] = &["clone", "eq", "ord", "show"];
+
+/// Whether `attribute` is a `@derive` naming only traits a type has from
+/// its parts (W0005).
+pub fn is_redundant_derive(attribute: &crate::ast::Attribute) -> bool {
+    attribute.name == "derive"
+        && attribute.arguments.iter().all(|argument| {
+            matches!(
+                argument,
+                crate::ast::AttributeArgument::Identifier(name)
+                    if DERIVED_ATTRIBUTE_NAMES.contains(&name.as_str())
+            )
+        })
+}
+
 /// The prelude types only the standard library may name (R0023): its own
 /// way to reach memory (04 §11.01).
 pub const PRIVATE_TYPES: &[&str] = &[
@@ -825,7 +991,14 @@ pub const LAYERS: &[(&str, crate::project::manifest::StlLayer)] = {
         ("RawBuffer", Collections),
         ("RawTable", Collections),
         ("RawHandles", Collections),
+        ("DecodeError", Collections),
+        ("Base64Alphabet", Collections),
+        ("Base32Alphabet", Collections),
+        ("Hex", Collections),
+        ("Base64", Collections),
+        ("Base32", Collections),
         ("print", Io),
+        ("IoError", Io),
         ("AtomicBool", Concurrent),
         ("AtomicI32", Concurrent),
         ("AtomicU32", Concurrent),
@@ -924,7 +1097,8 @@ pub fn test_only(name: &str) -> bool {
 pub const HELD_BY_REFERENCE: &str = "Allocator";
 
 /// Whether a prelude body only calls itself (`let map(v, f) { return
-/// Vec.map(v, f); };`): a placeholder, written so the declaration checks.
+/// Vec.map(v, f); };`, `let panic(message) { return panic(message); }`): a
+/// placeholder, written so the declaration checks.
 /// The compiler implements the operation: the interpreter runs it in
 /// Rust, and lowering builds it at the call. Any other prelude body runs
 /// in both (04 §11.02).
@@ -956,8 +1130,14 @@ pub fn is_placeholder_body(function: &crate::ast::Function) -> bool {
             matches!(unmarked(argument), ExpressionKind::Name(name) if *name == parameter.name)
         });
     forwards
-        && matches!(&callee.kind, ExpressionKind::Field { value: owner, name: called }
-            if *called == function.name && matches!(owner.kind, ExpressionKind::Name(_)))
+        && match &callee.kind {
+            ExpressionKind::Field {
+                value: owner,
+                name: called,
+            } => *called == function.name && matches!(owner.kind, ExpressionKind::Name(_)),
+            ExpressionKind::Name(called) => *called == function.name,
+            _ => false,
+        }
 }
 
 /// The expression a mark (`mut v`, `move f`) applies to, or `argument`.

@@ -1,5 +1,6 @@
 use super::*;
 use crate::driver::{check_project, on_large_stack};
+use crate::interp::inputs::RunInputs;
 use crate::project::load_project;
 use crate::test_support::{TempProject, GUARD_SCHEMA, GUARD_SOURCE};
 
@@ -7,7 +8,9 @@ mod alloc;
 mod basics;
 mod closure;
 mod collections;
+mod derived;
 mod destructor;
+mod inputs;
 mod limits;
 mod literals;
 mod modes;
@@ -30,6 +33,12 @@ fn run_project(project: &TempProject) -> Run {
 
 /// [`run_project`] within `limits`.
 fn run_project_with(project: &TempProject, limits: Limits) -> Run {
+    run_project_given(project, limits, &RunInputs::default())
+}
+
+/// [`run_project_with`], the run given `inputs` (04 §11.01.06 "Run inputs").
+fn run_project_given(project: &TempProject, limits: Limits, inputs: &RunInputs) -> Run {
+    let inputs = inputs.clone();
     let loaded = load_project(project.path()).unwrap();
     on_large_stack(move || {
         let checked = check_project(loaded);
@@ -40,7 +49,7 @@ fn run_project_with(project: &TempProject, limits: Limits) -> Run {
             .filter(|diagnostic| diagnostic.severity == crate::diagnostic::Severity::Error)
             .collect();
         assert!(errors.is_empty(), "the program must check: {errors:?}");
-        run_with(&checked, "main", limits)
+        run_with_inputs(&checked, "main", limits, &inputs)
     })
 }
 
@@ -85,7 +94,7 @@ fn run_with_budget(types: &str, source: &str, budget: usize) -> Run {
 
 // ----- tables (02 §07.02) ------------------------------
 
-const TABLES: &str = "type Vec2 = { x: i32; y: i32; } impl Copy for Vec2 = {}\
+const TABLES: &str = "type Vec2 = { x: i32; y: i32; } impl Vec2 = { when Copy; }\
      @handles table Player { id: i32; position: Vec2; health: i32; }\
      table Particle { @flatten position: Vec2; mass: i32; }";
 

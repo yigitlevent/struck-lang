@@ -5,9 +5,8 @@
 //! types substituted (T0042). A type has one impl of a trait at each set of
 //! arguments (T0047); impls never specialize.
 
-use crate::diagnostic::{Diagnostic, RelatedLocation, Repair, RepairCertainty, TextEdit};
+use crate::diagnostic::{Diagnostic, RelatedLocation};
 use crate::resolver::{NodeKey, ReferenceTarget, SymbolKey, SymbolKind, BUILTIN_BOUNDS};
-use crate::source::Span;
 use std::collections::{BTreeMap, HashMap};
 
 use super::*;
@@ -175,7 +174,7 @@ impl<'a> TypeChecker<'a> {
                     if implementation.is_unsafe {
                         self.error(
                             "T0080",
-                            "`unsafe impl` is only for `Send` and `Sync`; an impl without a trait is written without `unsafe`",
+                            "`unsafe` goes on a `when Send` or `when Sync` section; a block is written without it",
                             module.source.range(implementation.span),
                         );
                     }
@@ -476,6 +475,7 @@ impl<'a> TypeChecker<'a> {
                 );
             }
         }
+        self.restated_signatures(&group, trait_module, &trait_decl, &parameters, &map);
         for expected in &trait_decl.methods {
             match methods.get(&expected.name) {
                 Some((module_index, method, renamed)) => {
@@ -506,15 +506,6 @@ impl<'a> TypeChecker<'a> {
                         message: "the trait declares it here".to_owned(),
                         range: declaring.source.range(expected.span),
                     });
-                    if let Some(repair) = self.missing_method_repair(
-                        &trait_decl,
-                        trait_module,
-                        expected,
-                        primary_module,
-                        &primary,
-                    ) {
-                        diagnostic.repairs.push(repair);
-                    }
                     self.output.diagnostics.push(diagnostic);
                 }
             }
@@ -672,6 +663,111 @@ impl<'a> TypeChecker<'a> {
         adopted
     }
 
+    /// W0007 at each signature a `.srd` section writes that T0042 accepts:
+    /// once `Self`, the trait's arguments and the section's associated
+    /// types are in place, it says what the trait's does; and W0009 at each
+    /// type or mode the `.sr` section's body writes for such a method
+    /// (01 §05.04.06).
+    fn restated_signatures(
+        &mut self,
+        group: &ImplGroup,
+        trait_module: usize,
+        trait_decl: &TraitDeclaration,
+        parameters: &[NodeKey],
+        map: &HashMap<NodeKey, Type>,
+    ) {
+        for (module_index, block) in &group.blocks {
+            let module = &self.project.modules[*module_index];
+            if module.kind != crate::project::ModuleKind::Code || !block.section {
+                continue;
+            }
+            let renamed: HashMap<NodeKey, Type> = parameters
+                .iter()
+                .zip(&block.type_parameters)
+                .map(|(primary, own)| (*primary, self.parameter_type(module.key(own.id))))
+                .collect();
+            for method in &block.methods {
+                let Some(site) = method.signature.as_ref() else {
+                    continue;
+                };
+                let Some(expected) = trait_decl
+                    .methods
+                    .iter()
+                    .find(|expected| expected.name == method.name)
+                else {
+                    continue;
+                };
+                if !self.says_what_the_trait_does(
+                    trait_module,
+                    expected,
+                    *module_index,
+                    method,
+                    map,
+                    &renamed,
+                ) {
+                    continue;
+                }
+                let written = block
+                    .trait_ref
+                    .as_ref()
+                    .map_or_else(String::new, |trait_ref| trait_ref.written());
+                let module = &self.project.modules[*module_index];
+                let body_types = restated_types(module, method, &written);
+                self.output.diagnostics.extend(body_types);
+                // A body whose `.srd` section writes its signature.
+                if site.derived {
+                    continue;
+                }
+                let Some(schema) = self
+                    .project
+                    .modules
+                    .iter()
+                    .find(|schema| schema.source_path == site.path)
+                else {
+                    continue;
+                };
+                let diagnostic = restated_signature(schema, &method.name, site, &written);
+                self.output.diagnostics.push(diagnostic);
+            }
+        }
+    }
+
+    /// Whether `method` has the type the trait's `expected` gives it, as
+    /// T0042 compares them, with no type parameters of its own.
+    fn says_what_the_trait_does(
+        &mut self,
+        trait_module: usize,
+        expected: &Function,
+        module_index: usize,
+        method: &Function,
+        map: &HashMap<NodeKey, Type>,
+        renamed: &HashMap<NodeKey, Type>,
+    ) -> bool {
+        if !expected.type_parameters.is_empty()
+            || !method.type_parameters.is_empty()
+            || expected.declared_receiver() != method.declared_receiver()
+        {
+            return false;
+        }
+        let declared = self.trait_method_type(trait_module, expected);
+        let wanted = self.resolve_type(&substitute(&substitute(&declared, map), renamed));
+        let module = &self.project.modules[module_index];
+        let Some(actual) = self
+            .declarations
+            .method_node_types
+            .get(&module.key(method.id))
+            .map(|ty| self.resolve_type(ty))
+        else {
+            return false;
+        };
+        let actual = self
+            .copy_reads_of_the_trait(&wanted, &actual, method)
+            .unwrap_or(actual);
+        !super::broken::contains_error(&wanted)
+            && !super::broken::contains_error(&actual)
+            && compatible(&wanted, &actual)
+    }
+
     /// The impl method's type `actual` with each parameter written by value
     /// with no mode, where the trait reads a `Copy` type, taken as the
     /// trait's read: one trait method has one way to be called, through a
@@ -721,49 +817,6 @@ impl<'a> TypeChecker<'a> {
             })
             .collect();
         changed.then(|| Type::Function(parameters, result.clone()))
-    }
-
-    /// Inserting the trait's signature into the schema's impl block, when it
-    /// means the same there: the trait has no type parameters, so the text
-    /// names only `Self`, `Self.Item` and types visible in both modules.
-    fn missing_method_repair(
-        &self,
-        trait_decl: &TraitDeclaration,
-        trait_module: usize,
-        expected: &Function,
-        primary_module: usize,
-        primary: &ImplDeclaration,
-    ) -> Option<Repair> {
-        if !trait_decl.type_parameters.is_empty() {
-            return None;
-        }
-        let module = &self.project.modules[primary_module];
-        let declaring = &self.project.modules[trait_module];
-        if module.kind != crate::project::ModuleKind::Schema
-            || module.module_path != declaring.module_path
-        {
-            return None;
-        }
-        let signature = declaring
-            .source
-            .text()
-            .get(expected.span.start as usize..expected.span.end as usize)?;
-        let block = module
-            .source
-            .text()
-            .get(primary.span.start as usize..primary.span.end as usize)?;
-        let brace = primary.span.start + block.rfind('}')? as u32;
-        Some(Repair {
-            label: format!("declare `{}` from the trait", expected.name),
-            certainty: RepairCertainty::Proven,
-            edits: vec![TextEdit {
-                range: module.source.range(Span {
-                    start: brace,
-                    end: brace,
-                }),
-                replacement: format!(" {signature} "),
-            }],
-        })
     }
 }
 
@@ -825,4 +878,109 @@ fn repeated_impl(
         range: first,
     });
     diagnostic
+}
+
+/// W0007 at a section signature that repeats the trait's, with a repair
+/// that removes it with its attributes, or, for its section's one member,
+/// rewrites the section as `when Trait;` (01 §05.04.06).
+fn restated_signature(
+    schema: &crate::resolver::ResolvedModule,
+    name: &str,
+    site: &crate::ast::SignatureSite,
+    trait_written: &str,
+) -> Diagnostic {
+    let range = schema.source.range(site.span);
+    let mut diagnostic = Diagnostic::error(
+        "W0007",
+        format!("`{name}` is the signature `{trait_written}` gives; leave it out"),
+        range.clone(),
+    );
+    diagnostic.severity = crate::diagnostic::Severity::Warning;
+    let (label, edit) = match &site.alone_in {
+        Some((section, written)) => (
+            format!("write the section as `when {written};`"),
+            crate::diagnostic::TextEdit {
+                range: schema.source.range(*section),
+                replacement: format!("when {written};"),
+            },
+        ),
+        None => (
+            "remove the signature".to_owned(),
+            crate::diagnostic::TextEdit {
+                range,
+                replacement: String::new(),
+            },
+        ),
+    };
+    diagnostic.repairs.push(crate::diagnostic::Repair {
+        label,
+        certainty: crate::diagnostic::RepairCertainty::Proven,
+        edits: vec![edit],
+    });
+    diagnostic
+}
+
+/// W0009 at each parameter of a section's body that writes its type or
+/// mode, and at its written result type, with a repair that removes them
+/// (01 §05.04.06). A `move mut` parameter is kept as written: its mode
+/// says the body may change it.
+fn restated_types(
+    module: &crate::resolver::ResolvedModule,
+    method: &Function,
+    trait_written: &str,
+) -> Vec<Diagnostic> {
+    let source = &module.source;
+    let text = source.text();
+    let mut found = Vec::new();
+    let mut push = |message: String, range: Span, edit: Span, replacement: &str| {
+        let mut diagnostic = Diagnostic::error("W0009", message, source.range(range));
+        diagnostic.severity = crate::diagnostic::Severity::Warning;
+        diagnostic.repairs.push(crate::diagnostic::Repair {
+            label: "leave it out".to_owned(),
+            certainty: crate::diagnostic::RepairCertainty::Proven,
+            edits: vec![crate::diagnostic::TextEdit {
+                range: source.range(edit),
+                replacement: replacement.to_owned(),
+            }],
+        });
+        found.push(diagnostic);
+    };
+    for parameter in &method.parameters {
+        let written = source.slice(parameter.span).unwrap_or_default();
+        if parameter.mutable || written.trim() == parameter.name {
+            continue;
+        }
+        push(
+            format!(
+                "`{written}`: `{trait_written}` gives `{name}` its type and mode; write `{name}`",
+                name = parameter.name
+            ),
+            parameter.span,
+            parameter.span,
+            &parameter.name,
+        );
+    }
+    // A result the body leaves out is a copy anchored at the method's start.
+    if let Some(result) = method
+        .result
+        .as_ref()
+        .filter(|result| result.span.start < result.span.end)
+    {
+        let close = text[..result.span.start as usize]
+            .rfind(')')
+            .map_or(result.span.start, |at| at as u32 + 1);
+        push(
+            format!(
+                "`{}`'s result type is the one `{trait_written}` gives; leave it out",
+                method.name
+            ),
+            result.span,
+            Span {
+                start: close,
+                end: result.span.end,
+            },
+            "",
+        );
+    }
+    found
 }

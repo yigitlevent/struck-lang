@@ -99,6 +99,9 @@ impl<'a> TypeChecker<'a> {
         value: &Expression,
         name: &str,
     ) {
+        if self.report_key_column_write(module_index, value) {
+            return;
+        }
         let facts = self.receiver_facts(module_index, value);
         self.report_mutable_receiver(&facts, name);
     }

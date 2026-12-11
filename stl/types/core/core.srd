@@ -13,8 +13,13 @@ type Result<T, E> =
   | Err { error: E }
 
 // Copied, not moved, when their payloads are (02 §06.01).
-impl<T: Copy> Copy for Option<T> = {}
-impl<T: Copy, E: Copy> Copy for Result<T, E> = {}
+impl<T: Copy> Option<T> = {
+  when Copy;
+}
+
+impl<T: Copy, E: Copy> Result<T, E> = {
+  when Copy;
+}
 
 // One owning heap allocation (02 §07.03). It is compiler-known: `Box.new`,
 // `Box.newIn`, `Box.tryNew` and `Box.tryNewIn` build it (02 §07.06), each
@@ -57,6 +62,47 @@ impl<T> RawCell<T> = {
   let wake(c: Self, count: u32): unit;
 }
 
+// An address the checker doesn't track (02 §06.06): `Pointer` to read
+// through, `PointerMut` to read and write through. Never null: `Option` of
+// one is one address wide. It holds no loan and owns nothing. Both are
+// compiler-known; `read`, `write`, `offset` and `cast` are `unsafe`.
+type Pointer<T> = {}
+type PointerMut<T> = {}
+
+impl<T> Pointer<T> = {
+  when Copy;
+}
+
+impl<T> PointerMut<T> = {
+  when Copy;
+}
+
+impl<T> Pointer<T> = {
+  // The address of the place `x`; it borrows nothing.
+  let of(x: T): Pointer<T>;
+  // The address `n` elements of `T` past `p`.
+  let offset(p: Self, n: isize): Pointer<T>;
+  // The same address as a pointer to `U`.
+  let cast<U>(p: Self): Pointer<U>;
+}
+
+impl<T: Copy> Pointer<T> = {
+  let read(p: Self): T;
+}
+
+impl<T> PointerMut<T> = {
+  // The address of the writable place `x`; it borrows nothing.
+  let of(mut x: T): PointerMut<T>;
+  let offset(p: Self, n: isize): PointerMut<T>;
+  let cast<U>(p: Self): PointerMut<U>;
+}
+
+impl<T: Copy> PointerMut<T> = {
+  let read(p: Self): T;
+  // Writes `value` at `p`, never dropping what was there.
+  let write(p: Self, value: T): unit;
+}
+
 // A `Copy` value changed through `&Cell` (02 §06.04): `get` copies it out
 // and `set` puts a new one in. No reference to it is ever given out, so
 // nothing can see it change. `Send` when `T` is, never `Sync` (03 §10.01).
@@ -72,23 +118,13 @@ impl<T: Copy> Cell<T> = {
 
 type Slice<T> = {}
 
-impl<T> Index<usize> for Slice<T> = {
-  type Output = T;
-  let index(this, at: usize): View<T>;
-}
-
-impl<T> IndexMut<usize> for Slice<T> = {
-  type Output = T;
-  let indexMut(mut this, at: usize): ViewMut<T>;
-}
-
 impl<T> Slice<T> = {
   let len(s: Self): usize;
   let get(s: Self, i: usize): Option<View<T>>;
   // The disjoint halves `[0, mid)` and `[mid, len)`; `mid > len` aborts
   // (02 §07.04 "Splitting").
   let splitAt(s: Self, mid: usize): (Slice<T>, Slice<T>);
-  let splitAtMut(mut s: Self, mid: usize): (ViewMut<Slice<T>>, ViewMut<Slice<T>>);
+  let splitAtMut(mut s: Self, mid: usize): (SliceMut<T>, SliceMut<T>);
   // The eager transformations (03 §09.04): each step gets
   // `&T`; the `Vec` they build is in `Global`. A function a step takes
   // is call-scoped (02 §07.03 "Callbacks").
@@ -98,6 +134,9 @@ impl<T> Slice<T> = {
   let zipMut<U>(mut a: Self, b: Slice<U>): Vec<(ViewMut<T>, View<U>)>;
   let enumerate(s: Self): Vec<(usize, View<T>)>;
   let fold<Acc, F: Fn(move Acc, T) -> Acc>(s: Self, move init: Acc, move f: F): Acc;
+  // Stop at the first `Err` and give it back; `f` sees no later element.
+  let tryFold<Acc, E, F: Fn(move Acc, T) -> Result<Acc, E>>(s: Self, move init: Acc, move f: F): Result<Acc, E>;
+  let tryForEach<E, F: Fn(T) -> Result<unit, E>>(s: Self, move f: F): Result<unit, E>;
   let find<F: Fn(T) -> bool>(s: Self, move keep: F): Option<View<T>>;
   let any<F: Fn(T) -> bool>(s: Self, move keep: F): bool;
   let all<F: Fn(T) -> bool>(s: Self, move keep: F): bool;
@@ -107,7 +146,15 @@ impl<T> Slice<T> = {
   let sequence(s: Self): Sequence<View<T>>;
   let sequenceMut(mut s: Self): Sequence<ViewMut<T>>;
   let chunks(s: Self, size: usize): Sequence<Slice<T>>;
-  let chunksMut(mut s: Self, size: usize): Sequence<ViewMut<Slice<T>>>;
+  let chunksMut(mut s: Self, size: usize): Sequence<SliceMut<T>>;
+
+  when Index<usize> {
+    type Output = T;
+  }
+
+  when IndexMut<usize> {
+    type Output = T;
+  }
 }
 
 impl<T: Number> Slice<T> = {
@@ -124,93 +171,96 @@ trait Show = {
   let show(this, mut out: String): unit;
 }
 
-impl Show for i8 = {
-  @effects(alloc)
-  let show(this, mut out: String): unit;
+impl i8 = {
+  let read(bytes: Slice<u8>, at: usize, order: ByteOrder): Option<i8>;
+  let writeAt(mut bytes: Slice<u8>, at: usize, value: i8, order: ByteOrder): bool;
+  when Show;
 }
 
-impl Show for i16 = {
-  @effects(alloc)
-  let show(this, mut out: String): unit;
+impl i16 = {
+  let read(bytes: Slice<u8>, at: usize, order: ByteOrder): Option<i16>;
+  let writeAt(mut bytes: Slice<u8>, at: usize, value: i16, order: ByteOrder): bool;
+  when Show;
 }
 
-impl Show for i32 = {
-  @effects(alloc)
-  let show(this, mut out: String): unit;
+impl i32 = {
+  let read(bytes: Slice<u8>, at: usize, order: ByteOrder): Option<i32>;
+  let writeAt(mut bytes: Slice<u8>, at: usize, value: i32, order: ByteOrder): bool;
+  when Show;
 }
 
-impl Show for i64 = {
-  @effects(alloc)
-  let show(this, mut out: String): unit;
+impl i64 = {
+  let read(bytes: Slice<u8>, at: usize, order: ByteOrder): Option<i64>;
+  let writeAt(mut bytes: Slice<u8>, at: usize, value: i64, order: ByteOrder): bool;
+  when Show;
 }
 
-impl Show for i128 = {
-  @effects(alloc)
-  let show(this, mut out: String): unit;
+impl i128 = {
+  let read(bytes: Slice<u8>, at: usize, order: ByteOrder): Option<i128>;
+  let writeAt(mut bytes: Slice<u8>, at: usize, value: i128, order: ByteOrder): bool;
+  when Show;
 }
 
-impl Show for isize = {
-  @effects(alloc)
-  let show(this, mut out: String): unit;
+impl isize = {
+  when Show;
 }
 
-impl Show for u8 = {
-  @effects(alloc)
-  let show(this, mut out: String): unit;
+impl u8 = {
+  let read(bytes: Slice<u8>, at: usize, order: ByteOrder): Option<u8>;
+  let writeAt(mut bytes: Slice<u8>, at: usize, value: u8, order: ByteOrder): bool;
+  when Show;
 }
 
-impl Show for u16 = {
-  @effects(alloc)
-  let show(this, mut out: String): unit;
+impl u16 = {
+  let read(bytes: Slice<u8>, at: usize, order: ByteOrder): Option<u16>;
+  let writeAt(mut bytes: Slice<u8>, at: usize, value: u16, order: ByteOrder): bool;
+  when Show;
 }
 
-impl Show for u32 = {
-  @effects(alloc)
-  let show(this, mut out: String): unit;
+impl u32 = {
+  let read(bytes: Slice<u8>, at: usize, order: ByteOrder): Option<u32>;
+  let writeAt(mut bytes: Slice<u8>, at: usize, value: u32, order: ByteOrder): bool;
+  when Show;
 }
 
-impl Show for u64 = {
-  @effects(alloc)
-  let show(this, mut out: String): unit;
+impl u64 = {
+  let read(bytes: Slice<u8>, at: usize, order: ByteOrder): Option<u64>;
+  let writeAt(mut bytes: Slice<u8>, at: usize, value: u64, order: ByteOrder): bool;
+  when Show;
 }
 
-impl Show for u128 = {
-  @effects(alloc)
-  let show(this, mut out: String): unit;
+impl u128 = {
+  let read(bytes: Slice<u8>, at: usize, order: ByteOrder): Option<u128>;
+  let writeAt(mut bytes: Slice<u8>, at: usize, value: u128, order: ByteOrder): bool;
+  when Show;
 }
 
-impl Show for usize = {
-  @effects(alloc)
-  let show(this, mut out: String): unit;
+impl usize = {
+  when Show;
 }
 
-impl Show for f32 = {
-  @effects(alloc)
-  let show(this, mut out: String): unit;
+impl f32 = {
+  when Show;
 }
 
-impl Show for f64 = {
-  @effects(alloc)
-  let show(this, mut out: String): unit;
+impl f64 = {
+  when Show;
 }
 
-impl Show for bool = {
-  @effects(alloc)
-  let show(this, mut out: String): unit;
+impl bool = {
+  when Show;
 }
 
-impl Show for char = {
-  @effects(alloc)
-  let show(this, mut out: String): unit;
+impl char = {
+  when Show;
 }
 
-impl Show for View<str> = {
-  @effects(alloc)
-  let show(this, mut out: String): unit;
+impl View<str> = {
+  when Show;
 }
 
-impl<T: Show> Show for View<T> = {
-  let show(this, mut out: String): unit;
+impl<T: Show> View<T> = {
+  when Show;
 }
 
 // Sequences (03 §09.04): a lazy view that borrows its
@@ -226,6 +276,9 @@ impl<T> Sequence<T> = {
   let zip<U>(move q: Sequence<T>, move other: Sequence<U>): Sequence<(T, U)>;
   let enumerate(move q: Sequence<T>): Sequence<(usize, T)>;
   let fold<Acc, F: Fn(move Acc, move T) -> Acc>(move q: Sequence<T>, move init: Acc, move f: F): Acc;
+  let tryFold<Acc, E, F: Fn(move Acc, move T) -> Result<Acc, E>>(move q: Sequence<T>, move init: Acc, move f: F): Result<Acc, E>;
+  let tryForEach<E, F: Fn(move T) -> Result<unit, E>>(move q: Sequence<T>, move f: F): Result<unit, E>;
+  let forEach<F: Fn(move T) -> unit>(move q: Sequence<T>, move f: F): unit;
   let find<F: Fn(T) -> bool>(move q: Sequence<T>, move keep: F): Option<T>;
   let any<F: Fn(T) -> bool>(move q: Sequence<T>, move keep: F): bool;
   let all<F: Fn(T) -> bool>(move q: Sequence<T>, move keep: F): bool;
@@ -237,7 +290,7 @@ impl<T: Number> Sequence<T> = {
   let sum(move q: Sequence<T>): T;
 }
 
-// `impl Copy for T = {};` makes values of `T` copied instead of moved; it
+// `impl T = { when Copy; };` makes values of `T` copied instead of moved; it
 // needs every field `Copy` and no `drop` (01 §05.04). A bound `T: Copy` is
 // compiler-known. `Clone` is an explicit copy, built in for copy builtins.
 trait Copy = {}
@@ -247,8 +300,19 @@ trait Copy = {}
 trait Send = {}
 trait Sync = {}
 
+// A copy of a value that owns what it holds; a clone may allocate
+// (01 §05.04.07).
 trait Clone = {
+  @effects(alloc)
   let clone(this): Self;
+}
+
+// A value made from a `T` (01 §05.07): `X.from(t)`. A nominal type and its
+// base have it both ways with no impl written; a call picks the impl by its
+// argument's type.
+trait From<T> = {
+  @effects(alloc)
+  let from(value: T): Self;
 }
 
 // The result of `Ord.cmp`.
@@ -256,6 +320,15 @@ type Ordering =
   | Less
   | Equal
   | Greater;
+
+// The order of an integer's bytes in memory, a file or a packet
+// (02 §07.06.08). Each integer type from `u8` to `i128` but `usize` and
+// `isize` has `T.read(bytes, at, order)`, `None` when the bytes don't
+// reach, `T.writeAt(mut bytes, at, value, order)`, false when they
+// don't fit, and `T.write(mut vec, value, order)`, which appends.
+type ByteOrder =
+  | Little
+  | Big;
 
 // Operator traits (01 §05.04). `a + b` on a user type calls `Add.add` through
 // the type's impl; numbers, `bool`, `char` and `str` have the operators built
@@ -364,51 +437,50 @@ trait CheckedArithmetic = {
 // (03 §09.04).
 trait Number = {}
 
+// The float types: `f32` and `f64` have it built in, and no other type may
+// implement it (sealed). It holds no method; it bounds the functions that
+// only a float has (01 §05.04.02).
+trait Float = {}
+
 // An integer whose operators wrap and never abort: `Wrapping { value: x }`.
 type Wrapping<T> = {
   pub value: T;
 }
 
-impl<T: Copy> Copy for Wrapping<T> = {}
-
-impl<T: WrappingArithmetic> Add for Wrapping<T> = {
-  type Output = Wrapping<T>;
-  let add(move this: Self, move other: Self): Wrapping<T>;
+impl<T: Copy> Wrapping<T> = {
+  when Copy;
 }
 
-impl<T: WrappingArithmetic> Sub for Wrapping<T> = {
-  type Output = Wrapping<T>;
-  let sub(move this: Self, move other: Self): Wrapping<T>;
+impl<T: WrappingArithmetic> Wrapping<T> = {
+  when Add {
+    type Output = Wrapping<T>;
+  }
+
+  when Sub {
+    type Output = Wrapping<T>;
+  }
+
+  when Mul {
+    type Output = Wrapping<T>;
+  }
+
+  when Neg {
+    type Output = Wrapping<T>;
+  }
 }
 
-impl<T: WrappingArithmetic> Mul for Wrapping<T> = {
-  type Output = Wrapping<T>;
-  let mul(move this: Self, move other: Self): Wrapping<T>;
+impl<T: WrappingArithmetic + Copy> Wrapping<T> = {
+  when AddAssign;
+  when SubAssign;
+  when MulAssign;
 }
 
-impl<T: WrappingArithmetic> Neg for Wrapping<T> = {
-  type Output = Wrapping<T>;
-  let neg(move this: Self): Wrapping<T>;
+impl<T: Eq> Wrapping<T> = {
+  when Eq;
 }
 
-impl<T: WrappingArithmetic + Copy> AddAssign for Wrapping<T> = {
-  let addAssign(mut this, move other: Self): unit;
-}
-
-impl<T: WrappingArithmetic + Copy> SubAssign for Wrapping<T> = {
-  let subAssign(mut this, move other: Self): unit;
-}
-
-impl<T: WrappingArithmetic + Copy> MulAssign for Wrapping<T> = {
-  let mulAssign(mut this, move other: Self): unit;
-}
-
-impl<T: Eq> Eq for Wrapping<T> = {
-  let eq(this, other: Self): bool;
-}
-
-impl<T: Ord> Ord for Wrapping<T> = {
-  let cmp(this, other: Self): Ordering;
+impl<T: Ord> Wrapping<T> = {
+  when Ord;
 }
 
 // An integer whose operators stop at the type's bounds and never abort.
@@ -416,41 +488,36 @@ type Saturating<T> = {
   pub value: T;
 }
 
-impl<T: Copy> Copy for Saturating<T> = {}
-
-impl<T: SaturatingArithmetic> Add for Saturating<T> = {
-  type Output = Saturating<T>;
-  let add(move this: Self, move other: Self): Saturating<T>;
+impl<T: Copy> Saturating<T> = {
+  when Copy;
 }
 
-impl<T: SaturatingArithmetic> Sub for Saturating<T> = {
-  type Output = Saturating<T>;
-  let sub(move this: Self, move other: Self): Saturating<T>;
+impl<T: SaturatingArithmetic> Saturating<T> = {
+  when Add {
+    type Output = Saturating<T>;
+  }
+
+  when Sub {
+    type Output = Saturating<T>;
+  }
+
+  when Mul {
+    type Output = Saturating<T>;
+  }
 }
 
-impl<T: SaturatingArithmetic> Mul for Saturating<T> = {
-  type Output = Saturating<T>;
-  let mul(move this: Self, move other: Self): Saturating<T>;
+impl<T: SaturatingArithmetic + Copy> Saturating<T> = {
+  when AddAssign;
+  when SubAssign;
+  when MulAssign;
 }
 
-impl<T: SaturatingArithmetic + Copy> AddAssign for Saturating<T> = {
-  let addAssign(mut this, move other: Self): unit;
+impl<T: Eq> Saturating<T> = {
+  when Eq;
 }
 
-impl<T: SaturatingArithmetic + Copy> SubAssign for Saturating<T> = {
-  let subAssign(mut this, move other: Self): unit;
-}
-
-impl<T: SaturatingArithmetic + Copy> MulAssign for Saturating<T> = {
-  let mulAssign(mut this, move other: Self): unit;
-}
-
-impl<T: Eq> Eq for Saturating<T> = {
-  let eq(this, other: Self): bool;
-}
-
-impl<T: Ord> Ord for Saturating<T> = {
-  let cmp(this, other: Self): Ordering;
+impl<T: Ord> Saturating<T> = {
+  when Ord;
 }
 
 // The minimum `Option` and `Result` APIs (03 §09.05). They take the value

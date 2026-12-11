@@ -281,12 +281,12 @@ fn accepts_impls_of_one_generic_trait_picked_by_argument_type() {
     let diagnostics = check_source(
         &format!(
             "{TRAITS}\
-             impl From<f32> for Meters = {{ let from(value: f32): Self; }}\
-             impl From<bool> for Meters = {{ let from(value: bool): Self; }}"
+             impl Meters = {{ when Convert<f32> {{ }} }}\
+             impl Meters = {{ when Convert<bool> {{ }} }}"
         ),
-        "impl From<f32> for Meters = { let from(value) { return { value: value }; } }\
-         impl From<bool> for Meters = { let from(value) { if (value) { return { value: 1.0 }; } return { value: 0.0 }; } }\
-         let both<T>(flag: bool, size: f32): T where T: From<bool> + From<f32> {\
+        "impl Meters = { when Convert<f32> { let from(value) { return { value: value }; } } }\
+         impl Meters = { when Convert<bool> { let from(value) { if (value) { return { value: 1.0 }; } return { value: 0.0 }; } } }\
+         let both<T>(flag: bool, size: f32): T where T: Convert<bool> + Convert<f32> {\
             if (flag) { return T.from(size); }\
             return T.from(flag);\
          }\
@@ -359,8 +359,8 @@ fn rejects_generic_impl_calls_whose_bounds_miss() {
 fn accepts_generic_trait_methods_through_impls_and_bounds() {
     let diagnostics = check_source(
         "trait Mapper = { let map<U>(this, move value: U): U; }\
-         impl Mapper for i32 = { let map<U>(this, move value: U): U; }",
-        "impl Mapper for i32 = { let map<U>(this, value) { return value; } }\
+         impl i32 = { when Mapper { let map<U>(this, move value: U): U; } }",
+        "impl i32 = { when Mapper { let map<U>(this, value) { return value; } } }\
          let through<M: Mapper>(m: M): bool { return m.map(true); }\
          let main(): bool {\
             let five: i32 = 5;\
@@ -379,12 +379,12 @@ fn rejects_overlapping_generic_impls() {
          type Wrap<T> = { v: T; }\
          trait Marker = {}\
          trait Tag = {}\
-         impl Marker for i32 = {}\
-         impl<T> Marker for T = {}\
-         impl Tag for Pair<i32> = {}\
-         impl<T> Tag for Pair<T> = {}\
-         impl<T> Tag for Wrap<T> = {}\
-         impl Tag for i32 = {}",
+         impl i32 = { when Marker; }\
+         impl<T> T = { when Marker; }\
+         impl Pair<i32> = { when Tag; }\
+         impl<T> Pair<T> = { when Tag; }\
+         impl<T> Wrap<T> = { when Tag; }\
+         impl i32 = { when Tag; }",
         "",
     );
     assert_eq!(codes(&diagnostics), ["T0047", "T0047"], "{diagnostics:?}");
@@ -399,11 +399,11 @@ fn accepts_where_predicates_on_other_types() {
     let diagnostics = check_source(
         &format!(
             "{GENERIC_IMPLS}\
-             impl<T> Ord for Pair<T> = {{ let cmp(this, other: Self): Ordering; }}"
+             impl<T> Pair<T> = {{ when Ord {{ }} }}"
         ),
         &format!(
             "{GENERIC_IMPL_BODIES}\
-             impl<T> Ord for Pair<T> = {{ let cmp(this, other) {{ return Ordering.Equal; }} }}\
+             impl<T> Pair<T> = {{ when Ord {{ let cmp(this, other) {{ return Ordering.Equal; }} }} }}\
              let both<T>(p: Pair<T>): char where Pair<T>: Echo {{ return p.echo(); }}\
              let order<T>(a: Pair<T>, b: Pair<T>): Ordering where Pair<T>: Ord {{ return a.cmp(b); }}\
              let main(): char {{\
@@ -450,7 +450,7 @@ fn rejects_a_generic_method_in_a_dyn_trait() {
 fn accepts_copy_for_a_generic_type_at_copy_arguments() {
     let diagnostics = check_source(
         "type Wrap<T> = { v: T; }\
-         impl<T: Copy> Copy for Wrap<T> = {}",
+         impl<T: Copy> Wrap<T> = { when Copy; }",
         "let twice<T: Copy>(value: T): T { return value; }\
          let main(w: Wrap<i32>): i32 { return twice(w).v; }",
     );
@@ -461,9 +461,9 @@ fn accepts_copy_for_a_generic_type_at_copy_arguments() {
 fn rejects_copy_for_a_generic_type_without_a_copy_bound() {
     let diagnostics = check_source(
         "type Wrap<T> = { v: T; }\
-         impl<T: Copy> Copy for Wrap<T> = {}\
+         impl<T: Copy> Wrap<T> = { when Copy; }\
          type Bad<T> = { v: T; }\
-         impl<T> Copy for Bad<T> = {}\
+         impl<T> Bad<T> = { when Copy; }\
          type Ticket = { id: i32; }",
         "let twice<T: Copy>(value: T): T { return value; }\
          let main(move w: Wrap<Ticket>): i32 { return twice(move w).v.id; }",
@@ -479,14 +479,14 @@ fn accepts_the_generic_impl_candidate_whose_bounds_hold() {
          trait Echo = { let echo(this): char; }\
          trait Num = {}\
          trait Convert<U> = { let convert(this): U; }\
-         impl Echo for i32 = { let echo(this): char; }\
-         impl Num for bool = {}\
-         impl<T: Echo> Convert<char> for Pair<T> = { let convert(this): char; }\
-         impl<T: Num> Convert<bool> for Pair<T> = { let convert(this): bool; }",
-        "impl Echo for i32 = { let echo(this) { return 'n'; } }\
-         impl Num for bool = {}\
-         impl<T: Echo> Convert<char> for Pair<T> = { let convert(this) { return this.a.echo(); } }\
-         impl<T: Num> Convert<bool> for Pair<T> = { let convert(this) { return true; } }\
+         impl i32 = { when Echo; }\
+         impl bool = { when Num; }\
+         impl<T: Echo> Pair<T> = { when Convert<char>; }\
+         impl<T: Num> Pair<T> = { when Convert<bool>; }",
+        "impl i32 = { when Echo { let echo(this) { return 'n'; } } }\
+         impl bool = { when Num; }\
+         impl<T: Echo> Pair<T> = { when Convert<char> { let convert(this) { return this.a.echo(); } } }\
+         impl<T: Num> Pair<T> = { when Convert<bool> { let convert(this) { return true; } } }\
          let main(): bool {\
             let p: Pair<i32> = Pair { a: 1; b: 2; };\
             let s = p.convert();\
@@ -507,12 +507,12 @@ fn rejects_generic_impl_methods_whose_bounds_no_candidate_meets() {
          trait Num = {}\
          trait Loud = { let loud(this): char; }\
          trait Convert<U> = { let convert(this): U; }\
-         impl<T: Echo> Loud for T = { let loud(this): char; }\
-         impl<T: Echo> Convert<char> for Pair<T> = { let convert(this): char; }\
-         impl<T: Num> Convert<bool> for Pair<T> = { let convert(this): bool; }",
-        "impl<T: Echo> Loud for T = { let loud(this) { return this.echo(); } }\
-         impl<T: Echo> Convert<char> for Pair<T> = { let convert(this) { return this.a.echo(); } }\
-         impl<T: Num> Convert<bool> for Pair<T> = { let convert(this) { return true; } }\
+         impl<T: Echo> T = { when Loud; }\
+         impl<T: Echo> Pair<T> = { when Convert<char>; }\
+         impl<T: Num> Pair<T> = { when Convert<bool>; }",
+        "impl<T: Echo> T = { when Loud { let loud(this) { return this.echo(); } } }\
+         impl<T: Echo> Pair<T> = { when Convert<char> { let convert(this) { return this.a.echo(); } } }\
+         impl<T: Num> Pair<T> = { when Convert<bool> { let convert(this) { return true; } } }\
          let shout<T>(x: T): char { return x.loud(); }\
          let main(): i32 {\
             let p: Pair<char> = Pair { a: 'a'; b: 'b'; };\
@@ -548,8 +548,8 @@ fn accepts_generic_call_arguments_typed_by_the_expected_result() {
 fn accepts_an_operator_through_a_generic_impl() {
     let diagnostics = check_source(
         "type Tagged<T> = { value: T; }\
-         impl<T: Ord> Ord for Tagged<T> = { let cmp(this, other: Self): Ordering; }",
-        "impl<T: Ord> Ord for Tagged<T> = { let cmp(this, other) { return this.value.cmp(other.value); } }\
+         impl<T: Ord> Tagged<T> = { when Ord; }",
+        "impl<T: Ord> Tagged<T> = { when Ord { let cmp(this, other) { return this.value.cmp(other.value); } } }\
          let main(move a: Tagged<i32>, move b: Tagged<i32>): bool { return a < b; }",
     );
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -565,10 +565,10 @@ fn accepts_an_inherited_method_of_a_generic_trait() {
             let grow(this, move by: T): f32;\
             let grow_twice(this, move by: T): f32 { return this.grow(move by) * 2.0; }\
          }\
-         impl Grow<f32> for Meters = { let grow(this, by: f32): f32; }\
-         impl Grow<bool> for Meters = { let grow(this, by: bool): f32; }",
-        "impl Grow<f32> for Meters = { let grow(this, by) { return this.value + by; } }\
-         impl Grow<bool> for Meters = { let grow(this, by) { return this.value; } }\
+         impl Meters = { when Grow<f32> { } }\
+         impl Meters = { when Grow<bool> { } }",
+        "impl Meters = { when Grow<f32> { let grow(this, by) { return this.value + by; } } }\
+         impl Meters = { when Grow<bool> { let grow(this, by) { return this.value; } } }\
          let main(): f32 { let m: Meters = { value: 1.0; }; return m.grow_twice(1.5) + m.grow_twice(true); }",
     );
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -579,11 +579,30 @@ fn accepts_an_inherited_method_of_a_generic_impl() {
     let diagnostics = check_source(
         "type Pair<T> = { a: T; b: T; }\
          trait Echo = { let echo(this): i32; let shown(this): i32 { return this.echo() + 1; } }\
-         impl Echo for i32 = { let echo(this): i32; }\
-         impl<T: Echo> Echo for Pair<T> = { let echo(this): i32; }",
-        "impl Echo for i32 = { let echo(this) { return 1; } }\
-         impl<T: Echo> Echo for Pair<T> = { let echo(this) { return this.a.echo() + this.b.echo(); } }\
+         impl i32 = { when Echo; }\
+         impl<T: Echo> Pair<T> = { when Echo; }",
+        "impl i32 = { when Echo { let echo(this) { return 1; } } }\
+         impl<T: Echo> Pair<T> = { when Echo { let echo(this) { return this.a.echo() + this.b.echo(); } } }\
          let main(): i32 { let p: Pair<i32> = { a: 1; b: 2; }; return p.shown(); }",
     );
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+// A method's turbofish writes its own type parameters only: the receiver
+// gives its impl's (06 §15.08 "Function calls").
+#[test]
+fn rejects_a_method_call_with_a_hint_for_its_own_type_parameters() {
+    let diagnostics = check_source(
+        "type Boxed<T> = { value: T; }\
+         impl<T> Boxed<T> = { let pick<U>(b: Self): i32; }",
+        "impl<T> Boxed<T> = {\
+           let pick<U>(b) { return 1; }\
+         }\
+         let main(): i32 { let b = Boxed { value: 1 }; return Boxed.pick(b); }",
+    );
+    assert_eq!(codes(&diagnostics), ["T0003"], "{diagnostics:?}");
+    assert!(
+        diagnostics[0].message.contains("pick::<_>("),
+        "one placeholder, for `U` alone {diagnostics:?}"
+    );
 }

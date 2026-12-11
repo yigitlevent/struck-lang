@@ -14,6 +14,7 @@ examples/calculator/
 ├── .gitignore          ignores `.out/`, where `struck build` writes
 ├── types/              every type lives here (.srd)
 │   ├── token.srd       Token, TokenKind, Symbol
+│   ├── lexer.srd       Lexing, Pending: the lexer's fold state
 │   ├── ast.srd         Expr, BinOp, Builtin, Statement
 │   ├── error.srd       CalcError
 │   ├── arith.srd       trait Arith; impl for i64        ↔ src/arith.sr
@@ -25,7 +26,7 @@ examples/calculator/
     ├── parser.sr       Vec<Token> → Statement (recursive descent, boxed tree)
     ├── eval.sr         Statement → N, generic over `N: Arith + Ord + Copy`
     ├── arith.sr        checked i64 arithmetic
-    ├── fraction.sr     exact rationals: operators, Eq, Ord
+    ├── fraction.sr     exact rationals: operators, Ord (Eq derived)
     ├── format.sr       errors and results → text
     └── list.sr         `pushed`, a by-value Vec.push
 ```
@@ -36,14 +37,15 @@ examples/calculator/
 | --- | --- |
 | `Expr` with `Box<Expr>` children | Recursive unions, `Box`, `ref` patterns, `&**inner` |
 | One tree, two number types | A user trait (`Arith`) with an `i64` impl, generic functions with bounds |
-| `Fraction` | Private fields, inherent `impl`, `Eq`, `Ord`, operator traits with `Output = Option<Fraction>` |
+| `Fraction` | Private fields, inherent `impl`, a derived `Eq`, a written `Ord`, operator traits with `Output = Option<Fraction>` |
 | Variables and `ans` | Generic records (`Session<N>`), closures in `Slice.find` and `Vec.retain` |
 | `max`, `min`, `abs` | `Ordering`, arity checks |
 | `Symbol` | A payload-free union compared through its numeric codes (`Symbol.toRepr`) |
 | Summary | A `table` with column slices (`Slice.sum(&history.value)`), `Sequence` pipelines, `Table.sortBy` |
-| Lexer and parser | Recursion with the position passed by value, `try` through tuples |
+| Lexer | A `Vec.fold` over the line's enumerated bytes whose step pushes tokens: a step's function may allocate |
+| Parser | Recursion with the position passed by value, `try` through tuples |
 | Output lines | String literals with parts (`"{count} results, sum {total}, …"`), each part shown through the prelude's `Show` |
-| Everywhere | `Result` errors with byte offsets, `@effects(alloc, io)` |
+| Everywhere | `Result` errors with byte offsets; effects computed from each body, `@effects(alloc)` stated only on the `Arith` trait's `format` |
 
 ## Expected output
 
@@ -85,4 +87,4 @@ worked out by hand: the program has been type-checked, never run.
 - **stdin.** With input, `main` would become a read-eval-print loop.
 
 The friction met while writing it is collected in
-[Possible functional programming ideas](../../docs/design/xx-roadmapped.md#functional-programming).
+[Possible functional programming ideas](../../docs/roadmap/11-drafts.md#functional-programming).

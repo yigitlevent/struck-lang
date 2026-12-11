@@ -254,3 +254,41 @@ fn accepts_giving_layout_field_types_as_type_exprs_from_1_5_0() {
     let layout = call(&sai, "layout.inspect", params);
     assert_eq!(layout["fields"][0]["type"], "i32", "{layout}");
 }
+
+// What C sees of a table (04 §12.06).
+#[test]
+fn accepts_the_c_declaration_of_a_tables_columns() {
+    let project = temp_project(
+        "@repr(u8) type Kind = | Star = 1 | Planet;\n\
+         type Vec2 = { x: f64; y: f64; }\n\
+         @handles table Body { name: String; @flatten position: Vec2; mass: f64; kind: Kind; }\n\
+         table Shape | Circle { radius: f64 } | Dot;",
+        "let x: i32 = 0;",
+    );
+    let sai = sai(&project);
+    initialize_at(&sai, "1.23.0");
+    let body = layout_of(&sai, "Table<Body>");
+    assert_eq!(
+        body["c_declaration"],
+        "typedef struct {\n  const double *position_x;\n  const double *position_y;\n  const double *mass;\n  const uint8_t *kind;\n  size_t count;\n  const struck_handles *handles;\n} BodyColumns;\n\
+         typedef struct {\n  double *position_x;\n  double *position_y;\n  double *mass;\n  uint8_t *kind;\n  size_t count;\n  const struck_handles *handles;\n} BodyColumnsMut;\n",
+        "the read and writable records, `name` left out {body}"
+    );
+    let shapes = layout_of(&sai, "Table<Shape>")["c_declaration"].clone();
+    let shapes = shapes.as_str().unwrap_or_default();
+    assert!(
+        shapes.contains("} ShapeCircleColumns;")
+            && shapes
+                .contains("  ShapeCircleColumns Circle;\n  ShapeDotColumns Dot;\n} ShapeColumns;"),
+        "a record of the variants' records {shapes}"
+    );
+    let point = layout_of(&sai, "Vec2");
+    assert!(point.get("c_declaration").is_none(), "only tables {point}");
+
+    initialize_at(&sai, "1.22.0");
+    let before = layout_of(&sai, "Table<Body>");
+    assert!(
+        before.get("c_declaration").is_none(),
+        "not before 1.23.0 {before}"
+    );
+}

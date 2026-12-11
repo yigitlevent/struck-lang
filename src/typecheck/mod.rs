@@ -18,6 +18,7 @@ mod constants;
 mod constraints;
 mod copy;
 mod defaults;
+pub(crate) mod derived;
 mod fn_bounds;
 mod funcs;
 pub(crate) mod generic_impls;
@@ -34,10 +35,13 @@ mod literals;
 mod match_arm;
 mod modes;
 mod names;
+mod nominal;
+pub use nominal::{crossing_base, nominal_layers, NominalCall};
 mod operators;
 mod parallel;
 mod places;
 mod projection;
+mod stages;
 pub(crate) use projection::normalize_projections;
 mod propagation;
 mod setup;
@@ -45,6 +49,7 @@ mod symbols;
 pub(crate) mod tables;
 pub(crate) mod threads;
 mod traits;
+mod variants;
 pub use traits::Implementation;
 
 /// Infers and checks types. Ownership and FFI checks run after this, in
@@ -52,6 +57,11 @@ pub use traits::Implementation;
 pub fn check_types(project: &ResolvedProject) -> TypeCheckOutput {
     TypeChecker::new(project).check()
 }
+/// The one field a nominal value has after the check (01 §05.07): the
+/// stages after the checker see `type X = nominal T;` as a record of a `T`.
+/// The checker gives it no field, so no source names it.
+pub const NOMINAL_FIELD: &str = "base";
+
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Type {
     Unit,
@@ -272,6 +282,32 @@ pub enum MethodVia {
     Dynamic,
 }
 
+/// A pipeline stage written with an unqualified name that the checker found
+/// in the namespace of the piped value's type (06 §15.08
+/// "Pipeline-directed names"): [`elaborate::elaborate`] writes the stage
+/// as the call `Owner.name(...)` the stages after the checker read.
+/// A variant written in a short form (01 §05.03 "Cheap variants").
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WrittenVariant {
+    /// The variant's key, `Option.Some`.
+    pub variant: SymbolKey,
+    /// The field a positional payload gives.
+    pub field: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PipelineName {
+    /// The stage's name, as written.
+    pub range: SourceRange,
+    /// The type whose function the stage calls.
+    pub owner: SymbolKey,
+    /// The node of the qualifier the source doesn't write.
+    pub qualifier: NodeId,
+    /// For a stage written without parentheses (`v |> len`), the node of
+    /// the call it becomes.
+    pub call: Option<NodeId>,
+}
+
 /// One method call as the checker resolved it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MethodCall {
@@ -350,6 +386,9 @@ pub struct TypeCheckOutput {
     pub bound_receivers: BTreeMap<NodeKey, ReceiverMode>,
     /// Each method call, keyed by its callee expression.
     pub method_calls: BTreeMap<NodeKey, MethodCall>,
+    /// Each short pipeline stage, keyed by its name expression (06 §15.08
+    /// "Pipeline-directed names").
+    pub pipeline_names: BTreeMap<NodeKey, PipelineName>,
     /// Each generic impl's target as a pattern over its type parameters
     /// (`Tagged<T, i32>`, `T` for a blanket impl), keyed by the target's
     /// type expression, with the parameters in order: a receiver's type binds them.
@@ -396,6 +435,19 @@ pub struct TypeCheckOutput {
     /// The borrows, reads and marks the checker decided, by node: what
     /// [`elaborate::elaborate`] changes in the tree (02 §06.01.06).
     pub elaborations: BTreeMap<NodeKey, Elaboration>,
+    /// Each variant written without its union, `.Some(n)`, or by position,
+    /// `Option.Some(n)`, keyed by its expression: the variant, and the
+    /// field a position names (01 §05.03 "Cheap variants").
+    /// [`elaborate::elaborate`] writes the qualified record or name.
+    pub written_variants: BTreeMap<NodeKey, WrittenVariant>,
+    /// The field each positional pattern payload, `Some(n)`, names, keyed
+    /// by its pattern.
+    pub positional_patterns: BTreeMap<NodeKey, String>,
+    /// The variant each pattern named without its union, `.Some(n)` or
+    /// `Some(n)`, names, at the name's text: the resolver can't resolve
+    /// it, since the union is the matched value's type (01 §05.03 "Cheap
+    /// variants").
+    pub pattern_references: BTreeMap<NodeKey, crate::resolver::ResolvedReference>,
     /// Each `let` from a place its function owns, with the local the place
     /// is rooted at (02 §06.01.04 "A `let` from a place").
     pub owned_lets: BTreeMap<NodeKey, NodeKey>,
@@ -404,6 +456,12 @@ pub struct TypeCheckOutput {
     /// Each declared type's `Send` and `Sync` (03 §10.01), its type
     /// parameters with only their declared bounds.
     pub thread_safety: BTreeMap<SymbolKey, threads::ThreadSafety>,
+    /// Each record's and union's derived traits (01 §05.04.07): those no
+    /// impl writes.
+    pub derived_traits: BTreeMap<SymbolKey, Vec<derived::DerivedTrait>>,
+    /// Each `@sorted` table row type's key columns, in order
+    /// (02 §07.02.06).
+    pub sort_keys: BTreeMap<SymbolKey, Vec<String>>,
     /// Each lambda's `Send` and `Sync`, from its final captures.
     pub closure_thread_safety: BTreeMap<NodeKey, threads::ThreadSafety>,
     /// Each method an impl inherits from its trait's default,
@@ -411,6 +469,9 @@ pub struct TypeCheckOutput {
     /// the impl's type for each parameter of the default body (`Self`, the
     /// trait's own, its associated types), in terms of the impl's own.
     pub inherited: BTreeMap<(NodeKey, String), Vec<(NodeKey, Type)>>,
+    /// Each call a nominal type answers (01 §05.07), keyed by the call:
+    /// `elaborate` turns it into a record form.
+    pub nominal_calls: BTreeMap<NodeKey, NominalCall>,
     pub diagnostics: Vec<Diagnostic>,
 }
 #[derive(Clone)]
@@ -454,6 +515,10 @@ struct FieldConstraint {
     /// Set when the access is a method call's callee: what a bound's
     /// method needs once the receiver turns out to be a type parameter.
     call: Option<DeferredCall>,
+    /// Set for a short pipeline stage whose piped value's type was still
+    /// unknown: the stage, checked once the type is known (06 §15.08
+    /// "Pipeline-directed names").
+    stage: Option<Box<stages::DeferredStage>>,
 }
 
 /// A method call on a receiver whose type was still unknown: the callee's
@@ -463,9 +528,23 @@ struct DeferredCall {
     receiver: places::ReceiverFacts,
 }
 
+/// The resolver's references, and the type each short pipeline stage was
+/// found in (06 §15.08 "Pipeline-directed names"): the stage is checked as
+/// the call `Type.name(...)`, whose qualifier the source doesn't write.
+struct References<'a> {
+    written: &'a BTreeMap<NodeKey, ReferenceTarget>,
+    qualifiers: BTreeMap<NodeKey, ReferenceTarget>,
+}
+
+impl References<'_> {
+    fn get(&self, key: &NodeKey) -> Option<&ReferenceTarget> {
+        self.written.get(key).or_else(|| self.qualifiers.get(key))
+    }
+}
+
 struct TypeChecker<'a> {
     project: &'a ResolvedProject,
-    references: &'a BTreeMap<NodeKey, ReferenceTarget>,
+    references: References<'a>,
     declarations: state::Declarations,
     state: state::InferenceState,
     deferred: state::Deferred,
@@ -488,7 +567,10 @@ impl<'a> TypeChecker<'a> {
             .collect();
         Self {
             project,
-            references: &project.reference_index,
+            references: References {
+                written: &project.reference_index,
+                qualifiers: BTreeMap::new(),
+            },
             declarations: state::Declarations {
                 symbols,
                 ..Default::default()
@@ -525,6 +607,8 @@ impl<'a> TypeChecker<'a> {
         self.convert_bounds();
         self.check_dyn_traits();
         self.check_trait_impls();
+        self.check_given_from_impls();
+        self.collect_derived_parts();
         self.check_global_bindings();
         self.check_global_cycles();
         self.check_functions();
@@ -543,6 +627,8 @@ impl<'a> TypeChecker<'a> {
         self.check_capabilities();
         let thread_safety = self.thread_safety_of_types();
         let closure_thread_safety = self.thread_safety_of_closures();
+        let derived_traits = self.derived_traits_of_types();
+        let sort_keys = self.sort_keys();
 
         self.output.expressions = std::mem::take(&mut self.output.expressions)
             .into_iter()
@@ -631,6 +717,7 @@ impl<'a> TypeChecker<'a> {
             implementations: self.declarations.implementations,
             bound_receivers: self.output.bound_receivers,
             method_calls: self.output.method_calls,
+            pipeline_names: self.output.pipeline_names,
             impl_patterns: self.declarations.impl_patterns,
             impl_trait_arguments: self.declarations.impl_trait_arguments,
             allocations,
@@ -645,12 +732,18 @@ impl<'a> TypeChecker<'a> {
             moved_parameters,
             elaborated: BTreeSet::new(),
             elaborations: self.output.elaborations,
+            written_variants: self.output.written_variants,
+            positional_patterns: self.output.positional_patterns,
+            pattern_references: self.output.pattern_references,
             owned_lets: self.output.owned_lets,
             parameter_modes: self.output.parameter_modes,
             dynamic_traits,
             thread_safety,
+            derived_traits,
+            sort_keys,
             closure_thread_safety,
             inherited,
+            nominal_calls: self.output.nominal_calls,
             diagnostics: self.output.diagnostics,
         }
     }
@@ -1015,6 +1108,9 @@ fn display_type_with(ty: &Type, text: &TypeText<'_>) -> String {
                 || matches!(&**target, Type::Named(key, _) if key.name == "Slice");
             if unsized_view && !*mutable {
                 inner
+            } else if unsized_view && matches!(&**target, Type::Named(..)) {
+                // 02 §06.01.07: a writable slice is `SliceMut<T>`.
+                inner.replacen("Slice<", "SliceMut<", 1)
             } else if *mutable {
                 format!("ViewMut<{inner}>")
             } else {
@@ -1164,6 +1260,71 @@ pub(crate) fn writes_through(key: &SymbolKey) -> bool {
     read_through(key) == Some(true)
 }
 
+/// `Some((writable, target))` when `ty` is a raw pointer, `Pointer<T>`
+/// or `PointerMut<T>` (02 §06.06).
+pub(crate) fn raw_pointer(ty: &Type) -> Option<(bool, &Type)> {
+    let Type::Named(key, arguments) = ty else {
+        return None;
+    };
+    let writable = if is_prelude_type(key, "PointerMut") {
+        true
+    } else if is_prelude_type(key, "Pointer") {
+        false
+    } else {
+        return None;
+    };
+    arguments.first().map(|target| (writable, target))
+}
+
+/// The raw pointer `ty` is or, for `Option` of one, holds: either crosses
+/// to C as one address, null for `None` (02 §06.06).
+pub(crate) fn crossing_raw_pointer(ty: &Type) -> Option<(bool, &Type)> {
+    if let Type::Named(key, arguments) = ty {
+        if is_prelude_type(key, "Option") {
+            return arguments.first().and_then(raw_pointer);
+        }
+    }
+    raw_pointer(ty)
+}
+
+/// Whether `ty` is a `Handle<T>` or `Option` of one: either crosses to C
+/// by value as one `u64`, 0 for `None` (04 §12.06).
+pub(crate) fn crossing_handle(ty: &Type) -> bool {
+    let handle = |ty: &Type| matches!(ty, Type::Named(key, _) if is_prelude_type(key, "Handle"));
+    match ty {
+        Type::Named(key, arguments) if is_prelude_type(key, "Option") => {
+            arguments.first().is_some_and(handle)
+        }
+        ty => handle(ty),
+    }
+}
+
+/// What C sees of `ty` when it is a table or a row view (04 §12.06): its
+/// row type, and for a row view whether it is `RowMut`.
+pub(crate) fn crossing_table(ty: &Type) -> Option<(TableCrossing, &Type)> {
+    let Type::Named(key, arguments) = ty else {
+        return None;
+    };
+    let crossing = if is_prelude_type(key, "Table") {
+        TableCrossing::Table
+    } else if is_prelude_type(key, "Row") {
+        TableCrossing::Row
+    } else if is_prelude_type(key, "RowMut") {
+        TableCrossing::RowMut
+    } else {
+        return None;
+    };
+    Some((crossing, arguments.first()?))
+}
+
+/// How a table-shaped value crosses to C (04 §12.06).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TableCrossing {
+    Table,
+    Row,
+    RowMut,
+}
+
 pub(crate) fn is_box(key: &SymbolKey) -> bool {
     key.kind == crate::resolver::SymbolKind::Type
         && key.name == "Box"
@@ -1189,6 +1350,14 @@ pub(crate) fn allocates(key: &SymbolKey) -> bool {
 pub(crate) fn blocks(key: &SymbolKey) -> bool {
     key.module == [crate::project::PRELUDE_MODULE]
         && crate::project::known_qualified(&key.name).is_some_and(|known| known.blocks)
+}
+
+/// Whether calling `key` is unsafe, the `unsafe` effect: a raw pointer's
+/// `read`, `write`, `offset` or `cast` (02 §06.06). The operations are
+/// listed in `project::KNOWN`.
+pub(crate) fn is_unsafe_operation(key: &SymbolKey) -> bool {
+    key.module == [crate::project::PRELUDE_MODULE]
+        && crate::project::known_qualified(&key.name).is_some_and(|known| known.is_unsafe)
 }
 
 fn callable_parts(ty: &Type) -> Option<(Vec<Type>, Type)> {

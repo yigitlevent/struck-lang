@@ -348,7 +348,7 @@ fn rejects_symbol_at_whitespace_with_null() {
 
 #[test]
 fn accepts_symbol_at_gives_a_functions_effects() {
-    let source = "@effects(io)\nlet greet(): unit { print(\"hi\"); }\n@effects(io)\nlet main(): i32 { greet(); return 0; }";
+    let source = "let greet(): unit { print(\"hi\"); }\nlet main(): i32 { greet(); return 0; }";
     let project = temp_project(AT_TYPES, source);
     let sai = sai(&project);
     let greet = symbol_at(&sai, source, "greet();", 0, 0);
@@ -483,7 +483,7 @@ fn accepts_symbol_at_a_static_call_of_a_method() {
 }
 
 const UNION_TABLE_TYPES: &str = "table Shape | Circle { radius: i32; } | Dot;";
-const UNION_TABLE_SOURCE: &str = "@effects(alloc) let main(): i32 {\
+const UNION_TABLE_SOURCE: &str = "let main(): i32 {\
      let mut shapes: Table<Shape> = Table.new();\
      Table.push(mut shapes, Shape.Circle { radius: 3; });\
      return i32.fromLossy(Table.len(shapes.Circle));\
@@ -516,4 +516,63 @@ fn accepts_symbol_at_and_references_of_a_sub_table() {
         texts.iter().filter(|text| **text == "Circle").count() >= 3,
         "the declaration, the push and the sub-table {texts:?} {result}"
     );
+}
+
+const DECLARED_SOURCE: &str = "\
+let report(): unit { print(\"x\"); }
+
+extern \"C\" {
+    @effects(io)
+    import let emit(x: i32): i32;
+}
+";
+
+fn inspect_effects(sai: &Sai, name: &str, kind: &str) -> Value {
+    call(
+        sai,
+        "symbol.inspect",
+        json!({ "symbol": { "module": "main", "name": name, "kind": kind } }),
+    )
+}
+
+#[test]
+fn accepts_inspecting_a_computed_function_as_not_declared() {
+    // 03 §09.03.01: a body's effects are computed.
+    let project = temp_project("", DECLARED_SOURCE);
+    let sai = sai(&project);
+    initialize_at(&sai, "1.21.0");
+    let result = inspect_effects(&sai, "report", "function");
+    assert_eq!(result["effects"]["names"], json!(["io"]), "{result:?}");
+    assert_eq!(
+        result["effects_declared"],
+        json!(false),
+        "computed {result:?}"
+    );
+}
+
+#[test]
+fn accepts_inspecting_an_extern_as_declared() {
+    let project = temp_project("", DECLARED_SOURCE);
+    let sai = sai(&project);
+    initialize_at(&sai, "1.21.0");
+    let foreign = inspect_effects(&sai, "emit", "function");
+    assert_eq!(
+        foreign["effects"]["names"],
+        json!(["io", "unsafe"]),
+        "{foreign:?}"
+    );
+    assert_eq!(
+        foreign["effects_declared"],
+        json!(true),
+        "stated {foreign:?}"
+    );
+}
+
+#[test]
+fn accepts_inspecting_effects_without_the_declared_flag_before_its_version() {
+    let project = temp_project("", DECLARED_SOURCE);
+    let sai = sai(&project);
+    initialize_at(&sai, "1.20.0");
+    let result = inspect_effects(&sai, "report", "function");
+    assert!(result.get("effects_declared").is_none(), "{result:?}");
 }

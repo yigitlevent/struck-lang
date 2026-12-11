@@ -83,7 +83,10 @@ impl<'a> Analysis<'_, 'a> {
     ) {
         for bound in bounds {
             if let Some(callable) = &bound.callable {
-                self.fn_bounds.insert(parameter, callable.effects);
+                self.fn_bounds.insert(
+                    parameter,
+                    callable.effects_stated.then_some(callable.effects),
+                );
             } else if let Some(ReferenceTarget::Global(key)) =
                 self.context.references.get(&module.key(bound.id))
             {
@@ -163,17 +166,33 @@ impl<'a> Analysis<'_, 'a> {
         &self,
         key: &SymbolKey,
         arguments: &[(NodeKey, Type)],
-    ) -> (bool, BTreeSet<NodeKey>) {
-        let mut panics = false;
+    ) -> (EffectSet, BTreeSet<NodeKey>) {
+        let mut effects = EffectSet::new();
         let mut called = BTreeSet::new();
-        if let Some(through) = self.parameter_calls.get(key) {
-            for (parameter, ty) in arguments {
-                if through.contains(parameter) {
-                    self.type_panics(parameter, ty, &mut panics, &mut called);
-                }
+        let through = self.parameter_calls.get(key);
+        for (parameter, ty) in arguments {
+            // A function given for an `Fn` bound adds its effects at the
+            // call, whether or not the body calls it: a lazy step stores
+            // it (03 §09.03.03, 03 §09.04.04).
+            if self.fn_bounds.contains_key(parameter)
+                || through.is_some_and(|through| through.contains(parameter))
+            {
+                self.passed_effects(parameter, ty, &mut effects, &mut called);
             }
         }
-        (panics, called)
+        (effects, called)
+    }
+
+    /// The closures a call passes for `Fn` bounds, in argument order.
+    pub(super) fn passed_closures(&self, arguments: &[(NodeKey, Type)]) -> Vec<NodeKey> {
+        arguments
+            .iter()
+            .filter(|(parameter, _)| self.fn_bounds.contains_key(parameter))
+            .filter_map(|(_, ty)| match referent(Some(ty)) {
+                Some(Type::Closure { lambda, .. }) => Some(*lambda),
+                _ => None,
+            })
+            .collect()
     }
 
     /// The type arguments a call of the generic `key` passes.
@@ -439,7 +458,10 @@ impl<'a> Analysis<'_, 'a> {
                 let Some(parameter) = parameter else {
                     continue;
                 };
-                let allowed = &self.fn_bounds[&parameter];
+                // A bound that states no effects takes any function.
+                let Some(allowed) = &self.fn_bounds[&parameter] else {
+                    continue;
+                };
                 let effects = self
                     .value_effects(module_id, argument)
                     .unwrap_or(EffectSet::ALL);
@@ -454,14 +476,16 @@ impl<'a> Analysis<'_, 'a> {
                     .get(&parameter)
                     .map(|info| info.name.clone())
                     .unwrap_or_default();
-                diagnostics.push(Diagnostic::error(
+                let mut diagnostic = Diagnostic::error(
                     "O0016",
                     format!(
                         "this callable has effects the `Fn` bound of `{name}` does not state: {}",
                         listed(&extra)
                     ),
                     module.source.range(argument.span),
-                ));
+                );
+                diagnostic.related = self.value_chains(module_id, argument, &extra);
+                diagnostics.push(diagnostic);
             }
         }
     }

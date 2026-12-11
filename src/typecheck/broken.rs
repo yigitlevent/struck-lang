@@ -124,7 +124,7 @@ fn containing(spans: &[(u32, u32)], offset: u32) -> Option<(u32, u32)> {
 }
 
 /// Whether `ty` has the error type in it.
-fn contains_error(ty: &Type) -> bool {
+pub(super) fn contains_error(ty: &Type) -> bool {
     match ty {
         Type::Error => true,
         Type::Function(parameters, result)

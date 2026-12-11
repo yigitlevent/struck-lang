@@ -416,10 +416,10 @@ fn accepts_signatures_that_write_unit() {
     let diagnostics = check_source(
         "type P = { x: i32; } impl P = { let touch(this): unit; }\
          type Bin = { v: i32; } impl Bin = { let drop(mut this): unit; }\
-         trait T = { let g(this): unit; } impl T for i32 = { let g(this): unit; }",
+         trait T = { let g(this): unit; } impl i32 = { when T; }",
         "impl P = { let touch(this) { } }\
          impl Bin = { let drop(mut this) { } }\
-         impl T for i32 = { let g(this) { } }\
+         impl i32 = { when T { let g(this) { } } }\
          let take<U>(move x: U): unit { }\
          let main() { let p = P { x: 1; }; let u: unit = p.touch(); let n: i32 = 1; n.g(); take(1); }",
     );
@@ -622,7 +622,7 @@ fn accepts_a_suffixed_literal_converted_from_its_own_type() {
 fn rejects_an_interpolated_literal_where_a_str_is_expected() {
     let diagnostics = check_source(
         "",
-        "@effects(alloc, io) let main(): i32 { let x = 1; print(\"{x} done\"); return 0; }",
+        "let main(): i32 { let x = 1; print(\"{x} done\"); return 0; }",
     );
     assert!(codes(&diagnostics) == ["T0002"], "{diagnostics:?}");
     let message = &diagnostics[0].message;
@@ -676,7 +676,7 @@ fn accepts_a_literal_from_a_closure_fixed_by_a_later_call() {
 fn accepts_a_literal_from_a_spawned_closure_fixed_by_its_join() {
     let diagnostics = check_source(
         "",
-        "@effects(alloc, io, panic, block) let main(): i64 {\
+        "let main(): i64 {\
            let h = Thread.spawn(move () => { return 41; });\
            return JoinHandle.join(move h);\
          }",

@@ -261,9 +261,9 @@ fn accepts_every_lambda_with_its_own_closure_type() {
     let project = TempProject::with_files(
         "typecheck",
         "type Bin = { value: i32; }",
-        "@effects(io) let apply(f: dyn Fn(i32) -> i32 @effects(io), x: i32): i32 { return f(x); }\
+        "let apply(f: dyn Fn(i32) -> i32 @effects(io), x: i32): i32 { return f(x); }\
          let add(a: i32, b: i32): i32 { return a + b; }\
-         @effects(io) let main(): i32 {\
+         let main(): i32 {\
             let offset = 3;\
             let mut b = Bin { value: 1; };\
             let bump = (x: i32) => { b.value = x; return x + offset; };\
@@ -328,9 +328,9 @@ fn accepts_boxing_closures_and_functions_as_box_dyn_fn() {
     let diagnostics = check_source(
         "",
         "let addOne(x: i32): i32 { return x + 1; }\
-         @effects(alloc) let make(): Box<dyn Fn(i32) -> i32> { return Box.new((x: i32) => { return x + 1; }); }\
-         @effects(alloc) let named(): Box<dyn Fn(i32) -> i32 @effects(io)> { return Box.new(addOne); }\
-         @effects(alloc, io) let main(): i32 {\
+         let make(): Box<dyn Fn(i32) -> i32> { return Box.new((x: i32) => { return x + 1; }); }\
+         let named(): Box<dyn Fn(i32) -> i32 @effects(io)> { return Box.new(addOne); }\
+         let main(): i32 {\
              let f = make();\
              let g: Box<dyn Fn(i32) -> i32 @effects(io)> = named();\
              let number: Box<i32> = Box.new(1);\
@@ -347,9 +347,9 @@ fn accepts_boxing_closures_and_functions_as_box_dyn_fn() {
 fn accepts_an_unannotated_lambda_typed_by_the_expected_box_dyn_fn() {
     let diagnostics = check_source(
         "type Bin = { value: i32; }",
-        "@effects(alloc) let make(): Box<dyn Fn(i32) -> i32> { return Box.new((x) => { return x + 1; }); }\
-         @effects(alloc) let read(): Box<dyn Fn(Bin) -> i32> { return Box.new((b) => { return b.value; }); }\
-         @effects(alloc) let main(): i32 { let g: Box<dyn Fn(Bin) -> i32> = Box.new((b) => { return b.value * 2; });\
+        "let make(): Box<dyn Fn(i32) -> i32> { return Box.new((x) => { return x + 1; }); }\
+         let read(): Box<dyn Fn(Bin) -> i32> { return Box.new((b) => { return b.value; }); }\
+         let main(): i32 { let g: Box<dyn Fn(Bin) -> i32> = Box.new((b) => { return b.value * 2; });\
              let bin = Bin { value: 1; }; return make()(1) + g(bin) + read()(bin); }",
     );
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -496,8 +496,8 @@ fn accepts_a_method_named_as_a_value() {
 #[test]
 fn accepts_a_trait_method_named_as_a_value() {
     let diagnostics = check_source(
-        &format!("{TRAITS} impl Shape2d for Circle = {{ let area(this): f32; }}"),
-        "impl Shape2d for Circle = { let area(this) { return this.radius; } }\
+        &format!("{TRAITS} impl Circle = {{ when Shape2d {{ }} }}"),
+        "impl Circle = { when Shape2d { let area(this) { return this.radius; } } }\
          let main(): f32 { let c = Circle { radius: 2.0; }; let f = Circle.area; return f(c); }",
     );
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -541,11 +541,11 @@ fn rejects_a_name_that_is_neither_variant_nor_method() {
 #[test]
 fn rejects_an_overloaded_method_value_without_an_expected_type() {
     let types = format!(
-        "{TRAITS} impl From<i32> for Meters = {{ let from(value: i32): Self; }}\
-         impl From<f32> for Meters = {{ let from(value: f32): Self; }}"
+        "{TRAITS} impl Meters = {{ when Convert<i32> {{ }} }}\
+         impl Meters = {{ when Convert<f32> {{ }} }}"
     );
-    let bodies = "impl From<i32> for Meters = { let from(value) { return { value: 1.0 }; } }\
-                  impl From<f32> for Meters = { let from(value) { return { value: value }; } }";
+    let bodies = "impl Meters = { when Convert<i32> { let from(value) { return { value: 1.0 }; } } }\
+                  impl Meters = { when Convert<f32> { let from(value) { return { value: value }; } } }";
     let diagnostics = check_source(
         &types,
         &format!("{bodies} let main(): unit {{ let f = Meters.from; }}"),
@@ -566,8 +566,8 @@ fn accepts_a_generic_operation_as_a_value() {
     let diagnostics = check_source(
         "",
         "let apply<F: Fn(Vec<i32>) -> usize>(move f: F, v: Vec<i32>): usize { return f(v); }\
-         @effects(alloc) let main(): usize { let v: Vec<i32> = Vec.new(); return apply(Vec.len, v); }\
-         @effects(alloc) let lengths(rows: Slice<Vec<i32>>): Vec<usize> { return Slice.map(rows, Vec.len); }",
+         let main(): usize { let v: Vec<i32> = Vec.new(); return apply(Vec.len, v); }\
+         let lengths(rows: Slice<Vec<i32>>): Vec<usize> { return Slice.map(rows, Vec.len); }",
     );
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }

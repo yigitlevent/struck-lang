@@ -2,9 +2,9 @@
 //! terminators.
 
 use super::{
-    c_extension, c_result, int_text, is_memory, is_text, llvm_type, param_type, quote, return_type,
-    FnEmitter, ABORT_BOUNDARY, ABORT_BOUNDS, ABORT_DIVIDE_BY_ZERO, ABORT_OVERFLOW, ABORT_PANIC,
-    ABORT_UNREACHABLE,
+    c_extension, c_result, c_word, int_text, is_memory, is_text, llvm_type, param_type, quote,
+    return_type, FnEmitter, ABORT_BOUNDARY, ABORT_BOUNDS, ABORT_DIVIDE_BY_ZERO, ABORT_OVERFLOW,
+    ABORT_PANIC, ABORT_UNREACHABLE,
 };
 use crate::ir::layout;
 use crate::ir::{
@@ -506,6 +506,8 @@ impl FnEmitter<'_, '_> {
                             .insert(format!("declare {to} {intrinsic}({from})"));
                         self.value(format!("call {to} {intrinsic}({from} {value})"))
                     }
+                    // Both are `ptr`.
+                    (CastKind::Address, _, _) => value,
                     (CastKind::FloatToFloat, _, _) if source == *target => value,
                     (CastKind::FloatToFloat, IrType::Float(FloatKind::F32), _) => {
                         self.value(format!("fpext float {value} to double"))
@@ -726,7 +728,8 @@ impl FnEmitter<'_, '_> {
                     }
                 };
                 let mut values = Vec::new();
-                let in_memory = is_memory(&signature.result);
+                // C returns `Option` of a raw pointer as its address.
+                let in_memory = is_memory(&signature.result) && !c;
                 let mut result_at = None;
                 if in_memory {
                     // The callee writes its result where the caller says.
@@ -751,6 +754,11 @@ impl FnEmitter<'_, '_> {
                         let length = self.value(format!("extractvalue {{ ptr, i64 }} {value}, 1"));
                         values.push(format!("ptr {address}"));
                         values.push(format!("i64 {length}"));
+                    } else if c && is_memory(ty) {
+                        // One word: a raw pointer or a handle (04 §12.06).
+                        let word = c_word(ty, self.emitter.module);
+                        let loaded = self.value(format!("load {word}, ptr {value}"));
+                        values.push(format!("{word} {loaded}"));
                     } else if c {
                         values.push(format!("{}{} {value}", llvm_type(ty)?, c_extension(ty)));
                     } else {
@@ -758,7 +766,7 @@ impl FnEmitter<'_, '_> {
                     }
                 }
                 let result = if c {
-                    c_result(&signature.result)?
+                    c_result(&signature.result, self.emitter.module)?
                 } else {
                     return_type(&signature.result)?
                 };
@@ -775,6 +783,12 @@ impl FnEmitter<'_, '_> {
                                 self.copy(&address, &at, &ty)?;
                             }
                         }
+                    }
+                    (Some(place), false) if c && is_memory(&signature.result) => {
+                        let word = c_word(&signature.result, self.emitter.module);
+                        let result = self.value(call);
+                        let (address, _) = self.address(place)?;
+                        self.line(format!("store {word} {result}, ptr {address}"));
                     }
                     (Some(place), false) => {
                         let result = self.value(call);
@@ -794,6 +808,14 @@ impl FnEmitter<'_, '_> {
                 if self.function.abi == Abi::C && self.function.result == IrType::Unit =>
             {
                 self.line("ret void".to_owned());
+            }
+            TerminatorKind::Return(Operand::Copy(place) | Operand::Move(place))
+                if self.function.abi == Abi::C && is_memory(&self.function.result) =>
+            {
+                let word = c_word(&self.function.result, self.emitter.module);
+                let (address, _) = self.address(place)?;
+                let value = self.value(format!("load {word}, ptr {address}"));
+                self.line(format!("ret {word} {value}"));
             }
             TerminatorKind::Return(operand) => {
                 if is_memory(&self.function.result) {

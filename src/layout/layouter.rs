@@ -43,7 +43,7 @@ pub(super) struct Layouter<'a> {
 }
 
 /// The prelude types that are declared `{}` and laid out here.
-const PRELUDE_OPAQUE: [&str; 15] = [
+const PRELUDE_OPAQUE: [&str; 17] = [
     "Box",
     "Vec",
     "String",
@@ -59,6 +59,8 @@ const PRELUDE_OPAQUE: [&str; 15] = [
     "RawBuffer",
     "RawShared",
     "RawThread",
+    "Pointer",
+    "PointerMut",
 ];
 
 impl Layouter<'_> {
@@ -289,6 +291,8 @@ impl Layouter<'_> {
             }
             "Table" if global(1) => self.table_layout(arguments.first()),
             "RawBuffer" if global(1) => Ok(pointer(self.table.target, 1)),
+            // An address that is never null, so `Option` of one is one word (02 §06.06).
+            "Pointer" | "PointerMut" => Ok(pointer(self.table.target, 1)),
             "RawShared" | "RawThread" => Ok(LayoutFacts {
                 // As a buffer: its address gives no niche (04 §11.03 "Layout rules").
                 niche: false,
@@ -425,7 +429,7 @@ impl Layouter<'_> {
 }
 
 /// Maps each type parameter of `name` to its argument.
-fn instantiate(
+pub(super) fn instantiate(
     name: &str,
     parameters: &[NodeKey],
     arguments: &[Type],

@@ -15,6 +15,26 @@ impl<'a> TypeChecker<'a> {
         let module = &self.project.modules[module_index];
         let literal_variant = self.literal_variant_type(expression, expected.as_ref());
         let inferred = match &expression.kind {
+            // A piped value its short stage checked first (06 §15.08
+            // "Pipeline-directed names").
+            _ if !self.state.pretyped.is_empty()
+                && self.state.pretyped.contains_key(&module.key(expression.id)) =>
+            {
+                self.state.pretyped[&module.key(expression.id)].clone()
+            }
+            // An argument a nominal type's call inferred, then left
+            // (01 §05.07).
+            _ if !self.state.inferred_ahead.is_empty()
+                && self
+                    .state
+                    .inferred_ahead
+                    .contains_key(&module.key(expression.id)) =>
+            {
+                self.state
+                    .inferred_ahead
+                    .remove(&module.key(expression.id))
+                    .unwrap_or(Type::Error)
+            }
             // `let c: Code = 42;` builds the union's literal variant `42`.
             _ if literal_variant.is_some() => literal_variant.unwrap_or(Type::Error),
             // A `$` has the type of the parameter it stands for.
@@ -110,13 +130,8 @@ impl<'a> TypeChecker<'a> {
                     Err(ty) => return ty,
                 }
             }
-            // `a..b`: both ends are `usize`. Only an index or a `for` loop
-            // holds one, and each reads the range itself.
             ExpressionKind::Range { start, end } => {
-                self.infer_expression(module_index, start, Some(Type::Usize));
-                self.infer_expression(module_index, end, Some(Type::Usize));
-                self.output.ranges.insert(module.key(expression.id));
-                Type::Error
+                self.infer_range(module_index, expression, start, end)
             }
             ExpressionKind::Index { value, index } => {
                 match self.infer_index(module_index, expression, value, index) {
@@ -144,6 +159,12 @@ impl<'a> TypeChecker<'a> {
             ),
             ExpressionKind::Match { scrutinee, arms } => {
                 self.infer_match(module_index, scrutinee, arms, expected.clone())
+            }
+            ExpressionKind::Variant { name, payload } => {
+                self.infer_dot_variant(module_index, expression, name, payload, expected.as_ref())
+            }
+            ExpressionKind::Is { value, pattern } => {
+                self.infer_is(module_index, expression, value, pattern)
             }
             ExpressionKind::Lambda {
                 body, parameters, ..
@@ -214,6 +235,9 @@ impl<'a> TypeChecker<'a> {
         literal: &Literal,
         expected: Option<&Type>,
     ) -> Type {
+        if let Some(ty) = self.literal_as_nominal(module_index, expression, expected) {
+            return ty;
+        }
         let ty = match self.open_literal_type(literal, expected) {
             Some(open) => open,
             None => self.literal_type_expecting(literal, expected),
@@ -467,7 +491,9 @@ impl<'a> TypeChecker<'a> {
             Type::Error
         } else {
             let mutable = *operator == UnaryOperator::BorrowMutable;
-            if mutable && !self.is_mutable_place(module, operand) {
+            if mutable && self.report_key_column_write(module_index, operand) {
+                Type::Error
+            } else if mutable && !self.is_mutable_place(module, operand) {
                 self.error(
                     "T0073",
                     "a mutable borrow requires a mutable place",
@@ -605,7 +631,12 @@ impl<'a> TypeChecker<'a> {
         let value_type = self.with_place_use(module.key(value.id), PlaceUse::Base, |this| {
             this.infer_expression(module_index, value, None)
         });
-        self.infer_expression(module_index, index, None);
+        match &index.kind {
+            ExpressionKind::Range { .. } => self.infer_range_ends(module_index, index),
+            _ => {
+                self.infer_expression(module_index, index, None);
+            }
+        }
         let target = unwrap_reference_type(self.resolve_type(&value_type));
         let range = module.source.range(expression.span);
         // `&s[a..b]` of a `String` or `str`: a `&str` of bytes `a`
@@ -843,6 +874,11 @@ impl<'a> TypeChecker<'a> {
     ) -> Type {
         let module = &self.project.modules[module_index];
         if operator == BinaryOperator::Pipeline {
+            // `v |> sum` where `sum` names nothing in scope: `Vec.sum`
+            // (06 §15.08 "Pipeline-directed names").
+            if let Some(ty) = self.infer_open_stage(module_index, left, right, expected) {
+                return ty;
+            }
             // `lhs |> f(a)` is the call `f(lhs, a)` and `lhs |> f(a, $)`
             // is `f(a, lhs)` (03 §09.04), so a stage finds the same callees a
             // call does: `x |> Option.unwrapOr(0)` on a generic prelude
@@ -1001,6 +1037,14 @@ impl<'a> TypeChecker<'a> {
                 return Type::Bool;
             }
         }
+        // A view of a value that isn't `Copy` compares with the value it
+        // views, in place (02 §06.01.06 "Modes").
+        let viewed = |this: &Self, ty: &Type| this.looked_through(ty) != this.resolve_type(ty);
+        let (left, right) = match (viewed(self, &left), viewed(self, &right)) {
+            (true, false) => (self.looked_through(&left), right),
+            (false, true) => (left, self.looked_through(&right)),
+            _ => (left, right),
+        };
         let common = self.unify(left, right, range.clone(), "equality operands");
         self.require_eq(&common, range);
         Type::Bool
@@ -1038,7 +1082,15 @@ impl<'a> TypeChecker<'a> {
         } else {
             None
         };
+        let dot_variant = |operand: &Expression| {
+            equality && matches!(operand.kind, ExpressionKind::Variant { .. })
+        };
         let hint = |this: &Self, operand: &Expression, other: Option<&Type>| {
+            // `c == .Red`: the variant takes the other side's union (01
+            // §05.03 "Cheap variants").
+            if dot_variant(operand) {
+                return other.map(|ty| this.looked_through(ty));
+            }
             if !is_number_literal(operand) {
                 return None;
             }
@@ -1048,7 +1100,9 @@ impl<'a> TypeChecker<'a> {
                 .or_else(|| outer.clone())
                 .filter(|ty| this.is_float_hint(ty) == has_float_literal(operand))
         };
-        if is_number_literal(left) && !is_number_literal(right) {
+        if (is_number_literal(left) || dot_variant(left))
+            && !(is_number_literal(right) || dot_variant(right))
+        {
             let right_type = infer(self, right, None);
             let left_hint = hint(self, left, Some(&right_type));
             let left_type = infer(self, left, left_hint);
@@ -1116,6 +1170,10 @@ impl<'a> TypeChecker<'a> {
         arguments: &[Expression],
         expected: Option<&Type>,
     ) -> Type {
+        // `Option.Some(n)`: a variant built by position (01 §05.03).
+        if let Some(variant) = self.variant_callee(module_index, callee) {
+            return self.infer_positional_variant(module_index, call, variant, arguments, expected);
+        }
         let span = call.span;
         let module = &self.project.modules[module_index];
         let pending_since = self.deferred.pending_instantiations.len();
@@ -1150,10 +1208,15 @@ impl<'a> TypeChecker<'a> {
             );
         }
         self.expect_call_result(&result, expected, module.source.range(span));
-        let placeholders = self.infer_arguments(module_index, arguments, &parameters);
+        let placeholders = if self.is_table_lookup(module_index, callee, arguments) {
+            self.infer_lookup_arguments(module_index, arguments, &parameters)
+        } else {
+            self.infer_arguments(module_index, arguments, &parameters)
+        };
         // The impls of a generic callee's bounds fix more of its type
         // arguments: `E` in `S: Sequence<Item = E>`.
         self.apply_bound_equations(pending_since);
+        self.unify_lookup_key(module_index, callee, arguments);
         if placeholders.is_empty() {
             return result;
         }
@@ -1178,6 +1241,19 @@ impl<'a> TypeChecker<'a> {
     ) -> Result<Type, Type> {
         let span = call.span;
         let module = &self.project.modules[module_index];
+        // `Length.from(x)`, `f32.from(len)`, `Vec.view(s)`: the calls a
+        // nominal type answers (01 §05.07).
+        if let ExpressionKind::Field { value, name } = &callee.kind {
+            if explicit.is_none() && self.may_be_nominal_call(module_index, value, name, arguments)
+            {
+                if let Some(ty) =
+                    self.infer_nominal_call(module_index, call, value, name, &arguments[0])
+                {
+                    self.expect_call_result(&ty, expected, module.source.range(span));
+                    return Err(ty);
+                }
+            }
+        }
         let ty = match &callee.kind {
             // `Box.new(value)` and its allocator-aware forms: the only ways
             // to build a box (02 §07.06).
@@ -1365,6 +1441,32 @@ impl<'a> TypeChecker<'a> {
 
     /// Checks each argument against its parameter. Returns the types of
     /// the `$` arguments, in order.
+    /// The arguments of `Table.find(t, key)` or `Table.range(t, prefix)`:
+    /// the table first, then the key against the columns its written
+    /// shape names, so its literals take the columns' types (02 §07.02.06).
+    fn infer_lookup_arguments(
+        &mut self,
+        module_index: usize,
+        arguments: &[Expression],
+        parameters: &[Type],
+    ) -> Vec<Type> {
+        let mut placeholders =
+            self.infer_arguments(module_index, &arguments[..1], &parameters[..1]);
+        let expected = self.lookup_key_expected(module_index, &arguments[0], &arguments[1]);
+        if let Some(expected) = expected {
+            // A key is read, so its parameter is a view of `K`.
+            let key = match self.resolve_type(&parameters[1]) {
+                Type::Reference { target, .. } => *target,
+                other => other,
+            };
+            let module = &self.project.modules[module_index];
+            let range = module.source.range(arguments[1].span);
+            self.unify(key, expected, range, "a sorted table's key");
+        }
+        placeholders.extend(self.infer_arguments(module_index, &arguments[1..], &parameters[1..]));
+        placeholders
+    }
+
     fn infer_arguments(
         &mut self,
         module_index: usize,
@@ -1730,6 +1832,26 @@ impl<'a> TypeChecker<'a> {
                 .and_then(global_reference)
                 .cloned()
         });
+        self.infer_record_of(
+            module_index,
+            expression,
+            explicit_key,
+            initializers,
+            expected,
+        )
+    }
+
+    /// A record of the type `explicit_key` names, or of the expected type.
+    pub(crate) fn infer_record_of(
+        &mut self,
+        module_index: usize,
+        expression: &Expression,
+        explicit_key: Option<SymbolKey>,
+        initializers: &[RecordInitializer],
+        expected: Option<Type>,
+    ) -> Type {
+        let module = &self.project.modules[module_index];
+        let typed = explicit_key.is_some();
         if explicit_key.as_ref().is_some_and(super::is_box) {
             self.error(
                 "T0039",
@@ -1770,32 +1892,56 @@ impl<'a> TypeChecker<'a> {
             Some(ty) if written => Some(self.written_type(&ty)),
             other => other,
         };
-        let record_type = match (explicit, expected) {
-            // A variant built where its union is expected stays the variant,
-            // with the union's arguments.
-            (Some(Type::Named(variant, arguments)), Some(expected))
+        // A variant built where its union is expected is the union (01
+        // §05.03 "Cheap variants"); its fields are the variant's.
+        let as_union = matches!(
+            (&explicit, &expected),
+            (Some(Type::Named(variant, _)), Some(expected))
                 if matches!(
-                    (self.variant_parent_key(&variant), self.resolve_type(&expected)),
+                    (self.variant_parent_key(variant), self.resolve_type(expected)),
                     (Some(parent), Type::Named(expected, _)) if parent == expected
-                ) =>
-            {
-                let union = self.unify(
-                    Type::Named(variant.clone(), arguments),
+                )
+        );
+        let ty = self.record_fields(
+            module_index,
+            expression,
+            (typed, as_union),
+            explicit,
+            expected,
+            initializers,
+        );
+        if as_union {
+            self.variant_union(&ty)
+        } else {
+            ty
+        }
+    }
+
+    /// Checks a record's fields against the type it builds.
+    fn record_fields(
+        &mut self,
+        module_index: usize,
+        expression: &Expression,
+        (typed, as_union): (bool, bool),
+        explicit: Option<Type>,
+        expected: Option<Type>,
+        initializers: &[RecordInitializer],
+    ) -> Type {
+        let module = &self.project.modules[module_index];
+        let record_type = match (explicit, expected) {
+            (Some(explicit), Some(expected)) => {
+                let unified = self.unify(
+                    explicit.clone(),
                     expected,
                     module.source.range(expression.span),
                     "record initializer",
                 );
-                match union {
-                    Type::Named(_, arguments) => Type::Named(variant, arguments),
-                    other => other,
+                if as_union {
+                    self.resolve_type(&explicit)
+                } else {
+                    unified
                 }
             }
-            (Some(explicit), Some(expected)) => self.unify(
-                explicit,
-                expected,
-                module.source.range(expression.span),
-                "record initializer",
-            ),
             (Some(explicit), None) => explicit,
             (None, Some(expected)) => expected,
             (None, None) => {
@@ -1829,7 +1975,7 @@ impl<'a> TypeChecker<'a> {
                 return Type::Error;
             }
         }
-        if matches!(record_type, Type::Variable(_)) && type_path.is_none() {
+        if matches!(record_type, Type::Variable(_)) && !typed {
             self.error(
                 "T0003",
                 "an untyped record initializer requires a known record type",
@@ -1844,7 +1990,7 @@ impl<'a> TypeChecker<'a> {
             }
             return Type::Error;
         }
-        let fields = if type_path.is_none() {
+        let fields = if !typed {
             match self.anonymous_variant_fields(&record_type, initializers) {
                 Some(Ok(fields)) => Some(fields),
                 Some(Err(())) => {
@@ -1881,14 +2027,19 @@ impl<'a> TypeChecker<'a> {
         };
         let Some(fields) = fields else {
             if !matches!(record_type, Type::Error | Type::Variable(_)) {
-                self.error(
-                    "T0008",
+                // A type parameter, `Self` in a default body among them, has
+                // no fields its generic body knows (01 §05.04.01).
+                let message = if let Type::Parameter { name, .. } = &record_type {
+                    format!(
+                        "type `{name}` is a type parameter: its fields are not known here, so it cannot be constructed with record fields; call one of its functions"
+                    )
+                } else {
                     format!(
                         "type `{}` cannot be constructed with record fields",
                         display_type(&record_type)
-                    ),
-                    module.source.range(expression.span),
-                );
+                    )
+                };
+                self.error("T0008", message, module.source.range(expression.span));
             }
             for initializer in initializers {
                 match initializer {
@@ -1904,7 +2055,7 @@ impl<'a> TypeChecker<'a> {
         let mut has_update = false;
         for initializer in initializers {
             match initializer {
-                RecordInitializer::Field { name, value } => {
+                RecordInitializer::Field { name, value, .. } => {
                     if seen.insert(name.clone(), value.span).is_some() {
                         self.error(
                             "T0020",
@@ -2073,6 +2224,35 @@ pub(super) fn has_float_literal(expression: &Expression) -> bool {
             has_float_literal(left) || has_float_literal(right)
         }
         _ => false,
+    }
+}
+
+impl TypeChecker<'_> {
+    /// `a..b` as a value: a `Sequence<usize>` from `a` up to `b`, both
+    /// ends `usize` (02 §07.06.04 "Sequences").
+    /// An index or a `for` header reads its range itself, which then has
+    /// no value type.
+    pub(super) fn infer_range(
+        &mut self,
+        module_index: usize,
+        range: &Expression,
+        start: &Expression,
+        end: &Expression,
+    ) -> Type {
+        self.infer_expression(module_index, start, Some(Type::Usize));
+        self.infer_expression(module_index, end, Some(Type::Usize));
+        let key = self.project.modules[module_index].key(range.id);
+        if self.output.ranges.contains(&key) {
+            return Type::Error;
+        }
+        prelude_type("Sequence", vec![Type::Usize])
+    }
+
+    /// `a..b` in an index or a `for` header (02 §07.03.02).
+    pub(super) fn infer_range_ends(&mut self, module_index: usize, range: &Expression) {
+        let key = self.project.modules[module_index].key(range.id);
+        self.output.ranges.insert(key);
+        self.infer_expression(module_index, range, None);
     }
 }
 

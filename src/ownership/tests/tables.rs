@@ -3,10 +3,10 @@ use super::*;
 #[test]
 fn accepts_disjoint_column_and_row_field_borrows() {
     let source = "let step(mut t: Table<Player>, dt: f32) {\
-           let ps: ViewMut<Slice<Vec2>> = t.position; let vs: Slice<Vec2> = t.velocity; let hs: ViewMut<Slice<f32>> = t.health;\
+           let ps: SliceMut<Vec2> = t.position; let vs: Slice<Vec2> = t.velocity; let hs: SliceMut<f32> = t.health;\
            ps[0].x = ps[0].x + vs[0].x * dt; hs[0] = 2.0; ps[1].y = 1.0; }\
          let flat(mut t: Table<Particle>) {\
-           let xs: ViewMut<Slice<f32>> = t.position.x; let ys: ViewMut<Slice<f32>> = t.position.y; xs[0] = ys[0]; t.mass[0] = 1.0;\
+           let xs: SliceMut<f32> = t.position.x; let ys: SliceMut<f32> = t.position.y; xs[0] = ys[0]; t.mass[0] = 1.0;\
            let e: ViewMut<f32> = t.position.x[0]; let g: View<f32> = t.position[1].y; e = g; }\
          let rows(t: Table<Player>): f32 {\
            let a = Table.row(t, 0); let b = Table.row(t, 1); let c = a; return a.health + b.health + c.position.x; }\
@@ -25,7 +25,7 @@ fn rejects_overlapping_column_and_row_borrows() {
     for (source, code) in [
         // The same column twice.
         (
-            "let f(mut t: Table<Player>) { let a: ViewMut<Slice<Vec2>> = t.position; let b: ViewMut<Slice<Vec2>> = t.position; a[0] = b[0]; }",
+            "let f(mut t: Table<Player>) { let a: SliceMut<Vec2> = t.position; let b: SliceMut<Vec2> = t.position; a[0] = b[0]; }",
             "O0004",
         ),
         // Two indexes of one column overlap.
@@ -35,12 +35,12 @@ fn rejects_overlapping_column_and_row_borrows() {
         ),
         // A row view kept across `Table.push`.
         (
-            "@effects(alloc) let f(mut t: Table<Player>, move p: Player): f32 { let r = Table.row(t, 0); \
+            "let f(mut t: Table<Player>, move p: Player): f32 { let r = Table.row(t, 0); \
              Table.push(t, move p); return r.health; }",
             "O0004",
         ),
         (
-            "@effects(alloc) let f(move p: Player, move q: Player): f32 { let mut t: Table<Player> = Table.new(); \
+            "let f(move p: Player, move q: Player): f32 { let mut t: Table<Player> = Table.new(); \
              Table.push(mut t, move p); let r = Table.row(t, 0); Table.push(mut t, move q); return r.health; }",
             "O0004",
         ),
@@ -70,7 +70,7 @@ fn rejects_overlapping_column_and_row_borrows() {
         ),
         // A row view while a `ViewMut` column is live.
         (
-            "let f(mut t: Table<Player>) { let a: ViewMut<Slice<f32>> = t.health; let r = Table.row(t, 0); a[0] = r.health; }",
+            "let f(mut t: Table<Player>) { let a: SliceMut<f32> = t.health; let r = Table.row(t, 0); a[0] = r.health; }",
             "O0004",
         ),
         // `rowMut` while a shared row view is live.
@@ -90,7 +90,7 @@ fn rejects_overlapping_column_and_row_borrows() {
         ),
         // A flattened subcolumn and an element of it written the other way.
         (
-            "let f(mut t: Table<Particle>) { let c: ViewMut<Slice<f32>> = t.position.x; let e: ViewMut<f32> = t.position[0].x; e = 1.0; c[0] = 2.0; }",
+            "let f(mut t: Table<Particle>) { let c: SliceMut<f32> = t.position.x; let e: ViewMut<f32> = t.position[0].x; e = 1.0; c[0] = 2.0; }",
             "O0004",
         ),
         (
@@ -100,7 +100,7 @@ fn rejects_overlapping_column_and_row_borrows() {
         // A field borrowed out of a row view keeps the view's borrow of
         // the table.
         (
-            "@effects(alloc) let f(mut t: Table<Player>, move p: Player) { let r = Table.rowMut(t, 0); \
+            "let f(mut t: Table<Player>, move p: Player) { let r = Table.rowMut(t, 0); \
              let h: ViewMut<f32> = r.health; Table.push(t, move p); h = 1.0; }",
             "O0004",
         ),

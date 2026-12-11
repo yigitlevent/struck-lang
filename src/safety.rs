@@ -76,7 +76,7 @@ pub enum SafetyOperation {
     /// An index or sub-slice of a `Vec`, `Array` or `Slice`, checked at
     /// run time: it aborts out of range (02 §07.04).
     BoundsCheck,
-    /// `unsafe impl Send for T`: a thread capability the checker takes on
+    /// `unsafe when Send`: a thread capability the checker takes on
     /// trust (03 §10.01).
     UnsafeImpl,
 }

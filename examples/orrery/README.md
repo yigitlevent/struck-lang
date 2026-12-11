@@ -37,7 +37,7 @@ Inside the project, `struck run start` does both. The build needs `clang`.
 ```text
 examples/orrery/
 ├── struck.json         the manifest; `start` builds with the link flags
-├── c/host.c            the C function the program calls for its digest
+├── c/host.c            the C function that reads the bodies' columns for its digest
 ├── types/              every type lives here (.srd)
 │   ├── vec2.srd        Vec2 and its operators                 ↔ src/vec2.sr
 │   ├── world.srd       BodyKind, table Body, table Event, World, Summary
@@ -71,10 +71,10 @@ examples/orrery/
 | `nameOf` | A returned borrow with two sources, `from registry, fallback` |
 | `report` | A partial application, `cell($, 9)`; closures that capture; string literals with parts (`"tick {world.tick}: {stars}, …"`) |
 | `describe`, `Census`, `hitBy` | `Sequence` pipelines: `filter`, `find`, `count` |
-| `Journal` | A private field, `this: &mut Self` methods, a destructor with `@effects(io)` |
-| `host.sr`, `Summary` | `extern "C"`, `@link_name`, a `@repr(C)` record passed by reference, `unsafe` blocks behind wrappers |
+| `Journal` | A private field, `this: &mut Self` methods, a destructor that prints (`io`) |
+| `host.sr`, `Summary` | `extern "C"`, `@link_name`, a `@repr(C)` record passed by reference, a `Table<Body>` passed to C as a record of column pointers (the `name` column left out, with an A0003 note), `unsafe` blocks behind wrappers |
 | `BodyKind` | A union with numeric codes (`@repr(u8)`), used as a sort key |
-| Everywhere | `@effects`: none on the kernels, `alloc` on the parser, `io` on reports, `unsafe` where `sqrt` is reached |
+| Everywhere | Effects computed from each body: none on the kernels, `alloc` on the parser, `io` on reports, `unsafe` where `sqrt` is reached; `@effects` only on the `extern` items |
 
 ## Output
 
@@ -121,7 +121,7 @@ events:
   tick 76: tug ran out of fuel
   tick 86: icarus crashed into sol
   tick 171: tug crashed into ember
-digest 942775553
+digest 463861434
 broken script, line 3: expected a number
 -- journal closed --
 ```

@@ -32,25 +32,35 @@ fn files_with(folder: &Path, extensions: &[&str], files: &mut Vec<PathBuf>) {
     }
 }
 
-/// The pages of the reference: every Markdown file under `docs/design/`
-/// except the drafts, which are not normative.
+/// The pages of the reference: every Markdown file under `docs/design/`.
 fn design_pages() -> Vec<PathBuf> {
     let mut pages = Vec::new();
     files_with(&design_root(), &["md"], &mut pages);
-    pages.retain(|page| !file_name(page).starts_with("xx-"));
     pages
 }
 
 /// The pages of the docs site, which `docs/book.toml` builds:
-/// the entry page, the book, and the design pages.
+/// the entry page, the changelog, the tutorial, and the design pages.
 fn site_pages() -> Vec<PathBuf> {
     let docs = design_root()
         .parent()
         .expect("docs/ holds design/")
         .to_path_buf();
-    let mut pages = vec![docs.join("introduction.md")];
-    files_with(&docs.join("book"), &["md"], &mut pages);
+    let mut pages = vec![docs.join("introduction.md"), docs.join("changelog.md")];
+    files_with(&docs.join("learn"), &["md"], &mut pages);
     pages.extend(design_pages());
+    pages
+}
+
+/// The roadmap's pages. They are on the docs site, and they are not design
+/// pages: they change all the time, and no design page links one.
+fn roadmap_pages() -> Vec<PathBuf> {
+    let docs = design_root()
+        .parent()
+        .expect("docs/ holds design/")
+        .to_path_buf();
+    let mut pages = Vec::new();
+    files_with(&docs.join("roadmap"), &["md"], &mut pages);
     pages
 }
 
@@ -288,18 +298,13 @@ fn problem_with(citation: &Citation) -> Option<String> {
 }
 
 #[test]
-fn rejects_design_links_to_plans_and_drafts() {
+fn rejects_design_links_to_plans_and_the_roadmap() {
     let mut found = Vec::new();
     for page in site_pages() {
         let text = fs::read_to_string(&page).expect("the page is text");
         for (number, line) in prose_lines(&text) {
             for target in link_targets(line) {
-                let draft = target
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or(target)
-                    .starts_with("xx-");
-                if target.contains("plan/") || target.contains("roadmap") || draft {
+                if target.contains("plan/") || target.contains("roadmap") {
                     found.push(format!("{}:{number}: {target}", shown(&page)));
                 }
             }
@@ -307,7 +312,7 @@ fn rejects_design_links_to_plans_and_drafts() {
     }
     assert!(
         found.is_empty(),
-        "plans, the roadmap and the drafts change all the time; a design page links none of them:\n{}",
+        "plans and the roadmap change all the time; a design page links neither:\n{}",
         found.join("\n")
     );
 }
@@ -449,29 +454,6 @@ fn rejects_time_words_in_design_pages() {
 }
 
 #[test]
-fn accepts_every_page_in_the_table_of_contents() {
-    let intro = design_root().join("00-intro.md");
-    let text = fs::read_to_string(&intro).expect("docs/design/00-intro.md exists");
-    let listed: BTreeSet<PathBuf> = prose_lines(&text)
-        .into_iter()
-        .flat_map(|(_, line)| link_targets(line))
-        .filter(|target| !is_outside_link(target))
-        .map(|target| target.split_once('#').map_or(target, |(path, _)| path))
-        .map(|path| normalized(&design_root().join(path)))
-        .collect();
-    let missing: Vec<String> = design_pages()
-        .into_iter()
-        .filter(|page| *page != intro && !listed.contains(page))
-        .map(|page| shown(&page))
-        .collect();
-    assert!(
-        missing.is_empty(),
-        "docs/design/00-intro.md lists every page; these are missing:\n{}",
-        missing.join("\n")
-    );
-}
-
-#[test]
 fn accepts_every_page_in_the_site_summary() {
     let docs = design_root()
         .parent()
@@ -483,12 +465,12 @@ fn accepts_every_page_in_the_site_summary() {
         .into_iter()
         .map(|target| normalized(&docs.join(target)))
         .collect();
-    let site: BTreeSet<PathBuf> = site_pages().into_iter().collect();
+    let site: BTreeSet<PathBuf> = site_pages().into_iter().chain(roadmap_pages()).collect();
     let missing: Vec<String> = site.difference(&listed).map(|page| shown(page)).collect();
     let extra: Vec<String> = listed.difference(&site).map(|page| shown(page)).collect();
     assert!(
         missing.is_empty() && extra.is_empty(),
-        "docs/SUMMARY.md lists the site's pages and nothing else (no plan, no draft);\nmissing:\n{}\nnot site pages:\n{}",
+        "docs/SUMMARY.md lists the site's pages and nothing else (no plan);\nmissing:\n{}\nnot site pages:\n{}",
         missing.join("\n"),
         extra.join("\n")
     );

@@ -5,8 +5,8 @@ use super::{is_partial_application, members, referent, Analysis, Source, Values}
 use crate::ast::{walk_expression, Block, Expression, ExpressionKind, Function, NodeId, Visitor};
 use crate::effect::{Effect, EffectSet};
 use crate::ownership::without_turbofish;
-use crate::resolver::{ModuleId, NodeKey, SymbolKey};
-use crate::typecheck::Type;
+use crate::resolver::{ModuleId, NodeKey, SymbolKey, SymbolKind};
+use crate::typecheck::{ShapeBody, Type};
 
 impl<'a> Analysis<'_, 'a> {
     pub(super) fn body_sources(&self, module: ModuleId, function: &Function) -> Vec<Source> {
@@ -87,12 +87,10 @@ impl<'a> Analysis<'_, 'a> {
             Callee::Known(key) => {
                 let arguments = self.call_arguments(module, &key, call);
                 let (dropped, parameters, projections) = self.instantiation_drops(&key, &arguments);
-                let (panics, called) = self.instantiation_calls(&key, &arguments);
+                let (passed, called) = self.instantiation_calls(&key, &arguments);
                 let mut effects = self.function_effects(&key);
                 effects.extend(dropped);
-                if panics {
-                    effects.insert(Effect::Panic);
-                }
+                effects.extend(passed);
                 let span = call.span();
                 if self.fused_calls.contains(&(module, span.start, span.end)) {
                     effects.remove(Effect::Alloc);
@@ -107,6 +105,7 @@ impl<'a> Analysis<'_, 'a> {
                     parameters,
                     projections,
                     called,
+                    passed: self.passed_closures(&arguments),
                 });
             }
             Callee::Nested | Callee::Builtin => return None,
@@ -148,6 +147,7 @@ impl<'a> Analysis<'_, 'a> {
             parameters,
             projections,
             called,
+            passed: Vec::new(),
         })
     }
 
@@ -160,6 +160,7 @@ impl<'a> Analysis<'_, 'a> {
             .get(key)
             .or_else(|| self.declared.get(key))
             .cloned()
+            .or_else(|| self.derived_effects(key, &mut Vec::new()))
             .unwrap_or_default();
         if crate::typecheck::allocates(key) {
             effects.insert(Effect::Alloc);
@@ -167,7 +168,7 @@ impl<'a> Analysis<'_, 'a> {
         if crate::typecheck::blocks(key) {
             effects.insert(Effect::Block);
         }
-        if self.foreign.contains(key) {
+        if self.foreign.contains(key) || crate::typecheck::is_unsafe_operation(key) {
             effects.insert(Effect::Unsafe);
         }
         if self.panics.contains(key) {
@@ -205,5 +206,92 @@ impl<'a> Analysis<'_, 'a> {
             }
         }
         with.found
+    }
+
+    /// A derived method's effects (01 §05.04.07): those of the methods it
+    /// calls on the parts; `show` also has `alloc`, as `Show.show` states.
+    /// `None` when `key` is not a derived method. A type met again adds
+    /// nothing: its effects are already being gathered.
+    pub(super) fn derived_effects(
+        &self,
+        key: &SymbolKey,
+        seen: &mut Vec<SymbolKey>,
+    ) -> Option<EffectSet> {
+        let (owner, method) = key.split_member()?;
+        let trait_name = match method {
+            "clone" => "Clone",
+            "eq" => "Eq",
+            "cmp" => "Ord",
+            "show" => "Show",
+            _ => return None,
+        };
+        let owner = SymbolKey {
+            module: key.module.clone(),
+            name: owner.to_owned(),
+            kind: SymbolKind::Type,
+        };
+        let types = self.context.types;
+        let derived = types
+            .derived_traits
+            .get(&owner)?
+            .iter()
+            .any(|derived| derived.name == trait_name);
+        if !derived {
+            return None;
+        }
+        let mut effects = EffectSet::default();
+        if method == "show" {
+            effects.insert(Effect::Alloc);
+        }
+        if seen.contains(&owner) {
+            return Some(effects);
+        }
+        seen.push(owner.clone());
+        let parts: Vec<&Type> = match types.declared_shapes.get(&owner).map(|shape| &shape.body) {
+            Some(ShapeBody::Record(fields)) => fields.iter().map(|field| &field.ty).collect(),
+            Some(ShapeBody::Union(variants)) => variants
+                .iter()
+                .flat_map(|(_, fields)| fields.iter().flatten())
+                .map(|field| &field.ty)
+                .collect(),
+            None => Vec::new(),
+        };
+        for part in parts {
+            effects.extend(self.part_effects(part, method, seen));
+        }
+        seen.pop();
+        Some(effects)
+    }
+
+    /// The effects of `method` on one part of a derived type: its own
+    /// method's, a derived one's, or none for a built-in impl.
+    fn part_effects(&self, ty: &Type, method: &str, seen: &mut Vec<SymbolKey>) -> EffectSet {
+        match ty {
+            Type::Reference { target, .. } => self.part_effects(target, method, seen),
+            Type::Tuple(elements) => elements
+                .iter()
+                .flat_map(|element| self.part_effects(element, method, seen))
+                .collect(),
+            Type::Named(key, arguments) => {
+                let key = SymbolKey {
+                    kind: SymbolKind::Type,
+                    ..key.clone()
+                };
+                let member = key.member(method, SymbolKind::Method);
+                let mut effects = match self.derived_effects(&member, seen) {
+                    Some(effects) => effects,
+                    None => self.function_effects(&member),
+                };
+                // A prelude box or collection calls the method on what it
+                // holds.
+                if key.module == [crate::project::PRELUDE_MODULE] {
+                    for argument in arguments {
+                        effects.extend(self.part_effects(argument, method, seen));
+                    }
+                }
+                effects
+            }
+            _ => EffectSet::default(),
+        }
     }
 }

@@ -165,7 +165,7 @@ fn accepts_send_for_a_move_closure_of_a_send_value() {
 fn rejects_send_for_a_move_closure_of_an_arena_box() {
     let diagnostics = check(
         "",
-        "@effects(alloc) let main() { let arena = Arena.new();\
+        "let main() { let arena = Arena.new();\
              let b = Box.newIn(1, arena);\
              let f = move () => { return b; }; needSend(move f); }",
     );
@@ -177,9 +177,9 @@ fn rejects_send_for_a_move_closure_of_an_arena_box() {
 fn accepts_a_send_closure_boxed_as_dyn_fn_send() {
     let diagnostics = check(
         "",
-        "@effects(alloc) let make(n: i32): Box<dyn Fn() -> i32 + Send> {\
+        "let make(n: i32): Box<dyn Fn() -> i32 + Send> {\
              return Box.new(move () => { return n + 1; }); }\
-         @effects(alloc) let main(): i32 { let f = make(1); needSend(move f); return 0; }",
+         let main(): i32 { let f = make(1); needSend(move f); return 0; }",
     );
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
@@ -188,7 +188,7 @@ fn accepts_a_send_closure_boxed_as_dyn_fn_send() {
 fn rejects_a_closure_that_is_not_send_coerced_to_dyn_fn_send() {
     let diagnostics = check(
         "type Holder = { arena: Arena; count: i32; }",
-        "@effects(alloc) let make(move holder: Holder): Box<dyn Fn() -> i32 + Sync> {\
+        "let make(move holder: Holder): Box<dyn Fn() -> i32 + Sync> {\
              return Box.new(move () => { return holder.count; }); }",
     );
     assert_eq!(codes(&diagnostics), ["T0079"], "{diagnostics:?}");
@@ -229,13 +229,16 @@ fn rejects_send_for_a_dyn_type_that_does_not_state_it() {
     assert_eq!(codes(&diagnostics), ["T0079"], "{diagnostics:?}");
 }
 
-// `unsafe impl Send for T` (03 §10.01).
+// `unsafe when Send` (03 §10.01).
 #[test]
 fn rejects_impl_send_without_unsafe() {
-    let diagnostics = check("type Pool = { arena: Arena; } impl Sync for Pool = {}", "");
+    let diagnostics = check(
+        "type Pool = { arena: Arena; } impl Pool = { when Sync; }",
+        "",
+    );
     assert_eq!(codes(&diagnostics), ["T0080"], "{diagnostics:?}");
     assert!(
-        diagnostics[0].message.contains("unsafe impl Sync for Pool"),
+        diagnostics[0].message.contains("unsafe when Sync"),
         "the message gives the repair: {diagnostics:?}"
     );
 }
@@ -243,7 +246,7 @@ fn rejects_impl_send_without_unsafe() {
 #[test]
 fn rejects_unsafe_impl_of_an_ordinary_trait() {
     let diagnostics = check(
-        "trait Named = {} type Pool = { size: i32; } unsafe impl Named for Pool = {}\
+        "trait Named = {} type Pool = { size: i32; } impl Pool = { unsafe when Named; }\
          type Other = { size: i32; } unsafe impl Other = {}",
         "",
     );
@@ -253,7 +256,7 @@ fn rejects_unsafe_impl_of_an_ordinary_trait() {
 #[test]
 fn accepts_unsafe_impl_sync_for_a_type_holding_an_arena() {
     let diagnostics = check(
-        "type Pool = { arena: Arena; } unsafe impl Sync for Pool = {}",
+        "type Pool = { arena: Arena; } impl Pool = { unsafe when Sync; }",
         "let main(move pool: Pool) { let r: View<Pool> = pool; needSync(move r); needSend(move r); needSend(move pool); }",
     );
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -263,7 +266,7 @@ fn accepts_unsafe_impl_sync_for_a_type_holding_an_arena() {
 fn accepts_the_unsafe_fact_of_a_manual_capability() {
     let project = TempProject::with_files(
         "threads",
-        "type Pool = { arena: Arena; }\nunsafe impl Sync for Pool = {}",
+        "type Pool = { arena: Arena; }\nimpl Pool = { unsafe when Sync; }",
         "let main() {}",
     );
     let loaded = load_project(project.path()).unwrap();
@@ -280,7 +283,7 @@ fn accepts_the_unsafe_fact_of_a_manual_capability() {
         .filter(|fact| fact.operation == crate::safety::SafetyOperation::UnsafeImpl)
         .collect();
     assert_eq!(facts.len(), 1, "{:?}", analysis.safety_facts);
-    let at = "type Pool = { arena: Arena; }\n".len();
+    let at = "type Pool = { arena: Arena; }\nimpl Pool = { ".len();
     assert_eq!(
         facts[0].range.start_byte as usize, at,
         "the fact starts at `unsafe`: {facts:?}"
@@ -298,7 +301,7 @@ fn rejects_rc_sent_to_another_thread() {
         ),
         ("needSend(Box.new(Rc.new(1)))", "`Rc` is not `Send`"),
     ] {
-        let diagnostics = check("", &format!("@effects(alloc) let main() {{ {call}; }}"));
+        let diagnostics = check("", &format!("let main() {{ {call}; }}"));
         assert_eq!(codes(&diagnostics), ["T0079"], "{call}: {diagnostics:?}");
         let message = &diagnostics[0].message;
         assert!(
@@ -322,7 +325,7 @@ fn rejects_a_refcell_shared_between_threads() {
             "`Rc` is not `Send`",
         ),
     ] {
-        let diagnostics = check("", &format!("@effects(alloc) let main() {{ {call}; }}"));
+        let diagnostics = check("", &format!("let main() {{ {call}; }}"));
         assert_eq!(codes(&diagnostics), ["T0079"], "{call}: {diagnostics:?}");
         let message = &diagnostics[0].message;
         assert!(message.contains(what), "{call}: {message:?}");
@@ -341,7 +344,7 @@ fn accepts_arc_of_a_send_and_sync_value_as_send() {
         "let a = Arc.new(1); needSend(Arc.downgrade(a))",
         "needSend(Arc.new(Cell.new(1)).clone())",
     ] {
-        let diagnostics = check("", &format!("@effects(alloc) let main() {{ {call}; }}"));
+        let diagnostics = check("", &format!("let main() {{ {call}; }}"));
         let found = codes(&diagnostics);
         let expected: &[&str] = if call.contains("Cell") {
             &["T0079"]
@@ -364,7 +367,7 @@ fn rejects_arc_of_a_refcell_as_send() {
             "Rc<i32>` is `Send`; `Rc` is not `Send`",
         ),
     ] {
-        let diagnostics = check("", &format!("@effects(alloc) let main() {{ {call}; }}"));
+        let diagnostics = check("", &format!("let main() {{ {call}; }}"));
         assert_eq!(codes(&diagnostics), ["T0079"], "{call}: {diagnostics:?}");
         let message = &diagnostics[0].message;
         assert!(message.contains(what), "{call}: {message:?}");
@@ -391,7 +394,7 @@ fn accepts_an_atomic_as_send_and_sync() {
 fn rejects_a_spawned_closure_that_is_not_send() {
     let diagnostics = check(
         "type Count = { v: i32; }",
-        "@effects(alloc, block) let main(): i32 {\
+        "let main(): i32 {\
            let r = Rc.new(Count { v: 1; });\
            let h = Thread.spawn(move () => { return r.v; });\
            return JoinHandle.join(move h);\
@@ -409,7 +412,7 @@ fn rejects_a_spawned_closure_that_is_not_send() {
 fn rejects_a_spawned_result_that_is_not_send() {
     let diagnostics = check(
         "",
-        "@effects(alloc, block) let main() {\
+        "let main() {\
            let h = Thread.spawn(move () => { return Rc.new(1); });\
            let back = JoinHandle.join(move h);\
          }",
@@ -421,7 +424,7 @@ fn rejects_a_spawned_result_that_is_not_send() {
 fn rejects_a_mutex_guard_sent_to_another_thread() {
     let diagnostics = check(
         "",
-        "@effects(alloc, block) let main() { let one: i64 = 1; let m = Mutex.new(one); needSend(m.lock()); }",
+        "let main() { let one: i64 = 1; let m = Mutex.new(one); needSend(m.lock()); }",
     );
     assert_eq!(codes(&diagnostics), ["T0079"], "{diagnostics:?}");
     assert!(

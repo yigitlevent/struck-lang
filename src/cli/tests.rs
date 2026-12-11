@@ -296,11 +296,29 @@ fn rejects_struck_test_with_a_failing_effectful_test() {
 }
 
 #[test]
+fn accepts_a_test_reaching_ffi_through_helpers_as_needing_a_native_run() {
+    // Nothing states `unsafe`: the test's computed set has it (03 §09.03).
+    let project = test_project(
+        "cli-test-native-computed",
+        "extern \"C\" {\n    @effects() import let add(a: i32, b: i32): i32;\n}\n\n\
+         let caller(): i32 {\n    unsafe {\n        return add(1, 2);\n    }\n    return 0;\n}\n\n\
+         let outer(): i32 {\n    return caller();\n}\n",
+        "test \"through helpers\" {\n    assert(outer() == 3);\n}\n",
+    );
+    let report = super::test::collect(&project.0, None).expect("the project checks");
+    let shown = super::test::human(&report);
+    assert!(
+        shown.contains("\"through helpers\": needs a native run"),
+        "a helper's extern call needs a native run {shown}"
+    );
+}
+
+#[test]
 fn accepts_a_test_needing_a_native_run_as_not_run() {
     let project = test_project(
         "cli-test-native",
         "extern \"C\" {\n    @effects() import let add(a: i32, b: i32): i32;\n}\n\n\
-         @effects(unsafe)\nlet caller(): i32 {\n    unsafe {\n        return add(1, 2);\n    }\n    return 0;\n}\n",
+         let caller(): i32 {\n    unsafe {\n        return add(1, 2);\n    }\n    return 0;\n}\n",
         "@effects(unsafe)\ntest \"through C\" {\n    assert(caller() == 3);\n}\n",
     );
     let report = super::test::collect(&project.0, None).expect("the project checks");

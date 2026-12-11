@@ -5,7 +5,8 @@
 
 use super::*;
 use crate::driver::{check_project, on_large_stack};
-use crate::interp::{run_with, Limits, Outcome};
+use crate::interp::inputs::RunInputs;
+use crate::interp::{run_with, run_with_inputs, Limits, Outcome};
 use crate::project::load_project;
 use crate::test_support::{TempProject, GUARD_SCHEMA, GUARD_SOURCE};
 
@@ -18,14 +19,19 @@ mod atomics;
 mod basics;
 mod closure;
 mod collections;
+mod derived;
 mod destructor;
+mod encoding;
+mod ffi_tables;
 mod generic;
 mod literals;
 mod loops;
+mod nominal;
 mod parallel;
 mod pattern;
 mod performance;
 mod pipelines;
+mod pointers;
 mod sequences;
 mod shared;
 mod show;
@@ -117,6 +123,48 @@ fn compare_printing(
     project: &TempProject,
     budget: Option<usize>,
 ) -> Option<(Did, Vec<String>, Vec<String>)> {
+    compare_given(project, budget, &RunInputs::default())
+}
+
+/// What a native run is given for the interpreter's `inputs`: the lines
+/// on standard input, the files in its folder, the arguments and the
+/// variables, and the clock and the entropy seed as `STRUCK_CLOCK`
+/// (`start,step`) and `STRUCK_ENTROPY`, which only a harness build reads
+/// (04 §11.01.06 "Run inputs").
+fn process_inputs(inputs: &RunInputs) -> ProcessInputs {
+    let mut environment: Vec<(String, String)> = inputs
+        .environment
+        .iter()
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    environment.push((
+        "STRUCK_CLOCK".to_owned(),
+        format!("{},{}", inputs.clock.start, inputs.clock.step),
+    ));
+    environment.push(("STRUCK_ENTROPY".to_owned(), inputs.entropy.to_string()));
+    ProcessInputs {
+        stdin: inputs
+            .lines
+            .iter()
+            .map(|line| format!("{line}\n"))
+            .collect(),
+        files: inputs
+            .files
+            .iter()
+            .map(|(path, text)| (path.clone(), text.clone()))
+            .collect(),
+        arguments: inputs.arguments.clone(),
+        environment,
+    }
+}
+
+/// [`compare_printing`], both runs given `inputs`.
+fn compare_given(
+    project: &TempProject,
+    budget: Option<usize>,
+    inputs: &RunInputs,
+) -> Option<(Did, Vec<String>, Vec<String>)> {
+    let inputs = inputs.clone();
     if !clang_available() {
         eprintln!("skipping native runs: clang is not on PATH");
         return None;
@@ -139,13 +187,14 @@ fn compare_printing(
                 "the ownership pass and drop elaboration disagree: {differences:#?}"
             );
         }
-        let run = run_with(
+        let run = run_with_inputs(
             &checked,
             "main",
             Limits {
                 budget,
                 ..Limits::default()
             },
+            &inputs,
         );
         let expected = match (&run.outcome, &run.report) {
             (Outcome::Returned(value), _) => Did::Returned(value.clone()),
@@ -153,8 +202,9 @@ fn compare_printing(
             (other, _) => panic!("the interpreter must run the program: {other:?}"),
         };
         for level in ["-O0", "-O2"] {
-            let native = build_and_run(&checked, "main", level, budget)
-                .unwrap_or_else(|error| panic!("{level}: {error}"));
+            let native =
+                build_and_run_given(&checked, "main", level, budget, &process_inputs(&inputs))
+                    .unwrap_or_else(|error| panic!("{level}: {error}"));
             let got = match (native.returned(), native.report()) {
                 (Some(value), _) => Did::Returned(value),
                 (_, Some(report)) => Did::Aborted(report.to_owned()),

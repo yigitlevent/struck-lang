@@ -1,0 +1,157 @@
+//! Derived `clone`, `eq`, `cmp` and `show` (01 §05.04.07), natively and
+//! interpreted.
+
+use super::prints_project;
+
+const OFFER: &str = "type Offer = { market: u32; material: u16; tonnes: f64; }\
+                     type Ledger = { owner: String; first: Offer; }";
+
+// A record compares field by field, clones its `String`, and shows its
+// text part quoted.
+#[test]
+fn accepts_a_derived_record() {
+    prints_project(
+        OFFER,
+        "let main(): i32 {\
+           let a = Offer { market: 3; material: 7; tonnes: 1.5; };\
+           let b = Offer { market: 3; material: 8; tonnes: 0.5; };\
+           let ledger = Ledger { owner: String.from(\"Ada, \\\"Jr\\\"\\n\"); first: a.clone(); };\
+           let twin = ledger.clone();\
+           let same = ledger == twin;\
+           let before = a < b;\
+           let after = a >= b;\
+           let line1 = \"{twin}\"; print(line1);\
+           let line2 = \"{same} {before} {after}\"; print(line2);\
+           return 0;\
+         }",
+        &[
+            "Ledger { owner: \"Ada, \\\"Jr\\\"\\n\", first: Offer { market: 3, material: 7, tonnes: 1.5 } }",
+            "true true false",
+        ],
+    );
+}
+
+// Variants compare in declaration order; a variant without fields shows
+// its name alone; `Option` derives too.
+#[test]
+fn accepts_a_derived_union() {
+    prints_project(
+        "type Shape = | Circle { radius: f64 } | Square { side: f64 } | Dot;",
+        "let main(): i32 {\
+           let circle: Shape = Shape.Circle { radius: 1.5 };\
+           let square: Shape = Shape.Square { side: 2.0 };\
+           let dot: Shape = Shape.Dot;\
+           let low = circle < square;\
+           let high = square < dot;\
+           let same = circle == circle.clone();\
+           let differ = circle != dot;\
+           let none: Option<i32> = .None;\
+           let some: Option<i32> = .Some(3);\
+           let first = some < none;\
+           let line3 = \"{circle} {square} {dot}\"; print(line3);\
+           let line4 = \"{low} {high} {same} {differ} {some} {none} {first}\"; print(line4);\
+           return 0;\
+         }",
+        &[
+            "Circle { radius: 1.5 } Square { side: 2.0 } Dot",
+            "true true true true Some { value: 3 } None true",
+        ],
+    );
+}
+
+// A tuple compares, clones and shows element by element; a `char` and a
+// `&str` are quoted.
+#[test]
+fn accepts_a_derived_tuple() {
+    prints_project(
+        "",
+        "let main(): i32 {\
+           let low = (1, 2.5);\
+           let high = (1, 3.0);\
+           let text = (1, 'x', \"a\\tb\");\
+           let before = low < high;\
+           let same = text == text.clone();\
+           let line5 = \"{low} {text} {before} {same}\"; print(line5);\
+           return 0;\
+         }",
+        &["(1, 2.5) (1, 'x', \"a\\tb\") true true"],
+    );
+}
+
+// A generic record derives for the arguments that have the trait, and
+// reaches a bound; a recursive union compares and shows through its box.
+#[test]
+fn accepts_derived_generic_and_recursive_types() {
+    prints_project(
+        "type Pair<T> = { left: T; right: T; }\
+         type List = | Cons { head: i32; tail: Box<List> } | Nil;",
+        "let same<T: Eq>(a: T, b: T): bool {\
+           return a == b;\
+         }\
+         let main(): i32 {\
+           let p = Pair { left: 1; right: 2; };\
+           let q = Pair { left: 1; right: 3; };\
+           let words = Pair { left: String.from(\"a\"); right: String.from(\"b\"); };\
+           let equal = same(p, q);\
+           let less = p < q;\
+           let a: List = List.Cons { head: 1; tail: Box.new(List.Nil) };\
+           let b: List = List.Cons { head: 1; tail: Box.new(List.Nil) };\
+           let lists = a == b;\
+           let line6 = \"{p} {words} {equal} {less}\"; print(line6);\
+           let line7 = \"{a} {lists}\"; print(line7);\
+           return 0;\
+         }",
+        &[
+            "Pair { left: 1, right: 2 } Pair { left: \"a\", right: \"b\" } false true",
+            "Cons { head: 1, tail: Nil } true",
+        ],
+    );
+}
+
+// A hand-written `eq` and `show` replace the derived ones, and a derived
+// method uses a part's own.
+#[test]
+fn accepts_a_written_impl_inside_a_derived_one() {
+    prints_project(
+        "type Name = { text: String; ignored: i32; }\
+         type Person = { name: Name; age: u8; }\
+         impl Name = { when Eq; when Show; }",
+        "impl Name = {\
+           when Eq {\
+             let eq(this, other) {\
+               return this.text == other.text;\
+             }\
+           }\
+           when Show {\
+             let show(this, out) {\
+               String.push(mut out, \"name\");\
+             }\
+           }\
+         }\
+         let main(): i32 {\
+           let a = Person { name: Name { text: String.from(\"Ada\"); ignored: 1; }; age: 36; };\
+           let b = Person { name: Name { text: String.from(\"Ada\"); ignored: 2; }; age: 36; };\
+           let same = a == b;\
+           let line8 = \"{a} {same}\"; print(line8);\
+           return 0;\
+         }",
+        &["Person { name: name, age: 36 } true"],
+    );
+}
+
+// A `Vec` of records clones each element.
+#[test]
+fn accepts_a_derived_clone_inside_a_vec_clone() {
+    prints_project(
+        OFFER,
+        "let main(): i32 {\
+           let mut offers: Vec<Offer> = Vec.new();\
+           Vec.push(mut offers, Offer { market: 1; material: 2; tonnes: 3.0; });\
+           let copies = offers.clone();\
+           let first = copies[0].clone();\
+           let line9 = \"{first}\"; print(line9);\
+           return 0;\
+         }",
+        &["Offer { market: 1, material: 2, tonnes: 3.0 }"],
+    );
+}

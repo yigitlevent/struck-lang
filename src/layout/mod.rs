@@ -257,8 +257,12 @@ pub fn record_table(
             let crate::ast::DeclarationKind::Type(type_decl) = &declaration.kind else {
                 continue;
             };
-            let crate::ast::TypeDefinition::Record(fields) = &type_decl.definition else {
-                continue;
+            // A nominal type is laid out as a record of its base, the one
+            // field its checked shape has (01 §05.07).
+            let fields: &[crate::ast::FieldDeclaration] = match &type_decl.definition {
+                crate::ast::TypeDefinition::Record(fields) => fields,
+                crate::ast::TypeDefinition::Nominal(_) => &[],
+                _ => continue,
             };
             let type_fields = fields;
             let key = SymbolKey {
@@ -295,7 +299,10 @@ pub fn record_table(
                         .filter(|field| field.flatten)
                         .map(|field| field.name.clone())
                         .collect(),
-                    handles: type_decl.table.is_some_and(|options| options.handles),
+                    handles: type_decl
+                        .table
+                        .as_ref()
+                        .is_some_and(|options| options.handles),
                 },
             );
         }
@@ -368,8 +375,10 @@ pub fn type_table(project: &ResolvedProject, types: &TypeCheckOutput) -> TypeTab
 }
 
 pub use crate::typecheck::primitive_type;
+pub use c_columns::{c_table, CColumn, CColumns, CTable};
 
 mod algorithms;
+mod c_columns;
 mod helpers;
 mod layouter;
 

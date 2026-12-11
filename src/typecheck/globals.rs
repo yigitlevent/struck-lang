@@ -75,7 +75,7 @@ impl TypeChecker<'_> {
             }
             let names = |visit: &dyn Fn(&mut Names)| {
                 let mut names = Names {
-                    references: self.references,
+                    references: self.references.written,
                     module: module.id,
                     found: BTreeSet::new(),
                 };

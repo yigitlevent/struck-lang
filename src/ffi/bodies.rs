@@ -97,6 +97,27 @@ impl UnsafeBoundaries<'_> {
         }
     }
 
+    /// Whether `callee` names a prelude operation that is `unsafe`
+    /// (`Pointer.read`, 02 §06.06), with or without type arguments.
+    fn unsafe_operation(&self, callee: &Expression) -> bool {
+        let callee = match &callee.kind {
+            ExpressionKind::Turbofish { value, .. } => value,
+            _ => callee,
+        };
+        let ExpressionKind::Field { value, name } = &callee.kind else {
+            return false;
+        };
+        // The prelude's own bodies of these operations call the
+        // operation the compiler implements (04 §11.02.16).
+        if self.module.module_path == [crate::project::PRELUDE_MODULE] {
+            return false;
+        }
+        self.global(value).is_some_and(|key| {
+            key.module == [crate::project::PRELUDE_MODULE]
+                && crate::project::known(&key.name, name).is_some_and(|known| known.is_unsafe)
+        })
+    }
+
     fn unsafe_required(&mut self, message: &str, span: crate::source::Span) {
         self.error("U0001", message, self.module.source.range(span));
     }
@@ -139,6 +160,12 @@ impl<'ast> Visitor<'ast> for UnsafeBoundaries<'_> {
                             expression.span,
                         );
                     }
+                }
+                ExpressionKind::Call { callee, .. } if self.unsafe_operation(callee) => {
+                    self.unsafe_required(
+                        "a raw pointer's `read`, `write`, `offset` and `cast` require an `unsafe` block",
+                        callee.span,
+                    );
                 }
                 ExpressionKind::Call { callee, .. }
                     if matches!(callee.kind, ExpressionKind::Name(_))

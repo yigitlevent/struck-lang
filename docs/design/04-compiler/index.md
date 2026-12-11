@@ -18,3 +18,4 @@ This folder describes how the compiler is built: its stages, the typed IR and th
 - [§12.03 WASI](./12.03-wasi.md): what a WASI build provides.
 - [§12.04 Cross-compilation interface](./12.04-cross-compilation-interface.md): `--target`, and which targets carry the C-layout guarantee.
 - [§12.05 C compatibility and FFI](./12.05-c-compatibility-and-ffi.md): bridging types, `@repr(C)`, `extern` blocks, the unsafe boundary and linking.
+- [§12.06 Tables across the C ABI](./12.06-tables-across-the-c-abi.md): a table's columns record, row views and handles in C.

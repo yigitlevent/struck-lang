@@ -253,6 +253,32 @@ fn accepts_goldens_that_cover_every_slice_4_3_construct() {
     }
 }
 
+/// A chain that ends in `tryFold` still fuses (03 §09.04.02): `pick`
+/// calls no `Vec` operation, and its `Err` leaves the one loop.
+#[test]
+fn accepts_a_fused_chain_that_stops_at_an_err() {
+    let program = lower_source(
+        "let pick(v: Slice<i32>): Result<i32, i32> {\
+           return v |> Slice.map((x: i32) => { return x * 2; }) |> Vec.filter((x: i32) => { return x > 2; }) |> Vec.tryFold(0, (move a: i32, move x: i32) => { if (x > 4) { return .Err(x); } return .Ok(a + x); });\
+         }\
+         let main(): i32 {\
+           let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1); Vec.push(mut v, 3);\
+           return match (pick(v)) { Ok { value: x } => { x } Err { error: x } => { x } };\
+         }",
+        "main",
+    )
+    .unwrap();
+    let text = crate::ir::print_module(&program.module);
+    let start = text.find("fn @_S.main.pick(").expect("`pick` is lowered");
+    let body = &text[start..start + text[start..].find("\n}\n").unwrap()];
+    for call in ["Vec.", "Slice.", "resize", "struck_alloc"] {
+        assert!(
+            !body.contains(call),
+            "the chain that stops calls `{call}`: {body}"
+        );
+    }
+}
+
 /// A fused chain lowers to one loop with no intermediate allocation: its
 /// function calls no `Vec` operation and resizes no buffer.
 #[test]
@@ -261,7 +287,7 @@ fn accepts_a_fused_chain_that_allocates_nothing() {
         "let pick(v: Slice<i32>): Option<i32> {\
            return v |> Slice.map((x: i32) => { return x * 2; }) |> Vec.filter((x: i32) => { return x > 2; }) |> Vec.find((x: i32) => { return x > 4; });\
          }\
-         @effects(alloc) let main(): i32 {\
+         let main(): i32 {\
            let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1); Vec.push(mut v, 3);\
            return match (pick(v)) { Some { value: x } => { x } None => { 0 } };\
          }",
@@ -434,12 +460,25 @@ const PLACEHOLDER_SAMPLES: &[(&str, &str, &str)] = &[
     ("Sequence", "zip", "let m = Vec.drain(mut v) |> Sequence.zip(Vec.drain(mut w)) |> Sequence.count();"),
     ("Sequence", "enumerate", "let m = Vec.drain(mut v) |> Sequence.enumerate() |> Sequence.count();"),
     ("Sequence", "fold", "let m = Vec.drain(mut v) |> Sequence.fold(0i64, (a: i64, x: i64) => { return a + x; });"),
+    ("Slice", "tryForEach", "let m: Result<unit, i64> = Slice.tryForEach(v, (x: i64) => { if (x > 2) { return .Err(x); } return .Ok(print(\"x\")); });"),
+    ("Sequence", "tryFold", "let m: Result<i64, i64> = Vec.drain(mut v) |> Sequence.tryFold(0i64, (a: i64, x: i64) => { if (x > 2) { return .Err(x); } return .Ok(a + x); });"),
+    ("Sequence", "tryForEach", "let m: Result<unit, i64> = Vec.drain(mut v) |> Sequence.tryForEach((x: i64) => { if (x > 2) { return .Err(x); } return .Ok(print(\"x\")); });"),
+    ("Sequence", "forEach", "let m = Vec.drain(mut v) |> Sequence.forEach((x: i64) => { print(\"x\"); });"),
     ("Sequence", "find", "let m = Vec.drain(mut v) |> Sequence.find((x: i64) => { return x > 1; });"),
     ("Sequence", "any", "let m = Vec.drain(mut v) |> Sequence.any((x: i64) => { return x > 1; });"),
     ("Sequence", "all", "let m = Vec.drain(mut v) |> Sequence.all((x: i64) => { return x > 1; });"),
     ("Sequence", "count", "let m = Vec.drain(mut v) |> Sequence.count();"),
     ("Sequence", "collect", "let m: Vec<i64> = Vec.drain(mut v) |> Sequence.collect();"),
     ("Sequence", "sum", "let m = Vec.drain(mut v) |> Sequence.sum();"),
+    ("Pointer", "of", "let m = Pointer.of(w[0]);"),
+    ("Pointer", "read", "let p = Pointer.of(w[0]); let mut m = 0i64; unsafe { m = Pointer.read(p); }"),
+    ("Pointer", "offset", "let p = Pointer.of(v[0]); let mut m = 0i64; unsafe { m = Pointer.read(Pointer.offset(p, 1)); }"),
+    ("Pointer", "cast", "let p = Pointer.of(w[0]); let mut m = 0u8; unsafe { m = Pointer.read(Pointer.cast::<u8>(p)); }"),
+    ("PointerMut", "of", "let m = PointerMut.of(mut w[0]);"),
+    ("PointerMut", "read", "let p = PointerMut.of(mut w[0]); let mut m = 0i64; unsafe { m = PointerMut.read(p); }"),
+    ("PointerMut", "write", "let p = PointerMut.of(mut w[0]); unsafe { PointerMut.write(p, 5); }"),
+    ("PointerMut", "offset", "let p = PointerMut.of(mut v[0]); unsafe { PointerMut.write(PointerMut.offset(p, 1), 5); }"),
+    ("PointerMut", "cast", "let p = PointerMut.of(mut w[0]); unsafe { PointerMut.write(PointerMut.cast::<u8>(p), 5); }"),
 ];
 
 /// The types whose placeholder bodies only the prelude's own bodies call:
@@ -501,10 +540,10 @@ fn accepts_every_placeholder_sample_lowered() {
         .filter_map(|(ty, name, sample)| {
             let project = TempProject::with_files(
                 "placeholder",
-                "type Item = { n: i64; } impl Clone for Item = { let clone(this): Self; }",
+                "type Item = { n: i64; } impl Item = { when Clone; }",
                 &format!(
-                    "impl Clone for Item = {{ let clone(this) {{ return Item {{ n: this.n; }}; }} }}\
-                     @effects(alloc) let main(): i64 {{\
+                    "impl Item = {{ when Clone {{ let clone(this) {{ return Item {{ n: this.n; }}; }} }} }}\
+                     let main(): i64 {{\
                        let mut v: Vec<i64> = Vec.new(); Vec.push(mut v, 1); Vec.push(mut v, 2);\
                        let mut w: Vec<i64> = Vec.new(); Vec.push(mut w, 3);\
                        let mut b: Vec<u8> = Vec.new(); Vec.push(mut b, 65);\
@@ -652,7 +691,7 @@ fn accepts_the_header_of_a_table_of_a_union() {
         &TempProject::with_files(
             "lower",
             "table Shape | Circle { radius: i32; } | Rect { width: i32; height: i32; } | Dot;",
-            "@effects(alloc) let main(): usize { let t: Table<Shape> = Table.new(); return Table.len(t); }",
+            "let main(): usize { let t: Table<Shape> = Table.new(); return Table.len(t); }",
         ),
         "main",
     )

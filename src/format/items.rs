@@ -11,6 +11,8 @@ use crate::source::Span;
 enum Member<'t> {
     Function(&'t Function),
     Other(Span),
+    /// A `when Trait` section of a type's `impl` block (01 §05.04).
+    Section(&'t ImplDeclaration),
 }
 
 impl Member<'_> {
@@ -18,24 +20,39 @@ impl Member<'_> {
         match self {
             Member::Function(function) => function.span,
             Member::Other(span) => *span,
+            Member::Section(section) => section.span,
         }
     }
 }
 
 impl Builder<'_> {
     pub(super) fn module(&mut self, module: &Module) -> Vec<Doc> {
-        let spans: Vec<Span> = module
-            .declarations
+        // The parser gives each `when` section its own declaration right
+        // after its block's: the block prints them as members.
+        let mut written: Vec<(&Declaration, &[Declaration])> = Vec::new();
+        let mut index = 0;
+        while index < module.declarations.len() {
+            let next = module.declarations[index + 1..]
+                .iter()
+                .position(|declaration| !is_section(declaration))
+                .map_or(module.declarations.len(), |count| index + 1 + count);
+            written.push((
+                &module.declarations[index],
+                &module.declarations[index + 1..next],
+            ));
+            index = next;
+        }
+        let spans: Vec<Span> = written
             .iter()
-            .map(|declaration| declaration.span)
+            .map(|(declaration, _)| declaration.span)
             .collect();
         let ends = self.ends(&spans, self.tokens.len());
         let head = self.head();
         let mut imports = Vec::new();
         let mut rest = Vec::new();
-        for (declaration, end) in module.declarations.iter().zip(ends) {
+        for ((declaration, sections), end) in written.into_iter().zip(ends) {
             let mut piece = self.piece(end, |builder, out| {
-                builder.declaration(declaration, end, out)
+                builder.declaration(declaration, sections, end, out)
             });
             if let DeclarationKind::Import(import) = &declaration.kind {
                 piece.import = Some(import.module.clone());
@@ -61,7 +78,13 @@ impl Builder<'_> {
         out
     }
 
-    fn declaration(&mut self, declaration: &Declaration, end: usize, out: &mut Vec<Doc>) {
+    fn declaration(
+        &mut self,
+        declaration: &Declaration,
+        sections: &[Declaration],
+        end: usize,
+        out: &mut Vec<Doc>,
+    ) {
         self.attributes(end, out);
         match &declaration.kind {
             DeclarationKind::Function(function) => self.function(function, Some(end), out),
@@ -78,6 +101,10 @@ impl Builder<'_> {
                             .iter()
                             .map(|binding| Member::Other(binding.span)),
                     )
+                    .chain(sections.iter().filter_map(|section| match &section.kind {
+                        DeclarationKind::Impl(section) => Some(Member::Section(section)),
+                        _ => None,
+                    }))
                     .collect();
                 members.sort_by_key(|member| member.span().start);
                 self.members(&members, Blanks::Members, out);
@@ -257,6 +284,8 @@ impl Builder<'_> {
                 });
                 out.push(list);
             }
+            // `nominal T` stays on the declaration's line.
+            TypeDefinition::Nominal(_) => {}
         }
     }
 
@@ -331,8 +360,33 @@ impl Builder<'_> {
             match &members[index] {
                 Member::Function(function) => builder.function(function, Some(end), docs),
                 Member::Other(_) => builder.to(end, docs),
+                Member::Section(section) => builder.section(section, end, docs),
             }
         });
+    }
+
+    /// A `when Trait` section: `when Eq;` on one line, or its members
+    /// laid out as an `impl` body's (01 §05.04).
+    fn section(&mut self, section: &ImplDeclaration, end: usize, out: &mut Vec<Doc>) {
+        let braced = self.find(Symbol::LeftBrace, end).is_some();
+        if !braced {
+            self.to(end, out);
+            return;
+        }
+        let mut members: Vec<Member> = section
+            .methods
+            .iter()
+            .map(Member::Function)
+            .chain(
+                section
+                    .associated_types
+                    .iter()
+                    .map(|binding| Member::Other(binding.span)),
+            )
+            .collect();
+        members.sort_by_key(|member| member.span().start);
+        self.members(&members, Blanks::Members, out);
+        self.to(end, out);
     }
 
     /// An import on one line, its names sorted.
@@ -382,4 +436,8 @@ impl Builder<'_> {
         }
         text
     }
+}
+
+fn is_section(declaration: &Declaration) -> bool {
+    matches!(&declaration.kind, DeclarationKind::Impl(declaration) if declaration.section)
 }

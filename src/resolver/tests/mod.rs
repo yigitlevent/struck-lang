@@ -509,7 +509,7 @@ fn rejects_an_inherited_method_that_clashes_with_an_inherent_one() {
     let text = "trait Shape2d = { let area(this): f32; let describe(this): f32 { return this.area(); } }\n\
         type Circle = { r: f32; }\n\
         impl Circle = { let describe(this): f32; }\n\
-        impl Shape2d for Circle = { let area(this): f32; }";
+        impl Circle = { when Shape2d; }";
     let diagnostics = project_diagnostics(&[("types/main.srd", text)]);
     assert!(codes_of(&diagnostics).contains(&"R0009"), "{diagnostics:?}");
 }
@@ -735,6 +735,13 @@ fn rejects_a_user_type_named_like_a_prelude_type() {
         .find(|d| d.code == "R0017")
         .unwrap_or_else(|| panic!("{:?}", resolved.diagnostics));
     assert_eq!(diagnostic.primary.path, "types/main.srd");
+    // R0017 is the one error: no R0001 in the prelude beside it.
+    assert_eq!(
+        resolver_codes(&resolved),
+        ["R0017"],
+        "{:?}",
+        resolved.diagnostics
+    );
 }
 
 // `RawBuffer` is the standard library's own; a project
@@ -1018,18 +1025,18 @@ const TRAITS: &str = "type Circle = { radius: f32; }\
      type Counter = { count: i32; }\
      trait Shape2d = { let area(this): f32; }\
      trait Stream = { type Item; let next(mut this): Option<Self.Item>; }\
-     trait From<T> = { let from(value: T): Self; }";
+     trait Convert<T> = { let from(value: T): Self; }";
 
 #[test]
 fn accepts_traits_self_and_associated_types() {
     let resolved = resolve_with(
         &format!(
             "{TRAITS}\
-             impl Shape2d for Circle = {{ let area(this): f32; }}\
-             impl Stream for Counter = {{ type Item = i32; let next(mut this): Option<Self.Item>; }}"
+             impl Circle = {{ when Shape2d {{ }} }}\
+             impl Counter = {{ when Stream {{ type Item = i32; }} }}"
         ),
-        "impl Shape2d for Circle = { let area(this) { return this.radius; } }\
-         impl Stream for Counter = { let next(this) { let item: Self.Item = this.count; return Option.Some { value: item }; } }",
+        "impl Circle = { when Shape2d { let area(this) { return this.radius; } } }\
+         impl Counter = { when Stream { let next(this) { let item: Self.Item = this.count; return Option.Some { value: item }; } } }",
     );
     assert!(
         resolved.diagnostics.is_empty(),
@@ -1068,20 +1075,24 @@ fn accepts_traits_self_and_associated_types() {
         resolved.references
     );
     // In an impl, `Self.Item` is the impl's own binding: two of them, in the
-    // schema's signature and in the body.
-    assert_eq!(
-        resolved.associated_types.len(),
-        2,
-        "{:?}",
-        resolved.associated_types
-    );
+    // schema's signature and in the body. The prelude's are left out.
+    let own = resolved
+        .associated_types
+        .keys()
+        .filter(|key| {
+            !resolved.modules[key.module.0 as usize]
+                .source_path
+                .starts_with("<core>")
+        })
+        .count();
+    assert_eq!(own, 2, "{:?}", resolved.associated_types);
 }
 
 #[test]
 fn rejects_an_impl_for_a_name_that_is_not_a_trait() {
     let resolved = resolve_with(
         "type Circle = { radius: f32; } type Square = { side: f32; }\
-         impl Square for Circle = {}",
+         impl Circle = { when Square; }",
         "",
     );
     assert_eq!(
@@ -1114,14 +1125,14 @@ fn rejects_a_trait_method_named_like_another_method_of_the_type() {
         &format!(
             "{TRAITS} trait Measured = {{ let area(this): f32; }}\
              impl Circle = {{ let area(this): f32; }}\
-             impl Shape2d for Circle = {{ let area(this): f32; }}\
-             impl Measured for Counter = {{ let area(this): f32; }}\
-             impl Shape2d for Counter = {{ let area(this): f32; }}"
+             impl Circle = {{ when Shape2d {{ }} }}\
+             impl Counter = {{ when Measured {{ }} }}\
+             impl Counter = {{ when Shape2d {{ }} }}"
         ),
         "impl Circle = { let area(this) { return 1.0; } }\
-         impl Shape2d for Circle = { let area(this) { return 2.0; } }\
-         impl Measured for Counter = { let area(this) { return 3.0; } }\
-         impl Shape2d for Counter = { let area(this) { return 4.0; } }",
+         impl Circle = { when Shape2d { let area(this) { return 2.0; } } }\
+         impl Counter = { when Measured { let area(this) { return 3.0; } } }\
+         impl Counter = { when Shape2d { let area(this) { return 4.0; } } }",
     );
     assert_eq!(
         resolver_codes(&resolved),
@@ -1139,23 +1150,31 @@ fn accepts_two_impls_of_a_generic_trait_for_one_type() {
         &format!(
             "{TRAITS}\
              trait Into<T> = {{ type Unit; let into(this): T; }}\
-             impl From<i32> for Circle = {{ let from(value: i32): Self; }}\
-             impl From<f32> for Circle = {{ let from(value: f32): Self; }}\
-             impl Into<i32> for Circle = {{ type Unit = i32; let into(this): Self.Unit; }}\
-             impl Into<f32> for Circle = {{ type Unit = f32; let into(this): Self.Unit; }}"
+             impl Circle = {{ when Convert<i32> {{ }} }}\
+             impl Circle = {{ when Convert<f32> {{ }} }}\
+             impl Circle = {{ when Into<i32> {{ type Unit = i32; }} }}\
+             impl Circle = {{ when Into<f32> {{ type Unit = f32; }} }}"
         ),
-        "impl From<i32> for Circle = { let from(value) { return { radius: 1.0 }; } }\
-         impl From<f32> for Circle = { let from(value) { return { radius: value }; } }\
-         impl Into<i32> for Circle = { let into(this) { let unit: Self.Unit = 1; return unit; } }\
-         impl Into<f32> for Circle = { let into(this) { let unit: Self.Unit = 1.0; return unit; } }",
+        "impl Circle = { when Convert<i32> { let from(value) { return { radius: 1.0 }; } } }\
+         impl Circle = { when Convert<f32> { let from(value) { return { radius: value }; } } }\
+         impl Circle = { when Into<i32> { let into(this) { let unit: Self.Unit = 1; return unit; } } }\
+         impl Circle = { when Into<f32> { let into(this) { let unit: Self.Unit = 1.0; return unit; } } }",
     );
     assert!(
         resolved.diagnostics.is_empty(),
         "{:?}",
         resolved.diagnostics
     );
-    // Each impl's `Self.Unit` is its own binding.
-    let bindings: BTreeSet<_> = resolved.associated_types.values().collect();
+    // Each impl's `Self.Unit` is its own binding. The prelude's are left out.
+    let bindings: BTreeSet<_> = resolved
+        .associated_types
+        .values()
+        .filter(|binding| {
+            !resolved.modules[binding.module.0 as usize]
+                .source_path
+                .starts_with("<core>")
+        })
+        .collect();
     assert_eq!(bindings.len(), 2, "{:?}", resolved.associated_types);
 }
 
@@ -1166,7 +1185,7 @@ fn accepts_trait_bounds_and_calls_through_a_type_parameter() {
     let resolved = resolve_with(
         TRAITS,
         "let first<S: Stream<Item = E>, E>(mut s: S): Option<E> { return s.next(); }\
-         let convert<T>(value: f32): T where T: From<f32> { return T.from(value); }",
+         let convert<T>(value: f32): T where T: Convert<f32> { return T.from(value); }",
     );
     assert!(
         resolved.diagnostics.is_empty(),
@@ -1185,7 +1204,7 @@ fn accepts_trait_bounds_and_calls_through_a_type_parameter() {
             _ => None,
         })
         .collect();
-    assert_eq!(traits, ["Stream", "From"], "{:?}", resolved.references);
+    assert_eq!(traits, ["Stream", "Convert"], "{:?}", resolved.references);
     let mut bounds: Vec<String> = resolved
         .type_parameters
         .iter()
@@ -1193,7 +1212,7 @@ fn accepts_trait_bounds_and_calls_through_a_type_parameter() {
         .flat_map(|(_, info)| info.bounds.clone())
         .collect();
     bounds.sort();
-    assert_eq!(bounds, ["From<f32>", "Stream<Item = E>"]);
+    assert_eq!(bounds, ["Convert<f32>", "Stream<Item = E>"]);
     assert_eq!(
         resolved
             .trait_bounds
@@ -1218,13 +1237,13 @@ fn accepts_trait_bounds_and_calls_through_a_type_parameter() {
 fn accepts_a_trait_method_body_matched_only_with_its_own_impl() {
     let resolved = resolve_with(
         &format!("{TRAITS} impl Circle = {{ let area(this): f32; }}"),
-        "impl Shape2d for Circle = { let area(this) { return 1.0; } }",
+        "impl Circle = { when Shape2d { let area(this) { return 1.0; } } }",
     );
     let mut codes = resolver_codes(&resolved);
     codes.sort();
     assert_eq!(
         codes,
-        ["R0009", "R0013", "R0014"],
+        ["R0009", "R0013", "R0027"],
         "{:?}",
         resolved.diagnostics
     );
@@ -1263,13 +1282,13 @@ fn rejects_a_blanket_impl_of_a_toolchain_trait() {
     project.write(
         "types/main.srd",
         "trait Loud = { let loud(this): i32; }\
-         impl<T> Echo for T = { let echo(this): i32; }\
-         impl<T> Loud for T = { let loud(this): i32; }",
+         impl<T> T = { when Echo; }\
+         impl<T> T = { when Loud; }",
     );
     project.write(
         "src/main.sr",
-        "impl<T> Echo for T = { let echo(this) { return 0; } }\
-         impl<T> Loud for T = { let loud(this) { return 1; } }",
+        "impl<T> T = { when Echo { let echo(this) { return 0; } } }\
+         impl<T> T = { when Loud { let loud(this) { return 1; } } }",
     );
     let resolved = resolve_project(&load_project(&project.0).unwrap());
     assert_eq!(
@@ -1281,7 +1300,7 @@ fn rejects_a_blanket_impl_of_a_toolchain_trait() {
     assert!(
         resolved.diagnostics[0]
             .message
-            .contains("`impl<T> Echo for T`"),
+            .contains("`when Echo` in a block on `T`"),
         "{:?}",
         resolved.diagnostics
     );
@@ -1301,20 +1320,20 @@ fn rejects_an_impl_of_a_toolchain_trait_for_a_toolchain_type() {
         "types/main.srd",
         "type Meters = { value: f32; }\
          trait Double = { let double(this): Self; }\
-         impl Echo for Meters = { let echo(this): i32; }\
-         impl Double for i32 = { let double(this): i32; }\
-         impl Double for Probe = { let double(this): Probe; }\
-         impl Echo for i32 = { let echo(this): i32; }\
-         impl Echo for Probe = { let echo(this): i32; }\
+         impl Meters = { when Echo; }\
+         impl i32 = { when Double { let double(this): i32; } }\
+         impl Probe = { when Double { let double(this): Probe; } }\
+         impl i32 = { when Echo; }\
+         impl Probe = { when Echo; }\
          impl i32 = { let triple(this): i32; }",
     );
     project.write(
         "src/main.sr",
-        "impl Echo for Meters = { let echo(this) { return 1; } }\
-         impl Double for i32 = { let double(this) { return this + this; } }\
-         impl Double for Probe = { let double(this) { return { value: this.value }; } }\
-         impl Echo for i32 = { let echo(this) { return this; } }\
-         impl Echo for Probe = { let echo(this) { return 0; } }\
+        "impl Meters = { when Echo { let echo(this) { return 1; } } }\
+         impl i32 = { when Double { let double(this) { return this + this; } } }\
+         impl Probe = { when Double { let double(this) { return { value: this.value }; } } }\
+         impl i32 = { when Echo { let echo(this) { return this; } } }\
+         impl Probe = { when Echo { let echo(this) { return 0; } } }\
          impl i32 = { let triple(this) { return this; } }",
     );
     let resolved = resolve_project(&load_project(&project.0).unwrap());
@@ -1325,10 +1344,12 @@ fn rejects_an_impl_of_a_toolchain_trait_for_a_toolchain_type() {
         resolved.diagnostics
     );
     assert!(
-        resolved.diagnostics[0].message.contains("`Echo` for `i32`")
+        resolved.diagnostics[0]
+            .message
+            .contains("`when Echo` in `i32`'s block")
             && resolved.diagnostics[1]
                 .message
-                .contains("`Echo` for `Probe`")
+                .contains("`when Echo` in `Probe`'s block")
             && resolved.diagnostics[2].message.contains("`impl i32`"),
         "{:?}",
         resolved.diagnostics
@@ -1341,7 +1362,7 @@ fn rejects_an_impl_of_a_toolchain_trait_for_a_toolchain_type() {
 fn rejects_implementing_the_sealed_allocator() {
     let project = TempProject::with_files(
         "resolver",
-        "type Pool = { size: i32; } impl Allocator for Pool = {}",
+        "type Pool = { size: i32; } impl Pool = { when Allocator; }",
         "let main() { }",
     );
     let resolved = resolve_project(&load_project(project.path()).unwrap());
@@ -1364,7 +1385,7 @@ fn rejects_implementing_the_sealed_allocator() {
 fn rejects_implementing_the_sealed_number_trait() {
     let project = TempProject::with_files(
         "resolver",
-        "type Money = { cents: i64; } impl Number for Money = {}",
+        "type Money = { cents: i64; } impl Money = { when Number; }",
         "let main() { }",
     );
     let resolved = resolve_project(&load_project(project.path()).unwrap());
@@ -1480,6 +1501,7 @@ fn accepts_a_member_key_built_from_its_owner_and_split_again() {
     assert_eq!(SymbolKey::member_name("Vec", "push"), "Vec.push");
 }
 mod testing;
+mod when_sections;
 
 // `Show` is a prelude trait (02 §07.06): a project type or trait can't take
 // its name.
@@ -1505,11 +1527,11 @@ fn rejects_a_project_method_named_like_a_prelude_method() {
     let project = TempProject::new("resolver");
     project.write(
         "types/main.srd",
-        "trait Echo = { let show(this): i32; } impl Echo for i32 = { let show(this): i32; }",
+        "trait Echo = { let show(this): i32; } impl i32 = { when Echo; }",
     );
     project.write(
         "src/main.sr",
-        "impl Echo for i32 = { let show(this) { return this; } } let main() { }",
+        "impl i32 = { when Echo { let show(this) { return this; } } } let main() { }",
     );
     let resolved = resolve_project(&load_project(&project.0).unwrap());
     let found = resolved.diagnostics.iter().find(|d| d.code == "R0009");
@@ -1559,4 +1581,90 @@ fn accepts_nested_recursion_with_rec() {
          }",
     )]);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+// 06 §15.08 "Pipeline-directed names": a stage's name found nowhere in
+// scope is left open for the type checker, with no resolver diagnostic.
+#[test]
+fn accepts_an_open_pipeline_stage_without_a_resolver_diagnostic() {
+    let project = TempProject::with_source(
+        "resolver",
+        "let main(): i32 {\n  let v: Vec<i32> = Vec.new();\n  let a = v |> sum();\n  let b = v |> len;\n  return a;\n}\n",
+    );
+    let resolved = resolve_project(&load_project(&project.0).unwrap());
+    assert!(
+        resolved.diagnostics.is_empty(),
+        "an open stage is the checker's: {:?}",
+        resolved.diagnostics
+    );
+    assert_eq!(
+        resolved.open_stages.len(),
+        2,
+        "both stages stay open: {:?}",
+        resolved.open_stages
+    );
+}
+
+#[test]
+fn accepts_a_local_name_as_a_stage_in_the_resolver() {
+    let project = TempProject::with_source(
+        "resolver",
+        "let sum(v: Vec<i32>): i32 { return 0; }\nlet main(): i32 {\n  let v: Vec<i32> = Vec.new();\n  return v |> sum;\n}\n",
+    );
+    let resolved = resolve_project(&load_project(&project.0).unwrap());
+    assert!(
+        resolved.diagnostics.is_empty(),
+        "{:?}",
+        resolved.diagnostics
+    );
+    assert!(
+        resolved.open_stages.is_empty(),
+        "a name in scope is resolved where it is: {:?}",
+        resolved.open_stages
+    );
+    assert!(
+        resolved
+            .references
+            .iter()
+            .any(|reference| reference.name == "sum"
+                && matches!(&reference.target, ReferenceTarget::Global(key) if key.name == "sum")),
+        "the stage names the local function"
+    );
+}
+
+#[test]
+fn rejects_an_unknown_name_outside_a_stage_in_the_resolver() {
+    let project = TempProject::with_source(
+        "resolver",
+        "let main(): i32 {\n  let v: Vec<i32> = Vec.new();\n  return sum(v);\n}\n",
+    );
+    let resolved = resolve_project(&load_project(&project.0).unwrap());
+    assert!(
+        codes_of(&resolved.diagnostics).contains(&"R0005"),
+        "the short form is only a stage's: {:?}",
+        resolved.diagnostics
+    );
+    assert!(resolved.open_stages.is_empty());
+}
+
+// `Float` is sealed (01 §05.04.02): only `f32` and `f64` satisfy it.
+#[test]
+fn rejects_implementing_the_sealed_float_trait() {
+    let project = TempProject::with_files(
+        "resolver",
+        "type Meters = { value: f64; } impl Meters = { when Float; }",
+        "let main() { }",
+    );
+    let resolved = resolve_project(&load_project(project.path()).unwrap());
+    assert_eq!(
+        resolver_codes(&resolved),
+        ["R0022"],
+        "{:?}",
+        resolved.diagnostics
+    );
+    let message = &resolved.diagnostics[0].message;
+    assert!(
+        message.contains("`f32`") && message.contains("`f64`"),
+        "the message names who satisfies it: {message:?}"
+    );
 }

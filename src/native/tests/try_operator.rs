@@ -97,9 +97,9 @@ fn accepts_try_on_options_and_results_natively() {
     logs(
         "",
         "let half(n: i32): Option<i32> { if (n % 2 == 0) { return Option.Some { value: n / 2; }; } return Option.None; }
-        let quarter(n: i32): Option<i32> { let g = Guard { id: n; }; let h = try half(n); return half(h); }
+        let quarter(n: i32): Option<i32> { let g = Guard { id: n; }; let h = half(n) |> try; return half(h); }
         let check(n: i32): Result<i32, Guard> { if (n > 5) { return Result.Err { error: Guard { id: n; }; }; } return Result.Ok { value: n; }; }
-        let both(a: i32, b: i32): Result<i32, Guard> { let x = try check(a); let y = try check(b); return Result.Ok { value: x + y; }; }
+        let both(a: i32, b: i32): Result<i32, Guard> { let x = check(a) |> try; let y = check(b) |> try; return Result.Ok { value: x + y; }; }
         let main(): i32 {
             let mut total = 0;
             match (quarter(8)) { Option.Some { value } => { total += value; } Option.None => { total += 100; } };
@@ -297,7 +297,7 @@ fn accepts_try_collection_operations_past_the_budget_natively() {
     returns_within(
         2,
         "type Item = { value: i32; }",
-        "@effects(alloc) let main(): i32 {\
+        "let main(): i32 {\
            let mut v: Vec<Item> = Vec.new();\
            let a: i32 = match (Vec.tryPush(mut v, Item { value: 1; })) { Ok ok => { 1 } Err err => { 0 } };\
            let mut other: Vec<Item> = Vec.new();\
@@ -343,7 +343,7 @@ fn accepts_try_from_in_and_out_of_range_natively() {
 #[test]
 fn accepts_print_as_a_value_natively() {
     returns(
-        "@effects(io) let main(): i32 { let say = print; say(\"one\"); let again = say; again(\"two\"); return 3; }",
+        "let main(): i32 { let say = print; say(\"one\"); let again = say; again(\"two\"); return 3; }",
         "3",
     );
 }
@@ -378,7 +378,7 @@ fn accepts_programs_calling_c_and_called_from_c_natively() {
         }
         let seed: i32 = 7;
         let twice(n: i32): i32 { return n * 2; }
-        @effects(unsafe) let main(): i64 {
+        let main(): i64 {
             let mut p = Point { x: 3; y: 4; };
             unsafe {
                 let a = cApply(5);

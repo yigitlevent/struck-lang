@@ -27,7 +27,6 @@ let advance(mut values: Slice<f64>, rates: Slice<f64>, dt: f64) {
 // once and updates both of its bodies: `splitAtMut` gives body `i` and the
 // bodies after it as two disjoint halves, which is what lets one loop write
 // both.
-@effects(unsafe)
 let gravity(bodies: Table<Body>, mut ax: Slice<f64>, mut ay: Slice<f64>) {
   let size = Table.len(bodies);
 
@@ -61,9 +60,7 @@ let steer(brain: dyn Autopilot, offset: Vec2, relative: Vec2): Vec2 {
 
 // Where a body is and how it moves, or `None` for a stale handle.
 let stateOf(bodies: Table<Body>, handle: Handle<Body>): Option<(Vec2, Vec2)> {
-  return
-    Table.get(bodies, handle)
-    |> Option.map($, (row: Row<Body>) => { return (row.position, row.velocity); });
+  return Table.get(bodies, handle) |> map((row: Row<Body>) => (row.position, row.velocity));
 }
 
 // The name `handle` was registered under, or `fallback`. The result
@@ -80,30 +77,28 @@ export let nameOf(registry: Slice<Named>, handle: Handle<Body>, fallback: str): 
 
 // Lets every pilot fire its engine once. Thrust costs fuel; a ship that
 // runs out coasts from then on.
-@effects(alloc, unsafe)
 let fly(mut pilots: Vec<Pilot>, mut bodies: Table<Body>, registry: Slice<Named>, mut events: Table<Event>, tick: u32, dt: f64) {
   for (let mut pilot in pilots) {
     let own = stateOf(bodies, pilot.ship);
 
     let goal = match (pilot.target) {
-      Option.Some { value } => { stateOf(bodies, value) }
-      Option.None           => { Option.None }
+      .Some(value) => { stateOf(bodies, value) }
+      .None        => { Option.None }
     };
 
     match ((own, goal)) {
-      (Option.Some { value: ship }, Option.Some { value: target }) => {
+      (.Some(ship), .Some(target)) => {
         steerTowards(pilot, bodies, registry, events, tick, dt, ship, target);
       }
-      (Option.Some { value: ship }, Option.None) => {}
-      (Option.None, Option.Some { value: target }) => {}
-      (Option.None, Option.None) => {}
+      (.Some(ship), .None) => {}
+      (.None, .Some(target)) => {}
+      (.None, .None) => {}
     };
   }
 }
 
 // One pilot's turn when both its ship and its target exist: it notes its
 // arrival, then thrusts while its fuel lasts.
-@effects(alloc, unsafe)
 let steerTowards(mut pilot: Pilot, mut bodies: Table<Body>, registry: Slice<Named>, mut events: Table<Event>, tick: u32, dt: f64, ship: (Vec2, Vec2), target: (Vec2, Vec2)) {
   let (shipAt, shipSpeed) = ship;
   let (targetAt, targetSpeed) = target;
@@ -129,8 +124,8 @@ let steerTowards(mut pilot: Pilot, mut bodies: Table<Body>, registry: Slice<Name
     pilot.fuel = pilot.fuel - cost;
 
     match (Table.getMut(bodies, pilot.ship)) {
-      Option.Some { value: row } => { row.velocity = shipSpeed + thrust * dt; }
-      Option.None                => {}
+      .Some(row) => { row.velocity = shipSpeed + thrust * dt; }
+      .None      => {}
     };
 
     return;
@@ -149,39 +144,35 @@ let steerTowards(mut pilot: Pilot, mut bodies: Table<Body>, registry: Slice<Name
 let reach(mass: f64): f64 { return CRASH * CRASH * (1.0 + mass / 100.0); }
 
 // The name of the body with mass that the point `at` is inside, if any.
-@effects(alloc)
 let hitBy(bodies: Table<Body>, at: Vec2): Option<String> {
   let hit =
     Table.rows(bodies)
-    |> Sequence.filter((row: Row<Body>) => { return row.mass > 0.0; })
-    |> Sequence.find((row: Row<Body>) => {
-      return (row.position - at).lengthSquared() < reach(row.mass);
-    });
+    |> filter(.mass > 0.0)
+    |> find((row: Row<Body>) => (row.position - at).lengthSquared() < reach(row.mass));
 
   return match (hit) {
-    Option.Some { value } => { Option.Some { value: String.from(value.name) } }
-    Option.None           => { Option.None }
+    .Some(value) => { .Some(String.from(value.name)) }
+    .None        => { .None }
   };
 }
 
 // Removes every ship that is inside a body with mass. `removeHandle` gives
 // the row back, so the ship's name moves into the event without a copy.
 // The pilots of removed ships hold stale handles, and `retain` drops them.
-@effects(alloc)
 let crash(mut pilots: Vec<Pilot>, mut bodies: Table<Body>, mut events: Table<Event>, tick: u32) {
   let mut doomed: Vec<(Handle<Body>, String)> = Vec.new();
 
   for (let pilot in pilots) {
     match (stateOf(bodies, pilot.ship)) {
-      Option.Some { value: state } => {
+      .Some(state) => {
         let (at, speed) = state;
 
         match (hitBy(bodies, at)) {
-          Option.Some { value: body } => { Vec.push(mut doomed, (pilot.ship, body)); }
-          Option.None                 => {}
+          .Some(body) => { Vec.push(mut doomed, (pilot.ship, body)); }
+          .None       => {}
         };
       }
-      Option.None => {}
+      .None => {}
     };
   }
 
@@ -189,10 +180,10 @@ let crash(mut pilots: Vec<Pilot>, mut bodies: Table<Body>, mut events: Table<Eve
     let (handle, body) = entry;
 
     match (Table.removeHandle(bodies, handle)) {
-      Option.Some { value: ship } => {
+      .Some(ship) => {
         Table.push(events, Event.Crashed { tick: tick; name: ship.name; body: body });
       }
-      Option.None => {}
+      .None => {}
     };
   }
 
@@ -202,7 +193,6 @@ let crash(mut pilots: Vec<Pilot>, mut bodies: Table<Body>, mut events: Table<Eve
   });
 }
 
-@effects(alloc)
 let zeros(size: usize): Vec<f64> {
   let mut list: Vec<f64> = Vec.withCapacity(size);
 
@@ -215,7 +205,6 @@ let zeros(size: usize): Vec<f64> {
 
 // Advances the world by one tick of `dt`. Velocities move first, then
 // positions with the new velocities, which keeps orbits from drifting.
-@effects(alloc, unsafe)
 export let step(mut world: World, dt: f64): unit {
   world.tick = world.tick + 1;
   let size = Table.len(world.bodies);

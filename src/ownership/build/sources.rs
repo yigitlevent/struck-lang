@@ -20,6 +20,9 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
             return;
         }
         match self.container_root(target) {
+            Some(owner) if self.outlives_this_body(owner, value) => {
+                self.report_captured_container(value);
+            }
             Some(owner) => self.hold_callable(owner, value),
             None => self.report(
                 "O0005",
@@ -27,6 +30,37 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
                 self.range(value),
             ),
         }
+    }
+
+    /// Whether `owner`, a container local, is a closure's capture that
+    /// `value` would hold a view into this body through: a view of the
+    /// closure's parameter or local ends when the call returns, and the
+    /// captured container outlives it (02 §06.01). A view of a place the
+    /// closure captured too, or of nothing in reach, stays checked where
+    /// it is stored.
+    fn outlives_this_body(&self, owner: NodeKey, value: &'a Expression) -> bool {
+        let Some(frame) = self.lambdas.last() else {
+            return false;
+        };
+        let captured = |declaration: NodeKey| frame.captures.contains_key(&declaration);
+        if !captured(owner) {
+            return false;
+        }
+        let root = borrow_operand(value).map_or(value, |(operand, _)| operand);
+        match self.borrow_place(root) {
+            Some((place, _)) => !captured(place.declaration),
+            // A call or other value that lends: what it lends isn't
+            // traced, so the closure may not keep it past the call.
+            None => true,
+        }
+    }
+
+    fn report_captured_container(&mut self, value: &'a Expression) {
+        self.report(
+            "O0005",
+            "a closure cannot store a view of its parameter or local into a container it captured: the view ends when the call returns",
+            self.range(value),
+        );
     }
 
     /// The local that owns the place `target` writes without going through
@@ -347,7 +381,11 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
         match self.borrow_place(target) {
             Some((place, None)) if !self.is_reference(target) => {
                 for argument in stored {
-                    self.hold_callable(place.declaration, argument);
+                    if self.outlives_this_body(place.declaration, argument) {
+                        self.report_captured_container(argument);
+                    } else {
+                        self.hold_callable(place.declaration, argument);
+                    }
                 }
             }
             _ => self.report(

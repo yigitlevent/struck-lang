@@ -89,7 +89,7 @@ fn accepts_inspecting_the_thread_safety_of_a_closure() {
 fn accepts_inspecting_the_spawn_and_lock_sites_of_a_function() {
     let project = temp_project(
         "",
-        "@effects(alloc, block, io, panic) let main(): i64 {\
+        "let main(): i64 {\
             let zero: i64 = 0;\
             let m = Mutex.new(zero);\
             let h = Thread.spawn(move () => { let n: i64 = 1; return n; });\
@@ -145,7 +145,7 @@ fn accepts_inspecting_the_spawn_and_lock_sites_of_a_function() {
 fn accepts_inspecting_the_parallel_loops_of_a_function() {
     let project = temp_project(
         "",
-        "@effects(alloc, block) let scale(mut out: Vec<i64>, src: Vec<i64>, n: usize, k: i64) {\
+        "let scale(mut out: Vec<i64>, src: Vec<i64>, n: usize, k: i64) {\
             parallel for (let i in 0..n) { out[i] = src[i] * k; }\
             parallel for (let x in Slice.sequenceMut(out)) { x = x + 1; }\
          }\
@@ -187,7 +187,7 @@ fn accepts_inspecting_the_parallel_loops_of_a_function() {
 fn accepts_explaining_and_repairing_the_parallel_for_codes() {
     let project = temp_project(
         "",
-        "@effects(alloc, block) let main(): i64 {\
+        "let main(): i64 {\
            let mut out: Vec<i64> = Vec.new();\
            let mut total: i64 = 0;\
            Vec.push(mut out, 0);\

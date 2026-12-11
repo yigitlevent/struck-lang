@@ -97,7 +97,7 @@ fn accepts_a_generic_result_after_its_last_use_or_without_references() {
 #[test]
 fn accepts_reusing_a_generic_value_a_where_predicate_makes_copy() {
     let codes: Vec<String> = check_source(
-        "type Pair<T> = { a: T; b: T; } impl<T: Copy> Copy for Pair<T> = {}",
+        "type Pair<T> = { a: T; b: T; } impl<T: Copy> Pair<T> = { when Copy; }",
         "let twice<T>(p: Pair<T>): Pair<T> where Pair<T>: Copy { let q = p; let r = p; return q; }",
     )
     .into_iter()
@@ -109,7 +109,7 @@ fn accepts_reusing_a_generic_value_a_where_predicate_makes_copy() {
 #[test]
 fn rejects_reusing_a_generic_value_without_a_copy_predicate() {
     let codes: Vec<String> = check_source(
-        "type Pair<T> = { a: T; b: T; } impl<T: Copy> Copy for Pair<T> = {}",
+        "type Pair<T> = { a: T; b: T; } impl<T: Copy> Pair<T> = { when Copy; }",
         "let twice<T>(move p: Pair<T>): Pair<T> { let q = p; let r = p; return q; }",
     )
     .into_iter()
@@ -124,7 +124,7 @@ fn rejects_reusing_a_generic_value_without_a_copy_predicate() {
 fn accepts_reusing_a_generic_copy_type_at_a_copy_argument() {
     let diagnostics = check_source(
         "type Wrap<T> = { v: T; }\
-     impl<T: Copy> Copy for Wrap<T> = {}",
+     impl<T: Copy> Wrap<T> = { when Copy; }",
         "let take<T>(move w: Wrap<T>): unit { }\
      let main(a: Wrap<i32>) { take(a); take(a); }",
     );
@@ -135,7 +135,7 @@ fn accepts_reusing_a_generic_copy_type_at_a_copy_argument() {
 fn rejects_reusing_a_generic_copy_type_at_a_non_copy_argument() {
     let diagnostics = check_source(
         "type Wrap<T> = { v: T; }\
-     impl<T: Copy> Copy for Wrap<T> = {}\
+     impl<T: Copy> Wrap<T> = { when Copy; }\
      type Ticket = { id: i32; }",
         "let take<T>(move w: Wrap<T>): unit { }\
      let main(move h: Wrap<Ticket>) { take(move h); take(move h); }",

@@ -729,7 +729,7 @@ fn rejects_a_link_with_a_missing_symbol_or_library_as_diagnostics() {
         "cli-build-missing",
         "binary",
         "extern \"C\" { @effects() import let cMissing(x: i32): i32; }
-        @effects(unsafe) let main(): i32 { unsafe { return cMissing(1); } return 0; }",
+        let main(): i32 { unsafe { return cMissing(1); } return 0; }",
     );
     let (code, result) = build_json(&project, &[]);
     assert_eq!(code, Some(1), "{result}");
@@ -769,9 +769,9 @@ fn accepts_building_and_running_the_calculator_example() {
 
 const PERFORMANCE_SCHEMA: &str = "@dyn trait Shape = { let area(this): i32; }\n\
      type Square = { side: i32; }\n\
-     impl Shape for Square = { let area(this): i32; }\n";
+     impl Square = { when Shape; }\n";
 const PERFORMANCE_SOURCE: &str =
-    "impl Shape for Square = { let area(this) { return this.side * this.side; } }\n\
+    "impl Square = { when Shape { let area(this) { return this.side * this.side; } } }\n\
      @effects(alloc) let main(): i32 {\n\
        let b = Box.new(5);\n\
        let square = Square { side: 3; };\n\
@@ -912,7 +912,7 @@ fn accepts_init_check_build_and_run_end_to_end() {
     let project = parent.0.join("hello");
     std::fs::write(
         project.join("src/main.sr"),
-        "@effects(io) let main(): i32 { print(\"hello\"); return 0; }\n",
+        "let main(): i32 { print(\"hello\"); return 0; }\n",
     )
     .unwrap();
     let manifest = std::fs::read_to_string(project.join("struck.json")).unwrap();

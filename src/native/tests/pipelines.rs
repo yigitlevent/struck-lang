@@ -26,7 +26,7 @@ fn accepts_pipelines_natively() {
 #[test]
 fn accepts_utf8_conversions_and_pipelines_into_at_call_operations_natively() {
     returns(
-        "@effects(alloc) let main(): usize {\
+        "let main(): usize {\
            let mut b: Vec<u8> = Vec.new();\
            Vec.push(mut b, 104u8); Vec.push(mut b, 195u8); Vec.push(mut b, 169u8);\
            let good = match (String.fromUtf8(move b)) { Ok { value: s } => { String.len(s) } Err { error: e } => { 99usize } };\

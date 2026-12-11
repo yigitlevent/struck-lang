@@ -7,7 +7,7 @@ use super::*;
 fn rejects_a_lock_another_thread_holds_as_an_interpreter_fault() {
     let run = run_main(
         "type Count = { v: i64; }",
-        "@effects(alloc, block, io, panic) let main(): i64 {\
+        "let main(): i64 {\
            let m = Mutex.new(Count { v: 0; });\
            let g = m.lock();\
            Thread.scope((s) => {\
@@ -26,12 +26,12 @@ fn rejects_a_lock_another_thread_holds_as_an_interpreter_fault() {
 fn accepts_a_parallel_for_run_last_to_first() {
     let project = TempProject::with_source(
         "interp",
-        "@effects(io) let say(i: usize) {\
+        "let say(i: usize) {\
            if (i == 0) { print(\"0\"); }\
            if (i == 1) { print(\"1\"); }\
            if (i == 2) { print(\"2\"); }\
          }\
-         @effects(alloc, block, io) let main(): i64 {\
+         let main(): i64 {\
            parallel for (let i in 0..3) { say(i); }\
            let mut v: Vec<usize> = Vec.new();\
            Vec.push(mut v, 1);\
@@ -88,7 +88,7 @@ fn accepts_only_parallel_bodies_whose_result_is_the_same_in_reverse() {
             .map(|_| format!("if (i < 9) {{ {} }}", STATEMENTS[next(STATEMENTS.len())]))
             .collect();
         let source = format!(
-            "@effects(alloc, block) let main(): i64 {{\
+            "let main(): i64 {{\
                let mut a: Vec<i64> = Vec.new();\
                let mut b: Vec<i64> = Vec.new();\
                let mut k: i64 = 0;\

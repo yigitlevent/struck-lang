@@ -10,18 +10,21 @@ mod basics;
 mod borrow;
 mod closure;
 mod collections;
+mod derived;
 mod ffi;
 mod generic;
 mod literals;
 mod modes;
 mod parallel;
 mod pattern;
+mod pipeline_names;
 mod pipelines;
 mod projection;
 mod tables;
 mod threads;
 mod traits;
 mod try_operator;
+mod variants_and_patterns;
 
 trait Check {
     /// Runs the full pipeline; the output carries every diagnostic,
@@ -60,7 +63,8 @@ const BOX_TYPE: &str = "type Bin = { v: i32; }";
 // Generics.
 const GENERIC_TYPES: &str = "type Pair<T, U = i32> = { first: T; second: U; }\
      type Maybe<T> = | Some { value: T } | Nothing;\
-     type Plain = { value: i32; }";
+     @dyn trait Area = { let area(this): f32; }\
+     type Plain = { value: i32; shape: Box<dyn Area>; }";
 
 /// The instantiations of the generic named `name`, as displayed argument
 /// lists.
@@ -88,7 +92,7 @@ const TRAITS: &str = "type Circle = { radius: f32; }\
      type Meters = { value: f32; }\
      trait Shape2d = { let area(this): f32; }\
      trait Stream = { type Item; let next(mut this): Option<Self.Item>; }\
-     trait From<T> = { let from(move value: T): Self; }";
+     trait Convert<T> = { let from(move value: T): Self; }";
 
 // `Fn` bounds pass functions and closures to
 // generic code.
@@ -103,18 +107,18 @@ const GENERIC_IMPLS: &str = "type Pair<T> = { a: T; b: T; }\
      trait Echo = { let echo(this): char; }\
      trait Loud = { let loud(this): char; }\
      impl<T> Pair<T> = { let first(move this: Self): T; let make(move a: T, move b: T): Self; let pick<U>(this, move other: U): U; }\
-     impl Echo for i32 = { let echo(this): char; }\
-     impl<T: Echo> Echo for Pair<T> = { let echo(this): char; }\
-     impl<T: Echo> Loud for T = { let loud(this): char; }";
+     impl i32 = { when Echo; }\
+     impl<T: Echo> Pair<T> = { when Echo; }\
+     impl<T: Echo> T = { when Loud; }";
 
 const GENERIC_IMPL_BODIES: &str = "impl<T> Pair<T> = {\
         let first(move this: Self) { return this.a; }\
         let make(a, b) { return Pair { a: a; b: b; }; }\
         let pick<U>(this, other) { return other; }\
      }\
-     impl Echo for i32 = { let echo(this) { return 'n'; } }\
-     impl<T: Echo> Echo for Pair<T> = { let echo(this) { return this.a.echo(); } }\
-     impl<T: Echo> Loud for T = { let loud(this) { return this.echo(); } }\
+     impl i32 = { when Echo { let echo(this) { return 'n'; } } }\
+     impl<T: Echo> Pair<T> = { when Echo { let echo(this) { return this.a.echo(); } } }\
+     impl<T: Echo> T = { when Loud { let loud(this) { return this.echo(); } } }\
      let print<T: Echo>(value: T): char { return value.echo(); }";
 
 // Local inference across closures, match arms,
@@ -123,9 +127,9 @@ const INFERENCE: &str = "type Color = | Red | Green;\
      type Maybe<T> = | Some { value: T } | None;\
      type Other = | Thing;\
      trait Echo = { let echo(this): char; }\
-     impl Echo for i32 = { let echo(this): char; }";
+     impl i32 = { when Echo; }";
 
-const INFERENCE_BODIES: &str = "impl Echo for i32 = { let echo(this) { return 'n'; } }\
+const INFERENCE_BODIES: &str = "impl i32 = { when Echo { let echo(this) { return 'n'; } } }\
      let applyTo<T, F: Fn(move T) -> T>(move f: F, move x: T): T { return f(move x); }\
      let id<T>(move x: T): T { return x; }\
      let takeM(move m: Maybe<i32>): i32 { return 0; }";

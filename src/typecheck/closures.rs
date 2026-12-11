@@ -266,6 +266,9 @@ pub struct CopyTypes {
     /// `type Item: Copy;`: each trait's associated types declared `Copy`,
     /// so every projection of one is `Copy` (01 §05.06).
     pub associated: BTreeSet<(SymbolKey, String)>,
+    /// `type X = nominal T;`: `X` is `Copy` when `T` is (01 §05.07). Each
+    /// nominal type's parameters and base type.
+    pub nominal: BTreeMap<SymbolKey, (Vec<NodeKey>, Type)>,
 }
 
 /// One generic `impl Copy`: its target's arguments, its type parameters,
@@ -312,6 +315,14 @@ pub(crate) fn is_copy_type(ty: &Type, copy_types: &CopyTypes) -> bool {
         Type::Named(key, arguments) => {
             if copy_types.keys.contains(key) {
                 return true;
+            }
+            if let Some((parameters, base)) = copy_types.nominal.get(key) {
+                let map = parameters
+                    .iter()
+                    .copied()
+                    .zip(arguments.iter().cloned())
+                    .collect();
+                return is_copy_type(&super::generics::substitute(base, &map), copy_types);
             }
             let Some(rule) = copy_types.generic.get(key) else {
                 return false;

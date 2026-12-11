@@ -11,7 +11,7 @@
 
   var KEYWORDS = {
     // keyword.control, keyword.control.import
-    keyword: "if else match while for in return try parallel import export as from",
+    keyword: "if else match while for in is return try parallel when import export as from",
     // storage.type, storage.modifier
     storage: "type nominal schema trait impl table let const extern test " +
       "mut ref rec move copy dyn pub unsafe where",

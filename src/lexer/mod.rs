@@ -34,8 +34,13 @@ pub enum Keyword {
     Table,
     Trait,
     Where,
+    /// `when Trait` starts a trait's section in a type's `impl` block
+    /// (01 §05.04).
+    When,
     From,
     Try,
+    /// `value is pattern` (01 §05.03 "`is` expressions").
+    Is,
     Parallel,
     /// `test "name" { … }` declares a test (05 §13.08).
     Test,

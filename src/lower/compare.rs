@@ -1,9 +1,10 @@
 //! Lowering `==`, `!=` and the orderings on records, unions and tuples.
-//! A type with its own `eq` or `cmp` is compared through it (01 §05.04 "Operators").
-//! Any other type is a prelude type (`Option<T>`) or a tuple, which is
-//! compared field by field: a union's variants first, and then their
-//! fields in declaration order. Different variants are unordered, like NaN,
-//! so of all the comparisons only `!=` holds for them; so is different text.
+//! A type with its own `eq` or `cmp` is compared through it (01 §05.04
+//! "Operators"), and a type with a derived impl through its generated
+//! method (01 §05.04.07), which compares variants in declaration order and
+//! then each part. Within a part, a `Box`, a `Vec` and text compare what
+//! they hold; NaN and different text are unordered, so of all the
+//! comparisons only `!=` holds for them.
 
 use super::{FnLowerer, Lowered, Lowerer, Value};
 use crate::ast::{BinaryOperator, Expression, ReceiverMode};
@@ -12,16 +13,17 @@ use crate::ir::{
     TerminatorKind, TypeDefKind,
 };
 use crate::resolver::{SymbolKey, SymbolKind};
+use crate::source::Span;
 use crate::typecheck::Type;
 
 /// How a field-by-field comparison ended, as a `u8`.
-const LESS: i128 = 0;
-const EQUAL: i128 = 1;
-const GREATER: i128 = 2;
-const UNORDERED: i128 = 3;
+pub(super) const LESS: i128 = 0;
+pub(super) const EQUAL: i128 = 1;
+pub(super) const GREATER: i128 = 2;
+pub(super) const UNORDERED: i128 = 3;
 
 /// How deeply a comparison looks into fields before it stops.
-const DEPTH: usize = 64;
+pub(super) const DEPTH: usize = 64;
 
 impl<'a> FnLowerer<'_, 'a> {
     /// `left op right` on values that aren't scalars. Both operands are
@@ -130,9 +132,25 @@ impl<'a> FnLowerer<'_, 'a> {
                 return self.compare_by_method(operator, owner, name, (a, b, ty), expression, loc);
             }
         }
+        // A record's, a union's or a tuple's derived `eq` or `cmp` (01
+        // §05.04.07).
+        if let Some(checked) = checked.filter(|checked| self.cx.derives(checked, name)) {
+            let symbol = self
+                .cx
+                .derived_symbol(&checked, name, self.module, expression.span)?;
+            return self.compare_with(
+                operator,
+                symbol,
+                ReceiverMode::Shared,
+                (a, b, ty),
+                name,
+                expression,
+                loc,
+            );
+        }
         let order = self.local(IrType::Int(IntKind::U8), None);
         let done = self.new_block();
-        self.order_fields(a, b, ty, order, done, DEPTH, expression, loc)?;
+        self.order_fields(a, b, ty, order, done, DEPTH, expression.span, loc)?;
         self.set_order(order, EQUAL, loc);
         self.terminate(TerminatorKind::Goto(done), loc);
         self.switch_to(done);
@@ -188,6 +206,22 @@ impl<'a> FnLowerer<'_, 'a> {
             .cx
             .method_symbol(key, name, arguments)
             .map_err(|error| self.at(expression.span, error))?;
+        self.compare_with(operator, symbol, mode, (a, b, ty), name, expression, loc)
+    }
+
+    /// `a op b` by calling `symbol`, an `eq` or a `cmp` that takes `this`
+    /// as `mode` says.
+    #[allow(clippy::too_many_arguments)]
+    fn compare_with(
+        &mut self,
+        operator: BinaryOperator,
+        symbol: String,
+        mode: ReceiverMode,
+        (a, b, ty): (Place, Place, IrType),
+        name: &str,
+        expression: &'a Expression,
+        loc: Loc,
+    ) -> Lowered<Value> {
         let this = match mode {
             ReceiverMode::Consume => self.read(a, ty.clone(), loc),
             mode => {
@@ -263,7 +297,7 @@ impl<'a> FnLowerer<'_, 'a> {
         )))
     }
 
-    fn set_order(&mut self, order: u32, value: i128, loc: Loc) {
+    pub(super) fn set_order(&mut self, order: u32, value: i128, loc: Loc) {
         self.assign(
             Place::local(order),
             Rvalue::Use(Operand::Const(Constant::Int(value, IntKind::U8))),
@@ -274,7 +308,7 @@ impl<'a> FnLowerer<'_, 'a> {
     /// Compares the values at `a` and `b`, of type `ty`: when they differ,
     /// sets `order` and jumps to `done`; when they are equal, carries on.
     #[allow(clippy::too_many_arguments)]
-    fn order_fields(
+    pub(super) fn order_fields(
         &mut self,
         a: Place,
         b: Place,
@@ -282,11 +316,11 @@ impl<'a> FnLowerer<'_, 'a> {
         order: u32,
         done: u32,
         depth: usize,
-        expression: &'a Expression,
+        span: Span,
         loc: Loc,
     ) -> Lowered<()> {
         if depth == 0 {
-            return Err(self.unsupported(expression.span, "a comparison of a recursive type"));
+            return Err(self.unsupported(span, "a comparison of a recursive type"));
         }
         let (b, _) = self.deref_all(b, ty.clone());
         let (a, ty) = self.deref_all(a, ty);
@@ -315,7 +349,7 @@ impl<'a> FnLowerer<'_, 'a> {
             IrType::Tuple(elements) => {
                 for (index, element) in elements.into_iter().enumerate() {
                     let (x, y) = (field(&a, None, index), field(&b, None, index));
-                    self.order_fields(x, y, element, order, done, depth - 1, expression, loc)?;
+                    self.order_fields(x, y, element, order, done, depth - 1, span, loc)?;
                 }
             }
             // A `String` compares as the text it holds: a `&str` over its
@@ -355,10 +389,10 @@ impl<'a> FnLowerer<'_, 'a> {
             {
                 let TypeDefKind::Record(fields) = self.cx.module.types[index as usize].kind.clone()
                 else {
-                    return Err(self.unsupported(expression.span, "a `Vec` that isn't a record"));
+                    return Err(self.unsupported(span, "a `Vec` that isn't a record"));
                 };
                 let IrType::Buffer(element) = fields[0].ty.clone() else {
-                    return Err(self.unsupported(expression.span, "a `Vec` without its buffer"));
+                    return Err(self.unsupported(span, "a `Vec` without its buffer"));
                 };
                 let (count_a, count_b) = (field(&a, None, 1), field(&b, None, 1));
                 let usize = IrType::Int(IntKind::Usize);
@@ -403,7 +437,7 @@ impl<'a> FnLowerer<'_, 'a> {
                 x.projections.push(Projection::Index(position));
                 let mut y = field(&b, None, 0);
                 y.projections.push(Projection::Index(position));
-                self.order_fields(x, y, *element, order, done, depth - 1, expression, loc)?;
+                self.order_fields(x, y, *element, order, done, depth - 1, span, loc)?;
                 self.assign(
                     Place::local(position),
                     Rvalue::Binary(
@@ -421,7 +455,7 @@ impl<'a> FnLowerer<'_, 'a> {
                 TypeDefKind::Record(fields) => {
                     for (index, member) in fields.into_iter().enumerate() {
                         let (x, y) = (field(&a, None, index), field(&b, None, index));
-                        self.order_fields(x, y, member.ty, order, done, depth - 1, expression, loc)?;
+                        self.order_fields(x, y, member.ty, order, done, depth - 1, span, loc)?;
                     }
                 }
                 TypeDefKind::Union(variants) => {
@@ -460,7 +494,7 @@ impl<'a> FnLowerer<'_, 'a> {
                         let variant = Some(variant as u32);
                         for (index, member) in member.fields.into_iter().enumerate() {
                             let (x, y) = (field(&a, variant, index), field(&b, variant, index));
-                            self.order_fields(x, y, member.ty, order, done, depth - 1, expression, loc)?;
+                            self.order_fields(x, y, member.ty, order, done, depth - 1, span, loc)?;
                         }
                         self.terminate(TerminatorKind::Goto(after), loc);
                         self.switch_to(other);
@@ -471,7 +505,7 @@ impl<'a> FnLowerer<'_, 'a> {
             },
             _ => {
                 return Err(self.unsupported(
-                    expression.span,
+                    span,
                     "a comparison of values that aren't numbers, `bool`, `char`, text, records, unions or tuples",
                 ))
             }
@@ -538,7 +572,14 @@ impl<'a> FnLowerer<'_, 'a> {
 
     /// Carries on when `condition` holds; otherwise sets `order` to
     /// `value` and jumps to `done`.
-    fn branch_or_set(&mut self, condition: Operand, order: u32, value: i128, done: u32, loc: Loc) {
+    pub(super) fn branch_or_set(
+        &mut self,
+        condition: Operand,
+        order: u32,
+        value: i128,
+        done: u32,
+        loc: Loc,
+    ) {
         let next = self.new_block();
         let fail = self.new_block();
         self.terminate(

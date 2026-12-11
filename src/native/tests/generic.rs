@@ -101,10 +101,10 @@ fn accepts_two_impls_of_a_generic_trait_on_one_type_natively() {
             let grow(this, move by: T): i32;\
             let grow_twice(this, move by: T): i32 { return this.grow(move by) * 2; }\
          }\
-         impl Grow<i32> for Meters = { let grow(this, by: i32): i32; }\
-         impl Grow<bool> for Meters = { let grow(this, by: bool): i32; }",
-        "impl Grow<i32> for Meters = { let grow(this, by) { return this.value + by; } }
-        impl Grow<bool> for Meters = { let grow(this, by) { return this.value; } }
+         impl Meters = { when Grow<i32> { let grow(this, by: i32): i32; } }\
+         impl Meters = { when Grow<bool> { let grow(this, by: bool): i32; } }",
+        "impl Meters = { when Grow<i32> { let grow(this, by) { return this.value + by; } } }
+        impl Meters = { when Grow<bool> { let grow(this, by) { return this.value; } } }
         let viaBound<M: Grow<bool>>(item: M): i32 { return item.grow_twice(true); }
         let viaDyn(item: dyn Grow<i32>): i32 { return item.grow(5); }
         let main(): i32 {
@@ -123,8 +123,8 @@ fn accepts_an_impl_taking_by_value_a_copy_type_the_trait_reads_natively() {
     returns_project(
         "type Meters = { value: i32; }\
          trait Conv<T> = { let conv(value: T): Self; }\
-         impl Conv<i32> for Meters = { let conv(value: i32): Meters; }",
-        "impl Conv<i32> for Meters = { let conv(value: i32): Meters { return Meters { value: value; }; } }\
+         impl Meters = { when Conv<i32> { let conv(value: i32): Meters; } }",
+        "impl Meters = { when Conv<i32> { let conv(value: i32): Meters { return Meters { value: value; }; } } }\
          let make<S: Conv<U>, U>(u: U): S { return S.conv(u); }\
          let main(): i32 { let m: Meters = make(20); return m.value + Meters.conv(1).value; }",
         "21",
@@ -137,7 +137,7 @@ fn accepts_a_function_reading_a_copy_value_where_a_bound_reads_it_through_a_refe
         "",
         "let isAlive(h: f32): bool { return h > 0.0; }\
          let double(n: i64): i64 { return n * 2; }\
-         @effects(alloc) let main(): i64 { let mut v: Vec<f32> = Vec.new(); \
+         let main(): i64 { let mut v: Vec<f32> = Vec.new(); \
            Vec.push(mut v, 1.0); Vec.push(mut v, -1.0); Vec.push(mut v, 2.0); \
            let mut w: Vec<i64> = Vec.new(); Vec.push(mut w, 20); \
            let alive = Slice.filter(v, isAlive) |> Vec.count(); \
@@ -150,7 +150,7 @@ fn accepts_a_function_reading_a_copy_value_where_a_bound_reads_it_through_a_refe
 fn accepts_a_lambda_reading_a_copy_value_through_two_references_natively() {
     returns_project(
         "",
-        "@effects(alloc) let main(): i64 { let mut v: Vec<i64> = Vec.new(); \
+        "let main(): i64 { let mut v: Vec<i64> = Vec.new(); \
            Vec.push(mut v, 20); Vec.push(mut v, 1); Vec.push(mut v, 30); \
            let big = Slice.sequence(v) |> Sequence.filter((x: i64) => { return x > 10 && x % 2 == 0; }) |> Sequence.count(); \
            return i64.fromLossy(big); }",

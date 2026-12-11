@@ -1,0 +1,87 @@
+name: Release Please
+
+# On a push to `main`, release-please reads the Conventional Commits since the
+# last release and opens or updates one release pull request. That pull
+# request bumps the versions (Cargo.toml and Cargo.lock for the compiler,
+# editors/vscode/package.json and package-lock.json for the extension) and
+# writes CHANGELOG.md and editors/vscode/CHANGELOG.md. Merging it tags each
+# component that changed (`struck-v<version>`, `vscode-v<version>`), makes a
+# GitHub release with the notes, and runs the jobs below for that component.
+# release-please-config.json and .release-please-manifest.json configure it.
+#
+# A release made with GITHUB_TOKEN starts no other workflow, so this one calls
+# the build and publish workflows itself. After any release it merges `main`
+# into `dev`, so `dev` has the new versions and changelogs.
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: release-please
+  cancel-in-progress: false
+
+jobs:
+  release-please:
+    name: Release Please
+    runs-on: ubuntu-latest
+    outputs:
+      released: ${{ steps.release.outputs.releases_created == 'true' }}
+      # The root package's outputs carry no path prefix; editors/vscode's do.
+      struck_released: ${{ steps.release.outputs.release_created == 'true' }}
+      struck_tag: ${{ steps.release.outputs.tag_name }}
+      vscode_released: ${{ steps.release.outputs['editors/vscode--release_created'] == 'true' }}
+      vscode_tag: ${{ steps.release.outputs['editors/vscode--tag_name'] }}
+    steps:
+      - id: release
+        uses: googleapis/release-please-action@v5
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+  struck:
+    name: Release the compiler
+    needs: release-please
+    if: needs.release-please.outputs.struck_released == 'true'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.release-please.outputs.struck_tag }}
+
+  vscode:
+    name: Publish the extension
+    needs: release-please
+    if: needs.release-please.outputs.vscode_released == 'true'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/publish-vscode-ext.yml
+    with:
+      tag: ${{ needs.release-please.outputs.vscode_tag }}
+    secrets: inherit
+
+  sync-dev:
+    name: Merge main into dev
+    needs: release-please
+    if: needs.release-please.outputs.released == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: dev
+          fetch-depth: 0
+      # A conflict fails this job: merge `main` into `dev` by hand that time.
+      - name: Merge and push
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git merge --no-edit origin/main
+          git push origin dev
