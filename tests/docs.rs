@@ -42,13 +42,13 @@ fn design_pages() -> Vec<PathBuf> {
 }
 
 /// The pages of the docs site, which `docs/book.toml` builds:
-/// the entry page, the book, and the design pages.
+/// the entry page, the changelog, the book, and the design pages.
 fn site_pages() -> Vec<PathBuf> {
     let docs = design_root()
         .parent()
         .expect("docs/ holds design/")
         .to_path_buf();
-    let mut pages = vec![docs.join("introduction.md")];
+    let mut pages = vec![docs.join("introduction.md"), docs.join("changelog.md")];
     files_with(&docs.join("book"), &["md"], &mut pages);
     pages.extend(design_pages());
     pages

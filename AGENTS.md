@@ -53,7 +53,10 @@
 - **Keywords:** add them only in `src/lexer/helpers.rs`. Project paths check them through `lexer::is_reserved_word`.
 - **SAI:** every feature exposes its model through SAI. A new entry point that checks outside source must run on `driver::on_large_stack`.
 - **Modules:** `types/*.srd` holds schemas, `src/*.sr` holds implementations.
-- **Editor extensions:** a change under `editors/<editor>/` that ships in the extension (code, grammar, snippets, schemas, icons, `package.json`) bumps its `"version"` in `editors/<editor>/package.json` and the two matching `"version"` fields at the top of `package-lock.json`. `.github/workflows/publish-vscode-ext.yml` deploys the extension to the VS Code Marketplace and Open VSX on its own whenever a push to `main` changes `editors/vscode/`; there is no manual run. The stores accept each version once, so a push without a bump packages but does not publish. Patch bump for fixes, minor for new features.
+- **Releases:** release-please (`release-please-config.json`, `.release-please-manifest.json`, `.github/workflows/release-please.yml`) versions two components: the compiler (`struck`, the crate at the root) and the VS Code extension (`vscode`, `editors/vscode/`). Never bump a version or edit a `CHANGELOG.md` by hand.
+  - Commit messages are Conventional Commits, and a commit's type decides the bump: `fix:` patch, `feat:` minor, `feat!:` or a `BREAKING CHANGE:` footer major (minor while below 1.0). `perf:` and `revert:` appear in the notes; `docs:`, `refactor:`, `test:`, `ci:` and `chore:` release nothing. A commit counts for the component whose folder it changes.
+  - On a push to `main`, release-please opens or updates one release pull request with the bumps and the changelogs. Merging it tags each changed component (`struck-v<version>`, `vscode-v<version>`), makes its GitHub release with the notes, and runs `release.yml` (the compiler's binaries, attached to the release) or `publish-vscode-ext.yml` (the VS Code Marketplace and Open VSX, and the `.vsix` attached to the release).
+  - `docs/changelog.md` includes `CHANGELOG.md` and `editors/vscode/CHANGELOG.md`, and `docs-site.yml` redeploys when either changes.
 
 ## Code style
 

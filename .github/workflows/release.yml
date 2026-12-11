@@ -1,17 +1,16 @@
 name: Release
 
-# Run by hand from the Actions tab: give the version (such as `0.1.0`) and the
-# branch to build. It builds the `struck` binary for Linux, Windows and macOS
-# and makes a draft release `v<version>` with the archives. Review the draft
-# on the Releases page and publish it; publishing creates the tag.
+# Called by release-please.yml after a compiler release (`struck-v<version>`).
+# It builds the `struck` binary for Linux, Windows and macOS at that tag and
+# attaches the archives to the GitHub release that release-please made.
 # The binary holds the standard library and the C runtime; `struck build` and
 # `struck run` still need `clang` on the machine.
 
 on:
-  workflow_dispatch:
+  workflow_call:
     inputs:
-      version:
-        description: "Version, without the v (such as 0.1.0)"
+      tag:
+        description: "The release tag, such as struck-v0.2.0"
         required: true
         type: string
 
@@ -40,6 +39,8 @@ jobs:
             archive: tar.gz
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag }}
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -49,9 +50,10 @@ jobs:
       - name: Package
         shell: bash
         env:
-          VERSION: ${{ inputs.version }}
+          TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
+          VERSION="${TAG#struck-v}"
           name="struck-v${VERSION}-${{ matrix.target }}"
           mkdir "$name"
           cp README.md LICENSE "$name/"
@@ -68,8 +70,8 @@ jobs:
           name: ${{ env.ARCHIVE }}
           path: ${{ env.ARCHIVE }}
 
-  release:
-    name: Draft release
+  attach:
+    name: Attach to the release
     needs: build
     runs-on: ubuntu-latest
     steps:
@@ -77,12 +79,10 @@ jobs:
         with:
           path: archives
           merge-multiple: true
-      - name: Create the draft release
+      # The release exists already, with release-please's notes: this adds
+      # the archives and keeps the notes.
+      - name: Attach the archives
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: v${{ inputs.version }}
-          target_commitish: ${{ github.sha }}
-          name: v${{ inputs.version }}
-          draft: true
+          tag_name: ${{ inputs.tag }}
           files: archives/*
-          generate_release_notes: true

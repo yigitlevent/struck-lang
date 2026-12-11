@@ -209,3 +209,7 @@
     - [§16.03 Dynamic index disjointness](design/07-validation/16.03-dynamic-index-disjointness.md)
     - [§16.04 Capture-copy warning threshold](design/07-validation/16.04-capture-copy-warning-threshold.md)
     - [§16.05 WebAssembly backend](design/07-validation/16.05-webassembly-backend.md)
+
+# Project
+
+- [Changelog](changelog.md)
