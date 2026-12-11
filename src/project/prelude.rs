@@ -74,6 +74,7 @@ pub const PRELUDE_NAMES: &[&str] = &[
     "Arc",
     "WeakArc",
     "RawCell",
+    "IoError",
     "Cell",
     "RefCell",
     "Ref",
@@ -101,11 +102,12 @@ pub const PRELUDE_NAMES: &[&str] = &[
 pub const PRELUDE_LAYERS: [&str; 5] = ["core", "alloc", "collections", "io", "concurrent"];
 
 /// The prelude's declarations: the layer files of `stl/types/core/`, joined
-/// in the order of [`PRELUDE_LAYERS`]. `io` declares nothing.
+/// in the order of [`PRELUDE_LAYERS`].
 const PRELUDE_SOURCE: &str = concat!(
     include_str!("../../stl/types/core/core.srd"),
     include_str!("../../stl/types/core/alloc.srd"),
     include_str!("../../stl/types/core/collections.srd"),
+    include_str!("../../stl/types/core/io.srd"),
     include_str!("../../stl/types/core/concurrent.srd"),
 );
 

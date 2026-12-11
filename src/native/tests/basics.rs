@@ -498,3 +498,50 @@ fn accepts_a_nested_function_calling_a_sibling_natively() {
         "21",
     );
 }
+
+// A native run is given its inputs (04 §11.01.06 "Run inputs"): the lines
+// on standard input, the files in a folder of its own, the arguments, and
+// only the given variables, with the clock and the seed for a harness
+// build.
+#[test]
+fn accepts_a_native_run_given_its_inputs() {
+    let given: RunInputs = serde_json::from_value(serde_json::json!({
+        "lines": ["4", "quit"],
+        "files": { "data/orbits.txt": "mercury 0.39\n" },
+        "arguments": ["--fast"],
+        "environment": { "HOME": "/home/test" },
+        "clock": { "start": 5, "step": 10 },
+        "entropy": 7
+    }))
+    .unwrap();
+    let mut inputs = super::process_inputs(&given);
+    // The shell reads what a program would: its script is the first
+    // argument, the given ones follow.
+    inputs.arguments.insert(0, "-c".to_owned());
+    inputs.arguments.insert(
+        1,
+        "read a; read b; cat data/orbits.txt; echo \"$a $b $1 $HOME $STRUCK_CLOCK $STRUCK_ENTROPY ${USER:-none}\"".to_owned(),
+    );
+    inputs.arguments.insert(2, "sh".to_owned());
+    let ran =
+        crate::native::run_given(std::path::Path::new("/bin/sh"), None, None, &inputs).unwrap();
+    assert_eq!(
+        ran.stdout, "mercury 0.39\n4 quit --fast /home/test 5,10 7 none\n",
+        "{ran:?}"
+    );
+}
+
+// A program compared with given inputs runs the same in both: the
+// interpreter and every native build get one set of inputs.
+#[test]
+fn accepts_a_program_compared_with_given_inputs() {
+    let given = RunInputs {
+        lines: vec!["1".to_owned()],
+        arguments: vec!["--fast".to_owned()],
+        ..RunInputs::default()
+    };
+    let project = TempProject::with_source("native", "let main(): i32 { return 9; }");
+    if let Some((did, _, _)) = super::compare_given(&project, None, &given) {
+        assert_eq!(did, Did::Returned("9".to_owned()), "{did:?}");
+    }
+}

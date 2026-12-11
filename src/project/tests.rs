@@ -598,3 +598,34 @@ fn rejects_an_interpolated_literal_without_the_collections_layer_once() {
         "at the literal {range:?}"
     );
 }
+
+// `IoError` is a name of the `io` layer (02 §08.02): a project without
+// `io` in `stl` gets M0007 where it names it.
+#[test]
+fn rejects_io_error_without_the_io_layer() {
+    let source = "let fail(): IoError { return IoError.NotFound; }\n\
+                  let main(): i32 { return 0; }";
+    let project = TempProject::with_source("layers-io-error", source);
+    project.write(
+        "struck.json",
+        r#"{ "name": "demo", "version": "0.1.0", "stl": ["alloc", "collections"] }"#,
+    );
+    let diagnostics = diagnostics_of(&project);
+    let layered: Vec<_> = diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == "M0007")
+        .collect();
+    assert!(
+        !layered.is_empty()
+            && layered
+                .iter()
+                .all(|diagnostic| diagnostic.message.contains("`io`")),
+        "{diagnostics:?}"
+    );
+    project.write(
+        "struck.json",
+        r#"{ "name": "demo", "version": "0.1.0", "stl": ["alloc", "collections", "io"] }"#,
+    );
+    let diagnostics = diagnostics_of(&project);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}

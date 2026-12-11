@@ -1,6 +1,6 @@
 //! The prelude's `Show` impls (02 §07.06), natively and interpreted.
 
-use super::{prints, prints_project};
+use super::{prints, prints_project, returns_project};
 
 // Each line shows one value through `Show.show` and prints it.
 fn shown(values: &[(&str, &str)]) -> String {
@@ -227,5 +227,21 @@ fn accepts_parts_evaluated_left_to_right() {
             return 0;
         }",
         &["1 then 2, 22"],
+    );
+}
+
+// `IoError` shows and compares from its parts natively as interpreted
+// (02 §08.02, 01 §05.04.07).
+#[test]
+fn accepts_io_error_shown_and_compared_natively() {
+    let source = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/conformance/run/valid/io-error-variants/src/main.sr"),
+    )
+    .unwrap();
+    returns_project(
+        "",
+        &source,
+        "\"NotFound PermissionDenied EndOfInput Interrupted Other { code: 28 } true false false\"",
     );
 }

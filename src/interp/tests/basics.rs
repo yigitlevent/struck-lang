@@ -102,6 +102,57 @@ struct ExpectedRun {
     /// Each `print` message, in call order.
     #[serde(default)]
     printed: Vec<String>,
+    /// The run reads the fixture's `inputs.json` (04 §11.01.06 "Run
+    /// inputs"), so the pin depends on that file.
+    #[serde(default)]
+    inputs: bool,
+}
+
+/// The inputs of the fixture in `dir`: its `inputs.json`, or `None` when it
+/// has none. A field the file doesn't know is an error.
+fn fixture_inputs(dir: &std::path::Path) -> Result<Option<RunInputs>, String> {
+    let path = dir.join("inputs.json");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Ok(None);
+    };
+    serde_json::from_str(&text)
+        .map(Some)
+        .map_err(|error| format!("{}: {error}", path.display()))
+}
+
+#[test]
+fn accepts_a_fixture_with_run_inputs() {
+    let project = TempProject::new("fixture-inputs");
+    project.write(
+        "inputs.json",
+        r#"{ "lines": ["4", "quit"], "files": { "data/orbits.txt": "mercury 0.39\n" },
+             "arguments": ["--fast"], "environment": { "HOME": "/home/test" },
+             "clock": { "start": 0, "step": 1000 }, "entropy": 7 }"#,
+    );
+    let inputs = fixture_inputs(project.path());
+    let lines = inputs
+        .as_ref()
+        .ok()
+        .and_then(Option::as_ref)
+        .map(|inputs| inputs.lines.clone());
+    assert_eq!(
+        lines,
+        Some(vec!["4".to_owned(), "quit".to_owned()]),
+        "{inputs:?}"
+    );
+    let empty = TempProject::new("fixture-no-inputs");
+    assert_eq!(fixture_inputs(empty.path()), Ok(None));
+}
+
+#[test]
+fn rejects_run_inputs_with_an_unknown_field() {
+    let project = TempProject::new("fixture-bad-inputs");
+    project.write("inputs.json", r#"{ "lines": [], "stdin": "4" }"#);
+    let error = fixture_inputs(project.path()).err().unwrap_or_default();
+    assert!(
+        error.contains("inputs.json") && error.contains("unknown field `stdin`"),
+        "{error:?}"
+    );
 }
 
 /// Whether `run` is what the fixture `id` pins: its return or abort report,
@@ -140,7 +191,12 @@ fn check_pinned_run(id: &str, expected: &ExpectedRun, run: &Run) -> Result<(), S
 /// Fills in, with `STRUCK_BLESS=1` set, the `returns`/`aborts` and
 /// `destroyed` pins of every fixture that already has a `run` key — which
 /// can be `"run": {}`. Choosing to pin a run stays a manual decision.
-fn run_pinned_by_bless(id: &str, run: &Run, budget: Option<usize>) -> serde_json::Value {
+fn run_pinned_by_bless(
+    id: &str,
+    run: &Run,
+    budget: Option<usize>,
+    inputs: bool,
+) -> serde_json::Value {
     let (kind, value) = match &run.outcome {
         Outcome::Returned(value) => ("returns", value.clone()),
         Outcome::Aborted(_) => {
@@ -160,6 +216,9 @@ fn run_pinned_by_bless(id: &str, run: &Run, budget: Option<usize>) -> serde_json
     }
     if let Some(budget) = budget {
         pin["budget"] = budget.into();
+    }
+    if inputs {
+        pin["inputs"] = true.into();
     }
     pin
 }
@@ -205,6 +264,15 @@ fn accepts_conformance_fixtures_that_pin_a_run() {
             .strip_prefix("tests/fixtures/conformance/")
             .and_then(|path| path.strip_suffix("/src/main.sr"))
             .unwrap_or_else(|| panic!("{id}: a run fixture needs src/main.sr"));
+        let given = fixture_inputs(&root.join(dir)).unwrap_or_else(|why| panic!("{id}: {why}"));
+        if !bless && given.is_some() != expected.inputs {
+            panic!(
+                "{id}: the pin's `inputs: true` and the fixture's `inputs.json` go together; \
+                 re-bless after adding or removing the file"
+            );
+        }
+        let has_inputs = given.is_some();
+        let given = given.unwrap_or_default();
         let project = TempProject::new("conformance-run");
         for file in ["src/main.sr", "types/main.srd"] {
             if let Ok(text) = std::fs::read_to_string(root.join(dir).join(file)) {
@@ -215,7 +283,7 @@ fn accepts_conformance_fixtures_that_pin_a_run() {
             budget: expected.budget,
             ..Limits::default()
         };
-        let run = run_project_with(&project, limits);
+        let run = run_project_given(&project, limits, &given);
         // A second run of a fresh copy must match the
         // first byte for byte: its outcome, report and destruction log.
         let again = TempProject::new("conformance-run");
@@ -226,7 +294,7 @@ fn accepts_conformance_fixtures_that_pin_a_run() {
         }
         assert_eq!(
             format!("{run:?}"),
-            format!("{:?}", run_project_with(&again, limits)),
+            format!("{:?}", run_project_given(&again, limits, &given)),
             "{id}: repeated runs must be byte-identical"
         );
         // Iterations of a `parallel for` run in no order (03 §10.02): last
@@ -234,12 +302,13 @@ fn accepts_conformance_fixtures_that_pin_a_run() {
         // same, though the log's order may differ.
         let text = std::fs::read_to_string(root.join(source)).unwrap_or_default();
         if text.contains("parallel for") {
-            let reversed = run_project_with(
+            let reversed = run_project_given(
                 &again,
                 Limits {
                     reverse_parallel: true,
                     ..limits
                 },
+                &given,
             );
             let sorted = |log: &[String]| {
                 let mut log = log.to_vec();
@@ -258,7 +327,7 @@ fn accepts_conformance_fixtures_that_pin_a_run() {
             actual.insert(
                 id.to_owned(),
                 crate::manifest::FixtureActual {
-                    run: Some(run_pinned_by_bless(id, &run, expected.budget)),
+                    run: Some(run_pinned_by_bless(id, &run, expected.budget, has_inputs)),
                     ..Default::default()
                 },
             );
@@ -312,6 +381,7 @@ fn rejects_a_run_pin_with_the_wrong_printed_messages() {
         printed: vec!["hello".to_owned()],
         short_of_memory: None,
         steps_left: None,
+        changed_files: Vec::new(),
     };
     let pin = |printed: serde_json::Value| -> ExpectedRun {
         serde_json::from_value(serde_json::json!({ "returns": "0", "printed": printed })).unwrap()

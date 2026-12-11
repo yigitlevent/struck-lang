@@ -9,6 +9,7 @@
 //! owns, and a read of a moved value is a fault, not a guess.
 
 mod eval;
+pub(crate) mod inputs;
 #[cfg(test)]
 mod table_property_tests;
 #[cfg(test)]
@@ -48,6 +49,10 @@ pub(crate) struct Run {
     pub short_of_memory: Option<(usize, usize)>,
     /// The steps the run had left of `Limits.steps` when it ended.
     pub steps_left: Option<u64>,
+    /// Each file the run wrote, with its text, by path (04 §11.01.06 "Run
+    /// inputs").
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub changed_files: Vec<(String, String)>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -134,8 +139,20 @@ pub(crate) struct Limits {
 /// errors.
 #[cfg(test)]
 pub(crate) fn run_with(checked: &CheckedProject, entry: &str, limits: Limits) -> Run {
+    run_with_inputs(checked, entry, limits, &inputs::RunInputs::default())
+}
+
+/// [`run_with`], the run given `inputs` (04 §11.01.06 "Run inputs").
+#[cfg(test)]
+pub(crate) fn run_with_inputs(
+    checked: &CheckedProject,
+    entry: &str,
+    limits: Limits,
+    inputs: &inputs::RunInputs,
+) -> Run {
     let mut interpreter = Interpreter::new(checked);
     let found = interpreter.entry(entry);
+    interpreter.inputs = inputs::Inputs::new(inputs.clone());
     run_found(checked, &mut interpreter, found, entry, limits)
 }
 
@@ -207,6 +224,7 @@ fn run_found<'a>(
         printed: std::mem::take(&mut interpreter.printed),
         short_of_memory: interpreter.short_of_memory,
         steps_left: interpreter.steps_left,
+        changed_files: std::mem::take(&mut interpreter.inputs).changed_files(),
     }
 }
 
@@ -762,6 +780,10 @@ pub(crate) struct Interpreter<'a> {
     thread_results: Vec<Option<Value<'a>>>,
     /// See [`Limits::reverse_parallel`].
     reverse_parallel: bool,
+    /// What the run's `io` operations read and write; the defaults unless
+    /// the run is given inputs (04 §11.01.06 "Run inputs").
+    #[cfg_attr(not(test), allow(dead_code))]
+    inputs: inputs::Inputs,
 }
 
 impl<'a> Interpreter<'a> {
@@ -783,6 +805,7 @@ impl<'a> Interpreter<'a> {
             bindings: None,
             thread_results: Vec::new(),
             reverse_parallel: false,
+            inputs: inputs::Inputs::default(),
         }
     }
 
