@@ -494,6 +494,16 @@ pub fn build_for(
     compile(&ir, &imports, options, out)
 }
 
+/// The linker flag that drops the sections nothing reaches: Apple's linker
+/// spells it `-dead_strip`; GNU `ld`, LLD and `wasm-ld` `--gc-sections`.
+fn unreached_sections_flag(triple: &str) -> &'static str {
+    if triple.contains("-apple-") {
+        "-Wl,-dead_strip"
+    } else {
+        "-Wl,--gc-sections"
+    }
+}
+
 /// Compiles the LLVM IR `ir` with the runtime and the options' link files
 /// into `out`, with `clang` at the options' level for their target.
 /// `imports` names the `extern` item of each imported symbol, for link
@@ -522,11 +532,17 @@ pub fn compile(
         .arg(optimize)
         .arg(format!("--target={}", options.target.triple))
         .arg("-w")
-        .arg("-pthread");
+        .arg("-pthread")
+        // One section per function and per datum, so the link can drop
+        // what nothing reaches (04 §11.02.01 "The standard library and the
+        // C runtime").
+        .args(["-ffunction-sections", "-fdata-sections"]);
     if output == Output::Object {
         // A relocatable link: one object with the program and the runtime,
-        // without the runtime's `main`.
+        // without the runtime's `main`. Its user's link drops the rest.
         command.args(["-r", "-DSTRUCK_NO_MAIN"]);
+    } else {
+        command.arg(unreached_sections_flag(options.target.triple));
     }
     if options.standalone {
         command.arg("-DSTRUCK_STANDALONE");

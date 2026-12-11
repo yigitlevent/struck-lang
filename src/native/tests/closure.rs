@@ -243,6 +243,76 @@ fn accepts_an_object_file_that_a_c_program_links() {
     );
 }
 
+/// The symbols an executable built from `source` defines and imports,
+/// as `nm` lists them; `None` without `clang` or `nm`.
+fn linked_symbols(source: &str, options: BuildOptions) -> Option<(String, String)> {
+    let nm = |args: &[&str], exe: &std::path::Path| {
+        std::process::Command::new("nm")
+            .args(args)
+            .arg(exe)
+            .output()
+            .ok()
+            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+    };
+    if !clang_available() || nm(&["--version"], std::path::Path::new("")).is_none() {
+        eprintln!("skipping native symbols: clang or nm is not on PATH");
+        return None;
+    }
+    let project = TempProject::with_source("native-symbols", source);
+    let loaded = load_project(project.path()).unwrap();
+    let exe = project.path().join("program");
+    let built = on_large_stack({
+        let exe = exe.clone();
+        move || build_for(&check_project(loaded), Some("main"), &options, &exe)
+    });
+    built.unwrap_or_else(|error| panic!("the program builds: {error}"));
+    Some((nm(&["--defined-only"], &exe)?, nm(&["-u"], &exe)?))
+}
+
+/// The link keeps only the runtime functions a program reaches
+/// (04 §11.02.01): a program that starts no thread imports no thread
+/// library function, in every build mode.
+#[test]
+fn accepts_a_program_without_threads_linked_without_the_thread_code() {
+    for mode in [Mode::Debug, Mode::Release, Mode::Small] {
+        let options = BuildOptions {
+            standalone: true,
+            ..BuildOptions::for_mode(mode)
+        };
+        let Some((defined, imported)) =
+            linked_symbols("let main(): i32 { print(\"hello\"); return 0; }", options)
+        else {
+            return;
+        };
+        assert!(
+            !imported.contains("pthread_create") && !defined.contains("struck_thread_start"),
+            "{mode:?} links the thread code: {imported}"
+        );
+        assert!(
+            !defined.contains("struck_arena_alloc"),
+            "{mode:?} links functions it doesn't call: {defined}"
+        );
+    }
+}
+
+/// A program that starts a thread keeps the thread code.
+#[test]
+fn accepts_a_program_with_a_thread_linked_with_the_thread_code() {
+    let Some((defined, imported)) = linked_symbols(
+        "let main(): i32 {\
+           let handle = Thread.spawn(move () => { return 2; });\
+           return JoinHandle.join(move handle);\
+         }",
+        BuildOptions::default(),
+    ) else {
+        return;
+    };
+    assert!(
+        imported.contains("pthread_create") && defined.contains("struck_thread_start"),
+        "the thread code is linked: {defined}"
+    );
+}
+
 /// An executable needs an entry function; an object doesn't.
 #[test]
 fn rejects_an_executable_without_an_entry() {
