@@ -1073,6 +1073,48 @@ fn rejects_a_default_body_calling_a_method_the_trait_lacks() {
     assert_eq!(codes(&diagnostics), ["T0036"], "{diagnostics:?}");
 }
 
+// In a default body `Self` is the implementing type as a type parameter, so
+// `Self.unit()` calls the trait's associated function (01 §05.04.01).
+#[test]
+fn accepts_self_call_in_a_default_body() {
+    let types = "trait Shape = {\
+            let unit(): Self;\
+            let area(this): f64;\
+            let unitArea(): f64 { return Self.unit().area(); }\
+         }";
+    let diagnostics = check_source(types, "let main(): i32 { return 0; }");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+// The trait knows neither the variants nor the fields of the type it is
+// implemented for (01 §05.04.01).
+#[test]
+fn rejects_self_variant_in_a_default_body() {
+    let types = "trait Shape = {\
+            let unit(): Self;\
+            let pick(): Self { return Self.Circle { radius: 1.0 }; }\
+            let blank(): Self { return Self { side: 1.0 }; }\
+         }";
+    let project = TempProject::with_files("typecheck", types, "let main(): i32 { return 0; }");
+    let mut resolved = resolve_project(&load_project(project.path()).unwrap());
+    assert_eq!(
+        codes(&resolved.diagnostics),
+        ["R0007"],
+        "`Self.Circle` names no associated type {:?}",
+        resolved.diagnostics
+    );
+    let diagnostics = crate::driver::analyze(&mut resolved).diagnostics;
+    assert_eq!(
+        codes(&diagnostics),
+        ["R0007", "T0008", "T0008"],
+        "{diagnostics:?}"
+    );
+    assert!(
+        diagnostics[2].message.contains("type parameter"),
+        "the message says why the record cannot be built {diagnostics:?}"
+    );
+}
+
 // Impls inherit the body.
 #[test]
 fn accepts_an_impl_that_leaves_out_a_default_method() {

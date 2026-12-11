@@ -8,6 +8,34 @@ Some features of the compiler are designed with agents in mind. The goal is to g
 
 Struck is a compiled systems programming language. It has no garbage collector, the compiler proves memory safety at compile time, and the compiler answers questions about your program for you, your editor and coding agents.
 
+## Main concepts
+
+### Ownership
+
+Every value has one owner, and the value is destroyed when its owner goes out of scope, so there is no garbage collector and no manual `free`. A parameter states what the function does with its argument: a plain parameter only reads it, `mut` changes it in place, and `move` takes it so the caller can no longer use it. The caller writes the same word at the call site, so reading a call tells you what happens to each argument. The compiler proves every use at compile time: no use after a move, no change while something else reads, no reference that outlives its value. See [§06.01](./docs/design/02-memory/06.01-ownership-and-borrowing/index.md).
+
+### Data-oriented by default
+
+Struck lays data out for the way programs loop over it. A `table` stores each field of its rows as its own contiguous column (structure of arrays), so a loop over one field reads only that field's memory and fits the cache and SIMD. Columns are ordinary slices you can loop over and zip together, rows are short borrowed views, and a table can hand out stable handles to its rows or keep them sorted by a key. When one record after another suits the data better, `Vec` stores it that way. See [§07.01](./docs/design/02-memory/07.01-soa-first-collections.md) and [§07.02](./docs/design/02-memory/07.02-column-and-row-access/index.md).
+
+### Pipelines that compile to one loop
+
+`|>` passes a value to the next call, so `map`, `filter`, `zip` and `sum` read as one chain from top to bottom. Each step is eager: it returns a whole collection, so what you read is what runs. A chain of pure steps that ends in a consuming step such as `sum`, `fold` or a `for` loop is guaranteed to run as a single loop with no intermediate collection, in every build mode, debug included. The rule depends only on the source, so you, and an agent, can tell from the code alone whether a pipeline allocates. See [§09.04](./docs/design/03-functional/09.04-pipelines-and-transformations/index.md).
+
+### Effects
+
+The compiler computes what each function may do besides compute its result: allocate, panic, do IO, change outside state, block, or run unsafe code. Effects pass up the call chain, so a function that calls an allocating function allocates too, and tools show each function's effects. `@effects(...)` is written only where there is no body to read, such as a trait method or a foreign function. Some places refuse an effect: a destructor may not allocate, and a pipeline step with `io` is not fused. See [§09.03](./docs/design/03-functional/09.03-pure-functions-and-effects/index.md).
+
+### Schemas and code
+
+A package keeps its types apart from its code: `types/*.srd` files hold the type declarations and signatures, and `src/*.sr` files hold the function bodies. Types need no import, so every module sees the package's whole data model. A reader, or an agent, can learn what a package works with from its schemas without opening a single body. See [§15.12](./docs/design/06-syntax/15.12-modules-visibility-and-imports.md).
+
+### The compiler answers questions
+
+The compiler serves what it knows about a program (types, symbols and their references, diagnostics, effects, memory layouts) through a versioned interface called SAI. The language server, the `struck` commands and coding agents all ask it instead of guessing from the text, and every diagnostic comes with a code that `struck explain` turns into the rule and the fix. An agent spends fewer tokens because the compiler does the reading for it. See [§11.03](./docs/design/04-compiler/11.03-semantic-analysis-and-the-agent-interface/index.md).
+
+## A first look
+
 ```struck
 // Reads the list. The caller keeps it.
 let best(entries: Slice<Entry>): i32 {
@@ -19,41 +47,10 @@ let best(entries: Slice<Entry>): i32 {
 }
 
 // Changes the list and takes the entry.
-@effects(alloc)
 let record(mut entries: Vec<Entry>, move entry: Entry) {
   Vec.push(mut entries, move entry);
 }
 ```
-
-## The ideas
-
-| Idea | What it means |
-| --- | --- |
-| Ownership | Every value has one owner. A parameter says whether the function reads, changes or takes its argument, and a call shows it: `record(mut entries, move entry)`. |
-| Tables | A `table` stores each field as its own column. It is the main collection, because that layout is what fast programs use. |
-| Pipelines | `\|>` chains steps such as `map` and `filter`. The compiler turns a chain into one loop that allocates nothing. |
-| Effects | A signature says what a function may do: allocate, panic, do IO, block, or use unsafe code. |
-| Schemas and code | `types/*.srd` files hold types and signatures. `src/*.sr` files hold the bodies. |
-| The compiler answers | The compiler serves what it knows about a program through one versioned interface, SAI. |
-
-## Why the compiler answers questions
-
-Struck infers a lot so that you write little. A program doesn't say how long a value is borrowed or what a result views: the compiler works it out. So the text of a program doesn't hold everything that is true about it, and you need a way to ask.
-
-SAI, the Struck Agent Interface, is that way. It answers what a name is, what is wrong, how a type is laid out in memory, and how to fix, format or rename code. The `struck` commands, the language server and coding agents all use it, so no tool guesses from the text. That is why a large part of the work in this repository goes into SAI.
-
-## Status
-
-Struck is in development and the language still changes. Use it to try the ideas, not for work you need to keep.
-
-| Part | State |
-| --- | --- |
-| Checker | Types, ownership, borrowing, effects and C layout are checked, with a conformance suite. |
-| Native programs | `struck build` compiles through LLVM. It needs `clang` on your `PATH`. |
-| Tools | `struck check`, `build`, `test`, `fmt`, `fix`, `explain` and `inspect`, the SAI server and a language server. |
-| Editor | A VS Code extension: highlighting, diagnostics, hover, rename, completion, formatting and tests. |
-| In progress | Parameter modes are replacing reference types (`&T`), so examples in some pages use the older form. |
-| Not built | WebAssembly, more native targets and the package manager. |
 
 ## Try it
 

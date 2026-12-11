@@ -18,6 +18,7 @@ mod protocol;
 mod raw_pointers;
 mod rename;
 mod scope;
+mod self_path;
 mod signature;
 mod sorted_tables;
 mod symbols;

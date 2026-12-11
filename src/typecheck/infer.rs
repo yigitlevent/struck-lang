@@ -1998,14 +1998,19 @@ impl<'a> TypeChecker<'a> {
         };
         let Some(fields) = fields else {
             if !matches!(record_type, Type::Error | Type::Variable(_)) {
-                self.error(
-                    "T0008",
+                // A type parameter, `Self` in a default body among them, has
+                // no fields its generic body knows (01 §05.04.01).
+                let message = if let Type::Parameter { name, .. } = &record_type {
+                    format!(
+                        "type `{name}` is a type parameter: its fields are not known here, so it cannot be constructed with record fields; call one of its functions"
+                    )
+                } else {
                     format!(
                         "type `{}` cannot be constructed with record fields",
                         display_type(&record_type)
-                    ),
-                    module.source.range(expression.span),
-                );
+                    )
+                };
+                self.error("T0008", message, module.source.range(expression.span));
             }
             for initializer in initializers {
                 match initializer {

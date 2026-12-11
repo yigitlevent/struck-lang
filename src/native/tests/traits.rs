@@ -520,3 +520,25 @@ fn accepts_a_float_bound_for_both_float_types_natively() {
         "17.5",
     );
 }
+
+// `Self` heads a static call, a record and a variant in an impl, the
+// generic one included (01 §05.04.01).
+#[test]
+fn accepts_self_as_the_head_of_an_expression_path_natively() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/conformance/self-path/valid/impl-forms");
+    let schema = std::fs::read_to_string(fixture.join("types/main.srd")).unwrap();
+    let source = std::fs::read_to_string(fixture.join("src/main.sr")).unwrap();
+    returns_project(&schema, &source, "8");
+}
+
+// `Self.unit()` in a default body calls each impl's own `unit`
+// (01 §05.04.01).
+#[test]
+fn accepts_self_call_in_an_inherited_default_body_natively() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/conformance/self-path/valid/default-body");
+    let schema = std::fs::read_to_string(fixture.join("types/main.srd")).unwrap();
+    let source = std::fs::read_to_string(fixture.join("src/main.sr")).unwrap();
+    returns_project(&schema, &source, "43");
+}

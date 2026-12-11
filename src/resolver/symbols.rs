@@ -850,7 +850,7 @@ impl<'a> ModuleResolver<'a> {
             }
             ExpressionKind::Record { type_path, fields } => {
                 if let Some(path) = type_path {
-                    self.resolve_type_path(path, expression.span, expression.id);
+                    self.resolve_expression_path(path, expression.span, expression.id);
                 }
                 for field in fields {
                     match field {
@@ -999,6 +999,45 @@ impl<'a> ModuleResolver<'a> {
         }
         for argument in &ty.associated {
             self.resolve_type(&argument.ty);
+        }
+    }
+
+    /// The type path at the head of an expression: `Self` in an impl is the
+    /// impl's type by name, as if the name were written, and `Self.Circle`
+    /// its variant (01 §05.04.01). Any other path, and `Self` in a trait or
+    /// outside an impl, is a type path.
+    fn resolve_expression_path(&mut self, path: &[String], span: Span, node: NodeId) {
+        let target = match (path.first(), &self.self_type) {
+            (Some(head), Some(target)) if head == "Self" && self.trait_self.is_none() => {
+                target.clone()
+            }
+            _ => return self.resolve_type_path(path, span, node),
+        };
+        let key = match path {
+            [_] => Some(target.clone()),
+            [_, name] => self
+                .symbols
+                .get(&(
+                    module_id(&target.module),
+                    Namespace::Variant,
+                    SymbolKey::member_name(&target.name, name),
+                ))
+                .map(|symbol| symbol.key.clone()),
+            _ => None,
+        };
+        let range = self.module.source.range(span);
+        match key {
+            Some(key) => self.references.push(ResolvedReference {
+                name: path.join("."),
+                range,
+                node: self.module.key(node),
+                target: ReferenceTarget::Global(key),
+            }),
+            None => self.error(
+                "R0007",
+                format!("`{}` is not a variant of `{}`", path.join("."), target.name),
+                range,
+            ),
         }
     }
 
@@ -1170,6 +1209,12 @@ impl<'a> ModuleResolver<'a> {
             self.resolve_expression(value);
             return;
         };
+        // `Self.from(x)`: the impl's type, or the trait's `Self` in a
+        // default body (01 §05.04.01).
+        if name == "Self" {
+            self.resolve_expression_path(std::slice::from_ref(name), value.span, value.id);
+            return;
+        }
         let has_local = self
             .scopes
             .iter()
@@ -1225,6 +1270,14 @@ impl<'a> ModuleResolver<'a> {
     }
 
     pub(super) fn resolve_value_name(&mut self, name: &str, span: Span, node: NodeId) {
+        if name == "Self" {
+            self.error(
+                "R0005",
+                "`Self` names a type, not a value: call one of its functions, as in `Self.from(x)`",
+                self.module.source.range(span),
+            );
+            return;
+        }
         if !self.find_value_name(name, span, node) {
             let range = self.module.source.range(span);
             self.error("R0005", format!("name `{name}` is not declared"), range);

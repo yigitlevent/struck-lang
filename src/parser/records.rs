@@ -329,7 +329,13 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn parse_path(&mut self) -> Option<Vec<String>> {
-        let (first, _) = self.expect_identifier("expected a type or value path")?;
+        // `Self.Circle { … }` and `Self { … }` (01 §05.04.01).
+        let (first, _) = if self.at_keyword(Keyword::Self_) {
+            let span = self.bump().span;
+            ("Self".to_owned(), span)
+        } else {
+            self.expect_identifier("expected a type or value path")?
+        };
         let mut path = vec![first];
         while self.at_symbol(Symbol::Dot) && matches!(self.peek_n(1).kind, TokenKind::Identifier) {
             self.bump();
@@ -339,7 +345,10 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn looks_like_typed_record(&self) -> bool {
-        if !matches!(self.current().kind, TokenKind::Identifier) {
+        if !matches!(
+            self.current().kind,
+            TokenKind::Identifier | TokenKind::Keyword(Keyword::Self_)
+        ) {
             return false;
         }
         let mut offset = 1;

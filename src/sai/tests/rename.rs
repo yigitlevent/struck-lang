@@ -282,3 +282,22 @@ fn rejects_renaming_a_method_named_as_a_value() {
     assert_eq!(error.sai_code, "rename.unsupported", "{error:?}");
     assert_eq!(read(&project, "src/main.sr"), source);
 }
+
+// A `.sr` body that leaves out its types takes them from the `.srd`
+// signature: a rename of the type edits the signature's text, which the
+// body copies (06 §15.06 "Signatures in `.srd`, bodies in `.sr`").
+#[test]
+fn accepts_renaming_a_type_named_in_a_signature_the_body_copies() {
+    let project = TempProject::with_files(
+        "sai",
+        "type Square = { side: f64; }\nimpl Square = { let double(): Square; }\n",
+        "impl Square = {\n  let double() { return Square { side: 2.0 }; }\n}\n",
+    );
+    let sai = sai(&project);
+    rename(&sai, "main", "Square", "type", "Block").unwrap();
+    let types = read(&project, "types/main.srd");
+    assert!(
+        !types.contains("Square") && types.matches("Block").count() == 3,
+        "{types}"
+    );
+}

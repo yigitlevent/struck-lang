@@ -772,6 +772,20 @@ impl<'a> Parser<'a> {
                     span: token.span,
                 })
             }
+            TokenKind::Keyword(Keyword::Self_) if self.looks_like_typed_record() => {
+                let type_path = self.parse_path()?;
+                self.parse_record_expression(token.span.start, Some(type_path))
+            }
+            // `Self` heads a path as a type name does (01 §05.04.01); the
+            // resolver gives it the impl's type.
+            TokenKind::Keyword(Keyword::Self_) => {
+                let span = self.bump().span;
+                Some(Expression {
+                    id: self.node_id(),
+                    kind: ExpressionKind::Name("Self".to_owned()),
+                    span,
+                })
+            }
             // `this` is valid as an expression — it's the receiver parameter (type: &Self).
             TokenKind::Keyword(Keyword::This) => {
                 let span = self.bump().span;

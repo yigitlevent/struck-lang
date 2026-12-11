@@ -962,6 +962,7 @@ impl<'a> Interpreter<'a> {
             if let Some((ty, type_arguments)) = parameter {
                 let method = self.method(&ty, name)?;
                 let mut bindings = self.impl_bindings(&method, &ty, &type_arguments);
+                bindings.extend(self.inherited_bindings(&method, name, &ty, &type_arguments));
                 bindings.extend(self.call_bindings(callee));
                 let arguments = self.arguments(Vec::new(), first, arguments)?;
                 self.bindings = Some(bindings);
@@ -1005,11 +1006,18 @@ impl<'a> Interpreter<'a> {
                     let values = arguments.into_iter().flatten().collect();
                     return self.collection(call, &ty.name, name, values, range);
                 }
-                return self.apply(
+                // An inherited default body runs with its trait's
+                // parameters bound to this type (01 §05.04.01).
+                let mut bindings = self.inherited_bindings(&method, name, &ty, &[]);
+                bindings.extend(self.call_bindings(callee));
+                self.bindings = (!bindings.is_empty()).then_some(bindings);
+                let result = self.apply(
                     Value::Function(method.module, method.body),
                     arguments,
                     range,
                 );
+                self.bindings = None;
+                return result;
             }
             if self
                 .checked
@@ -1078,6 +1086,37 @@ impl<'a> Interpreter<'a> {
                 (
                     *parameter,
                     self.checked.analysis.types.instantiate(ty, &subst),
+                )
+            })
+            .collect()
+    }
+
+    /// The bindings of an inherited default body (01 §05.04.01): its
+    /// trait's parameters, `Self` among them, as the impl for `ty` with
+    /// `arguments` gives them. None for a method the impl writes.
+    fn inherited_bindings(
+        &self,
+        method: &Method<'a>,
+        name: &str,
+        ty: &SymbolKey,
+        arguments: &[Type],
+    ) -> HashMap<NodeKey, Type> {
+        let Some(inherited) = self
+            .checked
+            .analysis
+            .types
+            .inherited
+            .get(&(method.target, name.to_owned()))
+        else {
+            return HashMap::new();
+        };
+        let impl_bindings = self.impl_bindings(method, ty, arguments);
+        inherited
+            .iter()
+            .map(|(node, ty)| {
+                (
+                    *node,
+                    self.checked.analysis.types.instantiate(ty, &impl_bindings),
                 )
             })
             .collect()
@@ -1354,25 +1393,8 @@ impl<'a> Interpreter<'a> {
         // A generic method's frame binds the call's type arguments, and an
         // inherited body its trait's parameters as the impl gives them.
         let mut bindings = self.call_bindings(callee);
-        if let Some(inherited) = self
-            .checked
-            .analysis
-            .types
-            .inherited
-            .get(&(method.target, name.to_owned()))
-        {
-            let impl_bindings = match self.receiver_type(receiver) {
-                Some(Type::Named(ty, type_arguments)) => {
-                    self.impl_bindings(&method, &ty, &type_arguments)
-                }
-                _ => HashMap::new(),
-            };
-            bindings.extend(inherited.iter().map(|(node, ty)| {
-                (
-                    *node,
-                    self.checked.analysis.types.instantiate(ty, &impl_bindings),
-                )
-            }));
+        if let Some(Type::Named(ty, type_arguments)) = self.receiver_type(receiver) {
+            bindings.extend(self.inherited_bindings(&method, name, &ty, &type_arguments));
         }
         self.bindings = (!bindings.is_empty()).then_some(bindings);
         let result = self.apply(Value::Function(method.module, method.body), values, range);
