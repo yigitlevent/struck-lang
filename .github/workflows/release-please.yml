@@ -10,7 +10,8 @@ name: Release Please
 # release-please-config.json and .release-please-manifest.json configure it.
 #
 # A release made with GITHUB_TOKEN starts no other workflow, so this one calls
-# the build and publish workflows itself.
+# the build and publish workflows itself. After any release it merges `main`
+# into `dev`, so `dev` has the new versions and changelogs.
 
 on:
   push:
@@ -30,6 +31,7 @@ jobs:
     name: Release Please
     runs-on: ubuntu-latest
     outputs:
+      released: ${{ steps.release.outputs.releases_created == 'true' }}
       # The root package's outputs carry no path prefix; editors/vscode's do.
       struck_released: ${{ steps.release.outputs.release_created == 'true' }}
       struck_tag: ${{ steps.release.outputs.tag_name }}
@@ -62,3 +64,24 @@ jobs:
     with:
       tag: ${{ needs.release-please.outputs.vscode_tag }}
     secrets: inherit
+
+  sync-dev:
+    name: Merge main into dev
+    needs: release-please
+    if: needs.release-please.outputs.released == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: dev
+          fetch-depth: 0
+      # A conflict fails this job: merge `main` into `dev` by hand that time.
+      - name: Merge and push
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git merge --no-edit origin/main
+          git push origin dev
