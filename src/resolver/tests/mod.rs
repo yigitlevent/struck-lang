@@ -735,6 +735,13 @@ fn rejects_a_user_type_named_like_a_prelude_type() {
         .find(|d| d.code == "R0017")
         .unwrap_or_else(|| panic!("{:?}", resolved.diagnostics));
     assert_eq!(diagnostic.primary.path, "types/main.srd");
+    // R0017 is the one error: no R0001 in the prelude beside it.
+    assert_eq!(
+        resolver_codes(&resolved),
+        ["R0017"],
+        "{:?}",
+        resolved.diagnostics
+    );
 }
 
 // `RawBuffer` is the standard library's own; a project

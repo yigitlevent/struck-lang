@@ -8,7 +8,8 @@ use crate::effect::EffectSet;
 use crate::project::{ModuleKind, PRELUDE_NAMES, PRELUDE_PATH};
 
 /// Reports a type declared in two different schema files (R0001). A duplicate
-/// inside one file is reported when its symbol is inserted.
+/// inside one file is reported when its symbol is inserted, and one of a
+/// prelude name is R0017's.
 pub(super) fn check_unique_type_names(
     modules: &[ResolvedModule],
     diagnostics: &mut Vec<Diagnostic>,
@@ -22,6 +23,11 @@ pub(super) fn check_unique_type_names(
             let Some((name, span)) = declared_type_name(&declaration.kind) else {
                 continue;
             };
+            // A project type with a prelude name is R0017, at the
+            // project's declaration (02 §08.02.02).
+            if module.source_path == PRELUDE_PATH && PRELUDE_NAMES.contains(&name) {
+                continue;
+            }
             match first_declarations.get(name) {
                 Some(first) if first.path != module.source_path => {
                     let mut diagnostic = Diagnostic::error(
