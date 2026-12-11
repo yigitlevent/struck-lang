@@ -78,11 +78,7 @@ pub(super) fn check_layers(output: &mut ResolvedProject) {
         if manifest.stl.contains(&layer) {
             continue;
         }
-        let message = format!(
-            "`{owner}` is in the standard library's `{}` layer, which `struck.json` doesn't enable; add \"{}\" to its `stl`",
-            layer.name(),
-            layer.name()
-        );
+        let message = layer_message(owner, layer);
         // A string literal with parts names `String` once per piece, all
         // at the literal (06 §15.09): one report.
         if diagnostics.iter().any(|diagnostic: &Diagnostic| {
@@ -134,7 +130,52 @@ pub(super) fn check_layers(output: &mut ResolvedProject) {
             }
         }
     }
+    // A layer left out is not loaded (02 §08.02), so its names don't
+    // resolve: the unknown name is M0007 too.
+    for diagnostic in &mut output.diagnostics {
+        if !matches!(diagnostic.code.as_str(), "R0005" | "R0007") {
+            continue;
+        }
+        let Some(name) = named(&output.modules, &diagnostic.primary) else {
+            continue;
+        };
+        let Some(layer) = crate::project::layer_of(name) else {
+            continue;
+        };
+        if manifest.stl.contains(&layer) {
+            continue;
+        }
+        *diagnostic = Diagnostic::error(
+            "M0007",
+            layer_message(name, layer),
+            diagnostic.primary.clone(),
+        );
+    }
     output.diagnostics.extend(diagnostics);
+}
+
+/// The M0007 message for `name`, of `layer`.
+fn layer_message(name: &str, layer: crate::project::manifest::StlLayer) -> String {
+    format!(
+        "`{name}` is in the standard library's `{}` layer, which `struck.json` doesn't enable; add \"{}\" to its `stl`",
+        layer.name(),
+        layer.name()
+    )
+}
+
+/// The name a diagnostic's range starts with, in a module's source.
+fn named<'a>(modules: &'a [ResolvedModule], range: &SourceRange) -> Option<&'a str> {
+    let module = modules
+        .iter()
+        .find(|module| module.source_path == range.path)?;
+    let text = module
+        .source
+        .text()
+        .get(range.start_byte as usize..range.end_byte as usize)?;
+    let end = text
+        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .unwrap_or(text.len());
+    (end > 0).then(|| &text[..end])
 }
 
 /// The span of each `parallel for` in a module.

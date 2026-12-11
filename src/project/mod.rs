@@ -171,8 +171,8 @@ pub use path::normalize_source_path;
 #[cfg(test)]
 pub(crate) use prelude::set_test_prelude;
 pub use prelude::{
-    prelude_modules, prelude_text, PreludeOverride, PRELUDE_CODE_PATH, PRELUDE_LAYERS,
-    PRELUDE_MODULE, PRELUDE_NAMES, PRELUDE_PATH,
+    layered_prelude, loaded_layers, prelude_modules, prelude_text, PreludeOverride, LAYER_NEEDS,
+    PRELUDE_CODE_PATH, PRELUDE_LAYERS, PRELUDE_MODULE, PRELUDE_NAMES, PRELUDE_PATH,
 };
 pub use scan::load_project;
 

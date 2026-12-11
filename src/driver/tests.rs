@@ -105,6 +105,22 @@ fn prints_check_time_of_each_pass() {
         .and_then(|count| count.parse().ok())
         .unwrap_or(25);
     let project = sized_project("timed", modules);
+    // `STRUCK_CHECK_STL=alloc,collections` checks with that `stl` list,
+    // which leaves the other layers out (02 §08.02).
+    if let Ok(layers) = std::env::var("STRUCK_CHECK_STL") {
+        let listed: Vec<String> = layers
+            .split(',')
+            .filter(|layer| !layer.is_empty())
+            .map(|layer| format!("\"{layer}\""))
+            .collect();
+        project.write(
+            "struck.json",
+            &format!(
+                r#"{{ "name": "timed", "version": "0.1.0", "stl": [{}] }}"#,
+                listed.join(", ")
+            ),
+        );
+    }
     let loaded = load_project(project.path()).unwrap();
     let lines: usize = loaded
         .modules

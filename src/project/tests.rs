@@ -629,3 +629,109 @@ fn rejects_io_error_without_the_io_layer() {
     let diagnostics = diagnostics_of(&project);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
+
+/// The prelude's diagnostics when it holds only the `loaded` layers.
+fn prelude_diagnostics(
+    project: &TempProject,
+    loaded: [bool; 5],
+) -> Vec<crate::diagnostic::Diagnostic> {
+    let mut loaded_project = crate::project::load_project(&project.0).expect("the project loads");
+    let (schema, code) = crate::project::layered_prelude(loaded);
+    loaded_project.prelude = crate::project::PreludeOverride {
+        schema: Some(schema),
+        code: Some(code),
+    };
+    crate::driver::check_project(loaded_project)
+        .analysis
+        .diagnostics
+}
+
+// 02 §08.02 "Layer needs": each layer with the layers it needs checks
+// clean, and leaving out any of them breaks it.
+#[test]
+fn accepts_each_layer_with_the_layers_it_needs() {
+    use crate::project::{loaded_layers, PRELUDE_LAYERS};
+    let project = TempProject::with_source("layer-needs", "let main(): i32 { return 0; }");
+    for layer in PRELUDE_LAYERS {
+        let loaded = loaded_layers(&[layer]);
+        let diagnostics = prelude_diagnostics(&project, loaded);
+        assert!(diagnostics.is_empty(), "{layer}: {diagnostics:?}");
+        for (index, other) in PRELUDE_LAYERS.iter().enumerate() {
+            if !loaded[index] || *other == layer {
+                continue;
+            }
+            let mut fewer = loaded;
+            fewer[index] = false;
+            assert!(
+                !prelude_diagnostics(&project, fewer).is_empty(),
+                "{layer} needs {other}, which the table lists but the text doesn't use"
+            );
+        }
+    }
+}
+
+// 02 §08.02: a layer `stl` leaves out, and no loaded layer needs, is
+// blank in the prelude's text, which keeps every position.
+#[test]
+fn accepts_a_prelude_without_the_layers_stl_leaves_out() {
+    let project = TempProject::with_source("layers-left-out", "let main(): i32 { return 0; }");
+    project.write(
+        "struck.json",
+        r#"{ "name": "demo", "version": "0.1.0", "stl": ["alloc", "collections"] }"#,
+    );
+    let loaded = crate::project::load_project(&project.0).expect("the project loads");
+    let modules = crate::project::prelude_modules(&loaded);
+    let full = [
+        crate::project::prelude_text(crate::project::PRELUDE_PATH).unwrap(),
+        crate::project::prelude_text(crate::project::PRELUDE_CODE_PATH).unwrap(),
+    ];
+    assert_eq!(modules.len(), 2);
+    for (module, full) in modules.iter().zip(full) {
+        let text = module.source.text();
+        assert_eq!(text.len(), full.len(), "{}", module.source_path);
+        assert!(!text.contains("Mutex"), "no `concurrent` text");
+        assert!(!text.contains("IoError"), "no `io` text");
+        let start = full.find("Vec").unwrap();
+        assert_eq!(text.find("Vec"), Some(start), "`Vec` keeps its position");
+        assert_eq!(text.lines().count(), full.lines().count());
+    }
+    assert!(diagnostics_of(&project).is_empty());
+}
+
+// 02 §08.02: a project without a manifest, or that lists every layer,
+// loads the whole prelude.
+#[test]
+fn accepts_every_layer_without_a_manifest() {
+    let project = TempProject::with_source("layers-all", "let main(): i32 { return 0; }");
+    let loaded = crate::project::load_project(&project.0).expect("the project loads");
+    let modules = crate::project::prelude_modules(&loaded);
+    assert_eq!(
+        modules[0].source.text(),
+        crate::project::prelude_text(crate::project::PRELUDE_PATH).unwrap()
+    );
+    assert_eq!(
+        modules[1].source.text(),
+        crate::project::prelude_text(crate::project::PRELUDE_CODE_PATH).unwrap()
+    );
+}
+
+// 02 §08.02: a name of a layer that isn't loaded is M0007 at the name,
+// not an unknown name.
+#[test]
+fn rejects_a_name_of_a_layer_not_loaded_as_m0007_alone() {
+    let source =
+        "let main(): i32 {\n    let zero: i64 = 0;\n    let m = Mutex.new(zero);\n    return 0;\n}";
+    let project = TempProject::with_source("layers-unloaded-name", source);
+    project.write(
+        "struck.json",
+        r#"{ "name": "demo", "version": "0.1.0", "stl": ["alloc", "collections"] }"#,
+    );
+    let diagnostics = diagnostics_of(&project);
+    let codes: Vec<&str> = diagnostics.iter().map(|d| d.code.as_str()).collect();
+    assert_eq!(codes, ["M0007"], "{diagnostics:?}");
+    let range = &diagnostics[0].primary;
+    assert_eq!(
+        &source[range.start_byte as usize..range.end_byte as usize],
+        "Mutex"
+    );
+}
