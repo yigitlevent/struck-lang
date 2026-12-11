@@ -15,6 +15,13 @@ impl<'a> TypeChecker<'a> {
         let module = &self.project.modules[module_index];
         let literal_variant = self.literal_variant_type(expression, expected.as_ref());
         let inferred = match &expression.kind {
+            // A piped value its short stage checked first (06 §15.08
+            // "Pipeline-directed names").
+            _ if !self.state.pretyped.is_empty()
+                && self.state.pretyped.contains_key(&module.key(expression.id)) =>
+            {
+                self.state.pretyped[&module.key(expression.id)].clone()
+            }
             // `let c: Code = 42;` builds the union's literal variant `42`.
             _ if literal_variant.is_some() => literal_variant.unwrap_or(Type::Error),
             // A `$` has the type of the parameter it stands for.
@@ -843,6 +850,11 @@ impl<'a> TypeChecker<'a> {
     ) -> Type {
         let module = &self.project.modules[module_index];
         if operator == BinaryOperator::Pipeline {
+            // `v |> sum` where `sum` names nothing in scope: `Vec.sum`
+            // (06 §15.08 "Pipeline-directed names").
+            if let Some(ty) = self.infer_open_stage(module_index, left, right, expected) {
+                return ty;
+            }
             // `lhs |> f(a)` is the call `f(lhs, a)` and `lhs |> f(a, $)`
             // is `f(a, lhs)` (03 §09.04), so a stage finds the same callees a
             // call does: `x |> Option.unwrapOr(0)` on a generic prelude

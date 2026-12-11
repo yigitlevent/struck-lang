@@ -1563,3 +1563,67 @@ fn accepts_nested_recursion_with_rec() {
     )]);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
+
+// 06 §15.08 "Pipeline-directed names": a stage's name found nowhere in
+// scope is left open for the type checker, with no resolver diagnostic.
+#[test]
+fn accepts_an_open_pipeline_stage_without_a_resolver_diagnostic() {
+    let project = TempProject::with_source(
+        "resolver",
+        "let main(): i32 {\n  let v: Vec<i32> = Vec.new();\n  let a = v |> sum();\n  let b = v |> len;\n  return a;\n}\n",
+    );
+    let resolved = resolve_project(&load_project(&project.0).unwrap());
+    assert!(
+        resolved.diagnostics.is_empty(),
+        "an open stage is the checker's: {:?}",
+        resolved.diagnostics
+    );
+    assert_eq!(
+        resolved.open_stages.len(),
+        2,
+        "both stages stay open: {:?}",
+        resolved.open_stages
+    );
+}
+
+#[test]
+fn accepts_a_local_name_as_a_stage_in_the_resolver() {
+    let project = TempProject::with_source(
+        "resolver",
+        "let sum(v: Vec<i32>): i32 { return 0; }\nlet main(): i32 {\n  let v: Vec<i32> = Vec.new();\n  return v |> sum;\n}\n",
+    );
+    let resolved = resolve_project(&load_project(&project.0).unwrap());
+    assert!(
+        resolved.diagnostics.is_empty(),
+        "{:?}",
+        resolved.diagnostics
+    );
+    assert!(
+        resolved.open_stages.is_empty(),
+        "a name in scope is resolved where it is: {:?}",
+        resolved.open_stages
+    );
+    assert!(
+        resolved
+            .references
+            .iter()
+            .any(|reference| reference.name == "sum"
+                && matches!(&reference.target, ReferenceTarget::Global(key) if key.name == "sum")),
+        "the stage names the local function"
+    );
+}
+
+#[test]
+fn rejects_an_unknown_name_outside_a_stage_in_the_resolver() {
+    let project = TempProject::with_source(
+        "resolver",
+        "let main(): i32 {\n  let v: Vec<i32> = Vec.new();\n  return sum(v);\n}\n",
+    );
+    let resolved = resolve_project(&load_project(&project.0).unwrap());
+    assert!(
+        codes_of(&resolved.diagnostics).contains(&"R0005"),
+        "the short form is only a stage's: {:?}",
+        resolved.diagnostics
+    );
+    assert!(resolved.open_stages.is_empty());
+}

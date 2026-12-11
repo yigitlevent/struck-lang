@@ -62,7 +62,7 @@ let area(shape: Shape): i32 {
 - Passing a value by value moves it: the caller can't use it afterward (O0001). Types that are `Copy`, such as `i32`, are copied instead.
 - `&value` lends the value for reading, `&mut value` for changing it; the value must be declared `let mut`. While it is lent mutably, nothing else may use it (O0004).
 - A function's effects (`alloc`, `io`, …) are computed from its body: don't write `@effects` on a function or test with a body (W0006). It is written only where there is no body to read: a trait method, an `Fn` bound, an `extern` item.
-- Collection operations are called through their type: `Vec.push(&mut values, 4)`, or piped: `values |> Vec.len()`.
+- Collection operations are called through their type: `Vec.push(&mut values, 4)`. A pipeline stage leaves the type out: `values |> len()` calls `Vec.len` (06 §15.08 "Pipeline-directed names").
 
 ```struck
 let consume(point: Point): i32 {

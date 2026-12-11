@@ -26,6 +26,7 @@ impl<'a> TypeChecker<'a> {
                 span,
                 type_qualifier,
                 call: None,
+                stage: None,
             });
             return result;
         }

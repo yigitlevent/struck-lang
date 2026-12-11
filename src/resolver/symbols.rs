@@ -86,6 +86,7 @@ pub(super) struct ModuleResolver<'a> {
     pub(super) references: Vec<ResolvedReference>,
     pub(super) locals: Vec<super::LocalBinding>,
     pub(super) captures: BTreeMap<NodeKey, Vec<Capture>>,
+    pub(super) open_stages: BTreeSet<NodeKey>,
     pub(super) diagnostics: Vec<Diagnostic>,
 }
 
@@ -127,6 +128,7 @@ impl<'a> ModuleResolver<'a> {
             references: Vec::new(),
             locals: Vec::new(),
             captures: BTreeMap::new(),
+            open_stages: BTreeSet::new(),
             diagnostics: Vec::new(),
         }
     }
@@ -766,6 +768,14 @@ impl<'a> ModuleResolver<'a> {
                 self.resolve_value_name(name, expression.span, expression.id)
             }
             ExpressionKind::Unary { operand, .. } => self.resolve_expression(operand),
+            ExpressionKind::Binary {
+                operator: crate::ast::BinaryOperator::Pipeline,
+                left,
+                right,
+            } => {
+                self.resolve_expression(left);
+                self.resolve_stage(right);
+            }
             ExpressionKind::Tuple(elements) => {
                 for element in elements {
                     self.resolve_expression(element);
@@ -1168,6 +1178,35 @@ impl<'a> ModuleResolver<'a> {
     }
 
     pub(super) fn resolve_value_name(&mut self, name: &str, span: Span, node: NodeId) {
+        if !self.find_value_name(name, span, node) {
+            let range = self.module.source.range(span);
+            self.error("R0005", format!("name `{name}` is not declared"), range);
+        }
+    }
+
+    /// A pipeline stage: a callee that is an unqualified name found nowhere
+    /// in scope is left open for the type checker (06 §15.08
+    /// "Pipeline-directed names").
+    fn resolve_stage(&mut self, stage: &Expression) {
+        let (callee, arguments) = match &stage.kind {
+            ExpressionKind::Call { callee, arguments } => (callee.as_ref(), arguments.as_slice()),
+            _ => (stage, &[][..]),
+        };
+        let ExpressionKind::Name(name) = &callee.kind else {
+            self.resolve_expression(stage);
+            return;
+        };
+        if !self.find_value_name(name, callee.span, callee.id) {
+            self.open_stages.insert(self.module.key(callee.id));
+        }
+        for argument in arguments {
+            self.resolve_expression(argument);
+        }
+    }
+
+    /// Records the reference `name` makes when it is in scope; `false`
+    /// when it is found nowhere.
+    fn find_value_name(&mut self, name: &str, span: Span, node: NodeId) -> bool {
         let range = self.module.source.range(span);
         let reference = self.module.key(node);
         if let Some((depth, local)) = self
@@ -1215,7 +1254,7 @@ impl<'a> ModuleResolver<'a> {
                     declaration,
                 });
             }
-            return;
+            return true;
         }
 
         let current_module = module_id(&self.module.module_path);
@@ -1257,7 +1296,7 @@ impl<'a> ModuleResolver<'a> {
                 node: reference,
                 target: ReferenceTarget::Global(symbol.key.clone()),
             });
-            return;
+            return true;
         }
 
         // For unqualified names, also check variants — a bare variant name like
@@ -1282,10 +1321,9 @@ impl<'a> ModuleResolver<'a> {
                     target: ReferenceTarget::GlobalVariant(module_part, variant_name.to_owned()),
                 });
             }
-            return;
+            return true;
         }
-
-        self.error("R0005", format!("name `{name}` is not declared"), range);
+        false
     }
 
     /// R0011: `this` is valid only as a method's first parameter (06 §15.06).

@@ -176,6 +176,11 @@ pub struct ResolvedProject {
     pub reference_index: BTreeMap<NodeKey, ReferenceTarget>,
     /// Each lambda's captures, keyed by the lambda expression.
     pub captures: BTreeMap<NodeKey, Vec<Capture>>,
+    /// The pipeline stages whose callee is an unqualified name found
+    /// nowhere in scope, keyed by that name's node: the type checker looks
+    /// each up in the namespace of the piped value's type (06 §15.08
+    /// "Pipeline-directed names").
+    pub open_stages: BTreeSet<NodeKey>,
     /// Each type parameter, keyed by its declaring node.
     pub type_parameters: BTreeMap<NodeKey, TypeParameterInfo>,
     /// `Self.Item` written in an `impl Trait for Type` block, keyed by the
@@ -319,6 +324,7 @@ pub fn resolve_project(project: &Project) -> ResolvedProject {
         output.references.extend(resolver.references);
         output.locals.extend(resolver.locals);
         output.captures.extend(resolver.captures);
+        output.open_stages.extend(resolver.open_stages);
         output.type_parameters.extend(resolver.type_parameter_info);
         output.associated_types.extend(resolver.associated_types);
         output.projections.extend(resolver.projections);

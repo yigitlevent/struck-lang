@@ -169,6 +169,7 @@ impl Finder<'_> {
             end_byte: end as u32,
         };
         self.reference(start, end, word, &range)
+            .or_else(|| self.pipeline_stage(word, &range))
             .or_else(|| self.method_call(start, end, word, &range))
             .or_else(|| self.field_access(start, end, word, &range))
             .or_else(|| self.builtin_path(start, end, word, &range))
@@ -262,6 +263,19 @@ impl Finder<'_> {
                 mode: None,
             }),
         }
+    }
+
+    /// A short pipeline stage's name, `sum` in `v |> sum`: the function the
+    /// checker found in the piped value's namespace, `Vec.sum` (06 §15.08
+    /// "Pipeline-directed names").
+    fn pipeline_stage(&self, word: &str, range: &SourceRange) -> Option<SymbolAt> {
+        let stage = self
+            .types()
+            .pipeline_names
+            .values()
+            .find(|stage| stage.range == *range)?;
+        let key = stage.owner.member(word, SymbolKind::Method);
+        Some(self.global(&key, word, range, self.expression_type(range)))
     }
 
     /// The name of a method call, `sum` in `p.sum()`: the method of the

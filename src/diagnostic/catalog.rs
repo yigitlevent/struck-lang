@@ -902,6 +902,12 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         cause: "`View<T>` and `ViewMut<T>` are results, never parameters (02 §06.01.07): a parameter that reads is `x: T`, and one that writes is `mut x: T`. The proven repair removes `View`, or writes `mut` in place of `ViewMut`.",
     },
     DiagnosticCode {
+        code: "T0085",
+        summary: "A short pipeline stage's function doesn't take the piped value",
+        rule: "type.stage_takes_value",
+        cause: "A stage written with an unqualified name finds the function of that name in the piped value's namespace (06 §15.08 \"Pipeline-directed names\"), and that function doesn't take a value of its type first, as `Vec.withCapacity` doesn't. Call it qualified.",
+    },
+    DiagnosticCode {
         code: "O0001",
         summary: "Use of moved value",
         rule: "ownership.use_after_move",

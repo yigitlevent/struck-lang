@@ -5,11 +5,11 @@
 //! forms they saw before modes.
 
 use crate::ast::{
-    Block, DeclarationKind, Expression, ExpressionKind, Function, Parameter, ParameterMode,
-    Pattern, PatternKind, RecordInitializer, ReferenceKind, Statement, UnaryOperator,
-    VariantPayload,
+    BinaryOperator, Block, DeclarationKind, Expression, ExpressionKind, Function, Parameter,
+    ParameterMode, Pattern, PatternKind, RecordInitializer, ReferenceKind, Statement,
+    UnaryOperator, VariantPayload,
 };
-use crate::resolver::{ModuleId, NodeKey, ResolvedProject};
+use crate::resolver::{ModuleId, NodeKey, ReferenceTarget, ResolvedProject};
 
 use super::{Elaboration, Type, TypeCheckOutput, TypedExpression};
 use crate::source::SourceRange;
@@ -37,15 +37,30 @@ pub fn elaborate(project: &mut ResolvedProject, types: &mut TypeCheckOutput) {
             )
         })
         .collect();
+    // The qualifiers of short pipeline stages (06 §15.08
+    // "Pipeline-directed names") took fresh nodes in the checker.
+    let mut taken: HashMap<ModuleId, u32> = HashMap::new();
+    for (key, name) in &types.pipeline_names {
+        let last = name
+            .call
+            .map_or(name.qualifier.0, |call| call.0.max(name.qualifier.0));
+        let next = taken.entry(key.module).or_default();
+        *next = (*next).max(last + 1);
+    }
+    let mut qualifiers = Vec::new();
     for module in &mut project.modules {
         if !modules.contains(&module.id) {
             continue;
         }
         let mut walker = Walker {
             module: module.id,
-            next: module.ast.node_count,
+            next: module
+                .ast
+                .node_count
+                .max(taken.get(&module.id).copied().unwrap_or(0)),
             known: &known,
             added: HashMap::new(),
+            qualifiers: Vec::new(),
             types,
         };
         for declaration in &mut module.ast.declarations {
@@ -68,7 +83,9 @@ pub fn elaborate(project: &mut ResolvedProject, types: &mut TypeCheckOutput) {
             }
         }
         module.ast.node_count = walker.next;
+        qualifiers.append(&mut walker.qualifiers);
     }
+    project.reference_index.extend(qualifiers);
 }
 
 struct Walker<'t> {
@@ -79,6 +96,8 @@ struct Walker<'t> {
     known: &'t HashMap<NodeKey, (Type, SourceRange)>,
     /// The range of each node the walk added.
     added: HashMap<NodeKey, SourceRange>,
+    /// The type each short stage's qualifier names.
+    qualifiers: Vec<(NodeKey, ReferenceTarget)>,
     types: &'t mut TypeCheckOutput,
 }
 
@@ -253,6 +272,14 @@ impl Walker<'_> {
     }
 
     fn expression(&mut self, expression: &mut Expression) {
+        if let ExpressionKind::Binary {
+            operator: BinaryOperator::Pipeline,
+            right,
+            ..
+        } = &mut expression.kind
+        {
+            self.qualify_stage(right);
+        }
         self.children(expression);
         let key = self.key(expression.id);
         let marked = matches!(
@@ -373,6 +400,56 @@ impl Walker<'_> {
             _ if marked => self.unmark(expression),
             _ => {}
         }
+    }
+
+    /// A short stage written as the call the checker found: `v |> sum`
+    /// becomes `v |> Vec.sum()` (06 §15.08 "Pipeline-directed names").
+    fn qualify_stage(&mut self, stage: &mut Expression) {
+        let callee_id = match &stage.kind {
+            ExpressionKind::Call { callee, .. } => callee.id,
+            _ => stage.id,
+        };
+        let Some(entry) = self.types.pipeline_names.get(&self.key(callee_id)).cloned() else {
+            return;
+        };
+        let qualify = |callee: &mut Expression| {
+            let ExpressionKind::Name(name) = &mut callee.kind else {
+                return;
+            };
+            let name = std::mem::take(name);
+            callee.kind = ExpressionKind::Field {
+                value: Box::new(Expression {
+                    id: entry.qualifier,
+                    kind: ExpressionKind::Name(entry.owner.name.clone()),
+                    span: callee.span,
+                }),
+                name,
+            };
+        };
+        match (&mut stage.kind, entry.call) {
+            (ExpressionKind::Call { callee, .. }, _) => qualify(callee),
+            (_, Some(call)) => {
+                let span = stage.span;
+                let mut callee = std::mem::replace(
+                    stage,
+                    Expression {
+                        id: call,
+                        kind: ExpressionKind::Placeholder,
+                        span,
+                    },
+                );
+                qualify(&mut callee);
+                stage.kind = ExpressionKind::Call {
+                    callee: Box::new(callee),
+                    arguments: Vec::new(),
+                };
+            }
+            (_, None) => return,
+        }
+        self.qualifiers.push((
+            self.key(entry.qualifier),
+            ReferenceTarget::Global(entry.owner),
+        ));
     }
 
     /// The checked type of `key`.

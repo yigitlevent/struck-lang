@@ -66,7 +66,7 @@ impl<'a> TypeChecker<'a> {
             end: span.start + "parallel".len() as u32,
         });
         let mut uses = Uses {
-            references: self.references,
+            references: self.references.written,
             module,
             outer: *span,
             binding: *binding_span,

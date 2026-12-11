@@ -76,6 +76,13 @@ pub(super) struct Declarations {
 /// in.
 #[derive(Default)]
 pub(super) struct InferenceState {
+    /// The type of a piped value checked before its stage, by node: the
+    /// value is checked once, and its stage's call reads the type here
+    /// (06 §15.08 "Pipeline-directed names").
+    pub(super) pretyped: HashMap<NodeKey, Type>,
+    /// The next fresh node id of each module, for the qualifiers of short
+    /// stages.
+    pub(super) next_nodes: HashMap<crate::resolver::ModuleId, u32>,
     pub(super) local_types: BTreeMap<NodeKey, Type>,
     pub(super) local_mutability: BTreeMap<NodeKey, bool>,
     pub(super) substitutions: HashMap<u32, Type>,
@@ -185,6 +192,7 @@ pub(super) struct Output {
     pub(super) type_arguments: BTreeMap<NodeKey, Vec<(NodeKey, Type)>>,
     pub(super) bound_receivers: BTreeMap<NodeKey, ReceiverMode>,
     pub(super) method_calls: BTreeMap<NodeKey, MethodCall>,
+    pub(super) pipeline_names: BTreeMap<NodeKey, super::PipelineName>,
     pub(super) allocations: BTreeMap<NodeKey, Allocation>,
     pub(super) fn_bound_arguments: BTreeSet<NodeKey>,
     /// Expression statements of type `never` (`panic("…");`): a body

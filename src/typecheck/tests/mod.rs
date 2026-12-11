@@ -16,6 +16,7 @@ mod literals;
 mod modes;
 mod parallel;
 mod pattern;
+mod pipeline_names;
 mod pipelines;
 mod projection;
 mod tables;

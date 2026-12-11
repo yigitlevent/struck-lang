@@ -38,6 +38,7 @@ mod operators;
 mod parallel;
 mod places;
 mod projection;
+mod stages;
 pub(crate) use projection::normalize_projections;
 mod propagation;
 mod setup;
@@ -272,6 +273,23 @@ pub enum MethodVia {
     Dynamic,
 }
 
+/// A pipeline stage written with an unqualified name that the checker found
+/// in the namespace of the piped value's type (06 §15.08
+/// "Pipeline-directed names"): [`elaborate::elaborate`] writes the stage
+/// as the call `Owner.name(...)` the stages after the checker read.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PipelineName {
+    /// The stage's name, as written.
+    pub range: SourceRange,
+    /// The type whose function the stage calls.
+    pub owner: SymbolKey,
+    /// The node of the qualifier the source doesn't write.
+    pub qualifier: NodeId,
+    /// For a stage written without parentheses (`v |> len`), the node of
+    /// the call it becomes.
+    pub call: Option<NodeId>,
+}
+
 /// One method call as the checker resolved it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MethodCall {
@@ -350,6 +368,9 @@ pub struct TypeCheckOutput {
     pub bound_receivers: BTreeMap<NodeKey, ReceiverMode>,
     /// Each method call, keyed by its callee expression.
     pub method_calls: BTreeMap<NodeKey, MethodCall>,
+    /// Each short pipeline stage, keyed by its name expression (06 §15.08
+    /// "Pipeline-directed names").
+    pub pipeline_names: BTreeMap<NodeKey, PipelineName>,
     /// Each generic impl's target as a pattern over its type parameters
     /// (`Tagged<T, i32>`, `T` for a blanket impl), keyed by the target's
     /// type expression, with the parameters in order: a receiver's type binds them.
@@ -454,6 +475,10 @@ struct FieldConstraint {
     /// Set when the access is a method call's callee: what a bound's
     /// method needs once the receiver turns out to be a type parameter.
     call: Option<DeferredCall>,
+    /// Set for a short pipeline stage whose piped value's type was still
+    /// unknown: the stage, checked once the type is known (06 §15.08
+    /// "Pipeline-directed names").
+    stage: Option<Box<stages::DeferredStage>>,
 }
 
 /// A method call on a receiver whose type was still unknown: the callee's
@@ -463,9 +488,23 @@ struct DeferredCall {
     receiver: places::ReceiverFacts,
 }
 
+/// The resolver's references, and the type each short pipeline stage was
+/// found in (06 §15.08 "Pipeline-directed names"): the stage is checked as
+/// the call `Type.name(...)`, whose qualifier the source doesn't write.
+struct References<'a> {
+    written: &'a BTreeMap<NodeKey, ReferenceTarget>,
+    qualifiers: BTreeMap<NodeKey, ReferenceTarget>,
+}
+
+impl References<'_> {
+    fn get(&self, key: &NodeKey) -> Option<&ReferenceTarget> {
+        self.written.get(key).or_else(|| self.qualifiers.get(key))
+    }
+}
+
 struct TypeChecker<'a> {
     project: &'a ResolvedProject,
-    references: &'a BTreeMap<NodeKey, ReferenceTarget>,
+    references: References<'a>,
     declarations: state::Declarations,
     state: state::InferenceState,
     deferred: state::Deferred,
@@ -488,7 +527,10 @@ impl<'a> TypeChecker<'a> {
             .collect();
         Self {
             project,
-            references: &project.reference_index,
+            references: References {
+                written: &project.reference_index,
+                qualifiers: BTreeMap::new(),
+            },
             declarations: state::Declarations {
                 symbols,
                 ..Default::default()
@@ -631,6 +673,7 @@ impl<'a> TypeChecker<'a> {
             implementations: self.declarations.implementations,
             bound_receivers: self.output.bound_receivers,
             method_calls: self.output.method_calls,
+            pipeline_names: self.output.pipeline_names,
             impl_patterns: self.declarations.impl_patterns,
             impl_trait_arguments: self.declarations.impl_trait_arguments,
             allocations,

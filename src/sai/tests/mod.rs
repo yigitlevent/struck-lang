@@ -11,6 +11,7 @@ mod format;
 mod generic;
 mod layout;
 mod modes;
+mod pipeline_names;
 mod protocol;
 mod rename;
 mod scope;
