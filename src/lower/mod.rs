@@ -940,7 +940,7 @@ fn is_prelude(key: &SymbolKey) -> bool {
 /// or call methods of numbers.
 /// Their bodies are lowered, except the ones that only call themselves:
 /// those operations are compiler-known and wait for a later slice.
-const LOWERED_PRELUDE_TYPES: [&str; 39] = [
+const LOWERED_PRELUDE_TYPES: [&str; 40] = [
     "Box",
     "Wrapping",
     "Saturating",
@@ -968,6 +968,7 @@ const LOWERED_PRELUDE_TYPES: [&str; 39] = [
     "AtomicI64",
     "AtomicU64",
     "AtomicUsize",
+    "AtomicPtr",
     "Thread",
     "JoinHandle",
     "RawThread",

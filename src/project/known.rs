@@ -830,6 +830,12 @@ pub const THREAD_FACTS: &[ThreadFact] = &[
         why: "",
     },
     ThreadFact {
+        ty: "AtomicPtr",
+        send: Grant::Yes,
+        sync: Grant::Yes,
+        why: "",
+    },
+    ThreadFact {
         ty: "RawCell",
         send: Grant::IfArgs {
             send: true,
@@ -1005,6 +1011,7 @@ pub const LAYERS: &[(&str, crate::project::manifest::StlLayer)] = {
         ("AtomicI64", Concurrent),
         ("AtomicU64", Concurrent),
         ("AtomicUsize", Concurrent),
+        ("AtomicPtr", Concurrent),
         ("Thread", Concurrent),
         ("JoinHandle", Concurrent),
         ("Scope", Concurrent),

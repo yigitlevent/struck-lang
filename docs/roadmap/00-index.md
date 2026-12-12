@@ -31,7 +31,7 @@ The work still to do, in order. The design documents in [`docs/design/`](../desi
 | Official packages | [Command-line packages](03-official-packages.md#command-line-packages) | Argument parsing, logging and the terminal. | 3 |
 | Official packages | [Graphics and interface packages](03-official-packages.md#graphics-and-interface-packages) | Color, images, the GPU, text, 2D drawing, web views and browser components. | 7 |
 | Official packages | [Game and simulation packages](03-official-packages.md#game-and-simulation-packages) | Grids, noise, spatial structures and Steam. | 4 |
-| Concurrency | [Concurrency](04-concurrency.md) | Message passing, tasks, signals, atomics and thread tools. | 7 |
+| Concurrency | [Concurrency](04-concurrency.md) | Message passing, tasks, signals, atomics and thread tools. | 6 |
 | Performance | [Performance](05-performance.md) | Optimizations the compiler guarantees or reports, and the benchmark thresholds that check them. | 9 |
 | Targets | [Targets](06-targets.md) | More native targets, WebAssembly, JavaScript interop and the platform layer. | 8 |
 | Tooling | [Semantic model and agents](07-tooling.md#semantic-model-and-agents) | SAI operations, what the model holds, and the adapters agents use. | 3 |
@@ -41,7 +41,7 @@ The work still to do, in order. The design documents in [`docs/design/`](../desi
 | Tooling | [Compiler internals](07-tooling.md#compiler-internals) | Check time, the interpreter and what lowering covers: no change to the language. | 4 |
 | Tooling | [Editor and formatting](07-tooling.md#editor-and-formatting) | Editor features served over the semantic model, other editors, and formatter rules. | 2 |
 | Bugs | [Bugs](08-bugs.md) | Defects with no feature to fix them in. | 3 |
-| **Total** | | | **149** |
+| **Total** | | | **148** |
 
 ## Columns and rules
 

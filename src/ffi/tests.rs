@@ -333,3 +333,15 @@ fn accepts_a_table_with_a_note_for_each_column_left_out() {
     );
     assert_eq!(all.len(), 2, "nothing else {all:?}");
 }
+
+// 02 §06.04.03: what an `AtomicPtr` gives is a raw pointer, read only
+// inside `unsafe` (02 §06.06).
+#[test]
+fn rejects_reading_through_an_atomic_pointer_outside_unsafe() {
+    let all = diagnostics(
+        "",
+        "let main(): i32 {\n    let mut x = 1;\n    let shared = AtomicPtr.new(PointerMut.of(mut x));\n    return PointerMut.read(shared.load());\n    }",
+    );
+    assert_eq!(by_code(&all, "U0001").len(), 1, "{all:?}");
+    assert!(by_code(&all, "R0005").is_empty(), "{all:?}");
+}
