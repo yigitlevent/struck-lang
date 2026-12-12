@@ -56,7 +56,13 @@ impl<'a> Lookups<'a> {
         module: ModuleId,
         expression: &TypeExpression,
     ) -> Option<Type> {
-        written_type(self.project, self.references, module, expression)
+        written_type(
+            self.project,
+            self.references,
+            &self.types.alias_expansions,
+            module,
+            expression,
+        )
     }
 
     pub(crate) fn expression_type(

@@ -26,7 +26,7 @@ pub(super) fn contents(
                     .map(|field| &field.ty)
                     .collect(),
                 TypeDefinition::Nominal(base) => vec![base],
-                TypeDefinition::Schema(_) => continue,
+                TypeDefinition::Schema(_) | TypeDefinition::Alias(_) => continue,
             };
             let key = SymbolKey {
                 module: module.module_path.clone(),

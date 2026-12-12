@@ -5,6 +5,7 @@ use crate::resolver::{resolve_project, CaptureKind, SymbolKind};
 use crate::test_support::TempProject;
 use std::path::PathBuf;
 
+mod aliases;
 mod alloc;
 mod assets;
 mod basics;

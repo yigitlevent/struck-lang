@@ -19,7 +19,7 @@
 | --- | --- |
 | [FP §5](#fp-5-variant-typed-errors) variants given to a generic parameter | 194 |
 | [FP §6](#fp-6-collections-in-pipelines) consuming forms, [FP §12](#fp-12-functional-but-in-place-guaranteed) in-place updates | 60 |
-| [FP §7](#fp-7-smaller-gaps) type aliases and list literals | 59 |
+| [FP §7](#fp-7-smaller-gaps) list literals | 59 |
 | [FP §13](#fp-13-column-queries-on-tables) column queries | 61 |
 | [Testing §3](#testing-3-tests-with-parameters), [Testing §4](#testing-4-what-struck-test-does-by-itself) | 44 |
 | [Testing §5](#testing-5-trait-laws-for-free) | 45 |
@@ -74,7 +74,6 @@ let pushed(v: Vec<Token>, x: Token): Vec<Token> {
 
 | Gap | Today | Idea |
 | --- | --- | --- |
-| Type aliases | `type Parsed = Result<(i64, usize), CalcError>;` is a parse error, so the calculator writes that type out 8 times | `type` alias in `.srd`, transparent to the checker |
 | List literals | No `[a, b, c]`: test cases can't be written as data, so `main` adds up ten calls | `Array` literal, plus `Vec.from([…])` |
 
 ### Beyond syntax

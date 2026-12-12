@@ -440,6 +440,18 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         cause: "A test file under `tests/` is never part of a build, so nothing in it can be exported (05 §13.08).",
     },
     DiagnosticCode {
+        code: "R0029",
+        summary: "An alias that names itself",
+        rule: "resolution.alias_cycle",
+        cause: "An alias names another type (01 §05.08). One that reaches itself, directly or through other aliases (`type A = B; type B = Option<A>;`), names no type; a type that holds itself is a record or union declared with its own name.",
+    },
+    DiagnosticCode {
+        code: "R0030",
+        summary: "An impl on an alias",
+        rule: "resolution.alias_impl",
+        cause: "An alias is another name for a type (01 §05.08), and an impl names the type itself: `impl Point`, not `impl Spot` under `type Spot = Point;`.",
+    },
+    DiagnosticCode {
         code: "T0001",
         summary: "Missing public signature",
         rule: "type.public_signature",

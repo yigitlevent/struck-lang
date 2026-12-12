@@ -238,18 +238,22 @@ pub(super) fn check_export_data(
 pub(super) fn resolve_type_expr(
     module: &ResolvedModule,
     references: &BTreeMap<NodeKey, ReferenceTarget>,
+    aliases: &BTreeMap<NodeKey, Type>,
     expr: &TypeExpression,
 ) -> Type {
     let Some(ReferenceTarget::Global(key)) = references.get(&module.key(expr.id)) else {
         return Type::Error;
     };
-    let base = if key.module == ["builtin"] {
+    // An alias is the type it names (01 §05.08).
+    let base = if let Some(named) = aliases.get(&module.key(expr.id)) {
+        named.clone()
+    } else if key.module == ["builtin"] {
         primitive_type(&key.name).unwrap_or(Type::Error)
     } else {
         let arguments = expr
             .arguments
             .iter()
-            .map(|argument| resolve_type_expr(module, references, argument))
+            .map(|argument| resolve_type_expr(module, references, aliases, argument))
             .collect();
         Type::Named(key.clone(), arguments)
     };

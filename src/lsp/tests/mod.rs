@@ -537,6 +537,31 @@ fn accepts_hover_on_a_local_bound_to_a_byte_literal_as_u8() {
 }
 
 #[test]
+fn accepts_hover_on_a_type_alias_shows_the_type_it_names() {
+    // 01 §05.08: an alias's hover is its declaration.
+    let types = "type Parsed = Result<(i64, usize), str>;\n";
+    let source = "let parse(): Parsed { return .Ok((1, 2)); }\nlet main(): i32 { return 0; }\n";
+    let project = TempProject::with_files("lsp-hover-alias", types, source);
+    let uri = main_uri(&project);
+    let mut server = Server::new(Encoding::Utf16);
+    open(&mut server, &uri, source);
+    let offset = source.find("Parsed").unwrap();
+    let response = server.request(Request::new(
+        RequestId::from(8),
+        "textDocument/hover".to_owned(),
+        json!({ "textDocument": { "uri": uri }, "position": position_of(source, offset, Encoding::Utf16) }),
+    ));
+    let text = response.result.unwrap_or(Value::Null)["contents"]["value"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        text.contains("type Parsed = Result<(i64, usize), str>"),
+        "the alias and its type {text:?}"
+    );
+}
+
+#[test]
 fn accepts_hover_on_a_section_method_shows_the_signature_its_trait_gives() {
     // 01 §05.04.06: the `.srd` section doesn't write the signature.
     let types = "type Point = { x: i64; }\ntrait Size = { let size(this): i64; }\nimpl Point = { when Size; }\n";

@@ -291,6 +291,13 @@ pub(crate) fn type_inspect(
             json!({ "type": params.r#type }),
         )));
     };
+    // An alias is a type from 1.42.0 (01 §05.08).
+    if !session.at_least("1.42.0") && info.kind == crate::semantic::TypeDefinitionKind::Alias {
+        return Err(SaiCallError::Operation(SaiError::new(
+            "type.not_found",
+            json!({ "type": params.r#type }),
+        )));
+    }
     let mut info = info.clone();
     if !session.at_least("1.24.0") {
         info.derived_traits.clear();

@@ -1199,3 +1199,45 @@ fn rejects_nominal_with_no_base_type() {
         .collect();
     assert_eq!(codes, ["P0001"], "{:?}", output.diagnostics);
 }
+
+// 01 §05.07 rule 5: `type X = T;` without `nominal` is an alias.
+#[test]
+fn accepts_a_type_alias_over_a_plain_and_a_generic_type() {
+    let output = parse_files(
+        "type Parsed = Result<(i64, usize), str>;\
+         type Pair<T> = (T, T);",
+        "",
+    );
+    assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    let DeclarationKind::Type(parsed) = &output.module.declarations[0].kind else {
+        panic!("expected a type declaration");
+    };
+    let TypeDefinition::Alias(target) = &parsed.definition else {
+        panic!("expected an alias {:?}", parsed.definition);
+    };
+    assert!(
+        target.path == ["Result"] && target.arguments.len() == 2,
+        "the target {target:?}"
+    );
+    let DeclarationKind::Type(pair) = &output.module.declarations[1].kind else {
+        panic!("expected a type declaration");
+    };
+    let TypeDefinition::Alias(target) = &pair.definition else {
+        panic!("expected an alias {:?}", pair.definition);
+    };
+    assert!(
+        pair.type_parameters.len() == 1 && target.tuple && target.arguments.len() == 2,
+        "the target {target:?}"
+    );
+}
+
+#[test]
+fn rejects_a_schema_alias() {
+    let output = parse_files("type schema Row = i32;", "");
+    let codes: Vec<&str> = output
+        .diagnostics
+        .iter()
+        .map(|diagnostic| diagnostic.code.as_str())
+        .collect();
+    assert_eq!(codes, ["P0001"], "{:?}", output.diagnostics);
+}

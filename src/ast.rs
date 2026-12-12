@@ -95,6 +95,9 @@ pub enum TypeDefinition {
     /// `type X = nominal T;`: `T`'s representation with its own identity
     /// (01 §05.07).
     Nominal(TypeExpression),
+    /// `type X = T;`: another name for `T`, the same type everywhere (01
+    /// §05.08).
+    Alias(TypeExpression),
 }
 
 #[derive(Clone, Debug, PartialEq)]

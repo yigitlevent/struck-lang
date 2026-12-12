@@ -596,9 +596,12 @@ pub(super) fn type_infos_for_module(
                     Vec::new(),
                 ),
                 TypeDefinition::Nominal(_) => (TypeDefinitionKind::Nominal, Vec::new(), Vec::new()),
+                TypeDefinition::Alias(_) => (TypeDefinitionKind::Alias, Vec::new(), Vec::new()),
             };
             let base = match &type_declaration.definition {
-                TypeDefinition::Nominal(base) => type_expr_for_expression(resolved, module, base),
+                TypeDefinition::Nominal(base) | TypeDefinition::Alias(base) => {
+                    type_expr_for_expression(resolved, module, base)
+                }
                 _ => None,
             };
             let mut fields = fields;
@@ -688,6 +691,14 @@ pub(super) fn type_expr_for_expression(
             )?),
             effects,
             capabilities: written_capabilities(expression),
+        }
+    } else if expression.tuple {
+        TypeExpr::Tuple {
+            elements: expression
+                .arguments
+                .iter()
+                .map(|element| type_expr_for_expression(resolved, module, element))
+                .collect::<Option<_>>()?,
         }
     } else {
         let target = resolved.reference_index.get(&module.key(expression.id))?;

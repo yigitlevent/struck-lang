@@ -108,7 +108,7 @@ pub(super) fn check_function_item(
         // constant, and a `move` parameter is refused (04 §12.05).
         // A nominal type crosses as its base (01 §05.07).
         let written = crate::typecheck::crossing_base(
-            &resolve_type_expr(module, references, ty_expr),
+            &resolve_type_expr(module, references, &checked.alias_expansions, ty_expr),
             &checked.copy_types,
         );
         // A `mut` parameter's type may be written `&mut Table<T>` already.
@@ -182,7 +182,12 @@ pub(super) fn check_function_item(
         parameter_types.push(ty);
     }
     let result = crate::typecheck::crossing_base(
-        &resolve_type_expr(module, references, &function.result),
+        &resolve_type_expr(
+            module,
+            references,
+            &checked.alias_expansions,
+            &function.result,
+        ),
         &checked.copy_types,
     );
     let written = module
@@ -215,7 +220,7 @@ pub(super) fn check_data_item(
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     let ty = crate::typecheck::crossing_base(
-        &resolve_type_expr(module, references, &data.ty),
+        &resolve_type_expr(module, references, &checked.alias_expansions, &data.ty),
         &checked.copy_types,
     );
     check_data_type(module, &data.name, data.span, &ty, records, diagnostics);

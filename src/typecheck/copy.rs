@@ -209,6 +209,8 @@ impl<'a> TypeChecker<'a> {
                 .iter()
                 .map(|field| (None, module_index, field.clone()))
                 .collect(),
+            // Not a type definition: the checker keeps aliases apart.
+            TypeDefinition::Alias(_) => Vec::new(),
             TypeDefinition::Nominal(base) => vec![(
                 None,
                 module_index,

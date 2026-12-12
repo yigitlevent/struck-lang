@@ -46,6 +46,7 @@
       - [§05.06.04 Projection types](design/01-foundation/05.06-type-substitution/05.06.04-projection-types.md)
       - [§05.06.05 Local inference](design/01-foundation/05.06-type-substitution/05.06.05-local-inference.md)
     - [§05.07 Nominal types](design/01-foundation/05.07-nominal-types.md)
+    - [§05.08 Type aliases](design/01-foundation/05.08-type-aliases.md)
   - [02 Memory, data and the standard library](design/02-memory/index.md)
     - [§06.01 Ownership and borrowing](design/02-memory/06.01-ownership-and-borrowing/index.md)
       - [§06.01.01 Borrow lifetimes](design/02-memory/06.01-ownership-and-borrowing/06.01.01-borrow-lifetimes.md)

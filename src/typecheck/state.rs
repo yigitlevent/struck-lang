@@ -13,6 +13,8 @@ pub(super) type MethodOverload = (String, NodeKey, Option<ReceiverMode>, Vec<Typ
 pub(super) struct Declarations {
     pub(super) symbols: BTreeMap<SymbolKey, Symbol>,
     pub(super) type_definitions: BTreeMap<SymbolKey, (usize, TypeDeclaration)>,
+    /// Each `type X = T;`, kept apart from the types it names (01 §05.08).
+    pub(super) aliases: BTreeMap<SymbolKey, (usize, TypeDeclaration)>,
     pub(super) global_types: BTreeMap<SymbolKey, Type>,
     pub(super) global_mutability: BTreeMap<SymbolKey, bool>,
     pub(super) functions: Vec<FunctionEntry>,
@@ -164,6 +166,9 @@ pub(super) struct InferenceState {
     /// Slice<T>` and `s: Slice<T>` name an unsized type without making a
     /// value of it.
     pub(super) names_unsized: bool,
+    /// The aliases whose types are being converted, innermost last: one
+    /// that reaches itself (R0029) stops there.
+    pub(super) expanding_aliases: Vec<SymbolKey>,
 }
 
 /// What can't be decided where it is seen: each list is checked once
@@ -201,6 +206,9 @@ pub(super) struct Deferred {
 #[derive(Default)]
 pub(super) struct Output {
     pub(super) expressions: Vec<TypedExpression>,
+    /// The type each written alias names, keyed by its type expression,
+    /// without the references the use writes (01 §05.08).
+    pub(super) alias_expansions: BTreeMap<NodeKey, Type>,
     /// The range expressions (`a..b`). A range has no type of its own, so
     /// the error type recorded for one does not mean an error.
     pub(super) ranges: BTreeSet<NodeKey>,

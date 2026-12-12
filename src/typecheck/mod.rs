@@ -5,6 +5,7 @@ use crate::resolver::{NodeKey, ReferenceTarget, ResolvedProject, Symbol, SymbolK
 use crate::source::{SourceRange, Span};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+mod aliases;
 mod assets;
 mod bounds;
 mod broken;
@@ -366,6 +367,10 @@ pub struct TypeCheckOutput {
     /// The code the later passes skip (04 §11.01 "What an error switches
     /// off").
     pub broken: Broken,
+    /// The type each written alias names, keyed by its type expression,
+    /// without the references the use writes (01 §05.08): a
+    /// pass that reads a written type reads an alias's here.
+    pub alias_expansions: BTreeMap<NodeKey, Type>,
     pub symbol_types: BTreeMap<SymbolKey, Type>,
     /// The type of each local, keyed by the node that declares it.
     pub local_types: BTreeMap<NodeKey, Type>,
@@ -719,6 +724,7 @@ impl<'a> TypeChecker<'a> {
         let moved_parameters = self.taking_ownership(by_value_parameters);
         TypeCheckOutput {
             broken,
+            alias_expansions: self.output.alias_expansions,
             symbol_types,
             local_types,
             method_types,

@@ -687,8 +687,16 @@ impl<'a> Parser<'a> {
             TypeDefinition::Union(self.parse_variants()?)
         } else if !is_schema && self.take_keyword(Keyword::Nominal) {
             TypeDefinition::Nominal(self.parse_type_expression()?)
+        } else if !is_schema {
+            if !self.at_type_start() {
+                self.unexpected(
+                    "expected a record body, a union variant list, `nominal` and a type, or the type an alias names",
+                );
+                return None;
+            }
+            TypeDefinition::Alias(self.parse_type_expression()?)
         } else {
-            self.unexpected("expected a record body, union variant list or `nominal` and a type");
+            self.unexpected("expected a schema's record body");
             return None;
         };
         self.end_declaration("expected `;` after type declaration");
@@ -1634,6 +1642,16 @@ impl<'a> Parser<'a> {
         }
         self.expect_symbol(Symbol::RightParen, "expected `)` after parameters");
         Some(parameters)
+    }
+
+    /// Whether a type expression can start at the current token.
+    fn at_type_start(&self) -> bool {
+        matches!(self.current().kind, TokenKind::Identifier)
+            || self.at_keyword(Keyword::Dyn)
+            || self.at_keyword(Keyword::Self_)
+            || self.at_symbol(Symbol::LeftParen)
+            || self.at_symbol(Symbol::Ampersand)
+            || self.at_symbol(Symbol::AndAnd)
     }
 
     pub(crate) fn parse_type_expression(&mut self) -> Option<TypeExpression> {

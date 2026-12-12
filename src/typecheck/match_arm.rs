@@ -707,7 +707,9 @@ impl<'a> TypeChecker<'a> {
             TypeDefinition::Schema(fields) | TypeDefinition::Record(fields) => {
                 Some((*module_index, fields.clone()))
             }
-            TypeDefinition::Union(_) | TypeDefinition::Nominal(_) => None,
+            TypeDefinition::Union(_) | TypeDefinition::Nominal(_) | TypeDefinition::Alias(_) => {
+                None
+            }
         }
     }
 

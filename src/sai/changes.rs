@@ -632,7 +632,7 @@ fn written_order(
                         .map(|variant| variant.name.clone())
                         .collect(),
                 ),
-                TypeDefinition::Nominal(_) => continue,
+                TypeDefinition::Nominal(_) | TypeDefinition::Alias(_) => continue,
             };
             found.insert((module.module_path.join(":"), declared.name.clone()), order);
         }

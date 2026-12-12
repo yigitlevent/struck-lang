@@ -125,7 +125,12 @@ impl<'a> TypeChecker<'a> {
                 let DeclarationKind::Impl(implementation) = &declaration.kind else {
                     continue;
                 };
-                if !self.check_impl_parameters(module_index, implementation) {
+                // An impl on an alias is R0030.
+                let on_alias = matches!(
+                    self.references.get(&module.key(implementation.target.id)),
+                    Some(ReferenceTarget::Global(key)) if self.declarations.aliases.contains_key(key)
+                );
+                if on_alias || !self.check_impl_parameters(module_index, implementation) {
                     self.declarations
                         .invalid_impls
                         .insert((module_index, implementation.span.start));

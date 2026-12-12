@@ -355,11 +355,14 @@ pub fn resolve_project(project: &Project) -> ResolvedProject {
         .iter()
         .map(|reference| (reference.node, reference.target.clone()))
         .collect();
+    aliases::check_alias_cycles(&mut output);
+    aliases::check_alias_impls(&mut output);
     reserved::add_rename_repairs(&mut output);
     crate::diagnostic::sort_diagnostics(&mut output.diagnostics);
     output
 }
 
+mod aliases;
 mod destructors;
 pub use destructors::destructor_map;
 mod helpers;

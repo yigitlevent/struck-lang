@@ -165,7 +165,7 @@ impl<'a> Context<'a> {
         let (function_sources, method_sources) = declared_result_sources(project);
         Self {
             lookups,
-            record_fields: record_field_map(project, references),
+            record_fields: record_field_map(project, references, &lookups.types.alias_expansions),
             generic_signatures: generic_signatures(project, references),
             local_declarations: references
                 .values()

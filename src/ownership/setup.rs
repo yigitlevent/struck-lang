@@ -52,14 +52,23 @@ pub(crate) struct RecordFields {
 pub(crate) fn written_type(
     project: &ResolvedProject,
     references: &BTreeMap<NodeKey, ReferenceTarget>,
+    aliases: &BTreeMap<NodeKey, Type>,
     module: ModuleId,
     expression: &TypeExpression,
 ) -> Option<Type> {
     if !expression.references.is_empty() {
         return None;
     }
+    // An alias is the type it names (01 §05.08).
+    let node = NodeKey {
+        module,
+        node: expression.id,
+    };
+    if let Some(ty) = aliases.get(&node) {
+        return Some(ty.clone());
+    }
     let written = |argument: &TypeExpression| {
-        written_type(project, references, module, argument).unwrap_or(Type::Error)
+        written_type(project, references, aliases, module, argument).unwrap_or(Type::Error)
     };
     if let Some(callable) = &expression.callable {
         return Some(Type::DynamicFunction {
@@ -69,10 +78,6 @@ pub(crate) fn written_type(
             capabilities: expression.capabilities,
         });
     }
-    let node = NodeKey {
-        module,
-        node: expression.id,
-    };
     match references.get(&node)? {
         ReferenceTarget::Global(key) if key.kind == SymbolKind::Type => Some(Type::Named(
             key.clone(),
@@ -180,6 +185,7 @@ fn mentioned_parameters(
 pub(crate) fn record_field_map(
     project: &ResolvedProject,
     references: &BTreeMap<NodeKey, ReferenceTarget>,
+    aliases: &BTreeMap<NodeKey, Type>,
 ) -> BTreeMap<SymbolKey, RecordFields> {
     let mut fields = BTreeMap::new();
     for module in &project.modules {
@@ -198,7 +204,7 @@ pub(crate) fn record_field_map(
             let mapped = record_fields
                 .iter()
                 .map(|field| {
-                    let ty = written_type(project, references, module.id, &field.ty);
+                    let ty = written_type(project, references, aliases, module.id, &field.ty);
                     (field.name.clone(), ty, field.is_pub)
                 })
                 .collect();

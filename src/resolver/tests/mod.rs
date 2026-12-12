@@ -1668,3 +1668,29 @@ fn rejects_implementing_the_sealed_float_trait() {
         "the message names who satisfies it: {message:?}"
     );
 }
+
+// 01 §05.08: an alias that reaches itself names no type.
+#[test]
+fn rejects_an_alias_that_reaches_itself() {
+    let project = TempProject::new("resolver-alias-cycle");
+    project.write(
+        "types/main.srd",
+        "type A = B;\ntype B = Option<A>;\ntype L = Vec<L>;\ntype Fine = Option<i32>;\n",
+    );
+    project.write("src/main.sr", "let main(): i32 { return 0; }");
+    let resolved = resolve_project(&load_project(&project.0).unwrap());
+    let cycles: Vec<&str> = resolved
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == "R0029")
+        .map(|diagnostic| diagnostic.message.as_str())
+        .collect();
+    assert_eq!(cycles.len(), 2, "one per cycle {:?}", resolved.diagnostics);
+    assert!(
+        cycles
+            .iter()
+            .any(|message| message.contains("`A` → `B` → `A`"))
+            && cycles.iter().any(|message| message.contains("`L` → `L`")),
+        "each names its path {cycles:?}"
+    );
+}
