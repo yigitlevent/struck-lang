@@ -561,3 +561,37 @@ fn accepts_a_conditional_with_a_piped_else_branch() {
     );
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
+
+// `()` is the `unit` value, with or without white space inside (06 §15.16).
+#[test]
+fn accepts_a_unit_literal() {
+    for (text, start, end) in [("let value = ();", 12, 14), ("let value = ( );", 12, 15)] {
+        let output = parse_code(text);
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+        let DeclarationKind::Binding(binding) = &output.module.declarations[0].kind else {
+            panic!("expected a binding");
+        };
+        assert!(
+            matches!(binding.value.kind, ExpressionKind::Literal(Literal::Unit)),
+            "{:?}",
+            binding.value.kind
+        );
+        assert_eq!(
+            (binding.value.span.start, binding.value.span.end),
+            (start, end)
+        );
+    }
+}
+
+#[test]
+fn accepts_empty_argument_and_parameter_lists_as_before() {
+    let output = parse_code("let f = () => { return g(); };");
+    assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    let DeclarationKind::Binding(binding) = &output.module.declarations[0].kind else {
+        panic!("expected a binding");
+    };
+    let ExpressionKind::Lambda { parameters, .. } = &binding.value.kind else {
+        panic!("expected a lambda, got {:?}", binding.value.kind);
+    };
+    assert!(parameters.is_empty(), "{parameters:?}");
+}

@@ -926,6 +926,7 @@ impl<'a> Lowerer<'a> {
                 Constant::Char(unescape(text).ok_or_else(|| bad("a character"))?)
             }
             Literal::Boolean(value) => Constant::Bool(*value),
+            Literal::Unit => Constant::Unit,
         })
     }
 }

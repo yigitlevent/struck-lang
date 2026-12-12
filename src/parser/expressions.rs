@@ -865,6 +865,17 @@ impl<'a> Parser<'a> {
                     return self.parse_lambda(false, token.span.start);
                 }
                 self.bump();
+                // `()` is the `unit` value (06 §15.16 `primary_expression`).
+                if self.take_symbol(Symbol::RightParen).is_some() {
+                    return Some(Expression {
+                        id: self.node_id(),
+                        kind: ExpressionKind::Literal(Literal::Unit),
+                        span: Span {
+                            start: token.span.start,
+                            end: self.previous().span.end,
+                        },
+                    });
+                }
                 // `(a..b)` is a range as a value (02 §07.06.04 "Sequences").
                 // Only a `..` before the matching `)` tries one, so nested
                 // parentheses are parsed once each.

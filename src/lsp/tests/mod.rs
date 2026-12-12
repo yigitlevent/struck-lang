@@ -1527,3 +1527,26 @@ fn accepts_semantic_tokens_with_their_legend() {
 }
 
 mod inlay_hints;
+
+// A local bound to `()` hovers as `unit` (06 §15.16).
+#[test]
+fn accepts_hover_on_a_local_bound_to_the_unit_literal() {
+    let source = "let main(): i32 {\n  let nothing = ();\n  return 0;\n}\n";
+    let project = TempProject::with_source("lsp-hover-unit", source);
+    let uri = main_uri(&project);
+    let mut server = Server::new(Encoding::Utf16);
+    open(&mut server, &uri, source);
+    let offset = source.find("nothing").expect("needle");
+    let response = server.request(Request::new(
+        RequestId::from(7),
+        "textDocument/hover".to_owned(),
+        json!({ "textDocument": { "uri": uri },
+                "position": position_of(source, offset, Encoding::Utf16) }),
+    ));
+    let hover = response.result.unwrap_or(Value::Null);
+    let value = hover["contents"]["value"].as_str().unwrap_or_default();
+    assert!(
+        value.contains("let nothing: unit"),
+        "the local's type {hover}"
+    );
+}

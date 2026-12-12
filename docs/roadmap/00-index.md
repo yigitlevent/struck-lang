@@ -10,7 +10,7 @@ The work still to do, in order. The design documents in [`docs/design/`](../desi
 
 | Area | Table | What it holds | Rows |
 | --- | --- | --- | --- |
-| Language | [Syntax](01-language.md#syntax) | New surface forms and literals. | 4 |
+| Language | [Syntax](01-language.md#syntax) | New surface forms and literals. | 3 |
 | Language | [Types and inference](01-language.md#types-and-inference) | Type rules, what inference decides, traits and new kinds of type. | 8 |
 | Language | [Ownership and borrowing](01-language.md#ownership-and-borrowing) | What a borrow covers, what a closure captures, and the view types. | 4 |
 | Language | [Tables and layout](01-language.md#tables-and-layout) | Table types, the bytes of a record, and types keyed by a union. | 5 |
@@ -41,7 +41,7 @@ The work still to do, in order. The design documents in [`docs/design/`](../desi
 | Tooling | [Compiler internals](07-tooling.md#compiler-internals) | Check time, the interpreter and what lowering covers: no change to the language. | 4 |
 | Tooling | [Editor and formatting](07-tooling.md#editor-and-formatting) | Editor features served over the semantic model, other editors, and formatter rules. | 2 |
 | Bugs | [Bugs](08-bugs.md) | Defects with no feature to fix them in. | 3 |
-| **Total** | | | **152** |
+| **Total** | | | **151** |
 
 ## Columns and rules
 

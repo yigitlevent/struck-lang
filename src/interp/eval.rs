@@ -2287,6 +2287,7 @@ impl<'a> Interpreter<'a> {
                 Value::Char(unescape(text).map_or_else(|| fault("character literal"), Ok)?)
             }
             Literal::Boolean(value) => Value::Bool(*value),
+            Literal::Unit => Value::Unit,
         })
     }
 

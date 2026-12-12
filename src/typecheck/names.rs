@@ -815,6 +815,7 @@ impl<'a> TypeChecker<'a> {
             },
             Literal::Character(_) => Type::Char,
             Literal::Boolean(_) => Type::Bool,
+            Literal::Unit => Type::Unit,
         }
     }
 }

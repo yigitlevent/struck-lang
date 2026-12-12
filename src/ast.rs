@@ -151,6 +151,7 @@ impl Literal {
             Literal::String(text) => format!("{text:?}"),
             Literal::Character(text) => format!("'{text}'"),
             Literal::Boolean(value) => value.to_string(),
+            Literal::Unit => "()".to_owned(),
         }
     }
 }
@@ -905,6 +906,8 @@ pub enum Literal {
     String(String),
     Character(String),
     Boolean(bool),
+    /// `()`, the one value of `unit` (06 §15.16).
+    Unit,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

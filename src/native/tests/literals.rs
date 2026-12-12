@@ -371,3 +371,24 @@ fn accepts_a_literal_from_a_spawned_closure_typed_by_its_join_natively() {
         "5000000000",
     );
 }
+
+// `()` is the `unit` value in both backends (06 §15.16).
+#[test]
+fn accepts_a_unit_literal_natively() {
+    returns(
+        "let check(n: i32): Result<unit, i32> {\
+           if (n < 0) { return .Err(n); }\
+           let nothing: unit = ();\
+           return .Ok(());\
+         }\
+         let main(): i32 {\
+           let mut v: Vec<i32> = Vec.new();\
+           Vec.push(mut v, 1);\
+           Vec.push(mut v, -2);\
+           let each = Slice.tryForEach(v, (x: i32) => { return check(x); });\
+           let first = match (check(5)) { .Ok(done) => { 10 } .Err(bad) => { bad } };\
+           return match (each) { .Ok(done) => { first } .Err(bad) => { first + bad } };\
+         }",
+        "8",
+    );
+}

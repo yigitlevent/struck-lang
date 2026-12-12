@@ -564,7 +564,7 @@ pub(super) fn type_infos_for_module(
                         .iter()
                         .map(|variant| {
                             let literal_value =
-                                variant.constant.as_ref().map(literal_value_from_ast);
+                                variant.constant.as_ref().and_then(literal_value_from_ast);
                             let (payload_kind, fields) = if literal_value.is_some() {
                                 (PayloadKind::Literal, Vec::new())
                             } else if let Some(fields) = &variant.fields {
@@ -830,8 +830,9 @@ pub(super) fn record_fields_for_variant<'a>(
     })
 }
 
-pub(super) fn literal_value_from_ast(literal: &Literal) -> LiteralValue {
-    match literal {
+/// A variant constant's value; `None` for `()`, which no constant is.
+pub(super) fn literal_value_from_ast(literal: &Literal) -> Option<LiteralValue> {
+    Some(match literal {
         Literal::Integer(raw) => {
             let (value, suffix) = split_numeric_suffix(raw, integer_suffix(raw));
             LiteralValue::Integer { value, suffix }
@@ -847,7 +848,8 @@ pub(super) fn literal_value_from_ast(literal: &Literal) -> LiteralValue {
             value: value.clone(),
         },
         Literal::Boolean(value) => LiteralValue::Boolean { value: *value },
-    }
+        Literal::Unit => return None,
+    })
 }
 
 pub(super) fn split_numeric_suffix(raw: &str, suffix: Option<&str>) -> (String, Option<String>) {
