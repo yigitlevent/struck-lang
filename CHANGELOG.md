@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.4.0](https://github.com/yigitlevent/struck-lang/compare/struck-v0.3.0...struck-v0.4.0) (2026-12-12)
+
+
+### ⚠ BREAKING CHANGES
+
+* such lambdas now move what they capture, so a local used after one of these calls is a use of a moved value.
+* programs with `export` in a `.srd`, a static function called on a value, wrong-case names or an adopted ordinary record no longer check; `struck fix` repairs the first three.
+
+### Features
+
+* accept two index borrows the checker proves distinct ([10f4fdf](https://github.com/yigitlevent/struck-lang/commit/10f4fdf28aed3531fcf80cfb6edc06c7c200c2df))
+* bind a value or leave the function with let-else ([3a85452](https://github.com/yigitlevent/struck-lang/commit/3a8545289198a123cd4288f22e0b548bf8168b7d))
+* closures that leave their scope move their captures ([f35a79e](https://github.com/yigitlevent/struck-lang/commit/f35a79ed4256418e6ac5db26fa415728f786a4ab))
+* **lower:** compiler-expanded operations as native function values ([443787b](https://github.com/yigitlevent/struck-lang/commit/443787badf9cba1f0bd54e159ad9c3c2aad258f3))
+* make the compiler follow the design pages ([5292ba4](https://github.com/yigitlevent/struck-lang/commit/5292ba4e3cd7547dcc5fc4228f13a2e81020e33d))
+
+
+### Bug fixes
+
+* an operator calls the impl its right operand picks ([b8439e2](https://github.com/yigitlevent/struck-lang/commit/b8439e2eaa0c91df3b6c5d9b3e8bd73ed4bf0914))
+* call a function value held in a record field natively ([34025de](https://github.com/yigitlevent/struck-lang/commit/34025de4549ee56946d1c40c710559e6602891c5))
+* **interp:** an index-checked prelude operation called through a function ([443787b](https://github.com/yigitlevent/struck-lang/commit/443787badf9cba1f0bd54e159ad9c3c2aad258f3))
+* let a `Fn(str)` meet a `Fn(View<T>)` bound at `T = str` ([ec55b31](https://github.com/yigitlevent/struck-lang/commit/ec55b314f3d42a321f4e5f9dcfeb549675d1220d))
+* let a user type hold a closure that holds no view ([c2bbc1a](https://github.com/yigitlevent/struck-lang/commit/c2bbc1a28b37a51728331845410679054363ba01))
+
 ## [0.3.0](https://github.com/yigitlevent/struck-lang/compare/struck-v0.2.0...struck-v0.3.0) (2026-12-12)
 
 
