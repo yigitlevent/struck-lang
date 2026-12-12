@@ -138,3 +138,32 @@ fn rejects_a_module_level_binding_that_borrows_a_global() {
     );
     assert!(has_code(&diagnostics, "T0024"), "{diagnostics:?}");
 }
+
+// A closure holds the views it captures, and only those (02 §06.01.01
+// rule 5): one that copies or moves its captures may be a
+// user type's type argument.
+#[test]
+fn accepts_a_closure_without_views_as_a_user_type_argument() {
+    for body in [
+        "let h = Holder { f: move (x: usize) => { return x * 10; } }; return (h.f)(2);",
+        "let v: Vec<i32> = Vec.new(); let h = Holder { f: () => { return Vec.len(v); } }; return (h.f)();",
+        "let n: usize = 3; let c = () => { return n; }; let h = Holder { f: c }; return (h.f)();",
+    ] {
+        let diagnostics = check_source(
+            "type Holder<F> = { f: F; }",
+            &format!("let main(): usize {{ {body} }}"),
+        );
+        assert!(diagnostics.is_empty(), "{body}: {diagnostics:?}");
+    }
+}
+
+#[test]
+fn rejects_a_closure_that_holds_a_view_as_a_user_type_argument() {
+    for source in [
+        "let count(v: Vec<i32>): usize { let h = Holder { f: () => { return Vec.len(v); } }; return (h.f)(); }",
+        "let main(): usize { let v: Vec<i32> = Vec.new(); let c = () => { return Vec.len(v); }; let h = Holder { f: c }; return (h.f)(); }",
+    ] {
+        let diagnostics = check_source("type Holder<F> = { f: F; }", source);
+        assert!(has_code(&diagnostics, "T0024"), "{source}: {diagnostics:?}");
+    }
+}

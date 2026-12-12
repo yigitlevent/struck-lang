@@ -379,6 +379,24 @@ fn accepts_calling_a_boxed_closure_through_a_field_natively() {
     );
 }
 
+// A generic record holds a closure that holds no view (02 §06.01.01
+// rule 5).
+#[test]
+fn accepts_a_generic_record_holding_a_closure_natively() {
+    returns_project(
+        "type Holder<F> = { f: F; }",
+        "let make(): Holder<Vec<i32>> { return Holder { f: Vec.new() }; }\
+         let main(): usize {\
+           let mut v: Vec<i32> = Vec.new();\
+           Vec.push(mut v, 4);\
+           let h = Holder { f: (x: usize) => { return x * 10 + Vec.len(v); } };\
+           let k = make();\
+           return (h.f)(2) + Vec.len(k.f);\
+         }",
+        "21",
+    );
+}
+
 #[test]
 fn accepts_a_closure_called_once_that_moves_a_capture_out() {
     returns(

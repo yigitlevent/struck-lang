@@ -655,6 +655,7 @@ impl<'a> TypeChecker<'a> {
         self.check_tables();
         self.leaving_captures();
         self.finish_captures();
+        self.check_closure_type_arguments();
         self.check_capabilities();
         let thread_safety = self.thread_safety_of_types();
         let closure_thread_safety = self.thread_safety_of_closures();

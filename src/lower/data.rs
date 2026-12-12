@@ -406,6 +406,17 @@ impl<'a> FnLowerer<'_, 'a> {
         fields: &'a [RecordInitializer],
         loc: Loc,
     ) -> Lowered<Value> {
+        // The fields first: a lambda among them makes the closure type
+        // the record's type may take as an argument (`Holder<F>`).
+        let mut values: Vec<(String, Operand)> = Vec::new();
+        for field in fields {
+            if let RecordInitializer::Field { name, value, .. } = field {
+                let Some(value) = self.expression(value)? else {
+                    return Ok(None);
+                };
+                values.push((name.clone(), value));
+            }
+        }
         let ty = self.type_of(expression)?;
         let IrType::Named(index) = ty else {
             return Err(self.error(expression.span, "a record whose type isn't named"));
@@ -419,15 +430,6 @@ impl<'a> FnLowerer<'_, 'a> {
             .collect();
         let variant = self.record_variant(expression, &ty, &names)?;
         let declared = self.cx.field_names(&ty, variant);
-        let mut values: Vec<(String, Operand)> = Vec::new();
-        for field in fields {
-            if let RecordInitializer::Field { name, value, .. } = field {
-                let Some(value) = self.expression(value)? else {
-                    return Ok(None);
-                };
-                values.push((name.clone(), value));
-            }
-        }
         for field in fields {
             let RecordInitializer::Update(base) = field else {
                 continue;

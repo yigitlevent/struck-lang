@@ -241,9 +241,11 @@ impl<'a> Lowerer<'a> {
         };
         // An arena and a collection in one have no specified layout (02
         // §06.03): the backend's is theirs.
+        // A closure argument is laid out as its environment, which the
+        // backend makes where the lambda is (04 §11.02.11).
         let facts = match crate::layout::type_layout(&source, &self.layout_table) {
             Ok(facts) => Some(facts),
-            Err(_) if super::is_prelude(&key) => None,
+            Err(_) if super::is_prelude(&key) || arguments.iter().any(holds_closure) => None,
             Err(error) => return Err(format!("`{name}` has no layout: {error}")),
         };
         let mut repr = match facts.as_ref().map(|facts| &facts.representation) {
@@ -617,5 +619,14 @@ fn in_global(allocator: Option<&Type>) -> bool {
         None => true,
         Some(Type::Named(allocator, _)) => crate::typecheck::is_prelude_type(allocator, "Global"),
         Some(_) => false,
+    }
+}
+
+/// Whether `ty` is or holds a closure.
+fn holds_closure(ty: &Type) -> bool {
+    match ty {
+        Type::Closure { .. } => true,
+        Type::Named(_, arguments) | Type::Tuple(arguments) => arguments.iter().any(holds_closure),
+        _ => false,
     }
 }

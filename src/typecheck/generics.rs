@@ -580,7 +580,7 @@ impl<'a> TypeChecker<'a> {
                 }
                 Generic::Local(_) | Generic::Method(_) => false,
             };
-            if user_type && arguments.iter().any(holds_borrow) {
+            if user_type && arguments.iter().any(holds_reference) {
                 self.error(
                     "T0024",
                     format!(
@@ -589,6 +589,14 @@ impl<'a> TypeChecker<'a> {
                     ),
                     pending.range.clone(),
                 );
+            } else if user_type && arguments.iter().any(holds_borrow) {
+                // A closure holds only the views it captures, known once
+                // the capture kinds are final.
+                self.deferred.closure_type_arguments.push((
+                    pending.name.clone(),
+                    pending.range.clone(),
+                    arguments.clone(),
+                ));
             }
             if let Some(site) = pending.site {
                 self.output.type_arguments.insert(
@@ -1009,6 +1017,15 @@ fn named_arguments(ty: &Type) -> Vec<(SymbolKey, Vec<Type>)> {
 
 /// Whether a value of `ty` may hold a borrow: a reference, or a closure,
 /// which holds what it captures.
+/// Whether `ty` is or holds a reference, closures aside.
+fn holds_reference(ty: &Type) -> bool {
+    match ty {
+        Type::Reference { .. } => true,
+        Type::Named(_, arguments) | Type::Tuple(arguments) => arguments.iter().any(holds_reference),
+        _ => false,
+    }
+}
+
 pub(crate) fn holds_borrow(ty: &Type) -> bool {
     match ty {
         Type::Reference { .. } | Type::Closure { .. } => true,
