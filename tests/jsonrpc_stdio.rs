@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 /// A project with one record and one function.
 fn temp_project() -> TempProject {
     let project = TempProject::new("stdio");
-    project.write("types/main.srd", "export type Point = { x: i32; }");
+    project.write("types/main.srd", "type Point = { x: i32; }");
     project.write("src/main.sr", "export let value(): i32 { return 1; }");
     project
 }

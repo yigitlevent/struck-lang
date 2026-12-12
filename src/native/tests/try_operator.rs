@@ -140,8 +140,8 @@ fn accepts_a_global_with_a_destructor_that_is_never_destroyed_natively() {
     logs(
         "impl Guard = { let look(this): i32; }",
         "impl Guard = { let look(this) { return this.id; } }\
-         let keeper = Guard { id: 9; };\
-         let main(): i32 { return keeper.look() + keeper.id; }",
+         let KEEPER = Guard { id: 9; };\
+         let main(): i32 { return KEEPER.look() + KEEPER.id; }",
         "18",
         &[],
     );

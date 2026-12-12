@@ -357,6 +357,9 @@ pub fn resolve_project(project: &Project) -> ResolvedProject {
         .collect();
     aliases::check_alias_cycles(&mut output);
     aliases::check_alias_impls(&mut output);
+    let mut naming = Vec::new();
+    naming::check_name_case(&output, &mut naming);
+    output.diagnostics.extend(naming);
     reserved::add_rename_repairs(&mut output);
     crate::diagnostic::sort_diagnostics(&mut output.diagnostics);
     output
@@ -368,6 +371,7 @@ pub use destructors::destructor_map;
 mod helpers;
 mod inherited;
 mod manifest;
+mod naming;
 mod reserved;
 pub use inherited::InheritedMethod;
 mod schema;

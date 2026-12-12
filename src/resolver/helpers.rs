@@ -5,6 +5,9 @@ pub(super) fn collect_module_symbols(
     index: &mut SymbolIndex,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
+    // A schema's types and traits are importable anywhere in the package
+    // (06 §15.12): `export` is not written on them.
+    let schema = module.kind == ModuleKind::Schema;
     for declaration in &module.ast.declarations {
         match &declaration.kind {
             DeclarationKind::Type(type_decl) => {
@@ -15,7 +18,7 @@ pub(super) fn collect_module_symbols(
                         kind: SymbolKind::Type,
                     },
                     namespace: Namespace::Type,
-                    exported: declaration.exported,
+                    exported: schema || declaration.exported,
                     declaration: Some(module.source.range(type_decl.span)),
                 };
                 insert_symbol(module, symbol, declaration.span, index, diagnostics);
@@ -32,7 +35,7 @@ pub(super) fn collect_module_symbols(
                                 kind: SymbolKind::Variant,
                             },
                             namespace: Namespace::Variant,
-                            exported: declaration.exported,
+                            exported: schema || declaration.exported,
                             declaration: Some(module.source.range(variant.span)),
                         };
                         insert_symbol(module, symbol, variant.span, index, diagnostics);
@@ -104,7 +107,7 @@ pub(super) fn collect_module_symbols(
                         kind: SymbolKind::Trait,
                     },
                     namespace: Namespace::Type,
-                    exported: declaration.exported,
+                    exported: schema || declaration.exported,
                     declaration: Some(module.source.range(trait_decl.span)),
                 };
                 insert_symbol(module, symbol, declaration.span, index, diagnostics);

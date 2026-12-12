@@ -563,7 +563,7 @@ fn rejects_codes_that_clash_with_literal_or_implied_codes() {
         "type S = | A | B = 0;",
         "type S = | A = 1 | B = 0x1;",
     ] {
-        let diagnostics = check_source(types, "let x = 1;");
+        let diagnostics = check_source(types, "let X = 1;");
         let clashes = diagnostics.iter().filter(|d| d.code == "T0032").count();
         assert_eq!(clashes, 1, "{types}: {diagnostics:?}");
     }
@@ -572,7 +572,7 @@ fn rejects_codes_that_clash_with_literal_or_implied_codes() {
         "type S = | A = -1 | B | C;",
         "type S = | 1 | 2 | A;",
     ] {
-        let diagnostics = check_source(types, "let x = 1;");
+        let diagnostics = check_source(types, "let X = 1;");
         assert!(diagnostics.is_empty(), "{types}: {diagnostics:?}");
     }
 }

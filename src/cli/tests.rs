@@ -301,6 +301,33 @@ fn rejects_struck_test_with_a_failing_effectful_test() {
     assert_eq!(report.exit_code(), 1, "{shown}");
 }
 
+// The failure block `struck test` prints is the one 05 §13.08 shows.
+#[test]
+fn accepts_the_failed_assert_block_the_design_page_shows() {
+    let page = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("docs/design/05-tooling/13.08-verification-contracts.md"),
+    )
+    .expect("the page reads");
+    let start = page
+        .find("```text\nFAIL ")
+        .expect("the page shows the block")
+        + "```text\n".len();
+    let length = page[start..].find("```").expect("the block ends");
+    let block = &page[start..start + length];
+    let project = test_project(
+        "cli-test-page-block",
+        SQUARE,
+        "test \"square of three\" {\n  assert(square(3) == 10);\n}\n",
+    );
+    let report = super::test::collect(&project.0, None).expect("the project checks");
+    let shown = super::test::human(&report);
+    assert!(
+        shown.starts_with(block),
+        "the page's block {block:?} against {shown:?}"
+    );
+}
+
 #[test]
 fn accepts_a_test_reaching_ffi_through_helpers_as_needing_a_native_run() {
     // Nothing states `unsafe`: the test's computed set has it (03 §09.03).

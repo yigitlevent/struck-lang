@@ -1,7 +1,7 @@
 use super::*;
 
 const SCHEMA: &str = "/// A square, by its side.
-export type Square = { side: i32; }
+type Square = { side: i32; }
 
 impl Square = {
   /// Its area.

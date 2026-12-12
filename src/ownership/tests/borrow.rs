@@ -209,8 +209,8 @@ fn rejects_reference_flows_without_lifetime_tracking() {
 fn rejects_treating_implicit_method_receivers_as_shared_borrows() {
     let diagnostics = check_source(
         "type Bin = { value: i32; }\
-     impl Bin = { let inspect(mut value: i32): unit; }",
-        "impl Bin = { let inspect(mut value: i32) { } }\
+     impl Bin = { let inspect(this, mut value: i32): unit; }",
+        "impl Bin = { let inspect(this, mut value: i32) { } }\
      let main() {\
          let mut value: Bin = Bin { value: 1; };\
          value.inspect(mut value.value);\
@@ -1270,10 +1270,7 @@ fn accepts_a_callback_returning_what_it_does_not_borrow_from_its_argument() {
 #[test]
 fn rejects_a_private_field_read_outside_its_module() {
     let project = TempProject::new("ownership");
-    project.write(
-        "types/geo.srd",
-        "export type Point = { x: i32; pub y: i32; }",
-    );
+    project.write("types/geo.srd", "type Point = { x: i32; pub y: i32; }");
     project.write(
         "src/main.sr",
         "import geo(Point); let f(p: Point): i32 { return p.x + p.y; }\
@@ -1319,9 +1316,9 @@ fn rejects_a_refcell_guard_that_outlives_its_cell() {
 fn rejects_a_move_out_of_a_borrowed_global() {
     let diagnostics = check_source(
         "",
-        "let greeting = String.from(\"hi\");\
+        "let GREETING = String.from(\"hi\");\
          let take(move s: String): unit { }\
-         let main(): unit { let r: View<String> = greeting; take(greeting); print(r); }",
+         let main(): unit { let r: View<String> = GREETING; take(GREETING); print(r); }",
     );
     assert!(
         diagnostics

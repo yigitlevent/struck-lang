@@ -241,6 +241,26 @@ pub(super) fn resolve_type_expr(
     aliases: &BTreeMap<NodeKey, Type>,
     expr: &TypeExpression,
 ) -> Type {
+    // `(A, B)` names no symbol: its elements are its arguments.
+    if expr.tuple {
+        let elements = expr
+            .arguments
+            .iter()
+            .map(|argument| resolve_type_expr(module, references, aliases, argument))
+            .collect();
+        return with_references(Type::Tuple(elements), expr);
+    }
+    // `dyn Fn(A) -> R` names no symbol either.
+    if let Some(callable) = &expr.callable {
+        let resolve = |argument| resolve_type_expr(module, references, aliases, argument);
+        let function = Type::DynamicFunction {
+            parameters: callable.parameters.iter().map(resolve).collect(),
+            result: Box::new(resolve(&callable.result)),
+            effects: callable.effects,
+            capabilities: expr.capabilities,
+        };
+        return with_references(function, expr);
+    }
     let Some(ReferenceTarget::Global(key)) = references.get(&module.key(expr.id)) else {
         return Type::Error;
     };
@@ -257,7 +277,11 @@ pub(super) fn resolve_type_expr(
             .collect();
         Type::Named(key.clone(), arguments)
     };
-    let mut ty = base;
+    with_references(base, expr)
+}
+
+/// `ty` behind each reference marker `expr` writes.
+fn with_references(mut ty: Type, expr: &TypeExpression) -> Type {
     for reference in expr.references.iter().rev() {
         ty = Type::Reference {
             mutable: *reference == crate::ast::ReferenceKind::Mutable,

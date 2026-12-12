@@ -4,9 +4,9 @@ use super::*;
 fn rejects_moving_non_copy_module_values() {
     let diagnostics = check_source(
         "type Bin = { value: i32; }",
-        "let sharedBox: Bin = Bin { value: 1; };\
+        "let SHARED_BOX: Bin = Bin { value: 1; };\
      let consume(move value: Bin) { }\
-     let main() { consume(sharedBox); }",
+     let main() { consume(SHARED_BOX); }",
     );
     assert!(
         diagnostics

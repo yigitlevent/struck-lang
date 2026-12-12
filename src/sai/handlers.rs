@@ -163,6 +163,24 @@ pub(crate) fn symbol_inspect(
     });
     if !closures.is_empty() {
         result["closures"] = json!(closures);
+        // From 1.43.0 an environment field's type is a `TypeExpr` too.
+        if session.at_least("1.43.0") {
+            for (shown, closure) in result["closures"]
+                .as_array_mut()
+                .into_iter()
+                .flatten()
+                .zip(&closures)
+            {
+                if let Some(environment) = &closure.environment {
+                    let fields = &mut shown["environment"]["fields"];
+                    let types = environment
+                        .fields
+                        .iter()
+                        .map(|field| field.field_type.as_ref());
+                    write_field_types(fields, types, &checked);
+                }
+            }
+        }
     }
     if info.effects.status == crate::semantic::EffectStatus::Known && session.at_least("1.21.0") {
         result["effects_declared"] = json!(!info.effects_computed);
@@ -391,21 +409,8 @@ pub(crate) fn layout_inspect(
     let mut fields = json!(facts.fields);
     // From 1.5.0 a field's type is a `TypeExpr`, not a type name.
     if session.at_least("1.5.0") {
-        for (field, facts) in fields
-            .as_array_mut()
-            .into_iter()
-            .flatten()
-            .zip(&facts.fields)
-        {
-            let ty = facts
-                .field_type
-                .as_ref()
-                .and_then(|ty| crate::semantic::type_expr(&checked.analysis.types, ty));
-            // A type the model can't write keeps its name.
-            if let Some(ty) = ty {
-                field["type"] = json!(ty);
-            }
-        }
+        let types = facts.fields.iter().map(|field| field.field_type.as_ref());
+        write_field_types(&mut fields, types, &checked);
     }
     let mut result = json!({
         // An instantiation is named with its arguments: `Pair<i32, f64>`.
@@ -852,4 +857,19 @@ pub(crate) fn apply_overlays(
         .modules
         .sort_by(|left, right| left.source_path.cmp(&right.source_path));
     Ok(())
+}
+
+/// Writes each layout field's type in `shown` as a `TypeExpr` (11.03.12
+/// `LayoutField`); a type the model can't write keeps its name.
+fn write_field_types<'t>(
+    shown: &mut Value,
+    types: impl Iterator<Item = Option<&'t crate::typecheck::Type>>,
+    checked: &crate::driver::CheckedProject,
+) {
+    for (field, ty) in shown.as_array_mut().into_iter().flatten().zip(types) {
+        let ty = ty.and_then(|ty| crate::semantic::type_expr(&checked.analysis.types, ty));
+        if let Some(ty) = ty {
+            field["type"] = json!(ty);
+        }
+    }
 }

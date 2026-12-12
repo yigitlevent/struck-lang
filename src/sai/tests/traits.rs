@@ -97,7 +97,7 @@ fn accepts_validating_output_budget_limits_and_continuation_syntax() {
 fn accepts_byte_budget_limits_each_page_and_continuations_cover_all_items() {
     let project = temp_project(DEFAULT_TYPES, DEFAULT_SOURCE);
     let fields = (0..20)
-        .map(|index| format!("field_{index}: i32;"))
+        .map(|index| format!("field{index}: i32;"))
         .collect::<Vec<_>>()
         .join(" ");
     let types_dir = project.0.join("types");
@@ -140,7 +140,7 @@ fn accepts_byte_budget_limits_each_page_and_continuations_cover_all_items() {
     }
     assert_eq!(names.len(), 20);
     let mut expected = (0..20)
-        .map(|index| format!("field_{index}"))
+        .map(|index| format!("field{index}"))
         .collect::<Vec<_>>();
     expected.sort();
     assert_eq!(names, expected);

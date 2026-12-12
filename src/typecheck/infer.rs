@@ -1871,7 +1871,10 @@ impl<'a> TypeChecker<'a> {
                             let mode = self.impl_receiver_mode(&resolved, name);
                             super::names::with_receiver(ty, &resolved, mode)
                         }
-                        Some(ty) => ty,
+                        Some(ty) => {
+                            self.check_receiver_taken(module_index, value, &resolved, name);
+                            ty
+                        }
                         None => self.field_type(
                             module_index,
                             &receiver,

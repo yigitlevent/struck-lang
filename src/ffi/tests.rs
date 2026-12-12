@@ -138,7 +138,7 @@ fn rejects_a_foreign_data_read_outside_unsafe() {
     let all = diagnostics(
         "",
         "extern \"C\" {\n    import let counter: i32;\n    }\n\
-         let read_counter(): i32 {\n    return counter;\n    }",
+         let readCounter(): i32 {\n    return counter;\n    }",
     );
     assert_eq!(by_code(&all, "U0001").len(), 1, "{all:?}");
 }

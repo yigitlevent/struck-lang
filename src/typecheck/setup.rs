@@ -1,5 +1,6 @@
-use crate::diagnostic::Diagnostic;
+use crate::diagnostic::{Diagnostic, Repair, RepairCertainty, TextEdit};
 use crate::resolver::{ResolvedModule, SymbolKey, SymbolKind};
+use crate::source::Span;
 use std::collections::BTreeMap;
 
 use super::*;
@@ -44,6 +45,7 @@ impl<'a> TypeChecker<'a> {
             })
             .collect();
         let mut adopted = Vec::new();
+        let mut not_schemas = Vec::new();
         for (key, module_index, declaration) in definitions {
             // The fields are the type's generic body: `Pair<T>` in
             // `Wrap<T>` is instantiated with each `Wrap`'s argument.
@@ -101,7 +103,24 @@ impl<'a> TypeChecker<'a> {
                                         name: variant.name.clone(),
                                         kind: SymbolKind::Type,
                                     };
-                                    if self.declarations.type_definitions.contains_key(&schema) {
+                                    if let Some((adoptee_module, adoptee)) =
+                                        self.declarations.type_definitions.get(&schema)
+                                    {
+                                        if !matches!(adoptee.definition, TypeDefinition::Schema(_))
+                                        {
+                                            // An ordinary record can become a schema.
+                                            let record = matches!(
+                                                adoptee.definition,
+                                                TypeDefinition::Record(_)
+                                            )
+                                            .then_some((*adoptee_module, adoptee.span));
+                                            not_schemas.push((
+                                                module_index,
+                                                variant.span,
+                                                variant.name.clone(),
+                                                record,
+                                            ));
+                                        }
                                         adopted.push((key.clone(), variant.name.clone(), schema));
                                         return (variant.name.clone(), Some(Vec::new()));
                                     }
@@ -127,6 +146,39 @@ impl<'a> TypeChecker<'a> {
             self.declarations
                 .declared_shapes
                 .insert(key, super::DeclaredShape { parameters, body });
+        }
+        // Only a `type schema` is adopted (06 §15.05.01 "Adopted schema
+        // variants"): an ordinary record is wrapped as a payload.
+        for (module_index, span, name, record) in not_schemas {
+            let module = &self.project.modules[module_index];
+            let mut diagnostic = Diagnostic::error(
+                "T0100",
+                format!(
+                    "`{name}` is not a `type schema`, so no union adopts it: declare `type schema {name}`, or wrap it as a payload, `| {name} {{ value: {name} }}`"
+                ),
+                module.source.range(span),
+            );
+            // Suggested: the record's other uses as a bare type would then
+            // be T0018.
+            if let Some((record_module, record_span)) = record {
+                let source = &self.project.modules[record_module].source;
+                let at = record_span.start as usize;
+                if source.text()[at..].starts_with("type ") {
+                    let after = Span {
+                        start: record_span.start + 5,
+                        end: record_span.start + 5,
+                    };
+                    diagnostic.repairs.push(Repair {
+                        label: format!("declare `type schema {name}`"),
+                        certainty: RepairCertainty::Suggested,
+                        edits: vec![TextEdit {
+                            range: source.range(after),
+                            replacement: "schema ".to_owned(),
+                        }],
+                    });
+                }
+            }
+            self.output.diagnostics.push(diagnostic);
         }
         for (union, variant, schema) in adopted {
             let fields = match self
@@ -160,36 +212,55 @@ impl<'a> TypeChecker<'a> {
     /// when it can reach itself, and its diagnostic points at its own fields that
     /// lead back into the cycle.
     pub(crate) fn check_infinite_size(&mut self) {
+        // The type parameters each generic type stores by value, by
+        // position: `Option<T>` stores `T`, `Box<T>` doesn't. `Array` and
+        // `RawCell` declare no fields and hold their element inline.
+        let mut holds: BTreeMap<SymbolKey, BTreeSet<usize>> = BTreeMap::new();
+        for key in self.declarations.type_definitions.keys() {
+            let inline = key.module == [crate::project::PRELUDE_MODULE]
+                && matches!(key.name.as_str(), "Array" | "RawCell");
+            if inline {
+                holds.insert(key.clone(), BTreeSet::from([0]));
+            }
+        }
+        loop {
+            let mut changed = false;
+            for (key, (module_index, declaration)) in &self.declarations.type_definitions {
+                if declaration.type_parameters.is_empty() {
+                    continue;
+                }
+                let module = &self.project.modules[*module_index];
+                let mut held = holds.get(key).cloned().unwrap_or_default();
+                for (ty, _) in fields_of(declaration) {
+                    for name in self.by_value_names(module, ty, &holds) {
+                        if let Some(index) = declaration
+                            .type_parameters
+                            .iter()
+                            .position(|parameter| parameter.name == name)
+                        {
+                            held.insert(index);
+                        }
+                    }
+                }
+                if holds.get(key).map_or(!held.is_empty(), |old| *old != held) {
+                    holds.insert(key.clone(), held);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
         let mut edges: BTreeMap<SymbolKey, Vec<(SymbolKey, Span)>> = BTreeMap::new();
         for (key, (module_index, declaration)) in &self.declarations.type_definitions {
             let module = &self.project.modules[*module_index];
-            let fields: Vec<(&TypeExpression, Span)> = match &declaration.definition {
-                TypeDefinition::Record(fields) | TypeDefinition::Schema(fields) => {
-                    fields.iter().map(|field| (&field.ty, field.span)).collect()
+            let mut targets = Vec::new();
+            for (ty, span) in fields_of(declaration) {
+                for target in self.by_value_types(module, ty, &holds) {
+                    targets.push((target, span));
                 }
-                TypeDefinition::Union(variants) => variants
-                    .iter()
-                    .filter_map(|variant| variant.fields.as_ref())
-                    .flatten()
-                    .map(|field| (&field.ty, field.span))
-                    .collect(),
-                TypeDefinition::Nominal(base) => vec![(base, declaration.span)],
-                TypeDefinition::Alias(_) => Vec::new(),
-            };
-            let targets = fields
-                .into_iter()
-                .filter(|(ty, _)| ty.references.is_empty())
-                .filter_map(|(ty, span)| {
-                    let target = self
-                        .references
-                        .get(&module.key(ty.id))
-                        .and_then(global_reference)?;
-                    self.declarations
-                        .type_definitions
-                        .contains_key(target)
-                        .then(|| (target.clone(), span))
-                })
-                .collect();
+            }
             edges.insert(key.clone(), targets);
         }
 
@@ -230,6 +301,81 @@ impl<'a> TypeChecker<'a> {
             }
             self.output.diagnostics.push(diagnostic);
         }
+    }
+
+    /// The declared types `ty` stores by value: itself, an element of a
+    /// tuple, and each argument its type holds by value (`L` in
+    /// `Option<L>`). Nothing behind a reference.
+    fn by_value_types(
+        &self,
+        module: &ResolvedModule,
+        ty: &TypeExpression,
+        holds: &BTreeMap<SymbolKey, BTreeSet<usize>>,
+    ) -> Vec<SymbolKey> {
+        if !ty.references.is_empty() || ty.callable.is_some() {
+            return Vec::new();
+        }
+        if ty.tuple {
+            return ty
+                .arguments
+                .iter()
+                .flat_map(|element| self.by_value_types(module, element, holds))
+                .collect();
+        }
+        let Some(target) = self
+            .references
+            .get(&module.key(ty.id))
+            .and_then(global_reference)
+            .filter(|target| self.declarations.type_definitions.contains_key(*target))
+        else {
+            return Vec::new();
+        };
+        let mut found = vec![target.clone()];
+        for index in holds.get(target).into_iter().flatten() {
+            if let Some(argument) = ty.arguments.get(*index) {
+                found.extend(self.by_value_types(module, argument, holds));
+            }
+        }
+        found
+    }
+
+    /// The names `ty` stores by value that may be type parameters: `T` in
+    /// `T`, `(T, i32)` and `Option<T>`.
+    fn by_value_names<'t>(
+        &self,
+        module: &ResolvedModule,
+        ty: &'t TypeExpression,
+        holds: &BTreeMap<SymbolKey, BTreeSet<usize>>,
+    ) -> Vec<&'t str> {
+        if !ty.references.is_empty() || ty.callable.is_some() {
+            return Vec::new();
+        }
+        if ty.tuple {
+            return ty
+                .arguments
+                .iter()
+                .flat_map(|element| self.by_value_names(module, element, holds))
+                .collect();
+        }
+        if let [name] = ty.path.as_slice() {
+            if ty.arguments.is_empty() {
+                return vec![name.as_str()];
+            }
+        }
+        let Some(target) = self
+            .references
+            .get(&module.key(ty.id))
+            .and_then(global_reference)
+        else {
+            return Vec::new();
+        };
+        holds
+            .get(target)
+            .into_iter()
+            .flatten()
+            .filter_map(|index| ty.arguments.get(*index))
+            .flat_map(|argument| self.by_value_names(module, argument, holds))
+            .collect()
     }
 
     pub(crate) fn validate_type_declarations(&mut self) {
@@ -358,5 +504,23 @@ impl<'a> TypeChecker<'a> {
                 );
             }
         }
+    }
+}
+
+/// The types a declaration stores: its fields, its variants' fields, or
+/// its base.
+fn fields_of(declaration: &TypeDeclaration) -> Vec<(&TypeExpression, Span)> {
+    match &declaration.definition {
+        TypeDefinition::Record(fields) | TypeDefinition::Schema(fields) => {
+            fields.iter().map(|field| (&field.ty, field.span)).collect()
+        }
+        TypeDefinition::Union(variants) => variants
+            .iter()
+            .filter_map(|variant| variant.fields.as_ref())
+            .flatten()
+            .map(|field| (&field.ty, field.span))
+            .collect(),
+        TypeDefinition::Nominal(base) => vec![(base, declaration.span)],
+        TypeDefinition::Alias(_) => Vec::new(),
     }
 }

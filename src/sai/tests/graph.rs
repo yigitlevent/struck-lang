@@ -24,14 +24,14 @@ impl Square = {\n\
   }\n\
 }\n\
 let first<T: Copy>(p: Pair<T>): T { return p.a; }\n\
-let limit: i32 = 3;\n\
+let LIMIT: i32 = 3;\n\
 let main(): i32 {\n\
   let c = Circle { r: 1.0 };\n\
   let _ = c.area();\n\
   let x = first(Pair { a: 1; b: 2 });\n\
   let _ = first(Pair { a: true; b: false });\n\
   let k: Kind = Kind.Small;\n\
-  return x + helper() + limit;\n\
+  return x + helper() + LIMIT;\n\
 }\n";
 
 const UTIL: &str = "export let helper(): i32 { return 2; }\n";
@@ -123,7 +123,7 @@ fn accepts_value_edges() {
         &sai(&project),
         json!({ "symbol": symbol("main", "function") }),
     );
-    assert!(has(&result, "main:main", "value", "main:limit"), "{result}");
+    assert!(has(&result, "main:main", "value", "main:LIMIT"), "{result}");
 }
 
 #[test]

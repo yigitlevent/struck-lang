@@ -1,5 +1,7 @@
 use super::*;
-use crate::driver::test_helpers::{check_codes, check_source, codes, has_code};
+use crate::driver::test_helpers::{
+    check_codes, check_source, check_source_allowing, codes, has_code,
+};
 use crate::project::{load_project, Project};
 use crate::resolver::{resolve_project, CaptureKind, SymbolKind};
 use crate::test_support::TempProject;

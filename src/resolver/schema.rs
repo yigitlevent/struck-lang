@@ -72,8 +72,9 @@ pub(super) fn check_prelude_names(modules: &[ResolvedModule], diagnostics: &mut 
     }
 }
 
-/// Reports each reference to `RawBuffer` outside the prelude (R0023): it
-/// is the standard library's own way to reach memory (04 §11.01).
+/// Reports each reference to a type only the standard library may name
+/// outside the prelude (R0023): its own way to reach memory and threads
+/// (04 §11.02.16).
 pub(super) fn check_raw_buffer_names(
     modules: &[ResolvedModule],
     references: &[super::ResolvedReference],

@@ -89,12 +89,12 @@ fn rejects_a_code_that_does_not_fit_the_repr_type() {
         "@repr(i8) type S = | 128;",
         "type S = | A = 3000000000;",
     ] {
-        let diagnostics = check_source(types, "let x = 1;");
+        let diagnostics = check_source(types, "let X = 1;");
         assert!(has_code(&diagnostics, "T0069"), "{types}: {diagnostics:?}");
     }
     let fits = check_source(
         "@repr(i8) type S = | A = -128 | B = 127; @repr(u64) type L = | A = 18446744073709551615;",
-        "let x = 1;",
+        "let X = 1;",
     );
     assert!(fits.is_empty(), "{fits:?}");
 }
@@ -109,7 +109,7 @@ fn rejects_an_integer_repr_or_a_code_where_there_are_no_codes() {
         "type S = | A = 1 | true;",
         "@repr(f32) type S = | A = 1;",
     ] {
-        let diagnostics = check_source(types, "let x = 1;");
+        let diagnostics = check_source(types, "let X = 1;");
         assert!(has_code(&diagnostics, "T0070"), "{types}: {diagnostics:?}");
     }
 }

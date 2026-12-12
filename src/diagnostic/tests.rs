@@ -40,6 +40,17 @@ fn accepts_a_catalog_of_unique_codes_and_rejects_unknown_codes() {
     assert!(explain_diagnostic_code("unknown.code").is_none());
 }
 
+// R0023's text names every type only the standard library may name
+// (04 §11.02.16).
+#[test]
+fn accepts_r0023_text_naming_every_private_type() {
+    let entry = explain_diagnostic_code("R0023").expect("R0023 is in the catalog");
+    let text = format!("{} {}", entry.summary, entry.cause);
+    for name in crate::project::PRIVATE_TYPES {
+        assert!(text.contains(&format!("`{name}`")), "{name} in {text:?}");
+    }
+}
+
 #[test]
 fn rejects_missing_sources_and_invalid_ranges_in_the_human_renderer() {
     let diagnostic = Diagnostic::error(

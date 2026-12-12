@@ -586,7 +586,7 @@ fn accepts_lambda_captures_recorded_by_lambda_node() {
 #[test]
 fn rejects_writing_a_private_field_from_another_module() {
     let diagnostics = project_diagnostics(&[
-        ("types/geo.srd", "export type Point = { x: i32; }"),
+        ("types/geo.srd", "type Point = { x: i32; }"),
         (
             "src/main.sr",
             "import geo(Point); let main() { let mut p: Point = { x: 1 }; p.x = 2; }",
@@ -994,12 +994,12 @@ fn rejects_type_parameters_that_reuse_a_name() {
         ("", "let take<i32>(value: i32) { }"),
     ] {
         let resolved = resolve_with(types, code);
-        assert_eq!(
-            resolver_codes(&resolved),
-            ["R0010"],
-            "{code}: {:?}",
-            resolved.diagnostics
-        );
+        // `i32` as a type parameter is also not PascalCase (R0031).
+        let codes: Vec<_> = resolver_codes(&resolved)
+            .into_iter()
+            .filter(|code| *code != "R0031")
+            .collect();
+        assert_eq!(codes, ["R0010"], "{code}: {:?}", resolved.diagnostics);
     }
 }
 

@@ -48,7 +48,7 @@ fn accepts_enforcing_record_backed_variant_identity() {
     let project = TempProject::new("typecheck");
     project.write(
         "types/main.srd",
-        "type Rectangle = { width: f32; }\
+        "type schema Rectangle = { width: f32; }\
          type Shape = | Rectangle | Empty;\
          impl Shape.Rectangle = { let widthValue(this): f32; }",
     );
@@ -68,7 +68,7 @@ fn accepts_enforcing_record_backed_variant_identity() {
     let invalid = TempProject::new("typecheck");
     invalid.write(
         "types/main.srd",
-        "type Rectangle = { width: f32; }\
+        "type schema Rectangle = { width: f32; }\
          type Shape = | Rectangle | Empty;\
          impl Rectangle = { let widthValue(this): f32; }",
     );
@@ -105,7 +105,7 @@ fn accepts_validating_adt_fields_and_constant_variant_values() {
         "type Point = { x: i32; x: i32; }\
          type Shape = | Point { x: i32; x: i32; } | Enabled = true;",
     );
-    project.write("src/main.sr", "let x = 1;");
+    project.write("src/main.sr", "let X = 1;");
     let checked = project.check();
     assert_eq!(
         checked
@@ -692,7 +692,7 @@ fn rejects_patterns_no_anonymous_or_literal_variant_has() {
 fn rejects_two_anonymous_variants_with_the_same_fields_or_two_equal_literals() {
     let diagnostics = check_source(
         "type Shape = | { side: f32; } | { side: i32; } | 1 | 1;",
-        "let x = 1;",
+        "let X = 1;",
     );
     let duplicates: Vec<_> = diagnostics.iter().filter(|d| d.code == "T0032").collect();
     assert_eq!(duplicates.len(), 2, "{diagnostics:?}");
@@ -735,7 +735,7 @@ fn accepts_negative_literal_variants_parse_match_and_construct() {
 fn rejects_two_named_variants_with_the_same_numeric_code() {
     let diagnostics = check_source(
         "type Status = | A = 1 | B = 0x1 | C = 2 | D = -2;",
-        "let x = 1;",
+        "let X = 1;",
     );
     let duplicates: Vec<_> = diagnostics.iter().filter(|d| d.code == "T0032").collect();
     assert_eq!(duplicates.len(), 1, "{diagnostics:?}");
@@ -789,9 +789,10 @@ fn rejects_nested_patterns_are_checked_for_exhaustiveness() {
 // A binding can't reuse a variant name.
 #[test]
 fn rejects_a_binding_named_like_a_variant() {
-    let nested = check_source(
+    let nested = check_source_allowing(
         NESTED_TYPES,
         "let f(move o: Outer): i32 { return match (o) { Wrap { inner: A } => { 1 } Empty => { 0 } }; }",
+        "R0031",
     );
     let reused = nested
         .iter()
@@ -802,9 +803,10 @@ fn rejects_a_binding_named_like_a_variant() {
         "{reused:?}"
     );
 
-    let payload = check_source(
+    let payload = check_source_allowing(
         SHAPE_TYPES,
         "let f(move s: Shape): f32 { return match (s) { Circle Dot => { 1.0 } Square { side } => { side } Dot => { 0.0 } }; }",
+        "R0031",
     );
     assert!(has_code(&payload, "T0033"), "{payload:?}");
 }
@@ -1017,7 +1019,7 @@ fn rejects_codes_on_a_union_with_an_adopted_schema_and_reports_a_range_once() {
         2,
         "the `@repr(u8)` and the call: {adopted:?}"
     );
-    let cascade = check_source("@repr(u8) type S = | A = 300 | B | C;", "let x = 1;");
+    let cascade = check_source("@repr(u8) type S = | A = 300 | B | C;", "let X = 1;");
     assert_eq!(
         cascade.iter().filter(|d| d.code == "T0069").count(),
         1,

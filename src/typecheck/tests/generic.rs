@@ -563,13 +563,13 @@ fn accepts_an_inherited_method_of_a_generic_trait() {
         "type Meters = { value: f32; }\
          trait Grow<T> = {\
             let grow(this, move by: T): f32;\
-            let grow_twice(this, move by: T): f32 { return this.grow(move by) * 2.0; }\
+            let growTwice(this, move by: T): f32 { return this.grow(move by) * 2.0; }\
          }\
          impl Meters = { when Grow<f32> { } }\
          impl Meters = { when Grow<bool> { } }",
         "impl Meters = { when Grow<f32> { let grow(this, by) { return this.value + by; } } }\
          impl Meters = { when Grow<bool> { let grow(this, by) { return this.value; } } }\
-         let main(): f32 { let m: Meters = { value: 1.0; }; return m.grow_twice(1.5) + m.grow_twice(true); }",
+         let main(): f32 { let m: Meters = { value: 1.0; }; return m.growTwice(1.5) + m.growTwice(true); }",
     );
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }

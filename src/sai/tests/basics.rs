@@ -128,6 +128,11 @@ fn accepts_inspecting_the_capture_facts_of_each_lambda_in_a_function() {
          }",
     );
     let sai = sai(&project);
+    call(
+        &sai,
+        "sai.initialize",
+        json!({ "supported_schema_versions": ["1.43.0"] }),
+    );
     let inspected = call(
         &sai,
         "symbol.inspect",
@@ -165,6 +170,12 @@ fn accepts_inspecting_the_capture_facts_of_each_lambda_in_a_function() {
         "{inspected}"
     );
     assert_eq!(add["environment"]["fields"][1]["offset"], 8, "{inspected}");
+    // From 1.43.0 a field's type is a `TypeExpr`, as in `layout.inspect`.
+    assert_eq!(
+        add["environment"]["fields"][1]["type"],
+        json!({ "kind": "primitive", "name": "i32" }),
+        "{inspected}"
+    );
     assert_eq!(closures[1]["environment"]["size"], 0, "{inspected}");
     let copy_sites = add["copy_sites"].as_array().expect("copy sites");
     assert_eq!(copy_sites.len(), 1, "{inspected}");

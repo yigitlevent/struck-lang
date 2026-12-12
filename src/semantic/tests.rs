@@ -241,7 +241,7 @@ fn accepts_method_signatures_from_imported_type_impls() {
             .unwrap(),
             ModuleSource::new(
                 "types/geometry.srd",
-                "export type Point = { value: i32; }\
+                "type Point = { value: i32; }\
                  impl Point = { let width(this): i32; }"
                     .to_owned(),
             )

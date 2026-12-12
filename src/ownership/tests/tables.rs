@@ -151,7 +151,7 @@ fn rejects_a_private_column_outside_its_module() {
     let project = TempProject::new("ownership");
     project.write(
         "types/game.srd",
-        "export table Hidden { secret: i32; pub open: i32; }",
+        "table Hidden { secret: i32; pub open: i32; }",
     );
     project.write(
         "src/main.sr",
