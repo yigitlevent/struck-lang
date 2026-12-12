@@ -192,7 +192,7 @@ fn accepts_a_backend_error_at_its_line_and_column_counted_as_an_error() {
         }),
         message: "a thing".to_owned(),
     });
-    let line = super::build::native_error(project.path(), &error);
+    let line = error.located(project.path());
     assert!(line.starts_with("src/main.sr:2:5: a thing"), "{line}");
     let outcome = super::build::Outcome {
         diagnostics: Vec::new(),
@@ -342,8 +342,8 @@ fn accepts_struck_test_json() {
         "test \"one\" {\n    assert(square(1) == 1);\n}\n\n\
          test \"two\" {\n    assert(square(2) == 5);\n}\n",
     );
-    let report = super::test::collect(&project.0, None).expect("the project checks");
-    let json = super::test::json(&report);
+    let report = super::test::through_sai(&project.0, None).expect("the project checks");
+    let json = serde_json::to_value(&report).expect("JSON");
     assert_eq!(
         (&json["ran"], &json["failed"], &json["not_run"]),
         (

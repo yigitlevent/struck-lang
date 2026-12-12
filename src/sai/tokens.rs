@@ -143,7 +143,7 @@ fn finder_range(finder: &Finder, start: usize, end: usize) -> SourceRange {
 /// Every name the file writes, by its bytes, with whether it is a segment
 /// of an `import`'s module path: identifier tokens, and the words inside
 /// a string literal's parts.
-fn names(source: &crate::source::SourceFile) -> Vec<(usize, usize, bool)> {
+pub(super) fn names(source: &crate::source::SourceFile) -> Vec<(usize, usize, bool)> {
     let lexed = crate::lexer::lex(source);
     let text = source.text();
     let mut names = Vec::new();

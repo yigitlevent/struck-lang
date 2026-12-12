@@ -710,10 +710,12 @@ impl<'a> Lowerer<'a> {
                         destination: Some(Place::local(count)),
                         next: Some(1),
                     }),
+                    inlined_at: None,
                 },
                 ir::Block {
                     statements: Vec::new(),
                     terminator: terminator(ir::TerminatorKind::Return(Operand::Move(returned))),
+                    inlined_at: None,
                 },
             ],
             loc: None,
@@ -1402,6 +1404,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
                     kind: TerminatorKind::Abort(AbortKind::Unreachable),
                     loc: None,
                 }),
+                inlined_at: None,
             })
             .collect();
         let mut function = ir::Function {

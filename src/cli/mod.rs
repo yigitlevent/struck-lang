@@ -2,11 +2,32 @@
 //! SAI operations (05 §14.01): it adds no checking of its own, and anything
 //! that checks source runs on `driver::on_large_stack` through `Sai::call`.
 
+/// `print!` to stdout that ends the process quietly when the reader has
+/// closed the pipe (`struck … | head`), where `print!` would panic.
+macro_rules! out {
+    ($($argument:tt)*) => {
+        $crate::cli::write_stdout(format_args!($($argument)*))
+    };
+}
+
+/// `println!` with [`out!`]'s handling of a closed pipe.
+macro_rules! outln {
+    () => {
+        out!("\n")
+    };
+    ($($argument:tt)*) => {
+        out!("{}\n", format_args!($($argument)*))
+    };
+}
+
+mod api;
 mod build;
 mod check;
+mod context;
 mod explain;
 mod fix;
 mod fmt;
+mod graph;
 mod init;
 mod inspect;
 mod run;
@@ -117,6 +138,16 @@ enum Command {
         #[arg(long)]
         clean: bool,
     },
+    /// Compare the project's API with another state of it (SAI
+    /// `change.analyze`)
+    Api {
+        #[command(subcommand)]
+        what: api::What,
+    },
+    /// Print the context of a path, module, symbol or change: each
+    /// declaration as written, with the facts it doesn't write (SAI
+    /// `context.render`)
+    Context(context::ContextArgs),
     /// Inspect a fact the compiler knows about the project
     Inspect {
         #[command(subcommand)]
@@ -141,11 +172,22 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Explain a diagnostic code from the catalog (SAI `code.explain`)
+    /// Explain a diagnostic code from the catalog (SAI `code.explain`),
+    /// or a symbol with `symbol NAME` (SAI `symbol.inspect`)
     Explain {
-        /// The code, such as `O0008`
+        /// The code, such as `O0008`, or `symbol`
         code: String,
-        /// Print the SAI `code.explain` result as JSON
+        /// With `symbol`: the symbol (`scale`, `Square.area`, `geo:scale`,
+        /// `Vec.push`)
+        name: Option<String>,
+        /// With `symbol`: add a checked usage example, common mistakes and
+        /// related symbols
+        #[arg(long)]
+        examples: bool,
+        /// With `symbol`: the project root; the working directory by default
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Print the SAI result as JSON
         #[arg(long)]
         json: bool,
     },
@@ -155,7 +197,7 @@ enum Command {
 pub fn main() -> ExitCode {
     let cli = Cli::parse();
     if cli.version {
-        println!("struck {}", crate::VERSION);
+        outln!("struck {}", crate::VERSION);
         return ExitCode::SUCCESS;
     }
     if cli.stdio {
@@ -189,8 +231,23 @@ pub fn main() -> ExitCode {
         Some(Command::Check { root, json, format }) => check::run(root, json, format),
         Some(Command::Fix { root }) => fix::run(root),
         Some(Command::Fmt { root, paths, check }) => fmt::run(root, &paths, check),
-        Some(Command::Explain { code, json }) => explain::run(&code, json),
+        Some(Command::Explain {
+            code,
+            name,
+            examples,
+            root,
+            json,
+        }) => match (code.as_str(), name) {
+            ("symbol", Some(name)) => explain::symbol(root, &name, examples, json),
+            ("symbol", None) => explain::usage("`struck explain symbol` needs a symbol name"),
+            (_, Some(_)) => {
+                explain::usage("a symbol name follows `symbol`: `struck explain symbol NAME`")
+            }
+            (code, None) => explain::run(code, json),
+        },
         Some(Command::Init { name }) => init::run(&name),
+        Some(Command::Api { what }) => api::run(what),
+        Some(Command::Context(arguments)) => context::run(arguments),
         Some(Command::Inspect { what }) => inspect::run(what),
         Some(Command::Run { script, arguments }) => run::run(&script, &arguments),
         Some(Command::Test { root, path, json }) => test::run(root, path.as_deref(), json),
@@ -214,10 +271,25 @@ pub(crate) fn project_root(root: Option<PathBuf>, command: &str) -> Result<PathB
         );
         return Err(ExitCode::from(USAGE_ERROR));
     }
-    Ok(root)
+    // SAI takes an absolute root (04 §11.03.05).
+    Ok(root.canonicalize().unwrap_or(root))
 }
 
 pub(crate) use crate::sai::sai_error;
+
+/// Writes `text` to stdout. A reader that stopped reading ends the
+/// process with status 0: what it read is all it wanted.
+pub(crate) fn write_stdout(text: std::fmt::Arguments) {
+    use std::io::Write;
+    let mut stdout = std::io::stdout().lock();
+    if stdout
+        .write_fmt(text)
+        .and_then(|()| stdout.flush())
+        .is_err()
+    {
+        std::process::exit(0);
+    }
+}
 
 fn serve_stdio() -> ExitCode {
     let root = match std::env::current_dir() {

@@ -40,8 +40,8 @@ pub(super) fn run(root: Option<PathBuf>) -> ExitCode {
         }
     }
     for path in &files {
-        println!("{path}: fixed");
+        outln!("{path}: fixed");
     }
-    println!("{fixed} fixed, {left} left");
+    outln!("{fixed} fixed, {left} left");
     ExitCode::SUCCESS
 }

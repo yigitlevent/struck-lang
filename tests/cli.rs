@@ -211,6 +211,24 @@ fn rejects_a_missing_root_with_exit_2() {
     );
 }
 
+#[test]
+fn accepts_a_closed_stdout_without_a_panic() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_struck"))
+        .args(["explain", "O0008"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the struck binary runs");
+    // A reader that stops early, as `| head` does.
+    drop(child.stdout.take());
+    let output = child.wait_with_output().expect("struck exits");
+    assert!(
+        !text(&output.stderr).contains("panicked"),
+        "a closed pipe ends the output quietly {output:?}"
+    );
+    assert_ne!(output.status.code(), Some(101), "{output:?}");
+}
+
 // `struck explain`.
 
 #[test]
@@ -258,6 +276,62 @@ fn rejects_explaining_an_unknown_code_with_exit_1() {
         "a clear message {output:?}"
     );
     assert!(output.stdout.is_empty(), "nothing on stdout {output:?}");
+}
+
+#[test]
+fn accepts_explain_symbol_with_a_checked_example() {
+    let project = TempProject::with_files("cli-explain-symbol", GRAPH_SCHEMA, GRAPH_SOURCE);
+    let output = struck_in(&project.0, &["explain", "symbol", "sum", "--examples"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let shown = text(&output.stdout);
+    for expected in [
+        "main:sum(p: main:Pair): i32\neffects: none",
+        "example:\n  let p = Pair { a: 0; b: 0; };\n  let result: i32 = sum(p);",
+        "common mistakes:\n  T0005 type.call_arity",
+        "related:\n  main:Pair\n  main:main",
+    ] {
+        assert!(shown.contains(expected), "{expected} in {shown}");
+    }
+    let output = struck_in(&project.0, &["explain", "symbol", "sum"]);
+    assert!(!text(&output.stdout).contains("example"), "{output:?}");
+}
+
+#[test]
+fn accepts_explain_symbol_of_the_prelude_as_json() {
+    let project = TempProject::with_files("cli-explain-prelude", GRAPH_SCHEMA, GRAPH_SOURCE);
+    let output = struck_in(
+        &project.0,
+        &["explain", "symbol", "Vec.push", "--examples", "--json"],
+    );
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    assert_eq!(result["symbol"]["module"], "core", "{result}");
+    let example = result["usage"]["example"].as_str().expect("an example");
+    assert!(example.contains("Vec.push(mut v, x);"), "{example}");
+}
+
+#[test]
+fn rejects_explain_symbol_without_a_known_name_with_exit_2() {
+    let project = TempProject::with_files("cli-explain-unknown", GRAPH_SCHEMA, GRAPH_SOURCE);
+    let output = struck_in(&project.0, &["explain", "symbol", "nowhere"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let output = struck_in(&project.0, &["explain", "symbol"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+}
+
+#[test]
+fn accepts_a_relative_root_for_the_sai_commands() {
+    let project = TempProject::with_files("cli-relative-root", GRAPH_SCHEMA, GRAPH_SOURCE);
+    let parent = project.0.parent().expect("a parent folder");
+    let name = project.0.file_name().unwrap().to_str().unwrap();
+    for args in [
+        &["explain", "symbol", "sum", "--root", name][..],
+        &["inspect", "graph", "sum", "--root", name],
+        &["context", "--symbol", "sum", "--root", name],
+    ] {
+        let output = struck_in(parent, args);
+        assert_eq!(output.status.code(), Some(0), "{args:?} {output:?}");
+    }
 }
 
 // `struck init`.
@@ -829,12 +903,14 @@ fn accepts_each_section_of_the_performance_report_the_same_twice() {
             facts.len()
         );
         for fact in facts {
-            let line = format!(
-                "  {}: {} ({})",
+            let mut line = format!(
+                "    {}: {}",
                 fact["kind"].as_str().unwrap(),
-                fact["detail"].as_str().unwrap(),
-                fact["at"].as_str().or(fact["function"].as_str()).unwrap()
+                fact["detail"].as_str().unwrap()
             );
+            if let Some(at) = fact["at"].as_str() {
+                line.push_str(&format!(" ({at})"));
+            }
             assert!(report.contains(&line), "missing `{line}` in:\n{report}");
         }
     }
@@ -1112,5 +1188,234 @@ fn accepts_init_then_check_format_with_exit_0() {
     assert!(
         output.status.code() == Some(0),
         "a new project is formatted {output:?}"
+    );
+}
+
+// `struck inspect graph` (05 §13.04 "Symbol graph").
+
+const GRAPH_SCHEMA: &str = "type Pair = { pub a: i32; pub b: i32; }\n";
+const GRAPH_SOURCE: &str = "let sum(p: Pair): i32 { return p.a + p.b; }\n\
+     let main(): i32 { return sum(Pair { a: 1; b: 2; }); }\n";
+
+#[test]
+fn accepts_inspect_graph_printing_the_sai_result() {
+    let project = TempProject::with_files("cli-graph", GRAPH_SCHEMA, GRAPH_SOURCE);
+    let output = struck_in(&project.0, &["inspect", "graph", "main", "--depth", "2"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    let edges = result["edges"].as_array().expect("edges");
+    assert!(
+        edges
+            .iter()
+            .any(|edge| edge["kind"] == "call" && edge["to"]["symbol"]["name"] == "sum"),
+        "main calls sum {result}"
+    );
+    assert!(
+        edges
+            .iter()
+            .any(|edge| edge["kind"] == "field" && edge["from"]["symbol"]["name"] == "sum"),
+        "depth 2 reaches sum's fields {result}"
+    );
+    assert_eq!(
+        result["meta"]["truncated"], false,
+        "every page joined {result}"
+    );
+}
+
+#[test]
+fn accepts_inspect_graph_as_dot() {
+    let project = TempProject::with_files("cli-graph-dot", GRAPH_SCHEMA, GRAPH_SOURCE);
+    let output = struck_in(
+        &project.0,
+        &[
+            "inspect",
+            "graph",
+            "src/",
+            "--format",
+            "dot",
+            "--edges",
+            "call,field",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let dot = text(&output.stdout);
+    assert!(dot.starts_with("digraph struck {\n"), "{dot}");
+    assert!(
+        dot.contains("  \"main:main\" -> \"main:sum\" [label=\"call\"];\n"),
+        "{dot}"
+    );
+    assert!(
+        dot.contains("  \"main:sum\" -> \"main:Pair\" [label=\"field a\"];\n"),
+        "{dot}"
+    );
+    assert!(dot.ends_with("}\n"), "{dot}");
+}
+
+#[test]
+fn rejects_inspect_graph_of_an_unknown_symbol_with_exit_2() {
+    let project = TempProject::with_files("cli-graph-unknown", GRAPH_SCHEMA, GRAPH_SOURCE);
+    let output = struck_in(&project.0, &["inspect", "graph", "nothing"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(text(&output.stderr).contains("nothing"), "{output:?}");
+}
+
+const API_BASE: &str =
+    "let main(): i32 { return f(1); }\nexport let f(a: i32): i32 { return a; }\n";
+
+#[test]
+fn accepts_api_diff_of_a_compatible_change_with_exit_0() {
+    let base = TempProject::with_source("cli-api-base", API_BASE);
+    let project = TempProject::with_source(
+        "cli-api-head",
+        &format!("{API_BASE}export let g(): i32 {{ return 2; }}\n"),
+    );
+    let output = struck_in(
+        &project.0,
+        &["api", "diff", "--base-root", base.0.to_str().unwrap()],
+    );
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let printed = text(&output.stdout);
+    assert!(
+        printed.contains("compatible main:g added (export_added)\n"),
+        "{printed}"
+    );
+    assert!(printed.ends_with("the API is compatible\n"), "{printed}");
+}
+
+#[test]
+fn rejects_api_diff_of_a_breaking_change_with_exit_1() {
+    let base = TempProject::with_source("cli-api-base-breaking", API_BASE);
+    let project = TempProject::with_source(
+        "cli-api-head-breaking",
+        "let main(): i32 { return f(1); }\nexport let f(a: i64): i32 { return 1; }\n",
+    );
+    let output = struck_in(
+        &project.0,
+        &[
+            "api",
+            "diff",
+            "--json",
+            "--base-root",
+            base.0.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    assert_eq!(result["api_compatible"], false, "{result}");
+    assert!(
+        result["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|change| change["rule"] == "parameter_changed" && change["breaking"] == true),
+        "{result}"
+    );
+}
+
+#[test]
+fn rejects_api_diff_without_a_base_with_exit_2() {
+    let project = TempProject::with_source("cli-api-nothing", API_BASE);
+    for args in [
+        &["api", "diff"][..],
+        &["api", "diff", "--base-root", "/nowhere/at/all"],
+    ] {
+        let output = struck_in(&project.0, args);
+        assert_eq!(output.status.code(), Some(2), "{args:?} {output:?}");
+    }
+}
+
+/// Runs `git` in `dir`, or gives `None` when there is no `git`.
+fn git(dir: &std::path::Path, args: &[&str]) -> Option<Output> {
+    Command::new("git")
+        .args(["-c", "user.name=struck", "-c", "user.email=struck@invalid"])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .ok()
+}
+
+#[test]
+fn accepts_api_diff_between_two_git_revisions() {
+    let project = TempProject::with_source("cli-api-git", API_BASE);
+    let dir = &project.0;
+    if git(dir, &["init", "-q"]).is_none() {
+        return;
+    }
+    git(dir, &["add", "-A"]).unwrap();
+    git(dir, &["commit", "-q", "-m", "base"]).unwrap();
+    git(dir, &["tag", "base"]).unwrap();
+    project.write("src/main.sr", "let main(): i32 { return 0; }\n");
+    git(dir, &["commit", "-q", "-a", "-m", "head"]).unwrap();
+    let output = struck_in(dir, &["api", "diff", "base..HEAD"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let printed = text(&output.stdout);
+    assert!(
+        printed.contains("breaking   main:f removed (export_removed)\n"),
+        "{printed}"
+    );
+    // `base` alone compares with the files on disk, which are HEAD's.
+    let output = struck_in(dir, &["api", "diff", "HEAD"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let output = struck_in(dir, &["api", "diff", "nowhere.."]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+}
+
+#[test]
+fn accepts_context_of_a_folder_in_struck_form() {
+    let project = TempProject::with_files("cli-context", GRAPH_SCHEMA, GRAPH_SOURCE);
+    let output = struck_in(&project.0, &["context", "src/"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        text(&output.stdout),
+        "// src/main.sr\n\
+         let sum(p: Pair): i32 { return p.a + p.b; }\n\
+         \n\
+         let main(): i32 { return sum(Pair { a: 1; b: 2; }); }\n"
+    );
+}
+
+#[test]
+fn accepts_context_of_a_symbol_and_of_a_module() {
+    let project = TempProject::with_files("cli-context-symbol", GRAPH_SCHEMA, GRAPH_SOURCE);
+    let output = struck_in(&project.0, &["context", "--symbol", "Pair"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        text(&output.stdout),
+        "// types/main.srd\ntype Pair = { pub a: i32; pub b: i32; }\n"
+    );
+    let output = struck_in(&project.0, &["context", "--module", "main", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    assert_eq!(result["format"], "json", "{result}");
+    assert_eq!(result["items"].as_array().unwrap().len(), 3, "{result}");
+}
+
+#[test]
+fn rejects_context_of_an_unknown_symbol_with_exit_2() {
+    let project = TempProject::with_files("cli-context-unknown", GRAPH_SCHEMA, GRAPH_SOURCE);
+    let output = struck_in(&project.0, &["context", "--symbol", "Nope"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let output = struck_in(&project.0, &["context", "src/", "--module", "main"]);
+    assert_eq!(output.status.code(), Some(2), "one query {output:?}");
+}
+
+#[test]
+fn accepts_context_of_what_changed_since_a_git_revision() {
+    let project = TempProject::with_source("cli-context-git", API_BASE);
+    let dir = &project.0;
+    if git(dir, &["init", "-q"]).is_none() {
+        return;
+    }
+    git(dir, &["add", "-A"]).unwrap();
+    git(dir, &["commit", "-q", "-m", "base"]).unwrap();
+    project.write(
+        "src/main.sr",
+        &format!("{API_BASE}export let g(): i32 {{ return 2; }}\n"),
+    );
+    let output = struck_in(dir, &["context", "--changed"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        text(&output.stdout),
+        "// src/main.sr\nexport let g(): i32 { return 2; }\n"
     );
 }

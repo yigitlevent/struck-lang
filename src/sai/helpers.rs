@@ -273,23 +273,47 @@ pub(crate) fn output_options<T: for<'de> Deserialize<'de>>(
         None => BTreeMap::new(),
     };
 
+    // Each item is encoded once: a page's size is the result with its
+    // arrays emptied, plus the bytes of the items it holds and the commas
+    // between them. Only the page chosen is built.
+    let mut item_bytes: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    let mut skeleton = data.as_object().cloned().ok_or_else(|| {
+        SaiCallError::Internal("SAI operation returned a non-object result".to_owned())
+    })?;
+    for key in array_lengths.keys() {
+        let items = data
+            .get(key)
+            .and_then(Value::as_array)
+            .ok_or_else(|| SaiCallError::Internal("SAI array changed shape".to_owned()))?;
+        let mut prefix = Vec::with_capacity(items.len() + 1);
+        prefix.push(0);
+        for item in items {
+            let bytes = serde_json::to_vec(item).map_err(internal_error)?.len();
+            prefix.push(prefix.last().copied().unwrap_or_default() + bytes);
+        }
+        item_bytes.insert(key.as_str(), prefix);
+        skeleton.insert(key.clone(), Value::Array(Vec::new()));
+    }
+    let skeleton = Value::Object(skeleton);
+    let page_bytes = |plan: &PagePlan| -> Result<usize, SaiCallError> {
+        let mut bytes = 0;
+        for (key, (offset, count)) in &plan.taken {
+            if *count > 0 {
+                let prefix = &item_bytes[key.as_str()];
+                bytes += prefix[offset + count] - prefix[*offset] + (count - 1);
+            }
+        }
+        let empty = finish_page(&skeleton, plan, method, fingerprint.as_str(), options)?;
+        Ok(bytes + serde_json::to_vec(&empty).map_err(internal_error)?.len())
+    };
     let mut low = 0usize;
     let mut high = budget.max_items;
-    let mut selected = None;
+    let mut chosen = None;
     while low <= high {
         let candidate_count = low + (high - low) / 2;
-        let candidate = paged_result(
-            &data,
-            &array_lengths,
-            &offsets,
-            candidate_count,
-            method,
-            &fingerprint,
-            options,
-        )?;
-        let serialized = serde_json::to_vec(&candidate).map_err(internal_error)?;
-        if serialized.len() <= budget.max_bytes {
-            selected = Some(candidate);
+        let plan = plan_page(&array_lengths, &offsets, candidate_count);
+        if page_bytes(&plan)? <= budget.max_bytes {
+            chosen = Some(plan);
             low = candidate_count + 1;
         } else if candidate_count == 0 {
             break;
@@ -297,6 +321,24 @@ pub(crate) fn output_options<T: for<'de> Deserialize<'de>>(
             high = candidate_count - 1;
         }
     }
+    let selected = match chosen {
+        Some(plan) => {
+            let mut page = data.clone();
+            for (key, (offset, count)) in &plan.taken {
+                if let Some(items) = page.get_mut(key).and_then(Value::as_array_mut) {
+                    *items = items.drain(..).skip(*offset).take(*count).collect();
+                }
+            }
+            Some(finish_page(
+                &page,
+                &plan,
+                method,
+                fingerprint.as_str(),
+                options,
+            )?)
+        }
+        None => None,
+    };
     let selected = selected.ok_or_else(|| {
         SaiCallError::InvalidParams(
             "output budget is too small to hold the result metadata".to_owned(),
@@ -356,18 +398,21 @@ pub(crate) fn top_level_array_lengths(
         .collect())
 }
 
-pub(crate) fn paged_result(
-    data: &Value,
+/// Which items of each array a page holds: `(offset, count)` by key.
+pub(crate) struct PagePlan {
+    taken: BTreeMap<String, (usize, usize)>,
+    next_offsets: BTreeMap<String, usize>,
+    truncated: bool,
+}
+
+/// The page of at most `max_items` items that starts at `offsets`, the
+/// arrays filled in priority order.
+pub(crate) fn plan_page(
     array_lengths: &BTreeMap<String, usize>,
     offsets: &BTreeMap<String, usize>,
     max_items: usize,
-    method: &str,
-    fingerprint: &str,
-    options: &QueryOptions,
-) -> Result<Value, SaiCallError> {
-    let mut result = data.as_object().cloned().ok_or_else(|| {
-        SaiCallError::Internal("SAI operation returned a non-object result".to_owned())
-    })?;
+) -> PagePlan {
+    let mut taken = BTreeMap::new();
     let mut next_offsets = BTreeMap::new();
     let mut remaining = max_items;
     let mut keys = array_lengths.keys().collect::<Vec<_>>();
@@ -375,32 +420,43 @@ pub(crate) fn paged_result(
     for key in keys {
         let length = array_lengths[key];
         let offset = offsets.get(key).copied().unwrap_or_default();
-        let items = data
-            .get(key)
-            .and_then(Value::as_array)
-            .ok_or_else(|| SaiCallError::Internal("SAI array changed shape".to_owned()))?;
         let count = remaining.min(length.saturating_sub(offset));
-        result.insert(
-            key.clone(),
-            Value::Array(items[offset..offset + count].to_vec()),
-        );
+        taken.insert(key.clone(), (offset, count));
         next_offsets.insert(key.clone(), offset + count);
         remaining -= count;
     }
     let truncated = array_lengths
         .iter()
         .any(|(key, length)| next_offsets.get(key).copied().unwrap_or_default() < *length);
-    let continuation = if truncated {
+    PagePlan {
+        taken,
+        next_offsets,
+        truncated,
+    }
+}
+
+/// `page`, whose arrays already hold the plan's items, with its `meta`.
+pub(crate) fn finish_page(
+    page: &Value,
+    plan: &PagePlan,
+    method: &str,
+    fingerprint: &str,
+    options: &QueryOptions,
+) -> Result<Value, SaiCallError> {
+    let mut result = page.as_object().cloned().ok_or_else(|| {
+        SaiCallError::Internal("SAI operation returned a non-object result".to_owned())
+    })?;
+    let continuation = if plan.truncated {
         Some(encode_continuation(&ContinuationState {
             method: method.to_owned(),
             fingerprint: fingerprint.to_owned(),
-            offsets: next_offsets,
+            offsets: plan.next_offsets.clone(),
             snapshot: options.snapshot.clone(),
         })?)
     } else {
         None
     };
-    let mut meta = json!({ "truncated": truncated, "continuation": continuation });
+    let mut meta = json!({ "truncated": plan.truncated, "continuation": continuation });
     if let Some(snapshot) = options.snapshot.as_ref().filter(|_| options.show_snapshot) {
         meta["snapshot"] = json!(snapshot);
     }

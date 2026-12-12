@@ -42,10 +42,10 @@ pub(super) fn run(root: Option<PathBuf>, paths: &[String], check: bool) -> ExitC
         };
         for edit in &result.edits {
             if check {
-                println!("{}: not formatted", edit.range.path);
+                outln!("{}: not formatted", edit.range.path);
                 failed = true;
             } else {
-                println!("{}", edit.range.path);
+                outln!("{}", edit.range.path);
             }
         }
         for skipped in &result.skipped {

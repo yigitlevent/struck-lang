@@ -88,6 +88,7 @@ pub(super) fn elaborate(
                 kind: TerminatorKind::Abort(crate::ir::AbortKind::Unreachable),
                 loc: None,
             },
+            inlined_at: None,
         })
         .collect();
     // A call's result is there from the start of the block it returns to.
@@ -674,6 +675,7 @@ impl Rewrite<'_, '_> {
                 kind: TerminatorKind::Abort(crate::ir::AbortKind::Unreachable),
                 loc: None,
             },
+            inlined_at: None,
         });
         self.blocks.len() as u32 - 1
     }
@@ -683,6 +685,7 @@ impl Rewrite<'_, '_> {
         self.blocks[self.current] = Block {
             statements: std::mem::take(&mut self.statements),
             terminator,
+            inlined_at: None,
         };
     }
 

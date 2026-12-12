@@ -34,14 +34,14 @@ The work still to do, in order. The design documents in [`docs/design/`](../desi
 | Concurrency | [Concurrency](04-concurrency.md) | Message passing, tasks, signals, atomics and thread tools. | 7 |
 | Performance | [Performance](05-performance.md) | Optimizations the compiler guarantees or reports, and the benchmark thresholds that check them. | 9 |
 | Targets | [Targets](06-targets.md) | More native targets, WebAssembly, JavaScript interop and the platform layer. | 8 |
-| Tooling | [Semantic model and agents](07-tooling.md#semantic-model-and-agents) | SAI operations, what the model holds, and the adapters agents use. | 4 |
+| Tooling | [Semantic model and agents](07-tooling.md#semantic-model-and-agents) | SAI operations, what the model holds, and the adapters agents use. | 3 |
 | Tooling | [Testing](07-tooling.md#testing) | What `struck test` runs, generates, reports and measures. | 7 |
 | Tooling | [Commands and distribution](07-tooling.md#commands-and-distribution) | The package manager, the remaining commands, the debugger, installers and self-hosting. | 6 |
 | Tooling | [Interop](07-tooling.md#interop) | Declarations written from or for C, Rust and TypeScript. | 3 |
 | Tooling | [Compiler internals](07-tooling.md#compiler-internals) | Check time, the interpreter and what lowering covers: no change to the language. | 4 |
 | Tooling | [Editor and formatting](07-tooling.md#editor-and-formatting) | Editor features served over the semantic model, other editors, and formatter rules. | 2 |
 | Bugs | [Bugs](08-bugs.md) | Defects with no feature to fix them in. | 2 |
-| **Total** | | | **157** |
+| **Total** | | | **155** |
 
 ## Columns and rules
 

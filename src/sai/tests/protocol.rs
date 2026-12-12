@@ -19,7 +19,7 @@ fn rejects_initializing_version_and_unknown_parameter_fields() {
     );
     assert_eq!(older["schema_version"], "1.3.0");
     assert_eq!(result["compiler_version"], crate::VERSION);
-    assert_eq!(result["methods"].as_array().unwrap().len(), 19);
+    assert_eq!(result["methods"].as_array().unwrap().len(), 28);
     assert_eq!(result["limits"]["default_output_budget"]["max_items"], 200);
     assert_eq!(result["meta"]["truncated"], false);
     assert!(matches!(
@@ -356,4 +356,47 @@ fn rejects_a_continuation_whose_project_changed_across_a_version_change() {
         sai_error(&sai, "type.inspect", next).sai_code,
         "continuation.invalid"
     );
+}
+
+/// Each operation of 04 §11.03.02 from `module.imports` on rejects a
+/// field it doesn't know and a missing required parameter.
+#[test]
+fn rejects_unknown_fields_and_missing_parameters_of_the_project_operations() {
+    let project = temp_project(DEFAULT_TYPES, DEFAULT_SOURCE);
+    let sai = sai(&project);
+    let symbol = json!({ "module": "main", "name": "main", "kind": "function" });
+    let valid = [
+        ("module.imports", json!({ "module": "main" })),
+        ("symbol.graph", json!({ "module": "main" })),
+        ("performance.inspect", json!({})),
+        ("change.analyze", json!({})),
+        ("test.run", json!({})),
+        ("test.list", json!({})),
+        ("project.describe", json!({})),
+        ("context.render", json!({ "module": "main" })),
+        (
+            "signature.change",
+            json!({ "symbol": symbol, "parameters": [], "dry_run": true }),
+        ),
+        (
+            "symbol.inspect",
+            json!({ "symbol": symbol, "examples": true }),
+        ),
+    ];
+    for (method, params) in &valid {
+        let mut extra = params.clone();
+        extra["bogus"] = json!(true);
+        let error = sai.dispatch(method, extra);
+        assert!(
+            matches!(error, Err(SaiCallError::InvalidParams(_))),
+            "{method} rejects an unknown field {error:?}"
+        );
+    }
+    for method in ["module.imports", "signature.change", "symbol.inspect"] {
+        let error = sai.dispatch(method, json!({}));
+        assert!(
+            matches!(error, Err(SaiCallError::InvalidParams(_))),
+            "{method} needs its required parameters {error:?}"
+        );
+    }
 }

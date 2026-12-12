@@ -920,6 +920,8 @@ fn splice(function: &mut Function, at: usize, callee: &Function) {
     let first = function.blocks.len() as u32;
     function.locals.extend(callee.locals.iter().cloned());
     let loc = function.blocks[at].terminator.loc;
+    // Code inlined into inlined code keeps the outer call's site.
+    let inlined_at = function.blocks[at].inlined_at.or(loc);
     for (index, arg) in args.into_iter().enumerate() {
         function.blocks[at].statements.push(Statement {
             kind: StatementKind::Assign(Place::local(base + index as u32), Rvalue::Use(arg)),
@@ -955,6 +957,7 @@ fn splice(function: &mut Function, at: usize, callee: &Function) {
             }
             block.terminator.kind = TerminatorKind::Goto(next);
         }
+        block.inlined_at = inlined_at;
         function.blocks.push(block);
     }
 }

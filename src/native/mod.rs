@@ -93,6 +93,33 @@ pub enum NativeError {
     Link(LinkError),
 }
 
+impl NativeError {
+    /// The failure as one line; a construct the backend can't lower is
+    /// placed at its line and column in the file under `root`.
+    #[must_use]
+    pub fn located(&self, root: &std::path::Path) -> String {
+        if let NativeError::Lower(lower) = self {
+            if let Some(range) = &lower.range {
+                let position = std::fs::read_to_string(root.join(&range.path))
+                    .ok()
+                    .and_then(|text| crate::source::SourceFile::new(range.path.clone(), text).ok())
+                    .and_then(|file| file.line_column(range.start_byte));
+                if let Some(position) = position {
+                    let without = NativeError::Lower(LowerError {
+                        range: None,
+                        message: lower.message.clone(),
+                    });
+                    return format!(
+                        "{}:{}:{}: {without}",
+                        range.path, position.line, position.column
+                    );
+                }
+            }
+        }
+        self.to_string()
+    }
+}
+
 /// What a build links besides the program and the runtime (04 §12.05): C
 /// sources or objects, and libraries by name (`m` for `-lm`).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -270,7 +297,26 @@ fn prepare_from(
 
 /// Names a location `path:line:column`, or by its file alone.
 fn locator(checked: &CheckedProject, files: &[String]) -> impl Fn(Loc) -> String {
-    let map = checked.project.source_map().ok();
+    located(checked.project.source_map().ok(), files)
+}
+
+/// [`locator`], with lines and columns in the prelude's files too, from
+/// which inlined and instantiated code comes (04 §11.04).
+fn prelude_locator(checked: &CheckedProject, files: &[String]) -> impl Fn(Loc) -> String {
+    let prelude = crate::project::prelude_modules(&checked.project);
+    let map = crate::source::SourceMap::from_sources(
+        checked
+            .project
+            .modules
+            .iter()
+            .chain(&prelude)
+            .map(|module| module.source.clone()),
+    )
+    .ok();
+    located(map, files)
+}
+
+fn located(map: Option<crate::source::SourceMap>, files: &[String]) -> impl Fn(Loc) -> String {
     let files = files.to_vec();
     move |loc: Loc| {
         let path = files.get(loc.file as usize).cloned().unwrap_or_default();

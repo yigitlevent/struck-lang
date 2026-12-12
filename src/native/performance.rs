@@ -6,7 +6,8 @@
 //! are the compiler's guesses; optimizer remarks come from `clang` and
 //! depend on its version; unavailable data says what the report lacks.
 
-use std::collections::HashSet;
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::process::Command;
 
@@ -17,12 +18,13 @@ use crate::ir::{
 };
 use crate::opt::Passes;
 
-use super::{locator, prepare, write, NativeError, Scratch};
+use super::{prelude_locator, prepare, write, NativeError, Scratch};
 
 /// One fact: its kind (`allocation`, `copy`, `move`, `static call`,
 /// `dynamic call`, `bounds check`, `fusion`, `pass`, `code size`,
 /// `inlining`, `vectorization`), the function it is in, where, and what.
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Fact {
     pub kind: String,
     pub function: String,
@@ -54,7 +56,7 @@ pub fn performance(
 ) -> Result<PerformanceReport, NativeError> {
     let (program, remarks) = prepare(checked, entry, Passes::for_level(level))?;
     let module = &program.module;
-    let locate = locator(checked, &module.files);
+    let locate = prelude_locator(checked, &module.files);
     let at = |loc: Option<Loc>| loc.map(&locate);
     let mut report = PerformanceReport {
         entry: entry.to_owned(),
@@ -126,7 +128,7 @@ pub fn performance(
                 "{} {}: {}",
                 remark.pass,
                 if remark.applied { "applied" } else { "missed" },
-                remark.message
+                source_symbols(&remark.message, '`')
             ),
         });
     }
@@ -137,7 +139,8 @@ pub fn performance(
             at: None,
             detail: format!(
                 "{}: {} IR statements and terminators",
-                cost.symbol, cost.size
+                source_name(&cost.symbol),
+                cost.size
             ),
         });
     }
@@ -165,11 +168,25 @@ fn facts(
     at: &dyn Fn(Option<Loc>) -> Option<String>,
     out: &mut Vec<Fact>,
 ) {
-    let fact = |kind: &str, loc: Option<Loc>, detail: String| Fact {
-        kind: kind.to_owned(),
-        function: function.symbol.clone(),
-        at: at(loc),
-        detail,
+    // Where the block being read was inlined, when it was.
+    let inlined: Cell<Option<Loc>> = Cell::new(None);
+    let fact = |kind: &str, loc: Option<Loc>, detail: String| {
+        let (at, detail) = match inlined.get() {
+            Some(call) => (
+                at(Some(call)),
+                match at(loc) {
+                    Some(from) => format!("{detail}, inlined from {from}"),
+                    None => format!("{detail}, inlined"),
+                },
+            ),
+            None => (at(loc), detail),
+        };
+        Fact {
+            kind: kind.to_owned(),
+            function: function.symbol.clone(),
+            at,
+            detail,
+        }
     };
     // A copy or move of a whole local that lives in memory: a `memcpy` of
     // its bytes.
@@ -183,14 +200,11 @@ fn facts(
             return;
         };
         if crate::llvm::is_memory(ty) {
-            out.push(fact(
-                kind,
-                loc,
-                format!("a `{}`", crate::ir::type_text(module, ty)),
-            ));
+            out.push(fact(kind, loc, format!("a `{}`", source_type(module, ty))));
         }
     };
     for (number, block) in function.blocks.iter().enumerate() {
+        inlined.set(block.inlined_at);
         for statement in &block.statements {
             let loc = statement.loc;
             match &statement.kind {
@@ -209,7 +223,7 @@ fn facts(
                         loc,
                         format!(
                             "memory set aside for a `{}` (a `try` form)",
-                            crate::ir::type_text(module, ty)
+                            source_type(module, ty)
                         ),
                     )),
                     Rvalue::Use(operand) => moved(operand, loc, out),
@@ -250,7 +264,9 @@ fn facts(
                     ));
                 }
                 out.push(match callee {
-                    Callee::Direct(symbol) => fact("static call", loc, format!("`{symbol}`")),
+                    Callee::Direct(symbol) => {
+                        fact("static call", loc, format!("`{}`", source_name(symbol)))
+                    }
                     Callee::Indirect(_) => {
                         fact("dynamic call", loc, "through a function value".to_owned())
                     }
@@ -293,6 +309,63 @@ fn allocating_prelude_operation(module: &Module, symbol: &str) -> Option<String>
     crate::project::known::known_qualified(name)
         .filter(|known| known.allocates)
         .map(|_| name.to_owned())
+}
+
+/// A function symbol or type name as the source writes it (04 §11.04):
+/// without `_S.`, the `core` module or the default `Global` allocator.
+fn source_name(name: &str) -> String {
+    let name = name.strip_prefix("_S.").unwrap_or(name);
+    let name = name.strip_prefix("core.").unwrap_or(name);
+    name.replace(", Global>", ">").replace("<Global>", "")
+}
+
+/// `text` with each symbol between `quote`s (`` `_S.core.Vec.new<i32>` ``)
+/// as the source writes it.
+fn source_symbols(text: &str, quote: char) -> String {
+    let mut out = String::new();
+    for (index, part) in text.split(quote).enumerate() {
+        if index > 0 {
+            out.push(quote);
+        }
+        if index % 2 == 1 && part.starts_with("_S.") {
+            out.push_str(&source_name(part));
+        } else {
+            out.push_str(part);
+        }
+    }
+    out
+}
+
+/// A type as the source writes it.
+fn source_type(module: &Module, ty: &IrType) -> String {
+    let each = |types: &[IrType]| {
+        types
+            .iter()
+            .map(|ty| source_type(module, ty))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match ty {
+        IrType::Named(index) => match module.types.get(*index as usize) {
+            Some(def) => source_name(&def.name),
+            None => crate::ir::type_text(module, ty),
+        },
+        IrType::Dyn(index) => match module.dyns.get(*index as usize) {
+            Some(def) => format!("dyn {}", source_name(&def.name)),
+            None => crate::ir::type_text(module, ty),
+        },
+        IrType::Ptr { mutable, target } => format!(
+            "&{}{}",
+            if *mutable { "mut " } else { "" },
+            source_type(module, target)
+        ),
+        IrType::Array(element, length) => {
+            format!("[{}; {length}]", source_type(module, element))
+        }
+        IrType::Tuple(elements) if elements.len() == 1 => format!("({},)", each(elements)),
+        IrType::Tuple(elements) => format!("({})", each(elements)),
+        _ => crate::ir::type_text(module, ty),
+    }
 }
 
 /// The type of `place` when it is a whole local.
@@ -357,7 +430,7 @@ fn llvm_remarks(
             kind: kind.to_owned(),
             function: String::new(),
             at: Some(place.trim_start_matches("./").to_owned()),
-            detail: message.to_owned(),
+            detail: source_symbols(message, '\''),
         });
     }
     Ok(Some(facts))
@@ -375,14 +448,6 @@ fn remark_place(text: &str) -> Option<(&str, &str)> {
 impl fmt::Display for PerformanceReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "Performance of `{}` at {}", self.entry, self.level)?;
-        let section = |f: &mut fmt::Formatter<'_>, title: &str, facts: &[Fact]| {
-            writeln!(f, "\n{title} ({})", facts.len())?;
-            for fact in facts {
-                let at = fact.at.as_deref().unwrap_or(fact.function.as_str());
-                writeln!(f, "  {}: {} ({at})", fact.kind, fact.detail)?;
-            }
-            Ok(())
-        };
         section(f, "Guaranteed", &self.guaranteed)?;
         section(f, "Estimates", &self.estimates)?;
         section(f, "Optimizer remarks", &self.optimizer)?;
@@ -392,4 +457,48 @@ impl fmt::Display for PerformanceReport {
         }
         Ok(())
     }
+}
+
+/// One section of the text: its totals by kind, most first, then its
+/// facts by function, in the order the functions first appear.
+fn section(f: &mut fmt::Formatter<'_>, title: &str, facts: &[Fact]) -> fmt::Result {
+    writeln!(f, "\n{title} ({})", facts.len())?;
+    if facts.is_empty() {
+        return Ok(());
+    }
+    let mut totals: Vec<(&str, usize)> = Vec::new();
+    let mut groups: Vec<(&str, Vec<&Fact>)> = Vec::new();
+    let mut group_of: HashMap<&str, usize> = HashMap::new();
+    for fact in facts {
+        match totals.iter_mut().find(|(kind, _)| *kind == fact.kind) {
+            Some((_, count)) => *count += 1,
+            None => totals.push((&fact.kind, 1)),
+        }
+        let index = *group_of.entry(&fact.function).or_insert_with(|| {
+            groups.push((&fact.function, Vec::new()));
+            groups.len() - 1
+        });
+        groups[index].1.push(fact);
+    }
+    totals.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    let totals: Vec<String> = totals
+        .iter()
+        .map(|(kind, count)| format!("{kind} {count}"))
+        .collect();
+    writeln!(f, "  {}", totals.join(" · "))?;
+    for (function, facts) in groups {
+        let name = if function.is_empty() {
+            "whole program".to_owned()
+        } else {
+            source_name(function)
+        };
+        writeln!(f, "  {name} ({})", facts.len())?;
+        for fact in facts {
+            match &fact.at {
+                Some(at) => writeln!(f, "    {}: {} ({at})", fact.kind, fact.detail)?,
+                None => writeln!(f, "    {}: {}", fact.kind, fact.detail)?,
+            }
+        }
+    }
+    Ok(())
 }

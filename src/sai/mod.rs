@@ -17,19 +17,38 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 pub use at::{LocalBinding, SymbolAt, SymbolAtKind, SymbolAtParams, SymbolAtResult};
+pub use changes::{ChangeAnalyzeParams, ChangeAnalyzeResult, ChangeBase, ChangeKind, SymbolChange};
+pub use context::{ContextFormat, ContextItem, ContextRenderParams, ContextRenderResult};
+pub use describe::{
+    ModuleSummary, PackageDependency, PackageFacts, ProjectDescribeParams, ProjectDescribeResult,
+};
+pub use graph::{
+    Direction, EdgeKind, GraphEdge, GraphNode, GraphSummary, SymbolGraphParams, SymbolGraphResult,
+};
 pub use hints::{Hint, HintKind, HintsListParams, HintsListResult};
 pub use implementations::{
     Implementation, SymbolImplementationsParams, SymbolImplementationsResult,
 };
+pub use imports::{
+    ImportedName, ModuleImport, ModuleImportsParams, ModuleImportsResult, ReachedModule,
+};
 pub use outline::{OutlineSymbol, SymbolOutlineParams, SymbolOutlineResult};
+pub use performance::{OptimizationLevel, PerformanceInspectParams, PerformanceInspectResult};
 pub use references::{SymbolReference, SymbolReferencesParams, SymbolReferencesResult};
 pub(crate) use rename::invalid_name;
 pub use scope::{ScopeContext, ScopeName, ScopeNamesParams, ScopeNamesResult};
 pub use search::{FoundSymbol, SymbolSearchParams, SymbolSearchResult};
 pub use signature::{CallSignature, SignatureHelpParams, SignatureHelpResult, SignatureParameter};
+pub use signature_change::{
+    ModeChange, ParameterChange, SignatureChangeParams, SignatureChangeResult,
+};
+pub use test_run::{
+    ListedTest, TestListParams, TestListResult, TestRunParams, TestRunResult, TestSelection,
+};
 pub use tokens::{
     ClassifiedToken, NameKind, NameModifier, TokensClassifyParams, TokensClassifyResult,
 };
+pub use usage::{MistakeInfo, UsageInfo};
 
 pub const METHODS: &[&str] = &[
     "sai.initialize",
@@ -51,6 +70,15 @@ pub const METHODS: &[&str] = &[
     "symbol.implementations",
     "tokens.classify",
     "hints.list",
+    "module.imports",
+    "symbol.graph",
+    "performance.inspect",
+    "change.analyze",
+    "test.run",
+    "test.list",
+    "project.describe",
+    "context.render",
+    "signature.change",
 ];
 
 const DEFAULT_MAX_BYTES: u32 = 262_144;
@@ -163,6 +191,10 @@ pub struct SymbolResolveParams {
 #[serde(deny_unknown_fields)]
 pub struct SymbolInspectParams {
     pub symbol: SymbolRef,
+    /// Adds `usage`: a checked example, mistakes and related symbols
+    /// (1.40.0; 05 §13.04).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub examples: bool,
     #[serde(default)]
     pub output_budget: Option<OutputBudgetRequest>,
     #[serde(default)]
@@ -381,6 +413,9 @@ pub struct SymbolInspectResult {
     /// accepted (1.14.0).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parallel_loops: Vec<crate::semantic::ParallelLoopInfo>,
+    /// With `examples` (1.40.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<usage::UsageInfo>,
     pub meta: ResultMeta,
 }
 
@@ -596,6 +631,24 @@ pub enum SaiRequest {
     TokensClassify(TokensClassifyParams),
     #[serde(rename = "hints.list")]
     HintsList(HintsListParams),
+    #[serde(rename = "module.imports")]
+    ModuleImports(ModuleImportsParams),
+    #[serde(rename = "symbol.graph")]
+    SymbolGraph(SymbolGraphParams),
+    #[serde(rename = "performance.inspect")]
+    PerformanceInspect(PerformanceInspectParams),
+    #[serde(rename = "change.analyze")]
+    ChangeAnalyze(ChangeAnalyzeParams),
+    #[serde(rename = "test.run")]
+    TestRun(TestRunParams),
+    #[serde(rename = "test.list")]
+    TestList(TestListParams),
+    #[serde(rename = "project.describe")]
+    ProjectDescribe(ProjectDescribeParams),
+    #[serde(rename = "context.render")]
+    ContextRender(ContextRenderParams),
+    #[serde(rename = "signature.change")]
+    SignatureChange(SignatureChangeParams),
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -639,6 +692,24 @@ pub enum SaiResponse {
     TokensClassify(TokensClassifyResult),
     #[serde(rename = "hints.list")]
     HintsList(HintsListResult),
+    #[serde(rename = "module.imports")]
+    ModuleImports(ModuleImportsResult),
+    #[serde(rename = "symbol.graph")]
+    SymbolGraph(SymbolGraphResult),
+    #[serde(rename = "performance.inspect")]
+    PerformanceInspect(PerformanceInspectResult),
+    #[serde(rename = "change.analyze")]
+    ChangeAnalyze(ChangeAnalyzeResult),
+    #[serde(rename = "test.run")]
+    TestRun(TestRunResult),
+    #[serde(rename = "test.list")]
+    TestList(TestListResult),
+    #[serde(rename = "project.describe")]
+    ProjectDescribe(ProjectDescribeResult),
+    #[serde(rename = "context.render")]
+    ContextRender(ContextRenderResult),
+    #[serde(rename = "signature.change")]
+    SignatureChange(SignatureChangeResult),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -712,22 +783,31 @@ pub(crate) struct Session<'a> {
 }
 
 mod at;
+mod changes;
+mod context;
+mod describe;
 mod format;
 #[cfg(test)]
 mod fuzz_tests;
+mod graph;
 mod handlers;
 mod helpers;
 mod hints;
 mod implementations;
+mod imports;
 mod outline;
+mod performance;
 mod references;
 mod rename;
 mod sai_methods;
 mod scope;
 mod search;
 mod signature;
+mod signature_change;
 #[cfg(test)]
 mod test_helpers;
+mod test_run;
 #[cfg(test)]
 mod tests;
 mod tokens;
+mod usage;

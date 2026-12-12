@@ -576,6 +576,9 @@ impl<'a> Finder<'a> {
         if let Some(variant) = self.sub_table_variant(access.r#type.as_ref(), word) {
             return Some(self.global(&variant, word, range, access.r#type.clone()));
         }
+        if let Some(variant) = self.variant_path(access, start, word) {
+            return Some(self.global(&variant, word, range, access.r#type.clone()));
+        }
         let declaration = self.field_declaration(&module, &owner, word);
         Some(SymbolAt {
             name: word.to_owned(),
@@ -638,6 +641,36 @@ impl<'a> Finder<'a> {
             binding: None,
             mode: None,
         }
+    }
+
+    /// The variant a path names, `Dot` in `Shape.Dot`: the receiver before
+    /// the `.` is the union's name, not a value (01 §05.03).
+    fn variant_path(
+        &self,
+        access: &crate::semantic::ExpressionInfo,
+        start: usize,
+        word: &str,
+    ) -> Option<SymbolKey> {
+        let from = access.range.start_byte as usize;
+        let receiver = self
+            .file()
+            .references_at
+            .get(&from)?
+            .iter()
+            .find(|reference| reference.range.end_byte as usize + 1 == start)?;
+        let ReferenceTarget::Global(owner) = &receiver.target else {
+            return None;
+        };
+        if owner.kind != SymbolKind::Type {
+            return None;
+        }
+        let variant = owner.member(word, SymbolKind::Variant);
+        self.checked
+            .resolved
+            .symbols
+            .iter()
+            .any(|symbol| symbol.key == variant)
+            .then_some(variant)
     }
 
     /// The variant a sub-table names, `Circle` in `shapes.Circle` of type

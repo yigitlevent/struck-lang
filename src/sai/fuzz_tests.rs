@@ -455,6 +455,13 @@ fn requests(
                     json!({ "symbol": { "module": module, "name": name, "kind": kind } }),
                 ));
             }
+            requests.push((
+                "symbol.inspect",
+                json!({
+                    "symbol": { "module": module, "name": name, "kind": "function" },
+                    "examples": true
+                }),
+            ));
             requests.push(("type.inspect", json!({ "type": reference })));
             requests.push((
                 "layout.inspect",
@@ -478,6 +485,72 @@ fn requests(
         "hints.list",
         json!({
             "path": "src/main.sr",
+            "sources": [
+                { "path": "types/main.srd", "source": types },
+                { "path": "src/main.sr", "source": code }
+            ]
+        }),
+    ));
+    requests.push((
+        "module.imports",
+        json!({
+            "module": "main",
+            "depth": 2,
+            "output_budget": { "max_items": 2 },
+            "sources": [
+                { "path": "types/main.srd", "source": types },
+                { "path": "src/main.sr", "source": code }
+            ]
+        }),
+    ));
+    requests.push((
+        "symbol.graph",
+        json!({
+            "output_budget": { "max_items": 5 },
+            "sources": [
+                { "path": "types/main.srd", "source": types },
+                { "path": "src/main.sr", "source": code }
+            ]
+        }),
+    ));
+    requests.push((
+        "change.analyze",
+        json!({
+            "base": {},
+            "output_budget": { "max_items": 3 },
+            "sources": [
+                { "path": "types/main.srd", "source": types },
+                { "path": "src/main.sr", "source": code }
+            ]
+        }),
+    ));
+    for method in ["test.run", "test.list", "project.describe"] {
+        requests.push((
+            method,
+            json!({
+                "output_budget": { "max_items": 3 },
+                "sources": [
+                    { "path": "types/main.srd", "source": types },
+                    { "path": "src/main.sr", "source": code }
+                ]
+            }),
+        ));
+    }
+    requests.push((
+        "context.render",
+        json!({
+            "module": "main",
+            "output_budget": { "max_items": 3 },
+            "sources": [
+                { "path": "types/main.srd", "source": types },
+                { "path": "src/main.sr", "source": code }
+            ]
+        }),
+    ));
+    requests.push((
+        "performance.inspect",
+        json!({
+            "output_budget": { "max_items": 3 },
             "sources": [
                 { "path": "types/main.srd", "source": types },
                 { "path": "src/main.sr", "source": code }
@@ -510,6 +583,18 @@ fn requests(
                 }),
             ));
         }
+        requests.push((
+            "signature.change",
+            json!({
+                "symbol": { "module": "main", "name": name, "kind": "function" },
+                "parameters": [ { "name": "added", "type": "i32", "argument": "0" } ],
+                "dry_run": true,
+                "sources": [
+                    { "path": "types/main.srd", "source": types },
+                    { "path": "src/main.sr", "source": code }
+                ]
+            }),
+        ));
         let query: String = name.chars().step_by(2).collect();
         requests.push((
             "symbol.search",

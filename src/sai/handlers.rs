@@ -239,6 +239,10 @@ pub(crate) fn symbol_inspect(
             result["index_disjointness"] = json!(disjointness);
         }
     }
+    if params.examples {
+        let usage = super::usage::usages(&checked, &[info]).remove(0);
+        result["usage"] = json!(usage);
+    }
     output_options(
         "symbol.inspect",
         original_params,
@@ -419,7 +423,7 @@ pub(crate) fn layout_inspect(
     )
 }
 
-enum TextType {
+pub(crate) enum TextType {
     NotFound,
     Unresolved(String),
 }
@@ -427,7 +431,7 @@ enum TextType {
 /// The type `expression` names, its names looked up first in `module` and
 /// then anywhere (types are global within a package), its omitted
 /// trailing type arguments filled with their defaults.
-fn type_of_text(
+pub(crate) fn type_of_text(
     checked: &crate::driver::CheckedProject,
     module: &str,
     expression: &crate::ast::TypeExpression,

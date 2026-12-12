@@ -29,7 +29,7 @@ pub(super) fn run(name: &str) -> ExitCode {
         eprintln!("struck init: can't write `{name}`: {error}");
         return ExitCode::FAILURE;
     }
-    println!("created {name}: run `cd {name} && struck check`");
+    outln!("created {name}: run `cd {name} && struck check`");
     ExitCode::SUCCESS
 }
 

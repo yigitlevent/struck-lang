@@ -402,6 +402,7 @@ impl Parser {
                 return Ok(Block {
                     statements,
                     terminator: Terminator { kind, loc },
+                    inlined_at: None,
                 });
             }
             let kind = if self.eat_word("drop") {

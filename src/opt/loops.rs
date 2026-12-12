@@ -1018,6 +1018,7 @@ fn rewrite(
         .map(|&(block, statement)| function.blocks[block].statements[statement].clone())
         .collect();
     let header_loc = function.blocks[found.header].terminator.loc;
+    let header_inlined = function.blocks[found.header].inlined_at;
     // Whether the delayed check failed in any iteration of the copy.
     let failed = delayed.map(|_| {
         let failed = fresh(&mut function.locals, IrType::Bool);
@@ -1080,6 +1081,7 @@ fn rewrite(
                 },
                 loc: header_loc,
             },
+            inlined_at: header_inlined,
         });
     }
     let after = fast_header + 1 + body.len() as u32;
@@ -1151,6 +1153,7 @@ fn rewrite(
                 kind,
                 loc: original.terminator.loc,
             },
+            inlined_at: original.inlined_at,
         });
     }
     if let (Some(site), Some(failed)) = (delayed, failed) {
@@ -1165,6 +1168,7 @@ fn rewrite(
                 },
                 loc: header_loc,
             },
+            inlined_at: header_inlined,
         });
     }
     function.blocks.extend(new_blocks);

@@ -500,6 +500,10 @@ pub struct Local {
 pub struct Block {
     pub statements: Vec<Statement>,
     pub terminator: Terminator,
+    /// A block that inlining copied from a callee: the call site, in the
+    /// function the source wrote it in, that the copy replaces (04 §11.04).
+    /// The text form doesn't print it.
+    pub inlined_at: Option<Loc>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

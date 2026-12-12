@@ -34,7 +34,7 @@ pub(super) fn run(root: Option<PathBuf>, as_json: bool, format: bool) -> ExitCod
                 if format {
                     result["format"] = json!(unformatted);
                 }
-                println!("{result}");
+                outln!("{result}");
                 let errors = result["diagnostics"]
                     .as_array()
                     .is_some_and(|all| all.iter().any(|d| d["severity"] == "error"));
@@ -48,15 +48,15 @@ pub(super) fn run(root: Option<PathBuf>, as_json: bool, format: bool) -> ExitCod
         Err(error) => return fail(&error),
     };
     for diagnostic in &diagnostics {
-        println!("{}", render(&root, diagnostic));
+        outln!("{}", render(&root, diagnostic));
     }
     for path in &unformatted {
-        println!("{path}: not formatted");
+        outln!("{path}: not formatted");
     }
-    println!("{}", summary(&diagnostics));
+    outln!("{}", summary(&diagnostics));
     if tests_left > 0 {
         let tests = if tests_left == 1 { "test" } else { "tests" };
-        println!("{tests_left} {tests} left to `struck test`");
+        outln!("{tests_left} {tests} left to `struck test`");
     }
     let errors = diagnostics
         .iter()

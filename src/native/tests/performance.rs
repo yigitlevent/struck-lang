@@ -60,7 +60,7 @@ fn accepts_a_performance_report_with_each_kind_of_fact() {
     assert!(has("allocation", "a box"), "{report}");
     assert!(has("allocation", "buffer"), "{report}");
     assert!(has("move", "Pair"), "{report}");
-    assert!(has("static call", "_S.main.swap"), "{report}");
+    assert!(has("static call", "`main.swap`"), "{report}");
     assert!(has("dynamic call", "function value"), "{report}");
     assert!(has("dynamic call", "`dyn`"), "{report}");
     assert!(has("bounds check", "run time"), "{report}");
@@ -632,4 +632,83 @@ fn accepts_a_bounds_check_with_an_index_known_only_at_run_time_as_kept() {
     let checks = bounds_checks_on(&report, 7);
     assert_eq!(checks.len(), 1, "{report}");
     assert!(checks[0].detail.starts_with("kept:"), "{report}");
+}
+
+// Facts name types and functions as the source writes them (04 §11.04).
+#[test]
+fn accepts_source_names_in_the_performance_facts() {
+    let report = performance_of(&performance_project(), "-O0");
+    let details: Vec<&str> = report
+        .guaranteed
+        .iter()
+        .map(|fact| fact.detail.as_str())
+        .collect();
+    assert!(
+        details
+            .iter()
+            .all(|detail| !detail.contains("%\"") && !detail.contains("_S.")),
+        "{report}"
+    );
+    assert!(details.contains(&"`main.swap`"), "{report}");
+    assert!(details.contains(&"a `main.Pair`"), "{report}");
+    assert!(
+        details.iter().all(|detail| !detail.contains("Global")),
+        "{report}"
+    );
+}
+
+// A site that inlining copied stands at the call that copied it, and says
+// where the code came from (04 §11.04).
+#[test]
+fn accepts_an_inlined_site_at_the_call_that_inlined_it() {
+    let report = performance_of(
+        &TempProject::with_files(
+            "native",
+            "type Pair = { a: i64; b: i64; c: i64; }",
+            "let make(n: i64): Pair {\n\
+               let p = Pair { a: n; b: n; c: n; };\n\
+               return p;\n\
+             }\n\
+             let main(): i32 {\n\
+               let q = make(3);\n\
+               return i32.fromLossy(q.c);\n\
+             }",
+        ),
+        "-O2",
+    );
+    assert!(
+        report
+            .guaranteed
+            .iter()
+            .any(|fact| fact.function == "_S.main.main"
+                && fact.at.as_deref() == Some("src/main.sr:6:9")
+                && fact.detail.contains("inlined from src/main.sr:")),
+        "{report}"
+    );
+    assert!(
+        report
+            .guaranteed
+            .iter()
+            .all(|fact| fact.at.as_deref() != Some("<core>/prelude.sr")),
+        "{report}"
+    );
+}
+
+// The text opens each section with its totals by kind, then lists the
+// facts by function (04 §11.04).
+#[test]
+fn accepts_a_performance_text_grouped_by_function_with_totals() {
+    let report = performance_of(&performance_project(), "-O0");
+    let text = report.to_string();
+    let calls = report
+        .guaranteed
+        .iter()
+        .filter(|fact| fact.kind == "static call")
+        .count();
+    assert!(text.contains(&format!("static call {calls}")), "{text}");
+    assert!(text.contains("\n  main.main ("), "{text}");
+    assert!(
+        text.contains("\n    static call: `main.swap` (src/main.sr:"),
+        "{text}"
+    );
 }

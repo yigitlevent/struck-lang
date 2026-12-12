@@ -25,7 +25,6 @@
 | [Testing §3](#testing-3-tests-with-parameters), [Testing §4](#testing-4-what-struck-test-does-by-itself) | 44 |
 | [Testing §5](#testing-5-trait-laws-for-free) | 45 |
 | [Testing §6](#testing-6-the-report) | 46 |
-| [Testing §8](#testing-8-sai) | 28 |
 | [Testing §9](#testing-9-token-cost-for-agents) | 70 |
 | [Invariants on nominal types](#invariants-on-nominal-types) | 79 |
 | [Renaming variants, methods and fields](#renaming-variants-methods-and-fields) | 76 |
@@ -343,10 +342,6 @@ test "sorted" (items: Vec<i32>) {
 
 One test replaces a list of hand-picked arrays, and covers the empty list, one element and duplicates through the edge values.
 
-### Testing §8. SAI
-
-`test.run` ([§13.6](../design/05-tooling/13.06-struck-agent-interface-sai.md)) returns only what needs judgment: each failing test with the failing assert, both values and the shrunk input, and the functions no test calls. The bookkeeping from [§4](#testing-4-what-struck-test-does-by-itself) appears as a one-line count, with details on request. An agent therefore never chooses tests to run, never reads fixture files, and spends tokens only on failures. SAI also answers "which tests call this function", so an agent editing `area` can read those tests to learn what `area` must do.
-
 ### Testing §9. Token cost for agents
 
 Rough estimates, not measurements. Compared with writing tests without these features:
@@ -369,7 +364,7 @@ Rough estimates, not measurements. Compared with writing tests without these fea
 | Fixtures | Keyed by module path and test name; `struck test` moves, converts and deletes them itself as tests and types change, and reports what it did ([§4](#testing-4-what-struck-test-does-by-itself)) |
 | Bookkeeping | Done by `struck test`, never by the programmer or agent; the report and SAI list only what needs judgment ([§4](#testing-4-what-struck-test-does-by-itself)) |
 | Test selection | Results cached under a hash of everything a test reaches; unaffected tests are skipped and counted; tests with effects other than `panic` always run; `--all` runs everything ([§4](#testing-4-what-struck-test-does-by-itself)) |
-| Placement | Roadmap rows 44 (§3–4), 45 (§5), 46 (§6), 69 (§8) and 70 (§9) |
+| Placement | Roadmap rows 44 (§3–4), 45 (§5), 46 (§6) and 70 (§9) |
 
 ## Future extensions
 

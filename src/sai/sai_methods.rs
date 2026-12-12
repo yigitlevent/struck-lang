@@ -56,6 +56,15 @@ impl Sai {
             "symbol.implementations" => SaiRequest::SymbolImplementations(decode_params(params)?),
             "tokens.classify" => SaiRequest::TokensClassify(decode_params(params)?),
             "hints.list" => SaiRequest::HintsList(decode_params(params)?),
+            "module.imports" => SaiRequest::ModuleImports(decode_params(params)?),
+            "symbol.graph" => SaiRequest::SymbolGraph(decode_params(params)?),
+            "performance.inspect" => SaiRequest::PerformanceInspect(decode_params(params)?),
+            "change.analyze" => SaiRequest::ChangeAnalyze(decode_params(params)?),
+            "test.run" => SaiRequest::TestRun(decode_params(params)?),
+            "test.list" => SaiRequest::TestList(decode_params(params)?),
+            "project.describe" => SaiRequest::ProjectDescribe(decode_params(params)?),
+            "context.render" => SaiRequest::ContextRender(decode_params(params)?),
+            "signature.change" => SaiRequest::SignatureChange(decode_params(params)?),
             _ => return Err(SaiCallError::MethodNotFound),
         };
         let result = match self.call(request)? {
@@ -78,6 +87,15 @@ impl Sai {
             SaiResponse::SymbolImplementations(result) => serde_json::to_value(result),
             SaiResponse::TokensClassify(result) => serde_json::to_value(result),
             SaiResponse::HintsList(result) => serde_json::to_value(result),
+            SaiResponse::ModuleImports(result) => serde_json::to_value(result),
+            SaiResponse::SymbolGraph(result) => serde_json::to_value(result),
+            SaiResponse::PerformanceInspect(result) => serde_json::to_value(result),
+            SaiResponse::ChangeAnalyze(result) => serde_json::to_value(result),
+            SaiResponse::TestRun(result) => serde_json::to_value(result),
+            SaiResponse::TestList(result) => serde_json::to_value(result),
+            SaiResponse::ProjectDescribe(result) => serde_json::to_value(result),
+            SaiResponse::ContextRender(result) => serde_json::to_value(result),
+            SaiResponse::SignatureChange(result) => serde_json::to_value(result),
         };
         result.map_err(internal_error)
     }
@@ -177,6 +195,33 @@ impl Sai {
             SaiRequest::HintsList(params) => {
                 SaiResponse::HintsList(crate::sai::hints::hints_list(session, params)?)
             }
+            SaiRequest::ModuleImports(params) => {
+                SaiResponse::ModuleImports(crate::sai::imports::module_imports(session, params)?)
+            }
+            SaiRequest::SymbolGraph(params) => {
+                SaiResponse::SymbolGraph(crate::sai::graph::symbol_graph(session, params)?)
+            }
+            SaiRequest::PerformanceInspect(params) => SaiResponse::PerformanceInspect(
+                crate::sai::performance::performance_inspect(session, params)?,
+            ),
+            SaiRequest::ChangeAnalyze(params) => {
+                SaiResponse::ChangeAnalyze(crate::sai::changes::change_analyze(session, params)?)
+            }
+            SaiRequest::TestRun(params) => {
+                SaiResponse::TestRun(crate::sai::test_run::test_run(session, params)?)
+            }
+            SaiRequest::TestList(params) => {
+                SaiResponse::TestList(crate::sai::test_run::test_list(session, params)?)
+            }
+            SaiRequest::ProjectDescribe(params) => SaiResponse::ProjectDescribe(
+                crate::sai::describe::project_describe(session, params)?,
+            ),
+            SaiRequest::ContextRender(params) => {
+                SaiResponse::ContextRender(crate::sai::context::context_render(session, params)?)
+            }
+            SaiRequest::SignatureChange(params) => SaiResponse::SignatureChange(
+                crate::sai::signature_change::signature_change(session, params)?,
+            ),
         })
     }
 }

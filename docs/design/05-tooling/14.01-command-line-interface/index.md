@@ -31,13 +31,14 @@ $ echo $?
 | `struck fmt [--root <dir>] [--check] [paths…]` | Lays out files in the canonical style (SAI `code.format`) ([page](./14.01.02-struck-check-and-struck-fmt.md)) |
 | `struck fix [--root <dir>]` | Applies each proven repair, round after round until none is left, and prints the files it changed (SAI `code.fix`) ([§11.03.10](../../04-compiler/11.03-semantic-analysis-and-the-agent-interface/11.03.10-schemas-code-fix-code-format-refactor-rename.md)) |
 | `struck test [--root <dir>] [path] [--json]` | Checks the project and runs its tests ([page](./14.01.03-struck-test.md)) |
-| `struck explain <code> [--json]` | Explains a diagnostic code (SAI `code.explain`) ([page](./14.01.04-struck-explain-and-struck-run.md)) |
+| `struck explain <code> [--json]`, `struck explain symbol <name> [--examples] [--root] [--json]` | Explains a diagnostic code (SAI `code.explain`), or a symbol with a checked usage example (SAI `symbol.inspect`) ([page](./14.01.04-struck-explain-and-struck-run.md)) |
 | `struck run <script> [args…]` | Runs a script of the manifest ([page](./14.01.04-struck-explain-and-struck-run.md)) |
 | `struck build` | Checks the project and compiles it ([page](./14.01.05-struck-build.md)) |
 | `struck inspect performance` | Prints the performance report ([§13.05](../13.05-performance-inspection.md)) |
+| `struck inspect graph [target] [--module <m>] [--depth <n>] [--direction in\|out\|both] [--edges <kinds>] [--format json\|dot]` | Prints the symbol graph of a symbol, a module, a file or the project (SAI `symbol.graph`) ([§13.04](../13.04-semantic-context-and-inspection-api.md)) |
+| `struck api diff <base>[..<head>] [--base-root <dir>] [--json]` | Prints what changed between two git revisions, a revision and the files on disk, or another folder and the project, each change with its compatibility rule; exits 0 when the API is compatible, 1 when a change breaks it, 2 on a usage error or a base it can't read (SAI `change.analyze`) ([§13.07](../13.07-semantic-diff-and-impact-analysis.md)) |
+| `struck context [path] [--symbol <name>] [--module <m>] [--changed [<revision>]] [--json]` | Prints the declarations of a file or folder, a symbol, a module, or what changed since a git revision (`HEAD` by default), as Struck source; exits 2 on a usage error (SAI `context.render`) ([§13.04](../13.04-semantic-context-and-inspection-api.md#project-context)) |
 | `struck inspect layout "Table<Player>"` | Prints a type's layout ([§13.04](../13.04-semantic-context-and-inspection-api.md)) |
-| `struck context src/` | Prints the semantic context of a path ([§13.04](../13.04-semantic-context-and-inspection-api.md)) |
-| `struck api diff main..feature` | Compares the API of two revisions ([§13.07](../13.07-semantic-diff-and-impact-analysis.md)) |
 | `struck doc` | Generates documentation ([§14.02](../14.02-ecosystem.md)) |
 | `struck doc search "mutable table access"` | Searches the documentation ([§13.10](../13.10-documentation-for-llm-retrieval.md)) |
 | `struck bench` | Runs benchmarks ([§14.02](../14.02-ecosystem.md)) |
