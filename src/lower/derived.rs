@@ -88,7 +88,7 @@ impl<'a> Lowerer<'a> {
                     range: Some(self.range(module, span)),
                     message: format!(
                         "a derived `{name}` of `{}`",
-                        crate::layout::type_name(other)
+                        crate::typecheck::display_type(other)
                     ),
                 })
             }
@@ -603,7 +603,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             ty => {
                 return Err(self.error(
                     span,
-                    format!("a clone of `{}`", crate::layout::type_name(ty)),
+                    format!("a clone of `{}`", crate::typecheck::display_type(ty)),
                 ))
             }
         };
@@ -764,7 +764,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             (_, ty) => {
                 return Err(self.error(
                     span,
-                    format!("a `show` of `{}`", crate::layout::type_name(ty)),
+                    format!("a `show` of `{}`", crate::typecheck::display_type(ty)),
                 ))
             }
         };

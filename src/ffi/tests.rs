@@ -345,3 +345,46 @@ fn rejects_reading_through_an_atomic_pointer_outside_unsafe() {
     assert_eq!(by_code(&all, "U0001").len(), 1, "{all:?}");
     assert!(by_code(&all, "R0005").is_empty(), "{all:?}");
 }
+
+// A message names a parameter as the declaration writes it, never with a
+// `&` no program can write (02 §06.01.06).
+#[test]
+fn rejects_a_by_value_record_parameter_naming_it_as_written() {
+    let all = diagnostics(
+        "type Vec2 = { x: i32; y: i32; }",
+        "extern \"C\" {\n    import let bad(v: Vec2): i32;\n    import let worse(mut w: Vec2): i32;\n}",
+    );
+    let messages: Vec<&str> = by_code(&all, "B0001")
+        .iter()
+        .map(|diagnostic| diagnostic.message.as_str())
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            "parameter `v: Vec2` requires a deterministic C layout",
+            "parameter `mut w: Vec2` requires a deterministic C layout",
+        ],
+        "{all:?}"
+    );
+}
+
+#[test]
+fn rejects_parameters_with_no_c_mapping_naming_them_as_written() {
+    let all = diagnostics(
+        "type U = | A | B;",
+        "extern \"C\" {\n    import let pick(u: U): i32;\n    import let pair(mut t: (i32, i32)): i32;\n    import let half(h: f16): i32;\n}",
+    );
+    let messages: Vec<&str> = by_code(&all, "A0001")
+        .iter()
+        .map(|diagnostic| diagnostic.message.as_str())
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            "parameter `u: U` must be a `@repr(C)` record",
+            "parameter `mut t: (i32, i32)` cannot cross the C ABI",
+            "parameter `h: f16` crosses the C ABI only as a field of a `@repr(C)` record",
+        ],
+        "{all:?}"
+    );
+}

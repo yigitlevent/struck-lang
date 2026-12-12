@@ -132,7 +132,7 @@ impl<'a> Lowerer<'a> {
                 None => {
                     return Err(format!(
                         "values of type `{}` (not in the native backend yet)",
-                        crate::layout::type_name(ty)
+                        crate::typecheck::display_type(ty)
                     ))
                 }
             },
@@ -172,7 +172,7 @@ impl<'a> Lowerer<'a> {
         let Some(shape) = types.declared_shapes.get(&key) else {
             return Err(format!(
                 "values of type `{}` (not in the native backend yet)",
-                crate::layout::type_name(&source)
+                crate::typecheck::display_type(&source)
             ));
         };
         let map: HashMap<_, _> = shape
