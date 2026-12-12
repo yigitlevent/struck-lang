@@ -668,6 +668,9 @@ pub enum Constant {
     Float(f64, FloatKind),
     /// A string literal, as a `&str`.
     Str(String),
+    /// Bytes, as a `[u8; N]`: the initial value of an asset's global
+    /// (02 §08.02.03). Written as hex digits in the text form.
+    Bytes(Vec<u8>),
     /// A function or extern, as a function pointer.
     Function(String),
 }

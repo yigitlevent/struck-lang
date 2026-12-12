@@ -12,7 +12,7 @@ use json::{Json, Member, Node};
 pub const MANIFEST_FILE: &str = "struck.json";
 
 /// The manifest's fields, in the order `struck init` writes them.
-pub const FIELDS: [&str; 10] = [
+pub const FIELDS: [&str; 11] = [
     "name",
     "version",
     "kind",
@@ -20,6 +20,7 @@ pub const FIELDS: [&str; 10] = [
     "author",
     "git_repo",
     "stl",
+    "assets",
     "dependencies",
     "dev_dependencies",
     "scripts",
@@ -41,12 +42,26 @@ pub struct Manifest {
     /// The enabled standard-library layers besides `core`, which is always
     /// on (02 §08.02); `wasm` follows the target triple.
     pub stl: Vec<StlLayer>,
+    /// The files built into the program, in the manifest's order.
+    pub assets: Vec<Asset>,
     /// Name and version requirement, in the manifest's order.
     pub dependencies: Vec<(String, String)>,
     pub dev_dependencies: Vec<(String, String)>,
     /// Script name and shell command, in the manifest's order.
     pub scripts: Vec<(String, String)>,
 }
+
+/// A file built into the program (05 §14.01.08): its name, its path below
+/// the package's `assets/` folder, and the range of that path.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Asset {
+    pub name: String,
+    pub path: String,
+    pub range: SourceRange,
+}
+
+/// The folder an asset's path is relative to, at the project root.
+pub const ASSETS_FOLDER: &str = "assets";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProjectKind {
@@ -236,6 +251,7 @@ impl Checker {
             Some(text.to_owned())
         });
         let stl = field("stl").map_or(StlLayer::ALL.to_vec(), |node| self.stl(node));
+        let assets = field("assets").map_or(Vec::new(), |node| self.assets(node));
         let dependencies =
             field("dependencies").map_or(Vec::new(), |node| self.table(node, "dependencies"));
         let dev_dependencies = field("dev_dependencies")
@@ -249,10 +265,55 @@ impl Checker {
             author: author.flatten(),
             git_repo,
             stl,
+            assets,
             dependencies,
             dev_dependencies,
             scripts,
         })
+    }
+
+    /// `assets`: names mapped to paths below `assets/`. A path that leaves
+    /// the folder is M0008; whether the file is there is the resolver's
+    /// check, which knows the project root.
+    fn assets(&mut self, node: &Node) -> Vec<Asset> {
+        let Json::Object(members) = &node.value else {
+            self.invalid(
+                node,
+                format!("`assets` must be an object, not {}", node.value.kind()),
+            );
+            return Vec::new();
+        };
+        let mut assets = Vec::new();
+        for member in members {
+            let entry = format!("assets.{}", member.key);
+            let Some(path) = self.string(&member.value, &entry) else {
+                continue;
+            };
+            if path.trim().is_empty() {
+                self.invalid(&member.value, format!("`{entry}` is empty"));
+                continue;
+            }
+            let leaves = path.starts_with(['/', '\\'])
+                || path.split(['/', '\\']).any(|part| part == "..")
+                || path.contains(':');
+            if leaves {
+                self.error(
+                    "M0008",
+                    format!(
+                        "the asset `{}` is at `{path}`, outside the `{ASSETS_FOLDER}/` folder: write a path below it, such as `fonts/inter.ttf`",
+                        member.key
+                    ),
+                    node_range(&member.value),
+                );
+                continue;
+            }
+            assets.push(Asset {
+                name: member.key.clone(),
+                path: path.to_owned(),
+                range: node_range(&member.value),
+            });
+        }
+        assets
     }
 
     /// A letter, then letters, digits, `-` and `_`.

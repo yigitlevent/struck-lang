@@ -177,11 +177,7 @@ fn accepts_every_lowerable_conformance_run_natively() {
             .and_then(|path| path.strip_suffix("/src/main.sr"))
             .unwrap();
         let project = TempProject::new("conformance-native");
-        for file in ["src/main.sr", "types/main.srd"] {
-            if let Ok(text) = std::fs::read_to_string(root.join(dir).join(file)) {
-                project.write(file, &text);
-            }
-        }
+        project.copy_fixture(&root.join(dir));
         let loaded = load_project(project.path()).unwrap();
         let lowers = on_large_stack(move || {
             let checked = check_project(loaded);

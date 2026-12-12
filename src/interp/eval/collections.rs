@@ -9,9 +9,11 @@ use crate::project::{BufferOp, HandlesOp, IndexCheck, Primitive, TableOp};
 /// The longest `Array` the interpreter builds (02 §06.03).
 const MAX_ARRAY_LENGTH: usize = 1 << 24;
 
-/// Whether `ty` is a collection whose operations the interpreter runs.
+/// Whether `ty` is a collection whose operations the interpreter runs, or
+/// `Asset`, whose one operation gives a slice (02 §08.02.03).
 pub(super) fn is_collection(ty: &SymbolKey) -> bool {
     [
+        "Asset",
         "Vec",
         "Array",
         "Slice",
@@ -692,6 +694,9 @@ impl<'a> Interpreter<'a> {
         values: Vec<Value<'a>>,
         range: SourceRange,
     ) -> Eval<'a, Value<'a>> {
+        if crate::project::reads_asset(ty, name) {
+            return self.asset_bytes(values);
+        }
         if let Some(primitive) = crate::project::primitive(ty, name) {
             return match primitive {
                 Primitive::Buffer(op) => self.raw_buffer(op, values, range),

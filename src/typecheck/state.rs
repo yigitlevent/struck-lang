@@ -213,6 +213,7 @@ pub(super) struct Output {
     pub(super) method_calls: BTreeMap<NodeKey, MethodCall>,
     pub(super) pipeline_names: BTreeMap<NodeKey, super::PipelineName>,
     pub(super) allocations: BTreeMap<NodeKey, Allocation>,
+    pub(super) asset_reads: BTreeMap<NodeKey, (String, SourceRange)>,
     pub(super) fn_bound_arguments: BTreeSet<NodeKey>,
     pub(super) text_calls: BTreeSet<NodeKey>,
     /// Expression statements of type `never` (`panic("…");`): a body

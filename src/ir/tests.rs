@@ -111,6 +111,7 @@ const CONSTRUCTS: &[&str] = &[
     "const_int",
     "const_float",
     "const_str",
+    "const_bytes",
     "const_fn",
     "binary",
     "checked",
@@ -250,6 +251,9 @@ fn constructs(module: &Module) -> BTreeSet<&'static str> {
             (_, true) => "global_mut",
             (_, false) => "global",
         });
+        if let Some(Constant::Bytes(_)) = &global.init {
+            add("const_bytes");
+        }
     }
     for item in &module.externs {
         add("extern");
@@ -458,6 +462,7 @@ fn operand_constructs(operand: &Operand, add: &mut impl FnMut(&'static str)) {
             Constant::Int(..) => "const_int",
             Constant::Float(..) => "const_float",
             Constant::Str(_) => "const_str",
+            Constant::Bytes(_) => "const_bytes",
             Constant::Function(_) => "const_fn",
         }),
     }

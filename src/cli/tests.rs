@@ -134,8 +134,10 @@ fn accepts_every_code_block_of_the_agents_template() {
 #[test]
 fn accepts_the_init_files_with_their_tests_passing() {
     let project = TempProject::new("init-files");
-    for (path, text) in super::init::files("demo") {
-        project.write(path, &text);
+    for (path, bytes) in super::init::files("demo") {
+        if let Ok(text) = String::from_utf8(bytes) {
+            project.write(path, &text);
+        }
     }
     let report = super::test::collect(&project.0, None).expect("the project checks");
     let shown = super::test::human(&report);
@@ -152,6 +154,7 @@ fn accepts_the_generated_manifest() {
         .iter()
         .find(|(path, _)| *path == "struck.json")
         .expect("a manifest");
+    let manifest = std::str::from_utf8(manifest).expect("the manifest is text");
     let parsed = crate::project::manifest::parse_manifest(manifest).expect("it validates");
     assert!(
         parsed.name == "demo"
@@ -208,7 +211,10 @@ fn accepts_the_init_files_and_agents_examples_formatted() {
     let mut files: Vec<(String, String)> = super::init::files("demo")
         .into_iter()
         .filter(|(path, _)| path.ends_with(".sr") || path.ends_with(".srd"))
-        .map(|(path, text)| (path.to_owned(), text))
+        .map(|(path, bytes)| {
+            let text = String::from_utf8(bytes).expect("a source file is text");
+            (path.to_owned(), text)
+        })
         .collect();
     // Each code block on its own, as `struck fmt` lays out a file.
     let guide = super::init::agents_guide("demo");
@@ -363,4 +369,30 @@ fn accepts_struck_test_json() {
     );
     assert_eq!(failed["path"], "tests/main.tests.sr", "{json}");
     assert_eq!(failed["line"], 5, "{json}");
+}
+
+// 05 §14.01.01: a new project has `assets/` with the Struck icon, from
+// `branding/`, and an empty `assets` field, so it checks clean.
+#[test]
+fn accepts_a_new_project_with_an_assets_folder() {
+    let project = TempProject::new("init-assets");
+    let root = project.path().join("demo");
+    super::init::write(&root, &super::init::files("demo")).expect("written");
+    let read = |path: &str| std::fs::read(root.join(path)).expect("the file is there");
+    assert!(
+        read("assets/struck.svg") == include_bytes!("../../branding/struck.svg")
+            && read("assets/struck.png") == include_bytes!("../../branding/struck.png"),
+        "the icons are the bytes of branding/"
+    );
+    let manifest = String::from_utf8(read("struck.json")).expect("text");
+    let parsed = crate::project::manifest::parse_manifest(&manifest).expect("it validates");
+    assert!(parsed.assets.is_empty(), "no asset is listed {parsed:?}");
+    assert!(manifest.contains("\"assets\": {}"), "{manifest}");
+    let loaded = crate::project::load_project(&root).expect("loads");
+    let checked = crate::driver::check_project(loaded);
+    assert!(
+        checked.analysis.diagnostics.is_empty(),
+        "{:?}",
+        checked.analysis.diagnostics
+    );
 }

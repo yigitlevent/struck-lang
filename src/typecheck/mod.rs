@@ -5,6 +5,7 @@ use crate::resolver::{NodeKey, ReferenceTarget, ResolvedProject, Symbol, SymbolK
 use crate::source::{SourceRange, Span};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+mod assets;
 mod bounds;
 mod broken;
 mod state;
@@ -400,6 +401,9 @@ pub struct TypeCheckOutput {
     pub impl_trait_arguments: BTreeMap<NodeKey, Vec<Type>>,
     /// Each allocation site, keyed by its callee expression.
     pub allocations: BTreeMap<NodeKey, Allocation>,
+    /// Each call that reads an asset the manifest lists, keyed by the
+    /// call: the asset's name and the call's range (02 §08.02.03).
+    pub asset_reads: BTreeMap<NodeKey, (String, SourceRange)>,
     /// The user types with a valid `impl Copy`, and their variants: their values are copied instead of moved.
     pub copy_types: CopyTypes,
     /// The numeric codes of each union whose variants carry no data.
@@ -729,6 +733,7 @@ impl<'a> TypeChecker<'a> {
             impl_patterns: self.declarations.impl_patterns,
             impl_trait_arguments: self.declarations.impl_trait_arguments,
             allocations,
+            asset_reads: std::mem::take(&mut self.output.asset_reads),
             copy_types: self.declarations.copy_types,
             union_codes: self.declarations.union_codes,
             declared_shapes: self.declarations.declared_shapes,

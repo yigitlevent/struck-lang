@@ -986,6 +986,12 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         cause: "`Slice<T>` is a view type, and a view of a view is a view, so its writable twin has one name, `SliceMut<T>` (02 §06.01.07). The proven repair writes `SliceMut<T>`.",
     },
     DiagnosticCode {
+        code: "T0098",
+        summary: "An asset name that isn't a string literal the manifest lists",
+        rule: "type.asset_name",
+        cause: "`Asset.bytes` takes the name of an asset in `struck.json`'s `assets` (02 §08.02.03), written as a string literal, so the checker knows the file and a missing asset is never a run-time error.",
+    },
+    DiagnosticCode {
         code: "O0001",
         summary: "Use of moved value",
         rule: "ownership.use_after_move",
@@ -1188,6 +1194,12 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         summary: "Standard-library layer not enabled",
         rule: "manifest.layer_disabled",
         cause: "The code uses a standard-library name from a layer that `struck.json`'s `stl` list leaves out: `Box`, `Arena`, `Allocator`, `Global` and `AllocError` are `alloc`; `Vec`, `String`, `Array`, `Table`, `Row`, `RowMut`, `Handle`, the encodings (`Hex`, `Base64`, `Base32`, `DecodeError`) and the raw collection types are `collections`; `print` is `io` (02 §08.02). Add the layer to `stl`, or use `\"default\"` for every layer.",
+    },
+    DiagnosticCode {
+        code: "M0008",
+        summary: "Asset path outside `assets/` or naming no file",
+        rule: "manifest.asset_path",
+        cause: "Each path in `struck.json`'s `assets` names a file below the project's `assets/` folder (05 §14.01.08): it may not be absolute or climb out with `..`, and the file must exist.",
     },
     DiagnosticCode {
         code: "A0002",

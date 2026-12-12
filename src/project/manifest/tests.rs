@@ -319,3 +319,43 @@ fn accepts_the_manifest_schema_fields_matching_the_parser() {
         "the layers {stl:?}"
     );
 }
+
+// 05 §14.01.08: `assets` maps a name to a path under `assets/`.
+#[test]
+fn accepts_a_manifest_with_assets() {
+    let manifest = parse_manifest(
+        r#"{ "name": "d", "version": "0.1.0", "assets": { "font": "fonts/inter.ttf", "page": "index.html" } }"#,
+    )
+    .expect("valid");
+    let assets: Vec<(&str, &str)> = manifest
+        .assets
+        .iter()
+        .map(|asset| (asset.name.as_str(), asset.path.as_str()))
+        .collect();
+    assert_eq!(
+        assets,
+        vec![("font", "fonts/inter.ttf"), ("page", "index.html")],
+        "in the manifest's order {manifest:?}"
+    );
+    let none = parse_manifest(r#"{ "name": "d", "version": "0.1.0" }"#).expect("valid");
+    assert!(none.assets.is_empty(), "none by default {none:?}");
+}
+
+#[test]
+fn rejects_an_asset_path_outside_the_assets_folder() {
+    for path in [
+        "../secret.txt",
+        "fonts/../../secret.txt",
+        "/etc/passwd",
+        "..\\\\secret.txt",
+    ] {
+        let text =
+            format!(r#"{{ "name": "d", "version": "0.1.0", "assets": {{ "a": "{path}" }} }}"#);
+        let found = errors(&text);
+        assert_eq!(
+            found,
+            vec![("M0008".to_owned(), format!("\"{path}\""))],
+            "{path}: {found:?}"
+        );
+    }
+}

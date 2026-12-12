@@ -197,6 +197,22 @@ pub(crate) fn symbol_inspect(
     if !allocations.is_empty() {
         result["allocations"] = json!(allocations);
     }
+    let assets = info
+        .declaration
+        .as_ref()
+        .filter(|_| session.at_least("1.41.0"))
+        .map(|declaration| {
+            crate::semantic::asset_facts(
+                &checked.analysis.types,
+                checked.resolved.manifest.as_ref(),
+                &checked.project.root,
+                declaration,
+            )
+        })
+        .unwrap_or_default();
+    if !assets.is_empty() {
+        result["assets"] = json!(assets);
+    }
     let pipelines = info
         .declaration
         .as_ref()

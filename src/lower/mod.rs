@@ -16,6 +16,7 @@
 //! removes the drops of what was moved and guards with a flag the drops
 //! of what was moved on some paths only.
 
+mod assets;
 mod cell;
 mod chains;
 mod closures;
@@ -267,6 +268,9 @@ struct Lowerer<'a> {
     /// The symbol of each function queued or lowered.
     queued: HashSet<String>,
     global_symbols: BTreeMap<SymbolKey, GlobalRef>,
+    /// Each asset's global and its length, by the asset's name
+    /// (02 §08.02.03).
+    asset_globals: BTreeMap<String, (String, u64)>,
     /// The generic and type arguments of each queued instantiation, by
     /// symbol.
     instances: HashMap<String, (String, Vec<Type>)>,
@@ -333,6 +337,7 @@ impl<'a> Lowerer<'a> {
             nested: HashMap::new(),
             queued: HashSet::new(),
             global_symbols: BTreeMap::new(),
+            asset_globals: BTreeMap::new(),
             instances: HashMap::new(),
             queue: VecDeque::new(),
             global_queue: VecDeque::new(),
@@ -2855,6 +2860,9 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
                     self.reorder_call(call, &ty, name, arguments, &type_arguments, loc)?
                 {
                     return Ok(value);
+                }
+                if is_prelude(&ty) && crate::project::reads_asset(&ty.name, name) {
+                    return self.asset_bytes(call, arguments, loc);
                 }
                 if is_unlowered_prelude(&ty) {
                     return Err(self.unsupported(

@@ -110,6 +110,7 @@ impl<'m> Emitter<'m> {
                 let name = self.bytes(text.as_bytes());
                 format!("{{ ptr {name}, i64 {} }}", text.len())
             }
+            Constant::Bytes(bytes) => bytes_text(bytes),
             Constant::Function(symbol) => format!("@{}", quote(symbol)),
         })
     }

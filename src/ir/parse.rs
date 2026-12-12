@@ -791,6 +791,22 @@ impl Parser {
                 Constant::Float(value, kind)
             }
             "str" => Constant::Str(self.string()?),
+            "bytes" => {
+                let digits = self.string()?;
+                let pairs: Option<Vec<u8>> = digits
+                    .as_bytes()
+                    .chunks(2)
+                    .map(|pair| {
+                        std::str::from_utf8(pair)
+                            .ok()
+                            .filter(|pair| pair.len() == 2)
+                            .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+                    })
+                    .collect();
+                Constant::Bytes(
+                    pairs.ok_or_else(|| self.error(format!("`{digits}` is not hex bytes")))?,
+                )
+            }
             "fn" => Constant::Function(self.sigil_name('@')?),
             _ => return Err(self.error(format!("unknown constant `{word}`"))),
         })

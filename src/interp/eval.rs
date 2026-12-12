@@ -9,6 +9,7 @@ use crate::ast::{
 use crate::integer::Arithmetic;
 use crate::source::Span;
 
+mod assets;
 mod cell;
 pub(super) mod collections;
 mod convert;

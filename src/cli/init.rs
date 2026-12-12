@@ -14,7 +14,8 @@ pub(super) fn run(name: &str) -> ExitCode {
     let files = files(name);
     // The manifest's own check judges the name.
     let (_, manifest) = &files[0];
-    if let Err(diagnostics) = parse_manifest(manifest) {
+    let manifest = String::from_utf8_lossy(manifest);
+    if let Err(diagnostics) = parse_manifest(&manifest) {
         for diagnostic in diagnostics {
             eprintln!("struck init: {}", diagnostic.message);
         }
@@ -33,22 +34,23 @@ pub(super) fn run(name: &str) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn write(root: &Path, files: &[(&str, String)]) -> std::io::Result<()> {
+pub(super) fn write(root: &Path, files: &[(&str, Vec<u8>)]) -> std::io::Result<()> {
     // `create_dir` fails if the directory appeared since the check above,
     // so an existing directory is never written into.
     std::fs::create_dir(root)?;
-    for (path, text) in files {
+    for (path, bytes) in files {
         let path = root.join(path);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(path, text)?;
+        std::fs::write(path, bytes)?;
     }
     Ok(())
 }
 
-/// The files of a new project, by path; the manifest first.
-pub(super) fn files(name: &str) -> Vec<(&'static str, String)> {
+/// The files of a new project, by path; the manifest first. The Struck
+/// icon goes in `assets/` (05 §14.01.01), named by no `assets` entry.
+pub(super) fn files(name: &str) -> Vec<(&'static str, Vec<u8>)> {
     let manifest = format!(
         r#"{{
   "name": "{name}",
@@ -56,6 +58,7 @@ pub(super) fn files(name: &str) -> Vec<(&'static str, String)> {
   "kind": "binary",
   "target": "{target}",
   "stl": "default",
+  "assets": {{}},
   "dependencies": {{}},
   "dev_dependencies": {{}},
   "scripts": {{
@@ -67,7 +70,7 @@ pub(super) fn files(name: &str) -> Vec<(&'static str, String)> {
         name = name.replace('\\', "\\\\").replace('"', "\\\""),
         target = crate::layout::default_target().triple
     );
-    vec![
+    let texts = vec![
         ("struck.json", manifest),
         ("struck-lock.json", "{}\n".to_owned()),
         ("AGENTS.md", agents_guide(name)),
@@ -84,7 +87,20 @@ pub(super) fn files(name: &str) -> Vec<(&'static str, String)> {
             "types/main.srd",
             "// The types of module `main`; `src/main.sr` holds its code.\n".to_owned(),
         ),
-    ]
+    ];
+    let mut files: Vec<(&'static str, Vec<u8>)> = texts
+        .into_iter()
+        .map(|(path, text)| (path, text.into_bytes()))
+        .collect();
+    files.push((
+        "assets/struck.svg",
+        include_bytes!("../../branding/struck.svg").to_vec(),
+    ));
+    files.push((
+        "assets/struck.png",
+        include_bytes!("../../branding/struck.png").to_vec(),
+    ));
+    files
 }
 
 pub(super) fn agents_guide(name: &str) -> String {

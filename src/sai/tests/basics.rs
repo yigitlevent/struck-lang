@@ -765,3 +765,46 @@ fn accepts_fixing_view_mut_of_a_slice() {
         "{source}"
     );
 }
+
+// 04 §11.03.08 "assets" (schema 1.41.0): the assets a function reads,
+// with each file's path and size.
+#[test]
+fn accepts_inspecting_the_assets_a_function_reads() {
+    let project = temp_project(
+        "",
+        "let main(): i32 { let b = Asset.bytes(\"logo\"); return i32.fromLossy(Slice.len(b)); }",
+    );
+    project.write(
+        "struck.json",
+        r#"{ "name": "demo", "version": "0.1.0", "assets": { "logo": "img/logo.bin" } }"#,
+    );
+    project.write_bytes("assets/img/logo.bin", &[1, 2, 3]);
+    let sai = Sai::newest(project.path());
+    let inspected = call(
+        &sai,
+        "symbol.inspect",
+        json!({
+            "symbol": { "module": "main", "name": "main", "kind": "function" }
+        }),
+    );
+    let assets = inspected["assets"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no assets: {inspected}"));
+    assert_eq!(assets.len(), 1, "{inspected}");
+    assert!(
+        assets[0]["name"] == "logo"
+            && assets[0]["path"] == "assets/img/logo.bin"
+            && assets[0]["size"] == 3
+            && assets[0]["range"].is_object(),
+        "{inspected}"
+    );
+    let plain = temp_project("", "let main(): i32 { return 1; }");
+    let inspected = call(
+        &Sai::newest(plain.path()),
+        "symbol.inspect",
+        json!({
+            "symbol": { "module": "main", "name": "main", "kind": "function" }
+        }),
+    );
+    assert!(inspected.get("assets").is_none(), "{inspected}");
+}

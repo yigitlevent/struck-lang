@@ -152,6 +152,17 @@ pub fn emit_for(
     }
     for global in &module.globals {
         let kind = if global.mutable { "global" } else { "constant" };
+        // An asset's bytes (02 §08.02.03), read-only for the whole run.
+        if let Some(crate::ir::Constant::Bytes(bytes)) = &global.init {
+            let _ = writeln!(
+                body,
+                "@{} = internal constant [{} x i8] {}, align 1",
+                quote(&global.symbol),
+                bytes.len(),
+                bytes_text(bytes)
+            );
+            continue;
+        }
         if is_memory(&global.ty) {
             let layout = emitter.layout(&global.ty)?;
             let _ = writeln!(

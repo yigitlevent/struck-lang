@@ -58,6 +58,43 @@ impl TempProject {
         }
         fs::write(path, text).unwrap();
     }
+
+    /// Writes `bytes` to `relative`, creating its directories.
+    pub fn write_bytes(&self, relative: &str, bytes: &[u8]) {
+        let path = self.0.join(relative);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, bytes).unwrap();
+    }
+
+    /// Copies a conformance fixture's files from `fixture`: its modules,
+    /// its manifest and its `assets/` folder, each one it has.
+    pub fn copy_fixture(&self, fixture: &Path) {
+        for file in ["src/main.sr", "types/main.srd", "struck.json"] {
+            if let Ok(bytes) = fs::read(fixture.join(file)) {
+                self.write_bytes(file, &bytes);
+            }
+        }
+        copy_tree(&fixture.join("assets"), &self.0.join("assets"));
+    }
+}
+
+/// Copies the folder `from` to `to`, if there is one.
+pub fn copy_tree(from: &Path, to: &Path) {
+    let Ok(entries) = fs::read_dir(from) else {
+        return;
+    };
+    fs::create_dir_all(to).unwrap();
+    for entry in entries {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
 }
 
 impl Drop for TempProject {

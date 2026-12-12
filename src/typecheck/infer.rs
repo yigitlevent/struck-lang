@@ -1242,6 +1242,9 @@ impl<'a> TypeChecker<'a> {
         // arguments: `E` in `S: Sequence<Item = E>`.
         self.apply_bound_equations(pending_since);
         self.unify_lookup_key(module_index, callee, arguments);
+        if self.reads_asset(module_index, callee) {
+            self.check_asset_name(module_index, call, arguments);
+        }
         if placeholders.is_empty() {
             return result;
         }

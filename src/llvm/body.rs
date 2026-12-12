@@ -182,6 +182,9 @@ impl FnEmitter<'_, '_> {
                 Constant::Int(_, kind) => IrType::Int(*kind),
                 Constant::Float(_, kind) => IrType::Float(*kind),
                 Constant::Str(_) => IrType::ptr(false, IrType::Str),
+                Constant::Bytes(bytes) => {
+                    IrType::Array(Box::new(IrType::Int(IntKind::U8)), bytes.len() as u64)
+                }
                 Constant::Function(symbol) => IrType::Fn(Box::new(
                     self.emitter
                         .signatures

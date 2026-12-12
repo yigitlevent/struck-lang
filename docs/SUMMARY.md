@@ -95,6 +95,7 @@
     - [§08.02 Standard library layers](design/02-memory/08.02-standard-library-layers/index.md)
       - [§08.02.01 Layers](design/02-memory/08.02-standard-library-layers/08.02.01-layers.md)
       - [§08.02.02 The prelude](design/02-memory/08.02-standard-library-layers/08.02.02-the-prelude.md)
+      - [§08.02.03 Assets](design/02-memory/08.02-standard-library-layers/08.02.03-assets.md)
     - [§08.03 Portability](design/02-memory/08.03-portability.md)
   - [03 Functional model and concurrency](design/03-functional/index.md)
     - [§09.01 First-class functions](design/03-functional/09.01-first-class-functions.md)

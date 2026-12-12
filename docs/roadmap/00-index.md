@@ -14,7 +14,7 @@ The work still to do, in order. The design documents in [`docs/design/`](../desi
 | Language | [Types and inference](01-language.md#types-and-inference) | Type rules, what inference decides, traits and new kinds of type. | 6 |
 | Language | [Ownership and borrowing](01-language.md#ownership-and-borrowing) | What a borrow covers, what a closure captures, and the view types. | 3 |
 | Language | [Tables and layout](01-language.md#tables-and-layout) | Table types, the bytes of a record, and types keyed by a union. | 5 |
-| Language | [Compile time and reflection](01-language.md#compile-time-and-reflection) | What the compiler computes or embeds before the program runs, and code that reads a type's fields. | 3 |
+| Language | [Compile time and reflection](01-language.md#compile-time-and-reflection) | What the compiler computes before the program runs, and code that reads a type's fields. | 2 |
 | Language | [Errors and panics](01-language.md#errors-and-panics) | What a program reports and cleans up when it fails, and how far a failure reaches. | 3 |
 | Language | [Compiler gaps](01-language.md#compiler-gaps) | Places where the compiler does less than the design says, or the two disagree. | 3 |
 | Standard library | [Numbers and math](02-standard-library.md#numbers-and-math) | Arithmetic traits and types, `Math`, conversions and statistics. | 7 |
@@ -41,7 +41,7 @@ The work still to do, in order. The design documents in [`docs/design/`](../desi
 | Tooling | [Compiler internals](07-tooling.md#compiler-internals) | Check time, the interpreter and what lowering covers: no change to the language. | 4 |
 | Tooling | [Editor and formatting](07-tooling.md#editor-and-formatting) | Editor features served over the semantic model, other editors, and formatter rules. | 2 |
 | Bugs | [Bugs](08-bugs.md) | Defects with no feature to fix them in. | 3 |
-| **Total** | | | **144** |
+| **Total** | | | **143** |
 
 ## Columns and rules
 

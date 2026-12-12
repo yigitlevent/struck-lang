@@ -380,6 +380,10 @@ impl Printer<'_> {
             }
             Constant::Float(value, kind) => format!("const {} {value:?}", kind.name()),
             Constant::Str(value) => format!("const str {}", quote(value)),
+            Constant::Bytes(bytes) => {
+                let digits: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+                format!("const bytes \"{digits}\"")
+            }
             Constant::Function(symbol) => format!("const fn {}", sigil_name('@', symbol)),
         }
     }

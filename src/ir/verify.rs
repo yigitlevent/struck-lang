@@ -684,6 +684,9 @@ impl<'a> Verifier<'a> {
             }
             Constant::Float(_, kind) => IrType::Float(*kind),
             Constant::Str(_) => IrType::ptr(false, IrType::Str),
+            Constant::Bytes(bytes) => {
+                IrType::Array(Box::new(IrType::Int(IntKind::U8)), bytes.len() as u64)
+            }
             Constant::Function(symbol) => match self.functions.get(symbol.as_str()) {
                 Some(signature) => IrType::Fn(Box::new(signature.clone())),
                 None => {

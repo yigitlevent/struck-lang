@@ -323,11 +323,7 @@ fn accepts_every_benchmark_program_with_its_checksum() {
     }
     for (name, checksum) in expected {
         let project = TempProject::new("benchmark");
-        for file in ["src/main.sr", "types/main.srd"] {
-            if let Ok(text) = std::fs::read_to_string(root.join(name).join(file)) {
-                project.write(file, &text);
-            }
-        }
+        project.copy_fixture(&root.join(name));
         let loaded = crate::project::load_project(project.path()).unwrap();
         let diagnostics = crate::driver::check_project(loaded).analysis.diagnostics;
         assert!(diagnostics.is_empty(), "{name}: {diagnostics:?}");

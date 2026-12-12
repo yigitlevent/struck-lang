@@ -6,6 +6,7 @@ use crate::test_support::TempProject;
 use std::path::PathBuf;
 
 mod alloc;
+mod assets;
 mod basics;
 mod borrow;
 mod closure;

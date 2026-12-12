@@ -39,7 +39,33 @@ pub(super) fn check_manifest(
             },
         ));
     }
+    check_asset_files(project, &manifest, output);
     output.manifest = Some(manifest);
+}
+
+/// M0008 for each asset whose path names no file below `assets/`. Only
+/// the file's metadata is read, never its bytes.
+fn check_asset_files(
+    project: &Project,
+    manifest: &crate::project::manifest::Manifest,
+    output: &mut ResolvedProject,
+) {
+    let folder = project.root.join(crate::project::manifest::ASSETS_FOLDER);
+    for asset in &manifest.assets {
+        if folder.join(&asset.path).is_file() {
+            continue;
+        }
+        output.diagnostics.push(Diagnostic::error(
+            "M0008",
+            format!(
+                "the asset `{}` names `{}/{}`, which isn't a file; add the file, or fix the path",
+                asset.name,
+                crate::project::manifest::ASSETS_FOLDER,
+                asset.path
+            ),
+            asset.range.clone(),
+        ));
+    }
 }
 
 /// Whether `src/main.sr` declares a top-level function `main`.

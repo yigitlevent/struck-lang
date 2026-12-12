@@ -395,6 +395,9 @@ pub struct SymbolInspectResult {
     /// The allocation sites in the symbol's declaration (1.6.0).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allocations: Vec<crate::semantic::AllocationInfo>,
+    /// The assets the symbol's declaration reads (1.41.0).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assets: Vec<crate::semantic::AssetInfo>,
     /// The transformation chains in the symbol's declaration and whether
     /// each fuses (1.6.0).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
