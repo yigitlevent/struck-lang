@@ -145,7 +145,6 @@ fn finder_range(finder: &Finder, start: usize, end: usize) -> SourceRange {
 /// a string literal's parts.
 pub(super) fn names(source: &crate::source::SourceFile) -> Vec<(usize, usize, bool)> {
     let lexed = crate::lexer::lex(source);
-    let text = source.text();
     let mut names = Vec::new();
     // Inside `import a:b(…)`, before its `(`.
     let mut in_path = false;
@@ -161,17 +160,15 @@ pub(super) fn names(source: &crate::source::SourceFile) -> Vec<(usize, usize, bo
                     let StringPiece::Part(span) = piece else {
                         continue;
                     };
-                    let mut at = span.start as usize;
-                    let stop = (span.end as usize).min(text.len());
-                    while at < stop {
-                        match super::at::word_at(text, at) {
-                            Some((from, to)) if from == at => {
-                                names.push((from, to.min(stop), false));
-                                at = to;
-                            }
-                            _ => at += 1,
-                        }
-                    }
+                    // A part's own tokens: the names of its expression.
+                    let part = crate::lexer::lex_span(source, *span);
+                    names.extend(part.tokens.iter().filter_map(|token| {
+                        matches!(token.kind, TokenKind::Identifier).then_some((
+                            token.span.start as usize,
+                            token.span.end as usize,
+                            false,
+                        ))
+                    }));
                 }
             }
             _ => {}

@@ -395,28 +395,79 @@ fn rejects_an_unclosed_part() {
     assert_eq!(diagnostic.repairs[0].edits[0].replacement, "\\{");
 }
 
+// A part holds any expression (06 "String literals"): it ends at the `}`
+// that matches its `{`.
 #[test]
-fn rejects_a_part_that_is_not_a_path() {
-    for source in [
-        "\"{}\"",
-        "\"{a + b}\"",
-        "\"{f()}\"",
-        "\"{ a }\"",
-        "\"{a.}\"",
-        "\"{type}\"",
+fn accepts_a_part_that_is_any_expression() {
+    for (source, inner) in [
+        ("\"{a + b}\"", "a + b"),
+        ("\"{f()}\"", "f()"),
+        ("\"{ a }\"", " a "),
+        ("\"{}\"", ""),
+        ("\"{v[0]}!\"", "v[0]"),
     ] {
         let output = scan(source);
-        assert_eq!(codes(&output), vec!["L0015"], "{source}");
         assert!(
-            output.diagnostics[0].message.contains("local"),
+            output.diagnostics.is_empty(),
             "{source}: {:?}",
-            output.diagnostics[0].message
+            output.diagnostics
+        );
+        let TokenKind::InterpolatedString(pieces) = &output.tokens[0].kind else {
+            panic!("{source}: {:?}", output.tokens[0].kind);
+        };
+        let StringPiece::Part(span) = &pieces[0] else {
+            panic!("{source}: {pieces:?}");
+        };
+        assert_eq!(
+            &source[span.start as usize..span.end as usize],
+            inner,
+            "{source}"
         );
     }
 }
 
-// The VS Code grammar knows a string literal's parts (06 "Formal grammar
-// draft"): `\{` is an escape, and `{name}` or `{a.b}` holds a name.
+#[test]
+fn accepts_a_part_with_braces_inside() {
+    for (source, inner) in [
+        ("\"{Point { x: 1, y: 2 }.x} end\"", "Point { x: 1, y: 2 }.x"),
+        ("\"{f(() => { return 1; })}\"", "f(() => { return 1; })"),
+        ("\"{c == '}'}\"", "c == '}'"),
+    ] {
+        let output = scan(source);
+        assert!(
+            output.diagnostics.is_empty(),
+            "{source}: {:?}",
+            output.diagnostics
+        );
+        let TokenKind::InterpolatedString(pieces) = &output.tokens[0].kind else {
+            panic!("{source}: {:?}", output.tokens[0].kind);
+        };
+        let StringPiece::Part(span) = &pieces[0] else {
+            panic!("{source}: {pieces:?}");
+        };
+        assert_eq!(
+            &source[span.start as usize..span.end as usize],
+            inner,
+            "{source}"
+        );
+    }
+}
+
+// A `"` before the matching `}` ends the literal, so a part holds no
+// string literal (06 "String literals").
+#[test]
+fn rejects_a_string_literal_inside_a_part() {
+    let output = scan("\"{f(\"x\")}\"");
+    assert!(
+        codes(&output).contains(&"L0014"),
+        "{:?}",
+        output.diagnostics
+    );
+}
+
+// The VS Code grammar knows a string literal's parts (06 "String
+// literals"): `\{` is an escape, and a part is code that ends at the `}`
+// matching its `{`, or before a `"`, which ends the literal.
 #[test]
 fn accepts_string_parts_in_vscode_grammar() {
     let text = include_str!("../../editors/vscode/syntaxes/struck.tmLanguage.json");
@@ -433,14 +484,19 @@ fn accepts_string_parts_in_vscode_grammar() {
         .iter()
         .find(|pattern| pattern["name"] == "meta.interpolation.struck")
         .expect("a pattern for a part");
-    assert!(
-        part["match"] == r"(\{)([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*)(\})",
-        "a part is a name or a field path between braces: {part}"
+    assert_eq!(part["begin"], r"\{", "{part}");
+    assert_eq!(part["end"], r#"\}|(?=")"#, "{part}");
+    assert_eq!(
+        part["contentName"], "meta.embedded.expression.struck",
+        "{part}"
     );
+    let inner = part["patterns"].to_string();
     assert!(
-        part["captures"]["2"]["name"] == "variable.other.struck",
-        "the part's text is a name: {part}"
+        inner.contains("#part-braces") && inner.contains("$self"),
+        "a part holds code, braces matched: {part}"
     );
+    let braces = &grammar["repository"]["part-braces"];
+    assert_eq!(braces["end"], r#"\}|(?=")"#, "{braces}");
 }
 
 // A literal left open at the end of a line is one L0007, and a

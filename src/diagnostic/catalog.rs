@@ -87,9 +87,9 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
     },
     DiagnosticCode {
         code: "L0015",
-        summary: "Part of a string literal that is not a name",
+        summary: "Part of a string literal that is not a name (retired)",
         rule: "lexical.interpolation_part",
-        cause: "A part of a string literal, between `{` and `}`, is a name or a field path (`{name}`, `{row.name}`, `{this.x}`). Any other value is bound to a local first and the part names the local.",
+        cause: "Retired: no check gives it. A part of a string literal holds any expression (`{count + 1}`); the code stays so it is never reused for another rule.",
     },
     DiagnosticCode {
         code: "L0016",

@@ -163,3 +163,43 @@ fn accepts_a_file_that_does_not_parse_with_no_tokens() {
         "a broken file has no tokens"
     );
 }
+
+// 06 "String literals": a part holds any expression, and tools see the
+// names in it, not its keywords or numbers.
+#[test]
+fn accepts_the_names_inside_an_expression_part() {
+    let source = "let progress(done: i32, total: i32): String {\n  \
+                  return \"{done + 1} of {total} ({done * 100 / total}% {true})\";\n}\n\
+                  let main(): i32 { let line = progress(1, 4); print(line); return 0; }\n";
+    let project = TempProject::with_source("sai-tokens-parts", source);
+    let tokens = classified(&project);
+    let inside: Vec<&str> = tokens
+        .iter()
+        .map(String::as_str)
+        .filter(|token| token.starts_with("done ") || token.starts_with("total "))
+        .collect();
+    assert_eq!(
+        inside,
+        [
+            "done parameter declaration readonly",
+            "total parameter declaration readonly",
+            "done parameter readonly",
+            "total parameter readonly",
+            "done parameter readonly",
+            "total parameter readonly",
+        ],
+        "{tokens:?}"
+    );
+    assert!(
+        !tokens.iter().any(|token| token.starts_with("true ")),
+        "{tokens:?}"
+    );
+    let offset = source.find("done * 100").expect("needle");
+    let at = call(
+        &sai(&project),
+        "symbol.at",
+        json!({ "path": "src/main.sr", "offset": offset }),
+    );
+    assert_eq!(at["target"]["kind"], json!("local"), "{at}");
+    assert_eq!(at["target"]["name"], json!("done"), "{at}");
+}

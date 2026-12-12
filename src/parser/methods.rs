@@ -2217,7 +2217,11 @@ impl<'a> Parser<'a> {
 /// else it was a name before it became a keyword, so it is reported (P0025)
 /// and read as that name: the file still parses and resolves, and the
 /// resolver adds a repair that renames it with every use.
-fn reserved_names(source: &SourceFile, tokens: &mut [Token], diagnostics: &mut Vec<Diagnostic>) {
+pub(super) fn reserved_names(
+    source: &SourceFile,
+    tokens: &mut [Token],
+    diagnostics: &mut Vec<Diagnostic>,
+) {
     for index in 0..tokens.len() {
         if tokens[index].kind != TokenKind::Keyword(Keyword::Test)
             || matches!(

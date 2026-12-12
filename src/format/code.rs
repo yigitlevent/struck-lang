@@ -3,7 +3,7 @@
 use super::build::{Blanks, Builder};
 use super::doc::{render, Arm, Doc, Fit};
 use crate::ast::*;
-use crate::lexer::{Keyword, Symbol};
+use crate::lexer::{Keyword, Symbol, TokenKind};
 use crate::source::Span;
 
 /// What a one-line block holds.
@@ -191,6 +191,19 @@ impl Builder<'_> {
     }
 
     /// The tokens before `expression`, then the expression.
+    /// Whether `span` lies inside a string literal's token: the
+    /// expression of a part, printed with its literal as written (06
+    /// "String literals").
+    fn inside_string(&self, span: Span) -> bool {
+        let at = self
+            .tokens
+            .partition_point(|token| token.span.start < span.start);
+        at.checked_sub(1).is_some_and(|before| {
+            let token = &self.tokens[before];
+            matches!(token.kind, TokenKind::InterpolatedString(_)) && token.span.end >= span.end
+        })
+    }
+
     pub(super) fn child(&mut self, expression: &Expression, out: &mut Vec<Doc>) {
         let start = self.first(expression.span.start);
         self.to(start, out);
@@ -198,6 +211,9 @@ impl Builder<'_> {
     }
 
     pub(super) fn expression(&mut self, expression: &Expression, out: &mut Vec<Doc>) {
+        if self.inside_string(expression.span) {
+            return;
+        }
         match &expression.kind {
             ExpressionKind::Record { fields, .. } => self.record(expression, fields, out),
             ExpressionKind::ArrayLiteral(elements) => self.array(expression, elements, out),
