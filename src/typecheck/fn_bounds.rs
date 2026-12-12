@@ -136,11 +136,31 @@ impl<'a> TypeChecker<'a> {
                     // A function that reads a `Copy` value by value meets a
                     // bound that reads it through `&`: the call loads it
                     // (02 §06.01.06 "Modes").
-                    match self.resolve_type(&want) {
-                        Type::Reference {
-                            mutable: false,
-                            target,
-                        } if function && self.copy_value(&have) => (*target, have),
+                    match (self.resolve_type(&want), self.resolve_type(&have)) {
+                        (
+                            Type::Reference {
+                                mutable: false,
+                                target,
+                            },
+                            _,
+                        ) if function && self.copy_value(&have) => (*target, have),
+                        // A function that reads its argument through a view
+                        // meets a bound that passes the value: the call lends
+                        // it (03 §09.01 rule 2).
+                        (
+                            wanted,
+                            Type::Reference {
+                                mutable: false,
+                                target,
+                            },
+                        ) if function
+                            && !matches!(
+                                wanted,
+                                Type::Reference { .. } | Type::Variable(_) | Type::Error
+                            ) =>
+                        {
+                            (want, *target)
+                        }
                         _ => (want, have),
                     }
                 })

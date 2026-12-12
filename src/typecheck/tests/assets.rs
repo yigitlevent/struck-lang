@@ -75,6 +75,19 @@ fn rejects_an_asset_name_that_is_not_a_literal() {
     );
 }
 
+// A value of `Asset.bytes` has no literal name to read.
+#[test]
+fn rejects_an_asset_read_named_as_a_value() {
+    let source = "let ap<F: Fn(str) -> Slice<u8>>(move f: F): usize { return Slice.len(f(\"greeting\")); }\nlet main(): usize { return ap(Asset.bytes); }\n";
+    let project = with_asset(source);
+    let found = found(&project, source);
+    assert_eq!(
+        found,
+        vec![("T0098".to_owned(), "Asset.bytes".to_owned())],
+        "{found:?}"
+    );
+}
+
 #[test]
 fn rejects_an_asset_without_a_manifest() {
     let source = "let main(): i32 { let b = Asset.bytes(\"greeting\"); return 0; }\n";

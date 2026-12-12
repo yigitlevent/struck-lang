@@ -164,6 +164,7 @@ impl<'a> FnLowerer<'_, 'a> {
         let Some(value) = self.expression(argument)? else {
             return Ok(None);
         };
+        let value_type = self.type_of(argument)?;
         let arena = match arguments.get(1) {
             Some(allocator) if name.ends_with("In") => {
                 let Some(pointer) = self.expression(allocator)? else {
@@ -174,6 +175,20 @@ impl<'a> FnLowerer<'_, 'a> {
             }
             _ => None,
         };
+        self.box_of(call.span, name, (value, value_type), arena, ty, loc)
+    }
+
+    /// The box `Box.name` makes of `value`, in `arena` for an `In` form;
+    /// `ty` is the call's type.
+    pub(super) fn box_of(
+        &mut self,
+        span: crate::source::Span,
+        name: &str,
+        (value, value_type): (Operand, IrType),
+        arena: Option<Operand>,
+        ty: IrType,
+        loc: Loc,
+    ) -> Lowered<Value> {
         let boxed = |value: Operand| {
             let mut operands = vec![value];
             operands.extend(arena.clone());
@@ -184,10 +199,10 @@ impl<'a> FnLowerer<'_, 'a> {
             // argument's type until the coercion (`coerce`) makes it one.
             let ty = match ty {
                 IrType::Box(target) if !target.is_sized() => {
-                    IrType::Box(Box::new(self.type_of(argument)?))
+                    IrType::Box(Box::new(value_type.clone()))
                 }
                 IrType::ArenaBox(target) if !target.is_sized() => {
-                    IrType::ArenaBox(Box::new(self.type_of(argument)?))
+                    IrType::ArenaBox(Box::new(value_type.clone()))
                 }
                 ty => ty,
             };
@@ -195,10 +210,10 @@ impl<'a> FnLowerer<'_, 'a> {
         }
         let (Some(ok), Some(err)) = (self.cx.variant(&ty, "Ok"), self.cx.variant(&ty, "Err"))
         else {
-            return Err(self.error(call.span, format!("`Box.{name}` that isn't a `Result`")));
+            return Err(self.error(span, format!("`Box.{name}` that isn't a `Result`")));
         };
         let IrType::Named(result_index) = ty else {
-            return Err(self.error(call.span, format!("`Box.{name}` that isn't a `Result`")));
+            return Err(self.error(span, format!("`Box.{name}` that isn't a `Result`")));
         };
         let field = |variant: u32| match &self.cx.module.types[result_index as usize].kind {
             ir::TypeDefKind::Union(variants) => variants[variant as usize].fields[0].ty.clone(),
@@ -206,9 +221,8 @@ impl<'a> FnLowerer<'_, 'a> {
         };
         let (box_type, error_type) = (field(ok), field(err));
         let IrType::Named(error_index) = error_type else {
-            return Err(self.error(call.span, "an `AllocError` that isn't a record"));
+            return Err(self.error(span, "an `AllocError` that isn't a record"));
         };
-        let value_type = self.type_of(argument)?;
         let held = self.local(value_type.clone(), None);
         self.assign(Place::local(held), Rvalue::Use(value), loc);
         let room = self.temp(

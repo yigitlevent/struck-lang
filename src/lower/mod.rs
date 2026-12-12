@@ -1004,7 +1004,6 @@ fn expands_in_place(ty: &SymbolKey, name: &str) -> bool {
     let is = |type_name| ty.name == type_name;
     is_unlowered_prelude(ty)
         || (is("Box") && matches!(name, "new" | "newIn" | "tryNew" | "tryNewIn"))
-        || (is("Arena") && name == "new")
         || crate::project::primitive(&ty.name, name).is_some()
         || (is("Table") && matches!(name, "row" | "rowMut"))
         || (is("String") && matches!(name, "fromUtf8" | "fromUtf8Lossy" | "len"))
@@ -1119,6 +1118,11 @@ struct FnLowerer<'l, 'a> {
     /// which the checker types instead of the stage's call; then the
     /// value's own type.
     piped: Option<(NodeKey, Operand, IrType, IrType)>,
+    /// In the function of an operation named as a value (04 §11.02.11
+    /// "Function values"): the node that named it, the function's own
+    /// parameters with the result's IR type, and the result's checked
+    /// type. The call lowerings take them in place of a call's.
+    preset: Option<(NodeKey, PipedArguments, Type)>,
     /// Each sequence binding's chain, waiting for its consumer.
     plans: HashMap<NodeKey, chains::Plan>,
     /// The chain loops over owned elements the code is inside, innermost
@@ -1166,6 +1170,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             lambda: None,
             captured: HashMap::new(),
             piped: None,
+            preset: None,
             plans: HashMap::new(),
             chains: Vec::new(),
             bind_log: None,
@@ -1273,6 +1278,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             lambda: None,
             captured: HashMap::new(),
             piped: None,
+            preset: None,
             plans: HashMap::new(),
             chains: Vec::new(),
             bind_log: None,
@@ -2999,6 +3005,16 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
         self.call_with(call, symbol, Vec::new(), arguments, loc)
     }
 
+    /// The checked type of the call `call`, or in an operation value's
+    /// function, the type its operation gives.
+    pub(super) fn call_type(&self, call: &Expression) -> Option<Type> {
+        let key = self.key(call.id);
+        match &self.preset {
+            Some((node, _, result)) if *node == key => Some(result.clone()),
+            _ => self.checked_type(key),
+        }
+    }
+
     /// Calls `symbol` with `args` and then the arguments, evaluated left
     /// to right; the result is owned until the statement ends.
     fn call_with(
@@ -3022,6 +3038,11 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
         arguments: &'a [Expression],
     ) -> Lowered<Option<PipedArguments>> {
         let key = self.key(call.id);
+        if let Some((node, preset, _)) = &self.preset {
+            if *node == key {
+                return Ok(Some(preset.clone()));
+            }
+        }
         let (mut piped, result) = match self.piped.take() {
             Some((stage, value, result, ty)) if stage == key => (Some((value, ty)), Some(result)),
             other => {
@@ -3121,7 +3142,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
         ty: IrType,
         loc: Loc,
     ) -> Value {
-        let args = self.loaded_copy_reads(&callee, args);
+        let (args, lent) = self.loaded_copy_reads(&callee, args, loc);
         let args = self.columns_arguments(&callee, args, loc);
         let (args, wrapped) = self.nominal_arguments(&callee, args);
         if let Some((records, base)) = wrapped {
@@ -3156,6 +3177,9 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
                     loc,
                 );
                 self.switch_to(next);
+                for place in lent {
+                    self.statement_kind(StatementKind::Drop(place), loc);
+                }
                 Some(match destination {
                     Some(local) => self.hold(local),
                     None => Operand::Const(Constant::Unit),
@@ -3164,33 +3188,57 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
         }
     }
 
-    /// `args` for a call through a function pointer: a function that
-    /// takes a `Copy` value is called where a bound reads it through `&`,
-    /// so each such argument is loaded (02 §06.01.06 "Modes").
+    /// The arguments of an indirect call matched to its signature: a
+    /// pointer to the value a parameter takes is read through, and a value
+    /// where a parameter views it is lent (03 §09.01 rule 2). The places of
+    /// moved values that were lent come second, to drop after the call.
     pub(super) fn loaded_copy_reads(
-        &self,
+        &mut self,
         callee: &ir::Callee,
         args: Vec<Operand>,
-    ) -> Vec<Operand> {
+        loc: Loc,
+    ) -> (Vec<Operand>, Vec<Place>) {
         let ir::Callee::Indirect(Operand::Copy(pointer) | Operand::Move(pointer)) = callee else {
-            return args;
+            return (args, Vec::new());
         };
         let IrType::Fn(signature) = self.place_type(pointer) else {
-            return args;
+            return (args, Vec::new());
         };
-        args.into_iter()
-            .zip(signature.params.iter().map(Some).chain(std::iter::repeat(None)))
-            .map(|(arg, wanted)| match (arg, wanted) {
-                (Operand::Copy(mut place) | Operand::Move(mut place), Some(wanted))
-                    if matches!(self.place_type(&place), IrType::Ptr { ref target, .. } if **target == *wanted)
-                        && !matches!(wanted, IrType::Ptr { .. }) =>
+        let mut lent = Vec::new();
+        let mut loaded = Vec::with_capacity(args.len());
+        for (index, arg) in args.into_iter().enumerate() {
+            let (Operand::Copy(place) | Operand::Move(place)) = &arg else {
+                loaded.push(arg);
+                continue;
+            };
+            let have = self.place_type(place);
+            let arg = match signature.params.get(index) {
+                Some(IrType::Ptr { target, .. }) if have == **target => {
+                    if matches!(arg, Operand::Move(_)) {
+                        lent.push(place.clone());
+                    }
+                    self.temp(
+                        IrType::ptr(false, (**target).clone()),
+                        Rvalue::Ref {
+                            mutable: false,
+                            place: place.clone(),
+                        },
+                        loc,
+                    )
+                }
+                Some(wanted)
+                    if !matches!(wanted, IrType::Ptr { .. })
+                        && matches!(&have, IrType::Ptr { target, .. } if **target == *wanted) =>
                 {
+                    let mut place = place.clone();
                     place.projections.push(Projection::Deref);
                     Operand::Copy(place)
                 }
-                (arg, _) => arg,
-            })
-            .collect()
+                _ => arg,
+            };
+            loaded.push(arg);
+        }
+        (loaded, lent)
     }
 
     /// `panic(message)`: an abort that reports the message, at the call.

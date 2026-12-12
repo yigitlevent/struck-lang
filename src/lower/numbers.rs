@@ -170,6 +170,7 @@ impl<'a> FnLowerer<'_, 'a> {
                 lambda: None,
                 captured: std::collections::HashMap::new(),
                 piped: None,
+                preset: None,
                 plans: std::collections::HashMap::new(),
                 chains: Vec::new(),
                 bind_log: None,

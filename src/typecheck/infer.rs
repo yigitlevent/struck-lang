@@ -637,6 +637,13 @@ impl<'a> TypeChecker<'a> {
         name: &str,
         expected: Option<&Type>,
     ) -> Result<Type, Type> {
+        // `i64.from`, `Box.new`: an operation the compiler types at its
+        // call, named as a value (03 §09.01 rule 7).
+        if let Some(ty) =
+            self.infer_operation_value(module_index, expression, value, name, expected)
+        {
+            return Ok(ty);
+        }
         let module = &self.project.modules[module_index];
         let value_key = module.key(value.id);
         let receiver = self.with_place_use(value_key, PlaceUse::Base, |this| {
@@ -1406,6 +1413,61 @@ impl<'a> TypeChecker<'a> {
             _ => self.infer_expression(module_index, callee, None),
         };
         Ok(ty)
+    }
+
+    /// The type of `value.name` named as a value when the compiler types
+    /// that operation at its call: a number conversion (`i64.from`) or a
+    /// box constructor (`Box.new`). `None` for any other name.
+    fn infer_operation_value(
+        &mut self,
+        module_index: usize,
+        expression: &Expression,
+        value: &Expression,
+        name: &str,
+        expected: Option<&Type>,
+    ) -> Option<Type> {
+        if self.reads_asset(module_index, expression) {
+            let module = &self.project.modules[module_index];
+            self.error(
+                "T0098",
+                "the asset's name must be a string literal, so the checker knows the file: call `Asset.bytes(\"logo\")` instead of naming it as a value".to_owned(),
+                module.source.range(expression.span),
+            );
+            return Some(Type::Error);
+        }
+        let module = &self.project.modules[module_index];
+        if name == "of" && self.names_raw_pointer(module, value) {
+            self.error(
+                "T0101",
+                "`of` takes the address of the place it's given, and a function value gets a copy: call it on the place, `Pointer.of(x)`".to_owned(),
+                module.source.range(expression.span),
+            );
+            return Some(Type::Error);
+        }
+        if conversions::CONVERSIONS.contains(&name) {
+            if let Some(target) = self
+                .names_number_type(module, value)
+                .filter(|target| self.method_type(target, name).is_none())
+            {
+                return Some(self.infer_conversion_value(
+                    module_index,
+                    expression,
+                    name,
+                    target,
+                    expected,
+                ));
+            }
+        }
+        if super::is_box_constructor_name(name) && self.names_box(module, value) {
+            let range = module.source.range(expression.span);
+            let ty = self
+                .box_constructor_type(module_index, expression, value, name)
+                .unwrap_or_else(|ty| ty);
+            // The element type comes from the expected `Fn` type.
+            self.fill_from_expected_function(&ty, expected, range);
+            return Some(ty);
+        }
+        None
     }
 
     /// The type of the callee `Box.new` or one of its allocator-aware
@@ -2379,7 +2441,7 @@ impl TypeChecker<'_> {
 }
 
 /// The prelude type `name` with `arguments`.
-fn prelude_type(name: &str, arguments: Vec<Type>) -> Type {
+pub(crate) fn prelude_type(name: &str, arguments: Vec<Type>) -> Type {
     Type::Named(
         SymbolKey {
             module: vec![crate::project::PRELUDE_MODULE.to_owned()],

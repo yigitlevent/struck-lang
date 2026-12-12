@@ -1019,7 +1019,7 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         code: "T0098",
         summary: "An asset name that isn't a string literal the manifest lists",
         rule: "type.asset_name",
-        cause: "`Asset.bytes` takes the name of an asset in `struck.json`'s `assets` (02 §08.02.03), written as a string literal, so the checker knows the file and a missing asset is never a run-time error.",
+        cause: "`Asset.bytes` takes the name of an asset in `struck.json`'s `assets` (02 §08.02.03), written as a string literal, so the checker knows the file and a missing asset is never a run-time error. Named as a value, it has no name to read.",
     },
     DiagnosticCode {
         code: "T0099",
@@ -1032,6 +1032,12 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         summary: "A union adopts a type that isn't a schema",
         rule: "type.adopt_non_schema",
         cause: "`| Rectangle` adopts the fields of a type declared `type schema Rectangle` (06 §15.05.01 \"Adopted schema variants\"). An ordinary record keeps its own identity: wrap it as a payload, `| Rect { r: Rectangle }`.",
+    },
+    DiagnosticCode {
+        code: "T0101",
+        summary: "`Pointer.of` named as a value",
+        rule: "type.pointer_of_value",
+        cause: "`Pointer.of(x)` and `PointerMut.of(mut x)` take the address of the place `x` names (02 §06.06). A function value is called with a copy of its argument, so its address would be the copy's: call `of` on the place itself (03 §09.01).",
     },
     DiagnosticCode {
         code: "O0001",

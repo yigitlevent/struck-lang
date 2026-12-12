@@ -168,6 +168,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             subst,
             lambda: Some(lambda.clone()),
             piped: None,
+            preset: None,
             plans: HashMap::new(),
             chains: Vec::new(),
             bind_log: None,

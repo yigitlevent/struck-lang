@@ -600,11 +600,20 @@ impl<'a> Interpreter<'a> {
             temporaries: Vec::new(),
         });
         let result = self.scoped(|this| {
+            let mut lent = Vec::new();
             for (parameter, argument) in parameters.iter().zip(arguments) {
                 let argument = this.loaded_copy(module, parameter, argument)?;
+                let argument = this.lent_value(module, parameter, argument, &mut lent);
                 this.declare(parameter.id, argument);
             }
-            this.block(body)
+            let result = this.block(body);
+            // A value lent for the call is the caller's, given away: it is
+            // destroyed when the call ends.
+            for held in lent {
+                let value = std::mem::replace(&mut *held.borrow_mut(), Value::Moved);
+                this.release(value)?;
+            }
+            result
         });
         self.frames.pop();
         match result {
@@ -647,6 +656,47 @@ impl<'a> Interpreter<'a> {
             }
             Some(ty) if crate::typecheck::is_copy_type(ty, &types.copy_types) => peek(place),
             Some(_) => Ok(argument),
+        }
+    }
+
+    /// `argument` for a parameter that reads its value through a view: a
+    /// function given where a bound passes the value is called with the
+    /// value, and the call lends it (03 §09.01 "Methods as values"). The
+    /// value's slot goes on `lent`.
+    fn lent_value(
+        &self,
+        module: ModuleId,
+        parameter: &Parameter,
+        argument: Value<'a>,
+        lent: &mut Vec<Slot<'a>>,
+    ) -> Value<'a> {
+        // Only a value with parts is read through a place; a scalar or a
+        // `str` is read as it is.
+        let aggregate = matches!(
+            argument,
+            Value::Record { .. }
+                | Value::Variant { .. }
+                | Value::Seq { .. }
+                | Value::Box { .. }
+                | Value::Shared(_)
+        );
+        if !aggregate || parameter.mode != crate::ast::ParameterMode::Read {
+            return argument;
+        }
+        let key = NodeKey {
+            module,
+            node: parameter.id,
+        };
+        match self.checked.analysis.types.local_types.get(&key) {
+            Some(Type::Reference { mutable: false, .. }) => {
+                let held = slot(argument);
+                lent.push(held.clone());
+                Value::Ref(Place {
+                    slot: held,
+                    path: Vec::new(),
+                })
+            }
+            _ => argument,
         }
     }
 
@@ -708,6 +758,7 @@ impl<'a> Interpreter<'a> {
                 result
             }
             Value::Builtin(name) => self.builtin_method(&name, arguments, range),
+            Value::Operation(module, site) => self.operation_value(module, site, arguments, range),
             Value::Checked {
                 module,
                 function,
@@ -1347,7 +1398,18 @@ impl<'a> Interpreter<'a> {
         if values.iter().any(Option::is_none) {
             return unsupported("a partial application of a box constructor");
         }
-        let mut values = values.into_iter().flatten();
+        self.allocate_values(name, values.into_iter().flatten().collect(), range)
+    }
+
+    /// `Box.name` called with `values`: the value, then the allocator of
+    /// an `In` form.
+    fn allocate_values(
+        &mut self,
+        name: &str,
+        values: Vec<Value<'a>>,
+        range: SourceRange,
+    ) -> Eval<'a, Value<'a>> {
+        let mut values = values.into_iter();
         let (Some(value), allocator) = (values.next(), values.next()) else {
             return fault(format!("`Box.{name}` without a value"));
         };
@@ -2178,6 +2240,61 @@ impl<'a> Interpreter<'a> {
 
     /// `value.name`: a variant or a method of a named type, else a field,
     /// read in place when `value` has one.
+    /// Whether `value.name` names a number conversion (`i64.from`) or a
+    /// box constructor (`Box.new`), which the checker types at the call.
+    fn names_operation(&self, value: &'a Expression, name: &str) -> bool {
+        let conversion = crate::typecheck::conversions::is_number_conversion(name)
+            && matches!(&value.kind, ExpressionKind::Name(ty) if crate::typecheck::is_number_type_name(ty))
+            && !matches!(
+                self.index.references.get(&self.key(value.id)),
+                Some(ReferenceTarget::Local { .. })
+            );
+        let site_typed = |ty: &SymbolKey| {
+            crate::typecheck::is_box(ty) && crate::typecheck::is_box_constructor_name(name)
+                || crate::typecheck::is_prelude_type(ty, "Array") && name == "filled"
+                || crate::typecheck::is_prelude_type(ty, "Arena") && name == "new"
+        };
+        conversion || self.named_type(value).is_some_and(|ty| site_typed(&ty))
+    }
+
+    /// A call of the operation named as a value at `site` (03 §09.01
+    /// rule 7).
+    fn operation_value(
+        &mut self,
+        module: ModuleId,
+        site: &'a Expression,
+        arguments: Vec<Value<'a>>,
+        range: SourceRange,
+    ) -> Eval<'a, Value<'a>> {
+        let ExpressionKind::Field { name, .. } = &site.kind else {
+            return fault("an operation value names no operation");
+        };
+        if crate::typecheck::conversions::is_number_conversion(name) {
+            let mut arguments = arguments.into_iter();
+            let (Some(value), None) = (arguments.next(), arguments.next()) else {
+                return fault(format!("`{name}` takes one number"));
+            };
+            return self.conversion_value(module, site, name, value);
+        }
+        if name == "new" && arguments.is_empty() {
+            return Ok(Value::Arena(Rc::new(Cell::new(0))));
+        }
+        if name == "filled" {
+            let result = match self.index.types.get(&NodeKey {
+                module,
+                node: site.id,
+            }) {
+                Some(Type::Function(_, result)) => Some((**result).clone()),
+                _ => None,
+            };
+            let Some(value) = arguments.into_iter().next() else {
+                return fault("`Array.filled` takes one value");
+            };
+            return collections::filled(value, result.as_ref(), range);
+        }
+        self.allocate_values(name, arguments, range)
+    }
+
     fn field_value(
         &mut self,
         expression: &'a Expression,
@@ -2185,6 +2302,9 @@ impl<'a> Interpreter<'a> {
         name: &'a str,
         key: NodeKey,
     ) -> Eval<'a, Value<'a>> {
+        if self.names_operation(value, name) {
+            return Ok(Value::Operation(self.module(), expression));
+        }
         if let Some(ty) = self.named_type(value) {
             if self.has_variant(&ty, name) {
                 return Ok(Value::Variant {

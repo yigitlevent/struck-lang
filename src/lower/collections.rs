@@ -585,9 +585,7 @@ impl<'a> FnLowerer<'_, 'a> {
         let IrType::Array(_, count) = ty.clone() else {
             return Err(self.error(call.span, "`Vec.from` of a value that isn't an array"));
         };
-        let Some(crate::typecheck::Type::Named(vec_key, arguments)) =
-            self.checked_type(self.key(call.id))
-        else {
+        let Some(crate::typecheck::Type::Named(vec_key, arguments)) = self.call_type(call) else {
             return Err(self.error(call.span, "`Vec.from` with no checked type"));
         };
         let Some(element) = arguments.first().cloned() else {

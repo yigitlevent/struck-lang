@@ -242,6 +242,17 @@ fn accepts_table_indexes_past_the_end_as_aborts_natively() {
     }
 }
 
+// `Row.toOwned` of a row whose record writes no `clone` runs the derived
+// one (01 §05.04.07).
+#[test]
+fn accepts_a_row_with_a_derived_clone_owned_natively() {
+    returns_project(
+        "table Player { hp: i32; }",
+        "let main(): i32 { let mut t: Table<Player> = Table.new(); Table.push(mut t, Player { hp: 7 }); let p = Row.toOwned(Table.row(t, 0)); return p.hp; }",
+        "7",
+    );
+}
+
 // `Row.toOwned` clones the row out of its columns.
 #[test]
 fn accepts_a_row_cloned_out_of_its_table_natively() {

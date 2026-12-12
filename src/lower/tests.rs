@@ -674,22 +674,6 @@ fn accepts_one_function_per_instance_of_an_operation_value() {
     assert_eq!(picks.len(), 2, "{picks:?}");
 }
 
-// An operation the compiler expands where it is called and that has no
-// function of its own can't be named as a value (04 §11.02.11).
-#[test]
-fn rejects_a_compiler_expanded_operation_as_a_value() {
-    let error = lower_source(
-        "let pick<F: Fn(Slice<i32>, usize) -> (Slice<i32>, Slice<i32>)>(move f: F, s: Slice<i32>): usize { let (a, b) = f(s, 1); return Slice.len(a); }\
-         let main(): usize { let v: Vec<i32> = Vec.from([1, 2]); return pick(Slice.splitAt, v); }",
-        "main",
-    )
-    .unwrap_err();
-    assert!(
-        error.message.contains("`Slice.splitAt` as a value"),
-        "{error:?}"
-    );
-}
-
 // A table of a union is one table header per variant, in declaration
 // order: 24 bytes each on a 64-bit target, as `layout.inspect` reports
 // (02 §07.01), and the module verifies.

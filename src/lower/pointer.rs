@@ -35,11 +35,34 @@ impl<'a> FnLowerer<'_, 'a> {
             return self.borrow(place, mutable, false, loc);
         }
         let pointer_type = self.type_of(first)?;
-        let IrType::Ptr { mutable, target } = pointer_type.clone() else {
-            return Err(self.error(call.span, "a pointer operation on a value that isn't one"));
-        };
         let Some(pointer) = self.expression(first)? else {
             return Ok(None);
+        };
+        let second = match arguments.get(1) {
+            Some(argument) => match self.expression(argument)? {
+                Some(value) => Some(value),
+                None => return Ok(None),
+            },
+            None => None,
+        };
+        let result = self.type_of(call)?;
+        self.pointer_op(call.span, op, (pointer, pointer_type), second, result, loc)
+    }
+
+    /// The pointer operation `op` on `pointer` and, for `write` and
+    /// `offset`, its `second` operand, giving `result` (02 §06.06). `of`
+    /// takes a place, so it is never one of these.
+    pub(super) fn pointer_op(
+        &mut self,
+        span: crate::source::Span,
+        op: PointerOp,
+        (pointer, pointer_type): (Operand, IrType),
+        second: Option<Operand>,
+        result: IrType,
+        loc: Loc,
+    ) -> Lowered<Value> {
+        let IrType::Ptr { mutable, target } = pointer_type.clone() else {
+            return Err(self.error(span, "a pointer operation on a value that isn't one"));
         };
         let holder = self.local(pointer_type.clone(), None);
         self.assign(Place::local(holder), Rvalue::Use(pointer), loc);
@@ -48,34 +71,25 @@ impl<'a> FnLowerer<'_, 'a> {
         Ok(Some(match op {
             PointerOp::Read => self.temp(*target, Rvalue::Use(Operand::Copy(pointee)), loc),
             PointerOp::Write => {
-                let Some(value) = arguments.get(1) else {
-                    return Err(self.error(call.span, "`write` without its value"));
-                };
-                let Some(value) = self.expression(value)? else {
-                    return Ok(None);
+                let Some(value) = second else {
+                    return Err(self.error(span, "`write` without its value"));
                 };
                 self.assign(pointee, Rvalue::Use(value), loc);
                 Operand::Const(Constant::Unit)
             }
-            PointerOp::Cast => {
-                let result = self.type_of(call)?;
-                self.temp(
-                    result.clone(),
-                    Rvalue::Cast(
-                        CastKind::Address,
-                        Operand::Copy(Place::local(holder)),
-                        result,
-                    ),
-                    loc,
-                )
-            }
+            PointerOp::Cast => self.temp(
+                result.clone(),
+                Rvalue::Cast(
+                    CastKind::Address,
+                    Operand::Copy(Place::local(holder)),
+                    result,
+                ),
+                loc,
+            ),
             // The memory as a buffer, and the address of its slot `n`.
             PointerOp::Offset => {
-                let Some(count) = arguments.get(1) else {
-                    return Err(self.error(call.span, "`offset` without its count"));
-                };
-                let Some(count) = self.expression(count)? else {
-                    return Ok(None);
+                let Some(count) = second else {
+                    return Err(self.error(span, "`offset` without its count"));
                 };
                 let usize = IrType::Int(IntKind::Usize);
                 let index = self.local(usize.clone(), None);
@@ -106,7 +120,7 @@ impl<'a> FnLowerer<'_, 'a> {
                     loc,
                 )
             }
-            PointerOp::Of => return Err(self.error(call.span, "`of` lowered twice")),
+            PointerOp::Of => return Err(self.error(span, "`of` as an operand")),
         }))
     }
 }

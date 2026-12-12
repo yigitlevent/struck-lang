@@ -145,6 +145,62 @@ impl<'a> TypeChecker<'a> {
                 source = value;
             }
         }
+        self.check_conversion(name, &source, &target, range);
+        result
+    }
+
+    /// The type of `target.name` named as a value, one of `CONVERSIONS`
+    /// (03 §09.01 rule 7): `Fn(S) -> target`, its source `S` from the
+    /// expected `Fn` type and checked as a call's argument would be.
+    pub(crate) fn infer_conversion_value(
+        &mut self,
+        module_index: usize,
+        expression: &Expression,
+        name: &str,
+        target: Type,
+        expected: Option<&Type>,
+    ) -> Type {
+        let range = self.project.modules[module_index]
+            .source
+            .range(expression.span);
+        let result = if name == "tryFrom" {
+            super::infer::prelude_type("Option", vec![target.clone()])
+        } else {
+            target.clone()
+        };
+        let source = self
+            .expected_function(expected)
+            .and_then(|(parameters, _)| match parameters.as_slice() {
+                [parameter] => Some(self.resolve_type(parameter)),
+                _ => None,
+            })
+            .filter(|source| !matches!(source, Type::Variable(_)));
+        let Some(source) = source else {
+            self.error(
+                "T0003",
+                format!(
+                    "nothing fixes the type `{}.{name}` converts from; pass it where an `Fn` bound gives it, or call it",
+                    display_type(&target)
+                ),
+                range,
+            );
+            return Type::Error;
+        };
+        // A view of a number converts the number it views, as a call's
+        // argument does.
+        let number = match &source {
+            Type::Reference { .. } => self
+                .read_chain(&source)
+                .map_or_else(|| source.clone(), |(value, _)| value),
+            _ => source.clone(),
+        };
+        self.check_conversion(name, &number, &target, range);
+        Type::Function(vec![source], Box::new(result))
+    }
+
+    /// The errors of converting a `source` into `target` with `name`.
+    fn check_conversion(&mut self, name: &str, source: &Type, target: &Type, range: SourceRange) {
+        let (source, target) = (source.clone(), target.clone());
         // A `char` is a Unicode scalar value, below 2^21: `from` takes it
         // into an integer type of at least 32 bits.
         if name == "from" && source == Type::Char {
@@ -158,11 +214,11 @@ impl<'a> TypeChecker<'a> {
                     range,
                 );
             }
-            return result;
+            return;
         }
         if target == HALF || source == HALF {
             self.check_half_conversion(name, &source, &target, range);
-            return result;
+            return;
         }
         let numeric = is_numeric(&source) || self.pending_literal(&source).is_some();
         let target_text = display_type(&target);
@@ -194,7 +250,6 @@ impl<'a> TypeChecker<'a> {
             }
             self.output.diagnostics.push(diagnostic);
         }
-        result
     }
 
     /// A conversion into or out of `f16`, a float for storage (06 §15.09.06):
