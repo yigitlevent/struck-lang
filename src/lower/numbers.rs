@@ -208,7 +208,14 @@ impl<'a> FnLowerer<'_, 'a> {
                 self.temp(IrType::Bool, Rvalue::Compare(CmpOp::Eq, a, b.clone()), loc)
             }
             ("clone", [], _) => a,
-            ("cmp", [b], _) => self.scalar_cmp(a, b.clone(), result, loc),
+            ("cmp", [b], _) => match &ty {
+                IrType::Float(float) => {
+                    let x = self.total_order_key(a, *float, loc);
+                    let y = self.total_order_key(b.clone(), *float, loc);
+                    self.scalar_cmp(x, y, result, loc)
+                }
+                _ => self.scalar_cmp(a, b.clone(), result, loc),
+            },
             ("wrappingNeg", [], Some(kind)) => self.temp(
                 ty,
                 Rvalue::Binary(BinOp::Sub, Operand::Const(Constant::Int(0, kind)), a),
@@ -287,6 +294,65 @@ impl<'a> FnLowerer<'_, 'a> {
         }
         self.switch_to(join);
         Operand::Copy(Place::local(destination))
+    }
+
+    /// The integer whose signed order is how `cmp` orders `value`, a float
+    /// of `kind`: IEEE 754 `totalOrder` with every NaN taken as the positive
+    /// quiet NaN (04 §11.02.13). The bits below the sign are flipped when
+    /// the sign is set.
+    pub(super) fn total_order_key(&mut self, value: Operand, kind: FloatKind, loc: Loc) -> Operand {
+        let (int, unsigned, nan) = match kind {
+            FloatKind::F32 => (IntKind::I32, IntKind::U32, 0x7fc0_0000),
+            FloatKind::F64 => (IntKind::I64, IntKind::U64, 0x7ff8_0000_0000_0000),
+        };
+        let (signed_ty, unsigned_ty) = (IrType::Int(int), IrType::Int(unsigned));
+        let bits = self.temp(
+            signed_ty.clone(),
+            Rvalue::Cast(CastKind::Bits, value.clone(), signed_ty.clone()),
+            loc,
+        );
+        let width = i128::from(int.bits());
+        let sign = self.temp(
+            signed_ty.clone(),
+            Rvalue::Binary(
+                BinOp::Shr,
+                bits.clone(),
+                Operand::Const(Constant::Int(width - 1, int)),
+            ),
+            loc,
+        );
+        let sign = self.temp(
+            unsigned_ty.clone(),
+            Rvalue::Cast(CastKind::IntToInt, sign, unsigned_ty.clone()),
+            loc,
+        );
+        let mask = self.temp(
+            unsigned_ty,
+            Rvalue::Binary(BinOp::Shr, sign, Operand::Const(Constant::Int(1, unsigned))),
+            loc,
+        );
+        let mask = self.temp(
+            signed_ty.clone(),
+            Rvalue::Cast(CastKind::IntToInt, mask, signed_ty.clone()),
+            loc,
+        );
+        let key = self.temp(
+            signed_ty.clone(),
+            Rvalue::Binary(BinOp::Xor, bits, mask),
+            loc,
+        );
+        let is_nan = self.temp(
+            IrType::Bool,
+            Rvalue::Compare(CmpOp::Ne, value.clone(), value),
+            loc,
+        );
+        self.pick(
+            signed_ty,
+            is_nan,
+            Rvalue::Use(Operand::Const(Constant::Int(nan, int))),
+            Rvalue::Use(key),
+            loc,
+        )
     }
 
     /// `a.cmp(&b)`: `Less`, `Equal` or `Greater`.

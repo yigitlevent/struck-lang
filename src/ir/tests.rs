@@ -487,6 +487,7 @@ fn rvalue_constructs(rvalue: &Rvalue, add: &mut impl FnMut(&'static str)) {
                 CastKind::IntToFloat => "cast_int_to_float",
                 CastKind::FloatToInt => "cast_float_to_int",
                 CastKind::FloatToFloat => "cast_float_to_float",
+                CastKind::Bits => "cast_bits",
                 CastKind::ArrayToSlice => "cast_array_to_slice",
                 CastKind::Address => "cast_address",
             });

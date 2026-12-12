@@ -150,7 +150,16 @@ impl<'a> FnLowerer<'_, 'a> {
         }
         let order = self.local(IrType::Int(IntKind::U8), None);
         let done = self.new_block();
-        self.order_fields(a, b, ty, order, done, DEPTH, expression.span, loc)?;
+        self.order_fields(
+            a,
+            b,
+            ty,
+            order,
+            done,
+            (DEPTH, equality),
+            expression.span,
+            loc,
+        )?;
         self.set_order(order, EQUAL, loc);
         self.terminate(TerminatorKind::Goto(done), loc);
         self.switch_to(done);
@@ -315,7 +324,7 @@ impl<'a> FnLowerer<'_, 'a> {
         ty: IrType,
         order: u32,
         done: u32,
-        depth: usize,
+        (depth, equality): (usize, bool),
         span: Span,
         loc: Loc,
     ) -> Lowered<()> {
@@ -334,6 +343,23 @@ impl<'a> FnLowerer<'_, 'a> {
         };
         match ty {
             IrType::Unit => {}
+            // `cmp` orders floats by their keys (04 §11.02.13); `eq`
+            // compares them as `==` does.
+            IrType::Float(kind) if !equality => {
+                let key = |this: &mut Self, place: Place| {
+                    let key = this.total_order_key(Operand::Copy(place), kind, loc);
+                    let int = if kind == ir::FloatKind::F32 {
+                        IntKind::I32
+                    } else {
+                        IntKind::I64
+                    };
+                    let local = this.local(IrType::Int(int), None);
+                    this.assign(Place::local(local), Rvalue::Use(key), loc);
+                    Place::local(local)
+                };
+                let (x, y) = (key(self, a), key(self, b));
+                self.order_scalars(x, y, order, done, loc)
+            }
             IrType::Int(_) | IrType::Float(_) | IrType::Bool | IrType::Char => {
                 self.order_scalars(a, b, order, done, loc)
             }
@@ -349,7 +375,7 @@ impl<'a> FnLowerer<'_, 'a> {
             IrType::Tuple(elements) => {
                 for (index, element) in elements.into_iter().enumerate() {
                     let (x, y) = (field(&a, None, index), field(&b, None, index));
-                    self.order_fields(x, y, element, order, done, depth - 1, span, loc)?;
+                    self.order_fields(x, y, element, order, done, (depth - 1, equality), span, loc)?;
                 }
             }
             // A `String` compares as the text it holds: a `&str` over its
@@ -437,7 +463,7 @@ impl<'a> FnLowerer<'_, 'a> {
                 x.projections.push(Projection::Index(position));
                 let mut y = field(&b, None, 0);
                 y.projections.push(Projection::Index(position));
-                self.order_fields(x, y, *element, order, done, depth - 1, span, loc)?;
+                self.order_fields(x, y, *element, order, done, (depth - 1, equality), span, loc)?;
                 self.assign(
                     Place::local(position),
                     Rvalue::Binary(
@@ -455,7 +481,7 @@ impl<'a> FnLowerer<'_, 'a> {
                 TypeDefKind::Record(fields) => {
                     for (index, member) in fields.into_iter().enumerate() {
                         let (x, y) = (field(&a, None, index), field(&b, None, index));
-                        self.order_fields(x, y, member.ty, order, done, depth - 1, span, loc)?;
+                        self.order_fields(x, y, member.ty, order, done, (depth - 1, equality), span, loc)?;
                     }
                 }
                 TypeDefKind::Union(variants) => {
@@ -494,7 +520,7 @@ impl<'a> FnLowerer<'_, 'a> {
                         let variant = Some(variant as u32);
                         for (index, member) in member.fields.into_iter().enumerate() {
                             let (x, y) = (field(&a, variant, index), field(&b, variant, index));
-                            self.order_fields(x, y, member.ty, order, done, depth - 1, span, loc)?;
+                            self.order_fields(x, y, member.ty, order, done, (depth - 1, equality), span, loc)?;
                         }
                         self.terminate(TerminatorKind::Goto(after), loc);
                         self.switch_to(other);

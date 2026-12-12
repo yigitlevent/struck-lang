@@ -1424,7 +1424,7 @@ impl<'a> Interpreter<'a> {
             .collect::<Eval<'a, _>>()?;
         match (name, values.as_slice()) {
             ("cmp", [left, right]) => {
-                let Some(ordering) = compare(left, right)? else {
+                let Some(ordering) = total_compare(left, right)? else {
                     return fault("`cmp` of unordered values");
                 };
                 let name = match ordering {
@@ -2976,6 +2976,30 @@ fn is_comparison(operator: BinaryOperator) -> bool {
             | BinaryOperator::Greater
             | BinaryOperator::GreaterEqual
     )
+}
+
+/// How `cmp` orders two values: as [`compare`] does, but a float by IEEE
+/// 754 `totalOrder` with every NaN taken as one positive NaN (04 §11.02.13).
+pub(super) fn total_compare<'a>(
+    a: &Value<'a>,
+    b: &Value<'a>,
+) -> Eval<'a, Option<std::cmp::Ordering>> {
+    match (a, b) {
+        (Value::Float(x, 32), Value::Float(y, _)) => {
+            let one = |value: f64| match value as f32 {
+                value if value.is_nan() => f32::NAN,
+                value => value,
+            };
+            Ok(Some(one(*x).total_cmp(&one(*y))))
+        }
+        (Value::Float(x, _), Value::Float(y, _)) => {
+            let one = |value: f64| if value.is_nan() { f64::NAN } else { value };
+            Ok(Some(one(*x).total_cmp(&one(*y))))
+        }
+        (Value::Ref(a), b) => total_compare(&peek(a)?, b),
+        (a, Value::Ref(b)) => total_compare(a, &peek(b)?),
+        _ => compare(a, b),
+    }
 }
 
 fn compare<'a>(a: &Value<'a>, b: &Value<'a>) -> Eval<'a, Option<std::cmp::Ordering>> {

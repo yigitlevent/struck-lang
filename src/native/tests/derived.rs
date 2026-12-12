@@ -1,7 +1,7 @@
 //! Derived `clone`, `eq`, `cmp` and `show` (01 §05.04.07), natively and
 //! interpreted.
 
-use super::prints_project;
+use super::{prints_project, returns_project};
 
 const OFFER: &str = "type Offer = { market: u32; material: u16; tonnes: f64; }\
                      type Ledger = { owner: String; first: Offer; }";
@@ -153,5 +153,36 @@ fn accepts_a_derived_clone_inside_a_vec_clone() {
            return 0;\
          }",
         &["Offer { market: 1, material: 2, tonnes: 3.0 }"],
+    );
+}
+
+// `cmp` of a float follows `totalOrder` with every NaN taken as one, in
+// both backends and at every level (04 §11.02.13).
+#[test]
+fn accepts_float_cmp_over_nan_in_a_record_and_a_sort_natively() {
+    returns_project(
+        "type Reading = { value: f64; }",
+        "let main(): i32 {\
+           let zero = 0.0;\
+           let nan = zero / zero;\
+           let mut v: Vec<f64> = Vec.new();\
+           Vec.push(mut v, 3.0);\
+           Vec.push(mut v, nan);\
+           Vec.push(mut v, -1.0);\
+           Vec.push(mut v, -nan);\
+           Vec.push(mut v, zero);\
+           Vec.push(mut v, -zero);\
+           Vec.sortBy(mut v, (x: f64) => x);\
+           let mut r = 0;\
+           if (v[0] == -1.0) { r = r + 1; }\
+           if (v[1].cmp(v[2]) == .Less) { r = r + 10; }\
+           if (v[3] == 3.0) { r = r + 100; }\
+           if (v[4] != v[4] && v[5] != v[5]) { r = r + 1000; }\
+           let a = Reading { value: nan; };\
+           let b = Reading { value: 1.0; };\
+           if (a > b && !(a < b) && a != a) { r = r + 10000; }\
+           return r;\
+         }",
+        "11111",
     );
 }

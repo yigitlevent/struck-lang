@@ -508,6 +508,7 @@ impl FnEmitter<'_, '_> {
                     }
                     // Both are `ptr`.
                     (CastKind::Address, _, _) => value,
+                    (CastKind::Bits, _, _) => self.value(format!("bitcast {from} {value} to {to}")),
                     (CastKind::FloatToFloat, _, _) if source == *target => value,
                     (CastKind::FloatToFloat, IrType::Float(FloatKind::F32), _) => {
                         self.value(format!("fpext float {value} to double"))

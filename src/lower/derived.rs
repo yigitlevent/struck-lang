@@ -456,7 +456,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
         };
         let ir = self.ir_type(&ty, span)?;
         let Some(symbol) = symbol else {
-            return self.order_fields(x, y, ir, order, done, DEPTH, span, loc);
+            return self.order_fields(x, y, ir, order, done, (DEPTH, equality), span, loc);
         };
         let refer = |this: &mut Self, place| {
             this.temp(

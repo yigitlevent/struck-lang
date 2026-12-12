@@ -801,6 +801,9 @@ pub enum CastKind {
     /// Toward zero, saturating at the bounds, NaN as 0 (06 §15.09).
     FloatToInt,
     FloatToFloat,
+    /// A float's bits as the integer of its width, unchanged: how `cmp`
+    /// orders floats (04 §11.02.13).
+    Bits,
     /// `&[T; N]` to `&[T]`.
     ArrayToSlice,
     /// The same address as another pointer to a sized type, or a buffer:
@@ -842,11 +845,12 @@ pub(crate) const CMP_OPS: [(CmpOp, &str); 6] = [
     (CmpOp::Ge, "ge"),
 ];
 
-pub(crate) const CASTS: [(CastKind, &str); 6] = [
+pub(crate) const CASTS: [(CastKind, &str); 7] = [
     (CastKind::IntToInt, "int_to_int"),
     (CastKind::IntToFloat, "int_to_float"),
     (CastKind::FloatToInt, "float_to_int"),
     (CastKind::FloatToFloat, "float_to_float"),
+    (CastKind::Bits, "bits"),
     (CastKind::ArrayToSlice, "array_to_slice"),
     (CastKind::Address, "address"),
 ];
