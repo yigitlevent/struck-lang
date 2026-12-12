@@ -2088,6 +2088,7 @@ impl<'a> Interpreter<'a> {
             ExpressionKind::Range { start, end } => self.range_sequence(start, end),
             ExpressionKind::Record { fields, .. } => self.record(key, fields),
             ExpressionKind::Tuple(elements) => self.tuple(elements),
+            ExpressionKind::ArrayLiteral(elements) => self.array_literal(elements),
             ExpressionKind::Lambda {
                 parameters, body, ..
             } => self.lambda(key, parameters, body),
@@ -2215,6 +2216,21 @@ impl<'a> Interpreter<'a> {
                 .map(|(index, value)| (index.to_string(), value))
                 .collect(),
         ))
+    }
+
+    /// `[a, b, c]` (02 §07.03.01): the elements, evaluated left to right.
+    fn array_literal(&mut self, elements: &'a [Expression]) -> Eval<'a, Value<'a>> {
+        let mut items = Vec::new();
+        for element in elements {
+            match self.expression(element) {
+                Ok(value) => items.push(value),
+                Err(flow) => return self.abandon(items, flow),
+            }
+        }
+        Ok(Value::Seq {
+            items,
+            buffer: Buffer::default(),
+        })
     }
 
     /// A lambda's closure: each capture shared, copied or moved in as the

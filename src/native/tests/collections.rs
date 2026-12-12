@@ -426,3 +426,44 @@ fn accepts_slice_mut_writes_natively() {
         "174",
     );
 }
+
+// An array literal builds its elements left to right (02 §07.03.01),
+// nested and of owned elements too.
+#[test]
+fn accepts_array_literals_natively() {
+    returns(
+        r#"let main(): i32 {
+            let grid = [[1, 2], [3, 4]];
+            let names = [String.from("a"), String.from("bc")];
+            let none: Array<i32, 0> = [];
+            return grid[1][0] + grid[0][1] + i32.fromLossy(String.len(names[1])) + i32.fromLossy(Array.len(none));
+        }"#,
+        "7",
+    );
+}
+
+// An element read before its literal's type is fixed builds: the
+// `Index` impl's `Output` is the element's open type (01 §05.06).
+#[test]
+fn accepts_an_element_read_while_its_type_is_open_natively() {
+    returns(
+        "let main(): i32 { let mut v = Vec.new(); Vec.push(mut v, 2); \
+         let x = v[0]; let a = [3, 4]; let y = a[1]; return x + y; }",
+        "6",
+    );
+}
+
+// `Vec.from(a)` moves each element of the array in, in index order, with
+// one allocation (02 §07.06.03).
+#[test]
+fn accepts_a_vec_from_an_array_literal_natively() {
+    returns(
+        r#"let main(): i32 {
+            let more = Vec.from([1, 5, 9]);
+            let names = Vec.from([String.from("a"), String.from("bc")]);
+            let none: Vec<i32> = Vec.from([]);
+            return more[2] + i32.fromLossy(Vec.len(more) + String.len(names[1]) + Vec.len(none));
+        }"#,
+        "14",
+    );
+}

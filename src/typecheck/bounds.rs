@@ -805,12 +805,22 @@ impl<'a> TypeChecker<'a> {
                 matching.push(implementation.clone());
                 continue;
             }
+            // The bounds hold of an open type; the impl's types keep it open.
+            let mut open = bindings.clone();
+            super::generic_impls::bind_open_parameters(
+                &implementation.target,
+                &self.resolve_type(ty),
+                &implementation.parameters,
+                &mut open,
+            );
             for parameter in &implementation.parameters {
                 bindings.entry(*parameter).or_insert(Type::Error);
+                open.entry(*parameter).or_insert(Type::Error);
             }
             if !self.impl_bounds_hold(&implementation.parameters, &bindings, depth) {
                 continue;
             }
+            let bindings = open;
             matching.push(Implementation {
                 trait_key: implementation.trait_key.clone(),
                 arguments: implementation

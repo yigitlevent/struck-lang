@@ -388,7 +388,7 @@ impl UseWalker<'_> {
                 self.expression(then_value, Context::Read);
                 self.expression(else_value, Context::Read);
             }
-            ExpressionKind::Tuple(elements) => {
+            ExpressionKind::Tuple(elements) | ExpressionKind::ArrayLiteral(elements) => {
                 for element in elements {
                     self.expression(element, Context::Read);
                 }

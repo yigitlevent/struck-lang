@@ -318,6 +318,32 @@ impl<'a> FnLowerer<'_, 'a> {
         )))
     }
 
+    /// `[a, b, c]` (02 §07.03.01): one aggregate of `Array<T, N>`, its
+    /// elements in written order.
+    pub(super) fn array_literal(
+        &mut self,
+        expression: &'a Expression,
+        elements: &'a [Expression],
+        loc: Loc,
+    ) -> Lowered<Value> {
+        let ty = self.type_of(expression)?;
+        let IrType::Array(element, _) = ty.clone() else {
+            return Err(self.error(expression.span, "an array literal that isn't an array"));
+        };
+        let mut values = Vec::new();
+        for value in elements {
+            let Some(value) = self.expression(value)? else {
+                return Ok(None);
+            };
+            values.push(value);
+        }
+        Ok(Some(self.temp(
+            ty,
+            Rvalue::Aggregate(AggregateKind::Array(*element), values),
+            loc,
+        )))
+    }
+
     /// Which variant `{ ... }` builds, if its type is a union: the one it
     /// names, or the anonymous one with its field names.
     fn record_variant(

@@ -731,6 +731,8 @@ impl Expression {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExpressionKind {
     Literal(Literal),
+    /// `[a, b, c]`, an `Array<T, 3>` (02 §07.03.01).
+    ArrayLiteral(Vec<Expression>),
     Name(String),
     Unary {
         operator: UnaryOperator,
@@ -1077,7 +1079,7 @@ pub fn walk_expression<'ast, V: Visitor<'ast> + ?Sized>(
             visitor.visit_expression(then_value);
             visitor.visit_expression(else_value);
         }
-        ExpressionKind::Tuple(elements) => {
+        ExpressionKind::Tuple(elements) | ExpressionKind::ArrayLiteral(elements) => {
             for element in elements {
                 visitor.visit_expression(element);
             }

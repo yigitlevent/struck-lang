@@ -813,7 +813,7 @@ impl<'a> ModuleResolver<'a> {
                     }
                 }
             },
-            ExpressionKind::Tuple(elements) => {
+            ExpressionKind::Tuple(elements) | ExpressionKind::ArrayLiteral(elements) => {
                 for element in elements {
                     self.resolve_expression(element);
                 }
@@ -1643,7 +1643,7 @@ fn escaping_lambdas(value: &Expression, escaping: &mut BTreeSet<NodeId>) {
         ExpressionKind::Lambda { .. } => {
             escaping.insert(value.id);
         }
-        ExpressionKind::Tuple(elements) => {
+        ExpressionKind::Tuple(elements) | ExpressionKind::ArrayLiteral(elements) => {
             for element in elements {
                 escaping_lambdas(element, escaping);
             }

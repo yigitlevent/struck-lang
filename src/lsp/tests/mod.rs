@@ -537,6 +537,31 @@ fn accepts_hover_on_a_local_bound_to_a_byte_literal_as_u8() {
 }
 
 #[test]
+fn accepts_hover_on_a_local_bound_to_an_array_literal_as_its_array_type() {
+    // 02 §07.03.01: `[3, 1, 4]` is an `Array<i32, 3>`.
+    let source =
+        "let main(): usize {\n    let cases = [3, 1, 4];\n    return Array.len(cases);\n}\n";
+    let project = TempProject::with_source("lsp-hover-array", source);
+    let uri = main_uri(&project);
+    let mut server = Server::new(Encoding::Utf16);
+    open(&mut server, &uri, source);
+    let offset = source.find("cases);").unwrap();
+    let response = server.request(Request::new(
+        RequestId::from(8),
+        "textDocument/hover".to_owned(),
+        json!({ "textDocument": { "uri": uri }, "position": position_of(source, offset, Encoding::Utf16) }),
+    ));
+    let text = response.result.unwrap_or(Value::Null)["contents"]["value"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        text.contains("let cases: core:Array<i32, 3>"),
+        "an array local {text:?}"
+    );
+}
+
+#[test]
 fn accepts_hover_on_a_type_alias_shows_the_type_it_names() {
     // 01 §05.08: an alias's hover is its declaration.
     let types = "type Parsed = Result<(i64, usize), str>;\n";

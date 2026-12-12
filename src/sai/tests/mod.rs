@@ -5,6 +5,7 @@ use crate::sai::test_helpers::{
 use crate::semantic::SCHEMA_VERSION;
 
 mod aliases;
+mod array_literals;
 mod basics;
 mod borrow;
 mod changes;

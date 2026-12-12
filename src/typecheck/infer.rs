@@ -47,6 +47,9 @@ impl<'a> TypeChecker<'a> {
             ExpressionKind::Tuple(elements) => {
                 self.infer_tuple(module_index, elements, expected.as_ref())
             }
+            ExpressionKind::ArrayLiteral(elements) => {
+                self.infer_array_literal(module_index, expression, elements, expected.as_ref())
+            }
             // `f::<A, B>`: a generic function with explicit type arguments.
             ExpressionKind::Turbofish { value, arguments } => {
                 self.infer_turbofish(module_index, expression, value, arguments)
@@ -300,6 +303,44 @@ impl<'a> TypeChecker<'a> {
             })
             .collect();
         Type::Tuple(types)
+    }
+
+    /// `[a, b, c]` (02 §07.03.01): an `Array<T, 3>`. The elements unify to
+    /// one `T`, the expected type's element type when there is one; an
+    /// element of another type is T0002 on it. `[]` with no expected type
+    /// is T0003.
+    fn infer_array_literal(
+        &mut self,
+        module_index: usize,
+        expression: &Expression,
+        elements: &[Expression],
+        expected: Option<&Type>,
+    ) -> Type {
+        let expected_element = match expected.map(|ty| self.resolve_type(ty)) {
+            Some(Type::Named(key, arguments))
+                if key.name == "Array" && key.module == [crate::project::PRELUDE_MODULE] =>
+            {
+                arguments.first().cloned()
+            }
+            _ => None,
+        };
+        if elements.is_empty() && expected_element.is_none() {
+            let module = &self.project.modules[module_index];
+            self.error(
+                "T0003",
+                "cannot infer the element type of `[]`: write the type, as in `let a: Array<i32, 0> = [];`",
+                module.source.range(expression.span),
+            );
+            return Type::Error;
+        }
+        let element = expected_element.unwrap_or_else(|| self.fresh_variable());
+        for value in elements {
+            let ty = self.infer_expression(module_index, value, Some(element.clone()));
+            let range = self.project.modules[module_index].source.range(value.span);
+            self.unify(element.clone(), ty, range, "array element");
+        }
+        let element = self.resolve_type(&element);
+        prelude_type("Array", vec![element, Type::Length(elements.len() as u64)])
     }
 
     /// `f::<A, B>`: a generic function with explicit type arguments.

@@ -769,6 +769,12 @@ impl<'a> Interpreter<'a> {
                     ("1".to_owned(), half(start + mid, end)),
                 ]))
             }
+            // `Vec.from(a)`: the elements of the array `a`, moved into
+            // one new buffer (02 §07.06.03).
+            ("Vec", "from") => match next()? {
+                Value::Seq { items, .. } => self.new_vec(items, &range),
+                other => fault(format!("`Vec.from` of `{other}`")),
+            },
             ("Array", "filled") => {
                 let value = next()?;
                 let length = match self.index.types.get(&self.key(call.id)) {

@@ -350,7 +350,7 @@ impl Walk<'_> {
                 self.expression(start);
                 self.expression(end);
             }
-            ExpressionKind::Tuple(elements) => {
+            ExpressionKind::Tuple(elements) | ExpressionKind::ArrayLiteral(elements) => {
                 for element in elements {
                     self.expression(element);
                 }

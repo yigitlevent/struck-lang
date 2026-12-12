@@ -798,6 +798,31 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// `[a, b, c]` (06 §15.16 `array_literal`), with a `,` after the last
+    /// element allowed.
+    fn parse_array_literal(&mut self) -> Option<Expression> {
+        let start = self.bump().span.start;
+        let mut elements = Vec::new();
+        while !self.at_eof() && !self.at_symbol(Symbol::RightBracket) {
+            elements.push(self.parse_expression()?);
+            if self.take_symbol(Symbol::Comma).is_none() {
+                break;
+            }
+        }
+        self.expect_symbol(
+            Symbol::RightBracket,
+            "expected `,` or `]` in an array literal",
+        );
+        Some(Expression {
+            id: self.node_id(),
+            kind: ExpressionKind::ArrayLiteral(elements),
+            span: Span {
+                start,
+                end: self.previous().span.end,
+            },
+        })
+    }
+
     pub(crate) fn parse_primary(&mut self) -> Option<Expression> {
         let token = self.current().clone();
         match token.kind {
@@ -930,6 +955,7 @@ impl<'a> Parser<'a> {
             TokenKind::Symbol(Symbol::LeftBrace) => {
                 self.parse_record_expression(token.span.start, None)
             }
+            TokenKind::Symbol(Symbol::LeftBracket) => self.parse_array_literal(),
             TokenKind::Keyword(Keyword::If) => self.parse_if_expression(),
             TokenKind::Keyword(Keyword::Match) => self.parse_match_expression(),
             TokenKind::Symbol(Symbol::Dot) if self.starts_dot_variant() => self.parse_dot_variant(),

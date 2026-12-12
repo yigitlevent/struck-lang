@@ -307,6 +307,7 @@ pub const KNOWN: &[Known] = &[
     op("Slice", "chunks").source().parallel(),
     op("Slice", "chunksMut").source().parallel(),
     op("Vec", "withCapacity").alloc(),
+    op("Vec", "from").alloc(),
     op("Vec", "push").alloc(),
     op("Vec", "tryPush").alloc(),
     op("Vec", "insert").alloc().index_at_most(),

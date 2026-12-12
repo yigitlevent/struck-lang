@@ -1009,6 +1009,7 @@ fn expands_in_place(ty: &SymbolKey, name: &str) -> bool {
         || (is("String") && matches!(name, "fromUtf8" | "fromUtf8Lossy" | "len"))
         || (is("Row") && name == "toOwned")
         || (is("Array") && matches!(name, "filled" | "len"))
+        || (is("Vec") && name == "from")
         || (is("Slice") && matches!(name, "len" | "splitAt" | "splitAtMut"))
         || !matches!(
             crate::project::index_check(&ty.name, name),
@@ -2321,6 +2322,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             ExpressionKind::Index { value, index } => self.index_value(expression, value, index),
             ExpressionKind::Range { .. } => self.range_value(expression),
             ExpressionKind::Tuple(elements) => self.tuple(expression, elements, loc),
+            ExpressionKind::ArrayLiteral(elements) => self.array_literal(expression, elements, loc),
             ExpressionKind::Record { fields, .. } => self.record(expression, fields, loc),
             ExpressionKind::Lambda {
                 parameters, body, ..

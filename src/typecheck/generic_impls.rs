@@ -161,6 +161,51 @@ pub(crate) fn match_pattern(
     }
 }
 
+/// Binds each parameter of `pattern` that no match bound and that stands
+/// where `ty` has an inference variable to that variable, after
+/// [`match_pattern`] matched the two: an impl's types then follow the
+/// variable rather than read as an error.
+pub(crate) fn bind_open_parameters(
+    pattern: &Type,
+    ty: &Type,
+    parameters: &[NodeKey],
+    bindings: &mut HashMap<NodeKey, Type>,
+) {
+    match (pattern, ty) {
+        (Type::Parameter { node, .. }, Type::Variable(_)) if parameters.contains(node) => {
+            bindings.entry(*node).or_insert_with(|| ty.clone());
+        }
+        (Type::Named(_, patterns), Type::Named(_, types))
+        | (Type::Tuple(patterns), Type::Tuple(types))
+        | (
+            Type::DynamicTrait {
+                arguments: patterns,
+                ..
+            },
+            Type::DynamicTrait {
+                arguments: types, ..
+            },
+        ) => {
+            for (pattern, ty) in patterns.iter().zip(types) {
+                bind_open_parameters(pattern, ty, parameters, bindings);
+            }
+        }
+        (
+            Type::Reference {
+                target: pattern, ..
+            },
+            Type::Reference { target: ty, .. },
+        ) => bind_open_parameters(pattern, ty, parameters, bindings),
+        (Type::Function(patterns, pattern_result), Type::Function(types, result)) => {
+            for (pattern, ty) in patterns.iter().zip(types) {
+                bind_open_parameters(pattern, ty, parameters, bindings);
+            }
+            bind_open_parameters(pattern_result, result, parameters, bindings);
+        }
+        _ => {}
+    }
+}
+
 fn match_all(
     patterns: &[Type],
     types: &[Type],

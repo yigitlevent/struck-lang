@@ -438,6 +438,7 @@ const PLACEHOLDER_SAMPLES: &[(&str, &str, &str)] = &[
     ("Array", "len", "let a: Array<i64, 3> = Array.filled(2); let m = Array.len(a);"),
     ("Slice", "len", "let m = Slice.len(v);"),
     ("Asset", "bytes", "let a = Asset.bytes(\"logo\"); let m = Slice.len(a);"),
+    ("Vec", "from", "let m = Vec.from([1i64, 2]);"),
     ("Slice", "splitAt", "let (lo, hi) = Slice.splitAt(v, 1);"),
     ("Slice", "splitAtMut", "let (lo, hi) = Slice.splitAtMut(mut v, 1);"),
     ("Slice", "zipMut", "for (let (x, y) in Slice.zipMut(mut v, w)) { x = x + y; }"),

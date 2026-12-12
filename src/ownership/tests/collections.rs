@@ -128,3 +128,31 @@ fn accepts_text_sub_slices_of_a_string_and_a_str() {
     let diagnostics = check_source("", source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
+
+// An array literal moves each element into the array (02 §07.03.01).
+#[test]
+fn rejects_a_string_used_after_it_moved_into_an_array_literal() {
+    let diagnostics = check_source(
+        "",
+        "let main(): usize {\
+           let s = String.from(\"a\");\
+           let a = [s];\
+           let t = s;\
+           return Array.len(a);\
+         }",
+    );
+    assert_eq!(count_code(&diagnostics, "O0001"), 1, "{diagnostics:?}");
+}
+
+#[test]
+fn accepts_integers_read_after_they_were_copied_into_an_array_literal() {
+    let diagnostics = check_source(
+        "",
+        "let main(): i32 {\
+           let n = 4;\
+           let a = [n, n];\
+           return n + a[0];\
+         }",
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}

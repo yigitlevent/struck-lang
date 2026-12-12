@@ -19,7 +19,6 @@
 | --- | --- |
 | [FP §5](#fp-5-variant-typed-errors) variants given to a generic parameter | 194 |
 | [FP §6](#fp-6-collections-in-pipelines) consuming forms, [FP §12](#fp-12-functional-but-in-place-guaranteed) in-place updates | 60 |
-| [FP §7](#fp-7-smaller-gaps) list literals | 59 |
 | [FP §13](#fp-13-column-queries-on-tables) column queries | 61 |
 | [Testing §3](#testing-3-tests-with-parameters), [Testing §4](#testing-4-what-struck-test-does-by-itself) | 44 |
 | [Testing §5](#testing-5-trait-laws-for-free) | 45 |
@@ -47,7 +46,7 @@ Struck promises F#-inspired functional programming ([01](../design/01-foundation
 
 The aim is that the functional version of a program is also its shortest version, with nothing hidden: no implicit conversions, no whitespace-sensitive syntax and no loss of exhaustiveness.
 
-`examples/calculator/` is an integer calculator written in a functional style: the lexer and parser are recursions that pass the position by value and return `(value, next)`, and `main` is the pipeline `text |> lex |> Result.andThen($, evaluate)`. It checks with no diagnostics. Every gap in FP §5 to §7 was hit while writing it, and every "today" claim there was checked against the parser and checker.
+`examples/calculator/` is an integer calculator written in a functional style: the lexer and parser are recursions that pass the position by value and return `(value, next)`, and `main` is the pipeline `text |> lex |> Result.andThen($, evaluate)`. It checks with no diagnostics. Every gap in FP §5 and §6 was hit while writing it, and every "today" claim there was checked against the parser and checker.
 
 In this part, a bare `§N` means FP §N.
 
@@ -70,15 +69,9 @@ let pushed(v: Vec<Token>, x: Token): Vec<Token> {
 
 **Left to do.** `Vec.with(v, x)`, which takes the collection by value and returns it, and the same form for the other collections. Prelude only, no language change, and a move costs three words.
 
-### FP §7. Smaller gaps
-
-| Gap | Today | Idea |
-| --- | --- | --- |
-| List literals | No `[a, b, c]`: test cases can't be written as data, so `main` adds up ten calls | `Array` literal, plus `Vec.from([…])` |
-
 ### Beyond syntax
 
-§5 to §7 came from writing the calculator. §12 and §13 came from a design discussion afterwards and have not been tried on a program. They address a cause the earlier sections leave alone: data is expensive to write. Their "today" claims are taken from 03, 06 and the prelude, not from running the checker.
+§5 and §6 came from writing the calculator. §12 and §13 came from a design discussion afterwards and have not been tried on a program. They address a cause the earlier sections leave alone: data is expensive to write. Their "today" claims are taken from 03, 06 and the prelude, not from running the checker.
 
 ### FP §12. Functional but in place, guaranteed
 

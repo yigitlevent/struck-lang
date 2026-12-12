@@ -416,6 +416,7 @@ fn accepts_the_same_allocating_operations_as_before() {
         "Vec.enumerate",
         "Vec.collect",
         "Vec.withCapacity",
+        "Vec.from",
         "Vec.push",
         "Vec.tryPush",
         "Vec.insert",
