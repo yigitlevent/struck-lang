@@ -58,6 +58,7 @@
       - [§06.01.05 Worked examples](design/02-memory/06.01-ownership-and-borrowing/06.01.05-worked-examples.md)
       - [§06.01.06 Parameter modes](design/02-memory/06.01-ownership-and-borrowing/06.01.06-parameter-modes.md)
       - [§06.01.07 Views](design/02-memory/06.01-ownership-and-borrowing/06.01.07-views.md)
+      - [§06.01.08 What a method call lends](design/02-memory/06.01-ownership-and-borrowing/06.01.08-what-a-method-call-lends.md)
     - [§06.02 Mutability](design/02-memory/06.02-mutability.md)
     - [§06.03 Allocation](design/02-memory/06.03-allocation.md)
     - [§06.04 Shared ownership](design/02-memory/06.04-shared-ownership/index.md)

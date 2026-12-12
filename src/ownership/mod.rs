@@ -17,11 +17,14 @@ mod borrow_ops;
 mod cfg;
 mod flow;
 mod indexes;
+mod method_fields;
 pub(crate) use flow::Dropped;
 mod lookups;
 mod parallel;
 pub use indexes::{DisjointnessFact, Pattern, Proof};
 pub(crate) use lookups::Lookups;
+pub(crate) use method_fields::field_names;
+pub use method_fields::FieldUse;
 pub use parallel::ParallelLoop;
 mod build;
 pub(crate) use build::without_turbofish;
@@ -132,6 +135,8 @@ pub(crate) struct SafetyAnalysis {
     /// Each pair of index projections of one collection the checker
     /// compared, and what it proved (07 §16.03).
     pub index_disjointness: Vec<DisjointnessFact>,
+    /// The fields of `this` each method of the package uses (02 §06.01.08).
+    pub method_fields: BTreeMap<SymbolKey, FieldUse>,
 }
 
 /// Project-wide lookups shared by lowering and the dataflow pass: the
@@ -153,6 +158,9 @@ pub(crate) struct Context<'a> {
     /// Which type parameters each generic function's result and parameters
     /// mention, for the generic-result rule (02 §06.01 rule 3).
     generic_signatures: BTreeMap<(Vec<String>, String), GenericSignature>,
+    /// The fields of `this` each method of the package uses, by the
+    /// method's member key (02 §06.01.08).
+    method_fields: BTreeMap<SymbolKey, method_fields::FieldUse>,
 }
 
 impl<'a> std::ops::Deref for Context<'a> {
@@ -184,6 +192,7 @@ impl<'a> Context<'a> {
             receiver_modes: declared_receiver_modes(project),
             function_sources,
             method_sources,
+            method_fields: BTreeMap::new(),
         }
     }
 }
@@ -349,6 +358,7 @@ fn inferred_sources(context: &Context) -> BTreeMap<SymbolKey, Vec<usize>> {
 pub(crate) fn analyze_safety(lookups: &Lookups) -> SafetyAnalysis {
     let mut context = Context::new(lookups);
     infer_result_sources(&mut context);
+    context.method_fields = method_fields::method_fields(&context);
     let project = lookups.project;
     let mut diagnostics = Vec::new();
     let mut facts = Vec::new();
@@ -463,6 +473,7 @@ pub(crate) fn analyze_safety(lookups: &Lookups) -> SafetyAnalysis {
         parallel_loops,
         result_sources: inferred_sources(&context),
         index_disjointness,
+        method_fields: std::mem::take(&mut context.method_fields),
     }
 }
 

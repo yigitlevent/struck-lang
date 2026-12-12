@@ -68,6 +68,10 @@ pub struct SymbolAt {
     /// the part that blocks a missing one.
     #[serde(skip)]
     pub derived_traits: Vec<crate::semantic::DerivedTraitInfo>,
+    /// The fields of `this` a method's call lends (02 §06.01.08): the
+    /// hover lists them.
+    #[serde(skip)]
+    pub receiver_fields: Option<crate::semantic::ReceiverFields>,
     /// How a local holds its value (02 §06.01.04, 02 §06.01.06; 1.20.0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding: Option<LocalBinding>,
@@ -472,6 +476,7 @@ impl<'a> Finder<'a> {
                 effects_computed: false,
                 derived_signature: None,
                 derived_traits: Vec::new(),
+                receiver_fields: None,
                 binding: None,
                 mode: None,
             }),
@@ -533,6 +538,7 @@ impl<'a> Finder<'a> {
                 effects_computed: false,
                 derived_signature: None,
                 derived_traits: Vec::new(),
+                receiver_fields: None,
                 binding: None,
                 mode: None,
             },
@@ -592,6 +598,7 @@ impl<'a> Finder<'a> {
             effects_computed: false,
             derived_signature: None,
             derived_traits: Vec::new(),
+            receiver_fields: None,
             binding: None,
             mode: None,
         })
@@ -639,6 +646,7 @@ impl<'a> Finder<'a> {
             effects_computed: false,
             derived_signature: None,
             derived_traits: Vec::new(),
+            receiver_fields: None,
             binding: None,
             mode: None,
         }
@@ -781,6 +789,7 @@ impl<'a> Finder<'a> {
             effects_computed: false,
             derived_signature: Some(signature),
             derived_traits: Vec::new(),
+            receiver_fields: None,
             binding: None,
             mode: None,
         })
@@ -848,6 +857,7 @@ impl<'a> Finder<'a> {
             effects_computed: false,
             derived_signature: None,
             derived_traits: Vec::new(),
+            receiver_fields: None,
             binding: None,
             mode: None,
         })
@@ -910,6 +920,7 @@ impl<'a> Finder<'a> {
                 effects_computed: false,
                 derived_signature: None,
                 derived_traits: Vec::new(),
+                receiver_fields: None,
                 binding: None,
                 mode: None,
             });
@@ -935,6 +946,7 @@ impl<'a> Finder<'a> {
                         effects_computed: false,
                         derived_signature: None,
                         derived_traits: Vec::new(),
+                        receiver_fields: None,
                         binding: None,
                         mode: None,
                     })
@@ -960,6 +972,7 @@ impl<'a> Finder<'a> {
                         effects_computed: false,
                         derived_signature: None,
                         derived_traits: Vec::new(),
+                        receiver_fields: None,
                         binding: None,
                         mode: None,
                     })
@@ -1006,6 +1019,7 @@ impl<'a> Finder<'a> {
                 effects_computed: false,
                 derived_signature: None,
                 derived_traits: Vec::new(),
+                receiver_fields: None,
                 binding: None,
                 mode: None,
             })
@@ -1030,11 +1044,13 @@ impl<'a> Finder<'a> {
             kind,
         };
         let model = &self.checked.model;
-        let (effects, effects_computed) = (!self.brief)
+        let info = (!self.brief)
             .then(|| model.symbols.iter().find(|info| info.symbol == symbol))
-            .flatten()
+            .flatten();
+        let (effects, effects_computed) = info
             .map(|info| (info.effects.names.clone(), info.effects_computed))
             .unwrap_or_default();
+        let receiver_fields = info.and_then(|info| info.ownership.receiver_fields.clone());
         let derived_traits = (!self.brief && kind == SemanticSymbolKind::Type)
             .then(|| model.types.iter())
             .into_iter()
@@ -1068,6 +1084,7 @@ impl<'a> Finder<'a> {
             effects_computed,
             derived_signature: (!self.brief).then(|| self.derived_signature(key)).flatten(),
             derived_traits,
+            receiver_fields,
             binding: None,
             mode: None,
         }

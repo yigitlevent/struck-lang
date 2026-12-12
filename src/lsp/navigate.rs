@@ -54,6 +54,34 @@ fn derived_text(traits: &[crate::semantic::DerivedTraitInfo]) -> Option<String> 
     (!parts.is_empty()).then(|| parts.join("; "))
 }
 
+/// What a method's call lends of `this` (02 §06.01.08): `lends: writes
+/// `burned`; reads `ships``, or why it lends the whole receiver.
+fn receiver_fields_text(fields: Option<&crate::semantic::ReceiverFields>) -> Option<String> {
+    let fields = fields?;
+    if let Some(whole) = &fields.whole {
+        return Some(format!("lends all of `this`: {whole}"));
+    }
+    let quoted = |names: &[String]| {
+        names
+            .iter()
+            .map(|name| format!("`{name}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut parts = Vec::new();
+    if !fields.writes.is_empty() {
+        parts.push(format!("writes {}", quoted(&fields.writes)));
+    }
+    if !fields.reads.is_empty() {
+        parts.push(format!("reads {}", quoted(&fields.reads)));
+    }
+    Some(if parts.is_empty() {
+        "lends nothing of `this`".to_owned()
+    } else {
+        format!("lends of `this`: {}", parts.join("; "))
+    })
+}
+
 /// What hovering `target` shows: its declaration as code, then the
 /// comment above the declaration.
 pub fn hover(target: &SymbolAt, texts: &mut Texts, encoding: Encoding) -> Hover {
@@ -120,6 +148,10 @@ pub fn hover(target: &SymbolAt, texts: &mut Texts, encoding: Encoding) -> Hover 
     let mut value = format!("```struck\n{code}\n```");
     if target.binding == Some(LocalBinding::View) {
         value.push_str("\n\na view of its place: using it moves nothing");
+    }
+    if let Some(fields) = receiver_fields_text(target.receiver_fields.as_ref()) {
+        value.push_str("\n\n");
+        value.push_str(&fields);
     }
     if let Some(derived) = derived_text(&target.derived_traits) {
         value.push_str("\n\n");

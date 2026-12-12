@@ -17,12 +17,6 @@
 | <a id="row-183"></a>183 | Derived hashing, and tuples and records as map keys | [4](02-standard-library.md#row-4) | The hashing trait of row 4 joins the rule of derived impls (01 §05.04.07): a record, a union or a tuple hashes when every part does, fields in declared order. A tuple or a record is then a key of `UnorderedMap` and `OrderedMap`. The row states what a float field does to a key (row 4 settles whether floats hash). | 2–3 days | Medium | Medium | A map keyed by two values needs no key joined into a string. |
 | <a id="row-79"></a>79 | Invariants on nominal types | [78](#row-78) | `@invariant(check, message)` on a nominal type: the compiler gives `tryNew` returning `Result<T, InvariantError>`, the type loses `from`, checks are effect-free and run in written order, a constant argument is checked during compilation, and `symbol.inspect` lists the invariants. FFI: a parameter only. The design, decided, moves into 01 §05.07. | 1 week | Medium | High | A rule like "a length is never negative" holds by construction instead of in scattered checks. |
 
-## Ownership and borrowing
-
-| # | Item | Preq. | Work | Estimate | Complexity | Impact | Why it matters |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| <a id="row-203"></a>203 | A method call borrows only the fields the method uses | — | A call such as `this.advance()` borrows the whole record, so it is refused inside a loop over `this.ships`, even when `advance` never touches `ships`. Make the ownership pass note which fields each method's body reads and writes, and borrow only those at the call. Inside one function, two distinct fields are borrowed apart (02 §06.01); this carries that rule across a call. The row decides two things first: whether the ownership pass can keep a field list per method, through the calls that method makes, and whether the list is part of the method's signature, since a change to a body could then break a caller. | 2–3 weeks | Very high | High | A method can be called while another field of the same record is in use. A surveyed Rust project works around this with 15 macros at about 100 call sites, 19 `mem::take`, 337 `.clone()` and index loops written only so the body can use the whole record. |
-
 ## Tables and layout
 
 | # | Item | Preq. | Work | Estimate | Complexity | Impact | Why it matters |

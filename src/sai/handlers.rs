@@ -161,6 +161,12 @@ pub(crate) fn symbol_inspect(
         "constraints": info.constraints,
         "declaration": info.declaration
     });
+    // From 1.45.0 a method lists the fields of `this` it uses.
+    if !session.at_least("1.45.0") {
+        if let Some(ownership) = result["ownership"].as_object_mut() {
+            ownership.remove("receiver_fields");
+        }
+    }
     // From 1.44.0 a parameter says when it runs on another thread.
     if !session.at_least("1.44.0") {
         for parameter in result["ownership"]["parameters"]

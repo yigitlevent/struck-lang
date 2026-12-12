@@ -12,6 +12,7 @@ mod closure;
 mod collections;
 mod destructor;
 mod generic;
+mod method_fields;
 mod ownership;
 mod parallel;
 mod pattern;

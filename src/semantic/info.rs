@@ -71,6 +71,14 @@ pub(super) fn symbol_info(
         ownership: OwnershipInfo {
             parameters,
             result_mode,
+            receiver_fields: analysis.method_fields.get(&symbol.key).map(|uses| {
+                let (reads, writes) = crate::ownership::field_names(uses);
+                ReceiverFields {
+                    reads: reads.into_iter().collect(),
+                    writes: writes.into_iter().collect(),
+                    whole: uses.whole.clone(),
+                }
+            }),
         },
         // Known only where the effect analysis computed the set, so an
         // unknown set is never reported as "pure".

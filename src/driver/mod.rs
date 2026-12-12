@@ -79,6 +79,9 @@ pub struct Analysis {
     pub result_sources: std::collections::BTreeMap<crate::resolver::SymbolKey, Vec<usize>>,
     /// Each pair of index projections the borrow checker compared (07 §16.03).
     pub index_disjointness: Vec<crate::ownership::DisjointnessFact>,
+    /// The fields of `this` each method of the package uses (02 §06.01.08).
+    pub method_fields:
+        std::collections::BTreeMap<crate::resolver::SymbolKey, crate::ownership::FieldUse>,
     /// Every diagnostic from resolution onward, in [`sort_diagnostics`] order.
     pub diagnostics: Vec<Diagnostic>,
 }
@@ -92,6 +95,7 @@ impl Analysis {
             effects: &self.effects,
             computed_effects: &self.computed_effects,
             result_sources: &self.result_sources,
+            method_fields: &self.method_fields,
             safety_facts: &self.safety_facts,
             diagnostics: &self.diagnostics,
         }
@@ -174,6 +178,7 @@ pub fn analyze_for(
         parallel_loops: safety.parallel_loops,
         result_sources: safety.result_sources,
         index_disjointness: safety.index_disjointness,
+        method_fields: safety.method_fields,
         diagnostics,
     }
 }

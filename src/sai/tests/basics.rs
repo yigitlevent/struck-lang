@@ -159,6 +159,50 @@ fn accepts_inspecting_a_parameter_that_runs_on_another_thread() {
     );
 }
 
+// A method gives the fields of `this` its call lends (02 §06.01.08), from
+// 1.45.0.
+#[test]
+fn accepts_inspecting_the_fields_a_method_call_lends() {
+    let project = temp_project(
+        "type Fleet = { ships: Vec<i32>; burned: i32; }\
+         impl Fleet = { let note(mut this, fuel: i32): unit; let log(mut this): unit; }",
+        "let count(fleet: Fleet): i32 { return fleet.burned; }\
+         impl Fleet = {\
+           let note(mut this, fuel: i32): unit { this.burned = this.burned + fuel; }\
+           let log(mut this): unit { this.burned = count(this); }\
+         }",
+    );
+    let inspect = |sai: &_, method: &str| {
+        call(
+            sai,
+            "symbol.inspect",
+            json!({ "symbol": { "module": "main", "name": method, "kind": "method" } }),
+        )
+    };
+    let current = sai(&project);
+    call(
+        &current,
+        "sai.initialize",
+        json!({ "supported_schema_versions": ["1.45.0"] }),
+    );
+    let note = inspect(&current, "Fleet.note");
+    let fields = &note["ownership"]["receiver_fields"];
+    assert_eq!(fields["writes"], json!(["burned"]), "{note}");
+    assert!(fields.get("whole").is_none(), "{note}");
+    let log = inspect(&current, "Fleet.log");
+    let whole = log["ownership"]["receiver_fields"]["whole"].as_str();
+    assert!(whole.is_some_and(|why| why.contains("as a value")), "{log}");
+
+    let older = sai(&project);
+    call(
+        &older,
+        "sai.initialize",
+        json!({ "supported_schema_versions": ["1.44.0"] }),
+    );
+    let note = inspect(&older, "Fleet.note");
+    assert!(note["ownership"].get("receiver_fields").is_none(), "{note}");
+}
+
 #[test]
 fn accepts_inspecting_the_capture_facts_of_each_lambda_in_a_function() {
     let project = temp_project(

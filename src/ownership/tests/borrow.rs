@@ -210,7 +210,7 @@ fn rejects_treating_implicit_method_receivers_as_shared_borrows() {
     let diagnostics = check_source(
         "type Bin = { value: i32; }\
      impl Bin = { let inspect(this, mut value: i32): unit; }",
-        "impl Bin = { let inspect(this, mut value: i32) { } }\
+        "impl Bin = { let inspect(this, mut value: i32) { value = this.value; } }\
      let main() {\
          let mut value: Bin = Bin { value: 1; };\
          value.inspect(mut value.value);\
@@ -222,6 +222,22 @@ fn rejects_treating_implicit_method_receivers_as_shared_borrows() {
             .any(|diagnostic| diagnostic.code == "O0004"),
         "{diagnostics:?}"
     );
+}
+
+// A method whose body uses no field of `this` lends nothing of the
+// receiver (02 §06.01.08 "At the call").
+#[test]
+fn accepts_a_receiver_whose_method_uses_none_of_its_fields() {
+    let diagnostics = check_source(
+        "type Bin = { value: i32; }\
+     impl Bin = { let inspect(this, mut value: i32): unit; }",
+        "impl Bin = { let inspect(this, mut value: i32) { } }\
+     let main() {\
+         let mut value: Bin = Bin { value: 1; };\
+         value.inspect(mut value.value);\
+     }",
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
 #[test]

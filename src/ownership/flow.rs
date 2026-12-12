@@ -968,6 +968,28 @@ impl<'c, 'a> Analyzer<'c, 'a> {
             None,
             vec![other.range.clone()],
         ));
+        self.annotate(loan);
+    }
+
+    /// Gives the O0004 at a field a method call lends its own message,
+    /// which names the method and the field, and the method's use of the
+    /// field as a related location (02 §06.01.08).
+    fn annotate(&mut self, loan: LoanId) {
+        let data = &self.graph.loans[loan];
+        let Some((message, used)) = &data.note else {
+            return;
+        };
+        if let Some(diagnostic) = self
+            .diagnostics
+            .iter_mut()
+            .rev()
+            .find(|diagnostic| diagnostic.code == "O0004" && diagnostic.primary == data.range)
+        {
+            diagnostic.message.clone_from(message);
+            if !diagnostic.related.contains(used) {
+                diagnostic.related.push(used.clone());
+            }
+        }
     }
 
     /// Issues `loan` unless its place is moved or the borrow conflicts.
@@ -1023,6 +1045,9 @@ impl<'c, 'a> Analyzer<'c, 'a> {
             data.through,
             &data.range,
         ) {
+            if point.report {
+                self.annotate(loan);
+            }
             state.refused.insert(loan);
             return;
         }
