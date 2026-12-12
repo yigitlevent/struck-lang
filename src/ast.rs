@@ -440,9 +440,9 @@ pub enum ReceiverMode {
 }
 
 impl Function {
-    /// Returns the declared receiver mode when the first parameter is a
-    /// `this: Self`, `this: &Self`, `this: &mut Self`, or bare `this` (defaults
-    /// to `&Self`). Returns `None` when there is no `this`-named first parameter.
+    /// Returns the declared receiver mode when the first parameter is
+    /// `this`, `mut this` or `move this`, which the parser types `&Self`,
+    /// `&mut Self` and `Self`. Returns `None` when there is no `this`-named first parameter.
     pub fn declared_receiver(&self) -> Option<ReceiverMode> {
         let first = self.parameters.first()?;
         if first.name != "this" {

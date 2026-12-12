@@ -117,7 +117,7 @@ fn accepts_two_impls_of_a_generic_trait_on_one_type_natively() {
 }
 
 // A read of a `Copy` type is its copy (02 §06.01.06 "Modes"): a caller
-// that holds the trait's `&U` passes the value the impl takes.
+// that holds the trait's read of `U` passes the value the impl takes.
 #[test]
 fn accepts_an_impl_taking_by_value_a_copy_type_the_trait_reads_natively() {
     returns_project(

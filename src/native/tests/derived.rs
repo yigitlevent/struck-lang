@@ -60,7 +60,7 @@ fn accepts_a_derived_union() {
 }
 
 // A tuple compares, clones and shows element by element; a `char` and a
-// `&str` are quoted.
+// `str` are quoted.
 #[test]
 fn accepts_a_derived_tuple() {
     prints_project(

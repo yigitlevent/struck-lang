@@ -160,7 +160,7 @@ fn rejects_merging_moves_across_branches_before_allowing_borrows() {
     );
 }
 
-// A `&mut` passed to a call is reborrowed for the call, not
+// A `ViewMut` passed to a call is reborrowed for the call, not
 // moved, so it is usable afterwards (02 §06.01).
 #[test]
 fn accepts_mutable_references_are_lent_to_calls_and_usable_after() {
@@ -514,7 +514,7 @@ fn rejects_a_reference_copied_to_another_local_keeps_the_borrow_live() {
     assert_eq!(count_code(&diagnostics, "O0004"), 1, "{diagnostics:?}");
 }
 
-// A `&mut` method receiver is a two-phase borrow (02 §06.01,
+// A `mut this` receiver is a two-phase borrow (02 §06.01,
 // rule 8): the arguments may read the receiver.
 const COUNTER_TYPES: &str = "type Counter = { value: i32; }\
      impl Counter = { let add(mut this, amount: i32): unit; let get(this): i32;\
@@ -548,7 +548,7 @@ fn rejects_mutating_the_receiver_in_a_mutable_method_call_argument() {
     assert_eq!(count_code(&diagnostics, "O0004"), 1, "{diagnostics:?}");
 }
 
-// Reborrowing (02 §06.01). A `&mut` passed to a call is lent
+// Reborrowing (02 §06.01). A `mut` parameter or `ViewMut` passed to a call is lent
 // for the call and usable again afterwards; a binding still moves it.
 #[test]
 fn accepts_reusing_a_mutable_reference_after_passing_it_to_calls() {
@@ -592,7 +592,7 @@ fn accepts_method_calls_on_a_mutable_reference() {
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
-// Two-phase borrows for every `&mut` argument (02 §06.01, rule 8).
+// Two-phase borrows for every `mut` argument (02 §06.01, rule 8).
 const SLOT_TYPES: &str = "type Bin = { value: i32; }";
 
 const SLOT_SOURCE: &str = "let size(b: Bin): i32 { return b.value; }\
@@ -993,7 +993,7 @@ fn rejects_writing_a_source_a_container_still_borrows() {
         "let pick(p: P): Option<View<P>> { return Option.Some { value: p }; } \
          let main(): i32 { let mut p = P { x: 1; }; let o = pick(p); p.x = 2; \
          return match (o) { Some { value: r } => { r.x } None => { 0 } }; }",
-        // A `Vec<&P>` the reference was pushed into.
+        // A `Vec<View<P>>` the view was pushed into.
         "let main(): i32 { let mut p = P { x: 1; }; let mut v: Vec<View<P>> = Vec.new(); \
          Vec.push(mut v, p); p.x = 2; let n = Vec.len(v); return 0; }",
         // A box holding `&p`.
@@ -1086,7 +1086,7 @@ fn rejects_a_borrowed_argument_under_a_live_mutable_borrow_once() {
 
 // A value that lends nothing (`None`) may be stored through
 // a reference; what comes out of a parameter may be returned; an
-// element of a local `Vec<&P>` may be re-pointed.
+// element of a local `Vec<View<P>>` may be re-pointed.
 #[test]
 fn accepts_container_writes_and_returns_that_keep_no_foreign_borrow() {
     for source in [
@@ -1104,7 +1104,7 @@ fn accepts_container_writes_and_returns_that_keep_no_foreign_borrow() {
     }
 }
 
-// An element re-pointed in a local `Vec<&P>` freezes its new
+// An element re-pointed in a local `Vec<View<P>>` freezes its new
 // source; one reached through a reference can't take a borrow.
 #[test]
 fn rejects_element_writes_that_break_a_containers_borrow() {

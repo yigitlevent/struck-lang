@@ -57,7 +57,7 @@ impl TempProject {
     }
 }
 
-// A field reached through `&mut` is writable.
+// A field reached through a `mut` parameter is writable.
 const BOX_TYPE: &str = "type Bin = { v: i32; }";
 
 // Generics.

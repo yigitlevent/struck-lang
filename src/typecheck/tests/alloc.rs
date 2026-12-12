@@ -32,7 +32,7 @@ fn rejects_writing_through_a_shared_reference_in_a_box() {
 }
 
 // An `Rc` reads through like a box, but its value is shared: a write
-// through it is the error a write through `&T` gets (02 §06.04).
+// through it is the error a write through a read parameter gets (02 §06.04).
 #[test]
 fn rejects_a_write_through_rc() {
     let types = "type Bin = { v: i32; } impl Bin = { let bump(mut this): unit; }";

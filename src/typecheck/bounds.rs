@@ -991,7 +991,7 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// Unifies what the impls of the bounds of each pending instantiation
-    /// from `since` on fix: `first(&mut counter)` with
+    /// from `since` on fix: `first(mut counter)` with
     /// `S: Sequence<Item = E>` makes `E` the `Item` of `Counter`. Equations
     /// that don't hold are left for `check_instantiations` to report.
     pub(crate) fn apply_bound_equations(&mut self, since: usize) {

@@ -457,7 +457,7 @@ Only a call with no effects may be evaluated: `@effects()` declared, or computed
 - `BitSet<E>` holds one bit per case of `E`, stored in the smallest unsigned integer that fits. It has `insert`, `remove`, `contains` and the set operators through the standard operator traits.
 
 ```struck
-let names: EnumArray<Color, &str> = EnumArray { Red: "red"; Green: "green"; Blue: "blue"; };
+let names: EnumArray<Color, str> = EnumArray { Red: "red"; Green: "green"; Blue: "blue"; };
 let mut seen: BitSet<Color> = BitSet.empty();
 seen.insert(Color.Red);
 ```

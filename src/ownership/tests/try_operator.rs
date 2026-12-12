@@ -18,7 +18,7 @@ fn rejects_a_result_that_may_view_two_arguments_keeps_both_borrowed() {
     }
 }
 
-// 02 §06.01 reborrowing: a `&mut` reference passed to a call whose result
+// 02 §06.01 reborrowing: a `mut` parameter passed to a call whose result
 // borrows from it stays borrowed while the result lives.
 #[test]
 fn rejects_using_a_mutable_reference_while_a_call_result_reborrows_it() {

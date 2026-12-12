@@ -214,7 +214,7 @@ impl<'a> TypeChecker<'a> {
 
     /// `unify`; `coerce` says whether a borrowed view may coerce here. Inside
     /// a type (a parameter, an argument, a reference's target) the parts
-    /// must be equal: `Fn(&Vec<i32>)` is not an `Fn(&Slice<i32>)`.
+    /// must be equal: `Fn(Vec<i32>)` is not an `Fn(Slice<i32>)`.
     fn unify_parts(
         &mut self,
         left: Type,
@@ -426,9 +426,9 @@ impl<'a> TypeChecker<'a> {
                 }
                 dynamic
             }
-            // A borrowed `Vec` or `Array` passes as a `&Slice<T>`, a
-            // `&String` as a `&str` (02 §07.03); never the other way, and
-            // there is no `&mut String` to `&mut str`. `left` is expected.
+            // A borrowed `Vec` or `Array` passes as a `Slice<T>`, a
+            // `String` as a `str` (02 §07.03); never the other way, and
+            // a `mut String` never passes as a `str`. `left` is expected.
             (
                 Type::Reference {
                     mutable: left_mutable,
@@ -553,7 +553,7 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// For a literal with parts where a `&str` is expected: it is a
+    /// For a literal with parts where a `str` is expected: it is a
     /// `String` (06 §15.09), and how to pass it.
     fn interpolated_hint(
         &self,

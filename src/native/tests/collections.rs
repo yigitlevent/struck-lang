@@ -30,8 +30,8 @@ fn accepts_vectors_natively() {
 }
 
 // `v[i]` reads and writes an element after a bounds check,
-// `for` borrows each element in index order, `&v[a..b]` is a view, and a
-// `&Vec` passes as a `&Slice`.
+// `for` borrows each element in index order, `v[a..b]` is a view, and a
+// `Vec` passes as a `Slice`.
 #[test]
 fn accepts_indexes_ranges_and_loops_over_vectors_natively() {
     returns(
@@ -171,7 +171,7 @@ fn accepts_clearing_and_removing_guards_natively() {
 }
 
 // An `Array` is `N` elements in place: filled, indexed with a
-// bounds check, looped over, and passed as a `&Slice`.
+// bounds check, looped over, and passed as a `Slice`.
 #[test]
 fn accepts_arrays_natively() {
     returns(
@@ -292,7 +292,7 @@ fn accepts_vec_map_and_sort_by_within_the_interpreters_budget_natively() {
 }
 
 /// `String`s compare by their
-/// text, like `&str`, also through references and inside a tuple.
+/// text, like `str`, also through views and inside a tuple.
 #[test]
 fn accepts_string_equality_natively() {
     returns(
@@ -366,7 +366,7 @@ fn accepts_an_out_of_memory_abort_in_a_prelude_body_naming_the_call_natively() {
     }
 }
 
-// An owned string compares with a `&str` by its text, in either order
+// An owned string compares with a `str` by its text, in either order
 // (02 §07.06.05).
 #[test]
 fn accepts_string_equal_to_str() {

@@ -54,7 +54,7 @@ fn rejects_changing_a_collection_while_iterating_or_holding_an_element() {
     assert!(fine.is_empty(), "{fine:?}");
 }
 
-// A string literal is a `&str` of static text: it borrows
+// A string literal is a `str` of static text: it borrows
 // nothing local, so it may be returned, passed and bound anywhere (02 §07.03).
 #[test]
 fn accepts_string_literals_as_static_references() {
@@ -112,7 +112,7 @@ fn accepts_changing_a_collection_after_iterating_a_reference_or_view() {
     }
 }
 
-// Text sub-slices (02 §07.03): `&s[a..b]` is a `&str` borrowing `s`.
+// Text sub-slices (02 §07.03): `s[a..b]` is a `str` borrowing `s`.
 #[test]
 fn rejects_pushing_to_a_string_while_a_sub_slice_is_live() {
     let source = "let f(): usize { let mut s = String.from(\"héllo\"); let t: str = s[0..1];\

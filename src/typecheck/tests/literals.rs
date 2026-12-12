@@ -617,7 +617,7 @@ fn accepts_a_suffixed_literal_converted_from_its_own_type() {
 }
 
 // A literal with a part is a `String` (06 §15.09): passed
-// where a `&str` is expected, T0002 says why and how to pass it.
+// where a `str` is expected, T0002 says why and how to pass it.
 #[test]
 fn rejects_an_interpolated_literal_where_a_str_is_expected() {
     let diagnostics = check_source(

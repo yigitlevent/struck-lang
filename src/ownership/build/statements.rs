@@ -191,8 +191,8 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
     }
 
     /// `for (let x in e)` (02 §07.04): `x` holds a borrow of what `e` names
-    /// for the whole loop, shared for a place or `&v` and exclusive for
-    /// `&mut v`; a range `a..b` borrows nothing.
+    /// for the whole loop, shared for a place read and exclusive for one
+    /// written; a range `a..b` borrows nothing.
     pub(super) fn for_each(&mut self, statement: &'a Statement) {
         let Statement::ForEach {
             binding_id,
@@ -559,7 +559,7 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
             if let Some(scope) = self.scopes.last_mut() {
                 scope.locals.push((place, range, ty));
             }
-            // `Some { value: r }` of an `Option<&P>`: `r` holds what the
+            // `Some { value: r }` of an `Option<View<P>>`: `r` holds what the
             // scrutinee lends.
             if sides.borrow && self.local_keeps_loans(owner) {
                 self.hold_callable(owner, scrutinee);

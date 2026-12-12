@@ -90,7 +90,7 @@ impl<'a> TypeChecker<'a> {
             .copied()
     }
 
-    /// Reports a `&mut this` call on a receiver that can't be written.
+    /// Reports a `mut this` call on a receiver that can't be written.
     /// A temporary (a call's result) may be borrowed mutably; a place must
     /// be a `mut` binding or reached through a `&mut` reference.
     pub(crate) fn check_mutable_receiver(
@@ -128,7 +128,7 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// T0073 when a `&mut Self` method's receiver can't be borrowed
+    /// T0073 when a `mut this` method's receiver can't be borrowed
     /// mutably: a shared reference, or a place that can't be written.
     pub(crate) fn report_mutable_receiver(&mut self, facts: &ReceiverFacts, name: &str) {
         // A direct `drop` call is already O0009.
@@ -274,7 +274,7 @@ impl ReceiverFacts {
     }
 }
 
-/// A method receiver's facts for the `&mut Self` check.
+/// A method receiver's facts for the `mut this` check.
 pub(crate) struct ReceiverFacts {
     node: NodeKey,
     range: SourceRange,

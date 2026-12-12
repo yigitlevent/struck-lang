@@ -40,7 +40,7 @@ The work still to do, in order. The design documents in [`docs/design/`](../desi
 | Tooling | [Interop](07-tooling.md#interop) | Declarations written from or for C, Rust and TypeScript. | 3 |
 | Tooling | [Compiler internals](07-tooling.md#compiler-internals) | Check time, the interpreter and what lowering covers: no change to the language. | 4 |
 | Tooling | [Editor and formatting](07-tooling.md#editor-and-formatting) | Editor features served over the semantic model, other editors, and formatter rules. | 2 |
-| Bugs | [Bugs](08-bugs.md) | Defects with no feature to fix them in. | 2 |
+| Bugs | [Bugs](08-bugs.md) | Defects with no feature to fix them in. | 3 |
 | **Total** | | | **155** |
 
 ## Columns and rules

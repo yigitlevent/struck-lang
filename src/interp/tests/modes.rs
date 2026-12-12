@@ -120,7 +120,7 @@ fn accepts_a_let_that_views_an_owned_place() {
     assert_eq!(got, "1", "both reads see \"ab\": {got:?}");
 }
 
-/// A `&mut` place given on with `mut`, or where a `&T` is wanted, is lent
+/// A `mut` parameter given on with `mut`, or to a read parameter, is lent
 /// again and usable after (02 §06.01.06 "Lending at a call").
 #[test]
 fn accepts_a_reference_lent_on_and_used_again() {

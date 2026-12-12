@@ -105,7 +105,7 @@ fn accepts_show_through_a_reference_and_a_box() {
     );
 }
 
-// A project type implements `Show` and goes through the prelude's `&T`.
+// A project type implements `Show` and goes through the prelude's `View<T>` impl.
 #[test]
 fn accepts_show_for_a_project_type() {
     prints_project(
@@ -193,7 +193,7 @@ fn accepts_string_of_and_with() {
 }
 
 // A literal with parts (06 §15.09) builds its text from a
-// `&str`, a `String`, an integer, a float, a `bool` and a field.
+// `str`, a `String`, an integer, a float, a `bool` and a field.
 #[test]
 fn accepts_an_interpolated_string() {
     prints_project(

@@ -115,8 +115,8 @@ impl<'a> TypeChecker<'a> {
                     )])
                 }
             }
-            // `&T` is `Send` and `Sync` when `T` is `Sync`; `&mut T` has
-            // what `T` has.
+            // `View<T>` is `Send` and `Sync` when `T` is `Sync`; `ViewMut<T>`
+            // has what `T` has.
             Type::Reference { mutable, target } => {
                 let needed = if *mutable {
                     capability

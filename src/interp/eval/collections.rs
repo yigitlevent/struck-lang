@@ -456,7 +456,7 @@ impl<'a> Interpreter<'a> {
         }
         let range = self.range(index.span);
         // The index runs first: it may change the container's length
-        // (`v[reset(&mut v)]`).
+        // (`v[reset(mut v)]`).
         if let ExpressionKind::Range {
             start: low,
             end: high,

@@ -61,7 +61,7 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
         let mut parameters = Vec::new();
         for (index, parameter) in function.parameters.iter().enumerate() {
             // A borrowed parameter's target is the parameter itself; one
-            // that only holds references (`Option<&P>`) is a value.
+            // that only holds views (`Option<View<P>>`) is a value.
             let value = parameter
                 .ty
                 .as_ref()

@@ -391,7 +391,7 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
 /// `f(a, x)` and `x |> f` is `f(x)`.
 /// Whether a value of `ty` is a box, `Vec` or `String` in an `Arena`, or
 /// the `Result` that `Box.tryNewIn` gives: it keeps the borrow of its arena.
-/// Whether `ty` is or holds a reference (`&P`, `Option<&P>`, `(&P, i32)`);
+/// Whether `ty` is or holds a view (`View<P>`, `Option<View<P>>`, `(View<P>, i32)`);
 /// a closure's captures are not counted.
 fn type_holds_reference(ty: &Type) -> bool {
     match ty {
@@ -472,7 +472,7 @@ fn branch_values(value: &Expression) -> Option<Vec<&Expression>> {
     }
 }
 
-/// Whether `expression` is a string literal: a `&str` of static text, which
+/// Whether `expression` is a string literal: a `str` of static text, which
 /// borrows nothing a function owns (02 §07.03).
 fn is_static_text(expression: &Expression) -> bool {
     matches!(

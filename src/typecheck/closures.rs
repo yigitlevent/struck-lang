@@ -237,8 +237,8 @@ impl<'a> TypeChecker<'a> {
         self.output.captures = captures;
     }
 
-    /// Whether `name` on a value of type `receiver` is a method that takes
-    /// `&mut Self`.
+    /// Whether `name` on a value of type `receiver` is a `mut this`
+    /// method.
     fn mutates_receiver(&self, receiver: &Type, name: &str) -> bool {
         let Type::Named(key, _) = unwrap_reference_type(self.resolve_type(receiver)) else {
             return false;
@@ -357,7 +357,7 @@ pub(crate) fn is_copy_type(ty: &Type, copy_types: &CopyTypes) -> bool {
     )
 }
 
-/// The locals a lambda body writes, borrows mutably, or calls a `&mut self`
+/// The locals a lambda body writes, borrows mutably, or calls a `mut this`
 /// method on, nested lambdas included except `move` ones.
 struct MutatedLocals<'c, 'a> {
     checker: &'c TypeChecker<'a>,

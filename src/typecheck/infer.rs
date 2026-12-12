@@ -120,8 +120,8 @@ impl<'a> TypeChecker<'a> {
                     Err(ty) => return ty,
                 }
             }
-            // `v[a..b]`: a sub-slice, an unsized place borrowed as
-            // `&v[a..b]` or `&mut v[a..b]` (02 §07.03).
+            // `v[a..b]`: a sub-slice, an unsized place read or written
+            // through a `Slice<T>` or `SliceMut<T>` (02 §07.03).
             ExpressionKind::Index { value, index }
                 if matches!(index.kind, ExpressionKind::Range { .. }) =>
             {
@@ -611,8 +611,8 @@ impl<'a> TypeChecker<'a> {
         Ok(ty)
     }
 
-    /// `v[a..b]`: a sub-slice, an unsized place borrowed as `&v[a..b]` or
-    /// `&mut v[a..b]` (02 §07.03). `Ok` to go on checking the expression,
+    /// `v[a..b]`: a sub-slice, an unsized place read or written through a
+    /// `Slice<T>` or `SliceMut<T>` (02 §07.03). `Ok` to go on checking the expression,
     /// `Err` with its type when this check settled it.
     fn infer_slice(
         &mut self,
@@ -639,7 +639,7 @@ impl<'a> TypeChecker<'a> {
         }
         let target = unwrap_reference_type(self.resolve_type(&value_type));
         let range = module.source.range(expression.span);
-        // `&s[a..b]` of a `String` or `str`: a `&str` of bytes `a`
+        // `s[a..b]` of a `String` or `str`: a `str` of bytes `a`
         // to `b` (02 §07.03).
         let text = target == Type::Str
             || matches!(&target, Type::Named(key, _) if super::is_prelude_type(key, "String"));

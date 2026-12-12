@@ -192,7 +192,7 @@ pub(crate) fn overlap(
         if variable(&right) == Some(node) {
             return true;
         }
-        // A type parameter is sized (02 §07.03): `&T` is never `&str`.
+        // A type parameter is sized (02 §07.03): `View<T>` is never `str`.
         if occurs(node, &right, parameters, bindings)
             || super::names::unsized_name(&right).is_some()
         {

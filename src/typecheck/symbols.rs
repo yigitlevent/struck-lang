@@ -180,9 +180,9 @@ impl<'a> TypeChecker<'a> {
                     self.type_generics(key)
                         .is_some_and(|(_, parameters)| !parameters.is_empty())
                 });
-                // `Self` is the target as written: `&str` for `impl T for
-                // &str`, as `&Slice<i32>` is for `impl T for &Slice<i32>`
-                // (01 §05.04.01).
+                // `Self` is the target as written: `View<str>` for
+                // `impl View<str>`, as `View<Slice<i32>>` is for
+                // `impl View<Slice<i32>>` (01 §05.04.01).
                 let self_type = if generic_impl
                     || generic_target
                     || !implementation.target.arguments.is_empty()
