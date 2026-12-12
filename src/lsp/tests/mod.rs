@@ -516,6 +516,27 @@ fn accepts_hover_on_an_extern_shows_its_stated_effects() {
 }
 
 #[test]
+fn accepts_hover_on_a_local_bound_to_a_byte_literal_as_u8() {
+    // 06 §15.16 "Byte literals": `b'0'` is a `u8`.
+    let source = "let main(): i32 {\n    let zero = b'0';\n    return i32.from(zero);\n}\n";
+    let project = TempProject::with_source("lsp-hover-byte", source);
+    let uri = main_uri(&project);
+    let mut server = Server::new(Encoding::Utf16);
+    open(&mut server, &uri, source);
+    let offset = source.find("zero);").unwrap();
+    let response = server.request(Request::new(
+        RequestId::from(8),
+        "textDocument/hover".to_owned(),
+        json!({ "textDocument": { "uri": uri }, "position": position_of(source, offset, Encoding::Utf16) }),
+    ));
+    let text = response.result.unwrap_or(Value::Null)["contents"]["value"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(text.contains("let zero: u8"), "a u8 local {text:?}");
+}
+
+#[test]
 fn accepts_hover_on_a_section_method_shows_the_signature_its_trait_gives() {
     // 01 §05.04.06: the `.srd` section doesn't write the signature.
     let types = "type Point = { x: i64; }\ntrait Size = { let size(this): i64; }\nimpl Point = { when Size; }\n";

@@ -22,11 +22,11 @@ fn accepts_integer_bases_separators_and_suffixes() {
     assert!(output.diagnostics.is_empty(), "{:?}", codes(&output));
     assert!(matches!(
         &output.tokens[2].kind,
-        TokenKind::IntegerLiteral { suffix: Some(suffix) } if suffix == "u8"
+        TokenKind::IntegerLiteral { suffix: Some(suffix), .. } if suffix == "u8"
     ));
     assert!(matches!(
         &output.tokens[4].kind,
-        TokenKind::IntegerLiteral { suffix: Some(suffix) } if suffix == "usize"
+        TokenKind::IntegerLiteral { suffix: Some(suffix), .. } if suffix == "usize"
     ));
 }
 
@@ -477,5 +477,50 @@ fn rejects_an_open_literal_and_reports_a_real_literal_on_the_next_line() {
             .any(|token| matches!(&token.kind, TokenKind::StringLiteral(text) if text == "x")),
         "{:?}",
         output.tokens
+    );
+}
+
+// 06 §15.16 "Byte literals": `b'x'` is the `u8` code of an ASCII character, an
+// integer literal whose text is the code.
+#[test]
+fn accepts_byte_literals_as_u8_integers() {
+    let output = scan(r"b'0' b'\n' b'\'' b'\\' b 'x'");
+    assert!(output.diagnostics.is_empty(), "{:?}", codes(&output));
+    let integers: Vec<(Option<&str>, u32, u32)> = output
+        .tokens
+        .iter()
+        .filter_map(|token| match &token.kind {
+            TokenKind::IntegerLiteral { suffix, text } => {
+                assert_eq!(suffix.as_deref(), Some("u8"), "{token:?}");
+                Some((text.as_deref(), token.span.start, token.span.end))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        integers,
+        [
+            (Some("48u8"), 0, 4),
+            (Some("10u8"), 5, 10),
+            (Some("39u8"), 11, 16),
+            (Some("92u8"), 17, 22),
+        ],
+        "{:?}",
+        output.tokens
+    );
+    // A `b` before white space stays a name.
+    assert_eq!(output.tokens[4].kind, TokenKind::Identifier);
+    assert!(matches!(&output.tokens[5].kind, TokenKind::CharacterLiteral(c) if c == "x"));
+}
+
+#[test]
+fn rejects_a_byte_literal_above_ascii() {
+    let output = scan("b'é'");
+    assert_eq!(codes(&output), vec!["L0016"], "{:?}", output.diagnostics);
+    let primary = &output.diagnostics[0].primary;
+    assert_eq!(
+        (primary.start_byte, primary.end_byte),
+        (0, 5),
+        "the range is the literal"
     );
 }

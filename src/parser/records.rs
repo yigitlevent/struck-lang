@@ -314,13 +314,14 @@ impl<'a> Parser<'a> {
     pub(crate) fn parse_literal(&mut self) -> Option<Literal> {
         let token = self.bump();
         Some(match token.kind {
-            TokenKind::IntegerLiteral { .. } | TokenKind::FloatLiteral { .. } => {
-                let raw = self.source.slice(token.span)?.to_owned();
-                if matches!(token.kind, TokenKind::IntegerLiteral { .. }) {
-                    Literal::Integer(raw)
-                } else {
-                    Literal::Float(raw)
-                }
+            TokenKind::IntegerLiteral {
+                text: Some(text), ..
+            } => Literal::Integer(text),
+            TokenKind::IntegerLiteral { .. } => {
+                Literal::Integer(self.source.slice(token.span)?.to_owned())
+            }
+            TokenKind::FloatLiteral { .. } => {
+                Literal::Float(self.source.slice(token.span)?.to_owned())
             }
             TokenKind::StringLiteral(value) => Literal::String(value),
             TokenKind::CharacterLiteral(value) => Literal::Character(value),

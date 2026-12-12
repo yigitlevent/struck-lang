@@ -1937,7 +1937,7 @@ impl<'a> Parser<'a> {
         let token = self.current().clone();
         let text = self.source.slice(token.span).unwrap_or_default().to_owned();
         let value = match &token.kind {
-            TokenKind::IntegerLiteral { suffix: None } => text.parse::<u64>().ok(),
+            TokenKind::IntegerLiteral { suffix: None, .. } => text.parse::<u64>().ok(),
             _ => None,
         };
         let Some(value) = value else {

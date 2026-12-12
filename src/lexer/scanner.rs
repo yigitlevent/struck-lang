@@ -57,6 +57,9 @@ impl<'a> Scanner<'a> {
                 continue;
             }
             match ch {
+                'b' if self.source.text().as_bytes().get(self.pos + 1) == Some(&b'\'') => {
+                    self.scan_byte(start)
+                }
                 'a'..='z' | 'A'..='Z' | '_' => self.scan_identifier(start),
                 '0'..='9' => self.scan_number(start),
                 '"' => self.scan_quoted(start, '"'),
@@ -342,7 +345,7 @@ impl<'a> Scanner<'a> {
         let kind = if is_float {
             TokenKind::FloatLiteral { suffix }
         } else {
-            TokenKind::IntegerLiteral { suffix }
+            TokenKind::IntegerLiteral { suffix, text: None }
         };
         self.emit(kind, start);
     }
@@ -469,6 +472,41 @@ impl<'a> Scanner<'a> {
             TokenKind::CharacterLiteral(decoded)
         };
         self.emit(kind, start);
+    }
+
+    /// A byte literal at the `b` of `b'x'` (06 §15.16 "Byte literals"): the `u8`
+    /// code of one ASCII character, read as the integer literal `<code>u8`.
+    fn scan_byte(&mut self, start: usize) {
+        self.pos += 1;
+        let errors = self.diagnostics.len();
+        let tokens = self.tokens.len();
+        self.scan_quoted(start, '\'');
+        if self.tokens.len() == tokens {
+            return;
+        }
+        let Some(TokenKind::CharacterLiteral(value)) = self.tokens.last().map(|token| &token.kind)
+        else {
+            return;
+        };
+        let code = value.chars().next().map_or(0, u32::from);
+        let code = if code > 127 {
+            if self.diagnostics.len() == errors {
+                self.error(
+                    "L0016",
+                    "a byte literal holds one ASCII character: write a `u8` code for any other byte",
+                    start,
+                    self.pos,
+                );
+            }
+            0
+        } else {
+            code
+        };
+        let token = self.tokens.last_mut().expect("the literal was just pushed");
+        token.kind = TokenKind::IntegerLiteral {
+            suffix: Some("u8".to_owned()),
+            text: Some(format!("{code}u8")),
+        };
     }
 
     /// A part of a string literal at the `{` under the cursor (06 "String

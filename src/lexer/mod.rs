@@ -101,6 +101,9 @@ pub enum TokenKind {
     Keyword(Keyword),
     IntegerLiteral {
         suffix: Option<String>,
+        /// The literal's integer text when the source spells it otherwise:
+        /// `48u8` for the byte literal `b'0'` (06 §15.16 "Byte literals").
+        text: Option<String>,
     },
     FloatLiteral {
         suffix: Option<String>,

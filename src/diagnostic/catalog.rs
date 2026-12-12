@@ -92,6 +92,12 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         cause: "A part of a string literal, between `{` and `}`, is a name or a field path (`{name}`, `{row.name}`, `{this.x}`). Any other value is bound to a local first and the part names the local.",
     },
     DiagnosticCode {
+        code: "L0016",
+        summary: "Byte literal above ASCII",
+        rule: "lexical.byte_literal_ascii",
+        cause: "A byte literal `b'x'` is the `u8` code of one ASCII character (0 to 127). A character outside ASCII is more than one byte in UTF-8; write its byte as a `u8` code instead.",
+    },
+    DiagnosticCode {
         code: "P0001",
         summary: "Unexpected token",
         rule: "syntax.unexpected_token",
