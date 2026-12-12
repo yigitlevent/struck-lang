@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.2.0](https://github.com/yigitlevent/struck-lang/compare/vscode-v0.1.0...vscode-v0.2.0) (2026-12-12)
+
+
+### Features
+
+* () is the unit value ([00dfc1e](https://github.com/yigitlevent/struck-lang/commit/00dfc1ef9c37aaffc2738c4daa257aca8011344a))
+* add f16, a 16-bit float for storage ([b4265ff](https://github.com/yigitlevent/struck-lang/commit/b4265ff7d1a148c4bbc46d7d120ee1ff2c556179))
+* allow any expression in a part of a string literal ([a0bac29](https://github.com/yigitlevent/struck-lang/commit/a0bac2934448f5f285c4eca1afd36c25c072ae9d))
+* array literals, type aliases, f16, assets and expressions in string parts ([02dd46a](https://github.com/yigitlevent/struck-lang/commit/02dd46a9513feecbec65a30c9e4dd3061786b3de))
+* build asset files into the program and read them with `Asset.bytes` ([d161723](https://github.com/yigitlevent/struck-lang/commit/d1617232c2fbee4a912171f1e877f6d3f9553037))
+* byte literals ([3df35ea](https://github.com/yigitlevent/struck-lang/commit/3df35ea3d1fe648a9d248b7a260d403fc2224264))
+
 ## [0.1.0](https://github.com/yigitlevent/struck-lang/compare/vscode-v0.0.4...vscode-v0.1.0) (2026-12-12)
 
 

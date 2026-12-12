@@ -1,5 +1,36 @@
 # Changelog
 
+## [0.3.0](https://github.com/yigitlevent/struck-lang/compare/struck-v0.2.0...struck-v0.3.0) (2026-12-12)
+
+
+### Features
+
+* () is the unit value ([00dfc1e](https://github.com/yigitlevent/struck-lang/commit/00dfc1ef9c37aaffc2738c4daa257aca8011344a))
+* a later match arm takes the earlier arms' type ([ee2d95d](https://github.com/yigitlevent/struck-lang/commit/ee2d95dd00e334478ee2a311e8743adc354055f8))
+* a later match arm takes the earlier arms' type ([c0e0ace](https://github.com/yigitlevent/struck-lang/commit/c0e0acebf144ac6a87ab9bc3e6c5c913d4d84b81))
+* add array literals and Vec.from over an array ([f5fb442](https://github.com/yigitlevent/struck-lang/commit/f5fb442c0f23b56aa958192be579a166a73051e0))
+* add AtomicPtr&lt;T&gt; ([d07642b](https://github.com/yigitlevent/struck-lang/commit/d07642ba7383820ddc6e3c4b8ef2c852a0791f2c))
+* add f16, a 16-bit float for storage ([b4265ff](https://github.com/yigitlevent/struck-lang/commit/b4265ff7d1a148c4bbc46d7d120ee1ff2c556179))
+* allow any expression in a part of a string literal ([a0bac29](https://github.com/yigitlevent/struck-lang/commit/a0bac2934448f5f285c4eca1afd36c25c072ae9d))
+* array literals, type aliases, f16, assets and expressions in string parts ([02dd46a](https://github.com/yigitlevent/struck-lang/commit/02dd46a9513feecbec65a30c9e4dd3061786b3de))
+* build asset files into the program and read them with `Asset.bytes` ([d161723](https://github.com/yigitlevent/struck-lang/commit/d1617232c2fbee4a912171f1e877f6d3f9553037))
+* byte literals ([3df35ea](https://github.com/yigitlevent/struck-lang/commit/3df35ea3d1fe648a9d248b7a260d403fc2224264))
+* full semantic model for agents ([a5df3de](https://github.com/yigitlevent/struck-lang/commit/a5df3de302acc444e90a1a363a06d044f2047bcb))
+* read a union of string literals from text ([97c1712](https://github.com/yigitlevent/struck-lang/commit/97c1712d662942318ad566d30aa71d733bae1777))
+* round a float into an integer with floor, ceil, round and trunc ([7dee4ca](https://github.com/yigitlevent/struck-lang/commit/7dee4ca6b9c12966ef2e9199fe235c3886cdd4ea))
+* struck fix writes a stub for a when section's missing method ([73fe190](https://github.com/yigitlevent/struck-lang/commit/73fe1906bee718c1a0b80dac3160919acb84dfa6))
+* type aliases ([e1a6212](https://github.com/yigitlevent/struck-lang/commit/e1a6212105095f1075e27163fad44a5afe7530c1))
+
+
+### Bug fixes
+
+* a return inside an unsafe block ends the function ([5826a5c](https://github.com/yigitlevent/struck-lang/commit/5826a5c693276cd5700aa62d55e6139be53fd656))
+* copy a Copy value in a let from a mut parameter ([7b3603c](https://github.com/yigitlevent/struck-lang/commit/7b3603cff83dc5dad75591fec87bb6db1d489a87))
+* float cmp gives one total order in both backends ([13fea72](https://github.com/yigitlevent/struck-lang/commit/13fea72aa76f291cf3cf071417c8c63766c1a15e))
+* name a foreign parameter as the program writes it in messages ([2094f77](https://github.com/yigitlevent/struck-lang/commit/2094f774d416a28d77b85e6ea374129da0675ea2))
+* print the shortest float text natively when the nearest digits miss ([ae327d4](https://github.com/yigitlevent/struck-lang/commit/ae327d47166306a86f17e81795927e43cb77ea2d))
+* report one error for a string literal closed on the next line ([a556a0c](https://github.com/yigitlevent/struck-lang/commit/a556a0c11c467e423d34dd7f9786ab1a56a3500c))
+
 ## [0.2.0](https://github.com/yigitlevent/struck-lang/compare/struck-v0.1.0...struck-v0.2.0) (2026-12-12)
 
 
