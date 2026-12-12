@@ -6,7 +6,8 @@
 //! states where control flow meets. A last pass visits each reachable block
 //! once from its fixpoint state and reports diagnostics and safety facts.
 
-use super::cfg::{BodyId, Graph, LoanId, Op};
+use super::cfg::{BlockId, BodyId, Graph, LoanId, Op};
+use super::indexes::{Comparison, DisjointnessFact, IndexProver, Proof};
 use super::*;
 use std::collections::{BTreeSet, VecDeque};
 
@@ -48,8 +49,9 @@ struct Live {
     after: BTreeSet<NodeKey>,
 }
 
-/// The locals live around each op: `[block][op]`.
-fn liveness(graph: &Graph, body: BodyId) -> Vec<Vec<Live>> {
+/// The locals live around each op (`[block][op]`), and at each block's
+/// start.
+fn liveness(graph: &Graph, body: BodyId) -> (Vec<Vec<Live>>, Vec<BTreeSet<NodeKey>>) {
     let blocks = &graph.bodies[body].blocks;
     let mut live_in = vec![BTreeSet::new(); blocks.len()];
     let mut points_of = vec![Vec::new(); blocks.len()];
@@ -76,9 +78,105 @@ fn liveness(graph: &Graph, body: BodyId) -> Vec<Vec<Live>> {
             points_of[index] = points;
         }
         if !changed {
-            return points_of;
+            return (points_of, live_in);
         }
     }
+}
+
+/// A loop of a body: its blocks, and the loans still live where it starts
+/// its next iteration.
+struct Loop {
+    blocks: BTreeSet<BlockId>,
+    carried: BTreeSet<LoanId>,
+}
+
+/// The loops of a body, and the blocks that issue each loan.
+#[derive(Default)]
+struct Loops {
+    loops: Vec<Loop>,
+    issued: BTreeMap<LoanId, BTreeSet<BlockId>>,
+}
+
+/// The loops of `body` from its fixpoint: each edge back to a block on the
+/// depth-first path is a loop's back edge, and the loop is its header with
+/// every block that reaches the edge without passing the header. A loan is
+/// carried when it is in effect at the back edge and a reference that
+/// holds it is live at the header.
+fn loops(
+    graph: &Graph,
+    body: BodyId,
+    ends: &[Option<State>],
+    live_in: &[BTreeSet<NodeKey>],
+) -> Loops {
+    let blocks = &graph.bodies[body].blocks;
+    let mut found = Loops::default();
+    for (index, block) in blocks.iter().enumerate() {
+        for op in &block.ops {
+            if let Op::Borrow(loan) = op {
+                found.issued.entry(*loan).or_default().insert(index);
+            }
+        }
+    }
+    let mut predecessors = vec![Vec::new(); blocks.len()];
+    for (index, block) in blocks.iter().enumerate() {
+        for successor in block.next.successors() {
+            predecessors[*successor].push(index);
+        }
+    }
+    // Depth-first, without recursion: `on_path` marks the current path.
+    let mut visited = vec![false; blocks.len()];
+    let mut on_path = vec![false; blocks.len()];
+    let mut back_edges = Vec::new();
+    let mut stack = vec![(0, 0)];
+    if !blocks.is_empty() {
+        visited[0] = true;
+        on_path[0] = true;
+    }
+    while let Some((block, next)) = stack.last_mut() {
+        let block = *block;
+        let successors = blocks[block].next.successors();
+        if let Some(successor) = successors.get(*next).copied() {
+            *next += 1;
+            if on_path[successor] {
+                back_edges.push((block, successor));
+            } else if !visited[successor] {
+                visited[successor] = true;
+                on_path[successor] = true;
+                stack.push((successor, 0));
+            }
+        } else {
+            on_path[block] = false;
+            stack.pop();
+        }
+    }
+    for (latch, header) in back_edges {
+        let mut members = BTreeSet::from([header]);
+        let mut pending = vec![latch];
+        while let Some(block) = pending.pop() {
+            if members.insert(block) {
+                pending.extend(predecessors[block].iter().copied());
+            }
+        }
+        let carried = ends[latch]
+            .as_ref()
+            .map(|state| {
+                state
+                    .loans
+                    .keys()
+                    .copied()
+                    .filter(|loan| {
+                        let holders = &graph.loans[*loan].holders;
+                        holders.is_empty() || holders.iter().any(|h| live_in[header].contains(h))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        found.loops.push(Loop {
+            blocks: members,
+            carried,
+        });
+    }
+    found
 }
 
 pub(crate) struct Analyzer<'c, 'a> {
@@ -98,6 +196,15 @@ pub(crate) struct Analyzer<'c, 'a> {
     /// `end_borrow` facts at the end of a scope, for loans held by a
     /// reference: kept only for a loan with no last use.
     scope_ends: Vec<(LoanId, SafetyFact)>,
+    /// Compares two index projections of one collection (07 §16.03).
+    prover: Option<IndexProver<'c>>,
+    /// The prover's answer for each pair compared, by live borrow and
+    /// later range.
+    compared: BTreeMap<[u32; 4], Option<Comparison>>,
+    /// Whether each range compared is an index projection.
+    index_places: BTreeMap<[u32; 2], bool>,
+    /// Each pair compared, as the `index_disjointness` fact.
+    pub(crate) index_facts: Vec<DisjointnessFact>,
 }
 
 /// A named local at one of its drops.
@@ -119,17 +226,29 @@ pub(crate) enum Dropped {
 
 /// Where an op runs: the locals live there (before the op) and after it,
 /// the loans a lambda inherited (live throughout its body), and whether to
-/// report.
+/// report. `body` and `block` locate it; `loops` are its body's, known
+/// once the fixpoint is (until then a per-iteration proof holds).
 struct Point<'p> {
     live: &'p BTreeSet<NodeKey>,
     after: &'p BTreeSet<NodeKey>,
     pinned: &'p BTreeSet<LoanId>,
     report: bool,
+    body: BodyId,
+    block: BlockId,
+    loops: Option<&'p Loops>,
 }
 
 impl<'c, 'a> Analyzer<'c, 'a> {
-    pub(crate) fn new(context: &'c Context<'a>, graph: &'c Graph) -> Self {
+    pub(crate) fn new(
+        context: &'c Context<'a>,
+        graph: &'c Graph,
+        prover: Option<IndexProver<'c>>,
+    ) -> Self {
         Self {
+            prover,
+            compared: BTreeMap::new(),
+            index_places: BTreeMap::new(),
+            index_facts: Vec::new(),
             context,
             graph,
             diagnostics: Vec::new(),
@@ -153,11 +272,12 @@ impl<'c, 'a> Analyzer<'c, 'a> {
     fn run(&mut self, body: BodyId, entry: State, pinned: &BTreeSet<LoanId>) {
         let graph = self.graph;
         let blocks = &graph.bodies[body].blocks;
-        let live = liveness(graph, body);
+        let (live, live_in) = liveness(graph, body);
         // A lambda's body ends none of the loans it starts with: they are
         // the enclosing function's, ended there.
         let outer: BTreeSet<LoanId> = entry.loans.keys().copied().collect();
         let mut states: Vec<Option<State>> = vec![None; blocks.len()];
+        let mut ends: Vec<Option<State>> = vec![None; blocks.len()];
         states[0] = Some(entry);
         let mut queue = VecDeque::from([0]);
         while let Some(index) = queue.pop_front() {
@@ -168,9 +288,13 @@ impl<'c, 'a> Analyzer<'c, 'a> {
                     after: &live.after,
                     pinned,
                     report: false,
+                    body,
+                    block: index,
+                    loops: None,
                 };
                 self.step(op, &mut state, &point);
             }
+            ends[index] = Some(state.clone());
             for successor in blocks[index].next.successors() {
                 let changed = match &mut states[*successor] {
                     Some(existing) => existing.join(&state),
@@ -184,6 +308,7 @@ impl<'c, 'a> Analyzer<'c, 'a> {
                 }
             }
         }
+        let loops = loops(graph, body, &ends, &live_in);
         // Report once per reachable block, from its fixpoint state.
         for (index, block) in blocks.iter().enumerate() {
             let Some(mut state) = states[index].clone() else {
@@ -195,6 +320,9 @@ impl<'c, 'a> Analyzer<'c, 'a> {
                     after: &live.after,
                     pinned,
                     report: true,
+                    body,
+                    block: index,
+                    loops: Some(&loops),
                 };
                 self.step(op, &mut state, &point);
                 self.end_at_last_use(op, &state, &point, &outer);
@@ -392,6 +520,149 @@ impl<'c, 'a> Analyzer<'c, 'a> {
         }
     }
 
+    /// Whether the live `loan` and the later borrow or access at `range`,
+    /// reached `through` a reference or not, are index projections the
+    /// prover shows distinct (07 §16.03). A borrow through a view compares
+    /// the borrows the view holds: its element was fixed when it was made.
+    /// A per-iteration proof also needs none of those loans carried to the
+    /// next iteration of a loop around them, and holds only outside a
+    /// lambda. Each pair of borrows compared is one fact.
+    fn index_disjoint(
+        &mut self,
+        loan: LoanId,
+        range: &SourceRange,
+        through: Option<NodeKey>,
+        point: &Point,
+    ) -> bool {
+        if self.prover.is_none() {
+            return false;
+        }
+        let data = &self.graph.loans[loan];
+        let left = self.origins(&data.range, data.through, Some(loan));
+        let right = self.origins(range, through, None);
+        if left.is_empty() || right.is_empty() {
+            return false;
+        }
+        let mut proven = true;
+        for (other, other_loan) in &left {
+            for (later, later_loan) in &right {
+                let Some(comparison) = self.compare(other, later) else {
+                    return false;
+                };
+                let loans = [*other_loan, *later_loan];
+                let fact = self.decide(comparison, later, other, &loans, point);
+                proven &= fact.proof == Proof::Proven;
+                let known = self.index_facts.iter().any(|known| {
+                    (known.range == fact.range && known.other == fact.other)
+                        || (known.range == fact.other && known.other == fact.range)
+                });
+                if point.report && !known {
+                    self.index_facts.push(fact);
+                }
+            }
+        }
+        proven
+    }
+
+    /// The borrows to compare for a borrow or access at `range`: itself
+    /// when it is an index projection, else, reached through a reference,
+    /// the borrows the reference holds, each with its loan.
+    fn origins(
+        &mut self,
+        range: &SourceRange,
+        through: Option<NodeKey>,
+        own: Option<LoanId>,
+    ) -> Vec<(SourceRange, Option<LoanId>)> {
+        let mut found = Vec::new();
+        let mut pending = vec![(range.clone(), through, own)];
+        let mut seen = BTreeSet::new();
+        while let Some((range, through, own)) = pending.pop() {
+            if !seen.insert((range.start_byte, range.end_byte)) || seen.len() > 16 {
+                continue;
+            }
+            if self.is_index_place(&range) {
+                found.push((range, own));
+            } else if let Some(holder) = through {
+                for (id, held) in self.graph.loans.iter().enumerate() {
+                    if held.holders.contains(&holder) {
+                        pending.push((held.range.clone(), held.through, Some(id)));
+                    }
+                }
+            } else {
+                return Vec::new();
+            }
+        }
+        found
+    }
+
+    fn is_index_place(&mut self, range: &SourceRange) -> bool {
+        let Some(prover) = &self.prover else {
+            return false;
+        };
+        *self
+            .index_places
+            .entry([range.start_byte, range.end_byte])
+            .or_insert_with(|| prover.is_index_place(range))
+    }
+
+    fn compare(&mut self, other: &SourceRange, later: &SourceRange) -> Option<Comparison> {
+        let prover = self.prover.as_ref()?;
+        self.compared
+            .entry([
+                other.start_byte,
+                other.end_byte,
+                later.start_byte,
+                later.end_byte,
+            ])
+            .or_insert_with(|| prover.compare(other, later))
+            .clone()
+    }
+
+    /// The fact for one comparison at `point`: a per-iteration proof is
+    /// unknown inside a lambda, or when one of `loans` is carried to the
+    /// next iteration of a loop around it or around `point`.
+    fn decide(
+        &self,
+        comparison: Comparison,
+        later: &SourceRange,
+        other: &SourceRange,
+        loans: &[Option<LoanId>],
+        point: &Point,
+    ) -> DisjointnessFact {
+        let carried = |loops: &Loops| {
+            loans.iter().flatten().any(|loan| {
+                let issued = loops.issued.get(loan);
+                loops.loops.iter().any(|found| {
+                    found.carried.contains(loan)
+                        && (found.blocks.contains(&point.block)
+                            || issued.is_some_and(|at| at.iter().any(|b| found.blocks.contains(b))))
+                })
+            })
+        };
+        let mut fact = DisjointnessFact {
+            range: later.clone(),
+            other: other.clone(),
+            proof: comparison.proof,
+            pattern: comparison.pattern,
+            evidence: comparison.evidence,
+        };
+        if comparison.proof == Proof::Proven && comparison.per_iteration {
+            let refused = if point.body != 0 {
+                Some("a variable the indexes use may have another value at another call of the lambda")
+            } else if point.loops.is_some_and(carried) {
+                Some("a borrow is still live where a loop around it starts its next iteration, which may give the variable another value")
+            } else {
+                None
+            };
+            if let Some(reason) = refused {
+                fact.proof = Proof::Unknown;
+                fact.pattern = None;
+                fact.evidence = reason.to_owned();
+            }
+        }
+        fact
+    }
+
     /// Records what `state` says of the local `place` where it is dropped.
     fn local_drop(&mut self, state: &State, place: &Place) {
         if !place.projections.is_empty() {
@@ -507,18 +778,29 @@ impl<'c, 'a> Analyzer<'c, 'a> {
                 .iter()
                 .any(|loan| self.graph.loans[*loan].holders.contains(&holder))
         });
-        let conflict = state.loans.iter().find_map(|(loan, active)| {
-            let data = &self.graph.loans[*loan];
-            let blocks = self.is_live(*loan, point)
-                && places_overlap(&data.place, place)
-                && !through.is_some_and(|holder| data.holders.contains(&holder))
-                && !self.graph.disjoint_parts(through, data.through)
-                && match conflicts_as {
-                    BorrowAccess::Read | BorrowAccess::SharedBorrow => data.mutable && *active,
-                    BorrowAccess::Write | BorrowAccess::Move | BorrowAccess::MutableBorrow => true,
-                };
-            blocks.then_some(data)
-        });
+        let graph = self.graph;
+        let blocking: Vec<LoanId> = state
+            .loans
+            .iter()
+            .filter(|(loan, active)| {
+                let data = &graph.loans[**loan];
+                self.is_live(**loan, point)
+                    && places_overlap(&data.place, place)
+                    && !through.is_some_and(|holder| data.holders.contains(&holder))
+                    && !graph.disjoint_parts(through, data.through)
+                    && match conflicts_as {
+                        BorrowAccess::Read | BorrowAccess::SharedBorrow => data.mutable && **active,
+                        BorrowAccess::Write | BorrowAccess::Move | BorrowAccess::MutableBorrow => {
+                            true
+                        }
+                    }
+            })
+            .map(|(loan, _)| *loan)
+            .collect();
+        let conflict = blocking
+            .into_iter()
+            .find(|loan| !self.index_disjoint(*loan, range, through, point))
+            .map(|loan| &graph.loans[loan]);
         if !point.report || (conflict.is_some() && refused_through) {
             return conflict.is_some();
         }
@@ -637,20 +919,29 @@ impl<'c, 'a> Analyzer<'c, 'a> {
         loan: LoanId,
         later: &[LoanId],
     ) {
-        let data = &self.graph.loans[loan];
-        let conflict = state.loans.iter().find_map(|(other, _)| {
-            let other_data = &self.graph.loans[*other];
-            (*other != loan
-                && !later.contains(other)
-                && !data
-                    .through
-                    .is_some_and(|holder| other_data.holders.contains(&holder))
-                && !self.graph.disjoint_parts(data.through, other_data.through)
-                && self.is_live(*other, point)
-                && places_overlap(&other_data.place, &data.place))
-            .then_some(other_data)
-        });
-        let Some(other) = conflict else {
+        let graph = self.graph;
+        let data = &graph.loans[loan];
+        let blocking: Vec<LoanId> = state
+            .loans
+            .keys()
+            .copied()
+            .filter(|other| {
+                let other_data = &graph.loans[*other];
+                *other != loan
+                    && !later.contains(other)
+                    && !data
+                        .through
+                        .is_some_and(|holder| other_data.holders.contains(&holder))
+                    && !graph.disjoint_parts(data.through, other_data.through)
+                    && self.is_live(*other, point)
+                    && places_overlap(&other_data.place, &data.place)
+            })
+            .collect();
+        let Some(other) = blocking
+            .into_iter()
+            .find(|other| !self.index_disjoint(*other, &data.range, data.through, point))
+            .map(|other| &graph.loans[other])
+        else {
             return;
         };
         self.diagnostics.push(borrow_diagnostic(

@@ -21,7 +21,6 @@
 
 | # | Item | Preq. | Work | Estimate | Complexity | Impact | Why it matters |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| <a id="row-35"></a>35 | Index disjointness with offsets | — | Prove a loop index and an offset disjoint using per-iteration liveness, then decide whether a proven pair is accepted instead of O0004 (07 §Dynamic index disjointness). | 1 week | High | Medium | `v[i]` and `v[i + 1]` borrowed together is common in numeric code. |
 | <a id="row-203"></a>203 | A method call borrows only the fields the method uses | — | A call such as `this.advance()` borrows the whole record, so it is refused inside a loop over `this.ships`, even when `advance` never touches `ships`. Make the ownership pass note which fields each method's body reads and writes, and borrow only those at the call. Inside one function, two distinct fields are borrowed apart (02 §06.01); this carries that rule across a call. The row decides two things first: whether the ownership pass can keep a field list per method, through the calls that method makes, and whether the list is part of the method's signature, since a change to a body could then break a caller. | 2–3 weeks | Very high | High | A method can be called while another field of the same record is in use. A surveyed Rust project works around this with 15 macros at about 100 call sites, 19 `mem::take`, 337 `.clone()` and index loops written only so the body can use the whole record. |
 
 ## Tables and layout

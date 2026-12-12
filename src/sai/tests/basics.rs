@@ -709,9 +709,10 @@ fn accepts_inspecting_written_and_implied_variant_codes() {
     );
 }
 
-// `symbol.inspect` gives each O0004 between two index
-// projections its disjointness proof (1.7.0); the O0004 stays. A 1.6.0
-// client doesn't get the field.
+// `symbol.inspect` gives each pair of index projections the checker
+// compared its disjointness proof (1.7.0): the proven pair is accepted,
+// the unknown one is O0004 (07 §16.03). A 1.6.0 client doesn't get the
+// field.
 #[test]
 fn accepts_inspecting_the_index_disjointness_proof_of_each_conflict() {
     let project = temp_project(
@@ -742,11 +743,7 @@ fn accepts_inspecting_the_index_disjointness_proof_of_each_conflict() {
         .iter()
         .map(|diagnostic| diagnostic["code"].as_str().unwrap())
         .collect();
-    assert_eq!(
-        codes,
-        ["O0004", "O0004"],
-        "a proof is a fact, not an acceptance"
-    );
+    assert_eq!(codes, ["O0004"], "only the unknown pair is reported");
 
     call(
         &sai,

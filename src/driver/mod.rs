@@ -77,6 +77,8 @@ pub struct Analysis {
     pub parallel_loops: Vec<crate::ownership::ParallelLoop>,
     /// The parameters each returned view views, by index (02 §06.01.01).
     pub result_sources: std::collections::BTreeMap<crate::resolver::SymbolKey, Vec<usize>>,
+    /// Each pair of index projections the borrow checker compared (07 §16.03).
+    pub index_disjointness: Vec<crate::ownership::DisjointnessFact>,
     /// Every diagnostic from resolution onward, in [`sort_diagnostics`] order.
     pub diagnostics: Vec<Diagnostic>,
 }
@@ -171,6 +173,7 @@ pub fn analyze_for(
         called_once: safety.called_once,
         parallel_loops: safety.parallel_loops,
         result_sources: safety.result_sources,
+        index_disjointness: safety.index_disjointness,
         diagnostics,
     }
 }

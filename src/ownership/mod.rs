@@ -16,9 +16,11 @@ use std::collections::{BTreeMap, BTreeSet};
 mod borrow_ops;
 mod cfg;
 mod flow;
+mod indexes;
 pub(crate) use flow::Dropped;
 mod lookups;
 mod parallel;
+pub use indexes::{DisjointnessFact, Pattern, Proof};
 pub(crate) use lookups::Lookups;
 pub use parallel::ParallelLoop;
 mod build;
@@ -127,6 +129,9 @@ pub(crate) struct SafetyAnalysis {
     /// The parameters each function's or method's returned view views, by
     /// index, as inferred (02 §06.01.01 rule 1); only results that view.
     pub result_sources: BTreeMap<SymbolKey, Vec<usize>>,
+    /// Each pair of index projections of one collection the checker
+    /// compared, and what it proved (07 §16.03).
+    pub index_disjointness: Vec<DisjointnessFact>,
 }
 
 /// Project-wide lookups shared by lowering and the dataflow pass: the
@@ -351,6 +356,7 @@ pub(crate) fn analyze_safety(lookups: &Lookups) -> SafetyAnalysis {
     let mut drops = Drops::new();
     let mut called_once = BTreeSet::new();
     let mut parallel_loops = Vec::new();
+    let mut index_disjointness = Vec::new();
     for module in &project.modules {
         if context.types.broken.file(&module.source_path) {
             continue;
@@ -416,8 +422,16 @@ pub(crate) fn analyze_safety(lookups: &Lookups) -> SafetyAnalysis {
             let lowered = build::build_function(&context, module, function, has_receiver);
             diagnostics.extend(lowered.diagnostics);
             called_once.extend(lowered.called_once);
-            let mut analyzer = flow::Analyzer::new(&context, &lowered.graph);
+            let prover = indexes::IndexProver {
+                lookups,
+                module,
+                function,
+            };
+            let mut analyzer = flow::Analyzer::new(&context, &lowered.graph, Some(prover));
             analyzer.run_function();
+            if !toolchain {
+                index_disjointness.append(&mut analyzer.index_facts);
+            }
             diagnostics.extend(analyzer.diagnostics);
             local_drops.append(&mut analyzer.local_drops);
             let dropped = drops.entry(owner).or_default();
@@ -448,6 +462,7 @@ pub(crate) fn analyze_safety(lookups: &Lookups) -> SafetyAnalysis {
         called_once,
         parallel_loops,
         result_sources: inferred_sources(&context),
+        index_disjointness,
     }
 }
 

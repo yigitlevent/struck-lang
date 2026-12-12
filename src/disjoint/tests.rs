@@ -32,37 +32,37 @@ fn facts_with(types: &str, source: &str) -> (Vec<DisjointnessFact>, Vec<String>)
     })
 }
 
-/// The one fact `source` gives, checking the conflict stays O0004.
-fn only(source: &str) -> DisjointnessFact {
-    only_with("", source)
+/// The one fact `source` gives, with its diagnostic codes.
+fn only(source: &str) -> (DisjointnessFact, Vec<String>) {
+    let (facts, codes) = facts_with("", source);
+    assert_eq!(facts.len(), 1, "one fact per pair {source}: {facts:?}");
+    (facts.into_iter().next().unwrap(), codes)
 }
 
-fn only_with(types: &str, source: &str) -> DisjointnessFact {
-    let (facts, codes) = facts_with(types, source);
-    assert!(codes.iter().all(|code| code == "O0004"), "{codes:?}");
-    assert!(
-        !codes.is_empty(),
-        "a proof never removes the O0004: {codes:?}"
-    );
-    assert_eq!(facts.len(), 1, "one fact per conflict {facts:?}");
-    facts.into_iter().next().unwrap()
-}
-
+/// A proven pair is accepted (07 §16.03).
 fn proven(source: &str, pattern: Pattern) {
-    let fact = only(source);
+    let (fact, codes) = only(source);
     assert_eq!(fact.proof, Proof::Proven, "{source}: {fact:?}");
     assert_eq!(fact.pattern, Some(pattern), "{source}: {fact:?}");
+    assert!(
+        codes.is_empty(),
+        "a proven pair is accepted: {source}: {codes:?}"
+    );
 }
 
+/// An unknown pair is O0004.
 fn unknown(source: &str) -> DisjointnessFact {
-    let fact = only(source);
+    let (fact, codes) = only(source);
     assert_eq!(fact.proof, Proof::Unknown, "{source}: {fact:?}");
     assert_eq!(fact.pattern, None, "{source}: {fact:?}");
+    assert!(
+        !codes.is_empty() && codes.iter().all(|code| code == "O0004"),
+        "an unknown pair is O0004: {source}: {codes:?}"
+    );
     fact
 }
 
-// Each listed pattern proves its pair, and the conflict
-// is still O0004: a proof is a fact, never an acceptance.
+// Each listed pattern proves its pair, and the pair is accepted.
 #[test]
 fn accepts_a_proof_for_each_listed_pattern() {
     proven(
@@ -104,6 +104,57 @@ fn accepts_a_proof_for_each_listed_pattern() {
     );
 }
 
+// A loop index is steady inside one iteration: both borrows end before
+// the back edge, where the index changes (07 §16.03 "Steady variables").
+#[test]
+fn accepts_a_loop_index_and_an_offset() {
+    proven(
+        "let f(mut v: Vec<i32>, n: usize) { let mut i: usize = 0; while (i + 1 < n) { let a: ViewMut<i32> = v[i]; let b: View<i32> = v[i + 1]; use2(a, b); i = i + 1; } }",
+        Pattern::ConstantOffset,
+    );
+    proven(
+        "let f(mut v: Vec<i32>, n: usize) { for (let mut i = 0; i < n; i += 1) { let a: ViewMut<i32> = v[i]; let b: View<i32> = v[i + 1]; use2(a, b); } }",
+        Pattern::ConstantOffset,
+    );
+    proven(
+        "let f(mut v: Vec<i32>, n: usize) { for (let i in 0..n) { let a: ViewMut<i32> = v[i + 1]; let b: View<i32> = v[i]; use2(a, b); } }",
+        Pattern::ConstantOffset,
+    );
+    // A guard inside the loop, re-tested each iteration.
+    proven(
+        "let f(mut v: Vec<i32>, n: usize, j: usize) { for (let i in 0..n) { if (i != j) { let a: ViewMut<i32> = v[i]; let b: View<i32> = v[j]; use2(a, b); } } }",
+        Pattern::GuardedInequality,
+    );
+}
+
+// Adversarial: a loop index that changes between the borrows, or a view
+// that outlives its iteration, is unknown.
+#[test]
+fn rejects_a_loop_index_that_may_change_between_the_borrows() {
+    // The view of `v[i + 1]` is read on the next iteration, where `v[i]`
+    // is that element.
+    let fact = unknown(
+        "let f(mut v: Vec<i32>, n: usize): i32 { let mut keep: View<i32> = v[0]; let mut total: i32 = 0; for (let mut i = 0; i < n; i += 1) { total = total + keep; keep = v[i + 1]; let a: ViewMut<i32> = v[i]; use2(a, 0); } return total; }",
+    );
+    assert!(fact.evidence.contains("next iteration"), "{fact:?}");
+    // `i` changes between the two borrows.
+    let fact = unknown(
+        "let f(mut v: Vec<i32>, n: usize) { let mut i: usize = 0; while (i + 1 < n) { let a: ViewMut<i32> = v[i + 1]; i = i + 1; let b: View<i32> = v[i]; use2(a, b); } }",
+    );
+    assert!(
+        fact.evidence.contains("`i`"),
+        "names the variable: {fact:?}"
+    );
+    // A guard whose variable changes inside the guarded block.
+    unknown(
+        "let f(mut v: Vec<i32>, n: usize, j: usize) { let mut i: usize = 0; if (i != j) { while (i < n) { let a: ViewMut<i32> = v[i]; let b: View<i32> = v[j]; use2(a, b); i = i + 1; } } }",
+    );
+    // Lent `mut` between the borrows, or changed by a lambda.
+    unknown(
+        "let bump(mut k: usize) { k = k + 1; } let f(mut v: Vec<i32>, n: usize) { let mut i: usize = 0; let a: ViewMut<i32> = v[i + 1]; bump(mut i); let b: View<i32> = v[i]; use2(a, b); }",
+    );
+}
+
 // Adversarial: every pair that may overlap, or that the listed patterns
 // don't cover, is unknown.
 #[test]
@@ -123,11 +174,6 @@ fn rejects_pairs_no_listed_pattern_proves() {
     assert!(
         fact.evidence.contains("`k`"),
         "names the variable: {fact:?}"
-    );
-    // Declared in a loop: each iteration has its own `i`, and a borrow of
-    // an earlier one may still be live.
-    unknown(
-        "let f(mut v: Vec<i32>, n: usize) { for (let mut i = 0; i < n; i += 1) { let a: ViewMut<i32> = v[i]; let b: View<i32> = v[i + 1]; use2(a, b); } }",
     );
     // A guard that doesn't hold where the borrows are, or doesn't say
     // they differ.
@@ -228,8 +274,9 @@ impl Index {
 }
 
 // Soundness, property-based: for random pairs of indexes, with and without
-// an `i != j` guard, a pair the prover calls disjoint never shares an
-// element for any values of `i` and `j` the guard lets through.
+// an `i != j` guard, in straight code and with `i` a loop index, a pair
+// the prover calls disjoint never shares an element for any values of `i`
+// and `j` the guard lets through (in one iteration, for a loop).
 #[test]
 fn accepts_only_sound_proofs_for_random_index_pairs() {
     let mut seed: u64 = std::env::var("STRUCK_DISJOINT_SEED")
@@ -255,10 +302,11 @@ fn accepts_only_sound_proofs_for_random_index_pairs() {
         let first = index(&mut next);
         let second = index(&mut next);
         let guarded = next(2) == 0;
-        cases.push((first, second, guarded));
+        let looped = next(2) == 0;
+        cases.push((first, second, guarded, looped));
     }
     let mut source = String::new();
-    for (case, (first, second, guarded)) in cases.iter().enumerate() {
+    for (case, (first, second, guarded, looped)) in cases.iter().enumerate() {
         let body = format!(
             "let a: {} = v[{}]; let b: {} = v[{}]; use2(a, b);",
             first.view_mut(),
@@ -271,12 +319,20 @@ fn accepts_only_sound_proofs_for_random_index_pairs() {
         } else {
             body
         };
-        source.push_str(&format!(
-            "let f{case}(mut v: Vec<i32>, i: usize, j: usize) {{ {body} }}"
-        ));
+        // In a loop, `i` is the loop index: one value per iteration.
+        if *looped {
+            source.push_str(&format!(
+                "let f{case}(mut v: Vec<i32>, j: usize) {{ for (let mut i: usize = 0; i < 6; i += 1) {{ {body} }} }}"
+            ));
+        } else {
+            source.push_str(&format!(
+                "let f{case}(mut v: Vec<i32>, i: usize, j: usize) {{ {body} }}"
+            ));
+        }
     }
     let (facts, _) = facts(&source);
     let mut proofs = 0;
+    let mut looped_proofs = 0;
     for fact in &facts {
         if fact.proof != Proof::Proven {
             continue;
@@ -288,7 +344,8 @@ fn accepts_only_sound_proofs_for_random_index_pairs() {
             .matches("let f")
             .count()
             - 1;
-        let (first, second, guarded) = cases[case];
+        let (first, second, guarded, looped) = cases[case];
+        looped_proofs += usize::from(looped);
         for i in 0..6 {
             for j in 0..6 {
                 if guarded && i == j {
@@ -308,6 +365,10 @@ fn accepts_only_sound_proofs_for_random_index_pairs() {
         }
     }
     eprintln!("disjointness: {proofs} proofs of {} conflicts", facts.len());
+    assert!(
+        looped_proofs >= 2,
+        "loop cases must prove some pairs: {looped_proofs}"
+    );
     assert!(
         proofs >= 5,
         "the cases must exercise proofs: {proofs} of {}",
