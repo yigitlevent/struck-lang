@@ -1875,13 +1875,26 @@ impl<'a> TypeChecker<'a> {
                             self.check_receiver_taken(module_index, value, &resolved, name);
                             ty
                         }
-                        None => self.field_type(
-                            module_index,
-                            &receiver,
-                            name,
-                            callee.span,
-                            type_qualifier,
-                        ),
+                        // A field that holds a function value, `(job.run)()`:
+                        // lowering calls through its type (03 §09.01).
+                        None => {
+                            let ty = self.field_type(
+                                module_index,
+                                &receiver,
+                                name,
+                                callee.span,
+                                type_qualifier,
+                            );
+                            self.output
+                                .expression_types
+                                .insert(module.key(callee.id), ty.clone());
+                            self.output.expressions.push(TypedExpression {
+                                node: module.key(callee.id),
+                                range: module.source.range(callee.span),
+                                ty: ty.clone(),
+                            });
+                            ty
+                        }
                     };
                     // The receiver's type is still open: keep what a bound's
                     // method needs if it turns out to be a type parameter.

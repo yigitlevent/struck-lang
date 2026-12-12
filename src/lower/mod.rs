@@ -2906,7 +2906,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             {
                 return self.method_call(call, base, callee, name, arguments, loc);
             }
-            return Err(self.unsupported(call.span, "a call of a function value"));
+            // Otherwise the field holds a function value: `(job.run)()`.
         }
         let mut type_arguments = self.type_arguments(self.key(named.id));
         if type_arguments.is_empty() {

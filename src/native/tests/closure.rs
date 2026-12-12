@@ -363,6 +363,22 @@ fn accepts_a_lambda_in_a_record_field_called_after_its_function_natively() {
     }
 }
 
+// A function value in a field is called through the field (03 §09.01).
+#[test]
+fn accepts_calling_a_boxed_closure_through_a_field_natively() {
+    returns_project(
+        "type Job = { run: Box<dyn Fn() -> usize>; }",
+        "let twice(j: Job): usize { return (j.run)() + (j.run)(); }\
+         let main(): usize {\
+           let mut v: Vec<i32> = Vec.new();\
+           Vec.push(mut v, 1);\
+           let j = Job { run: Box.new(() => { return Vec.len(v); }) };\
+           return twice(j) * 10 + (j.run)();\
+         }",
+        "21",
+    );
+}
+
 #[test]
 fn accepts_a_closure_called_once_that_moves_a_capture_out() {
     returns(
