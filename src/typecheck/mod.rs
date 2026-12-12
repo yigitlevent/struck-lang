@@ -393,6 +393,11 @@ pub struct TypeCheckOutput {
     pub bound_receivers: BTreeMap<NodeKey, ReceiverMode>,
     /// Each method call, keyed by its callee expression.
     pub method_calls: BTreeMap<NodeKey, MethodCall>,
+    /// Each operator on a type that takes operator traits (01 §05.04.02),
+    /// by the operator's node (a compound assignment's by its target):
+    /// the trait arguments of the impl or bound it calls, in the caller's
+    /// type parameters.
+    pub operator_impls: BTreeMap<NodeKey, Vec<Type>>,
     /// Each short pipeline stage, keyed by its name expression (06 §15.08
     /// "Pipeline-directed names").
     pub pipeline_names: BTreeMap<NodeKey, PipelineName>,
@@ -720,6 +725,13 @@ impl<'a> TypeChecker<'a> {
             .filter(|(node, _)| !self.output.elaborations.contains_key(node))
             .collect();
         let moved_places = self.taking_ownership(given_places);
+        let operator_impls = std::mem::take(&mut self.output.operator_impls)
+            .into_iter()
+            .map(|(node, arguments)| {
+                let arguments = arguments.iter().map(|ty| self.resolve_type(ty)).collect();
+                (node, arguments)
+            })
+            .collect();
         let by_value_parameters = std::mem::take(&mut self.output.by_value_parameters);
         let moved_parameters = self.taking_ownership(by_value_parameters);
         TypeCheckOutput {
@@ -735,6 +747,7 @@ impl<'a> TypeChecker<'a> {
             implementations: self.declarations.implementations,
             bound_receivers: self.output.bound_receivers,
             method_calls: self.output.method_calls,
+            operator_impls,
             pipeline_names: self.output.pipeline_names,
             impl_patterns: self.declarations.impl_patterns,
             impl_trait_arguments: self.declarations.impl_trait_arguments,

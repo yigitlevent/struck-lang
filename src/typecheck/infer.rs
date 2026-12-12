@@ -460,12 +460,14 @@ impl<'a> TypeChecker<'a> {
         let overloaded = operators::takes_operator_traits(&self.resolve_type(&operand_type));
         match operator {
             UnaryOperator::Not if overloaded => self.infer_unary_operator(
+                module.key(expression.id),
                 "Not",
                 "!",
                 &operand_type,
                 module.source.range(expression.span),
             ),
             UnaryOperator::Negative if overloaded => self.infer_unary_operator(
+                module.key(expression.id),
                 "Neg",
                 "-",
                 &operand_type,
@@ -768,6 +770,7 @@ impl<'a> TypeChecker<'a> {
             };
             let index_type = self.infer_expression(module_index, index, hint);
             let element = self.infer_index_operator(
+                module.key(expression.id),
                 &target,
                 &index_type,
                 module.source.range(expression.span),
@@ -1037,6 +1040,7 @@ impl<'a> TypeChecker<'a> {
                 if operators::takes_operator_traits(&self.resolve_type(&left_type)) =>
             {
                 self.infer_arithmetic_operator(
+                    module.key(expression.id),
                     operator,
                     &left_type,
                     &right_type,
@@ -1162,9 +1166,15 @@ impl<'a> TypeChecker<'a> {
             }
             // A hint of the wrong kind (a float for `1`) is not passed:
             // the operator's own check reports the mismatch once.
+            // `fraction + 2` with `when Add<i64>`: the impl's `Rhs`.
+            let overloaded = || {
+                let (trait_name, _) = operators::arithmetic_trait(operator)?;
+                this.literal_operand_hint(other?, trait_name, has_float_literal(operand))
+            };
             numeric(this, other)
                 .or_else(|| outer.clone())
                 .filter(|ty| this.is_float_hint(ty) == has_float_literal(operand))
+                .or_else(overloaded)
         };
         if (is_number_literal(left) || dot_variant(left))
             && !(is_number_literal(right) || dot_variant(right))

@@ -2242,7 +2242,8 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
                 },
                 loc,
             );
-            let done = self.operator_method(target, name, vec![this, right], IrType::Unit, loc)?;
+            let done =
+                self.operator_method((target, target), name, vec![this, right], IrType::Unit, loc)?;
             return Ok(done.is_some());
         }
         let left = self.temp(ty.clone(), Rvalue::Use(Operand::Copy(place.clone())), loc);
@@ -2445,7 +2446,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
                 _ => "neg",
             };
             let ty = self.type_of(expression)?;
-            return self.operator_method(operand, name, vec![value], ty, loc);
+            return self.operator_method((expression, operand), name, vec![value], ty, loc);
         }
         match operator {
             UnaryOperator::Positive => self.expression(operand),
@@ -2619,7 +2620,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
                         BinaryOperator::Divide => "div",
                         _ => "rem",
                     };
-                    return self.operator_method(left, name, vec![a, b], ty, loc);
+                    return self.operator_method((expression, left), name, vec![a, b], ty, loc);
                 }
                 if !matches!(ty, IrType::Int(_) | IrType::Float(_)) {
                     return Err(self.unsupported(

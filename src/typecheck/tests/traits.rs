@@ -1353,3 +1353,25 @@ fn rejects_arithmetic_from_a_float_bound_alone() {
     );
     assert!(codes == ["T0036"], "{codes:?}");
 }
+
+// 01 §05.04.02 "How an operator is resolved": an unsuffixed literal on the
+// right takes the `Rhs` of the one impl whose `Rhs` is a number of its
+// kind, through `+`, `+=` and a bound.
+#[test]
+fn accepts_a_literal_operand_that_takes_the_impls_rhs() {
+    let diagnostics = check_source(
+        "type Fraction = { num: i64; den: i64; }\
+         impl Fraction = { when Add { type Output = Fraction; } when Add<i64> { type Output = Fraction; } when AddAssign<i64>; }",
+        "impl Fraction = {\
+           when Add { let add(this, other) { return this; } }\
+           when Add<i64> { let add(this, other) { return this; } }\
+           when AddAssign<i64> { let addAssign(this, other) { } }\
+         }\
+         let bump<T: Add<i64, Output = T>>(move x: T): T { return x + 2; }\
+         let main(): i64 { let mut f = Fraction { num: 1; den: 2 } + 2; f += 3; return bump(f).num; }",
+    );
+    assert!(
+        diagnostics.is_empty(),
+        "each literal is an `i64` {diagnostics:?}"
+    );
+}

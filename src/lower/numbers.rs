@@ -26,11 +26,13 @@ fn bounds(kind: IntKind) -> (i128, i128) {
 
 impl<'a> FnLowerer<'_, 'a> {
     /// An operator on a value of a user type (`a + b`, `-a`, `a += b`):
-    /// a call of the operator trait's method `name` of `owner`'s type, as
-    /// the interpreter calls it. `None` when `owner`'s type isn't named.
+    /// a call of the operator trait's method `name` of `owner`'s type, of
+    /// the impl the checker picked for the operator at `site` (01
+    /// §05.04.02 "How an operator is resolved"), as the interpreter calls
+    /// it. `None` when `owner`'s type isn't named.
     pub(super) fn operator_method(
         &mut self,
-        owner: &'a Expression,
+        (site, owner): (&'a Expression, &'a Expression),
         name: &str,
         args: Vec<Operand>,
         result: IrType,
@@ -43,9 +45,25 @@ impl<'a> FnLowerer<'_, 'a> {
         let Some(Type::Named(key, arguments)) = checked else {
             return Err(self.unsupported(owner.span, "an operator on this type"));
         };
+        let types = &self.cx.checked.analysis.types;
+        let wanted: Option<Vec<Type>> = types
+            .operator_impls
+            .get(&self.key(site.id))
+            .filter(|picked| !picked.is_empty())
+            .map(|picked| {
+                picked
+                    .iter()
+                    .map(|argument| types.instantiate(argument, &self.subst))
+                    .collect()
+            });
         let symbol = self
             .cx
-            .method_symbol(&super::Lowerer::union_of(&key), name, &arguments)
+            .impl_method_symbol(
+                &super::Lowerer::union_of(&key),
+                name,
+                &arguments,
+                wanted.as_deref(),
+            )
             .map_err(|error| self.at(owner.span, error))?;
         Ok(self.finish_call(crate::ir::Callee::Direct(symbol), args, result, loc))
     }

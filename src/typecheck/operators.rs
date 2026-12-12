@@ -169,8 +169,12 @@ impl<'a> TypeChecker<'a> {
 
     /// The one view whose first argument (`Rhs`, `Idx`) fits `argument`,
     /// unified with it; T0036 or T0051 and `None` when there is none.
+    ///
+    /// The view's trait arguments are kept under `site`, the operator's
+    /// node, so both backends call the method of the impl picked here.
     pub(crate) fn select_operator(
         &mut self,
+        site: NodeKey,
         operand: &Type,
         trait_name: &str,
         symbol: &str,
@@ -202,7 +206,34 @@ impl<'a> TypeChecker<'a> {
             let (argument, declared) = (argument.clone(), declared.clone());
             self.unify(declared, argument, range.clone(), "operator operand");
         }
+        self.output.operator_impls.insert(site, view.0.clone());
         Some(view.clone())
+    }
+
+    /// The number type an unsuffixed literal takes as the right operand of
+    /// `trait_name` on `left`: the `Rhs` of the one view whose `Rhs` is a
+    /// number of the literal's kind (01 §05.04.02 "How an operator is
+    /// resolved").
+    pub(crate) fn literal_operand_hint(
+        &self,
+        left: &Type,
+        trait_name: &str,
+        float: bool,
+    ) -> Option<Type> {
+        let left = self.resolve_type(left);
+        if !takes_operator_traits(&left) {
+            return None;
+        }
+        let numbers: Vec<Type> = self
+            .operator_views(&left, &prelude_trait(trait_name))
+            .into_iter()
+            .filter_map(|(arguments, _)| arguments.first().map(|ty| self.resolve_type(ty)))
+            .filter(|ty| super::is_numeric(ty) && super::is_float(ty) == float)
+            .collect();
+        match numbers.as_slice() {
+            [only] => Some(only.clone()),
+            _ => None,
+        }
     }
 
     fn report_missing_operator(
@@ -284,13 +315,14 @@ impl<'a> TypeChecker<'a> {
     /// operator traits: `Output` of the impl whose `Rhs` fits `b`.
     pub(crate) fn infer_arithmetic_operator(
         &mut self,
+        site: NodeKey,
         operator: BinaryOperator,
         left: &Type,
         right: &Type,
         range: SourceRange,
     ) -> Type {
         let (trait_name, symbol) = arithmetic_trait(operator).expect("an arithmetic operator");
-        match self.select_operator(left, trait_name, symbol, Some(right), range.clone()) {
+        match self.select_operator(site, left, trait_name, symbol, Some(right), range.clone()) {
             Some(view) => self.operator_output(left, trait_name, &view),
             None => Type::Error,
         }
@@ -299,12 +331,13 @@ impl<'a> TypeChecker<'a> {
     /// `-a` and `!a` on a type that takes operator traits.
     pub(crate) fn infer_unary_operator(
         &mut self,
+        site: NodeKey,
         trait_name: &str,
         symbol: &str,
         operand: &Type,
         range: SourceRange,
     ) -> Type {
-        match self.select_operator(operand, trait_name, symbol, None, range.clone()) {
+        match self.select_operator(site, operand, trait_name, symbol, None, range.clone()) {
             Some(view) => self.operator_output(operand, trait_name, &view),
             None => Type::Error,
         }
@@ -367,11 +400,12 @@ impl<'a> TypeChecker<'a> {
     /// `Output` of the `Index` impl whose `Idx` fits `i`.
     pub(crate) fn infer_index_operator(
         &mut self,
+        site: NodeKey,
         value: &Type,
         index: &Type,
         range: SourceRange,
     ) -> Type {
-        match self.select_operator(value, "Index", "[…]", Some(index), range.clone()) {
+        match self.select_operator(site, value, "Index", "[…]", Some(index), range.clone()) {
             Some(view) => self.operator_output(value, "Index", &view),
             None => Type::Error,
         }
@@ -380,13 +414,14 @@ impl<'a> TypeChecker<'a> {
     /// `a op= b` on a type that takes operator traits.
     pub(crate) fn check_assignment_operator(
         &mut self,
+        site: NodeKey,
         operator: BinaryOperator,
         target: &Type,
         value: &Type,
         range: SourceRange,
     ) {
         let (trait_name, symbol) = assignment_trait(operator).expect("an arithmetic operator");
-        self.select_operator(target, trait_name, symbol, Some(value), range);
+        self.select_operator(site, target, trait_name, symbol, Some(value), range);
     }
 
     /// Why `g[i]` can't be written: `g`'s type takes operator traits and
