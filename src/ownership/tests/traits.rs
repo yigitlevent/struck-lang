@@ -96,7 +96,6 @@ fn rejects_a_borrowing_box_dyn_fn_stored_passed_or_assigned() {
     let types = "type Bin = { value: i32; } type H = { f: Box<dyn Fn() -> i32>; }";
     let source = "let take(move f: Box<dyn Fn() -> i32>) { }";
     for body in [
-        "let main() { let bin = Bin { value: 1; }; let h = H { f: Box.new(() => { return bin.value; }); }; }",
         "let main() { let bin = Bin { value: 1; }; let f = Box.new(() => { return bin.value; }); take(move f); }",
         "let keep(b: Bin): H { return H { f: Box.new(() => { return b.value; }) }; }",
         "let main() { let bin = Bin { value: 1; }; let mut f: Box<dyn Fn() -> i32> = Box.new(move () => { return 1; });\
@@ -109,6 +108,11 @@ fn rejects_a_borrowing_box_dyn_fn_stored_passed_or_assigned() {
         "{source} let main() {{ let h = H {{ f: Box.new(move () => {{ return 1; }}); }}; take(Box.new(move () => {{ return 2; }})); }}"
     ));
     assert!(owned.is_empty(), "{owned:?}");
+    // A lambda in a record field moves the locals it captures (03 §09.02).
+    let moved = check_source(types, &format!(
+        "{source} let main() {{ let bin = Bin {{ value: 1; }}; let h = H {{ f: Box.new(() => {{ return bin.value; }}); }}; }}"
+    ));
+    assert!(moved.is_empty(), "{moved:?}");
 }
 
 // A method called through a trait bound takes

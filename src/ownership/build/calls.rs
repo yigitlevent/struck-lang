@@ -55,11 +55,17 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
         if sides.borrow {
             self.store_into_container(callee, arguments);
             self.store_into_receiver(callee, arguments);
-            let on_a_thread = self
-                .known_callee(callee)
-                .is_some_and(|known| known.on_a_thread);
-            if let (Some(first), true) = (arguments.first(), on_a_thread) {
-                self.closure_for_a_thread(first);
+            // An argument that runs on another thread (03 §09.02 "Closures
+            // that leave their scope").
+            for argument in arguments {
+                if self
+                    .context
+                    .types
+                    .thread_arguments
+                    .contains(&self.key(argument.id))
+                {
+                    self.closure_for_a_thread(argument);
+                }
             }
         }
     }

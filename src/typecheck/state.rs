@@ -230,6 +230,12 @@ pub(super) struct Output {
     pub(super) allocations: BTreeMap<NodeKey, Allocation>,
     pub(super) asset_reads: BTreeMap<NodeKey, (String, SourceRange)>,
     pub(super) fn_bound_arguments: BTreeSet<NodeKey>,
+    /// The call arguments given to a parameter that runs on another thread
+    /// (03 §09.02 "Closures that leave their scope").
+    pub(super) thread_arguments: BTreeSet<NodeKey>,
+    /// The `move` parameters that run on another thread: each function's
+    /// key and the parameter's name.
+    pub(super) thread_parameters: BTreeSet<(SymbolKey, String)>,
     pub(super) text_calls: BTreeSet<NodeKey>,
     /// Expression statements of type `never` (`panic("…");`): a body
     /// ends there as at a `return`.

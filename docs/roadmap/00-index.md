@@ -12,7 +12,7 @@ The work still to do, in order. The design documents in [`docs/design/`](../desi
 | --- | --- | --- | --- |
 | Language | [Syntax](01-language.md#syntax) | New surface forms and literals. | 0 |
 | Language | [Types and inference](01-language.md#types-and-inference) | Type rules, what inference decides, traits and new kinds of type. | 5 |
-| Language | [Ownership and borrowing](01-language.md#ownership-and-borrowing) | What a borrow covers, what a closure captures, and the view types. | 3 |
+| Language | [Ownership and borrowing](01-language.md#ownership-and-borrowing) | What a borrow covers, what a closure captures, and the view types. | 2 |
 | Language | [Tables and layout](01-language.md#tables-and-layout) | Table types, the bytes of a record, and types keyed by a union. | 5 |
 | Language | [Compile time and reflection](01-language.md#compile-time-and-reflection) | What the compiler computes before the program runs, and code that reads a type's fields. | 2 |
 | Language | [Errors and panics](01-language.md#errors-and-panics) | What a program reports and cleans up when it fails, and how far a failure reaches. | 3 |
@@ -40,7 +40,7 @@ The work still to do, in order. The design documents in [`docs/design/`](../desi
 | Tooling | [Interop](07-tooling.md#interop) | Declarations written from or for C, Rust and TypeScript. | 3 |
 | Tooling | [Compiler internals](07-tooling.md#compiler-internals) | Check time, the interpreter and what lowering covers: no change to the language. | 4 |
 | Tooling | [Editor and formatting](07-tooling.md#editor-and-formatting) | Editor features served over the semantic model, other editors, and formatter rules. | 2 |
-| Bugs | [Bugs](08-bugs.md) | Defects with no feature to fix them in. | 0 |
+| Bugs | [Bugs](08-bugs.md) | Defects with no feature to fix them in. | 1 |
 | **Total** | | | **138** |
 
 ## Columns and rules

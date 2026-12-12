@@ -131,6 +131,10 @@ pub struct Capture {
     pub reference: NodeKey,
     /// The node that declares the captured variable.
     pub declaration: NodeKey,
+    /// Whether the lambda's function owns the variable: a local, a loop
+    /// variable, a match binding or a `move` parameter. A lambda that leaves
+    /// moves such a capture in (03 §09.02 "How a closure captures").
+    pub owned: bool,
 }
 
 /// How a closure captures an enclosing-scope variable.

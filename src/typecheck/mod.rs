@@ -46,6 +46,7 @@ mod places;
 mod projection;
 mod stages;
 pub(crate) use projection::normalize_projections;
+mod leaving_closures;
 mod propagation;
 mod setup;
 mod symbols;
@@ -424,6 +425,12 @@ pub struct TypeCheckOutput {
     pub declared_shapes: BTreeMap<SymbolKey, DeclaredShape>,
     /// The call arguments passed for an `Fn`-bounded type parameter: a generic body may call them more than once.
     pub fn_bound_arguments: BTreeSet<NodeKey>,
+    /// The call arguments given to a parameter that runs on another thread
+    /// (03 §09.02 "Closures that leave their scope").
+    pub thread_arguments: BTreeSet<NodeKey>,
+    /// The `move` parameters that run on another thread: each function's
+    /// key and the parameter's name.
+    pub thread_parameters: BTreeSet<(SymbolKey, String)>,
     /// Each `Union.toText(value)` call, by its call expression: its `str`
     /// is static text, borrowing nothing (06 §15.05.01 "Text").
     pub text_calls: BTreeSet<NodeKey>,
@@ -646,6 +653,7 @@ impl<'a> TypeChecker<'a> {
         self.default_literal_variables();
         self.check_unresolved_inference_sites();
         self.check_tables();
+        self.leaving_captures();
         self.finish_captures();
         self.check_capabilities();
         let thread_safety = self.thread_safety_of_types();
@@ -758,6 +766,8 @@ impl<'a> TypeChecker<'a> {
             union_codes: self.declarations.union_codes,
             declared_shapes: self.declarations.declared_shapes,
             fn_bound_arguments: self.output.fn_bound_arguments,
+            thread_arguments: self.output.thread_arguments,
+            thread_parameters: self.output.thread_parameters,
             text_calls: self.output.text_calls,
             dynamic_coercions,
             view_coercions: self.output.view_coercions,

@@ -346,6 +346,23 @@ fn accepts_method_values_natively() {
     }
 }
 
+// A lambda in a record or variant field moves its captures, and runs after
+// its function returned (03 §09.02 "Closures that leave their scope").
+#[test]
+fn accepts_a_lambda_in_a_record_field_called_after_its_function_natively() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+        "tests/fixtures/conformance/closure/valid/lambda-in-a-record-field-moves-its-captures",
+    );
+    let project = TempProject::with_files(
+        "native",
+        &std::fs::read_to_string(root.join("types/main.srd")).unwrap(),
+        &std::fs::read_to_string(root.join("src/main.sr")).unwrap(),
+    );
+    if let Some((did, _)) = compare_project(&project) {
+        assert_eq!(did, Did::Returned("12".to_owned()), "{did:?}");
+    }
+}
+
 #[test]
 fn accepts_a_closure_called_once_that_moves_a_capture_out() {
     returns(

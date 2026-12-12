@@ -115,6 +115,50 @@ fn accepts_non_pub_field_access_in_mirrored_module() {
     );
 }
 
+// A `move` parameter given to `Thread.spawn` through another function runs
+// on another thread (04 §11.03.05 "Signature and OwnershipInfo").
+#[test]
+fn accepts_inspecting_a_parameter_that_runs_on_another_thread() {
+    let project = temp_project(
+        "",
+        "let start<F: Send + Fn() -> usize>(move f: F): JoinHandle<usize> { return Thread.spawn(move f); }\
+         let launch<F: Send + Fn() -> usize>(move f: F, n: usize): JoinHandle<usize> { return start(move f); }\
+         let main(): usize { let h = launch(() => { return 1; }, 2); return JoinHandle.join(move h); }",
+    );
+    let current = sai(&project);
+    call(
+        &current,
+        "sai.initialize",
+        json!({ "supported_schema_versions": ["1.44.0"] }),
+    );
+    let inspected = call(
+        &current,
+        "symbol.inspect",
+        json!({ "symbol": { "module": "main", "name": "launch", "kind": "function" } }),
+    );
+    let parameters = &inspected["ownership"]["parameters"];
+    assert_eq!(parameters[0]["on_a_thread"], json!(true), "{inspected}");
+    assert!(parameters[1].get("on_a_thread").is_none(), "{inspected}");
+
+    let older = sai(&project);
+    call(
+        &older,
+        "sai.initialize",
+        json!({ "supported_schema_versions": ["1.43.0"] }),
+    );
+    let inspected = call(
+        &older,
+        "symbol.inspect",
+        json!({ "symbol": { "module": "main", "name": "launch", "kind": "function" } }),
+    );
+    assert!(
+        inspected["ownership"]["parameters"][0]
+            .get("on_a_thread")
+            .is_none(),
+        "{inspected}"
+    );
+}
+
 #[test]
 fn accepts_inspecting_the_capture_facts_of_each_lambda_in_a_function() {
     let project = temp_project(

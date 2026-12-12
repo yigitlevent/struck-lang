@@ -161,6 +161,18 @@ pub(crate) fn symbol_inspect(
         "constraints": info.constraints,
         "declaration": info.declaration
     });
+    // From 1.44.0 a parameter says when it runs on another thread.
+    if !session.at_least("1.44.0") {
+        for parameter in result["ownership"]["parameters"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+        {
+            if let Some(parameter) = parameter.as_object_mut() {
+                parameter.remove("on_a_thread");
+            }
+        }
+    }
     if !closures.is_empty() {
         result["closures"] = json!(closures);
         // From 1.43.0 an environment field's type is a `TypeExpr` too.
