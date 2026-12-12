@@ -708,6 +708,12 @@ impl<'a> Interpreter<'a> {
                 result
             }
             Value::Builtin(name) => self.builtin_method(&name, arguments, range),
+            Value::Checked {
+                module,
+                function,
+                ty,
+                range,
+            } => self.run_prelude_body((module, function), &ty, arguments, range),
             Value::Partial(inner, holes) => {
                 let mut given = arguments.into_iter();
                 let mut full = Vec::new();
@@ -2188,6 +2194,16 @@ impl<'a> Interpreter<'a> {
                 });
             }
             let method = self.method(&ty, name)?;
+            let checked =
+                crate::project::index_check(&ty.name, name) != crate::project::IndexCheck::None;
+            if checked && crate::typecheck::is_prelude_type(&ty, &ty.name) {
+                return Ok(Value::Checked {
+                    module: method.module,
+                    function: method.body,
+                    ty: ty.name.clone(),
+                    range: self.range(expression.span),
+                });
+            }
             return Ok(Value::Function(method.module, method.body));
         }
         // `S.area` in a body generic over `S` (03 §09.01): the method of the

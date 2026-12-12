@@ -376,3 +376,35 @@ fn accepts_a_returned_closure_that_moves_a_local_natively() {
         "2",
     );
 }
+
+// 04 §11.02.11 "Function values": an operation the compiler expands where
+// it is called, named as a value, is a function holding the expansion.
+#[test]
+fn accepts_compiler_expanded_operations_as_values_natively() {
+    returns_project(
+        "table Player { hp: i32; }",
+        "let count<F: Fn(str) -> usize>(move f: F, s: str): usize { return f(s); }\
+         let size<F: Fn(Slice<i32>) -> usize>(move f: F, s: Slice<i32>): usize { return f(s); }\
+         let take<F: Fn(mut Vec<i32>, usize) -> i32>(move f: F, mut v: Vec<i32>): i32 { return f(mut v, 1); }\
+         let first<F: Fn(Table<Player>, usize) -> Row<Player>>(move f: F, t: Table<Player>): i32 { let r = f(t, 0); return r.hp; }\
+         let main(): usize {\
+           let mut v: Vec<i32> = Vec.from([4, 5, 6]);\
+           let mut t: Table<Player> = Table.new();\
+           Table.push(mut t, Player { hp: 7 });\
+           let taken = take(Vec.remove, mut v);\
+           return count(String.len, \"abcd\") * 1000 + size(Slice.len, v) * 100 + usize.fromLossy(taken) * 10 + usize.fromLossy(first(Table.row, t));\
+         }",
+        "4257",
+    );
+}
+
+// A value's index check aborts at the call through the value, as the
+// interpreter's does.
+#[test]
+fn accepts_an_index_check_of_an_operation_value_natively() {
+    aborts(
+        "let take<F: Fn(mut Vec<i32>, usize) -> i32>(move f: F, mut v: Vec<i32>): i32 { return f(mut v, 5); }\
+         let main(): i32 { let mut v: Vec<i32> = Vec.from([4]); return take(Vec.remove, mut v); }",
+        "index out of bounds at src/main.sr:1:168: index 5, length 1",
+    );
+}

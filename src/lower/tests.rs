@@ -674,18 +674,18 @@ fn accepts_one_function_per_instance_of_an_operation_value() {
     assert_eq!(picks.len(), 2, "{picks:?}");
 }
 
-// An operation the compiler expands where it is called has no function
-// to name (04 §11.02).
+// An operation the compiler expands where it is called and that has no
+// function of its own can't be named as a value (04 §11.02.11).
 #[test]
 fn rejects_a_compiler_expanded_operation_as_a_value() {
     let error = lower_source(
-        "let count<F: Fn(str) -> usize>(move f: F, s: str): usize { return f(s); }\
-         let main(): i32 { let n = count(String.len, \"ab\"); return 0; }",
+        "let pick<F: Fn(Slice<i32>, usize) -> (Slice<i32>, Slice<i32>)>(move f: F, s: Slice<i32>): usize { let (a, b) = f(s, 1); return Slice.len(a); }\
+         let main(): usize { let v: Vec<i32> = Vec.from([1, 2]); return pick(Slice.splitAt, v); }",
         "main",
     )
     .unwrap_err();
     assert!(
-        error.message.contains("`String.len` as a value"),
+        error.message.contains("`Slice.splitAt` as a value"),
         "{error:?}"
     );
 }
@@ -734,5 +734,30 @@ fn accepts_a_build_that_emits_nothing_from_tests() {
     assert!(
         !text.contains("test") && !text.contains("helper"),
         "nothing from `tests/` reaches the IR {text}"
+    );
+}
+
+// An operation the compiler expands where it is called, named as a value,
+// is one function per parameter type list, however many values name it
+// (04 §11.02.11 "Function values").
+#[test]
+fn accepts_one_function_per_compiler_expanded_operation_value() {
+    let program = lower_source(
+        "let count<F: Fn(str) -> usize>(move f: F, s: str): usize { return f(s); }\
+         let main(): usize { return count(String.len, \"ab\") + count(String.len, \"cde\"); }",
+        "main",
+    )
+    .unwrap();
+    let lengths: Vec<_> = program
+        .module
+        .functions
+        .iter()
+        .map(|function| function.symbol.as_str())
+        .filter(|symbol| symbol.starts_with("struck.String.len"))
+        .collect();
+    assert_eq!(
+        lengths,
+        ["struck.String.len<&str>"],
+        "one function {lengths:?}"
     );
 }

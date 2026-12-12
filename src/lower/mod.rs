@@ -34,6 +34,7 @@ mod foreign_tables;
 mod memory;
 pub use memory::PANIC_VALUE;
 mod numbers;
+mod operation_values;
 mod parallel;
 mod pointer;
 mod reorder;
@@ -1631,10 +1632,10 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
         lowered.map_err(|message| self.error(span, message))
     }
 
-    /// The type a type parameter's name stands for (`M` in `M.unit()`), in
-    /// the instantiation being lowered.
     /// `Square.area` named as a value (03 §09.01): the function of the
-    /// method's instance, made once per type argument list (04 §11.02).
+    /// method's instance, made once per type argument list, or for an
+    /// operation the compiler expands, the function holding its expansion
+    /// (04 §11.02.11 "Function values").
     fn method_value(
         &mut self,
         expression: &'a Expression,
@@ -1658,6 +1659,12 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
                 .index
                 .methods
                 .contains_key(&(ty.clone(), name.to_owned()));
+        type_arguments.extend(self.type_arguments(self.key(expression.id)));
+        if !repr && expands_in_place(&ty, name) {
+            if let Some(symbol) = self.operation_value(expression, &ty, name, &type_arguments)? {
+                return Ok(Some(Operand::Const(Constant::Function(symbol))));
+            }
+        }
         if repr || expands_in_place(&ty, name) {
             return Err(self.unsupported(
                 expression.span,
@@ -1667,7 +1674,6 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
                 ),
             ));
         }
-        type_arguments.extend(self.type_arguments(self.key(expression.id)));
         let symbol = self
             .cx
             .method_symbol(&ty, name, &type_arguments)
@@ -1675,6 +1681,8 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
         Ok(Some(Operand::Const(Constant::Function(symbol))))
     }
 
+    /// The type a type parameter's name stands for (`M` in `M.unit()`), in
+    /// the instantiation being lowered.
     fn parameter_type(&self, expression: &Expression) -> Option<Type> {
         let expression = match &expression.kind {
             ExpressionKind::Turbofish { value, .. } => value,
@@ -3281,7 +3289,8 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
         Ok(None)
     }
 
-    /// `T.from(x)` and `T.fromLossy(x)` between number types (06 §15.09).
+    /// `T.from(x)` and the other conversions between number types (06
+    /// §15.09).
     fn conversion(
         &mut self,
         call: &'a Expression,
@@ -3289,17 +3298,33 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
         argument: &'a Expression,
         loc: Loc,
     ) -> Lowered<Value> {
-        if name == "tryFrom" {
-            return self.try_from(call, argument, loc);
-        }
-        if crate::typecheck::conversions::rounding(name).is_some() {
-            return self.rounding(call, name, argument, loc);
-        }
+        let Some(result) = self.checked_type(self.key(call.id)) else {
+            return Err(self.error(call.span, "a conversion with no checked type"));
+        };
         let source = self.type_of(argument)?;
-        let target = self.type_of(call)?;
         let Some(value) = self.expression(argument)? else {
             return Ok(None);
         };
+        self.convert(call.span, name, (value, source), &result, loc)
+    }
+
+    /// `value`, of type `source`, converted by the number conversion
+    /// `name` to `result` (06 §15.09).
+    pub(super) fn convert(
+        &mut self,
+        span: crate::source::Span,
+        name: &str,
+        (value, source): (Operand, IrType),
+        result: &Type,
+        loc: Loc,
+    ) -> Lowered<Value> {
+        if name == "tryFrom" {
+            return self.try_from(span, (value, source), result, loc);
+        }
+        if crate::typecheck::conversions::rounding(name).is_some() {
+            return self.rounding(span, name, (value, source), result, loc);
+        }
+        let target = self.ir_type(result, span)?;
         let cast = |this: &mut Self, kind, value, ty: &IrType| {
             this.temp(ty.clone(), Rvalue::Cast(kind, value, ty.clone()), loc)
         };
@@ -3324,11 +3349,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
                 cast(self, CastKind::FloatToFloat, value, &target)
             }
             (IrType::Float(_), IrType::Int(_)) => cast(self, CastKind::FloatToInt, value, &target),
-            _ => {
-                return Err(
-                    self.unsupported(call.span, "a conversion of a value that isn't a number")
-                )
-            }
+            _ => return Err(self.unsupported(span, "a conversion of a value that isn't a number")),
         }))
     }
 }

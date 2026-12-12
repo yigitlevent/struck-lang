@@ -529,14 +529,10 @@ impl<'a> FnLowerer<'_, 'a> {
             return Err(self.error(call.span, format!("`{name}` without its arguments")));
         };
         let pointer_type = types[0].clone();
-        let mut place = self.operand_place(pointer, pointer_type.clone(), loc);
         if !split {
-            return Ok(Some(Some(self.temp(
-                USIZE,
-                Rvalue::Length(Operand::Copy(place)),
-                loc,
-            ))));
+            return Ok(Some(Some(self.view_length(pointer, pointer_type, loc))));
         }
+        let mut place = self.operand_place(pointer, pointer_type.clone(), loc);
         let IrType::Ptr { target, .. } = pointer_type else {
             return Err(self.error(call.span, "a split of a value that isn't borrowed"));
         };
@@ -634,6 +630,19 @@ impl<'a> FnLowerer<'_, 'a> {
         Ok(Some(Operand::Move(out)))
     }
 
+    /// `Slice.len(s)` and `String.len(s)`: the length of the view
+    /// `pointer` reaches, the core of a call and of the operation named
+    /// as a value (04 §11.02.11).
+    pub(super) fn view_length(
+        &mut self,
+        pointer: Operand,
+        pointer_type: IrType,
+        loc: crate::ir::Loc,
+    ) -> Operand {
+        let place = self.operand_place(pointer, pointer_type, loc);
+        self.temp(USIZE, Rvalue::Length(Operand::Copy(place)), loc)
+    }
+
     /// `Array.filled(x)`, `N` copies of `x`, and `Array.len(a)`, `N`.
     fn array_call(
         &mut self,
@@ -694,26 +703,44 @@ impl<'a> FnLowerer<'_, 'a> {
         let Some((typed, result)) = self.call_values(call, arguments)? else {
             return Ok(Some(None));
         };
+        self.checked_vector(call.span, name, symbol, strict, typed, result, loc)
+            .map(Some)
+    }
+
+    /// The index check of `name`, `strict` for an index below the length,
+    /// then the call of its body `symbol` on `typed`: the core of a call
+    /// and of the operation named as a value (04 §11.02.11).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn checked_vector(
+        &mut self,
+        span: crate::source::Span,
+        name: &str,
+        symbol: &str,
+        strict: bool,
+        typed: Vec<(Operand, IrType)>,
+        result: IrType,
+        loc: crate::ir::Loc,
+    ) -> Lowered<Value> {
         let (mut values, types): (Vec<_>, Vec<_>) = typed.into_iter().unzip();
         if values.len() < 2 {
-            return Err(self.error(call.span, format!("`{name}` without its arguments")));
+            return Err(self.error(span, format!("`{name}` without its arguments")));
         }
         let pointer_type = types[0].clone();
         let IrType::Ptr { target, .. } = pointer_type.clone() else {
-            return Err(self.error(call.span, "a `Vec` operation on a non-reference"));
+            return Err(self.error(span, "a `Vec` operation on a non-reference"));
         };
         let mut place = self.operand_place(values[0].clone(), pointer_type, loc);
         values[0] = Operand::Copy(place.clone());
         place.projections.push(Projection::Deref);
-        let extent = self.extent(place, &target, call.span)?;
-        let at = self.usize_local(values[1].clone(), call.span);
+        let extent = self.extent(place, &target, span)?;
+        let at = self.usize_local(values[1].clone(), span);
         values[1] = Operand::Copy(Place::local(at));
-        self.check_bounds(at, extent.length, strict, call.span);
-        Ok(Some(self.finish_call(
+        self.check_bounds(at, extent.length, strict, span);
+        Ok(self.finish_call(
             crate::ir::Callee::Direct(symbol.to_owned()),
             values,
             result,
             loc,
-        )))
+        ))
     }
 }

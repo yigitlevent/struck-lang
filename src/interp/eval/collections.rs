@@ -644,19 +644,19 @@ impl<'a> Interpreter<'a> {
             .filter(|method| !crate::project::is_placeholder_body(method.body))
     }
 
-    /// Runs the prelude body `method` of the operation `ty.name` on `values`.
-    /// The call checks an index first, and an abort inside the body names
-    /// the call (02 §07.04).
-    fn run_prelude_body(
+    /// Runs the prelude body `function` of the operation `ty.name` on
+    /// `values`. The call checks an index first, and an abort inside the body
+    /// names the call (02 §07.04): its `range`, or for an operation named as
+    /// a value the place that named it (04 §11.02.11 "Function values").
+    pub(super) fn run_prelude_body(
         &mut self,
-        method: Method<'a>,
+        (module, function): (ModuleId, &'a crate::ast::Function),
         ty: &str,
-        name: &str,
         values: Vec<Value<'a>>,
         range: SourceRange,
     ) -> Eval<'a, Value<'a>> {
         // How far past the last element the index may be.
-        let past = match crate::project::index_check(ty, name) {
+        let past = match crate::project::index_check(ty, &function.name) {
             IndexCheck::None => None,
             IndexCheck::AtMostLength => Some(1),
             IndexCheck::BelowLength => Some(0),
@@ -674,7 +674,7 @@ impl<'a> Interpreter<'a> {
             self.caller = Some(range.clone());
         }
         let result = self.apply(
-            Value::Function(method.module, method.body),
+            Value::Function(module, function),
             values.into_iter().map(Some).collect(),
             range,
         );
@@ -718,7 +718,7 @@ impl<'a> Interpreter<'a> {
         }
         if matches!(ty, "Vec" | "String" | "Table" | "Slice") {
             if let Some(method) = self.prelude_body(ty, name) {
-                return self.run_prelude_body(method, ty, name, values, range);
+                return self.run_prelude_body((method.module, method.body), ty, values, range);
             }
         }
         if matches!(ty, "Table" | "Row" | "Handle") {
@@ -947,8 +947,12 @@ impl<'a> Interpreter<'a> {
                 .map_or_else(|| fault("`Table.new` without its body"), Ok)?;
             let mut fields = Vec::new();
             for variant in variants {
-                let table =
-                    self.run_prelude_body(method, "Table", "new", Vec::new(), range.clone())?;
+                let table = self.run_prelude_body(
+                    (method.module, method.body),
+                    "Table",
+                    Vec::new(),
+                    range.clone(),
+                )?;
                 fields.push((variant, table));
             }
             return Ok(Value::Record {
