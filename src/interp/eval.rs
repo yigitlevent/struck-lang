@@ -989,6 +989,11 @@ impl<'a> Interpreter<'a> {
                 {
                     return self.repr_call(&ty, name, first, arguments);
                 }
+                if crate::typecheck::texts::TEXT_FUNCTIONS.contains(&name.as_str())
+                    && !self.index.methods.contains_key(&(ty.clone(), name.clone()))
+                {
+                    return self.text_call(&ty, name, first, arguments);
+                }
                 if name == "of"
                     && first.is_none()
                     && (crate::typecheck::is_prelude_type(&ty, "Pointer")
@@ -1160,6 +1165,50 @@ impl<'a> Interpreter<'a> {
     }
 
     /// `Union.toRepr(value)` or `Union.tryFromRepr(code)` (06 §15.05 "Numeric codes").
+    /// `Union.toText(value)` or `Union.tryFromText(text)` (06 §15.05.01
+    /// "Text"): a string literal variant's value is its text.
+    fn text_call(
+        &mut self,
+        ty: &SymbolKey,
+        name: &str,
+        first: Option<Value<'a>>,
+        arguments: &'a [Expression],
+    ) -> Eval<'a, Value<'a>> {
+        let values = self.arguments(Vec::new(), first, arguments)?;
+        let [Some(value)] = values.as_slice() else {
+            return unsupported(format!("a partial application of `{}.{name}`", ty.name));
+        };
+        let Value::Str(text) = value else {
+            return fault(format!("`{}.{name}` of `{value:?}`", ty.name));
+        };
+        if name == "toText" {
+            return Ok(Value::Str(text.clone()));
+        }
+        let known = self
+            .index
+            .type_declarations
+            .get(ty)
+            .is_some_and(|declaration| {
+                matches!(&declaration.definition, crate::ast::TypeDefinition::Union(variants)
+                if crate::typecheck::texts::union_texts(variants)
+                    .is_some_and(|texts| texts.contains(&&**text)))
+            });
+        let option = self.type_named("Option")?;
+        Ok(if known {
+            Value::Variant {
+                ty: option,
+                variant: "Some".to_owned(),
+                fields: vec![("value".to_owned(), Value::Str(text.clone()))],
+            }
+        } else {
+            Value::Variant {
+                ty: option,
+                variant: "None".to_owned(),
+                fields: Vec::new(),
+            }
+        })
+    }
+
     fn repr_call(
         &mut self,
         ty: &SymbolKey,

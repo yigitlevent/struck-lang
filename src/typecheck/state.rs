@@ -210,6 +210,7 @@ pub(super) struct Output {
     pub(super) pipeline_names: BTreeMap<NodeKey, super::PipelineName>,
     pub(super) allocations: BTreeMap<NodeKey, Allocation>,
     pub(super) fn_bound_arguments: BTreeSet<NodeKey>,
+    pub(super) text_calls: BTreeSet<NodeKey>,
     /// Expression statements of type `never` (`panic("…");`): a body
     /// ends there as at a `return`.
     pub(super) diverging: BTreeSet<NodeKey>,

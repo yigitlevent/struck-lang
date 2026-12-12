@@ -3,8 +3,8 @@
 
 use super::super::cfg::{LoanId, Op};
 use super::{
-    box_arguments, branch_values, call_parts, holds_arena, is_static_text, partial_arguments,
-    type_holds_reference, without_turbofish, CfgBuilder, BOTH, OWNERSHIP,
+    box_arguments, branch_values, call_parts, holds_arena, partial_arguments, type_holds_reference,
+    without_turbofish, CfgBuilder, BOTH, OWNERSHIP,
 };
 use crate::ast::{RecordInitializer, UnaryOperator};
 use crate::ownership::*;
@@ -87,7 +87,7 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
     /// built from one, a call or place holding one. `Option.None` and a
     /// string literal lend nothing.
     pub(super) fn lends(&self, value: &Expression) -> bool {
-        if is_static_text(value) {
+        if self.is_static_text(value) {
             return false;
         }
         if borrow_operand(value).is_some() || self.is_reference(value) {
@@ -533,6 +533,10 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
         let Some((callee, arguments)) = call_parts(call) else {
             return;
         };
+        // `Keyword.toText(k)` borrows nothing (06 §15.05.01 "Text").
+        if self.is_static_text(call) {
+            return;
+        }
         let (receiver, mode, sources) = self.call_sources(callee);
         let Some(sources) = sources else {
             // An unknown callee (a function value): its single borrowed
@@ -699,7 +703,7 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
                 self.bind_loan(owner, place, mutable, self.range(argument), through);
             } else if super::calls::is_temporary(operand)
                 && !self.is_global_value(operand)
-                && !is_static_text_through(operand)
+                && !self.is_static_text_through(operand)
             {
                 // A scalar is viewed only by a view of its own type.
                 let scalar = self.ty(operand).filter(|ty| is_scalar(ty)).cloned();
@@ -760,13 +764,30 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
             );
         }
     }
-}
 
-/// Static text, under any marks the checker added around it.
-fn is_static_text_through(expression: &Expression) -> bool {
-    match &expression.kind {
-        ExpressionKind::Unary { operand, .. } => is_static_text_through(operand),
-        _ => super::is_static_text(expression),
+    /// Whether `expression` is static text: a string literal, or a
+    /// string literal union's `toText` (06 §15.05.01 "Text"), a `str`
+    /// that borrows nothing a function owns (02 §07.03).
+    pub(super) fn is_static_text(&self, expression: &Expression) -> bool {
+        let call = match &expression.kind {
+            ExpressionKind::Literal(crate::ast::Literal::String(_)) => return true,
+            ExpressionKind::Call { .. } => expression,
+            ExpressionKind::Binary {
+                operator: crate::ast::BinaryOperator::Pipeline,
+                right,
+                ..
+            } if matches!(right.kind, ExpressionKind::Call { .. }) => right,
+            _ => return false,
+        };
+        self.context.types.text_calls.contains(&self.key(call.id))
+    }
+
+    /// Static text, under any marks the checker added around it.
+    fn is_static_text_through(&self, expression: &Expression) -> bool {
+        match &expression.kind {
+            ExpressionKind::Unary { operand, .. } => self.is_static_text_through(operand),
+            _ => self.is_static_text(expression),
+        }
     }
 }
 

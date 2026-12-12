@@ -1,7 +1,7 @@
 //! Calls: arguments, receivers and callees.
 
 use super::super::cfg::{LoanId, Op};
-use super::{call_parts, is_static_text, without_turbofish, CfgBuilder, Sides, BORROW, OWNERSHIP};
+use super::{call_parts, without_turbofish, CfgBuilder, Sides, BORROW, OWNERSHIP};
 use crate::ast::{DeclarationKind, UnaryOperator};
 use crate::ownership::*;
 
@@ -328,7 +328,7 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
             if sides.borrow
                 && self.is_reference(argument)
                 && !matches!(argument.kind, ExpressionKind::Name(_))
-                && !is_static_text(argument)
+                && !self.is_static_text(argument)
             {
                 self.report(
                     "O0004",

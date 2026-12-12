@@ -1,7 +1,7 @@
 //! A function's body, its `from` clause, and what it returns.
 
 use super::super::cfg::{Body, Op, Terminator};
-use super::{branch_values, call_parts, is_static_text, CfgBuilder, ReturnedLocal, BOTH};
+use super::{branch_values, call_parts, CfgBuilder, ReturnedLocal, BOTH};
 use crate::ownership::*;
 
 impl<'c, 'a> CfgBuilder<'c, 'a> {
@@ -225,6 +225,10 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
             }
             return;
         }
+        // `Keyword.toText(k)` returns static text (06 §15.05.01 "Text").
+        if self.is_static_text(value) {
+            return;
+        }
         // A call's result is returnable when everything it borrows from is
         // (02 §06.01): the arguments its `from` clause names, its receiver,
         // or, for a callee without one, its single borrowed argument.
@@ -264,7 +268,7 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
             return;
         }
         // A string literal borrows static text: nothing local (02 §07.03).
-        if is_static_text(value)
+        if self.is_static_text(value)
             || self
                 .local(value)
                 .is_some_and(|place| self.static_text.contains(&place.declaration))

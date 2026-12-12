@@ -11,7 +11,7 @@ What Struck leaves out, in one table so nothing is proposed again without a new 
 
 | Item | Status | Why |
 | --- | --- | --- |
-| A catch-all arm in `match` | Not needed | Or-patterns (06 §15.05.02) let variants share an arm while each is still named. Text and codes become a union with literal variants where they enter the program (row 189). |
+| A catch-all arm in `match` | Not needed | Or-patterns (06 §15.05.02) let variants share an arm while each is still named. Text and codes become a union with literal variants where they enter the program: `tryFromText` and `tryFromRepr` (06 §15.05.01). |
 | Default parameter values | Not needed | The surveyed code uses them only to pass a database handle or a fake of it. A parameter does that. |
 | A function composition operator, `>>` | Not needed | A lambda whose body is one expression composes in one line, `(x) => g(f(x))`, and a pipeline composes at a call ([06 §15.08.01](../design/06-syntax/15.08-function-calls-pipelines-and-lambdas/15.08.01-calls-and-lambdas.md)). No lambda in the examples, the prelude or the benchmarks only composes two named functions. |
 | `break` and `continue` | Not needed | Most index loops that need them exist because a method call borrows the whole record (row 203). `find`, `any` and `takeWhile` (row 132) cover the rest. |

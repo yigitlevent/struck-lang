@@ -47,6 +47,7 @@ mod propagation;
 mod setup;
 mod symbols;
 pub(crate) mod tables;
+pub(crate) mod texts;
 pub(crate) mod threads;
 mod traits;
 mod variants;
@@ -408,6 +409,9 @@ pub struct TypeCheckOutput {
     pub declared_shapes: BTreeMap<SymbolKey, DeclaredShape>,
     /// The call arguments passed for an `Fn`-bounded type parameter: a generic body may call them more than once.
     pub fn_bound_arguments: BTreeSet<NodeKey>,
+    /// Each `Union.toText(value)` call, by its call expression: its `str`
+    /// is static text, borrowing nothing (06 §15.05.01 "Text").
+    pub text_calls: BTreeSet<NodeKey>,
     /// Each place a closure or function value becomes a `dyn Fn`: the
     /// range checked, the coerced type and the `dyn Fn`'s effects (the effects
     /// stage checks them).
@@ -725,6 +729,7 @@ impl<'a> TypeChecker<'a> {
             union_codes: self.declarations.union_codes,
             declared_shapes: self.declarations.declared_shapes,
             fn_bound_arguments: self.output.fn_bound_arguments,
+            text_calls: self.output.text_calls,
             dynamic_coercions,
             view_coercions: self.output.view_coercions,
             lent_types,

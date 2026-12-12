@@ -1550,3 +1550,27 @@ fn accepts_hover_on_a_local_bound_to_the_unit_literal() {
         "the local's type {hover}"
     );
 }
+
+#[test]
+fn accepts_hover_on_a_string_literal_unions_text_function() {
+    let types = "type Keyword = | \"star\" | \"ship\";\n";
+    let source =
+        "let main(): i32 {\n  let found = Keyword.tryFromText(\"star\");\n  return 0;\n}\n";
+    let project = TempProject::with_files("lsp-hover-text", types, source);
+    let uri = main_uri(&project);
+    let mut server = Server::new(Encoding::Utf16);
+    open(&mut server, &uri, source);
+    let offset = source.find("tryFromText").expect("needle");
+    let response = server.request(Request::new(
+        RequestId::from(7),
+        "textDocument/hover".to_owned(),
+        json!({ "textDocument": { "uri": uri },
+                "position": position_of(source, offset, Encoding::Utf16) }),
+    ));
+    let hover = response.result.unwrap_or(Value::Null);
+    let value = hover["contents"]["value"].as_str().unwrap_or_default();
+    assert!(
+        value.contains("let Keyword.tryFromText(text: str): Option<Keyword>"),
+        "the generated function's signature {hover}"
+    );
+}

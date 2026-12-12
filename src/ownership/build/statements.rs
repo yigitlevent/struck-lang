@@ -2,8 +2,8 @@
 
 use super::super::cfg::Op;
 use super::{
-    call_parts, collect_bindings, is_static_text, BindingKind, CfgBuilder, PatternBinding, Scope,
-    Sides, BORROW, BOTH, OWNERSHIP,
+    call_parts, collect_bindings, BindingKind, CfgBuilder, PatternBinding, Scope, Sides, BORROW,
+    BOTH, OWNERSHIP,
 };
 use crate::ast::{Binding, BindingMode, Block, Expression, Pattern, Statement};
 use crate::ownership::*;
@@ -330,7 +330,7 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
         let owner = self.key(binding.id);
         let value = &binding.value;
         let by_value = binding.mode == BindingMode::Value;
-        if by_value && !binding.mutable && is_static_text(value) {
+        if by_value && !binding.mutable && self.is_static_text(value) {
             self.static_text.insert(owner);
         }
         if by_value && call_parts(value).is_some() && self.is_reference(value) {
@@ -345,7 +345,7 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
             && self.is_reference(value)
             && borrow_operand(value).is_none()
             && !matches!(value.kind, ExpressionKind::Name(_))
-            && !is_static_text(value)
+            && !self.is_static_text(value)
         {
             self.report(
                 "O0004",

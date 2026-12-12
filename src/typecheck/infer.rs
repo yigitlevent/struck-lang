@@ -1273,6 +1273,18 @@ impl<'a> TypeChecker<'a> {
                 self.expect_call_result(&ty, expected, module.source.range(span));
                 return Err(ty);
             }
+            // `Keyword.toText(k)`: a string literal union's text.
+            ExpressionKind::Field { value, name }
+                if explicit.is_none()
+                    && self.names_text_union_for(module, value, name).is_some() =>
+            {
+                let union = self
+                    .names_text_union_for(module, value, name)
+                    .expect("checked the qualifier");
+                let ty = self.infer_text_call(module_index, call, name, union, arguments);
+                self.expect_call_result(&ty, expected, module.source.range(span));
+                return Err(ty);
+            }
             // `i32.from(x)`: a numeric conversion.
             ExpressionKind::Field { value, name }
                 if conversions::CONVERSIONS.contains(&name.as_str())

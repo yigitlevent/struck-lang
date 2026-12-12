@@ -472,15 +472,6 @@ fn branch_values(value: &Expression) -> Option<Vec<&Expression>> {
     }
 }
 
-/// Whether `expression` is a string literal: a `str` of static text, which
-/// borrows nothing a function owns (02 §07.03).
-fn is_static_text(expression: &Expression) -> bool {
-    matches!(
-        expression.kind,
-        ExpressionKind::Literal(crate::ast::Literal::String(_))
-    )
-}
-
 fn call_parts(expression: &Expression) -> Option<(&Expression, Vec<&Expression>)> {
     match &expression.kind {
         ExpressionKind::Call { callee, arguments } => Some((callee, arguments.iter().collect())),

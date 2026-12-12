@@ -44,7 +44,7 @@ examples/orrery/
 │   ├── pilot.srd       trait Autopilot, its three impls, Pilot ↔ src/pilot.sr
 │   ├── gauge.srd       trait Gauge, Joules, their impls       ↔ src/gauge.sr
 │   ├── journal.srd     Journal, with a destructor             ↔ src/journal.sr
-│   └── script.srd      Token, ScriptError, Order, Command
+│   └── script.srd      Token, ScriptError, OrderWord, CommandWord, Order, Command
 └── src/                implementations (.sr), one module per file
     ├── main.sr         the scripts, command execution, reports
     ├── script.sr       text → tokens → commands
@@ -66,7 +66,7 @@ examples/orrery/
 | `Vec2` | `Copy`, operator traits, `Mul<f64>` |
 | Stale handles | A crashed ship's row is removed; its pilot's handle then finds nothing and `Vec.retain` drops the pilot |
 | `Event.Crashed` | The removed row's `name` moves into the event: no copy |
-| `script.sr` | Unions with payloads, exhaustive `match`, tuples as results, `try`, `let rec` for nested `repeat` blocks, a function passed as a value (`skipWhile(bytes, at, isLetter)`) |
+| `script.sr` | Unions with payloads, a word read as a union of string literals (`CommandWord.tryFromText`), exhaustive `match`, tuples as results, `try`, `let rec` for nested `repeat` blocks, a function passed as a value (`skipWhile(bytes, at, isLetter)`) |
 | `read` in `main.sr` | An `Arena`: the bytes and tokens of a script are freed together |
 | `nameOf` | A returned borrow with two sources, `from registry, fallback` |
 | `report` | A partial application, `cell($, 9)`; closures that capture; string literals with parts (`"tick {world.tick}: {stars}, …"`) |

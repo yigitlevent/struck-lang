@@ -392,3 +392,27 @@ fn accepts_a_unit_literal_natively() {
         "8",
     );
 }
+
+// 06 §15.05.01 "Text": a known word, an unknown one, a word that differs
+// only in case, and the round trip.
+#[test]
+fn accepts_a_string_literal_union_from_and_to_text_natively() {
+    prints_project(
+        "type Keyword = | \"star\" | \"ship\";\n",
+        "let describe(word: str): str {\n\
+         \x20 return match (Keyword.tryFromText(word)) {\n\
+         \x20   .Some(k) => { Keyword.toText(k) }\n\
+         \x20   .None => { \"unknown\" }\n\
+         \x20 };\n\
+         }\n\
+         let main(): i32 {\n\
+         \x20 print(describe(\"ship\"));\n\
+         \x20 print(describe(\"moon\"));\n\
+         \x20 print(describe(\"Star\"));\n\
+         \x20 print(describe(\"star\"));\n\
+         \x20 print(Keyword.toText(\"ship\"));\n\
+         \x20 return 0;\n\
+         }\n",
+        &["ship", "unknown", "unknown", "star", "ship"],
+    );
+}

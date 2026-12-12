@@ -1578,4 +1578,144 @@ impl<'a> FnLowerer<'_, 'a> {
         self.switch_to(join);
         Ok(Some(self.hold(result)))
     }
+
+    /// `Union.toText(value)` and `Union.tryFromText(text)` (06 §15.05.01
+    /// "Text"): `toText` switches on the tag to each variant's constant
+    /// text; `tryFromText` compares the text with each in declared order.
+    pub(super) fn text_call(
+        &mut self,
+        call: &'a Expression,
+        ty: &SymbolKey,
+        name: &str,
+        arguments: &'a [Expression],
+        loc: Loc,
+    ) -> Lowered<Value> {
+        let variants: Vec<(String, String)> = self
+            .cx
+            .index
+            .type_declarations
+            .get(ty)
+            .and_then(|declaration| match &declaration.definition {
+                crate::ast::TypeDefinition::Union(variants) => {
+                    crate::typecheck::texts::union_texts(variants).map(|texts| {
+                        variants
+                            .iter()
+                            .zip(texts)
+                            .map(|(variant, text)| (variant.name.clone(), text.to_owned()))
+                            .collect()
+                    })
+                }
+                _ => None,
+            })
+            .ok_or_else(|| {
+                self.error(
+                    call.span,
+                    format!("`{}.{name}` on a union that isn't text", ty.name),
+                )
+            })?;
+        let [argument] = arguments else {
+            return Err(self.unsupported(call.span, "a partial application"));
+        };
+        let argument_ty = self.type_of(argument)?;
+        let result_ty = self.type_of(call)?;
+        let Some(value) = self.expression(argument)? else {
+            return Ok(None);
+        };
+        let union_ty = self.cx.ir_type(&Type::Named(ty.clone(), Vec::new()));
+        let union_ty = union_ty.map_err(|message| self.error(call.span, message))?;
+        let result = self.local(result_ty.clone(), None);
+        let join = self.new_block();
+        if name == "toText" {
+            let place = self.operand_place(value, argument_ty, loc);
+            let held = self.temp(IrType::Int(IntKind::U32), Rvalue::Discriminant(place), loc);
+            let switch = self.current;
+            let mut cases = Vec::new();
+            for (variant, text) in &variants {
+                let Some(index) = self.cx.variant(&union_ty, variant) else {
+                    continue;
+                };
+                let block = self.new_block();
+                self.switch_to(block);
+                self.assign(
+                    Place::local(result),
+                    Rvalue::Use(Operand::Const(Constant::Str(text.clone()))),
+                    loc,
+                );
+                self.goto(join, loc);
+                cases.push((index as i128, block));
+            }
+            let default = self.new_block();
+            self.switch_to(switch);
+            self.terminate(
+                TerminatorKind::Switch {
+                    value: held,
+                    cases,
+                    default,
+                },
+                loc,
+            );
+            self.switch_to(default);
+            self.terminate(TerminatorKind::Abort(AbortKind::Unreachable), loc);
+        } else {
+            let (IrType::Named(option), IrType::Named(union_index)) = (&result_ty, &union_ty)
+            else {
+                return Err(self.error(call.span, "`tryFromText` that isn't an `Option`"));
+            };
+            let (option, union_index) = (*option, *union_index);
+            let (Some(some), Some(none)) = (
+                self.cx.variant(&result_ty, "Some"),
+                self.cx.variant(&result_ty, "None"),
+            ) else {
+                return Err(self.error(call.span, "`tryFromText` that isn't an `Option`"));
+            };
+            for (variant, text) in &variants {
+                let Some(index) = self.cx.variant(&union_ty, variant) else {
+                    continue;
+                };
+                let same = self.temp(
+                    IrType::Bool,
+                    Rvalue::Compare(
+                        CmpOp::Eq,
+                        value.clone(),
+                        Operand::Const(Constant::Str(text.clone())),
+                    ),
+                    loc,
+                );
+                let (found_block, next) = (self.new_block(), self.new_block());
+                self.terminate(
+                    TerminatorKind::Branch {
+                        condition: same,
+                        then: found_block,
+                        otherwise: next,
+                    },
+                    loc,
+                );
+                self.switch_to(found_block);
+                let found = self.local(union_ty.clone(), None);
+                self.assign(
+                    Place::local(found),
+                    Rvalue::Aggregate(AggregateKind::Variant(union_index, index), Vec::new()),
+                    loc,
+                );
+                self.assign(
+                    Place::local(result),
+                    Rvalue::Aggregate(
+                        AggregateKind::Variant(option, some),
+                        vec![Operand::Copy(Place::local(found))],
+                    ),
+                    loc,
+                );
+                self.goto(join, loc);
+                self.switch_to(next);
+            }
+            self.assign(
+                Place::local(result),
+                Rvalue::Aggregate(AggregateKind::Variant(option, none), Vec::new()),
+                loc,
+            );
+            self.goto(join, loc);
+        }
+        self.switch_to(join);
+        Ok(Some(self.hold(result)))
+    }
 }

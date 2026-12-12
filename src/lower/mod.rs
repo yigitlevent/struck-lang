@@ -2808,6 +2808,15 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
                 {
                     return self.repr_call(call, &ty, name, arguments, loc);
                 }
+                if crate::typecheck::texts::TEXT_FUNCTIONS.contains(&name.as_str())
+                    && !self
+                        .cx
+                        .index
+                        .methods
+                        .contains_key(&(ty.clone(), name.clone()))
+                {
+                    return self.text_call(call, &ty, name, arguments, loc);
+                }
                 if crate::typecheck::is_box(&ty)
                     && matches!(name.as_str(), "new" | "newIn" | "tryNew" | "tryNewIn")
                 {
