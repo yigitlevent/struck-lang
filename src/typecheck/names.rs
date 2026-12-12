@@ -794,7 +794,7 @@ impl<'a> TypeChecker<'a> {
             ) if integer_suffix(raw).is_none() => {
                 return ty;
             }
-            (Literal::Float(raw), Some(ty @ Type::Float { .. })) if float_suffix(raw).is_none() => {
+            (Literal::Float(raw), Some(ty)) if is_float(&ty) && float_suffix(raw).is_none() => {
                 return ty;
             }
             _ => {}

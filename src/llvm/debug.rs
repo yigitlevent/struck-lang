@@ -95,6 +95,7 @@ impl<'m> Emitter<'m> {
                 },
                 kind.bits(),
             )),
+            IrType::Float(FloatKind::F16) => Some(basic("DW_ATE_float", 16)),
             IrType::Float(FloatKind::F32) => Some(basic("DW_ATE_float", 32)),
             IrType::Float(FloatKind::F64) => Some(basic("DW_ATE_float", 64)),
             IrType::Ptr { target, .. } if target.is_sized() => {

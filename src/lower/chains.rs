@@ -2175,7 +2175,7 @@ fn deref_field(local: u32, index: u32) -> Place {
 
 fn float_zero(ty: &IrType) -> Operand {
     match ty {
-        IrType::Float(FloatKind::F32) => Operand::Const(Constant::Float(0.0, FloatKind::F32)),
+        IrType::Float(kind) => Operand::Const(Constant::Float(0.0, *kind)),
         _ => Operand::Const(Constant::Float(0.0, FloatKind::F64)),
     }
 }

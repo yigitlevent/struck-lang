@@ -50,10 +50,10 @@ impl<'a> Interpreter<'a> {
                 Value::Float(value, _) => value,
                 other => return fault(format!("`{name}` of `{other}`")),
             };
-            let rounded = if *bits == 32 {
-                wide as f32 as f64
-            } else {
-                wide
+            let rounded = match bits {
+                16 => half(wide),
+                32 => wide as f32 as f64,
+                _ => wide,
             };
             return Ok(Value::Float(rounded, *bits));
         }
@@ -158,4 +158,28 @@ fn lay_out(digits: &str, exponent: i32) -> String {
     } else {
         format!("{}.{}", &digits[..whole], &digits[whole..])
     }
+}
+
+/// `value` rounded to the nearest `f16`, ties to even, as one rounding
+/// from `value` (06 §15.09.06): past the largest `f16` is infinity, and NaN
+/// and the sign of zero stay.
+pub(crate) fn half(value: f64) -> f64 {
+    if !value.is_finite() || value == 0.0 {
+        return value;
+    }
+    let magnitude = value.abs();
+    // Half the smallest subnormal, 2^-25, and below round to zero.
+    if magnitude <= f64::powi(2.0, -25) {
+        return 0.0f64.copysign(value);
+    }
+    let exponent = ((magnitude.to_bits() >> 52) & 0x7ff) as i32 - 1023;
+    // An `f16` has 10 fraction bits, and its exponent is at least -14.
+    let quantum = f64::powi(2.0, exponent.max(-14) - 10);
+    let rounded = (magnitude / quantum).round_ties_even() * quantum;
+    let rounded = if rounded > 65504.0 {
+        f64::INFINITY
+    } else {
+        rounded
+    };
+    rounded.copysign(value)
 }

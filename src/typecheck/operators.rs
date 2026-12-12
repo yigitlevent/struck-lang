@@ -83,16 +83,14 @@ impl<'a> TypeChecker<'a> {
                 Some((vec![ty.clone()], Vec::new()))
             }
             "Neg"
-                if matches!(
-                    ty,
-                    Type::Integer { signed: true, .. } | Type::Isize | Type::Float { .. }
-                ) =>
+                if matches!(ty, Type::Integer { signed: true, .. } | Type::Isize)
+                    || is_float(ty) =>
             {
                 Some((Vec::new(), output(ty)))
             }
             "Not" if *ty == Type::Bool => Some((Vec::new(), output(ty))),
             "Ord" | "Number" if numeric => Some((Vec::new(), Vec::new())),
-            "Float" if matches!(ty, Type::Float { .. }) => Some((Vec::new(), Vec::new())),
+            "Float" if is_float(ty) => Some((Vec::new(), Vec::new())),
             "WrappingArithmetic" | "SaturatingArithmetic" | "CheckedArithmetic"
                 if matches!(ty, Type::Integer { .. } | Type::Isize | Type::Usize) =>
             {
@@ -338,6 +336,9 @@ impl<'a> TypeChecker<'a> {
     /// `a == b`: the operands' common type must have `Eq`.
     pub(crate) fn require_eq(&mut self, ty: &Type, range: SourceRange) {
         let ty = self.resolve_type(ty);
+        if ty == HALF {
+            return self.half_operand("equality", range);
+        }
         if matches!(ty, Type::Variable(_) | Type::Error)
             || (!takes_operator_traits(&ty)
                 && !matches!(ty, Type::Reference { .. } | Type::Tuple(_)))

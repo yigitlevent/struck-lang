@@ -770,11 +770,11 @@ impl Parser {
                     .ok_or_else(|| self.error(format!("{code} is not a Unicode scalar")))?;
                 Constant::Char(c)
             }
-            "f32" | "f64" => {
-                let kind = if word == "f32" {
-                    FloatKind::F32
-                } else {
-                    FloatKind::F64
+            "f16" | "f32" | "f64" => {
+                let kind = match word.as_str() {
+                    "f16" => FloatKind::F16,
+                    "f32" => FloatKind::F32,
+                    _ => FloatKind::F64,
                 };
                 self.skip_space();
                 let start = self.at;
@@ -898,6 +898,7 @@ impl Parser {
                     "bool" => IrType::Bool,
                     "char" => IrType::Char,
                     "str" => IrType::Str,
+                    "f16" => IrType::Float(FloatKind::F16),
                     "f32" => IrType::Float(FloatKind::F32),
                     "f64" => IrType::Float(FloatKind::F64),
                     "fn" => IrType::Fn(Box::new(self.signature_rest()?)),

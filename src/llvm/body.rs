@@ -8,8 +8,8 @@ use super::{
 };
 use crate::ir::layout;
 use crate::ir::{
-    Abi, AbortKind, AggregateKind, BinOp, Callee, CastKind, CmpOp, Constant, FloatKind, IntKind,
-    IrType, Loc, Operand, Place, Projection, Root, Rvalue, Signature, TerminatorKind, UnOp,
+    Abi, AbortKind, AggregateKind, BinOp, Callee, CastKind, CmpOp, Constant, IntKind, IrType, Loc,
+    Operand, Place, Projection, Root, Rvalue, Signature, TerminatorKind, UnOp,
 };
 
 impl FnEmitter<'_, '_> {
@@ -512,10 +512,9 @@ impl FnEmitter<'_, '_> {
                     // Truncates toward zero and saturates; NaN is zero.
                     (CastKind::FloatToInt, _, IrType::Int(kind)) => {
                         let how = if kind.signed() { "fptosi" } else { "fptoui" };
-                        let suffix = if source == IrType::Float(FloatKind::F32) {
-                            "f32"
-                        } else {
-                            "f64"
+                        let suffix = match source {
+                            IrType::Float(kind) => kind.name(),
+                            _ => "f64",
                         };
                         let intrinsic = format!("@llvm.{how}.sat.{to}.{suffix}");
                         self.emitter
@@ -527,11 +526,13 @@ impl FnEmitter<'_, '_> {
                     (CastKind::Address, _, _) => value,
                     (CastKind::Bits, _, _) => self.value(format!("bitcast {from} {value} to {to}")),
                     (CastKind::FloatToFloat, _, _) if source == *target => value,
-                    (CastKind::FloatToFloat, IrType::Float(FloatKind::F32), _) => {
-                        self.value(format!("fpext float {value} to double"))
+                    (CastKind::FloatToFloat, IrType::Float(from_kind), IrType::Float(to_kind))
+                        if from_kind < to_kind =>
+                    {
+                        self.value(format!("fpext {from} {value} to {to}"))
                     }
                     (CastKind::FloatToFloat, _, _) => {
-                        self.value(format!("fptrunc double {value} to float"))
+                        self.value(format!("fptrunc {from} {value} to {to}"))
                     }
                     (kind, _, _) => {
                         return Err(format!(

@@ -9,3 +9,4 @@ A value never changes type implicitly: every conversion is a call, and a literal
 3. [Number types and literals](./15.09.03-number-types-and-literals.md): the number types and the type a literal takes.
 4. [Arithmetic and overflow](./15.09.04-arithmetic-and-overflow.md): overflow, wrapping, saturating and checked operations, and floating point.
 5. [Strings](./15.09.05-strings.md): `String`, `str`, `char`, and string literals with parts.
+6. [Half floats](./15.09.06-half-floats.md): `f16`, a float for storage, and its two conversions.

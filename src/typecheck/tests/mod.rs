@@ -14,6 +14,7 @@ mod collections;
 mod derived;
 mod ffi;
 mod generic;
+mod half;
 mod literals;
 mod modes;
 mod parallel;

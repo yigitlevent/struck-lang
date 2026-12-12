@@ -73,6 +73,7 @@ fn accepts_fixed_primitive_sizes() {
             16,
             16,
         ),
+        (Type::Float { bits: 16 }, 2, 2),
         (Type::Float { bits: 32 }, 4, 4),
         (Type::Float { bits: 64 }, 8, 8),
         (Type::Bool, 1, 1),
@@ -135,6 +136,27 @@ fn accepts_record_fields_packed_in_declaration_order() {
             ("c", 16, 4, 0),
             ("d", 20, 1, 0)
         ]
+    );
+}
+// 06 §15.09.06: an `f16` is 2 bytes, aligned to 2, in a record as alone.
+#[test]
+fn accepts_f16_fields_at_two_bytes() {
+    let table = Table::new().with(
+        "Vertex",
+        entry(
+            vec![
+                ("u", Type::Float { bits: 16 }),
+                ("v", Type::Float { bits: 16 }),
+                ("w", i8()),
+            ],
+            vec![],
+        ),
+    );
+    let facts = packed(&Type::Named(key("Vertex"), Vec::new()), &table);
+    assert_eq!((facts.size, facts.alignment), (6, 2), "{facts:?}");
+    assert_eq!(
+        facts.fields.iter().map(|f| f.offset).collect::<Vec<_>>(),
+        vec![0, 2, 4]
     );
 }
 #[test]

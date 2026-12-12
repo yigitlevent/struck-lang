@@ -308,7 +308,7 @@ fn accepts_checked_neg_on_integers() {
     );
 }
 
-// A `u128` holds every value up to 2^128 - 1 (01 §05.01).
+// A `u128` holds every value up to 2^128 - 1 (06 §15.09.06).
 #[test]
 fn accepts_the_largest_u128_literal() {
     returns(
@@ -479,5 +479,37 @@ fn rejects_rounding_infinity_natively() {
   return u16.ceil(one / zero);
 }",
         "panic at src/main.sr:4:10: `u16.ceil`: the float is NaN, infinite or past the range of `u16`",
+    );
+}
+
+// `f16` is LLVM's `half`: `fptrunc` rounds once, as the interpreter does
+// (06 §15.09.06).
+#[test]
+fn accepts_f16_rounding_natively() {
+    returns_project(
+        "type Pair = { a: f16; b: f16; }",
+        "let r(x: f64): f64 { return f64.from(f16.fromLossy(x)); }\
+         let bit(c: bool): i64 { return c ? 1 : 0; }\
+         let main(): i64 {\
+           let zero: f64 = 0.0;\
+           let nan = zero / zero;\
+           let inf = 1.0 / zero;\
+           let mut v: Vec<f16> = Vec.new();\
+           Vec.push(mut v, f16.fromLossy(0.5));\
+           let p = Pair { a: v[0]; b: f16.fromLossy(-2.0); };\
+           return bit(r(65504.0) == 65504.0)\
+             + bit(r(65519.0) == 65504.0) * 10\
+             + bit(r(65520.0) == inf) * 100\
+             + bit(r(1.00048828125) == 1.0) * 1000\
+             + bit(r(1.00146484375) == 1.001953125) * 10000\
+             + bit(r(0.000000059604644775390625) == 0.000000059604644775390625) * 100000\
+             + bit(r(0.0000000298023223876953125) == 0.0) * 1000000\
+             + bit(r(0.00000004470348358154296875) == 0.000000059604644775390625) * 10000000\
+             + bit(r(nan) != r(nan)) * 100000000\
+             + bit(1.0 / r(-0.0) == -inf) * 1000000000\
+             + bit(r(1.00048828125 + 0.0000000000009094947017729282379150390625) == 1.0009765625) * 10000000000\
+             + bit(f32.from(p.a) + f32.from(p.b) == -1.5) * 100000000000;\
+         }",
+        "111111111111",
     );
 }

@@ -86,7 +86,7 @@ impl<'a> TypeChecker<'a> {
         if key.module != ["builtin"] || key.kind != SymbolKind::Type {
             return None;
         }
-        primitive_type(&key.name).filter(is_numeric)
+        primitive_type(&key.name).filter(|ty| is_numeric(ty) || *ty == HALF)
     }
 
     /// `target.name(arguments)`, one of `CONVERSIONS`.
@@ -160,6 +160,10 @@ impl<'a> TypeChecker<'a> {
             }
             return result;
         }
+        if target == HALF || source == HALF {
+            self.check_half_conversion(name, &source, &target, range);
+            return result;
+        }
         let numeric = is_numeric(&source) || self.pending_literal(&source).is_some();
         let target_text = display_type(&target);
         let problem = if source == Type::Error {
@@ -191,6 +195,57 @@ impl<'a> TypeChecker<'a> {
             self.output.diagnostics.push(diagnostic);
         }
         result
+    }
+
+    /// A conversion into or out of `f16`, a float for storage (06 §15.09.06):
+    /// `f16.fromLossy` takes an `f32` or `f64`, and `f32.from` or `f64.from`
+    /// takes an `f16` back. No integer converts to or from it.
+    fn check_half_conversion(
+        &mut self,
+        name: &str,
+        source: &Type,
+        target: &Type,
+        range: SourceRange,
+    ) {
+        if *source == Type::Error {
+            return;
+        }
+        let float_source =
+            is_float(source) || matches!(self.pending_literal(source), Some((_, true)));
+        let target_text = display_type(target);
+        let source_text = display_type(source);
+        let problem = if *target == HALF && *source == HALF {
+            (name == "tryFrom").then(|| {
+                "`tryFrom` converts to an integer type; use `f16.from` for `f16`".to_owned()
+            })
+        } else if *target == HALF {
+            if !float_source {
+                Some(format!(
+                    "`f16.{name}` converts an `f32` or an `f64`, not `{source_text}`; convert through `f32`"
+                ))
+            } else if name == "fromLossy" {
+                None
+            } else {
+                Some(format!(
+                    "`f16.{name}` may lose precision: an `f16` holds fewer values than a float; use `f16.fromLossy`"
+                ))
+            }
+        } else if is_float(target) && name != "tryFrom" {
+            None
+        } else {
+            Some(format!(
+                "an `f16` converts only into `f32` or `f64`, not `{target_text}`; convert through `f32`"
+            ))
+        };
+        if let Some(message) = problem {
+            let mut diagnostic = Diagnostic::error("T0059", message, range.clone());
+            if *target == HALF && float_source && name == "from" {
+                diagnostic
+                    .repairs
+                    .push(rename_method(&range, name, "fromLossy"));
+            }
+            self.output.diagnostics.push(diagnostic);
+        }
     }
 
     /// `target.name(arguments)`, one of `ROUNDINGS`: a float rounded into
@@ -244,8 +299,7 @@ impl<'a> TypeChecker<'a> {
                 source = value;
             }
         }
-        let float = matches!(source, Type::Float { .. })
-            || matches!(self.pending_literal(&source), Some((_, true)));
+        let float = is_float(&source) || matches!(self.pending_literal(&source), Some((_, true)));
         let target_text = display_type(&target);
         let problem = if !is_integer(&target) {
             Some(format!(
@@ -253,6 +307,10 @@ impl<'a> TypeChecker<'a> {
             ))
         } else if source == Type::Error || float {
             None
+        } else if source == HALF {
+            Some(format!(
+                "`{target_text}.{name}` rounds an `f32` or an `f64`, not an `f16`; convert it with `f32.from` first"
+            ))
         } else if self.pending_literal(&source).is_some() {
             Some(format!(
                 "`{target_text}.{name}` rounds a float, not an integer literal; write it as a float (`1.0`)"
@@ -357,6 +415,7 @@ fn widens(source: &Type, target: &Type) -> bool {
         (Type::Integer { bits, .. }, Type::Float { bits: 32 }) => *bits <= 16,
         (Type::Integer { bits, .. }, Type::Float { bits: 64 }) => *bits <= 32,
         (Type::Float { bits: 32 }, Type::Float { bits: 64 }) => true,
+        (Type::Float { bits: 16 }, Type::Float { bits: 32 | 64 }) => true,
         _ => false,
     }
 }

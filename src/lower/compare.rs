@@ -348,10 +348,10 @@ impl<'a> FnLowerer<'_, 'a> {
             IrType::Float(kind) if !equality => {
                 let key = |this: &mut Self, place: Place| {
                     let key = this.total_order_key(Operand::Copy(place), kind, loc);
-                    let int = if kind == ir::FloatKind::F32 {
-                        IntKind::I32
-                    } else {
-                        IntKind::I64
+                    let int = match kind {
+                        ir::FloatKind::F16 => IntKind::I16,
+                        ir::FloatKind::F32 => IntKind::I32,
+                        ir::FloatKind::F64 => IntKind::I64,
                     };
                     let local = this.local(IrType::Int(int), None);
                     this.assign(Place::local(local), Rvalue::Use(key), loc);

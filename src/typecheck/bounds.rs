@@ -633,10 +633,10 @@ impl<'a> TypeChecker<'a> {
                                     | Type::Variable(_)
                                     | Type::Error
                             ),
-                            ArgumentShape::Float => matches!(
-                                parameter,
-                                Type::Float { .. } | Type::Variable(_) | Type::Error
-                            ),
+                            ArgumentShape::Float => {
+                                is_float(&parameter)
+                                    || matches!(parameter, Type::Variable(_) | Type::Error)
+                            }
                             ArgumentShape::Placeholder => true,
                             ArgumentShape::Typed(ty) => {
                                 compatible(&parameter, &self.resolve_type(ty))

@@ -317,7 +317,15 @@ impl<'a> Scanner<'a> {
                         | "usize"
                 )
             };
-            if !valid {
+            // An `f16` has no literal (06 §15.09.06).
+            if suffix_text == "f16" {
+                self.error(
+                    "L0005",
+                    "an `f16` has no literal: write `f16.fromLossy(1.5)`",
+                    suffix_start,
+                    self.pos,
+                );
+            } else if !valid {
                 self.error(
                     "L0005",
                     "invalid numeric literal suffix",

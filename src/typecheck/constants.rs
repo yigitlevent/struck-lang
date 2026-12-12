@@ -52,6 +52,7 @@ impl<'a> TypeChecker<'a> {
                 context: context.to_owned(),
             }),
             ty if is_numeric(&ty) => {}
+            HALF => self.half_operand(context, module.source.range(span)),
             ty => self.error(
                 "T0019",
                 format!(
@@ -61,6 +62,18 @@ impl<'a> TypeChecker<'a> {
                 module.source.range(span),
             ),
         }
+    }
+
+    /// An `f16` as an operand: it stores a float and does no arithmetic and
+    /// no comparison (06 §15.09.06).
+    pub(crate) fn half_operand(&mut self, context: &str, range: SourceRange) {
+        self.error(
+            "T0019",
+            format!(
+                "{context} requires a numeric type, and `f16` only stores a float; convert it with `f32.from` first"
+            ),
+            range,
+        );
     }
 
     /// The one type of the branches of an `if`, `match` or ternary used as

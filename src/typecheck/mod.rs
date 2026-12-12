@@ -920,6 +920,7 @@ pub fn primitive_type(name: &str) -> Option<Type> {
         },
         "isize" => Type::Isize,
         "usize" => Type::Usize,
+        "f16" => Type::Float { bits: 16 },
         "f32" => Type::Float { bits: 32 },
         "f64" => Type::Float { bits: 64 },
         _ => return None,
@@ -940,12 +941,19 @@ fn float_suffix(raw: &str) -> Option<&str> {
         .find(|suffix| raw.ends_with(suffix))
 }
 
+/// A number type: arithmetic, comparison and literals. `f16` is stored
+/// and converted only, so it is no number (06 §15.09.06).
 fn is_numeric(ty: &Type) -> bool {
-    matches!(
-        ty,
-        Type::Integer { .. } | Type::Isize | Type::Usize | Type::Float { .. }
-    )
+    matches!(ty, Type::Integer { .. } | Type::Isize | Type::Usize) || is_float(ty)
 }
+
+/// `f32` or `f64`: a float that computes. `f16` is stored only.
+pub(crate) fn is_float(ty: &Type) -> bool {
+    matches!(ty, Type::Float { bits: 32 | 64 })
+}
+
+/// `f16`, the 16-bit float for storage (06 §15.09.06).
+pub(crate) const HALF: Type = Type::Float { bits: 16 };
 
 /// Every variable left in `ty`.
 fn unresolved_variables(ty: &Type, found: &mut BTreeSet<u32>) {

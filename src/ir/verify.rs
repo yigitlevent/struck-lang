@@ -973,7 +973,7 @@ impl<'a> Verifier<'a> {
                     (CastKind::FloatToInt, IrType::Float(_), IrType::Int(_)) => true,
                     (CastKind::FloatToFloat, IrType::Float(_), IrType::Float(_)) => true,
                     (CastKind::Bits, IrType::Float(float), IrType::Int(int)) => {
-                        int.bits() == if *float == FloatKind::F32 { 32 } else { 64 }
+                        int.bits() == float.bits()
                     }
                     (
                         CastKind::ArrayToSlice,

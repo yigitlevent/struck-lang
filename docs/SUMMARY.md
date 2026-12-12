@@ -238,6 +238,7 @@
       - [§15.09.03 Number types and literals](design/06-syntax/15.09-explicit-conversions/15.09.03-number-types-and-literals.md)
       - [§15.09.04 Arithmetic and overflow](design/06-syntax/15.09-explicit-conversions/15.09.04-arithmetic-and-overflow.md)
       - [§15.09.05 Strings](design/06-syntax/15.09-explicit-conversions/15.09.05-strings.md)
+      - [§15.09.06 Half floats](design/06-syntax/15.09-explicit-conversions/15.09.06-half-floats.md)
     - [§15.10 Control flow](design/06-syntax/15.10-control-flow.md)
     - [§15.11 Expression precedence](design/06-syntax/15.11-expression-precedence.md)
     - [§15.12 Modules, visibility, and imports](design/06-syntax/15.12-modules-visibility-and-imports.md)

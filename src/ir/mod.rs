@@ -136,6 +136,8 @@ impl IntKind {
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum FloatKind {
+    /// A float for storage only (06 §15.09.06).
+    F16,
     F32,
     F64,
 }
@@ -143,8 +145,17 @@ pub enum FloatKind {
 impl FloatKind {
     pub fn name(self) -> &'static str {
         match self {
+            FloatKind::F16 => "f16",
             FloatKind::F32 => "f32",
             FloatKind::F64 => "f64",
+        }
+    }
+
+    pub fn bits(self) -> u32 {
+        match self {
+            FloatKind::F16 => 16,
+            FloatKind::F32 => 32,
+            FloatKind::F64 => 64,
         }
     }
 }

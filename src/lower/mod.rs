@@ -1030,10 +1030,10 @@ fn round(value: f64, bits: u8) -> f64 {
 }
 
 fn float_kind(bits: u8) -> FloatKind {
-    if bits == 32 {
-        FloatKind::F32
-    } else {
-        FloatKind::F64
+    match bits {
+        16 => FloatKind::F16,
+        32 => FloatKind::F32,
+        _ => FloatKind::F64,
     }
 }
 

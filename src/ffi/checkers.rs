@@ -244,6 +244,17 @@ pub(super) fn check_crossing_type(
             );
         }
         Type::Unit => {} // void result
+        // An `f16` crosses only as a field of a `@repr(C)` record (04 §12.05).
+        Type::Float { bits: 16 } => {
+            push_abi(
+                module,
+                span,
+                format!(
+                    "`{label}` type `f16` crosses the C ABI only as a field of a `@repr(C)` record"
+                ),
+                diagnostics,
+            );
+        }
         // A C function that doesn't return (`_Noreturn`).
         Type::Never if as_result => {}
         Type::Never => {

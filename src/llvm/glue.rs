@@ -126,6 +126,11 @@ impl<'m> Emitter<'m> {
                 let value = body.value(format!("load double, ptr {p}"));
                 body.line(format!("call void @struck_w_f64(double {value})"));
             }
+            IrType::Float(FloatKind::F16) => {
+                let half = body.value(format!("load half, ptr {p}"));
+                let value = body.value(format!("fpext half {half} to float"));
+                body.line(format!("call void @struck_w_f32(float {value})"));
+            }
             IrType::Float(FloatKind::F32) => {
                 let value = body.value(format!("load float, ptr {p}"));
                 body.line(format!("call void @struck_w_f32(float {value})"));

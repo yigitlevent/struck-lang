@@ -302,6 +302,7 @@ impl<'a> FnLowerer<'_, 'a> {
     /// the sign is set.
     pub(super) fn total_order_key(&mut self, value: Operand, kind: FloatKind, loc: Loc) -> Operand {
         let (int, unsigned, nan) = match kind {
+            FloatKind::F16 => (IntKind::I16, IntKind::U16, 0x7e00),
             FloatKind::F32 => (IntKind::I32, IntKind::U32, 0x7fc0_0000),
             FloatKind::F64 => (IntKind::I64, IntKind::U64, 0x7ff8_0000_0000_0000),
         };
