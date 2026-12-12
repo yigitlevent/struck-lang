@@ -392,7 +392,10 @@ impl Walk<'_> {
                         self.expression(guard);
                     }
                     self.block(&arm.block);
-                    self.skip_semicolon_after(arm.block.span.end);
+                    // A let-else's `;` ends its statement (06 §15.10).
+                    if !arm.from_let_else {
+                        self.skip_semicolon_after(arm.block.span.end);
+                    }
                 }
             }
             ExpressionKind::Turbofish { value, arguments } => {

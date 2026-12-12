@@ -9,11 +9,16 @@ impl<'a> Parser<'a> {
         let start = self.current().span.start;
         self.expect_symbol(Symbol::LeftBrace, "expected `{` to begin block");
         let mut statements = Vec::new();
+        // Each let-else with the number of statements before it.
+        let mut let_elses: Vec<(usize, LetElse)> = Vec::new();
         let mut tail = None;
         while !self.at_eof() && !self.at_symbol(Symbol::RightBrace) {
             let before = self.position;
             match self.parse_statement(allow_tail) {
                 Some(ParsedStatement::Statement(statement)) => statements.push(statement),
+                Some(ParsedStatement::LetElse(let_else)) => {
+                    let_elses.push((statements.len(), let_else));
+                }
                 Some(ParsedStatement::Tail(expression)) => {
                     tail = Some(Box::new(expression));
                     break;
@@ -30,14 +35,119 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect_symbol(Symbol::RightBrace, "expected `}` to close block");
+        let end = self.previous().span.end;
+        // The last let-else first: each takes the statements after it.
+        while let Some((at, let_else)) = let_elses.pop() {
+            let rest = Block {
+                statements: statements.split_off(at),
+                tail: tail.take(),
+                span: Span {
+                    start: let_else.span.end,
+                    end,
+                },
+            };
+            let gives_value = rest.tail.is_some();
+            let span = let_else.span;
+            let matched = self.let_else_match(let_else, rest);
+            if gives_value {
+                tail = Some(Box::new(matched));
+            } else {
+                statements.push(Statement::Expression {
+                    expression: Box::new(matched),
+                    discarded: false,
+                    span,
+                });
+            }
+        }
         Some(Block {
             statements,
             tail,
+            span: Span { start, end },
+        })
+    }
+
+    /// `match (value) { pattern => { rest } _ => otherwise }` for a
+    /// let-else (06 §15.10 "Let-else"): the `match` has the written
+    /// statement's range, the arms the pattern's and the `else` block's.
+    fn let_else_match(&mut self, let_else: LetElse, rest: Block) -> Expression {
+        let ignore = Pattern {
+            id: self.node_id(),
+            kind: PatternKind::Ignore,
+            span: let_else.else_span,
+        };
+        let taken = MatchArm {
+            span: let_else.pattern.span,
+            pattern: let_else.pattern,
+            guard: None,
+            block: rest,
+            from_let_else: true,
+        };
+        let left = MatchArm {
+            span: let_else.otherwise.span,
+            pattern: ignore,
+            guard: None,
+            block: let_else.otherwise,
+            from_let_else: true,
+        };
+        Expression {
+            id: self.node_id(),
+            kind: ExpressionKind::Match {
+                scrutinee: Box::new(let_else.value),
+                arms: vec![taken, left],
+            },
+            span: let_else.span,
+        }
+    }
+
+    /// `let <pattern> = <value> else <block>;` after its `let` (06 §15.10
+    /// "Let-else"), at `start`. A tuple pattern with no `else` is a
+    /// destructuring `let`.
+    fn parse_let_pattern(&mut self, start: u32) -> Option<ParsedStatement> {
+        let pattern = self.parse_pattern()?;
+        let tuple = matches!(pattern.kind, PatternKind::Tuple(_));
+        self.expect_symbol(Symbol::Assign, "expected `=` after a `let` pattern");
+        let value = self.parse_expression()?;
+        if tuple && !self.at_keyword(Keyword::Else) {
+            self.check_let_pattern(&pattern, true);
+            self.expect_symbol(
+                Symbol::Semicolon,
+                "expected `;` after a destructuring `let`",
+            );
+            return Some(ParsedStatement::Statement(Statement::Destructure {
+                pattern,
+                value: Box::new(value),
+                span: Span {
+                    start,
+                    end: self.previous().span.end,
+                },
+            }));
+        }
+        let else_span = self.current().span;
+        if !self.take_keyword(Keyword::Else) {
+            self.unexpected(
+                "expected `else` and a block that leaves: a variant pattern may not match, as in `let .Some(x) = o else { return 0; };`",
+            );
+            return None;
+        }
+        if !self.at_symbol(Symbol::LeftBrace) {
+            self.unexpected("expected a block after `else`, as in `else { return 0; }`");
+            return None;
+        }
+        let otherwise = self.parse_block(false)?;
+        self.expect_symbol(
+            Symbol::Semicolon,
+            "expected `;` after the `else` block of a `let`",
+        );
+        Some(ParsedStatement::LetElse(LetElse {
+            pattern,
+            value,
+            otherwise,
+            else_span,
             span: Span {
                 start,
                 end: self.previous().span.end,
             },
-        })
+        }))
     }
 
     /// A destructuring `let` binds every element by value, so its pattern
@@ -85,27 +195,18 @@ impl<'a> Parser<'a> {
                     },
                 }))
             }
-            // `let (a, b) = value;` destructures a tuple.
+            // `let (a, b) = value;` destructures a tuple; `let .Some(x) =
+            // value else { … };` and `let Shape.Circle { r } = …` bind or
+            // leave (06 §15.10 "Let-else").
             TokenKind::Keyword(Keyword::Let)
-                if matches!(self.peek_n(1).kind, TokenKind::Symbol(Symbol::LeftParen)) =>
+                if matches!(
+                    self.peek_n(1).kind,
+                    TokenKind::Symbol(Symbol::LeftParen | Symbol::Dot)
+                ) || (matches!(self.peek_n(1).kind, TokenKind::Identifier)
+                    && matches!(self.peek_n(2).kind, TokenKind::Symbol(Symbol::Dot))) =>
             {
                 let start = self.bump().span.start;
-                let pattern = self.parse_pattern()?;
-                self.check_let_pattern(&pattern, true);
-                self.expect_symbol(Symbol::Assign, "expected `=` in a destructuring `let`");
-                let value = self.parse_expression()?;
-                self.expect_symbol(
-                    Symbol::Semicolon,
-                    "expected `;` after a destructuring `let`",
-                );
-                Some(ParsedStatement::Statement(Statement::Destructure {
-                    pattern,
-                    value: Box::new(value),
-                    span: Span {
-                        start,
-                        end: self.previous().span.end,
-                    },
-                }))
+                self.parse_let_pattern(start)
             }
             TokenKind::Keyword(Keyword::Let) => {
                 let start = self.bump().span.start;

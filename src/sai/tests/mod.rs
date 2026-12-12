@@ -23,6 +23,7 @@ mod impact;
 mod implementations;
 mod imports;
 mod layout;
+mod let_else;
 mod modes;
 mod nominal;
 mod performance;

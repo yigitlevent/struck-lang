@@ -6,7 +6,6 @@
 
 | # | Item | Preq. | Work | Estimate | Complexity | Impact | Why it matters |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| <a id="row-211"></a>211 | Bind a value or leave the function | — | One form that takes the value out of an `Option` or a `Result`, or else runs a block that leaves the function. `try` does this in a function that returns `Option` or `Result`; every other function writes a `match`. New surface syntax, so the row states first whether the parser can turn it into a `match`. A default for an absent value is not part of this: `Option.unwrapOr` and `Result.unwrapOr` give it. | 3–5 days | Medium | Medium | The common "if this is absent, stop here" takes one line. A surveyed Rust project has about 290 `let … else`; a TypeScript one has 546 `?.`. |
 
 ## Types and inference
 

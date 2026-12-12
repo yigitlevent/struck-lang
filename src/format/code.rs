@@ -32,9 +32,69 @@ fn statement_span(statement: &Statement) -> Span {
 /// The one statement or value of a block that may print on one line.
 fn single(block: &Block) -> Option<Content<'_>> {
     match (block.statements.as_slice(), &block.tail) {
+        ([Statement::Expression { expression, .. }], None) if let_else(expression).is_some() => {
+            None
+        }
         ([statement], None) => Some(Content::Statement(statement)),
+        ([], Some(tail)) if let_else(tail).is_some() => None,
         ([], Some(tail)) => Some(Content::Tail(tail)),
         _ => None,
+    }
+}
+
+/// A `match` the parser made from `let <pattern> = <value> else <block>;`
+/// (06 §15.10 "Let-else"): its value and arms.
+fn let_else(expression: &Expression) -> Option<(&Expression, &[MatchArm])> {
+    match &expression.kind {
+        ExpressionKind::Match { scrutinee, arms }
+            if arms.len() == 2 && arms.iter().all(|arm| arm.from_let_else) =>
+        {
+            Some((scrutinee, arms))
+        }
+        _ => None,
+    }
+}
+
+/// What a block prints, one line each, in order.
+enum Item<'t> {
+    Statement(&'t Statement),
+    /// A let-else statement as written; the statements after it follow.
+    LetElse(&'t Expression),
+    Tail(&'t Expression),
+}
+
+impl Item<'_> {
+    fn span(&self) -> Span {
+        match self {
+            Item::Statement(statement) => statement_span(statement),
+            Item::LetElse(expression) | Item::Tail(expression) => expression.span,
+        }
+    }
+}
+
+/// A block's statements and value as written: a let-else's `match`
+/// becomes its statement, then the rest of the block it took.
+fn items<'t>(block: &'t Block, out: &mut Vec<Item<'t>>) {
+    for statement in &block.statements {
+        match statement {
+            Statement::Expression { expression, .. } => match let_else(expression) {
+                Some((_, arms)) => {
+                    out.push(Item::LetElse(expression));
+                    items(&arms[0].block, out);
+                }
+                None => out.push(Item::Statement(statement)),
+            },
+            _ => out.push(Item::Statement(statement)),
+        }
+    }
+    if let Some(tail) = &block.tail {
+        match let_else(tail) {
+            Some((_, arms)) => {
+                out.push(Item::LetElse(tail));
+                items(&arms[0].block, out);
+            }
+            None => out.push(Item::Tail(tail)),
+        }
     }
 }
 
@@ -87,12 +147,10 @@ impl Builder<'_> {
         // A `for` over a pattern starts its body with a statement the parser
         // made from the header: it is not written inside the braces.
         let inside_start = self.tokens[open].span.end;
-        let statements: Vec<&Statement> = block
-            .statements
-            .iter()
-            .filter(|statement| statement_span(statement).start >= inside_start)
-            .collect();
-        let empty = statements.is_empty() && block.tail.is_none();
+        let mut written = Vec::new();
+        items(block, &mut written);
+        written.retain(|item| item.span().start >= inside_start);
+        let empty = written.is_empty();
         let inside = Span {
             start: self.tokens[open].span.end,
             end: self.tokens[close].span.start,
@@ -104,22 +162,16 @@ impl Builder<'_> {
         }
         let inner = self.indented(|builder, docs| {
             builder.line(Doc::Hard, docs);
-            let mut spans: Vec<Span> = statements.iter().map(|s| statement_span(s)).collect();
-            if let Some(tail) = &block.tail {
-                spans.push(tail.span);
-            }
+            let spans: Vec<Span> = written.iter().map(Item::span).collect();
             let ends = builder.ends(&spans, close);
-            let count = statements.len();
             let pieces = ends
                 .into_iter()
-                .enumerate()
-                .map(|(index, end)| {
-                    builder.piece(end, |builder, docs| {
-                        if index < count {
-                            builder.statement(statements[index], docs);
-                        } else if let Some(tail) = &block.tail {
-                            builder.child(tail, docs);
-                        }
+                .zip(&written)
+                .map(|(end, item)| {
+                    builder.piece(end, |builder, docs| match item {
+                        Item::Statement(statement) => builder.statement(statement, docs),
+                        Item::LetElse(expression) => builder.let_else(expression, docs),
+                        Item::Tail(tail) => builder.child(tail, docs),
                     })
                 })
                 .collect();
@@ -129,6 +181,22 @@ impl Builder<'_> {
         out.push(inner);
         self.line(Doc::Hard, out);
         self.emit(close, out);
+    }
+
+    /// `let <pattern> = <value> else { … };` as written: a one-statement
+    /// `else` block stays on the line when it fits (06 §15.10 "Let-else").
+    fn let_else(&mut self, expression: &Expression, out: &mut Vec<Doc>) {
+        let Some((value, arms)) = let_else(expression) else {
+            return;
+        };
+        self.child(value, out);
+        let otherwise = &arms[1].block;
+        if single(otherwise).is_some() && !self.has_comment_in(otherwise.span) {
+            let docs = self.short_block(otherwise);
+            out.push(Doc::group(docs, Fit::Width));
+        } else {
+            self.block(otherwise, out);
+        }
     }
 
     pub(super) fn statement(&mut self, statement: &Statement, out: &mut Vec<Doc>) {

@@ -832,6 +832,11 @@ fn expression_always_returns(
     diverges: &dyn Fn(&Expression) -> bool,
 ) -> bool {
     match &expression.kind {
+        // A let-else's `else` block leaves, or T0096 says so: the rest of
+        // the block decides (06 §15.10 "Let-else").
+        ExpressionKind::Match { arms, .. } if arms.first().is_some_and(|arm| arm.from_let_else) => {
+            block_always_returns(&arms[0].block, diverges)
+        }
         ExpressionKind::Match { arms, .. } => {
             !arms.is_empty()
                 && arms

@@ -998,6 +998,12 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         cause: "`@derive` is not an attribute: `Clone`, `Eq`, `Ord` and `Show` come from a type's parts with nothing written, `Copy` is stated with `when Copy;` in the type's block, and no other trait is derived (01 §05.04.07).",
     },
     DiagnosticCode {
+        code: "T0096",
+        summary: "The `else` block of a let-else can finish",
+        rule: "types.let_else_falls_through",
+        cause: "`let <pattern> = <value> else { … };` binds the pattern's names for the rest of the block, so its `else` block must leave the function on every path: end it with `return`, a `panic` or another call of type `never` (06 §15.10 \"Let-else\").",
+    },
+    DiagnosticCode {
         code: "T0097",
         summary: "A writable view of a slice written `ViewMut<Slice<T>>`",
         rule: "type.slice_mut_name",

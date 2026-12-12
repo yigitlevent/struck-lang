@@ -1024,3 +1024,52 @@ fn rejects_codes_on_a_union_with_an_adopted_schema_and_reports_a_range_once() {
         "{cascade:?}"
     );
 }
+
+// An arm whose block returns on every path is `never`, so it joins any
+// arm type (01 §05.02 "`never`").
+#[test]
+fn accepts_a_match_arm_that_returns_beside_a_value() {
+    let diagnostics = check_source(
+        "",
+        "let f(o: Option<i32>): i32 { let v = match (o) { .Some(x) => { x + 1 } .None => { return -1; } }; return v; }",
+    );
+    assert!(
+        diagnostics.is_empty(),
+        "the `.None` arm leaves {diagnostics:?}"
+    );
+}
+
+// A let-else before a block's value: the `else` block leaves, so the
+// rest of the block gives the value (06 §15.10 "Let-else").
+#[test]
+fn accepts_let_else_before_a_value() {
+    let diagnostics = check_source(
+        "",
+        "let f(o: Option<i32>, flag: bool): i32 { let v = match (flag) { true => { let .Some(x) = o else { return -1; }; x + 1 } false => { 0 } }; return v; }",
+    );
+    assert!(
+        diagnostics.is_empty(),
+        "the rest gives the value {diagnostics:?}"
+    );
+}
+
+// The `else` block of a let-else that can finish is T0096, and the
+// function's missing return isn't reported beside it.
+#[test]
+fn rejects_let_else_whose_else_block_falls_through() {
+    let diagnostics = check_source(
+        "",
+        "let f(o: Option<i32>): i32 { let .Some(x) = o else { let y = 1; }; return x; }\nlet g(o: Option<i32>): unit { let .Some(x) = o else { }; }",
+    );
+    assert_eq!(codes(&diagnostics), ["T0096", "T0096"], "{diagnostics:?}");
+}
+
+// A let-else whose pattern always matches is no overlap.
+#[test]
+fn accepts_let_else_with_a_pattern_that_always_matches() {
+    let diagnostics = check_source(
+        "",
+        "let f(p: (i32, i32)): i32 { let (a, b) = p else { return 0; }; return a + b; }",
+    );
+    assert!(diagnostics.is_empty(), "no overlap {diagnostics:?}");
+}

@@ -833,6 +833,10 @@ pub struct MatchArm {
     pub guard: Option<Expression>,
     pub block: Block,
     pub span: Span,
+    /// Written as `let <pattern> = <value> else <block>;` (06 §15.10
+    /// "Let-else"): the first arm is the rest of the block, the second the
+    /// `else` block, which must leave.
+    pub from_let_else: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]

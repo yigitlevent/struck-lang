@@ -1111,6 +1111,7 @@ impl<'a> Parser<'a> {
                     start: arm_span_start,
                     end: self.previous().span.end,
                 },
+                from_let_else: false,
             });
         }
         self.expect_symbol(Symbol::RightBrace, "expected `}` after match arms");
