@@ -380,6 +380,24 @@ fn accepts_symbol_at_a_builtin_conversion() {
     );
 }
 
+// 06 §15.09 "Float to integer": a rounding is a function of the integer
+// type, from the float to the `Option` of its `try` form.
+#[test]
+fn accepts_symbol_at_a_builtin_rounding() {
+    let source =
+        "let main(): i32 { let x: f64 = 2.5; let w = u8.tryRound(x); return i32.floor(x); }";
+    let project = temp_project(AT_TYPES, source);
+    let sai = sai(&project);
+    let target = symbol_at(&sai, source, "tryRound", 0, 0);
+    assert!(
+        target["symbol"]
+            == json!({ "module": "builtin", "name": "u8.tryRound", "kind": "function" })
+            && target["type"]["parameters"][0]["name"] == "f64"
+            && target["type"]["result"]["name"] == "Option",
+        "the rounding and its type {target:?}"
+    );
+}
+
 #[test]
 fn accepts_symbol_at_in_a_file_with_a_parse_error() {
     let types = "type Point = { x: i32; y: i32; }";

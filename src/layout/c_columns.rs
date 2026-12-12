@@ -196,6 +196,7 @@ fn c_type(ty: &Type, table: &TypeTable) -> Option<String> {
         }
         Type::Isize => Some("intptr_t".to_owned()),
         Type::Usize => Some("size_t".to_owned()),
+        Type::Float { bits: 16 } => Some("_Float16".to_owned()),
         Type::Float { bits: 32 } => Some("float".to_owned()),
         Type::Float { .. } => Some("double".to_owned()),
         Type::Named(key, arguments) if arguments.is_empty() => {

@@ -54,6 +54,7 @@ impl Lowerer<'_> {
                 },
                 loc: None,
             },
+            inlined_at: None,
         }];
         self.module.functions.push(ir::Function {
             symbol: symbol.clone(),
@@ -96,10 +97,12 @@ impl Lowerer<'_> {
                     destination: Some(Place::local(1)),
                     next: Some(1),
                 }),
+                inlined_at: None,
             },
             ir::Block {
                 statements: Vec::new(),
                 terminator: terminator(TerminatorKind::Return(Operand::Const(Constant::Unit))),
+                inlined_at: None,
             },
         ];
         self.module.functions.push(ir::Function {

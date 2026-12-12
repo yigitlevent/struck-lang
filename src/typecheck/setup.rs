@@ -14,9 +14,14 @@ impl<'a> TypeChecker<'a> {
                         name: type_decl.name.clone(),
                         kind: SymbolKind::Type,
                     };
-                    self.declarations
-                        .type_definitions
-                        .insert(key, (module_index, type_decl.clone()));
+                    // An alias names another type and has no shape of its
+                    // own (01 §05.08).
+                    let definitions = if matches!(type_decl.definition, TypeDefinition::Alias(_)) {
+                        &mut self.declarations.aliases
+                    } else {
+                        &mut self.declarations.type_definitions
+                    };
+                    definitions.insert(key, (module_index, type_decl.clone()));
                 }
             }
         }
@@ -62,6 +67,7 @@ impl<'a> TypeChecker<'a> {
                 TypeDefinition::Record(fields) | TypeDefinition::Schema(fields) => {
                     super::ShapeBody::Record(convert(self, fields))
                 }
+                TypeDefinition::Alias(_) => super::ShapeBody::Record(Vec::new()),
                 // After the check, a nominal value is a record of one
                 // field, its base (01 §05.07): its layout is the base's.
                 TypeDefinition::Nominal(base) => {
@@ -168,6 +174,7 @@ impl<'a> TypeChecker<'a> {
                     .map(|field| (&field.ty, field.span))
                     .collect(),
                 TypeDefinition::Nominal(base) => vec![(base, declaration.span)],
+                TypeDefinition::Alias(_) => Vec::new(),
             };
             let targets = fields
                 .into_iter()
@@ -264,7 +271,7 @@ impl<'a> TypeChecker<'a> {
                 TypeDefinition::Schema(fields) => {
                     self.validate_field_declarations(module, fields);
                 }
-                TypeDefinition::Nominal(_) => {}
+                TypeDefinition::Nominal(_) | TypeDefinition::Alias(_) => {}
             }
         }
     }

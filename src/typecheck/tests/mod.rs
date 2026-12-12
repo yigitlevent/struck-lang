@@ -5,7 +5,9 @@ use crate::resolver::{resolve_project, CaptureKind, SymbolKind};
 use crate::test_support::TempProject;
 use std::path::PathBuf;
 
+mod aliases;
 mod alloc;
+mod assets;
 mod basics;
 mod borrow;
 mod closure;
@@ -13,6 +15,7 @@ mod collections;
 mod derived;
 mod ffi;
 mod generic;
+mod half;
 mod literals;
 mod modes;
 mod parallel;
@@ -57,7 +60,7 @@ impl TempProject {
     }
 }
 
-// A field reached through `&mut` is writable.
+// A field reached through a `mut` parameter is writable.
 const BOX_TYPE: &str = "type Bin = { v: i32; }";
 
 // Generics.

@@ -221,7 +221,7 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
                 self.expression(value, false, sides);
                 self.expression(index, false, sides);
             }
-            ExpressionKind::Tuple(elements) => {
+            ExpressionKind::Tuple(elements) | ExpressionKind::ArrayLiteral(elements) => {
                 for element in elements {
                     self.expression(element, true, sides);
                 }

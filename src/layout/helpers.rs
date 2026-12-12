@@ -14,7 +14,7 @@ pub(super) fn primitive_layout(name: &str, target: &Target) -> Option<(u64, u64)
     let pointer = target.pointer_size;
     Some(match name {
         "u8" | "i8" | "bool" => (1, 1),
-        "u16" | "i16" => (2, 2),
+        "u16" | "i16" | "f16" => (2, 2),
         "u32" | "i32" | "f32" => (4, 4),
         "u64" | "i64" | "f64" => (8, 8),
         "isize" | "usize" => (pointer, pointer),

@@ -99,7 +99,7 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn is_float_hint(&self, ty: &Type) -> bool {
         match self.pending_literal(ty) {
             Some((_, float)) => float,
-            None => matches!(self.resolve_type(ty), Type::Float { .. }),
+            None => is_float(&self.resolve_type(ty)),
         }
     }
 
@@ -240,7 +240,7 @@ impl<'a> TypeChecker<'a> {
 
 fn is_number_of_kind(ty: &Type, float: bool) -> bool {
     if float {
-        matches!(ty, Type::Float { .. })
+        is_float(ty)
     } else {
         matches!(ty, Type::Integer { .. } | Type::Isize | Type::Usize)
     }

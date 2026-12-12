@@ -23,6 +23,7 @@ pub fn llvm_type(ty: &IrType) -> Result<String, String> {
         IrType::Bool => "i1".to_owned(),
         IrType::Char => "i32".to_owned(),
         IrType::Int(kind) => format!("i{}", kind.bits()),
+        IrType::Float(FloatKind::F16) => "half".to_owned(),
         IrType::Float(FloatKind::F32) => "float".to_owned(),
         IrType::Float(FloatKind::F64) => "double".to_owned(),
         IrType::Ptr { target, .. } if target.is_sized() => "ptr".to_owned(),

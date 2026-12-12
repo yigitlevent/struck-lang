@@ -54,7 +54,7 @@ fn rejects_changing_a_collection_while_iterating_or_holding_an_element() {
     assert!(fine.is_empty(), "{fine:?}");
 }
 
-// A string literal is a `&str` of static text: it borrows
+// A string literal is a `str` of static text: it borrows
 // nothing local, so it may be returned, passed and bound anywhere (02 §07.03).
 #[test]
 fn accepts_string_literals_as_static_references() {
@@ -112,7 +112,7 @@ fn accepts_changing_a_collection_after_iterating_a_reference_or_view() {
     }
 }
 
-// Text sub-slices (02 §07.03): `&s[a..b]` is a `&str` borrowing `s`.
+// Text sub-slices (02 §07.03): `s[a..b]` is a `str` borrowing `s`.
 #[test]
 fn rejects_pushing_to_a_string_while_a_sub_slice_is_live() {
     let source = "let f(): usize { let mut s = String.from(\"héllo\"); let t: str = s[0..1];\
@@ -126,5 +126,33 @@ fn accepts_text_sub_slices_of_a_string_and_a_str() {
     let source = "let f(): usize { let mut s = String.from(\"héllo\"); let t: str = s[0..3];\
            let u: str = t[1..3]; let n = String.len(u) + String.len(t); String.push(mut s, \"x\"); return n; }";
     let diagnostics = check_source("", source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+// An array literal moves each element into the array (02 §07.03.01).
+#[test]
+fn rejects_a_string_used_after_it_moved_into_an_array_literal() {
+    let diagnostics = check_source(
+        "",
+        "let main(): usize {\
+           let s = String.from(\"a\");\
+           let a = [s];\
+           let t = s;\
+           return Array.len(a);\
+         }",
+    );
+    assert_eq!(count_code(&diagnostics, "O0001"), 1, "{diagnostics:?}");
+}
+
+#[test]
+fn accepts_integers_read_after_they_were_copied_into_an_array_literal() {
+    let diagnostics = check_source(
+        "",
+        "let main(): i32 {\
+           let n = 4;\
+           let a = [n, n];\
+           return n + a[0];\
+         }",
+    );
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }

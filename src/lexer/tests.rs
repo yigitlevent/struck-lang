@@ -22,11 +22,11 @@ fn accepts_integer_bases_separators_and_suffixes() {
     assert!(output.diagnostics.is_empty(), "{:?}", codes(&output));
     assert!(matches!(
         &output.tokens[2].kind,
-        TokenKind::IntegerLiteral { suffix: Some(suffix) } if suffix == "u8"
+        TokenKind::IntegerLiteral { suffix: Some(suffix), .. } if suffix == "u8"
     ));
     assert!(matches!(
         &output.tokens[4].kind,
-        TokenKind::IntegerLiteral { suffix: Some(suffix) } if suffix == "usize"
+        TokenKind::IntegerLiteral { suffix: Some(suffix), .. } if suffix == "usize"
     ));
 }
 
@@ -395,28 +395,79 @@ fn rejects_an_unclosed_part() {
     assert_eq!(diagnostic.repairs[0].edits[0].replacement, "\\{");
 }
 
+// A part holds any expression (06 "String literals"): it ends at the `}`
+// that matches its `{`.
 #[test]
-fn rejects_a_part_that_is_not_a_path() {
-    for source in [
-        "\"{}\"",
-        "\"{a + b}\"",
-        "\"{f()}\"",
-        "\"{ a }\"",
-        "\"{a.}\"",
-        "\"{type}\"",
+fn accepts_a_part_that_is_any_expression() {
+    for (source, inner) in [
+        ("\"{a + b}\"", "a + b"),
+        ("\"{f()}\"", "f()"),
+        ("\"{ a }\"", " a "),
+        ("\"{}\"", ""),
+        ("\"{v[0]}!\"", "v[0]"),
     ] {
         let output = scan(source);
-        assert_eq!(codes(&output), vec!["L0015"], "{source}");
         assert!(
-            output.diagnostics[0].message.contains("local"),
+            output.diagnostics.is_empty(),
             "{source}: {:?}",
-            output.diagnostics[0].message
+            output.diagnostics
+        );
+        let TokenKind::InterpolatedString(pieces) = &output.tokens[0].kind else {
+            panic!("{source}: {:?}", output.tokens[0].kind);
+        };
+        let StringPiece::Part(span) = &pieces[0] else {
+            panic!("{source}: {pieces:?}");
+        };
+        assert_eq!(
+            &source[span.start as usize..span.end as usize],
+            inner,
+            "{source}"
         );
     }
 }
 
-// The VS Code grammar knows a string literal's parts (06 "Formal grammar
-// draft"): `\{` is an escape, and `{name}` or `{a.b}` holds a name.
+#[test]
+fn accepts_a_part_with_braces_inside() {
+    for (source, inner) in [
+        ("\"{Point { x: 1, y: 2 }.x} end\"", "Point { x: 1, y: 2 }.x"),
+        ("\"{f(() => { return 1; })}\"", "f(() => { return 1; })"),
+        ("\"{c == '}'}\"", "c == '}'"),
+    ] {
+        let output = scan(source);
+        assert!(
+            output.diagnostics.is_empty(),
+            "{source}: {:?}",
+            output.diagnostics
+        );
+        let TokenKind::InterpolatedString(pieces) = &output.tokens[0].kind else {
+            panic!("{source}: {:?}", output.tokens[0].kind);
+        };
+        let StringPiece::Part(span) = &pieces[0] else {
+            panic!("{source}: {pieces:?}");
+        };
+        assert_eq!(
+            &source[span.start as usize..span.end as usize],
+            inner,
+            "{source}"
+        );
+    }
+}
+
+// A `"` before the matching `}` ends the literal, so a part holds no
+// string literal (06 "String literals").
+#[test]
+fn rejects_a_string_literal_inside_a_part() {
+    let output = scan("\"{f(\"x\")}\"");
+    assert!(
+        codes(&output).contains(&"L0014"),
+        "{:?}",
+        output.diagnostics
+    );
+}
+
+// The VS Code grammar knows a string literal's parts (06 "String
+// literals"): `\{` is an escape, and a part is code that ends at the `}`
+// matching its `{`, or before a `"`, which ends the literal.
 #[test]
 fn accepts_string_parts_in_vscode_grammar() {
     let text = include_str!("../../editors/vscode/syntaxes/struck.tmLanguage.json");
@@ -433,12 +484,99 @@ fn accepts_string_parts_in_vscode_grammar() {
         .iter()
         .find(|pattern| pattern["name"] == "meta.interpolation.struck")
         .expect("a pattern for a part");
-    assert!(
-        part["match"] == r"(\{)([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*)(\})",
-        "a part is a name or a field path between braces: {part}"
+    assert_eq!(part["begin"], r"\{", "{part}");
+    assert_eq!(part["end"], r#"\}|(?=")"#, "{part}");
+    assert_eq!(
+        part["contentName"], "meta.embedded.expression.struck",
+        "{part}"
     );
+    let inner = part["patterns"].to_string();
     assert!(
-        part["captures"]["2"]["name"] == "variable.other.struck",
-        "the part's text is a name: {part}"
+        inner.contains("#part-braces") && inner.contains("$self"),
+        "a part holds code, braces matched: {part}"
+    );
+    let braces = &grammar["repository"]["part-braces"];
+    assert_eq!(braces["end"], r#"\}|(?=")"#, "{braces}");
+}
+
+// A literal left open at the end of a line is one L0007, and a
+// lone quote that starts the next line, before `;`, `,`, `)` or the line's
+// end, is its late close, not a second literal.
+#[test]
+fn rejects_a_literal_split_over_two_lines_with_one_error() {
+    let source = "let name = \"ada;\n  \";\nlet n = 0;";
+    let output = scan(source);
+    assert_eq!(codes(&output), vec!["L0007"], "{:?}", output.diagnostics);
+    let range = &output.diagnostics[0];
+    assert_eq!(
+        (range.primary.start_byte, range.primary.end_byte),
+        (11, 16),
+        "the error stays on the line that lacks the quote"
+    );
+    let kinds: Vec<&TokenKind> = output.tokens.iter().map(|token| &token.kind).collect();
+    assert!(
+        matches!(kinds[3], TokenKind::StringLiteral(text) if text == "ada;"),
+        "{kinds:?}"
+    );
+    assert_eq!(kinds[4], &TokenKind::Symbol(Symbol::Semicolon), "{kinds:?}");
+    assert_eq!(kinds[5], &TokenKind::Keyword(Keyword::Let), "{kinds:?}");
+}
+
+#[test]
+fn rejects_an_open_literal_and_reports_a_real_literal_on_the_next_line() {
+    let output = scan("let a = \"ada\nlet b = \"x\";");
+    assert_eq!(codes(&output), vec!["L0007"], "{:?}", output.diagnostics);
+    assert!(
+        output
+            .tokens
+            .iter()
+            .any(|token| matches!(&token.kind, TokenKind::StringLiteral(text) if text == "x")),
+        "{:?}",
+        output.tokens
+    );
+}
+
+// 06 §15.16 "Byte literals": `b'x'` is the `u8` code of an ASCII character, an
+// integer literal whose text is the code.
+#[test]
+fn accepts_byte_literals_as_u8_integers() {
+    let output = scan(r"b'0' b'\n' b'\'' b'\\' b 'x'");
+    assert!(output.diagnostics.is_empty(), "{:?}", codes(&output));
+    let integers: Vec<(Option<&str>, u32, u32)> = output
+        .tokens
+        .iter()
+        .filter_map(|token| match &token.kind {
+            TokenKind::IntegerLiteral { suffix, text } => {
+                assert_eq!(suffix.as_deref(), Some("u8"), "{token:?}");
+                Some((text.as_deref(), token.span.start, token.span.end))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        integers,
+        [
+            (Some("48u8"), 0, 4),
+            (Some("10u8"), 5, 10),
+            (Some("39u8"), 11, 16),
+            (Some("92u8"), 17, 22),
+        ],
+        "{:?}",
+        output.tokens
+    );
+    // A `b` before white space stays a name.
+    assert_eq!(output.tokens[4].kind, TokenKind::Identifier);
+    assert!(matches!(&output.tokens[5].kind, TokenKind::CharacterLiteral(c) if c == "x"));
+}
+
+#[test]
+fn rejects_a_byte_literal_above_ascii() {
+    let output = scan("b'é'");
+    assert_eq!(codes(&output), vec!["L0016"], "{:?}", output.diagnostics);
+    let primary = &output.diagnostics[0].primary;
+    assert_eq!(
+        (primary.start_byte, primary.end_byte),
+        (0, 5),
+        "the range is the literal"
     );
 }

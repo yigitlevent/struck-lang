@@ -87,9 +87,15 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
     },
     DiagnosticCode {
         code: "L0015",
-        summary: "Part of a string literal that is not a name",
+        summary: "Part of a string literal that is not a name (retired)",
         rule: "lexical.interpolation_part",
-        cause: "A part of a string literal, between `{` and `}`, is a name or a field path (`{name}`, `{row.name}`, `{this.x}`). Any other value is bound to a local first and the part names the local.",
+        cause: "Retired: no check gives it. A part of a string literal holds any expression (`{count + 1}`); the code stays so it is never reused for another rule.",
+    },
+    DiagnosticCode {
+        code: "L0016",
+        summary: "Byte literal above ASCII",
+        rule: "lexical.byte_literal_ascii",
+        cause: "A byte literal `b'x'` is the `u8` code of one ASCII character (0 to 127). A character outside ASCII is more than one byte in UTF-8; write its byte as a `u8` code instead.",
     },
     DiagnosticCode {
         code: "P0001",
@@ -432,6 +438,18 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         summary: "An export in a test file",
         rule: "resolution.export_in_tests",
         cause: "A test file under `tests/` is never part of a build, so nothing in it can be exported (05 §13.08).",
+    },
+    DiagnosticCode {
+        code: "R0029",
+        summary: "An alias that names itself",
+        rule: "resolution.alias_cycle",
+        cause: "An alias names another type (01 §05.08). One that reaches itself, directly or through other aliases (`type A = B; type B = Option<A>;`), names no type; a type that holds itself is a record or union declared with its own name.",
+    },
+    DiagnosticCode {
+        code: "R0030",
+        summary: "An impl on an alias",
+        rule: "resolution.alias_impl",
+        cause: "An alias is another name for a type (01 §05.08), and an impl names the type itself: `impl Point`, not `impl Spot` under `type Spot = Point;`.",
     },
     DiagnosticCode {
         code: "T0001",
@@ -986,6 +1004,12 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         cause: "`Slice<T>` is a view type, and a view of a view is a view, so its writable twin has one name, `SliceMut<T>` (02 §06.01.07). The proven repair writes `SliceMut<T>`.",
     },
     DiagnosticCode {
+        code: "T0098",
+        summary: "An asset name that isn't a string literal the manifest lists",
+        rule: "type.asset_name",
+        cause: "`Asset.bytes` takes the name of an asset in `struck.json`'s `assets` (02 §08.02.03), written as a string literal, so the checker knows the file and a missing asset is never a run-time error.",
+    },
+    DiagnosticCode {
         code: "O0001",
         summary: "Use of moved value",
         rule: "ownership.use_after_move",
@@ -1190,6 +1214,12 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         cause: "The code uses a standard-library name from a layer that `struck.json`'s `stl` list leaves out: `Box`, `Arena`, `Allocator`, `Global` and `AllocError` are `alloc`; `Vec`, `String`, `Array`, `Table`, `Row`, `RowMut`, `Handle`, the encodings (`Hex`, `Base64`, `Base32`, `DecodeError`) and the raw collection types are `collections`; `print` is `io` (02 §08.02). Add the layer to `stl`, or use `\"default\"` for every layer.",
     },
     DiagnosticCode {
+        code: "M0008",
+        summary: "Asset path outside `assets/` or naming no file",
+        rule: "manifest.asset_path",
+        cause: "Each path in `struck.json`'s `assets` names a file below the project's `assets/` folder (05 §14.01.08): it may not be absolute or climb out with `..`, and the file must exist.",
+    },
+    DiagnosticCode {
         code: "A0002",
         summary: "Unsupported target",
         rule: "abi.target",
@@ -1236,6 +1266,12 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         summary: "Blocks nested deeply",
         rule: "lint.nesting_depth",
         cause: "A function's blocks nest more than 3 levels deep (06 §15.17). Each block of an `if`, an `else`, a loop, an `unsafe`, a `match` arm, a lambda or a nested function that holds a statement is one level. Move the inner part into a function, or return early; past 5 levels it is the error P0027.",
+    },
+    DiagnosticCode {
+        code: "W0004",
+        summary: "`move` on a `let` that moves without it",
+        rule: "ownership.redundant_move",
+        cause: "A `let` from a place is a move when a later use needs ownership, a `let` from any other value moves it, and only a `let` that would view its place changes with `move` (02 §06.01.04 \"A `let` from a place\"). This `let` moves without the word, so it adds nothing. The proven repair removes it, and `struck fix` applies it.",
     },
     DiagnosticCode {
         code: "W0005",

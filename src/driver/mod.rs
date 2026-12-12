@@ -263,4 +263,4 @@ fn same_sources(left: &Project, right: &Project) -> bool {
 #[cfg(test)]
 pub(crate) mod test_helpers;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

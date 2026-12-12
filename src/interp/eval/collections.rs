@@ -9,9 +9,11 @@ use crate::project::{BufferOp, HandlesOp, IndexCheck, Primitive, TableOp};
 /// The longest `Array` the interpreter builds (02 §06.03).
 const MAX_ARRAY_LENGTH: usize = 1 << 24;
 
-/// Whether `ty` is a collection whose operations the interpreter runs.
+/// Whether `ty` is a collection whose operations the interpreter runs, or
+/// `Asset`, whose one operation gives a slice (02 §08.02.03).
 pub(super) fn is_collection(ty: &SymbolKey) -> bool {
     [
+        "Asset",
         "Vec",
         "Array",
         "Slice",
@@ -456,7 +458,7 @@ impl<'a> Interpreter<'a> {
         }
         let range = self.range(index.span);
         // The index runs first: it may change the container's length
-        // (`v[reset(&mut v)]`).
+        // (`v[reset(mut v)]`).
         if let ExpressionKind::Range {
             start: low,
             end: high,
@@ -692,6 +694,9 @@ impl<'a> Interpreter<'a> {
         values: Vec<Value<'a>>,
         range: SourceRange,
     ) -> Eval<'a, Value<'a>> {
+        if crate::project::reads_asset(ty, name) {
+            return self.asset_bytes(values);
+        }
         if let Some(primitive) = crate::project::primitive(ty, name) {
             return match primitive {
                 Primitive::Buffer(op) => self.raw_buffer(op, values, range),
@@ -764,6 +769,12 @@ impl<'a> Interpreter<'a> {
                     ("1".to_owned(), half(start + mid, end)),
                 ]))
             }
+            // `Vec.from(a)`: the elements of the array `a`, moved into
+            // one new buffer (02 §07.06.03).
+            ("Vec", "from") => match next()? {
+                Value::Seq { items, .. } => self.new_vec(items, &range),
+                other => fault(format!("`Vec.from` of `{other}`")),
+            },
             ("Array", "filled") => {
                 let value = next()?;
                 let length = match self.index.types.get(&self.key(call.id)) {

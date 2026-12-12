@@ -46,6 +46,57 @@ pub enum AllocatorInfo {
     Unknown,
 }
 
+/// One asset an inspected symbol reads (schema 1.41.0, 02 §08.02.03).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssetInfo {
+    /// The call, `Asset.bytes("logo")`.
+    pub range: SourceRange,
+    /// The name the manifest's `assets` gives it.
+    pub name: String,
+    /// The file, from the project root: `assets/img/logo.bin`.
+    pub path: String,
+    /// The file's size in bytes, from its metadata.
+    pub size: u64,
+}
+
+/// The assets the calls inside `within` read, in source order. A file
+/// the manifest check found missing is left out.
+pub fn asset_facts(
+    types: &TypeCheckOutput,
+    manifest: Option<&crate::project::manifest::Manifest>,
+    root: &std::path::Path,
+    within: &SourceRange,
+) -> Vec<AssetInfo> {
+    let Some(manifest) = manifest else {
+        return Vec::new();
+    };
+    let folder = crate::project::manifest::ASSETS_FOLDER;
+    let mut reads: Vec<AssetInfo> = types
+        .asset_reads
+        .values()
+        .filter(|(_, range)| {
+            range.path == within.path
+                && within.start_byte <= range.start_byte
+                && range.end_byte <= within.end_byte
+        })
+        .filter_map(|(name, range)| {
+            let asset = manifest.assets.iter().find(|asset| asset.name == *name)?;
+            let size = std::fs::metadata(root.join(folder).join(&asset.path))
+                .ok()?
+                .len();
+            Some(AssetInfo {
+                range: range.clone(),
+                name: name.clone(),
+                path: format!("{folder}/{}", asset.path),
+                size,
+            })
+        })
+        .collect();
+    reads.sort_by_key(|read| (read.range.start_byte, read.range.end_byte));
+    reads
+}
+
 /// The allocation sites inside `within`, in source order.
 pub fn allocation_facts(types: &TypeCheckOutput, within: &SourceRange) -> Vec<AllocationInfo> {
     let mut sites: Vec<AllocationInfo> = types

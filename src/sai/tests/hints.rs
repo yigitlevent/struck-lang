@@ -75,7 +75,7 @@ fn accepts_type_hints_where_no_type_is_written() {
     for (name, label) in [
         ("total", ": i32"),
         ("x", ": View<i64>"),
-        ("y", ": View<i64>"),
+        ("y", ": i64"),
         ("v", ": i64"),
         ("doubled", ": i64"),
         ("n", ": usize"),

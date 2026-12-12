@@ -10,7 +10,7 @@ use crate::source::SourceRange;
 use super::bounds::Bound;
 use super::*;
 
-/// A unification that waits for a projection's base: `first(&mut c)`
+/// A unification that waits for a projection's base: `first(mut c)`
 /// with an unknown `c` makes `S.Item` of a variable, which equals the
 /// other side once the variable is known.
 pub(crate) struct ProjectionEquation {

@@ -624,6 +624,7 @@ impl Lowerer<'_> {
                 },
                 loc: None,
             },
+            inlined_at: None,
         }];
         if !never {
             let value = match destination {
@@ -636,6 +637,7 @@ impl Lowerer<'_> {
                     kind: TerminatorKind::Return(value),
                     loc: None,
                 },
+                inlined_at: None,
             });
         }
         self.module.functions.push(ir::Function {

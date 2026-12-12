@@ -345,7 +345,7 @@ fn accepts_a_project_impl_for_string() {
     );
 }
 
-// An impl for `&str`: the method takes the `&str` itself.
+// An impl for `View<str>`: the method takes the `str` itself.
 #[test]
 fn accepts_a_project_impl_for_a_str_reference() {
     returns_project(
@@ -361,7 +361,7 @@ fn accepts_a_project_impl_for_a_str_reference() {
     );
 }
 
-// An impl for `&Slice<T>`: the method takes the slice reference itself.
+// An impl for `View<Slice<i32>>`: the method takes the slice itself.
 #[test]
 fn accepts_a_project_impl_for_a_slice_reference() {
     returns_project(
@@ -378,7 +378,7 @@ fn accepts_a_project_impl_for_a_slice_reference() {
     );
 }
 
-// A text chain with parts of type `i32`, `&str`, `String` and `&i32`,
+// A text chain with parts of type `i32`, `str`, `String` and `View<i32>`,
 // through a project trait, natively and interpreted.
 #[test]
 fn accepts_a_text_chain_with_every_kind_of_part() {
@@ -496,7 +496,7 @@ fn accepts_a_static_method_as_a_function_value() {
     );
 }
 
-// In `impl Tally for &P`, `Self` is `&P`, so `this` is the reference
+// In `impl View<P>`, `Self` is `View<P>`, so `this` is the view
 // (01 §05.04.01).
 #[test]
 fn accepts_an_impl_for_a_record_reference_natively() {

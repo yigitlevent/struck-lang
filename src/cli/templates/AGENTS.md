@@ -9,6 +9,11 @@ This is a Struck project. Struck is a statically typed systems language without 
 - `struck test`: check the project, then run every test and report each failure with what it printed. `struck check` already runs each test with no effects.
 - `struck fmt`: lay out every `.sr` and `.srd` file in the one official style; `struck check --format` fails on a file that isn't.
 - `struck explain <CODE>`: what a diagnostic code means and how to fix it, such as `struck explain O0001`.
+- `struck explain symbol <NAME> --examples`: a function's or method's signature, effects, a usage example the compiler checked, its common mistakes and related symbols, such as `struck explain symbol Vec.push --examples`.
+- `struck context <PATH>`: the declarations of a file or folder as written, with each method's `.srd` signature and computed effects as comments; `--symbol NAME`, `--module NAME` or `--changed` select others.
+- `struck inspect graph <NAME>`: what a symbol uses and what uses it; `struck inspect performance` lists allocations, dynamic calls and copies.
+- `struck api diff <REV>`: the exported API's changes since a git revision, each breaking or compatible.
+- `struck test --json`: the test results as JSON.
 - `struck run <script>`: run a script from `struck.json`'s `scripts`.
 - `struck --stdio`: the semantic API (SAI) as JSON-RPC on stdin/stdout, for symbol, type and layout queries.
 

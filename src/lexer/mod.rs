@@ -101,6 +101,9 @@ pub enum TokenKind {
     Keyword(Keyword),
     IntegerLiteral {
         suffix: Option<String>,
+        /// The literal's integer text when the source spells it otherwise:
+        /// `48u8` for the byte literal `b'0'` (06 §15.16 "Byte literals").
+        text: Option<String>,
     },
     FloatLiteral {
         suffix: Option<String>,
@@ -120,8 +123,7 @@ pub enum TokenKind {
 pub enum StringPiece {
     /// Text, its escapes decoded.
     Text(String),
-    /// A part: a name or a field path, the span of the text inside its
-    /// braces.
+    /// A part: an expression, the span of the text inside its braces.
     Part(Span),
 }
 
@@ -156,6 +158,12 @@ pub fn is_reserved_word(text: &str) -> bool {
 
 pub fn lex(source: &SourceFile) -> LexOutput {
     Scanner::new(source).run()
+}
+
+/// The tokens of `span` of `source` alone, at their offsets in the file:
+/// the expression inside a string literal's part (06 "String literals").
+pub fn lex_span(source: &SourceFile, span: Span) -> LexOutput {
+    Scanner::new(source).within(span).run()
 }
 
 mod helpers;

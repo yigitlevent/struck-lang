@@ -158,5 +158,7 @@ fn failure(abort: &crate::interp::Abort) -> Diagnostic {
     }
 }
 
+pub mod run;
+
 #[cfg(test)]
 mod tests;

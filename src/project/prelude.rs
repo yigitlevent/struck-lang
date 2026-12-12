@@ -93,6 +93,7 @@ pub const PRELUDE_NAMES: &[&str] = &[
     "AtomicI64",
     "AtomicU64",
     "AtomicUsize",
+    "AtomicPtr",
     "Thread",
     "JoinHandle",
     "Scope",

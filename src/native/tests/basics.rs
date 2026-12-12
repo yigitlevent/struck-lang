@@ -130,7 +130,7 @@ fn rejects_a_link_without_an_imported_symbol_or_library() {
     let project = TempProject::with_source(
         "native",
         "extern \"C\" { @effects() import let cMissing(x: i32): i32; }
-        let main(): i32 { unsafe { return cMissing(1); } return 0; }",
+        let main(): i32 { unsafe { return cMissing(1); } }",
     );
     if let Some(ran) = linked(&project, |_| Link::default()) {
         let Err(NativeError::Link(error)) = ran else {
@@ -543,5 +543,29 @@ fn accepts_a_program_compared_with_given_inputs() {
     let project = TempProject::with_source("native", "let main(): i32 { return 9; }");
     if let Some((did, _, _)) = super::compare_given(&project, None, &given) {
         assert_eq!(did, Did::Returned("9".to_owned()), "{did:?}");
+    }
+}
+
+// 02 §08.02.03: an asset's bytes are a constant of the build, read as the
+// interpreter reads the file.
+#[test]
+fn accepts_reading_an_asset_natively() {
+    let project = TempProject::with_source(
+        "native",
+        "let main(): i32 {\
+           let b = Asset.bytes(\"logo\");\
+           let e = Asset.bytes(\"empty\");\
+           return i32.from(b[0]) + i32.from(b[2]) * 1000 + i32.fromLossy(Slice.len(b)) * 100\
+             + i32.fromLossy(Slice.len(e));\
+         }",
+    );
+    project.write(
+        "struck.json",
+        r#"{ "name": "demo", "version": "0.1.0", "assets": { "logo": "logo.bin", "empty": "empty.bin" } }"#,
+    );
+    project.write_bytes("assets/logo.bin", &[200, 0, 3]);
+    project.write_bytes("assets/empty.bin", &[]);
+    if let Some((did, _)) = compare_project(&project) {
+        assert_eq!(did, Did::Returned("3500".to_owned()), "{did:?}");
     }
 }

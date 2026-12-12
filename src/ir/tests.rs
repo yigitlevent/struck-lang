@@ -111,11 +111,16 @@ const CONSTRUCTS: &[&str] = &[
     "const_int",
     "const_float",
     "const_str",
+    "const_bytes",
     "const_fn",
     "binary",
     "checked",
     "neg",
     "not",
+    "floor",
+    "ceil",
+    "round",
+    "trunc",
     "compare",
     "cast_int_to_int",
     "cast_int_to_float",
@@ -246,6 +251,9 @@ fn constructs(module: &Module) -> BTreeSet<&'static str> {
             (_, true) => "global_mut",
             (_, false) => "global",
         });
+        if let Some(Constant::Bytes(_)) = &global.init {
+            add("const_bytes");
+        }
     }
     for item in &module.externs {
         add("extern");
@@ -454,6 +462,7 @@ fn operand_constructs(operand: &Operand, add: &mut impl FnMut(&'static str)) {
             Constant::Int(..) => "const_int",
             Constant::Float(..) => "const_float",
             Constant::Str(_) => "const_str",
+            Constant::Bytes(_) => "const_bytes",
             Constant::Function(_) => "const_fn",
         }),
     }
@@ -474,6 +483,10 @@ fn rvalue_constructs(rvalue: &Rvalue, add: &mut impl FnMut(&'static str)) {
             add(match op {
                 UnOp::Neg => "neg",
                 UnOp::Not => "not",
+                UnOp::Floor => "floor",
+                UnOp::Ceil => "ceil",
+                UnOp::Round => "round",
+                UnOp::Trunc => "trunc",
             });
             vec![operand]
         }
@@ -487,6 +500,7 @@ fn rvalue_constructs(rvalue: &Rvalue, add: &mut impl FnMut(&'static str)) {
                 CastKind::IntToFloat => "cast_int_to_float",
                 CastKind::FloatToInt => "cast_float_to_int",
                 CastKind::FloatToFloat => "cast_float_to_float",
+                CastKind::Bits => "cast_bits",
                 CastKind::ArrayToSlice => "cast_array_to_slice",
                 CastKind::Address => "cast_address",
             });

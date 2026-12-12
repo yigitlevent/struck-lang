@@ -402,6 +402,7 @@ impl Parser {
                 return Ok(Block {
                     statements,
                     terminator: Terminator { kind, loc },
+                    inlined_at: None,
                 });
             }
             let kind = if self.eat_word("drop") {
@@ -584,6 +585,10 @@ impl Parser {
             }
             "neg" => Rvalue::Unary(UnOp::Neg, self.operand()?),
             "not" => Rvalue::Unary(UnOp::Not, self.operand()?),
+            "floor" => Rvalue::Unary(UnOp::Floor, self.operand()?),
+            "ceil" => Rvalue::Unary(UnOp::Ceil, self.operand()?),
+            "round" => Rvalue::Unary(UnOp::Round, self.operand()?),
+            "trunc" => Rvalue::Unary(UnOp::Trunc, self.operand()?),
             "cast" => {
                 let name = self.ident()?;
                 let kind = CASTS
@@ -765,11 +770,11 @@ impl Parser {
                     .ok_or_else(|| self.error(format!("{code} is not a Unicode scalar")))?;
                 Constant::Char(c)
             }
-            "f32" | "f64" => {
-                let kind = if word == "f32" {
-                    FloatKind::F32
-                } else {
-                    FloatKind::F64
+            "f16" | "f32" | "f64" => {
+                let kind = match word.as_str() {
+                    "f16" => FloatKind::F16,
+                    "f32" => FloatKind::F32,
+                    _ => FloatKind::F64,
                 };
                 self.skip_space();
                 let start = self.at;
@@ -786,6 +791,22 @@ impl Parser {
                 Constant::Float(value, kind)
             }
             "str" => Constant::Str(self.string()?),
+            "bytes" => {
+                let digits = self.string()?;
+                let pairs: Option<Vec<u8>> = digits
+                    .as_bytes()
+                    .chunks(2)
+                    .map(|pair| {
+                        std::str::from_utf8(pair)
+                            .ok()
+                            .filter(|pair| pair.len() == 2)
+                            .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+                    })
+                    .collect();
+                Constant::Bytes(
+                    pairs.ok_or_else(|| self.error(format!("`{digits}` is not hex bytes")))?,
+                )
+            }
             "fn" => Constant::Function(self.sigil_name('@')?),
             _ => return Err(self.error(format!("unknown constant `{word}`"))),
         })
@@ -877,6 +898,7 @@ impl Parser {
                     "bool" => IrType::Bool,
                     "char" => IrType::Char,
                     "str" => IrType::Str,
+                    "f16" => IrType::Float(FloatKind::F16),
                     "f32" => IrType::Float(FloatKind::F32),
                     "f64" => IrType::Float(FloatKind::F64),
                     "fn" => IrType::Fn(Box::new(self.signature_rest()?)),

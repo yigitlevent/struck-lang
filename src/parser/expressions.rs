@@ -616,7 +616,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Whether the `move` at the cursor starts a `move` lambda.
-    fn move_starts_lambda(&self) -> bool {
+    pub(crate) fn move_starts_lambda(&self) -> bool {
         self.looks_like_lambda_after(1)
     }
 
@@ -798,6 +798,31 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// `[a, b, c]` (06 §15.16 `array_literal`), with a `,` after the last
+    /// element allowed.
+    fn parse_array_literal(&mut self) -> Option<Expression> {
+        let start = self.bump().span.start;
+        let mut elements = Vec::new();
+        while !self.at_eof() && !self.at_symbol(Symbol::RightBracket) {
+            elements.push(self.parse_expression()?);
+            if self.take_symbol(Symbol::Comma).is_none() {
+                break;
+            }
+        }
+        self.expect_symbol(
+            Symbol::RightBracket,
+            "expected `,` or `]` in an array literal",
+        );
+        Some(Expression {
+            id: self.node_id(),
+            kind: ExpressionKind::ArrayLiteral(elements),
+            span: Span {
+                start,
+                end: self.previous().span.end,
+            },
+        })
+    }
+
     pub(crate) fn parse_primary(&mut self) -> Option<Expression> {
         let token = self.current().clone();
         match token.kind {
@@ -865,6 +890,17 @@ impl<'a> Parser<'a> {
                     return self.parse_lambda(false, token.span.start);
                 }
                 self.bump();
+                // `()` is the `unit` value (06 §15.16 `primary_expression`).
+                if self.take_symbol(Symbol::RightParen).is_some() {
+                    return Some(Expression {
+                        id: self.node_id(),
+                        kind: ExpressionKind::Literal(Literal::Unit),
+                        span: Span {
+                            start: token.span.start,
+                            end: self.previous().span.end,
+                        },
+                    });
+                }
                 // `(a..b)` is a range as a value (02 §07.06.04 "Sequences").
                 // Only a `..` before the matching `)` tries one, so nested
                 // parentheses are parsed once each.
@@ -919,6 +955,7 @@ impl<'a> Parser<'a> {
             TokenKind::Symbol(Symbol::LeftBrace) => {
                 self.parse_record_expression(token.span.start, None)
             }
+            TokenKind::Symbol(Symbol::LeftBracket) => self.parse_array_literal(),
             TokenKind::Keyword(Keyword::If) => self.parse_if_expression(),
             TokenKind::Keyword(Keyword::Match) => self.parse_match_expression(),
             TokenKind::Symbol(Symbol::Dot) if self.starts_dot_variant() => self.parse_dot_variant(),
@@ -1112,59 +1149,87 @@ impl<'a> Parser<'a> {
                 ),
                 StringPiece::Part(part) => ("with", self.interpolated_part(*part)),
             };
-            let callee = if method == "with" {
-                argument.span
-            } else {
-                literal
+            let callee = match piece {
+                StringPiece::Part(part) => Span {
+                    start: part.start - 1,
+                    end: part.end + 1,
+                },
+                StringPiece::Text(_) => literal,
             };
             chain = self.string_call(method, vec![chain, argument], callee, literal);
         }
         chain
     }
 
-    /// `&a.b.c` for the part whose inner text is at `part`: each name and
-    /// field has the range of its own text, the borrow the braces too.
+    /// The argument for the part whose inner text is at `part` (06
+    /// "String literals"): the expression parsed from the part's own
+    /// tokens, so each node has the range of its text. A name or a field
+    /// path is borrowed, the borrow with the braces' range; any other
+    /// value is a temporary, which the read parameter takes as it is (02
+    /// §06.01.06). An empty part is P0001.
     fn interpolated_part(&mut self, part: Span) -> Expression {
-        let text = self.source.slice(part).unwrap_or_default().to_owned();
-        let mut start = part.start;
-        let mut path: Option<Expression> = None;
-        for segment in text.split('.') {
-            let end = start + segment.len() as u32;
-            let (kind, span) = match path.take() {
-                None => (
-                    ExpressionKind::Name(segment.to_owned()),
-                    Span { start, end },
-                ),
-                Some(value) => (
-                    ExpressionKind::Field {
-                        value: Box::new(value),
-                        name: segment.to_owned(),
-                    },
-                    Span {
-                        start: part.start,
-                        end,
-                    },
-                ),
-            };
-            path = Some(Expression {
+        let braces = Span {
+            start: part.start - 1,
+            end: part.end + 1,
+        };
+        let operand = self
+            .part_expression(part, braces)
+            .unwrap_or_else(|| Expression {
                 id: self.node_id(),
-                kind,
-                span,
+                kind: ExpressionKind::Literal(Literal::String(String::new())),
+                span: part,
             });
-            start = end + 1;
+        if !is_path(&operand) {
+            return operand;
         }
-        let operand = path.expect("a part has at least one name");
         Expression {
             id: self.node_id(),
             kind: ExpressionKind::Unary {
                 operator: UnaryOperator::BorrowShared,
                 operand: Box::new(operand),
             },
-            span: Span {
-                start: part.start - 1,
-                end: part.end + 1,
-            },
+            span: braces,
         }
+    }
+
+    /// The one expression the part at `part` holds; `None` after its error.
+    fn part_expression(&mut self, part: Span, braces: Span) -> Option<Expression> {
+        let mut lexical = crate::lexer::lex_span(self.source, part);
+        self.diagnostics.append(&mut lexical.diagnostics);
+        if matches!(
+            lexical.tokens.first().map(|token| &token.kind),
+            Some(TokenKind::Eof)
+        ) {
+            let mut diagnostic = Diagnostic::error(
+                "P0001",
+                "a part of a string literal holds an expression, and this one is empty; write `\\{` for a brace",
+                self.source.range(braces),
+            );
+            diagnostic.repairs.push(Repair {
+                label: "write the brace as `\\{`".to_owned(),
+                certainty: RepairCertainty::Suggested,
+                edits: vec![TextEdit {
+                    range: self.source.range(Span {
+                        start: braces.start,
+                        end: braces.start + 1,
+                    }),
+                    replacement: "\\{".to_owned(),
+                }],
+            });
+            self.diagnostics.push(diagnostic);
+            return None;
+        }
+        let mut tokens = lexical.tokens;
+        super::methods::reserved_names(self.source, &mut tokens, &mut self.diagnostics);
+        let outer = std::mem::replace(&mut self.tokens, tokens);
+        let position = std::mem::replace(&mut self.position, 0);
+        let expression = self.parse_expression();
+        if expression.is_some() && !self.at_eof() {
+            self.unexpected("expected `}` to end the part of the string literal");
+        }
+        self.tokens = outer;
+        self.position = position;
+        expression
     }
 
     /// `String.<method>(arguments)`: the call and `String` have the range
@@ -1228,5 +1293,14 @@ impl<'ast> Visitor<'ast> for Placeholders {
             } => self.visit_expression(left),
             _ => walk_expression(self, expression),
         }
+    }
+}
+
+/// Whether `expression` is a name or a field path, a place a part borrows.
+fn is_path(expression: &Expression) -> bool {
+    match &expression.kind {
+        ExpressionKind::Name(_) => true,
+        ExpressionKind::Field { value, .. } => is_path(value),
+        _ => false,
     }
 }

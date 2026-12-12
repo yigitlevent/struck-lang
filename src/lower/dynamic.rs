@@ -213,6 +213,7 @@ impl Lowerer<'_> {
                     kind: TerminatorKind::Return(Operand::Const(ir::Constant::Unit)),
                     loc: None,
                 },
+                inlined_at: None,
             }],
             loc: None,
             instance: None,
@@ -280,6 +281,7 @@ impl Lowerer<'_> {
                 },
                 loc: None,
             },
+            inlined_at: None,
         };
         let value = if returns_value {
             if self.is_copy(&signature.result) {
@@ -296,6 +298,7 @@ impl Lowerer<'_> {
                 kind: TerminatorKind::Return(value),
                 loc: None,
             },
+            inlined_at: None,
         };
         self.module.functions.push(ir::Function {
             symbol: symbol.clone(),

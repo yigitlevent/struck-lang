@@ -802,9 +802,9 @@ impl<'a> TypeChecker<'a> {
                             return Some(unnamed_variant_problem(variant));
                         }
                     }
-                    TypeDefinition::Schema(_) | TypeDefinition::Nominal(_) => {
-                        return Some(not_record)
-                    }
+                    TypeDefinition::Schema(_)
+                    | TypeDefinition::Nominal(_)
+                    | TypeDefinition::Alias(_) => return Some(not_record),
                 }
                 self.declarations.destructor_targets.contains(key).then(|| (
                     "T0064",
@@ -872,7 +872,9 @@ impl<'a> TypeChecker<'a> {
                         })
                         .collect()
                 }
-                TypeDefinition::Schema(_) | TypeDefinition::Nominal(_) => Vec::new(),
+                TypeDefinition::Schema(_)
+                | TypeDefinition::Nominal(_)
+                | TypeDefinition::Alias(_) => Vec::new(),
             };
             for (row, fields) in &rows {
                 self.check_flattened_fields(module_index, row, fields);

@@ -8,8 +8,8 @@ use super::{
 };
 use crate::ir::layout;
 use crate::ir::{
-    Abi, AbortKind, AggregateKind, BinOp, Callee, CastKind, CmpOp, Constant, FloatKind, IntKind,
-    IrType, Loc, Operand, Place, Projection, Root, Rvalue, Signature, TerminatorKind, UnOp,
+    Abi, AbortKind, AggregateKind, BinOp, Callee, CastKind, CmpOp, Constant, IntKind, IrType, Loc,
+    Operand, Place, Projection, Root, Rvalue, Signature, TerminatorKind, UnOp,
 };
 
 impl FnEmitter<'_, '_> {
@@ -182,6 +182,9 @@ impl FnEmitter<'_, '_> {
                 Constant::Int(_, kind) => IrType::Int(*kind),
                 Constant::Float(_, kind) => IrType::Float(*kind),
                 Constant::Str(_) => IrType::ptr(false, IrType::Str),
+                Constant::Bytes(bytes) => {
+                    IrType::Array(Box::new(IrType::Int(IntKind::U8)), bytes.len() as u64)
+                }
                 Constant::Function(symbol) => IrType::Fn(Box::new(
                     self.emitter
                         .signatures
@@ -437,6 +440,20 @@ impl FnEmitter<'_, '_> {
                     (UnOp::Neg, _) => self.value(format!("sub {text} 0, {value}")),
                     (UnOp::Not, IrType::Bool) => self.value(format!("xor i1 {value}, true")),
                     (UnOp::Not, _) => self.value(format!("xor {text} {value}, -1")),
+                    (UnOp::Floor | UnOp::Ceil | UnOp::Round | UnOp::Trunc, _) => {
+                        let name = match op {
+                            UnOp::Floor => "floor",
+                            UnOp::Ceil => "ceil",
+                            UnOp::Round => "round",
+                            _ => "trunc",
+                        };
+                        let suffix = if text == "float" { "f32" } else { "f64" };
+                        let intrinsic = format!("@llvm.{name}.{suffix}");
+                        self.emitter
+                            .intrinsics
+                            .insert(format!("declare {text} {intrinsic}({text})"));
+                        self.value(format!("call {text} {intrinsic}({text} {value})"))
+                    }
                 }
             }
             Rvalue::Compare(op, left, right) => {
@@ -495,10 +512,9 @@ impl FnEmitter<'_, '_> {
                     // Truncates toward zero and saturates; NaN is zero.
                     (CastKind::FloatToInt, _, IrType::Int(kind)) => {
                         let how = if kind.signed() { "fptosi" } else { "fptoui" };
-                        let suffix = if source == IrType::Float(FloatKind::F32) {
-                            "f32"
-                        } else {
-                            "f64"
+                        let suffix = match source {
+                            IrType::Float(kind) => kind.name(),
+                            _ => "f64",
                         };
                         let intrinsic = format!("@llvm.{how}.sat.{to}.{suffix}");
                         self.emitter
@@ -508,12 +524,15 @@ impl FnEmitter<'_, '_> {
                     }
                     // Both are `ptr`.
                     (CastKind::Address, _, _) => value,
+                    (CastKind::Bits, _, _) => self.value(format!("bitcast {from} {value} to {to}")),
                     (CastKind::FloatToFloat, _, _) if source == *target => value,
-                    (CastKind::FloatToFloat, IrType::Float(FloatKind::F32), _) => {
-                        self.value(format!("fpext float {value} to double"))
+                    (CastKind::FloatToFloat, IrType::Float(from_kind), IrType::Float(to_kind))
+                        if from_kind < to_kind =>
+                    {
+                        self.value(format!("fpext {from} {value} to {to}"))
                     }
                     (CastKind::FloatToFloat, _, _) => {
-                        self.value(format!("fptrunc double {value} to float"))
+                        self.value(format!("fptrunc {from} {value} to {to}"))
                     }
                     (kind, _, _) => {
                         return Err(format!(

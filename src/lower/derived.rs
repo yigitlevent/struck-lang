@@ -88,7 +88,7 @@ impl<'a> Lowerer<'a> {
                     range: Some(self.range(module, span)),
                     message: format!(
                         "a derived `{name}` of `{}`",
-                        crate::layout::type_name(other)
+                        crate::typecheck::display_type(other)
                     ),
                 })
             }
@@ -456,7 +456,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
         };
         let ir = self.ir_type(&ty, span)?;
         let Some(symbol) = symbol else {
-            return self.order_fields(x, y, ir, order, done, DEPTH, span, loc);
+            return self.order_fields(x, y, ir, order, done, (DEPTH, equality), span, loc);
         };
         let refer = |this: &mut Self, place| {
             this.temp(
@@ -603,7 +603,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             ty => {
                 return Err(self.error(
                     span,
-                    format!("a clone of `{}`", crate::layout::type_name(ty)),
+                    format!("a clone of `{}`", crate::typecheck::display_type(ty)),
                 ))
             }
         };
@@ -764,7 +764,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             (_, ty) => {
                 return Err(self.error(
                     span,
-                    format!("a `show` of `{}`", crate::layout::type_name(ty)),
+                    format!("a `show` of `{}`", crate::typecheck::display_type(ty)),
                 ))
             }
         };

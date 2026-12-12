@@ -750,7 +750,7 @@ impl Walker<'_> {
                 self.expression(then_value);
                 self.expression(else_value);
             }
-            ExpressionKind::Tuple(elements) => {
+            ExpressionKind::Tuple(elements) | ExpressionKind::ArrayLiteral(elements) => {
                 for element in elements {
                     self.expression(element);
                 }

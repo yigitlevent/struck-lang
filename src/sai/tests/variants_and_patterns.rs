@@ -159,3 +159,26 @@ fn accepts_references_to_a_variant_from_dot_patterns() {
     // Four dot patterns, one dot expression and `Shape.Square { side }`.
     assert!(found >= 6, "{result}");
 }
+
+/// `Shape.Dot` written as a path names the variant, not a field of
+/// `Shape`, wherever it stands.
+#[test]
+fn accepts_a_variant_written_as_a_path_at_its_name() {
+    let types = "type Shape = | Circle { r: i32 } | Dot;\n";
+    let code = "let size(s: Shape): i32 { return 0; }\n\
+                let main(): i32 { let k: Shape = Shape.Dot; return size(Shape.Dot); }\n";
+    let project = temp_project(types, code);
+    let sai = sai(&project);
+    for offset in [
+        code.find("Shape.Dot").unwrap() + 7,
+        code.rfind("Shape.Dot").unwrap() + 7,
+    ] {
+        let at = call(
+            &sai,
+            "symbol.at",
+            json!({ "path": "src/main.sr", "offset": offset }),
+        );
+        assert_eq!(at["target"]["kind"], "variant", "{at}");
+        assert_eq!(at["target"]["symbol"]["name"], "Shape.Dot", "{at}");
+    }
+}

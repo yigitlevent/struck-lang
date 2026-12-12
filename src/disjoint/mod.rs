@@ -1,7 +1,7 @@
 //! The dynamic index-disjointness prototype (07 §16.03).
 //! The borrow checker never compares indexes: two
-//! index projections of one collection always overlap, so `&mut v[i]` with
-//! `&v[i + 1]` live is O0004 (02 §06.01). This prototype looks at each such
+//! index projections of one collection always overlap, so writing `v[i]` with
+//! a view of `v[i + 1]` live is O0004 (02 §06.01). This prototype looks at each such
 //! conflict and tries to prove the two indexes distinct for a listed set of
 //! patterns. Its result is a fact, `proven` or `unknown`, served by
 //! `symbol.inspect`; it never removes the O0004, and an unknown proof is
@@ -540,7 +540,7 @@ fn at_most(a: Linear, b: Linear) -> bool {
     a.var == b.var && a.offset <= b.offset
 }
 
-/// The expression a borrow takes: `v[i]` in `&mut v[i]`.
+/// The expression a borrow takes: `v[i]` in `bump(mut v[i])`.
 fn borrowed(expression: &Expression) -> &Expression {
     match &expression.kind {
         ExpressionKind::Unary {

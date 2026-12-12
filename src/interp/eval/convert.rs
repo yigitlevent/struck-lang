@@ -4,7 +4,8 @@
 //! wraps an integer to the target's width, truncates a float toward zero
 //! and saturates it at the target's bounds (NaN is 0), and rounds to the
 //! nearest float. `tryFrom` is `None` for a value outside the target's
-//! range, and for a NaN or infinite float.
+//! range, and for a NaN or infinite float. The roundings (`T.floor` and
+//! the others) round a float, then take it into `T` as `tryFrom` does.
 
 use super::*;
 
@@ -29,25 +30,30 @@ impl<'a> Interpreter<'a> {
             other => other,
         };
         let result = self.index.types.get(&self.key(call.id)).copied();
-        let target = match (name, result) {
-            ("tryFrom", Some(Type::Named(option, arguments))) if option.name == "Option" => {
+        let target = match result {
+            Some(Type::Named(option, arguments))
+                if name.starts_with("try") && option.name == "Option" =>
+            {
                 arguments.first()
             }
-            (_, ty) => ty,
+            ty => ty,
         };
         let Some(target) = target else {
             return fault(format!("`{name}` has no target type"));
         };
+        if let Some((rounding, tries)) = crate::typecheck::conversions::rounding(name) {
+            return self.rounding(call, name, rounding, tries, target, value);
+        }
         if let Type::Float { bits } = target {
             let wide = match value {
                 Value::Int(value, from) => from.to_f64(value),
                 Value::Float(value, _) => value,
                 other => return fault(format!("`{name}` of `{other}`")),
             };
-            let rounded = if *bits == 32 {
-                wide as f32 as f64
-            } else {
-                wide
+            let rounded = match bits {
+                16 => half(wide),
+                32 => wide as f32 as f64,
+                _ => wide,
             };
             return Ok(Value::Float(rounded, *bits));
         }
@@ -67,6 +73,45 @@ impl<'a> Interpreter<'a> {
             ("tryFrom", None) => self.unit_variant("Option", "None"),
             (_, Some(value)) => Ok(Value::Int(value, ty)),
             (_, None) => fault(format!("`{name}` of a value that doesn't fit")),
+        }
+    }
+}
+
+impl<'a> Interpreter<'a> {
+    /// `target.name(value)`, which rounds the float `value` as `rounding`
+    /// says, then takes it into the integer type `target`: `None` from the
+    /// `try` form, else a panic, when it is no value of `target` (06 §15.09
+    /// "Float to integer").
+    fn rounding(
+        &self,
+        call: &'a Expression,
+        name: &str,
+        rounding: &str,
+        tries: bool,
+        target: &Type,
+        value: Value<'a>,
+    ) -> Eval<'a, Value<'a>> {
+        let Value::Float(float, _) = value else {
+            return fault(format!("`{name}` of `{value}`"));
+        };
+        let Some(ty) = IntType::of(target) else {
+            return fault(format!("`{name}` to a type that is no integer"));
+        };
+        let rounded = match rounding {
+            "floor" => float.floor(),
+            "ceil" => float.ceil(),
+            // Half away from zero.
+            "round" => float.round(),
+            _ => float.trunc(),
+        };
+        match (ty.exact_from_f64(rounded), tries) {
+            (Some(whole), true) => self.some(Value::Int(whole, ty)),
+            (None, true) => self.unit_variant("Option", "None"),
+            (Some(whole), false) => Ok(Value::Int(whole, ty)),
+            (None, false) => Err(Flow::Abort(Abort::Panic {
+                message: crate::typecheck::conversions::rounding_panic(name, target),
+                range: self.range(call.span),
+            })),
         }
     }
 }
@@ -113,4 +158,28 @@ fn lay_out(digits: &str, exponent: i32) -> String {
     } else {
         format!("{}.{}", &digits[..whole], &digits[whole..])
     }
+}
+
+/// `value` rounded to the nearest `f16`, ties to even, as one rounding
+/// from `value` (06 §15.09.06): past the largest `f16` is infinity, and NaN
+/// and the sign of zero stay.
+pub(crate) fn half(value: f64) -> f64 {
+    if !value.is_finite() || value == 0.0 {
+        return value;
+    }
+    let magnitude = value.abs();
+    // Half the smallest subnormal, 2^-25, and below round to zero.
+    if magnitude <= f64::powi(2.0, -25) {
+        return 0.0f64.copysign(value);
+    }
+    let exponent = ((magnitude.to_bits() >> 52) & 0x7ff) as i32 - 1023;
+    // An `f16` has 10 fraction bits, and its exponent is at least -14.
+    let quantum = f64::powi(2.0, exponent.max(-14) - 10);
+    let rounded = (magnitude / quantum).round_ties_even() * quantum;
+    let rounded = if rounded > 65504.0 {
+        f64::INFINITY
+    } else {
+        rounded
+    };
+    rounded.copysign(value)
 }

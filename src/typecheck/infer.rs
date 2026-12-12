@@ -47,6 +47,9 @@ impl<'a> TypeChecker<'a> {
             ExpressionKind::Tuple(elements) => {
                 self.infer_tuple(module_index, elements, expected.as_ref())
             }
+            ExpressionKind::ArrayLiteral(elements) => {
+                self.infer_array_literal(module_index, expression, elements, expected.as_ref())
+            }
             // `f::<A, B>`: a generic function with explicit type arguments.
             ExpressionKind::Turbofish { value, arguments } => {
                 self.infer_turbofish(module_index, expression, value, arguments)
@@ -120,8 +123,8 @@ impl<'a> TypeChecker<'a> {
                     Err(ty) => return ty,
                 }
             }
-            // `v[a..b]`: a sub-slice, an unsized place borrowed as
-            // `&v[a..b]` or `&mut v[a..b]` (02 §07.03).
+            // `v[a..b]`: a sub-slice, an unsized place read or written
+            // through a `Slice<T>` or `SliceMut<T>` (02 §07.03).
             ExpressionKind::Index { value, index }
                 if matches!(index.kind, ExpressionKind::Range { .. }) =>
             {
@@ -302,6 +305,44 @@ impl<'a> TypeChecker<'a> {
         Type::Tuple(types)
     }
 
+    /// `[a, b, c]` (02 §07.03.01): an `Array<T, 3>`. The elements unify to
+    /// one `T`, the expected type's element type when there is one; an
+    /// element of another type is T0002 on it. `[]` with no expected type
+    /// is T0003.
+    fn infer_array_literal(
+        &mut self,
+        module_index: usize,
+        expression: &Expression,
+        elements: &[Expression],
+        expected: Option<&Type>,
+    ) -> Type {
+        let expected_element = match expected.map(|ty| self.resolve_type(ty)) {
+            Some(Type::Named(key, arguments))
+                if key.name == "Array" && key.module == [crate::project::PRELUDE_MODULE] =>
+            {
+                arguments.first().cloned()
+            }
+            _ => None,
+        };
+        if elements.is_empty() && expected_element.is_none() {
+            let module = &self.project.modules[module_index];
+            self.error(
+                "T0003",
+                "cannot infer the element type of `[]`: write the type, as in `let a: Array<i32, 0> = [];`",
+                module.source.range(expression.span),
+            );
+            return Type::Error;
+        }
+        let element = expected_element.unwrap_or_else(|| self.fresh_variable());
+        for value in elements {
+            let ty = self.infer_expression(module_index, value, Some(element.clone()));
+            let range = self.project.modules[module_index].source.range(value.span);
+            self.unify(element.clone(), ty, range, "array element");
+        }
+        let element = self.resolve_type(&element);
+        prelude_type("Array", vec![element, Type::Length(elements.len() as u64)])
+    }
+
     /// `f::<A, B>`: a generic function with explicit type arguments.
     fn infer_turbofish(
         &mut self,
@@ -379,9 +420,16 @@ impl<'a> TypeChecker<'a> {
             _ => None,
         };
         self.state.negated_literal = negated_integer.is_some();
-        // `-5` and `+5` pass a numeric expected type to the literal.
+        // `-5` and `+5` pass a numeric expected type to the literal, and
+        // the unknown that literal arms of a `match` share.
         let operand_expected = match operator {
-            UnaryOperator::Negative | UnaryOperator::Positive => self.number_hint(expected),
+            UnaryOperator::Negative | UnaryOperator::Positive => {
+                self.number_hint(expected).or_else(|| {
+                    expected
+                        .filter(|ty| matches!(self.resolve_type(ty), Type::Variable(_)))
+                        .cloned()
+                })
+            }
             // `&(x) => { … }` passes the `dyn Fn` it is borrowed as
             // to the lambda, which types its parameters from it.
             UnaryOperator::BorrowShared | UnaryOperator::BorrowMutable
@@ -559,13 +607,17 @@ impl<'a> TypeChecker<'a> {
     ) -> Type {
         let module = &self.project.modules[module_index];
         self.infer_expression(module_index, condition, Some(Type::Bool));
+        let outer = std::mem::replace(
+            &mut self.state.unguided_branch,
+            expected.is_none().then(|| module.key(then_value.id)),
+        );
         let then_type = self.infer_expression(module_index, then_value, expected.clone());
-        // Without an outer type the first branch guides the second,
-        // as its union when it is a variant: `x ? A.None : A.Some {…}`.
         let else_expected = expected
             .clone()
-            .or_else(|| Some(self.variant_union(&then_type)));
+            .or_else(|| self.earlier_branch_type(std::slice::from_ref(&then_type)));
+        self.state.unguided_branch = else_expected.is_none().then(|| module.key(else_value.id));
         let else_type = self.infer_expression(module_index, else_value, else_expected);
+        self.state.unguided_branch = outer;
         self.join_branches(
             vec![then_type, else_type],
             module.source.range(expression.span),
@@ -611,8 +663,8 @@ impl<'a> TypeChecker<'a> {
         Ok(ty)
     }
 
-    /// `v[a..b]`: a sub-slice, an unsized place borrowed as `&v[a..b]` or
-    /// `&mut v[a..b]` (02 §07.03). `Ok` to go on checking the expression,
+    /// `v[a..b]`: a sub-slice, an unsized place read or written through a
+    /// `Slice<T>` or `SliceMut<T>` (02 §07.03). `Ok` to go on checking the expression,
     /// `Err` with its type when this check settled it.
     fn infer_slice(
         &mut self,
@@ -639,7 +691,7 @@ impl<'a> TypeChecker<'a> {
         }
         let target = unwrap_reference_type(self.resolve_type(&value_type));
         let range = module.source.range(expression.span);
-        // `&s[a..b]` of a `String` or `str`: a `&str` of bytes `a`
+        // `s[a..b]` of a `String` or `str`: a `str` of bytes `a`
         // to `b` (02 §07.03).
         let text = target == Type::Str
             || matches!(&target, Type::Named(key, _) if super::is_prelude_type(key, "String"));
@@ -762,8 +814,22 @@ impl<'a> TypeChecker<'a> {
     ) -> Type {
         let module = &self.project.modules[module_index];
         self.infer_expression(module_index, condition, Some(Type::Bool));
+        let then_tail = then_block.tail.as_ref().filter(|_| expected.is_none());
+        let outer = std::mem::replace(
+            &mut self.state.unguided_branch,
+            then_tail.map(|tail| module.key(tail.id)),
+        );
         let then_type = self.check_block_expecting(module_index, then_block, expected.clone());
-        let else_type = self.check_block_expecting(module_index, else_block, expected.clone());
+        let else_expected = expected
+            .clone()
+            .or_else(|| self.earlier_branch_type(std::slice::from_ref(&then_type)));
+        self.state.unguided_branch = else_block
+            .tail
+            .as_ref()
+            .filter(|_| else_expected.is_none())
+            .map(|tail| module.key(tail.id));
+        let else_type = self.check_block_expecting(module_index, else_block, else_expected);
+        self.state.unguided_branch = outer;
         self.join_branches(
             vec![then_type, else_type],
             module.source.range(expression.span),
@@ -1217,6 +1283,9 @@ impl<'a> TypeChecker<'a> {
         // arguments: `E` in `S: Sequence<Item = E>`.
         self.apply_bound_equations(pending_since);
         self.unify_lookup_key(module_index, callee, arguments);
+        if self.reads_asset(module_index, callee) {
+            self.check_asset_name(module_index, call, arguments);
+        }
         if placeholders.is_empty() {
             return result;
         }
@@ -1273,6 +1342,18 @@ impl<'a> TypeChecker<'a> {
                 self.expect_call_result(&ty, expected, module.source.range(span));
                 return Err(ty);
             }
+            // `Keyword.toText(k)`: a string literal union's text.
+            ExpressionKind::Field { value, name }
+                if explicit.is_none()
+                    && self.names_text_union_for(module, value, name).is_some() =>
+            {
+                let union = self
+                    .names_text_union_for(module, value, name)
+                    .expect("checked the qualifier");
+                let ty = self.infer_text_call(module_index, call, name, union, arguments);
+                self.expect_call_result(&ty, expected, module.source.range(span));
+                return Err(ty);
+            }
             // `i32.from(x)`: a numeric conversion.
             ExpressionKind::Field { value, name }
                 if conversions::CONVERSIONS.contains(&name.as_str())
@@ -1285,6 +1366,21 @@ impl<'a> TypeChecker<'a> {
                     .names_number_type(module, value)
                     .expect("checked the qualifier");
                 let ty = self.infer_conversion(module_index, call, callee, name, target, arguments);
+                self.expect_call_result(&ty, expected, module.source.range(span));
+                return Err(ty);
+            }
+            // `i32.floor(x)`: a float rounded into an integer type.
+            ExpressionKind::Field { value, name }
+                if conversions::ROUNDINGS.contains(&name.as_str())
+                    && explicit.is_none()
+                    && self
+                        .names_number_type(module, value)
+                        .is_some_and(|target| self.method_type(&target, name).is_none()) =>
+            {
+                let target = self
+                    .names_number_type(module, value)
+                    .expect("checked the qualifier");
+                let ty = self.infer_rounding(module_index, call, callee, name, target, arguments);
                 self.expect_call_result(&ty, expected, module.source.range(span));
                 return Err(ty);
             }

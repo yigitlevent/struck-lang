@@ -9,6 +9,7 @@ use crate::ast::{
 use crate::integer::Arithmetic;
 use crate::source::Span;
 
+mod assets;
 mod cell;
 pub(super) mod collections;
 mod convert;
@@ -937,7 +938,7 @@ impl<'a> Interpreter<'a> {
             }
         }
         if let ExpressionKind::Field { value: base, name } = &callee.kind {
-            if crate::typecheck::conversions::CONVERSIONS.contains(&name.as_str())
+            if crate::typecheck::conversions::is_number_conversion(name)
                 && matches!(&base.kind, ExpressionKind::Name(ty) if crate::typecheck::is_number_type_name(ty))
                 && !matches!(
                     self.index.references.get(&self.key(base.id)),
@@ -988,6 +989,11 @@ impl<'a> Interpreter<'a> {
                     && !self.index.methods.contains_key(&(ty.clone(), name.clone()))
                 {
                     return self.repr_call(&ty, name, first, arguments);
+                }
+                if crate::typecheck::texts::TEXT_FUNCTIONS.contains(&name.as_str())
+                    && !self.index.methods.contains_key(&(ty.clone(), name.clone()))
+                {
+                    return self.text_call(&ty, name, first, arguments);
                 }
                 if name == "of"
                     && first.is_none()
@@ -1160,6 +1166,50 @@ impl<'a> Interpreter<'a> {
     }
 
     /// `Union.toRepr(value)` or `Union.tryFromRepr(code)` (06 §15.05 "Numeric codes").
+    /// `Union.toText(value)` or `Union.tryFromText(text)` (06 §15.05.01
+    /// "Text"): a string literal variant's value is its text.
+    fn text_call(
+        &mut self,
+        ty: &SymbolKey,
+        name: &str,
+        first: Option<Value<'a>>,
+        arguments: &'a [Expression],
+    ) -> Eval<'a, Value<'a>> {
+        let values = self.arguments(Vec::new(), first, arguments)?;
+        let [Some(value)] = values.as_slice() else {
+            return unsupported(format!("a partial application of `{}.{name}`", ty.name));
+        };
+        let Value::Str(text) = value else {
+            return fault(format!("`{}.{name}` of `{value:?}`", ty.name));
+        };
+        if name == "toText" {
+            return Ok(Value::Str(text.clone()));
+        }
+        let known = self
+            .index
+            .type_declarations
+            .get(ty)
+            .is_some_and(|declaration| {
+                matches!(&declaration.definition, crate::ast::TypeDefinition::Union(variants)
+                if crate::typecheck::texts::union_texts(variants)
+                    .is_some_and(|texts| texts.contains(&&**text)))
+            });
+        let option = self.type_named("Option")?;
+        Ok(if known {
+            Value::Variant {
+                ty: option,
+                variant: "Some".to_owned(),
+                fields: vec![("value".to_owned(), Value::Str(text.clone()))],
+            }
+        } else {
+            Value::Variant {
+                ty: option,
+                variant: "None".to_owned(),
+                fields: Vec::new(),
+            }
+        })
+    }
+
     fn repr_call(
         &mut self,
         ty: &SymbolKey,
@@ -1424,7 +1474,7 @@ impl<'a> Interpreter<'a> {
             .collect::<Eval<'a, _>>()?;
         match (name, values.as_slice()) {
             ("cmp", [left, right]) => {
-                let Some(ordering) = compare(left, right)? else {
+                let Some(ordering) = total_compare(left, right)? else {
                     return fault("`cmp` of unordered values");
                 };
                 let name = match ordering {
@@ -2038,6 +2088,7 @@ impl<'a> Interpreter<'a> {
             ExpressionKind::Range { start, end } => self.range_sequence(start, end),
             ExpressionKind::Record { fields, .. } => self.record(key, fields),
             ExpressionKind::Tuple(elements) => self.tuple(elements),
+            ExpressionKind::ArrayLiteral(elements) => self.array_literal(elements),
             ExpressionKind::Lambda {
                 parameters, body, ..
             } => self.lambda(key, parameters, body),
@@ -2167,6 +2218,21 @@ impl<'a> Interpreter<'a> {
         ))
     }
 
+    /// `[a, b, c]` (02 §07.03.01): the elements, evaluated left to right.
+    fn array_literal(&mut self, elements: &'a [Expression]) -> Eval<'a, Value<'a>> {
+        let mut items = Vec::new();
+        for element in elements {
+            match self.expression(element) {
+                Ok(value) => items.push(value),
+                Err(flow) => return self.abandon(items, flow),
+            }
+        }
+        Ok(Value::Seq {
+            items,
+            buffer: Buffer::default(),
+        })
+    }
+
     /// A lambda's closure: each capture shared, copied or moved in as the
     /// checker decided.
     fn lambda(
@@ -2287,6 +2353,7 @@ impl<'a> Interpreter<'a> {
                 Value::Char(unescape(text).map_or_else(|| fault("character literal"), Ok)?)
             }
             Literal::Boolean(value) => Value::Bool(*value),
+            Literal::Unit => Value::Unit,
         })
     }
 
@@ -2975,6 +3042,30 @@ fn is_comparison(operator: BinaryOperator) -> bool {
             | BinaryOperator::Greater
             | BinaryOperator::GreaterEqual
     )
+}
+
+/// How `cmp` orders two values: as [`compare`] does, but a float by IEEE
+/// 754 `totalOrder` with every NaN taken as one positive NaN (04 §11.02.13).
+pub(super) fn total_compare<'a>(
+    a: &Value<'a>,
+    b: &Value<'a>,
+) -> Eval<'a, Option<std::cmp::Ordering>> {
+    match (a, b) {
+        (Value::Float(x, 32), Value::Float(y, _)) => {
+            let one = |value: f64| match value as f32 {
+                value if value.is_nan() => f32::NAN,
+                value => value,
+            };
+            Ok(Some(one(*x).total_cmp(&one(*y))))
+        }
+        (Value::Float(x, _), Value::Float(y, _)) => {
+            let one = |value: f64| if value.is_nan() { f64::NAN } else { value };
+            Ok(Some(one(*x).total_cmp(&one(*y))))
+        }
+        (Value::Ref(a), b) => total_compare(&peek(a)?, b),
+        (a, Value::Ref(b)) => total_compare(a, &peek(b)?),
+        _ => compare(a, b),
+    }
 }
 
 fn compare<'a>(a: &Value<'a>, b: &Value<'a>) -> Eval<'a, Option<std::cmp::Ordering>> {

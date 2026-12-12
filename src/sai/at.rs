@@ -383,6 +383,7 @@ impl<'a> Finder<'a> {
             .or_else(|| self.method_call(start, end, word, &range))
             .or_else(|| self.field_access(start, end, word, &range))
             .or_else(|| self.builtin_path(start, end, word, &range))
+            .or_else(|| self.text_function_path(start, word, &range))
             .or_else(|| self.record_field(start, word, &range))
             .or_else(|| self.declared_here(start, end, word, &range))
     }
@@ -576,6 +577,9 @@ impl<'a> Finder<'a> {
         if let Some(variant) = self.sub_table_variant(access.r#type.as_ref(), word) {
             return Some(self.global(&variant, word, range, access.r#type.clone()));
         }
+        if let Some(variant) = self.variant_path(access, start, word) {
+            return Some(self.global(&variant, word, range, access.r#type.clone()));
+        }
         let declaration = self.field_declaration(&module, &owner, word);
         Some(SymbolAt {
             name: word.to_owned(),
@@ -640,6 +644,36 @@ impl<'a> Finder<'a> {
         }
     }
 
+    /// The variant a path names, `Dot` in `Shape.Dot`: the receiver before
+    /// the `.` is the union's name, not a value (01 §05.03).
+    fn variant_path(
+        &self,
+        access: &crate::semantic::ExpressionInfo,
+        start: usize,
+        word: &str,
+    ) -> Option<SymbolKey> {
+        let from = access.range.start_byte as usize;
+        let receiver = self
+            .file()
+            .references_at
+            .get(&from)?
+            .iter()
+            .find(|reference| reference.range.end_byte as usize + 1 == start)?;
+        let ReferenceTarget::Global(owner) = &receiver.target else {
+            return None;
+        };
+        if owner.kind != SymbolKind::Type {
+            return None;
+        }
+        let variant = owner.member(word, SymbolKind::Variant);
+        self.checked
+            .resolved
+            .symbols
+            .iter()
+            .any(|symbol| symbol.key == variant)
+            .then_some(variant)
+    }
+
     /// The variant a sub-table names, `Circle` in `shapes.Circle` of type
     /// `Table<Shape.Circle>` (02 §07.02).
     fn sub_table_variant(&self, ty: Option<&TypeExpr>, word: &str) -> Option<SymbolKey> {
@@ -671,6 +705,85 @@ impl<'a> Finder<'a> {
                     && symbol.key.split_member().map(|(_, variant)| variant) == Some(word)
             })
             .map(|symbol| symbol.key.clone())
+    }
+
+    /// A string literal union's generated function, `toText` in
+    /// `Keyword.toText(k)` (06 §15.05.01 "Text"): no declaration, so the
+    /// hover shows its signature.
+    fn text_function_path(
+        &self,
+        start: usize,
+        word: &str,
+        range: &SourceRange,
+    ) -> Option<SymbolAt> {
+        if !crate::typecheck::texts::TEXT_FUNCTIONS.contains(&word) {
+            return None;
+        }
+        let owner_end = start.checked_sub(1)?;
+        if self.text.as_bytes().get(owner_end) != Some(&b'.') {
+            return None;
+        }
+        let (owner_start, _) = word_at(self.text, owner_end)?;
+        let key = self
+            .file()
+            .references
+            .iter()
+            .find_map(|reference| match &reference.target {
+                ReferenceTarget::Global(key)
+                    if reference.range.path == self.path
+                        && reference.range.start_byte as usize == owner_start
+                        && key.kind == crate::resolver::SymbolKind::Type =>
+                {
+                    Some(key)
+                }
+                _ => None,
+            })?;
+        let texts = self
+            .checked
+            .resolved
+            .modules
+            .iter()
+            .filter(|module| module.module_path == key.module)
+            .flat_map(|module| &module.ast.declarations)
+            .find_map(|declaration| match &declaration.kind {
+                crate::ast::DeclarationKind::Type(ty)
+                    if ty.name == key.name && ty.type_parameters.is_empty() =>
+                {
+                    match &ty.definition {
+                        crate::ast::TypeDefinition::Union(variants) => {
+                            crate::typecheck::texts::union_texts(variants)
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            });
+        texts?;
+        let union = &key.name;
+        let signature = if word == "toText" {
+            format!("let {union}.toText(value: {union}): str")
+        } else {
+            format!("let {union}.tryFromText(text: str): Option<{union}>")
+        };
+        let member = key.member(word, crate::resolver::SymbolKind::Function);
+        Some(SymbolAt {
+            name: word.to_owned(),
+            kind: SymbolAtKind::Function,
+            range: range.clone(),
+            symbol: Some(SymbolRef {
+                module: member.module.join(":"),
+                name: member.name,
+                kind: SemanticSymbolKind::Function,
+            }),
+            r#type: None,
+            declarations: Vec::new(),
+            effects: Vec::new(),
+            effects_computed: false,
+            derived_signature: Some(signature),
+            derived_traits: Vec::new(),
+            binding: None,
+            mode: None,
+        })
     }
 
     /// A compiler-known function of a builtin type, `fromLossy` in

@@ -158,7 +158,7 @@ fn accepts_get_past_the_end_as_none() {
 }
 
 // The eager transformations (03 §09.04 "The operations"):
-// `Slice.*` borrows its source and gives `&T` to each step.
+// `Slice.*` borrows its source and each step reads each `T`.
 #[test]
 fn accepts_the_slice_transformations() {
     let got = returns(
@@ -187,8 +187,8 @@ fn accepts_the_slice_transformations() {
     assert_eq!(got, "12342037", "{got}");
 }
 
-// `Vec.*` consumes its source and gives `T` to `map` and `fold`, `&T` to a
-// predicate; `filter` keeps the elements in place.
+// `Vec.*` consumes its source and gives `T` to `map` and `fold`, and a
+// predicate reads it; `filter` keeps the elements in place.
 #[test]
 fn accepts_the_vec_transformations() {
     let got = returns(
@@ -323,11 +323,7 @@ fn accepts_every_benchmark_program_with_its_checksum() {
     }
     for (name, checksum) in expected {
         let project = TempProject::new("benchmark");
-        for file in ["src/main.sr", "types/main.srd"] {
-            if let Ok(text) = std::fs::read_to_string(root.join(name).join(file)) {
-                project.write(file, &text);
-            }
-        }
+        project.copy_fixture(&root.join(name));
         let loaded = crate::project::load_project(project.path()).unwrap();
         let diagnostics = crate::driver::check_project(loaded).analysis.diagnostics;
         assert!(diagnostics.is_empty(), "{name}: {diagnostics:?}");

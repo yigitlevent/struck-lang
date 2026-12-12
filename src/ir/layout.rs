@@ -72,6 +72,7 @@ pub fn layout(module: &Module, ty: &IrType) -> Result<Layout, String> {
             let bytes = u64::from(kind.bits() / 8);
             leaf(bytes, bytes, false)
         }
+        IrType::Float(FloatKind::F16) => leaf(2, 2, false),
         IrType::Float(FloatKind::F32) => leaf(4, 4, false),
         IrType::Float(FloatKind::F64) => leaf(8, 8, false),
         IrType::Ptr { target, .. } if target.is_sized() => leaf(8, 8, true),

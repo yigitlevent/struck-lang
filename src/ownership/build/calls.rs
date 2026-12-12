@@ -1,7 +1,7 @@
 //! Calls: arguments, receivers and callees.
 
 use super::super::cfg::{LoanId, Op};
-use super::{call_parts, is_static_text, without_turbofish, CfgBuilder, Sides, BORROW, OWNERSHIP};
+use super::{call_parts, without_turbofish, CfgBuilder, Sides, BORROW, OWNERSHIP};
 use crate::ast::{DeclarationKind, UnaryOperator};
 use crate::ownership::*;
 
@@ -170,7 +170,7 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
                 }
                 held.lent.extend(through);
             } else if call_parts(value).is_some() && self.is_reference(value) {
-                // `pass(&mut b).take(&b)`: the receiver's result
+                // `pass(mut b).take(b)`: the receiver's result
                 // keeps its loans until the call, as an argument's.
                 let temporary = self.key(value.id);
                 self.push(Op::Bind(temporary));
@@ -328,7 +328,7 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
             if sides.borrow
                 && self.is_reference(argument)
                 && !matches!(argument.kind, ExpressionKind::Name(_))
-                && !is_static_text(argument)
+                && !self.is_static_text(argument)
             {
                 self.report(
                     "O0004",
@@ -478,7 +478,7 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
         lent.sort();
         lent.dedup();
         // Activate first: a lent reference is still live when the call's
-        // mutable borrows start, so `run(r, &mut b)` with `r = &b` conflicts.
+        // mutable borrows start, so `run(r, mut b)` with `r` a view of `b` conflicts.
         if !two_phase.is_empty() {
             self.push(Op::Activate(two_phase));
         }

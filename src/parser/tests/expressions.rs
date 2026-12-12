@@ -561,3 +561,95 @@ fn accepts_a_conditional_with_a_piped_else_branch() {
     );
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
+
+// `()` is the `unit` value, with or without white space inside (06 §15.16).
+#[test]
+fn accepts_a_unit_literal() {
+    for (text, start, end) in [("let value = ();", 12, 14), ("let value = ( );", 12, 15)] {
+        let output = parse_code(text);
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+        let DeclarationKind::Binding(binding) = &output.module.declarations[0].kind else {
+            panic!("expected a binding");
+        };
+        assert!(
+            matches!(binding.value.kind, ExpressionKind::Literal(Literal::Unit)),
+            "{:?}",
+            binding.value.kind
+        );
+        assert_eq!(
+            (binding.value.span.start, binding.value.span.end),
+            (start, end)
+        );
+    }
+}
+
+#[test]
+fn accepts_empty_argument_and_parameter_lists_as_before() {
+    let output = parse_code("let f = () => { return g(); };");
+    assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    let DeclarationKind::Binding(binding) = &output.module.declarations[0].kind else {
+        panic!("expected a binding");
+    };
+    let ExpressionKind::Lambda { parameters, .. } = &binding.value.kind else {
+        panic!("expected a lambda, got {:?}", binding.value.kind);
+    };
+    assert!(parameters.is_empty(), "{parameters:?}");
+}
+
+fn binding_value(output: &ParseOutput, index: usize) -> &Expression {
+    let DeclarationKind::Binding(binding) = &output.module.declarations[index].kind else {
+        panic!("expected a binding");
+    };
+    &binding.value
+}
+
+// 06 §15.16 `array_literal`: `[` where an expression starts builds an
+// array; after an expression it stays indexing.
+#[test]
+fn accepts_array_literals_and_indexing_after_them() {
+    let output = parse_code(
+        "let a = [3, 1, 4];\nlet b = [[1, 2], [3, 4,]];\nlet c = [];\nlet d = [7, 8][0];",
+    );
+    assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    let ExpressionKind::ArrayLiteral(elements) = &binding_value(&output, 0).kind else {
+        panic!("expected an array literal {:?}", binding_value(&output, 0));
+    };
+    assert_eq!(elements.len(), 3, "{elements:?}");
+    let ExpressionKind::ArrayLiteral(rows) = &binding_value(&output, 1).kind else {
+        panic!("expected nested array literals");
+    };
+    assert!(
+        rows.len() == 2
+            && rows.iter().all(
+                |row| matches!(&row.kind, ExpressionKind::ArrayLiteral(row) if row.len() == 2)
+            ),
+        "a trailing `,` is allowed {rows:?}"
+    );
+    assert!(
+        matches!(&binding_value(&output, 2).kind, ExpressionKind::ArrayLiteral(e) if e.is_empty()),
+        "an empty literal"
+    );
+    let ExpressionKind::Index { value, .. } = &binding_value(&output, 3).kind else {
+        panic!("expected indexing into a literal");
+    };
+    assert!(
+        matches!(value.kind, ExpressionKind::ArrayLiteral(_)),
+        "{value:?}"
+    );
+}
+
+#[test]
+fn accepts_indexing_after_a_name_as_indexing() {
+    let output = parse_code("let d = a[0];\nlet e = f()[1];");
+    assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    for index in 0..2 {
+        assert!(
+            matches!(
+                binding_value(&output, index).kind,
+                ExpressionKind::Index { .. }
+            ),
+            "{:?}",
+            binding_value(&output, index)
+        );
+    }
+}

@@ -90,6 +90,7 @@ impl<'a> TypeChecker<'a> {
                         });
                     }
                 }
+                TypeDefinition::Alias(_) => {}
                 // Its base is its one part; `Show` is not derived for it
                 // (01 §05.07).
                 TypeDefinition::Nominal(base) => {

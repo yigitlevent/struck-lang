@@ -590,7 +590,7 @@ pub(super) fn builtin_symbols() -> SymbolIndex {
     let mut symbols = SymbolIndex::new();
     for name in [
         "unit", "never", "bool", "char", "str", "i8", "i16", "i32", "i64", "i128", "u8", "u16",
-        "u32", "u64", "u128", "isize", "usize", "f32", "f64",
+        "u32", "u64", "u128", "isize", "usize", "f16", "f32", "f64",
     ] {
         let symbol = Symbol {
             key: SymbolKey {

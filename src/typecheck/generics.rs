@@ -199,6 +199,9 @@ impl<'a> TypeChecker<'a> {
     /// `key` with a fresh variable for each of its type parameters, for a
     /// use that leaves them to inference (`Pair { … }`, `Maybe.Nothing`).
     pub(crate) fn instantiate_named(&mut self, key: &SymbolKey, range: SourceRange) -> Type {
+        if self.declarations.aliases.contains_key(key) {
+            return self.instantiate_alias(key);
+        }
         let Some((module_index, parameters)) = self.type_generics(key) else {
             return Type::Named(key.clone(), Vec::new());
         };

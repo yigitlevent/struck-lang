@@ -30,8 +30,8 @@ fn accepts_vectors_natively() {
 }
 
 // `v[i]` reads and writes an element after a bounds check,
-// `for` borrows each element in index order, `&v[a..b]` is a view, and a
-// `&Vec` passes as a `&Slice`.
+// `for` borrows each element in index order, `v[a..b]` is a view, and a
+// `Vec` passes as a `Slice`.
 #[test]
 fn accepts_indexes_ranges_and_loops_over_vectors_natively() {
     returns(
@@ -171,7 +171,7 @@ fn accepts_clearing_and_removing_guards_natively() {
 }
 
 // An `Array` is `N` elements in place: filled, indexed with a
-// bounds check, looped over, and passed as a `&Slice`.
+// bounds check, looped over, and passed as a `Slice`.
 #[test]
 fn accepts_arrays_natively() {
     returns(
@@ -292,7 +292,7 @@ fn accepts_vec_map_and_sort_by_within_the_interpreters_budget_natively() {
 }
 
 /// `String`s compare by their
-/// text, like `&str`, also through references and inside a tuple.
+/// text, like `str`, also through views and inside a tuple.
 #[test]
 fn accepts_string_equality_natively() {
     returns(
@@ -366,7 +366,7 @@ fn accepts_an_out_of_memory_abort_in_a_prelude_body_naming_the_call_natively() {
     }
 }
 
-// An owned string compares with a `&str` by its text, in either order
+// An owned string compares with a `str` by its text, in either order
 // (02 §07.06.05).
 #[test]
 fn accepts_string_equal_to_str() {
@@ -424,5 +424,46 @@ fn accepts_slice_mut_writes_natively() {
            return total;\
          }",
         "174",
+    );
+}
+
+// An array literal builds its elements left to right (02 §07.03.01),
+// nested and of owned elements too.
+#[test]
+fn accepts_array_literals_natively() {
+    returns(
+        r#"let main(): i32 {
+            let grid = [[1, 2], [3, 4]];
+            let names = [String.from("a"), String.from("bc")];
+            let none: Array<i32, 0> = [];
+            return grid[1][0] + grid[0][1] + i32.fromLossy(String.len(names[1])) + i32.fromLossy(Array.len(none));
+        }"#,
+        "7",
+    );
+}
+
+// An element read before its literal's type is fixed builds: the
+// `Index` impl's `Output` is the element's open type (01 §05.06).
+#[test]
+fn accepts_an_element_read_while_its_type_is_open_natively() {
+    returns(
+        "let main(): i32 { let mut v = Vec.new(); Vec.push(mut v, 2); \
+         let x = v[0]; let a = [3, 4]; let y = a[1]; return x + y; }",
+        "6",
+    );
+}
+
+// `Vec.from(a)` moves each element of the array in, in index order, with
+// one allocation (02 §07.06.03).
+#[test]
+fn accepts_a_vec_from_an_array_literal_natively() {
+    returns(
+        r#"let main(): i32 {
+            let more = Vec.from([1, 5, 9]);
+            let names = Vec.from([String.from("a"), String.from("bc")]);
+            let none: Vec<i32> = Vec.from([]);
+            return more[2] + i32.fromLossy(Vec.len(more) + String.len(names[1]) + Vec.len(none));
+        }"#,
+        "14",
     );
 }

@@ -95,6 +95,9 @@ pub enum TypeDefinition {
     /// `type X = nominal T;`: `T`'s representation with its own identity
     /// (01 §05.07).
     Nominal(TypeExpression),
+    /// `type X = T;`: another name for `T`, the same type everywhere (01
+    /// §05.08).
+    Alias(TypeExpression),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -151,6 +154,7 @@ impl Literal {
             Literal::String(text) => format!("{text:?}"),
             Literal::Character(text) => format!("'{text}'"),
             Literal::Boolean(value) => value.to_string(),
+            Literal::Unit => "()".to_owned(),
         }
     }
 }
@@ -440,9 +444,9 @@ pub enum ReceiverMode {
 }
 
 impl Function {
-    /// Returns the declared receiver mode when the first parameter is a
-    /// `this: Self`, `this: &Self`, `this: &mut Self`, or bare `this` (defaults
-    /// to `&Self`). Returns `None` when there is no `this`-named first parameter.
+    /// Returns the declared receiver mode when the first parameter is
+    /// `this`, `mut this` or `move this`, which the parser types `&Self`,
+    /// `&mut Self` and `Self`. Returns `None` when there is no `this`-named first parameter.
     pub fn declared_receiver(&self) -> Option<ReceiverMode> {
         let first = self.parameters.first()?;
         if first.name != "this" {
@@ -727,6 +731,8 @@ impl Expression {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExpressionKind {
     Literal(Literal),
+    /// `[a, b, c]`, an `Array<T, 3>` (02 §07.03.01).
+    ArrayLiteral(Vec<Expression>),
     Name(String),
     Unary {
         operator: UnaryOperator,
@@ -905,6 +911,8 @@ pub enum Literal {
     String(String),
     Character(String),
     Boolean(bool),
+    /// `()`, the one value of `unit` (06 §15.16).
+    Unit,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1071,7 +1079,7 @@ pub fn walk_expression<'ast, V: Visitor<'ast> + ?Sized>(
             visitor.visit_expression(then_value);
             visitor.visit_expression(else_value);
         }
-        ExpressionKind::Tuple(elements) => {
+        ExpressionKind::Tuple(elements) | ExpressionKind::ArrayLiteral(elements) => {
             for element in elements {
                 visitor.visit_expression(element);
             }

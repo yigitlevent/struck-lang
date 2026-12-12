@@ -3,7 +3,7 @@
 use super::build::{Blanks, Builder};
 use super::doc::{render, Arm, Doc, Fit};
 use crate::ast::*;
-use crate::lexer::{Keyword, Symbol};
+use crate::lexer::{Keyword, Symbol, TokenKind};
 use crate::source::Span;
 
 /// What a one-line block holds.
@@ -191,6 +191,19 @@ impl Builder<'_> {
     }
 
     /// The tokens before `expression`, then the expression.
+    /// Whether `span` lies inside a string literal's token: the
+    /// expression of a part, printed with its literal as written (06
+    /// "String literals").
+    fn inside_string(&self, span: Span) -> bool {
+        let at = self
+            .tokens
+            .partition_point(|token| token.span.start < span.start);
+        at.checked_sub(1).is_some_and(|before| {
+            let token = &self.tokens[before];
+            matches!(token.kind, TokenKind::InterpolatedString(_)) && token.span.end >= span.end
+        })
+    }
+
     pub(super) fn child(&mut self, expression: &Expression, out: &mut Vec<Doc>) {
         let start = self.first(expression.span.start);
         self.to(start, out);
@@ -198,8 +211,12 @@ impl Builder<'_> {
     }
 
     pub(super) fn expression(&mut self, expression: &Expression, out: &mut Vec<Doc>) {
+        if self.inside_string(expression.span) {
+            return;
+        }
         match &expression.kind {
             ExpressionKind::Record { fields, .. } => self.record(expression, fields, out),
+            ExpressionKind::ArrayLiteral(elements) => self.array(expression, elements, out),
             ExpressionKind::Lambda { body, .. } if body.expression_body().is_some() => {
                 if let Some(value) = body.expression_body() {
                     self.child(value, out);
@@ -337,6 +354,51 @@ impl Builder<'_> {
         });
         group.push(inner);
         self.line(Doc::Line, &mut group);
+        self.emit(close, &mut group);
+        out.push(Doc::group(group, Fit::Width));
+    }
+
+    /// An array literal (06 §15.15.03): on one line without a `,`
+    /// after the last element when it fits, otherwise one element per
+    /// line, each ending in `,`.
+    fn array(&mut self, expression: &Expression, elements: &[Expression], out: &mut Vec<Doc>) {
+        let (start, _) = self.range(expression.span);
+        let open = start;
+        let close = self.matching(open);
+        self.to(open, out);
+        if elements.is_empty() {
+            self.emit(open, out);
+            self.to(close + 1, out);
+            return;
+        }
+        let mut group = Vec::new();
+        self.emit(open, &mut group);
+        let inner = self.indented(|builder, docs| {
+            builder.line(Doc::Soft, docs);
+            for (index, element) in elements.iter().enumerate() {
+                builder.child(element, docs);
+                let separator = builder.first(element.span.end);
+                let has_separator = separator < close && builder.is(separator, Symbol::Comma);
+                if index + 1 == elements.len() {
+                    builder.to(separator, docs);
+                    if has_separator {
+                        builder.drop_token(separator);
+                    }
+                    docs.push(Doc::IfBreak(
+                        Box::new(Doc::Text(",".to_owned())),
+                        Box::new(Doc::Text(String::new())),
+                    ));
+                } else {
+                    if has_separator {
+                        builder.to(separator + 1, docs);
+                    }
+                    builder.line(Doc::Line, docs);
+                }
+            }
+            builder.to(close, docs);
+        });
+        group.push(inner);
+        self.line(Doc::Soft, &mut group);
         self.emit(close, &mut group);
         out.push(Doc::group(group, Fit::Width));
     }

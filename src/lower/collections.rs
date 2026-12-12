@@ -506,7 +506,11 @@ impl<'a> FnLowerer<'_, 'a> {
         let is = |type_name| crate::typecheck::is_prelude_type(ty, type_name);
         let split = matches!(name, "splitAt" | "splitAtMut");
         let array = is("Array") && matches!(name, "filled" | "len");
-        if !(array || (is("Slice") && (name == "len" || split)) || (is("String") && name == "len"))
+        let vec_from = is("Vec") && name == "from";
+        if !(array
+            || vec_from
+            || (is("Slice") && (name == "len" || split))
+            || (is("String") && name == "len"))
         {
             return Ok(None);
         }
@@ -515,6 +519,9 @@ impl<'a> FnLowerer<'_, 'a> {
         };
         if array {
             return self.array_call(call, name, typed, result).map(Some);
+        }
+        if vec_from {
+            return self.vec_from_array(call, typed, result).map(Some);
         }
         let loc = self.loc(call.span);
         let (values, types): (Vec<_>, Vec<_>) = typed.into_iter().unzip();
@@ -565,6 +572,66 @@ impl<'a> FnLowerer<'_, 'a> {
             Rvalue::Aggregate(crate::ir::AggregateKind::Tuple, vec![first, second]),
             loc,
         ))))
+    }
+
+    /// `Vec.from(a)` (02 §07.06.03): a `Vec` with room for the `N`
+    /// elements of the array `a`, each moved in by a push, in index order.
+    fn vec_from_array(
+        &mut self,
+        call: &'a Expression,
+        values: Vec<(Operand, IrType)>,
+        result: IrType,
+    ) -> Lowered<Value> {
+        let loc = self.loc(call.span);
+        let Some((value, ty)) = values.into_iter().next() else {
+            return Err(self.error(call.span, "`Vec.from` without its argument"));
+        };
+        let IrType::Array(_, count) = ty.clone() else {
+            return Err(self.error(call.span, "`Vec.from` of a value that isn't an array"));
+        };
+        let Some(crate::typecheck::Type::Named(vec_key, arguments)) =
+            self.checked_type(self.key(call.id))
+        else {
+            return Err(self.error(call.span, "`Vec.from` with no checked type"));
+        };
+        let Some(element) = arguments.first().cloned() else {
+            return Err(self.error(call.span, "`Vec.from` without its element type"));
+        };
+        let with_capacity = self
+            .cx
+            .method_symbol(&vec_key, "withCapacity", std::slice::from_ref(&element))
+            .map_err(|error| self.at(call.span, error))?;
+        let push = self
+            .cx
+            .method_symbol(&vec_key, "push", &arguments)
+            .map_err(|error| self.at(call.span, error))?;
+        let source = self.operand_place(value, ty, loc);
+        let room = Operand::Const(Constant::Int(i128::from(count), IntKind::Usize));
+        let out = self.call_symbol(with_capacity, vec![room], result.clone(), loc);
+        let out = self.operand_place(out, result.clone(), loc);
+        for index in 0..count {
+            let target = self.temp(
+                IrType::ptr(true, result.clone()),
+                Rvalue::Ref {
+                    mutable: true,
+                    place: out.clone(),
+                },
+                loc,
+            );
+            let at = self.usize_local(
+                Operand::Const(Constant::Int(i128::from(index), IntKind::Usize)),
+                call.span,
+            );
+            let mut element = source.clone();
+            element.projections.push(Projection::Index(at));
+            self.call_symbol(
+                push.clone(),
+                vec![target, Operand::Move(element)],
+                IrType::Unit,
+                loc,
+            );
+        }
+        Ok(Some(Operand::Move(out)))
     }
 
     /// `Array.filled(x)`, `N` copies of `x`, and `Array.len(a)`, `N`.

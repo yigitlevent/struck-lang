@@ -1,12 +1,18 @@
-//! `struck inspect`. `performance` prints
-//! `native::performance`'s report: guaranteed facts, estimates, optimizer
+//! `struck inspect`. `performance` prints SAI `performance.inspect`'s
+//! report (04 §11.04): guaranteed facts, estimates, optimizer
 //! remarks and unavailable data, each in its own section, as text or JSON.
+//! `graph` prints SAI `symbol.graph` (05 §13.04 "Symbol graph").
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use super::{check, project_root, USAGE_ERROR};
-use crate::diagnostic::{Diagnostic, Severity};
+use crate::diagnostic::Diagnostic;
+use crate::native::PerformanceReport;
+use crate::sai::{
+    OptimizationLevel, PerformanceInspectParams, PerformanceInspectResult, Sai, SaiCallError,
+    SaiRequest, SaiResponse,
+};
 
 #[derive(clap::Subcommand)]
 pub(super) enum What {
@@ -26,6 +32,8 @@ pub(super) enum What {
         #[arg(long)]
         json: bool,
     },
+    /// Print the symbol graph: a symbol's edges, a module's or the project's
+    Graph(super::graph::GraphArgs),
 }
 
 /// Why there is no report.
@@ -35,45 +43,69 @@ enum Failure {
 }
 
 pub(super) fn run(what: What) -> ExitCode {
-    let What::Performance {
-        root,
-        entry,
-        level,
-        json,
-    } = what;
+    match what {
+        What::Performance {
+            root,
+            entry,
+            level,
+            json,
+        } => performance(root, entry, level, json),
+        What::Graph(arguments) => super::graph::run(arguments),
+    }
+}
+
+fn performance(root: Option<PathBuf>, entry: String, level: String, json: bool) -> ExitCode {
     let root = match project_root(root, "inspect performance") {
         Ok(root) => root,
         Err(code) => return code,
     };
-    let project = match crate::project::load_project(&root) {
-        Ok(project) => project,
-        Err(error) => {
-            eprintln!("struck inspect performance: {error}");
-            return ExitCode::from(USAGE_ERROR);
-        }
+    if let Err(error) = crate::project::load_project(&root) {
+        eprintln!("struck inspect performance: {error}");
+        return ExitCode::from(USAGE_ERROR);
+    }
+    let level = match level.as_str() {
+        "-O2" => OptimizationLevel::O2,
+        _ => OptimizationLevel::O0,
     };
-    let built = {
-        let root = root.clone();
-        crate::driver::on_large_stack(move || {
-            let checked = crate::driver::check_project(project);
-            let errors: Vec<Diagnostic> = checked
-                .analysis
-                .diagnostics
-                .iter()
-                .filter(|diagnostic| diagnostic.severity == Severity::Error)
-                .cloned()
-                .collect();
-            if !errors.is_empty() {
-                return Err(Failure::Diagnostics(errors));
-            }
-            crate::native::performance(&checked, &entry, &level)
-                .map_err(|error| Failure::Backend(super::build::native_error(&root, &error)))
-        })
+    let params = PerformanceInspectParams {
+        entry: Some(entry),
+        level: Some(level),
+        function: None,
+        sources: None,
+        output_budget: None,
+        continuation: None,
+        expected_snapshot: None,
+    };
+    let built = match whole(&Sai::newest(&root), params) {
+        Ok(result) if result.diagnostics.is_empty() => Ok(PerformanceReport {
+            entry: result.entry,
+            level: result.level,
+            guaranteed: result.guaranteed,
+            estimates: result.estimates,
+            optimizer: result.optimizer,
+            unavailable: result.unavailable,
+        }),
+        Ok(result) => Err(Failure::Diagnostics(result.diagnostics)),
+        Err(SaiCallError::Operation(error)) if error.sai_code == "build.failed" => {
+            Err(Failure::Backend(
+                error.details["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            ))
+        }
+        Err(error) => {
+            eprintln!(
+                "struck inspect performance: {}",
+                crate::sai::sai_error(&error)
+            );
+            return ExitCode::FAILURE;
+        }
     };
     match built {
         Ok(report) if json => match serde_json::to_string(&report) {
             Ok(text) => {
-                println!("{text}");
+                outln!("{text}");
                 ExitCode::SUCCESS
             }
             Err(error) => {
@@ -82,7 +114,7 @@ pub(super) fn run(what: What) -> ExitCode {
             }
         },
         Ok(report) => {
-            print!("{report}");
+            out!("{report}");
             ExitCode::SUCCESS
         }
         Err(failure) if json => {
@@ -90,7 +122,7 @@ pub(super) fn run(what: What) -> ExitCode {
                 Failure::Diagnostics(diagnostics) => (diagnostics, Vec::new()),
                 Failure::Backend(message) => (Vec::new(), vec![message]),
             };
-            println!(
+            outln!(
                 "{}",
                 serde_json::json!({ "diagnostics": diagnostics, "errors": errors })
             );
@@ -98,14 +130,49 @@ pub(super) fn run(what: What) -> ExitCode {
         }
         Err(Failure::Diagnostics(errors)) => {
             for diagnostic in &errors {
-                println!("{}", check::render(&root, diagnostic));
+                outln!("{}", check::render(&root, diagnostic));
             }
-            println!("{}", check::summary(&errors));
+            outln!("{}", check::summary(&errors));
             ExitCode::FAILURE
         }
         Err(Failure::Backend(message)) => {
-            println!("error: {message}");
+            outln!("error: {message}");
             ExitCode::FAILURE
         }
     }
+}
+
+/// Every page of `performance.inspect`, joined.
+fn whole(
+    sai: &Sai,
+    params: PerformanceInspectParams,
+) -> Result<PerformanceInspectResult, SaiCallError> {
+    let mut params = params;
+    let mut joined: Option<PerformanceInspectResult> = None;
+    loop {
+        let page = match sai.call(SaiRequest::PerformanceInspect(params.clone()))? {
+            SaiResponse::PerformanceInspect(page) => page,
+            _ => {
+                return Err(SaiCallError::Internal(
+                    "SAI answered another method".to_owned(),
+                ))
+            }
+        };
+        let next = page.meta.continuation.clone();
+        match &mut joined {
+            Some(result) => {
+                result.diagnostics.extend(page.diagnostics);
+                result.guaranteed.extend(page.guaranteed);
+                result.estimates.extend(page.estimates);
+                result.optimizer.extend(page.optimizer);
+                result.unavailable.extend(page.unavailable);
+            }
+            None => joined = Some(page),
+        }
+        match next {
+            Some(token) => params.continuation = Some(token),
+            None => break,
+        }
+    }
+    Ok(joined.expect("one page at least"))
 }

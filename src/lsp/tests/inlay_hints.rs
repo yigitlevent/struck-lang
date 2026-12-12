@@ -27,7 +27,8 @@ fn hints(server: &mut Server, uri: &str, id: i32) -> Vec<Value> {
         }),
     ));
     response
-        .result
+        .response_result
+        .ok()
         .and_then(|result| result.as_array().cloned())
         .unwrap_or_default()
 }

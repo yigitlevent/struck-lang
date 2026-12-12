@@ -3,8 +3,9 @@
 //!
 //! `T.from(x)` converts a number to the number type `T` without loss,
 //! `T.fromLossy(x)` converts any number, and `T.tryFrom(x)` returns
-//! `Option<T>` for an integer type `T`. They are static methods the
-//! toolchain gives every number type, not prelude trait impls.
+//! `Option<T>` for an integer type `T`. `T.floor(x)` and the other
+//! roundings take a float into an integer type `T`. They are static
+//! methods the toolchain gives every number type, not prelude trait impls.
 
 use super::bounds::{Bound, Candidate};
 use super::operators::prelude_trait;
@@ -16,6 +17,32 @@ use crate::source::SourceRange;
 
 /// The conversion methods every number type has.
 pub(crate) const CONVERSIONS: [&str; 3] = ["from", "fromLossy", "tryFrom"];
+
+/// The roundings every integer type has (06 §15.09 "Float to integer"):
+/// `i32.floor(x)` panics when the rounded float is no `i32`, and
+/// `i32.tryFloor(x)` gives `None` instead.
+pub(crate) const ROUNDINGS: [&str; 8] = [
+    "floor", "ceil", "round", "trunc", "tryFloor", "tryCeil", "tryRound", "tryTrunc",
+];
+
+/// Whether `name` is a conversion or a rounding a number type has built in.
+pub(crate) fn is_number_conversion(name: &str) -> bool {
+    CONVERSIONS.contains(&name) || ROUNDINGS.contains(&name)
+}
+
+/// The message of the panic `target.name(x)` gives when the rounded float
+/// is no value of `target`, the same in every backend.
+pub(crate) fn rounding_panic(name: &str, target: &Type) -> String {
+    let target = display_type(target);
+    format!("`{target}.{name}`: the float is NaN, infinite or past the range of `{target}`")
+}
+
+/// The rounding `name` does, as its plain name (`floor` for `tryFloor`), and
+/// whether it is the `try` form; `None` for a name that is no rounding.
+pub(crate) fn rounding(name: &str) -> Option<(&'static str, bool)> {
+    let index = ROUNDINGS.iter().position(|rounding| *rounding == name)?;
+    Some((ROUNDINGS[index % 4], index >= 4))
+}
 
 /// The prelude traits a builtin type may have built in, whose methods it
 /// takes by name: `a.cmp(&b)`, `n.clone()`, `a.wrappingAdd(b)`.
@@ -59,7 +86,7 @@ impl<'a> TypeChecker<'a> {
         if key.module != ["builtin"] || key.kind != SymbolKind::Type {
             return None;
         }
-        primitive_type(&key.name).filter(is_numeric)
+        primitive_type(&key.name).filter(|ty| is_numeric(ty) || *ty == HALF)
     }
 
     /// `target.name(arguments)`, one of `CONVERSIONS`.
@@ -133,6 +160,10 @@ impl<'a> TypeChecker<'a> {
             }
             return result;
         }
+        if target == HALF || source == HALF {
+            self.check_half_conversion(name, &source, &target, range);
+            return result;
+        }
         let numeric = is_numeric(&source) || self.pending_literal(&source).is_some();
         let target_text = display_type(&target);
         let problem = if source == Type::Error {
@@ -162,6 +193,136 @@ impl<'a> TypeChecker<'a> {
                     .push(rename_method(&range, name, "fromLossy"));
             }
             self.output.diagnostics.push(diagnostic);
+        }
+        result
+    }
+
+    /// A conversion into or out of `f16`, a float for storage (06 §15.09.06):
+    /// `f16.fromLossy` takes an `f32` or `f64`, and `f32.from` or `f64.from`
+    /// takes an `f16` back. No integer converts to or from it.
+    fn check_half_conversion(
+        &mut self,
+        name: &str,
+        source: &Type,
+        target: &Type,
+        range: SourceRange,
+    ) {
+        if *source == Type::Error {
+            return;
+        }
+        let float_source =
+            is_float(source) || matches!(self.pending_literal(source), Some((_, true)));
+        let target_text = display_type(target);
+        let source_text = display_type(source);
+        let problem = if *target == HALF && *source == HALF {
+            (name == "tryFrom").then(|| {
+                "`tryFrom` converts to an integer type; use `f16.from` for `f16`".to_owned()
+            })
+        } else if *target == HALF {
+            if !float_source {
+                Some(format!(
+                    "`f16.{name}` converts an `f32` or an `f64`, not `{source_text}`; convert through `f32`"
+                ))
+            } else if name == "fromLossy" {
+                None
+            } else {
+                Some(format!(
+                    "`f16.{name}` may lose precision: an `f16` holds fewer values than a float; use `f16.fromLossy`"
+                ))
+            }
+        } else if is_float(target) && name != "tryFrom" {
+            None
+        } else {
+            Some(format!(
+                "an `f16` converts only into `f32` or `f64`, not `{target_text}`; convert through `f32`"
+            ))
+        };
+        if let Some(message) = problem {
+            let mut diagnostic = Diagnostic::error("T0059", message, range.clone());
+            if *target == HALF && float_source && name == "from" {
+                diagnostic
+                    .repairs
+                    .push(rename_method(&range, name, "fromLossy"));
+            }
+            self.output.diagnostics.push(diagnostic);
+        }
+    }
+
+    /// `target.name(arguments)`, one of `ROUNDINGS`: a float rounded into
+    /// the integer type `target` (06 §15.09 "Float to integer"). The
+    /// argument's float type comes from the argument; a literal with no
+    /// suffix defaults as any literal does.
+    pub(crate) fn infer_rounding(
+        &mut self,
+        module_index: usize,
+        call: &Expression,
+        callee: &Expression,
+        name: &str,
+        target: Type,
+        arguments: &[Expression],
+    ) -> Type {
+        let range = self.project.modules[module_index].source.range(callee.span);
+        let tries = rounding(name).is_some_and(|(_, tries)| tries);
+        let result = if tries {
+            Type::Named(
+                SymbolKey {
+                    module: vec![PRELUDE_MODULE.to_owned()],
+                    name: "Option".to_owned(),
+                    kind: SymbolKind::Type,
+                },
+                vec![target.clone()],
+            )
+        } else {
+            target.clone()
+        };
+        if arguments.len() != 1 {
+            self.error(
+                "T0005",
+                format!("function expects 1 arguments, got {}", arguments.len()),
+                self.project.modules[module_index].source.range(call.span),
+            );
+            for argument in arguments {
+                self.infer_expression(module_index, argument, None);
+            }
+            return result;
+        }
+        let argument = &arguments[0];
+        let source = self.infer_expression(module_index, argument, None);
+        let mut source = self.resolve_type(&source);
+        // A view of a float rounds the float it views.
+        if matches!(source, Type::Reference { .. }) {
+            if let Some((value, elaboration)) = self.read_chain(&source) {
+                let module = &self.project.modules[module_index];
+                self.output
+                    .elaborations
+                    .insert(module.key(argument.id), elaboration);
+                source = value;
+            }
+        }
+        let float = is_float(&source) || matches!(self.pending_literal(&source), Some((_, true)));
+        let target_text = display_type(&target);
+        let problem = if !is_integer(&target) {
+            Some(format!(
+                "`{name}` rounds a float into an integer type, and `{target_text}` is a float; use `{target_text}.from` or `{target_text}.fromLossy`"
+            ))
+        } else if source == Type::Error || float {
+            None
+        } else if source == HALF {
+            Some(format!(
+                "`{target_text}.{name}` rounds an `f32` or an `f64`, not an `f16`; convert it with `f32.from` first"
+            ))
+        } else if self.pending_literal(&source).is_some() {
+            Some(format!(
+                "`{target_text}.{name}` rounds a float, not an integer literal; write it as a float (`1.0`)"
+            ))
+        } else {
+            Some(format!(
+                "`{target_text}.{name}` rounds a float, not `{}`; use `{target_text}.from`, `{target_text}.fromLossy` or `{target_text}.tryFrom`",
+                display_type(&source)
+            ))
+        };
+        if let Some(message) = problem {
+            self.error("T0059", message, range);
         }
         result
     }
@@ -254,6 +415,7 @@ fn widens(source: &Type, target: &Type) -> bool {
         (Type::Integer { bits, .. }, Type::Float { bits: 32 }) => *bits <= 16,
         (Type::Integer { bits, .. }, Type::Float { bits: 64 }) => *bits <= 32,
         (Type::Float { bits: 32 }, Type::Float { bits: 64 }) => true,
+        (Type::Float { bits: 16 }, Type::Float { bits: 32 | 64 }) => true,
         _ => false,
     }
 }

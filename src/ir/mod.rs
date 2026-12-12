@@ -136,6 +136,8 @@ impl IntKind {
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum FloatKind {
+    /// A float for storage only (06 §15.09.06).
+    F16,
     F32,
     F64,
 }
@@ -143,8 +145,17 @@ pub enum FloatKind {
 impl FloatKind {
     pub fn name(self) -> &'static str {
         match self {
+            FloatKind::F16 => "f16",
             FloatKind::F32 => "f32",
             FloatKind::F64 => "f64",
+        }
+    }
+
+    pub fn bits(self) -> u32 {
+        match self {
+            FloatKind::F16 => 16,
+            FloatKind::F32 => 32,
+            FloatKind::F64 => 64,
         }
     }
 }
@@ -500,6 +511,10 @@ pub struct Local {
 pub struct Block {
     pub statements: Vec<Statement>,
     pub terminator: Terminator,
+    /// A block that inlining copied from a callee: the call site, in the
+    /// function the source wrote it in, that the copy replaces (04 §11.04).
+    /// The text form doesn't print it.
+    pub inlined_at: Option<Loc>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -664,6 +679,9 @@ pub enum Constant {
     Float(f64, FloatKind),
     /// A string literal, as a `&str`.
     Str(String),
+    /// Bytes, as a `[u8; N]`: the initial value of an asset's global
+    /// (02 §08.02.03). Written as hex digits in the text form.
+    Bytes(Vec<u8>),
     /// A function or extern, as a function pointer.
     Function(String),
 }
@@ -776,6 +794,13 @@ pub enum BinOp {
 pub enum UnOp {
     Neg,
     Not,
+    /// A float rounded to a whole float, as LLVM's `floor`, `ceil`,
+    /// `round` (half away from zero) and `trunc` do (06 §15.09 "Float to
+    /// integer").
+    Floor,
+    Ceil,
+    Round,
+    Trunc,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -797,6 +822,9 @@ pub enum CastKind {
     /// Toward zero, saturating at the bounds, NaN as 0 (06 §15.09).
     FloatToInt,
     FloatToFloat,
+    /// A float's bits as the integer of its width, unchanged: how `cmp`
+    /// orders floats (04 §11.02.13).
+    Bits,
     /// `&[T; N]` to `&[T]`.
     ArrayToSlice,
     /// The same address as another pointer to a sized type, or a buffer:
@@ -838,11 +866,12 @@ pub(crate) const CMP_OPS: [(CmpOp, &str); 6] = [
     (CmpOp::Ge, "ge"),
 ];
 
-pub(crate) const CASTS: [(CastKind, &str); 6] = [
+pub(crate) const CASTS: [(CastKind, &str); 7] = [
     (CastKind::IntToInt, "int_to_int"),
     (CastKind::IntToFloat, "int_to_float"),
     (CastKind::FloatToInt, "float_to_int"),
     (CastKind::FloatToFloat, "float_to_float"),
+    (CastKind::Bits, "bits"),
     (CastKind::ArrayToSlice, "array_to_slice"),
     (CastKind::Address, "address"),
 ];

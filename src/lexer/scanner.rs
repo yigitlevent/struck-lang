@@ -4,6 +4,8 @@ use crate::diagnostic::{Repair, RepairCertainty, TextEdit};
 pub(super) struct Scanner<'a> {
     source: &'a SourceFile,
     pos: usize,
+    /// Where the text to scan ends: the file's end, or a part's `}`.
+    end: usize,
     tokens: Vec<Token>,
     comments: Vec<Comment>,
     diagnostics: Vec<Diagnostic>,
@@ -14,6 +16,7 @@ impl<'a> Scanner<'a> {
         Self {
             source,
             pos: 0,
+            end: source.text().len(),
             tokens: Vec::new(),
             comments: Vec::new(),
             diagnostics: Vec::new(),
@@ -21,7 +24,7 @@ impl<'a> Scanner<'a> {
     }
 
     pub(super) fn run(mut self) -> LexOutput {
-        while self.pos < self.source.text().len() {
+        while self.pos < self.text().len() {
             let Some(ch) = self.current_char() else {
                 break;
             };
@@ -57,6 +60,9 @@ impl<'a> Scanner<'a> {
                 continue;
             }
             match ch {
+                'b' if self.text().as_bytes().get(self.pos + 1) == Some(&b'\'') => {
+                    self.scan_byte(start)
+                }
                 'a'..='z' | 'A'..='Z' | '_' => self.scan_identifier(start),
                 '0'..='9' => self.scan_number(start),
                 '"' => self.scan_quoted(start, '"'),
@@ -82,8 +88,20 @@ impl<'a> Scanner<'a> {
         }
     }
 
+    /// Scans only `span` of the source: the text inside a part's braces.
+    pub(super) fn within(mut self, span: Span) -> Self {
+        self.pos = span.start as usize;
+        self.end = span.end as usize;
+        self
+    }
+
+    /// The text to scan, up to `end`.
+    fn text(&self) -> &'a str {
+        &self.source.text()[..self.end]
+    }
+
     pub(super) fn current_char(&self) -> Option<char> {
-        self.source.text().get(self.pos..)?.chars().next()
+        self.text().get(self.pos..)?.chars().next()
     }
 
     pub(super) fn bump_char(&mut self) -> Option<char> {
@@ -93,7 +111,7 @@ impl<'a> Scanner<'a> {
     }
 
     pub(super) fn starts_with(&self, text: &str) -> bool {
-        self.source.text()[self.pos..].starts_with(text)
+        self.text()[self.pos..].starts_with(text)
     }
 
     pub(super) fn span(&self, start: usize, end: usize) -> Span {
@@ -138,7 +156,7 @@ impl<'a> Scanner<'a> {
         self.pos += 2;
         let mut depth = 1u32;
 
-        while self.pos < self.source.text().len() {
+        while self.pos < self.text().len() {
             if self.starts_with("/*") {
                 depth += 1;
                 self.pos += 2;
@@ -162,8 +180,8 @@ impl<'a> Scanner<'a> {
 
     pub(super) fn scan_identifier(&mut self, start: usize) {
         self.pos += 1;
-        while self.pos < self.source.text().len() {
-            let byte = self.source.text().as_bytes()[self.pos];
+        while self.pos < self.text().len() {
+            let byte = self.text().as_bytes()[self.pos];
             if byte.is_ascii_alphanumeric() || byte == b'_' {
                 self.pos += 1;
             } else {
@@ -171,7 +189,7 @@ impl<'a> Scanner<'a> {
             }
         }
 
-        let text = &self.source.text()[start..self.pos];
+        let text = &self.text()[start..self.pos];
         if text.len() > 1 && text.starts_with('_') {
             self.reject_underscore_identifier(text, start);
         }
@@ -215,7 +233,7 @@ impl<'a> Scanner<'a> {
     }
 
     pub(super) fn scan_number(&mut self, start: usize) {
-        let bytes = self.source.text().as_bytes();
+        let bytes = self.text().as_bytes();
         let mut radix = 10;
         if bytes.get(self.pos) == Some(&b'0') {
             match bytes.get(self.pos + 1).copied() {
@@ -242,7 +260,7 @@ impl<'a> Scanner<'a> {
         } else {
             self.scan_digit_sequence(10);
             // `0..n`: the integer ends before a range.
-            let bytes = self.source.text().as_bytes();
+            let bytes = self.text().as_bytes();
             if bytes.get(self.pos) == Some(&b'.') && bytes.get(self.pos + 1) != Some(&b'.') {
                 let dot_start = self.pos;
                 self.pos += 1;
@@ -264,17 +282,11 @@ impl<'a> Scanner<'a> {
                     );
                 }
             }
-            if matches!(
-                self.source.text().as_bytes().get(self.pos),
-                Some(b'e' | b'E')
-            ) {
+            if matches!(self.text().as_bytes().get(self.pos), Some(b'e' | b'E')) {
                 is_float = true;
                 let exponent_start = self.pos;
                 self.pos += 1;
-                if matches!(
-                    self.source.text().as_bytes().get(self.pos),
-                    Some(b'+' | b'-')
-                ) {
+                if matches!(self.text().as_bytes().get(self.pos), Some(b'+' | b'-')) {
                     self.pos += 1;
                 }
                 if !self.scan_digit_sequence(10) {
@@ -292,8 +304,8 @@ impl<'a> Scanner<'a> {
         while self.pos < bytes.len() && bytes[self.pos].is_ascii_alphanumeric() {
             self.pos += 1;
         }
-        let suffix = (suffix_start < self.pos)
-            .then(|| self.source.text()[suffix_start..self.pos].to_owned());
+        let suffix =
+            (suffix_start < self.pos).then(|| self.text()[suffix_start..self.pos].to_owned());
 
         if let Some(suffix_text) = suffix.as_deref() {
             if !is_float && radix == 10 && matches!(suffix_text, "f32" | "f64") {
@@ -317,7 +329,15 @@ impl<'a> Scanner<'a> {
                         | "usize"
                 )
             };
-            if !valid {
+            // An `f16` has no literal (06 §15.09.06).
+            if suffix_text == "f16" {
+                self.error(
+                    "L0005",
+                    "an `f16` has no literal: write `f16.fromLossy(1.5)`",
+                    suffix_start,
+                    self.pos,
+                );
+            } else if !valid {
                 self.error(
                     "L0005",
                     "invalid numeric literal suffix",
@@ -334,13 +354,13 @@ impl<'a> Scanner<'a> {
         let kind = if is_float {
             TokenKind::FloatLiteral { suffix }
         } else {
-            TokenKind::IntegerLiteral { suffix }
+            TokenKind::IntegerLiteral { suffix, text: None }
         };
         self.emit(kind, start);
     }
 
     pub(super) fn scan_digit_sequence(&mut self, radix: u32) -> bool {
-        let bytes = self.source.text().as_bytes();
+        let bytes = self.text().as_bytes();
         let mut found = false;
         let mut previous_was_digit = false;
 
@@ -375,6 +395,24 @@ impl<'a> Scanner<'a> {
         found
     }
 
+    /// After a literal left open at a line break: a `quote` that is the
+    /// first thing on the next line, before `;`, `,`, `)` or the line's
+    /// end, closes it late. It joins the literal's token with no second
+    /// error, so the tokens after it are read as code.
+    fn skip_late_close(&mut self, quote: char) {
+        let text = &self.text()[self.pos..];
+        let after_break = if text.starts_with("\r\n") { 2 } else { 1 };
+        let rest = &text[after_break..];
+        let indent = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+        let rest = &rest[indent..];
+        let Some(next) = rest.strip_prefix(quote) else {
+            return;
+        };
+        if next.is_empty() || next.starts_with([';', ',', ')', '\n', '\r']) {
+            self.pos += after_break + indent + quote.len_utf8();
+        }
+    }
+
     pub(super) fn scan_quoted(&mut self, start: usize, quote: char) {
         self.pos += 1;
         let mut decoded = String::new();
@@ -395,6 +433,7 @@ impl<'a> Scanner<'a> {
                 self.error("L0007", "unescaped line break in literal", start, self.pos);
                 closed = true;
                 already_reported = true;
+                self.skip_late_close(quote);
                 break;
             }
             if ch == '\\' {
@@ -444,17 +483,49 @@ impl<'a> Scanner<'a> {
         self.emit(kind, start);
     }
 
+    /// A byte literal at the `b` of `b'x'` (06 §15.16 "Byte literals"): the `u8`
+    /// code of one ASCII character, read as the integer literal `<code>u8`.
+    fn scan_byte(&mut self, start: usize) {
+        self.pos += 1;
+        let errors = self.diagnostics.len();
+        let tokens = self.tokens.len();
+        self.scan_quoted(start, '\'');
+        if self.tokens.len() == tokens {
+            return;
+        }
+        let Some(TokenKind::CharacterLiteral(value)) = self.tokens.last().map(|token| &token.kind)
+        else {
+            return;
+        };
+        let code = value.chars().next().map_or(0, u32::from);
+        let code = if code > 127 {
+            if self.diagnostics.len() == errors {
+                self.error(
+                    "L0016",
+                    "a byte literal holds one ASCII character: write a `u8` code for any other byte",
+                    start,
+                    self.pos,
+                );
+            }
+            0
+        } else {
+            code
+        };
+        let token = self.tokens.last_mut().expect("the literal was just pushed");
+        token.kind = TokenKind::IntegerLiteral {
+            suffix: Some("u8".to_owned()),
+            text: Some(format!("{code}u8")),
+        };
+    }
+
     /// A part of a string literal at the `{` under the cursor (06 "String
-    /// literals"): the span of the name or field path inside the braces,
-    /// with the cursor after the `}`. `None` after an error: a `{` with no
-    /// `}` before the literal ends is kept as text.
+    /// literals"): the span of the expression inside the braces, with the
+    /// cursor after the `}` that matches the `{`. `None` after an error: a
+    /// `{` with no `}` before the literal ends is kept as text.
     fn scan_part(&mut self) -> Option<Span> {
         let open = self.pos;
-        let text = self.source.text();
-        let rest = &text[open + 1..];
-        let end = rest
-            .find(['}', '"', '\n', '\r'])
-            .map_or(text.len(), |at| open + 1 + at);
+        let text = self.text();
+        let end = part_end(text, open + 1);
         if text.as_bytes().get(end) != Some(&b'}') {
             let mut diagnostic = Diagnostic::error(
                 "L0014",
@@ -474,15 +545,6 @@ impl<'a> Scanner<'a> {
             return None;
         }
         self.pos = end + 1;
-        if !is_part_path(&text[open + 1..end]) {
-            self.error(
-                "L0015",
-                "a part of a string literal is a name or a field path (`{name}`, `{row.name}`); bind any other value to a local first and write its name",
-                open,
-                end + 1,
-            );
-            return None;
-        }
         Some(self.span(open + 1, end))
     }
 
@@ -524,7 +586,7 @@ impl<'a> Scanner<'a> {
         let mut value = 0u32;
         let mut digit_count = 0usize;
 
-        while let Some(byte) = self.source.text().as_bytes().get(self.pos).copied() {
+        while let Some(byte) = self.text().as_bytes().get(self.pos).copied() {
             if let Some(digit) = digit_value(byte).filter(|digit| *digit < 16) {
                 let Some(next_value) = value
                     .checked_mul(16)
@@ -629,14 +691,34 @@ impl<'a> Scanner<'a> {
     }
 }
 
-/// Whether `text` is a name or a field path: names joined by `.`, the
-/// first of which may be `this`.
-fn is_part_path(text: &str) -> bool {
-    text.split('.').enumerate().all(|(index, name)| {
-        let mut bytes = name.bytes();
-        let starts = bytes.next().is_some_and(|byte| byte.is_ascii_alphabetic());
-        starts
-            && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-            && (!super::is_reserved_word(name) || (index == 0 && name == "this"))
-    })
+/// Where the part whose text starts at `start` ends: the `}` that matches
+/// its `{`, or the `"` or line break that ends the literal first. A
+/// character literal's brace (`'}'`) counts for nothing.
+fn part_end(text: &str, start: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut at = start;
+    while let Some(&byte) = bytes.get(at) {
+        match byte {
+            b'"' | b'\n' | b'\r' => return at,
+            b'{' => depth += 1,
+            b'}' if depth == 0 => return at,
+            b'}' => depth -= 1,
+            b'\'' => {
+                let close = bytes[at + 1..]
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .find(|(index, &byte)| byte == b'\'' && bytes[at + index] != b'\\')
+                    .map(|(index, _)| index);
+                match close {
+                    Some(index) if index <= 11 => at += index + 1,
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    text.len()
 }

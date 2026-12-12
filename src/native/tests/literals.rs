@@ -308,7 +308,7 @@ fn accepts_checked_neg_on_integers() {
     );
 }
 
-// A `u128` holds every value up to 2^128 - 1 (01 §05.01).
+// A `u128` holds every value up to 2^128 - 1 (06 §15.09.06).
 #[test]
 fn accepts_the_largest_u128_literal() {
     returns(
@@ -369,5 +369,147 @@ fn accepts_a_literal_from_a_spawned_closure_typed_by_its_join_natively() {
            return JoinHandle.join(move h);\
          }",
         "5000000000",
+    );
+}
+
+// `()` is the `unit` value in both backends (06 §15.16).
+#[test]
+fn accepts_a_unit_literal_natively() {
+    returns(
+        "let check(n: i32): Result<unit, i32> {\
+           if (n < 0) { return .Err(n); }\
+           let nothing: unit = ();\
+           return .Ok(());\
+         }\
+         let main(): i32 {\
+           let mut v: Vec<i32> = Vec.new();\
+           Vec.push(mut v, 1);\
+           Vec.push(mut v, -2);\
+           let each = Slice.tryForEach(v, (x: i32) => { return check(x); });\
+           let first = match (check(5)) { .Ok(done) => { 10 } .Err(bad) => { bad } };\
+           return match (each) { .Ok(done) => { first } .Err(bad) => { first + bad } };\
+         }",
+        "8",
+    );
+}
+
+// 06 §15.05.01 "Text": a known word, an unknown one, a word that differs
+// only in case, and the round trip.
+#[test]
+fn accepts_a_string_literal_union_from_and_to_text_natively() {
+    prints_project(
+        "type Keyword = | \"star\" | \"ship\";\n",
+        "let describe(word: str): str {\n\
+         \x20 return match (Keyword.tryFromText(word)) {\n\
+         \x20   .Some(k) => { Keyword.toText(k) }\n\
+         \x20   .None => { \"unknown\" }\n\
+         \x20 };\n\
+         }\n\
+         let main(): i32 {\n\
+         \x20 print(describe(\"ship\"));\n\
+         \x20 print(describe(\"moon\"));\n\
+         \x20 print(describe(\"Star\"));\n\
+         \x20 print(describe(\"star\"));\n\
+         \x20 print(Keyword.toText(\"ship\"));\n\
+         \x20 return 0;\n\
+         }\n",
+        &["ship", "unknown", "unknown", "star", "ship"],
+    );
+}
+
+// 06 §15.09 "Float to integer": each rounding, natively and interpreted.
+#[test]
+fn accepts_float_to_integer_rounding_natively() {
+    prints(
+        include_str!(
+            "../../../tests/fixtures/conformance/conversions/valid/float-to-integer-rounding/src/main.sr"
+        ),
+        &["floor 2 -3 0", "ceil 3 -2 0", "round 3 -3 0", "trunc 2 -2 0"],
+    );
+}
+
+// The bounds of each integer type, from both float widths: the last value
+// in range rounds, and the first past it is `None`.
+#[test]
+fn accepts_roundings_at_the_bounds_of_each_integer_type_natively() {
+    returns(
+        "let count(value: Option<i64>): i64 {
+  return match (value) {
+    .Some(n) => { 1 }
+    .None => { 0 }
+  };
+}
+
+let wide(value: Option<u64>): i64 {
+  return match (value) {
+    .Some(n) => { 10 }
+    .None => { 0 }
+  };
+}
+
+let main(): i64 {
+  let low: f64 = -9223372036854775808.0;
+  let high: f64 = 9223372036854775808.0;
+  let small: f32 = -0.4;
+  let half: f64 = 0.5;
+  let below: f64 = 255.5;
+  let top: f64 = 18446744073709551615.0;
+  let byte = match (u8.tryRound(below)) {
+    .Some(n) => { i64.from(n) }
+    .None => { -1 }
+  };
+  let signed = match (i8.tryFloor(-128.9)) {
+    .Some(n) => { i64.from(n) }
+    .None => { -1000 }
+  };
+  return count(i64.tryFloor(low)) + count(i64.tryCeil(high)) + count(i64.tryRound(small))
+    + wide(u64.tryTrunc(top)) + wide(u64.tryCeil(-0.5)) + i64.round(half) + i64.round(-half)
+    + byte * 100 + signed;
+}",
+        "-1088",
+    );
+}
+
+#[test]
+fn rejects_rounding_infinity_natively() {
+    aborts(
+        "let main(): u16 {
+  let one: f32 = 1.0;
+  let zero: f32 = 0.0;
+  return u16.ceil(one / zero);
+}",
+        "panic at src/main.sr:4:10: `u16.ceil`: the float is NaN, infinite or past the range of `u16`",
+    );
+}
+
+// `f16` is LLVM's `half`: `fptrunc` rounds once, as the interpreter does
+// (06 §15.09.06).
+#[test]
+fn accepts_f16_rounding_natively() {
+    returns_project(
+        "type Pair = { a: f16; b: f16; }",
+        "let r(x: f64): f64 { return f64.from(f16.fromLossy(x)); }\
+         let bit(c: bool): i64 { return c ? 1 : 0; }\
+         let main(): i64 {\
+           let zero: f64 = 0.0;\
+           let nan = zero / zero;\
+           let inf = 1.0 / zero;\
+           let mut v: Vec<f16> = Vec.new();\
+           Vec.push(mut v, f16.fromLossy(0.5));\
+           let p = Pair { a: v[0]; b: f16.fromLossy(-2.0); };\
+           return bit(r(65504.0) == 65504.0)\
+             + bit(r(65519.0) == 65504.0) * 10\
+             + bit(r(65520.0) == inf) * 100\
+             + bit(r(1.00048828125) == 1.0) * 1000\
+             + bit(r(1.00146484375) == 1.001953125) * 10000\
+             + bit(r(0.000000059604644775390625) == 0.000000059604644775390625) * 100000\
+             + bit(r(0.0000000298023223876953125) == 0.0) * 1000000\
+             + bit(r(0.00000004470348358154296875) == 0.000000059604644775390625) * 10000000\
+             + bit(r(nan) != r(nan)) * 100000000\
+             + bit(1.0 / r(-0.0) == -inf) * 1000000000\
+             + bit(r(1.00048828125 + 0.0000000000009094947017729282379150390625) == 1.0009765625) * 10000000000\
+             + bit(f32.from(p.a) + f32.from(p.b) == -1.5) * 100000000000;\
+         }",
+        "111111111111",
     );
 }

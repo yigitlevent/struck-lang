@@ -100,6 +100,10 @@ pub struct Known {
     /// or visiting its sub-tables itself (02 §07.01).
     pub whole_union: bool,
     pub sorted: SortedRole,
+    /// The call reads an asset the manifest lists, named by its string
+    /// literal argument (02 §08.02.03): the checker checks the name, and
+    /// the program carries the file's bytes.
+    pub reads_asset: bool,
 }
 
 impl Known {
@@ -162,6 +166,11 @@ impl Known {
 
     const fn drops(mut self) -> Self {
         self.drops_elements = true;
+        self
+    }
+
+    const fn asset(mut self) -> Self {
+        self.reads_asset = true;
         self
     }
 
@@ -236,6 +245,7 @@ const fn op(ty: &'static str, name: &'static str) -> Known {
         declared: true,
         whole_union: false,
         sorted: SortedRole::Any,
+        reads_asset: false,
     }
 }
 
@@ -297,6 +307,7 @@ pub const KNOWN: &[Known] = &[
     op("Slice", "chunks").source().parallel(),
     op("Slice", "chunksMut").source().parallel(),
     op("Vec", "withCapacity").alloc(),
+    op("Vec", "from").alloc(),
     op("Vec", "push").alloc(),
     op("Vec", "tryPush").alloc(),
     op("Vec", "insert").alloc().index_at_most(),
@@ -332,6 +343,7 @@ pub const KNOWN: &[Known] = &[
     op("String", "push").alloc(),
     op("String", "tryPush").alloc(),
     op("String", "fromUtf8Lossy").alloc(),
+    op("Asset", "bytes").asset(),
     op("String", "bytes").source(),
     op("String", "chars").source(),
     op("Table", "new").whole_union(),
@@ -388,6 +400,11 @@ pub fn sorted_role(name: &str) -> SortedRole {
 }
 
 /// The entry of `ty.name`, if the compiler knows the operation.
+/// Whether `ty.name` reads an asset (02 §08.02.03).
+pub fn reads_asset(ty: &str, name: &str) -> bool {
+    known(ty, name).is_some_and(|known| known.reads_asset)
+}
+
 pub fn known(ty: &str, name: &str) -> Option<&'static Known> {
     KNOWN
         .iter()
@@ -830,6 +847,12 @@ pub const THREAD_FACTS: &[ThreadFact] = &[
         why: "",
     },
     ThreadFact {
+        ty: "AtomicPtr",
+        send: Grant::Yes,
+        sync: Grant::Yes,
+        why: "",
+    },
+    ThreadFact {
         ty: "RawCell",
         send: Grant::IfArgs {
             send: true,
@@ -1005,6 +1028,7 @@ pub const LAYERS: &[(&str, crate::project::manifest::StlLayer)] = {
         ("AtomicI64", Concurrent),
         ("AtomicU64", Concurrent),
         ("AtomicUsize", Concurrent),
+        ("AtomicPtr", Concurrent),
         ("Thread", Concurrent),
         ("JoinHandle", Concurrent),
         ("Scope", Concurrent),

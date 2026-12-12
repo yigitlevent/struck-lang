@@ -3,7 +3,7 @@
 
 use super::{bytes_text, int_text, quote, Body, Emitter};
 use crate::ir::layout::{self, Layout, Shape, Tag};
-use crate::ir::{Constant, IrType, TypeDefKind};
+use crate::ir::{Constant, FloatKind, IrType, TypeDefKind};
 
 impl<'m> Emitter<'m> {
     pub(super) fn layout(&mut self, ty: &IrType) -> Result<Layout, String> {
@@ -104,12 +104,15 @@ impl<'m> Emitter<'m> {
             Constant::Bool(value) => value.to_string(),
             Constant::Char(value) => (*value as u32).to_string(),
             Constant::Int(value, kind) => int_text(*value, *kind),
-            // LLVM writes both float types as the bits of a `double`.
+            // LLVM writes `half` as its own bits and the other float types
+            // as the bits of a `double`.
+            Constant::Float(value, FloatKind::F16) => format!("0xH{:04X}", half_bits(*value)),
             Constant::Float(value, _) => format!("0x{:016X}", value.to_bits()),
             Constant::Str(text) => {
                 let name = self.bytes(text.as_bytes());
                 format!("{{ ptr {name}, i64 {} }}", text.len())
             }
+            Constant::Bytes(bytes) => bytes_text(bytes),
             Constant::Function(symbol) => format!("@{}", quote(symbol)),
         })
     }
@@ -245,4 +248,23 @@ impl<'m> Emitter<'m> {
         };
         Ok(types.into_iter().zip(offsets).collect())
     }
+}
+
+/// The bits of the `f16` whose value `value` is exactly (06 §15.09.06).
+fn half_bits(value: f64) -> u16 {
+    let sign = if value.is_sign_negative() { 0x8000 } else { 0 };
+    let magnitude = value.abs();
+    if magnitude.is_nan() {
+        return sign | 0x7e00;
+    }
+    if magnitude.is_infinite() || magnitude > 65504.0 {
+        return sign | 0x7c00;
+    }
+    // A subnormal is a count of 2^-24.
+    if magnitude < f64::powi(2.0, -14) {
+        return sign | (magnitude * f64::powi(2.0, 24)) as u16;
+    }
+    let exponent = ((magnitude.to_bits() >> 52) & 0x7ff) as i32 - 1023;
+    let fraction = (magnitude / f64::powi(2.0, exponent) - 1.0) * 1024.0;
+    sign | (((exponent + 15) as u16) << 10) | fraction as u16
 }

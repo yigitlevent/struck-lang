@@ -108,7 +108,7 @@ pub(super) fn check_function_item(
         // constant, and a `move` parameter is refused (04 §12.05).
         // A nominal type crosses as its base (01 §05.07).
         let written = crate::typecheck::crossing_base(
-            &resolve_type_expr(module, references, ty_expr),
+            &resolve_type_expr(module, references, &checked.alias_expansions, ty_expr),
             &checked.copy_types,
         );
         // A `mut` parameter's type may be written `&mut Table<T>` already.
@@ -166,10 +166,14 @@ pub(super) fn check_function_item(
             },
             (ParameterMode::Read, ty) => ty,
         };
+        let written = module
+            .source
+            .slice(parameter.span)
+            .unwrap_or(&parameter.name);
         check_crossing_type(
             module,
             function.span,
-            "parameter",
+            ("parameter", &format!("parameter `{written}`")),
             &ty,
             false,
             records,
@@ -178,13 +182,22 @@ pub(super) fn check_function_item(
         parameter_types.push(ty);
     }
     let result = crate::typecheck::crossing_base(
-        &resolve_type_expr(module, references, &function.result),
+        &resolve_type_expr(
+            module,
+            references,
+            &checked.alias_expansions,
+            &function.result,
+        ),
         &checked.copy_types,
     );
+    let written = module
+        .source
+        .slice(function.result.span)
+        .map_or_else(|| type_name(&result), str::to_owned);
     check_crossing_type(
         module,
         function.span,
-        "result",
+        ("result", &format!("result `{written}`")),
         &result,
         true,
         records,
@@ -207,7 +220,7 @@ pub(super) fn check_data_item(
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     let ty = crate::typecheck::crossing_base(
-        &resolve_type_expr(module, references, &data.ty),
+        &resolve_type_expr(module, references, &checked.alias_expansions, &data.ty),
         &checked.copy_types,
     );
     check_data_type(module, &data.name, data.span, &ty, records, diagnostics);
@@ -217,11 +230,14 @@ pub(super) fn check_data_item(
 }
 
 /// One scalar/record/data type crossing the C boundary. `as_result` switches
-/// on the str-result ban and permits `void`.
+/// on the str-result ban and permits `void`. `label` is `parameter` or
+/// `result`, and `subject` names it as the program writes it
+/// (`parameter `mut v: Vec2``), never with the `&` of its mode
+/// (02 §06.01.06).
 pub(super) fn check_crossing_type(
     module: &ResolvedModule,
     span: Span,
-    label: &str,
+    (label, subject): (&str, &str),
     ty: &Type,
     as_result: bool,
     records: &BTreeMap<SymbolKey, RecordEntry>,
@@ -244,6 +260,17 @@ pub(super) fn check_crossing_type(
             );
         }
         Type::Unit => {} // void result
+        // An `f16` crosses only as a field of a `@repr(C)` record (04 §12.05).
+        Type::Float { bits: 16 } => {
+            push_abi(
+                module,
+                span,
+                format!(
+                    "{subject} crosses the C ABI only as a field of a `@repr(C)` record"
+                ),
+                diagnostics,
+            );
+        }
         // A C function that doesn't return (`_Noreturn`).
         Type::Never if as_result => {}
         Type::Never => {
@@ -283,10 +310,7 @@ pub(super) fn check_crossing_type(
                     push_abi(
                         module,
                         span,
-                        format!(
-                            "{label} `&{}` must point at a `@repr(C)` record",
-                            type_name(&Type::Named(key.clone(), Vec::new()))
-                        ),
+                        format!("{subject} must be a `@repr(C)` record"),
                         diagnostics,
                     );
                     return;
@@ -296,18 +320,15 @@ pub(super) fn check_crossing_type(
                         module,
                         span,
                         code,
-                        format!(
-                            "{label} `&{}` requires a deterministic C layout",
-                            type_name(&Type::Named(key.clone(), Vec::new()))
-                        ),
+                        format!("{subject} requires a deterministic C layout"),
                         diagnostics,
                     );
                 }
             }
-            other => push_abi(
+            _ => push_abi(
                 module,
                 span,
-                format!("{label} `&{}` cannot cross the C ABI", type_name(other)),
+                format!("{subject} cannot cross the C ABI"),
                 diagnostics,
             ),
         },

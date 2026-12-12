@@ -437,6 +437,8 @@ const PLACEHOLDER_SAMPLES: &[(&str, &str, &str)] = &[
     ("Array", "filled", "let a: Array<i64, 3> = Array.filled(2);"),
     ("Array", "len", "let a: Array<i64, 3> = Array.filled(2); let m = Array.len(a);"),
     ("Slice", "len", "let m = Slice.len(v);"),
+    ("Asset", "bytes", "let a = Asset.bytes(\"logo\"); let m = Slice.len(a);"),
+    ("Vec", "from", "let m = Vec.from([1i64, 2]);"),
     ("Slice", "splitAt", "let (lo, hi) = Slice.splitAt(v, 1);"),
     ("Slice", "splitAtMut", "let (lo, hi) = Slice.splitAtMut(mut v, 1);"),
     ("Slice", "zipMut", "for (let (x, y) in Slice.zipMut(mut v, w)) { x = x + y; }"),
@@ -553,6 +555,12 @@ fn accepts_every_placeholder_sample_lowered() {
                      }}"
                 ),
             );
+            // An asset for `Asset.bytes` to read (02 §08.02.03).
+            project.write(
+                "struck.json",
+                r#"{ "name": "placeholder", "version": "0.1.0", "assets": { "logo": "logo.bin" } }"#,
+            );
+            project.write_bytes("assets/logo.bin", &[1, 2, 3]);
             lower_project(&project, "main")
                 .err()
                 .map(|error| format!("{ty}.{name}: {error}"))

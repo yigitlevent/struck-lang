@@ -105,7 +105,7 @@ fn accepts_show_through_a_reference_and_a_box() {
     );
 }
 
-// A project type implements `Show` and goes through the prelude's `&T`.
+// A project type implements `Show` and goes through the prelude's `View<T>` impl.
 #[test]
 fn accepts_show_for_a_project_type() {
     prints_project(
@@ -148,6 +148,8 @@ fn accepts_show_for_floats() {
         ("f64", "1.7976931348623157e308", "1.7976931348623157e308"),
         ("f64", "-1.7976931348623157e308", "-1.7976931348623157e308"),
         ("f64", "f64.from(0.1f32)", "0.10000000149011612"),
+        // 2^-24: 16 digits read back only when the tie rounds up.
+        ("f64", "0.000000059604644775390625", "5.960464477539063e-8"),
         ("f64", "zero64() / zero64()", "nan"),
         ("f64", "1.0 / zero64()", "inf"),
         ("f64", "-1.0 / zero64()", "-inf"),
@@ -193,7 +195,7 @@ fn accepts_string_of_and_with() {
 }
 
 // A literal with parts (06 §15.09) builds its text from a
-// `&str`, a `String`, an integer, a float, a `bool` and a field.
+// `str`, a `String`, an integer, a float, a `bool` and a field.
 #[test]
 fn accepts_an_interpolated_string() {
     prints_project(

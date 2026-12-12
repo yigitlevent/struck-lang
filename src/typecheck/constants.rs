@@ -52,6 +52,7 @@ impl<'a> TypeChecker<'a> {
                 context: context.to_owned(),
             }),
             ty if is_numeric(&ty) => {}
+            HALF => self.half_operand(context, module.source.range(span)),
             ty => self.error(
                 "T0019",
                 format!(
@@ -61,6 +62,18 @@ impl<'a> TypeChecker<'a> {
                 module.source.range(span),
             ),
         }
+    }
+
+    /// An `f16` as an operand: it stores a float and does no arithmetic and
+    /// no comparison (06 §15.09.06).
+    pub(crate) fn half_operand(&mut self, context: &str, range: SourceRange) {
+        self.error(
+            "T0019",
+            format!(
+                "{context} requires a numeric type, and `f16` only stores a float; convert it with `f32.from` first"
+            ),
+            range,
+        );
     }
 
     /// The one type of the branches of an `if`, `match` or ternary used as
@@ -214,7 +227,7 @@ impl<'a> TypeChecker<'a> {
 
     /// `unify`; `coerce` says whether a borrowed view may coerce here. Inside
     /// a type (a parameter, an argument, a reference's target) the parts
-    /// must be equal: `Fn(&Vec<i32>)` is not an `Fn(&Slice<i32>)`.
+    /// must be equal: `Fn(Vec<i32>)` is not an `Fn(Slice<i32>)`.
     fn unify_parts(
         &mut self,
         left: Type,
@@ -426,9 +439,9 @@ impl<'a> TypeChecker<'a> {
                 }
                 dynamic
             }
-            // A borrowed `Vec` or `Array` passes as a `&Slice<T>`, a
-            // `&String` as a `&str` (02 §07.03); never the other way, and
-            // there is no `&mut String` to `&mut str`. `left` is expected.
+            // A borrowed `Vec` or `Array` passes as a `Slice<T>`, a
+            // `String` as a `str` (02 §07.03); never the other way, and
+            // a `mut String` never passes as a `str`. `left` is expected.
             (
                 Type::Reference {
                     mutable: left_mutable,
@@ -553,7 +566,7 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// For a literal with parts where a `&str` is expected: it is a
+    /// For a literal with parts where a `str` is expected: it is a
     /// `String` (06 §15.09), and how to pass it.
     fn interpolated_hint(
         &self,

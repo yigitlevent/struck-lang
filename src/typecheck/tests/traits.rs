@@ -601,8 +601,9 @@ fn rejects_dyn_types_the_trait_does_not_allow() {
     );
 }
 
-// A `&mut this` method borrows its receiver mutably, so the receiver must be
-// a writable place: a `mut` binding or a `&mut` reference (01 §05.02).
+// A `mut this` method borrows its receiver mutably, so the receiver must be
+// a writable place: a `mut` binding, a `mut` parameter or a `ViewMut`
+// (01 §05.02).
 const BUMP: &str = "type Counter = { count: i32; }\
      trait Step = { let bump(mut this): unit; }\
      @dyn trait Tick = { let tick(mut this): unit; }\
@@ -954,7 +955,7 @@ fn rejects_an_operator_trait_method_a_builtin_lacks() {
     assert_eq!(codes(&diagnostics), ["T0002"], "{diagnostics:?}");
 }
 
-// `addAssign` by name takes `this` as `&mut Self`, so
+// `addAssign` by name takes `mut this`, so
 // the receiver must be `mut` (T0024, as for any such method).
 #[test]
 fn rejects_add_assign_by_name_on_an_immutable_builtin() {
@@ -1245,8 +1246,8 @@ fn accepts_recording_the_trait_arguments_of_a_bound_call() {
 
 const TEXT_TRAIT: &str = "trait Text = { let size(this): usize; }";
 
-// A type parameter is sized (02 §07.03), so `&T` never stands for `&str`
-// or `&Slice<U>`: the impls don't overlap.
+// A type parameter is sized (02 §07.03), so `View<T>` never stands for
+// `str` or `Slice<U>`: the impls don't overlap.
 #[test]
 fn accepts_a_reference_impl_beside_a_str_impl() {
     let found = check_codes(
@@ -1302,8 +1303,9 @@ fn rejects_a_static_call_with_the_wrong_receiver_type() {
     assert!(!has_code(&diagnostics, "T0005"), "{diagnostics:?}");
 }
 
-// In an impl for a reference, `Self` is the target as written, `&` and
-// all, so `this` is a `&str`, a `&Slice<i32>` or a `&P` (01 §05.04.01).
+// In an impl for a view, `Self` is the target as written, `View` and
+// all, so `this` is a `View<str>`, a `View<Slice<i32>>` or a `View<P>`
+// (01 §05.04.01).
 #[test]
 fn accepts_this_as_the_written_reference_in_a_reference_impl() {
     let found = check_codes(

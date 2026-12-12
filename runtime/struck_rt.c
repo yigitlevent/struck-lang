@@ -322,6 +322,35 @@ void struck_utf8_lossy_write(const uint8_t *bytes, int64_t length, uint8_t *out)
   utf8_lossy(bytes, (uint64_t)length, out, &valid);
 }
 
+/* Whether `scientific`, a `%e` text, reads back as `x`, a float of `bits`
+ * bits. */
+static int float_text_reads_back(const char *scientific, double x, uint8_t bits)
+{
+  return bits == 32 ? strtof(scientific, NULL) == (float)x
+                    : strtod(scientific, NULL) == x;
+}
+
+/* Moves the last digit of the `%e` text `scientific` one up (`step` 1) or
+ * down (-1), carrying; 0 when the first digit would change its count. */
+static int float_text_step(char *scientific, int step)
+{
+  char *end = strchr(scientific, 'e');
+  for (char *c = end - 1; c >= scientific; c--) {
+    if (*c == '.')
+      continue;
+    if (step > 0 && *c < '9') {
+      (*c)++;
+      return 1;
+    }
+    if (step < 0 && *c > '0') {
+      (*c)--;
+      return c != scientific || *c != '0';
+    }
+    *c = step > 0 ? '0' : '9';
+  }
+  return 0;
+}
+
 /* A float's text (02 §07.06): the shortest digits that read back as the
  * same value of its type (`bits` is 32 or 64), tried from 1 digit up,
  * written plain for a decimal exponent from -5 to 16 and as
@@ -345,10 +374,21 @@ uint64_t struck_float_text(uint8_t *out, double x, uint8_t bits)
   char scientific[40];
   for (int precision = 0; precision < 17; precision++) {
     snprintf(scientific, sizeof scientific, "%.*e", precision, x);
-    int same = bits == 32 ? strtof(scientific, NULL) == (float)x
-                          : strtod(scientific, NULL) == x;
-    if (same)
+    if (float_text_reads_back(scientific, x, bits))
       break;
+    /* The nearest digits may miss when `x` is a power of two, whose
+     * neighbor below is nearer than the one above: the next digits on the
+     * other side may still read back. */
+    char other[40];
+    int found = 0;
+    for (int step = -1; step <= 1 && !found; step += 2) {
+      memcpy(other, scientific, sizeof other);
+      found = float_text_step(other, step) && float_text_reads_back(other, x, bits);
+    }
+    if (found) {
+      memcpy(scientific, other, sizeof other);
+      break;
+    }
   }
   char digits[24];
   int count = 0;

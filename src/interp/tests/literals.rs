@@ -173,3 +173,35 @@ fn accepts_sort_by_a_key_with_a_user_ord() {
     );
     assert_eq!(got, "2413", "descending by k, stable within a key {got:?}");
 }
+
+// `f16.fromLossy` rounds once to the nearest `f16`, ties to even, and
+// `f32.from` and `f64.from` take it back exactly (06 §15.09.06).
+#[test]
+fn accepts_f16_rounding_to_the_nearest_half() {
+    let got = returns(
+        "type Pair = { a: f16; b: f16; }",
+        "let r(x: f64): f64 { return f64.from(f16.fromLossy(x)); }\
+         let bit(c: bool): i64 { return c ? 1 : 0; }\
+         let main(): i64 {\
+           let zero: f64 = 0.0;\
+           let nan = zero / zero;\
+           let inf = 1.0 / zero;\
+           let mut v: Vec<f16> = Vec.new();\
+           Vec.push(mut v, f16.fromLossy(0.5));\
+           let p = Pair { a: v[0]; b: f16.fromLossy(-2.0); };\
+           return bit(r(65504.0) == 65504.0)\
+             + bit(r(65519.0) == 65504.0) * 10\
+             + bit(r(65520.0) == inf) * 100\
+             + bit(r(1.00048828125) == 1.0) * 1000\
+             + bit(r(1.00146484375) == 1.001953125) * 10000\
+             + bit(r(0.000000059604644775390625) == 0.000000059604644775390625) * 100000\
+             + bit(r(0.0000000298023223876953125) == 0.0) * 1000000\
+             + bit(r(0.00000004470348358154296875) == 0.000000059604644775390625) * 10000000\
+             + bit(r(nan) != r(nan)) * 100000000\
+             + bit(1.0 / r(-0.0) == -inf) * 1000000000\
+             + bit(r(1.00048828125 + 0.0000000000009094947017729282379150390625) == 1.0009765625) * 10000000000\
+             + bit(f32.from(p.a) + f32.from(p.b) == -1.5) * 100000000000;\
+         }",
+    );
+    assert_eq!(got, "111111111111", "each digit is one edge value: {got}");
+}

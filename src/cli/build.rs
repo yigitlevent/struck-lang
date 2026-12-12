@@ -90,16 +90,16 @@ pub(super) fn run(request: Request) -> ExitCode {
             "artifact": outcome.artifact,
             "rebuilt": outcome.rebuilt,
         });
-        println!("{result}");
+        outln!("{result}");
     } else {
         for diagnostic in &outcome.diagnostics {
-            println!("{}", check::render(&root, diagnostic));
+            outln!("{}", check::render(&root, diagnostic));
         }
         for error in &outcome.errors {
-            println!("error: {error}");
+            outln!("error: {error}");
         }
         if failed || !outcome.diagnostics.is_empty() {
-            println!("{}", summary(&outcome));
+            outln!("{}", summary(&outcome));
         }
         if let Some(artifact) = &outcome.artifact {
             let verb = if outcome.rebuilt {
@@ -107,7 +107,7 @@ pub(super) fn run(request: Request) -> ExitCode {
             } else {
                 "up to date"
             };
-            println!("{verb} {}", artifact.display());
+            outln!("{verb} {}", artifact.display());
         }
     }
     ExitCode::from(u8::from(failed))
@@ -126,30 +126,6 @@ pub(super) fn summary(outcome: &Outcome) -> String {
             .filter(|diagnostic| diagnostic.severity == Severity::Error)
             .count();
     format!("{errors} error{}", if errors == 1 { "" } else { "s" })
-}
-
-/// A backend failure as one line; a construct the backend can't lower
-/// yet is placed at its line and column.
-pub(super) fn native_error(root: &Path, error: &NativeError) -> String {
-    if let NativeError::Lower(lower) = error {
-        if let Some(range) = &lower.range {
-            let position = std::fs::read_to_string(root.join(&range.path))
-                .ok()
-                .and_then(|text| crate::source::SourceFile::new(range.path.clone(), text).ok())
-                .and_then(|file| file.line_column(range.start_byte));
-            if let Some(position) = position {
-                let without = NativeError::Lower(crate::lower::LowerError {
-                    range: None,
-                    message: lower.message.clone(),
-                });
-                return format!(
-                    "{}:{}:{}: {without}",
-                    range.path, position.line, position.column
-                );
-            }
-        }
-    }
-    error.to_string()
 }
 
 /// A diagnostic about the command line, which has no source file.
@@ -240,7 +216,7 @@ fn build(root: &Path, project: crate::project::Project, request: Request) -> Out
         let entry = (emit == Emit::Exe).then_some("main");
         let (ir, imports) = match crate::native::build_ir(&checked, entry, &options) {
             Ok(built) => built,
-            Err(error) => return Outcome::failed(diagnostics, vec![native_error(root, &error)]),
+            Err(error) => return Outcome::failed(diagnostics, vec![error.located(root)]),
         };
         let stamp_path = stamp_file(&artifact);
         let stamp = stamp(&ir, &options, request.mode, emit, root);
@@ -274,7 +250,7 @@ fn build(root: &Path, project: crate::project::Project, request: Request) -> Out
                 diagnostics.extend(link_diagnostics(&error));
                 return Outcome::failed(diagnostics, Vec::new());
             }
-            Err(error) => return Outcome::failed(diagnostics, vec![native_error(root, &error)]),
+            Err(error) => return Outcome::failed(diagnostics, vec![error.located(root)]),
         }
         if let Err(error) = std::fs::write(&stamp_path, &stamp) {
             return Outcome::failed(

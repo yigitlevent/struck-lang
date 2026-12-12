@@ -5,6 +5,8 @@ use crate::resolver::{NodeKey, ReferenceTarget, ResolvedProject, Symbol, SymbolK
 use crate::source::{SourceRange, Span};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+mod aliases;
+mod assets;
 mod bounds;
 mod broken;
 mod state;
@@ -47,6 +49,7 @@ mod propagation;
 mod setup;
 mod symbols;
 pub(crate) mod tables;
+pub(crate) mod texts;
 pub(crate) mod threads;
 mod traits;
 mod variants;
@@ -364,6 +367,10 @@ pub struct TypeCheckOutput {
     /// The code the later passes skip (04 §11.01 "What an error switches
     /// off").
     pub broken: Broken,
+    /// The type each written alias names, keyed by its type expression,
+    /// without the references the use writes (01 §05.08): a
+    /// pass that reads a written type reads an alias's here.
+    pub alias_expansions: BTreeMap<NodeKey, Type>,
     pub symbol_types: BTreeMap<SymbolKey, Type>,
     /// The type of each local, keyed by the node that declares it.
     pub local_types: BTreeMap<NodeKey, Type>,
@@ -399,6 +406,9 @@ pub struct TypeCheckOutput {
     pub impl_trait_arguments: BTreeMap<NodeKey, Vec<Type>>,
     /// Each allocation site, keyed by its callee expression.
     pub allocations: BTreeMap<NodeKey, Allocation>,
+    /// Each call that reads an asset the manifest lists, keyed by the
+    /// call: the asset's name and the call's range (02 §08.02.03).
+    pub asset_reads: BTreeMap<NodeKey, (String, SourceRange)>,
     /// The user types with a valid `impl Copy`, and their variants: their values are copied instead of moved.
     pub copy_types: CopyTypes,
     /// The numeric codes of each union whose variants carry no data.
@@ -408,6 +418,9 @@ pub struct TypeCheckOutput {
     pub declared_shapes: BTreeMap<SymbolKey, DeclaredShape>,
     /// The call arguments passed for an `Fn`-bounded type parameter: a generic body may call them more than once.
     pub fn_bound_arguments: BTreeSet<NodeKey>,
+    /// Each `Union.toText(value)` call, by its call expression: its `str`
+    /// is static text, borrowing nothing (06 §15.05.01 "Text").
+    pub text_calls: BTreeSet<NodeKey>,
     /// Each place a closure or function value becomes a `dyn Fn`: the
     /// range checked, the coerced type and the `dyn Fn`'s effects (the effects
     /// stage checks them).
@@ -451,6 +464,10 @@ pub struct TypeCheckOutput {
     /// Each `let` from a place its function owns, with the local the place
     /// is rooted at (02 §06.01.04 "A `let` from a place").
     pub owned_lets: BTreeMap<NodeKey, NodeKey>,
+    /// Each `let name = move place;` whose place, without `move`, could be
+    /// viewed, with its root and the W0004 it gets when no use needs the
+    /// `move` (02 §06.01.04 "A `let` from a place", rule 5).
+    pub stated_moves: BTreeMap<NodeKey, (NodeKey, Diagnostic)>,
     /// The methods of each `@dyn` trait a value is coerced to.
     pub dynamic_traits: BTreeMap<SymbolKey, DynamicTraitMethods>,
     /// Each declared type's `Send` and `Sync` (03 §10.01), its type
@@ -707,6 +724,7 @@ impl<'a> TypeChecker<'a> {
         let moved_parameters = self.taking_ownership(by_value_parameters);
         TypeCheckOutput {
             broken,
+            alias_expansions: self.output.alias_expansions,
             symbol_types,
             local_types,
             method_types,
@@ -721,10 +739,12 @@ impl<'a> TypeChecker<'a> {
             impl_patterns: self.declarations.impl_patterns,
             impl_trait_arguments: self.declarations.impl_trait_arguments,
             allocations,
+            asset_reads: std::mem::take(&mut self.output.asset_reads),
             copy_types: self.declarations.copy_types,
             union_codes: self.declarations.union_codes,
             declared_shapes: self.declarations.declared_shapes,
             fn_bound_arguments: self.output.fn_bound_arguments,
+            text_calls: self.output.text_calls,
             dynamic_coercions,
             view_coercions: self.output.view_coercions,
             lent_types,
@@ -736,6 +756,7 @@ impl<'a> TypeChecker<'a> {
             positional_patterns: self.output.positional_patterns,
             pattern_references: self.output.pattern_references,
             owned_lets: self.output.owned_lets,
+            stated_moves: self.output.stated_moves,
             parameter_modes: self.output.parameter_modes,
             dynamic_traits,
             thread_safety,
@@ -799,6 +820,7 @@ fn block_always_returns(block: &Block, diverges: &dyn Fn(&Expression) -> bool) -
         } => {
             block_always_returns(then_block, diverges) && block_always_returns(else_block, diverges)
         }
+        Statement::Unsafe { block, .. } => block_always_returns(block, diverges),
         _ => false,
     })
 }
@@ -904,6 +926,7 @@ pub fn primitive_type(name: &str) -> Option<Type> {
         },
         "isize" => Type::Isize,
         "usize" => Type::Usize,
+        "f16" => Type::Float { bits: 16 },
         "f32" => Type::Float { bits: 32 },
         "f64" => Type::Float { bits: 64 },
         _ => return None,
@@ -924,12 +947,19 @@ fn float_suffix(raw: &str) -> Option<&str> {
         .find(|suffix| raw.ends_with(suffix))
 }
 
+/// A number type: arithmetic, comparison and literals. `f16` is stored
+/// and converted only, so it is no number (06 §15.09.06).
 fn is_numeric(ty: &Type) -> bool {
-    matches!(
-        ty,
-        Type::Integer { .. } | Type::Isize | Type::Usize | Type::Float { .. }
-    )
+    matches!(ty, Type::Integer { .. } | Type::Isize | Type::Usize) || is_float(ty)
 }
+
+/// `f32` or `f64`: a float that computes. `f16` is stored only.
+pub(crate) fn is_float(ty: &Type) -> bool {
+    matches!(ty, Type::Float { bits: 32 | 64 })
+}
+
+/// `f16`, the 16-bit float for storage (06 §15.09.06).
+pub(crate) const HALF: Type = Type::Float { bits: 16 };
 
 /// Every variable left in `ty`.
 fn unresolved_variables(ty: &Type, found: &mut BTreeSet<u32>) {

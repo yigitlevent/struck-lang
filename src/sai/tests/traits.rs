@@ -555,3 +555,88 @@ fn accepts_inspecting_a_section_method_with_the_trait_as_its_signature_source() 
         "{inspected}"
     );
 }
+
+const SHAPE_SCHEMA: &str = "type Circle = { radius: f64; }\n\
+trait Shape = {\n  let area(this): f64;\n  let scale(mut this, by: f64): unit;\n}\n\
+impl Circle = {\n  when Shape;\n}\n";
+
+/// Runs `code.fix` round after round, as `struck fix` does, and returns
+/// the last result and the fixed `src/main.sr`.
+fn fix_until_done(project: &TempProject) -> (Value, String) {
+    let sai = sai(project);
+    let mut last = Value::Null;
+    for _ in 0..8 {
+        last = call(&sai, "code.fix", json!({}));
+        if last["edits"] == json!([]) {
+            break;
+        }
+    }
+    let text = fs::read_to_string(project.path().join("src/main.sr")).unwrap();
+    (last, text)
+}
+
+/// The fixed text checks clean and is what `struck format` prints.
+fn assert_fixed_and_formatted(last: &Value, text: &str) {
+    assert_eq!(last["diagnostics"], json!([]), "{last}\n{text}");
+    let source = crate::source::SourceFile::new("src/main.sr".to_owned(), text.to_owned())
+        .expect("the fixed file fits a source file");
+    let formatted = crate::format::format(&source).expect("the fixed file formats");
+    assert_eq!(formatted, text, "the fix is not formatted");
+}
+
+// A `when` section's missing method gets a stub in the `.sr` (01 §05.04.06).
+#[test]
+fn accepts_fixing_a_missing_method_in_a_section_that_exists() {
+    let project = TempProject::with_files(
+        "sai",
+        SHAPE_SCHEMA,
+        "impl Circle = {\n  when Shape {\n    let area(this) { return this.radius; }\n  }\n}\n",
+    );
+    let (last, text) = fix_until_done(&project);
+    assert!(
+        text.contains(
+            "    let scale(this, by) {\n      panic(\"not implemented: Circle.scale\");\n    }\n"
+        ),
+        "{text}"
+    );
+    assert_fixed_and_formatted(&last, &text);
+}
+
+#[test]
+fn accepts_fixing_two_missing_methods_with_no_section() {
+    let project = TempProject::with_files("sai", SHAPE_SCHEMA, "impl Circle = {\n}\n");
+    let (last, text) = fix_until_done(&project);
+    assert_eq!(text.matches("when Shape {").count(), 1, "{text}");
+    assert!(
+        text.contains("panic(\"not implemented: Circle.area\");")
+            && text.contains("panic(\"not implemented: Circle.scale\");"),
+        "{text}"
+    );
+    assert_fixed_and_formatted(&last, &text);
+}
+
+#[test]
+fn accepts_fixing_a_missing_method_with_no_impl_block() {
+    let project = TempProject::with_files("sai", SHAPE_SCHEMA, "let main(): i32 { return 0; }\n");
+    let (last, text) = fix_until_done(&project);
+    assert!(text.contains("impl Circle = {\n  when Shape {\n"), "{text}");
+    assert_eq!(text.matches("panic(\"not implemented").count(), 2, "{text}");
+    assert_fixed_and_formatted(&last, &text);
+}
+
+#[test]
+fn accepts_fixing_a_missing_method_in_a_section_with_no_body() {
+    let project =
+        TempProject::with_files("sai", SHAPE_SCHEMA, "impl Circle = {\n  when Shape;\n}\n");
+    let (last, text) = fix_until_done(&project);
+    assert_eq!(text.matches("panic(\"not implemented").count(), 2, "{text}");
+    assert_fixed_and_formatted(&last, &text);
+}
+
+#[test]
+fn accepts_fixing_a_missing_method_in_an_impl_block_on_one_line() {
+    let project = TempProject::with_files("sai", SHAPE_SCHEMA, "impl Circle = {}\n");
+    let (last, text) = fix_until_done(&project);
+    assert_eq!(text.matches("panic(\"not implemented").count(), 2, "{text}");
+    assert_fixed_and_formatted(&last, &text);
+}

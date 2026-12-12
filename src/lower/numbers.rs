@@ -208,7 +208,14 @@ impl<'a> FnLowerer<'_, 'a> {
                 self.temp(IrType::Bool, Rvalue::Compare(CmpOp::Eq, a, b.clone()), loc)
             }
             ("clone", [], _) => a,
-            ("cmp", [b], _) => self.scalar_cmp(a, b.clone(), result, loc),
+            ("cmp", [b], _) => match &ty {
+                IrType::Float(float) => {
+                    let x = self.total_order_key(a, *float, loc);
+                    let y = self.total_order_key(b.clone(), *float, loc);
+                    self.scalar_cmp(x, y, result, loc)
+                }
+                _ => self.scalar_cmp(a, b.clone(), result, loc),
+            },
             ("wrappingNeg", [], Some(kind)) => self.temp(
                 ty,
                 Rvalue::Binary(BinOp::Sub, Operand::Const(Constant::Int(0, kind)), a),
@@ -287,6 +294,66 @@ impl<'a> FnLowerer<'_, 'a> {
         }
         self.switch_to(join);
         Operand::Copy(Place::local(destination))
+    }
+
+    /// The integer whose signed order is how `cmp` orders `value`, a float
+    /// of `kind`: IEEE 754 `totalOrder` with every NaN taken as the positive
+    /// quiet NaN (04 §11.02.13). The bits below the sign are flipped when
+    /// the sign is set.
+    pub(super) fn total_order_key(&mut self, value: Operand, kind: FloatKind, loc: Loc) -> Operand {
+        let (int, unsigned, nan) = match kind {
+            FloatKind::F16 => (IntKind::I16, IntKind::U16, 0x7e00),
+            FloatKind::F32 => (IntKind::I32, IntKind::U32, 0x7fc0_0000),
+            FloatKind::F64 => (IntKind::I64, IntKind::U64, 0x7ff8_0000_0000_0000),
+        };
+        let (signed_ty, unsigned_ty) = (IrType::Int(int), IrType::Int(unsigned));
+        let bits = self.temp(
+            signed_ty.clone(),
+            Rvalue::Cast(CastKind::Bits, value.clone(), signed_ty.clone()),
+            loc,
+        );
+        let width = i128::from(int.bits());
+        let sign = self.temp(
+            signed_ty.clone(),
+            Rvalue::Binary(
+                BinOp::Shr,
+                bits.clone(),
+                Operand::Const(Constant::Int(width - 1, int)),
+            ),
+            loc,
+        );
+        let sign = self.temp(
+            unsigned_ty.clone(),
+            Rvalue::Cast(CastKind::IntToInt, sign, unsigned_ty.clone()),
+            loc,
+        );
+        let mask = self.temp(
+            unsigned_ty,
+            Rvalue::Binary(BinOp::Shr, sign, Operand::Const(Constant::Int(1, unsigned))),
+            loc,
+        );
+        let mask = self.temp(
+            signed_ty.clone(),
+            Rvalue::Cast(CastKind::IntToInt, mask, signed_ty.clone()),
+            loc,
+        );
+        let key = self.temp(
+            signed_ty.clone(),
+            Rvalue::Binary(BinOp::Xor, bits, mask),
+            loc,
+        );
+        let is_nan = self.temp(
+            IrType::Bool,
+            Rvalue::Compare(CmpOp::Ne, value.clone(), value),
+            loc,
+        );
+        self.pick(
+            signed_ty,
+            is_nan,
+            Rvalue::Use(Operand::Const(Constant::Int(nan, int))),
+            Rvalue::Use(key),
+            loc,
+        )
     }
 
     /// `a.cmp(&b)`: `Less`, `Equal` or `Greater`.
@@ -529,51 +596,7 @@ impl<'a> FnLowerer<'_, 'a> {
                 }
                 (fits, converted)
             }
-            IrType::Float(width) => {
-                let f64_ty = IrType::Float(FloatKind::F64);
-                let wide = if width == FloatKind::F64 {
-                    value.clone()
-                } else {
-                    self.temp(
-                        f64_ty.clone(),
-                        Rvalue::Cast(CastKind::FloatToFloat, value.clone(), f64_ty.clone()),
-                        loc,
-                    )
-                };
-                let bits = kind.bits();
-                let float = |value: f64| Operand::Const(Constant::Float(value, FloatKind::F64));
-                // The whole part is at least the minimum.
-                let (low_op, low) = if !kind.signed() {
-                    (CmpOp::Gt, -1.0)
-                } else if bits - 1 <= 52 {
-                    (CmpOp::Gt, -(2f64.powi(bits as i32 - 1)) - 1.0)
-                } else {
-                    (CmpOp::Ge, -(2f64.powi(bits as i32 - 1)))
-                };
-                // It is below the maximum plus one.
-                let high = if kind.signed() {
-                    2f64.powi(bits as i32 - 1)
-                } else {
-                    2f64.powi(bits as i32)
-                };
-                let above = self.temp(
-                    IrType::Bool,
-                    Rvalue::Compare(low_op, wide.clone(), float(low)),
-                    loc,
-                );
-                let below = self.temp(
-                    IrType::Bool,
-                    Rvalue::Compare(CmpOp::Lt, wide, float(high)),
-                    loc,
-                );
-                let fits = self.temp(IrType::Bool, Rvalue::Binary(BinOp::And, above, below), loc);
-                let converted = self.temp(
-                    target.clone(),
-                    Rvalue::Cast(CastKind::FloatToInt, value, target.clone()),
-                    loc,
-                );
-                (fits, converted)
-            }
+            IrType::Float(width) => self.float_into(value, width, &target, kind, loc),
             _ => return Err(self.error(call.span, "`tryFrom` of a value that isn't a number")),
         };
         Ok(Some(self.pick(
@@ -583,5 +606,128 @@ impl<'a> FnLowerer<'_, 'a> {
             Rvalue::Aggregate(AggregateKind::Variant(union, none), Vec::new()),
             loc,
         )))
+    }
+
+    /// Whether the float `value` of `width`, truncated toward zero, is a
+    /// value of the integer type `target` (of `kind`), and the conversion.
+    /// `target`'s bounds are a power of two (or 0) away from a float, so
+    /// they compare exactly.
+    fn float_into(
+        &mut self,
+        value: Operand,
+        width: FloatKind,
+        target: &IrType,
+        kind: IntKind,
+        loc: Loc,
+    ) -> (Operand, Operand) {
+        let f64_ty = IrType::Float(FloatKind::F64);
+        let wide = if width == FloatKind::F64 {
+            value.clone()
+        } else {
+            self.temp(
+                f64_ty.clone(),
+                Rvalue::Cast(CastKind::FloatToFloat, value.clone(), f64_ty.clone()),
+                loc,
+            )
+        };
+        let bits = kind.bits();
+        let float = |value: f64| Operand::Const(Constant::Float(value, FloatKind::F64));
+        // The whole part is at least the minimum.
+        let (low_op, low) = if !kind.signed() {
+            (CmpOp::Gt, -1.0)
+        } else if bits - 1 <= 52 {
+            (CmpOp::Gt, -(2f64.powi(bits as i32 - 1)) - 1.0)
+        } else {
+            (CmpOp::Ge, -(2f64.powi(bits as i32 - 1)))
+        };
+        // It is below the maximum plus one.
+        let high = if kind.signed() {
+            2f64.powi(bits as i32 - 1)
+        } else {
+            2f64.powi(bits as i32)
+        };
+        let above = self.temp(
+            IrType::Bool,
+            Rvalue::Compare(low_op, wide.clone(), float(low)),
+            loc,
+        );
+        let below = self.temp(
+            IrType::Bool,
+            Rvalue::Compare(CmpOp::Lt, wide, float(high)),
+            loc,
+        );
+        let fits = self.temp(IrType::Bool, Rvalue::Binary(BinOp::And, above, below), loc);
+        let converted = self.temp(
+            target.clone(),
+            Rvalue::Cast(CastKind::FloatToInt, value, target.clone()),
+            loc,
+        );
+        (fits, converted)
+    }
+
+    /// `T.floor(x)` and the other roundings (06 §15.09 "Float to integer"):
+    /// the float rounded to a whole float, then converted to the integer
+    /// type `T` when it is in range, as `tryFrom` decides. The `try` form
+    /// gives `None` out of range and the plain form panics.
+    pub(super) fn rounding(
+        &mut self,
+        call: &'a Expression,
+        name: &str,
+        argument: &'a Expression,
+        loc: Loc,
+    ) -> Lowered<Value> {
+        let Some((rounding, tries)) = crate::typecheck::conversions::rounding(name) else {
+            return Err(self.error(call.span, "a rounding with no name"));
+        };
+        let op = match rounding {
+            "floor" => crate::ir::UnOp::Floor,
+            "ceil" => crate::ir::UnOp::Ceil,
+            "round" => crate::ir::UnOp::Round,
+            _ => crate::ir::UnOp::Trunc,
+        };
+        let checked = self.checked_type(self.key(call.id));
+        let target_type = match (&checked, tries) {
+            (Some(Type::Named(_, arguments)), true) if !arguments.is_empty() => {
+                arguments[0].clone()
+            }
+            (Some(ty), false) => ty.clone(),
+            _ => return Err(self.error(call.span, "a rounding with no target type")),
+        };
+        let target = self.ir_type(&target_type, call.span)?;
+        let IrType::Int(kind) = target else {
+            return Err(self.error(call.span, "a rounding to a type that isn't an integer"));
+        };
+        let source = self.type_of(argument)?;
+        let IrType::Float(width) = source else {
+            return Err(self.error(call.span, "a rounding of a value that isn't a float"));
+        };
+        let Some(value) = self.expression(argument)? else {
+            return Ok(None);
+        };
+        let rounded = self.temp(source, Rvalue::Unary(op, value), loc);
+        let (fits, converted) = self.float_into(rounded, width, &target, kind, loc);
+        if tries {
+            let option = self.type_of(call)?;
+            let IrType::Named(union) = option else {
+                return Err(self.error(call.span, "a rounding that doesn't make an `Option`"));
+            };
+            let some = self.cx.variant(&option, "Some").unwrap_or_default();
+            let none = self.cx.variant(&option, "None").unwrap_or_default();
+            return Ok(Some(self.pick(
+                option,
+                fits,
+                Rvalue::Aggregate(AggregateKind::Variant(union, some), vec![converted]),
+                Rvalue::Aggregate(AggregateKind::Variant(union, none), Vec::new()),
+                loc,
+            )));
+        }
+        let outside = self.temp(IrType::Bool, Rvalue::Unary(crate::ir::UnOp::Not, fits), loc);
+        let message = crate::typecheck::conversions::rounding_panic(name, &target_type);
+        self.abort_if(
+            outside,
+            crate::ir::AbortKind::Panic(Operand::Const(Constant::Str(message))),
+            loc,
+        );
+        Ok(Some(converted))
     }
 }

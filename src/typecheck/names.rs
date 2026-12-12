@@ -143,7 +143,9 @@ impl<'a> TypeChecker<'a> {
             return match &declaration.definition {
                 TypeDefinition::Record(fields) => Some(fields.clone()),
                 TypeDefinition::Schema(fields) => Some(fields.clone()),
-                TypeDefinition::Union(_) | TypeDefinition::Nominal(_) => None,
+                TypeDefinition::Union(_)
+                | TypeDefinition::Nominal(_)
+                | TypeDefinition::Alias(_) => None,
             };
         }
         if key.kind == SymbolKind::Variant {
@@ -508,6 +510,8 @@ impl<'a> TypeChecker<'a> {
                 );
                 Type::Error
             }
+        } else if self.declarations.aliases.contains_key(&key) {
+            self.alias_type(module, expression, &key)
         } else if self.is_record_backed_type(&key) {
             self.error(
                 "T0018",
@@ -794,7 +798,7 @@ impl<'a> TypeChecker<'a> {
             ) if integer_suffix(raw).is_none() => {
                 return ty;
             }
-            (Literal::Float(raw), Some(ty @ Type::Float { .. })) if float_suffix(raw).is_none() => {
+            (Literal::Float(raw), Some(ty)) if is_float(&ty) && float_suffix(raw).is_none() => {
                 return ty;
             }
             _ => {}
@@ -815,6 +819,7 @@ impl<'a> TypeChecker<'a> {
             },
             Literal::Character(_) => Type::Char,
             Literal::Boolean(_) => Type::Bool,
+            Literal::Unit => Type::Unit,
         }
     }
 }

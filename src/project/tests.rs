@@ -416,6 +416,7 @@ fn accepts_the_same_allocating_operations_as_before() {
         "Vec.enumerate",
         "Vec.collect",
         "Vec.withCapacity",
+        "Vec.from",
         "Vec.push",
         "Vec.tryPush",
         "Vec.insert",
@@ -738,4 +739,35 @@ fn rejects_a_name_of_a_layer_not_loaded_as_m0007_alone() {
         &source[range.start_byte as usize..range.end_byte as usize],
         "Mutex"
     );
+}
+
+// 05 §14.01.08: an asset names a file under `assets/`.
+#[test]
+fn rejects_an_asset_file_that_does_not_exist() {
+    let project = TempProject::with_source("assets", "let main() { }");
+    let manifest =
+        r#"{ "name": "demo", "version": "0.1.0", "assets": { "font": "fonts/inter.ttf" } }"#;
+    project.write("struck.json", manifest);
+    let loaded = crate::project::load_project(&project.0).expect("loads");
+    let checked = crate::driver::check_project(loaded);
+    let found: Vec<_> = checked
+        .analysis
+        .diagnostics
+        .iter()
+        .map(|diagnostic| {
+            let range = &diagnostic.primary;
+            (
+                diagnostic.code.as_str(),
+                &manifest[range.start_byte as usize..range.end_byte as usize],
+            )
+        })
+        .collect();
+    assert_eq!(found, vec![("M0008", "\"fonts/inter.ttf\"")], "{found:?}");
+    project.write("assets/fonts/inter.ttf", "glyphs");
+    assert!(codes_of(&project).is_empty(), "the file is there");
+    project.write(
+        "struck.json",
+        r#"{ "name": "demo", "version": "0.1.0", "assets": { "fonts": "fonts" } }"#,
+    );
+    assert_eq!(codes_of(&project), vec!["M0008"], "a folder is no file");
 }

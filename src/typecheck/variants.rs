@@ -32,10 +32,15 @@ impl TypeChecker<'_> {
                 Some(Type::Variable(_)) | None => String::new(),
                 Some(ty) => format!(" (`{}` is expected here)", display_type(&ty)),
             };
+            let first = if self.state.unguided_branch == Some(module.key(expression.id)) {
+                ", or put a branch whose type is known before this one"
+            } else {
+                ""
+            };
             self.error(
                 "T0092",
                 format!(
-                    "`.{name}` needs a union where it stands{shown}: name it, as in `Union.{name}`"
+                    "`.{name}` needs a union where it stands{shown}: name it, as in `Union.{name}`{first}"
                 ),
                 range,
             );
@@ -385,5 +390,18 @@ impl TypeChecker<'_> {
         );
         diagnostic.severity = crate::diagnostic::Severity::Warning;
         self.output.diagnostics.push(diagnostic);
+    }
+}
+
+impl TypeChecker<'_> {
+    /// The type a later `match` arm or `?:` branch expects when no type
+    /// outside guides it: the first earlier branch's whose type is known,
+    /// as its union when it is a variant (01 §05.03 "Cheap variants").
+    /// `None` when every earlier branch is an error or never ends.
+    pub(crate) fn earlier_branch_type(&self, earlier: &[Type]) -> Option<Type> {
+        earlier.iter().find_map(|ty| match self.resolve_type(ty) {
+            Type::Error | Type::Never | Type::Variable(_) => None,
+            known => Some(self.variant_union(&known)),
+        })
     }
 }

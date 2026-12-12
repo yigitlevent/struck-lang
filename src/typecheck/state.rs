@@ -13,6 +13,8 @@ pub(super) type MethodOverload = (String, NodeKey, Option<ReceiverMode>, Vec<Typ
 pub(super) struct Declarations {
     pub(super) symbols: BTreeMap<SymbolKey, Symbol>,
     pub(super) type_definitions: BTreeMap<SymbolKey, (usize, TypeDeclaration)>,
+    /// Each `type X = T;`, kept apart from the types it names (01 §05.08).
+    pub(super) aliases: BTreeMap<SymbolKey, (usize, TypeDeclaration)>,
     pub(super) global_types: BTreeMap<SymbolKey, Type>,
     pub(super) global_mutability: BTreeMap<SymbolKey, bool>,
     pub(super) functions: Vec<FunctionEntry>,
@@ -139,6 +141,10 @@ pub(super) struct InferenceState {
     /// binding of a part that isn't `Copy` views it (02 §06.01.06 "`for`
     /// bindings and patterns").
     pub(super) matched_through: bool,
+    /// The value of a `match` arm or `?:` branch that no type outside
+    /// guides: a dot variant there is told to put a typed branch first
+    /// (01 §05.03 "Cheap variants").
+    pub(super) unguided_branch: Option<NodeKey>,
     /// The `if`s already counted in a chain of `is` tests (W0008), by
     /// where they start.
     pub(super) is_chain_members: std::collections::BTreeSet<(usize, u32)>,
@@ -146,6 +152,10 @@ pub(super) struct InferenceState {
     /// place"): the binding's range and the place's text, for the error
     /// when a use takes it.
     pub(super) view_lets: BTreeMap<NodeKey, (SourceRange, String)>,
+    /// The locals that are views because of how they are bound: parameters
+    /// and `for` bindings. A `let` with no type from one of a `Copy` type
+    /// copies the value (02 §06.01.04 "A `let` from a place").
+    pub(super) mode_views: BTreeSet<NodeKey>,
     /// The operand of the `&` or `&mut` being checked: a `*s` of an
     /// unsized type is a value only there (`&*s`, 02 §07.03).
     pub(super) borrowed_operand: Option<NodeKey>,
@@ -156,6 +166,9 @@ pub(super) struct InferenceState {
     /// Slice<T>` and `s: Slice<T>` name an unsized type without making a
     /// value of it.
     pub(super) names_unsized: bool,
+    /// The aliases whose types are being converted, innermost last: one
+    /// that reaches itself (R0029) stops there.
+    pub(super) expanding_aliases: Vec<SymbolKey>,
 }
 
 /// What can't be decided where it is seen: each list is checked once
@@ -193,6 +206,9 @@ pub(super) struct Deferred {
 #[derive(Default)]
 pub(super) struct Output {
     pub(super) expressions: Vec<TypedExpression>,
+    /// The type each written alias names, keyed by its type expression,
+    /// without the references the use writes (01 §05.08).
+    pub(super) alias_expansions: BTreeMap<NodeKey, Type>,
     /// The range expressions (`a..b`). A range has no type of its own, so
     /// the error type recorded for one does not mean an error.
     pub(super) ranges: BTreeSet<NodeKey>,
@@ -209,7 +225,9 @@ pub(super) struct Output {
     pub(super) method_calls: BTreeMap<NodeKey, MethodCall>,
     pub(super) pipeline_names: BTreeMap<NodeKey, super::PipelineName>,
     pub(super) allocations: BTreeMap<NodeKey, Allocation>,
+    pub(super) asset_reads: BTreeMap<NodeKey, (String, SourceRange)>,
     pub(super) fn_bound_arguments: BTreeSet<NodeKey>,
+    pub(super) text_calls: BTreeSet<NodeKey>,
     /// Expression statements of type `never` (`panic("…");`): a body
     /// ends there as at a `return`.
     pub(super) diverging: BTreeSet<NodeKey>,
@@ -239,6 +257,8 @@ pub(super) struct Output {
     /// `TypeCheckOutput::parameter_modes`.
     pub(super) parameter_modes: BTreeMap<NodeKey, crate::ast::ParameterMode>,
     pub(super) owned_lets: BTreeMap<NodeKey, NodeKey>,
+    /// `TypeCheckOutput::stated_moves`.
+    pub(super) stated_moves: BTreeMap<NodeKey, (NodeKey, Diagnostic)>,
     pub(super) nominal_calls: BTreeMap<NodeKey, super::NominalCall>,
     /// The field accesses that name a flattened field of a table.
     pub(super) flattened_columns: BTreeSet<NodeKey>,

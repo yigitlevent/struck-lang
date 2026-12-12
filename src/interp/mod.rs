@@ -784,6 +784,8 @@ pub(crate) struct Interpreter<'a> {
     /// the run is given inputs (04 §11.01.06 "Run inputs").
     #[cfg_attr(not(test), allow(dead_code))]
     inputs: inputs::Inputs,
+    /// The bytes of each asset read so far, by its name (02 §08.02.03).
+    assets: BTreeMap<String, Slot<'a>>,
 }
 
 impl<'a> Interpreter<'a> {
@@ -806,6 +808,7 @@ impl<'a> Interpreter<'a> {
             thread_results: Vec::new(),
             reverse_parallel: false,
             inputs: inputs::Inputs::default(),
+            assets: BTreeMap::new(),
         }
     }
 

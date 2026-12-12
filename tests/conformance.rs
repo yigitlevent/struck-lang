@@ -229,6 +229,12 @@ impl Workspace {
         }
 
         copy_tests_tree(&dir_path.join("tests"), &path.join("tests"));
+        // A fixture that reads assets (05 §14.01.08) has a manifest and an
+        // `assets/` folder.
+        if let Ok(manifest) = std::fs::read(dir_path.join("struck.json")) {
+            std::fs::write(path.join("struck.json"), manifest).unwrap();
+        }
+        copy_tests_tree(&dir_path.join("assets"), &path.join("assets"));
         Self(path)
     }
 
@@ -237,7 +243,7 @@ impl Workspace {
     }
 }
 
-/// Copies a fixture's `tests/` tree (05 §13.08), if it has one.
+/// Copies a fixture's `tests/` tree (05 §13.08) or `assets/` folder, if it has one.
 fn copy_tests_tree(from: &Path, to: &Path) {
     let Ok(entries) = std::fs::read_dir(from) else {
         return;
@@ -694,6 +700,9 @@ fn assert_result(label: &str, project: &Project, result: &serde_json::Value) {
         let types_path = fixture_path.join("types").join("main.srd");
         if types_path.is_file() {
             files.push("types/main.srd".to_string());
+        }
+        if fixture_path.join("struck.json").is_file() {
+            files.push("struck.json".to_string());
         }
         tests_tree_files(&fixture_path, &fixture_path.join("tests"), &mut files);
         files.sort();

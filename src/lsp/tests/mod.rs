@@ -361,8 +361,11 @@ fn ask(server: &mut Server, method: &str, uri: &str, needle: &str, skip: usize) 
         method.to_owned(),
         json!({ "textDocument": { "uri": uri }, "position": position }),
     ));
-    assert!(response.error.is_none(), "{method} answers {response:?}");
-    response.result.unwrap_or(Value::Null)
+    assert!(
+        response.response_result.is_ok(),
+        "{method} answers {response:?}"
+    );
+    response.response_result.unwrap_or(Value::Null)
 }
 
 #[test]
@@ -446,7 +449,7 @@ fn hover_text(server: &mut Server, uri: &str, needle: &str) -> String {
         "textDocument/hover".to_owned(),
         json!({ "textDocument": { "uri": uri }, "position": position }),
     ));
-    response.result.unwrap_or(Value::Null)["contents"]["value"]
+    response.response_result.unwrap_or(Value::Null)["contents"]["value"]
         .as_str()
         .unwrap_or_default()
         .to_owned()
@@ -505,13 +508,84 @@ fn accepts_hover_on_an_extern_shows_its_stated_effects() {
         "textDocument/hover".to_owned(),
         json!({ "textDocument": { "uri": uri }, "position": position_of(source, offset, Encoding::Utf16) }),
     ));
-    let text = response.result.unwrap_or(Value::Null)["contents"]["value"]
+    let text = response.response_result.unwrap_or(Value::Null)["contents"]["value"]
         .as_str()
         .unwrap_or_default()
         .to_owned();
     assert!(
         text.contains("@effects(") && !text.contains("computed"),
         "the stated set, unmarked {text:?}"
+    );
+}
+
+#[test]
+fn accepts_hover_on_a_local_bound_to_a_byte_literal_as_u8() {
+    // 06 §15.16 "Byte literals": `b'0'` is a `u8`.
+    let source = "let main(): i32 {\n    let zero = b'0';\n    return i32.from(zero);\n}\n";
+    let project = TempProject::with_source("lsp-hover-byte", source);
+    let uri = main_uri(&project);
+    let mut server = Server::new(Encoding::Utf16);
+    open(&mut server, &uri, source);
+    let offset = source.find("zero);").unwrap();
+    let response = server.request(Request::new(
+        RequestId::from(8),
+        "textDocument/hover".to_owned(),
+        json!({ "textDocument": { "uri": uri }, "position": position_of(source, offset, Encoding::Utf16) }),
+    ));
+    let text = response.response_result.unwrap_or(Value::Null)["contents"]["value"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(text.contains("let zero: u8"), "a u8 local {text:?}");
+}
+
+#[test]
+fn accepts_hover_on_a_local_bound_to_an_array_literal_as_its_array_type() {
+    // 02 §07.03.01: `[3, 1, 4]` is an `Array<i32, 3>`.
+    let source =
+        "let main(): usize {\n    let cases = [3, 1, 4];\n    return Array.len(cases);\n}\n";
+    let project = TempProject::with_source("lsp-hover-array", source);
+    let uri = main_uri(&project);
+    let mut server = Server::new(Encoding::Utf16);
+    open(&mut server, &uri, source);
+    let offset = source.find("cases);").unwrap();
+    let response = server.request(Request::new(
+        RequestId::from(8),
+        "textDocument/hover".to_owned(),
+        json!({ "textDocument": { "uri": uri }, "position": position_of(source, offset, Encoding::Utf16) }),
+    ));
+    let text = response.response_result.unwrap_or(Value::Null)["contents"]["value"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        text.contains("let cases: core:Array<i32, 3>"),
+        "an array local {text:?}"
+    );
+}
+
+#[test]
+fn accepts_hover_on_a_type_alias_shows_the_type_it_names() {
+    // 01 §05.08: an alias's hover is its declaration.
+    let types = "type Parsed = Result<(i64, usize), str>;\n";
+    let source = "let parse(): Parsed { return .Ok((1, 2)); }\nlet main(): i32 { return 0; }\n";
+    let project = TempProject::with_files("lsp-hover-alias", types, source);
+    let uri = main_uri(&project);
+    let mut server = Server::new(Encoding::Utf16);
+    open(&mut server, &uri, source);
+    let offset = source.find("Parsed").unwrap();
+    let response = server.request(Request::new(
+        RequestId::from(8),
+        "textDocument/hover".to_owned(),
+        json!({ "textDocument": { "uri": uri }, "position": position_of(source, offset, Encoding::Utf16) }),
+    ));
+    let text = response.response_result.unwrap_or(Value::Null)["contents"]["value"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        text.contains("type Parsed = Result<(i64, usize), str>"),
+        "the alias and its type {text:?}"
     );
 }
 
@@ -530,7 +604,7 @@ fn accepts_hover_on_a_section_method_shows_the_signature_its_trait_gives() {
         "textDocument/hover".to_owned(),
         json!({ "textDocument": { "uri": uri }, "position": position_of(source, offset, Encoding::Utf16) }),
     ));
-    let text = response.result.unwrap_or(Value::Null)["contents"]["value"]
+    let text = response.response_result.unwrap_or(Value::Null)["contents"]["value"]
         .as_str()
         .unwrap_or_default()
         .to_owned();
@@ -553,7 +627,7 @@ fn accepts_hover_on_a_builtin_conversion_shows_its_type() {
         "textDocument/hover".to_owned(),
         json!({ "textDocument": { "uri": uri }, "position": position_of(source, offset, Encoding::Utf16) }),
     ));
-    let hover = response.result.unwrap_or(Value::Null);
+    let hover = response.response_result.unwrap_or(Value::Null);
     let value = hover["contents"]["value"].as_str().unwrap_or_default();
     assert!(
         value.contains("let i64.fromLossy(usize): i64"),
@@ -591,7 +665,7 @@ fn accepts_references_across_sr_and_srd() {
         json!({ "context": { "includeDeclaration": true } }),
     );
     let locations = response
-        .result
+        .response_result
         .unwrap_or(Value::Null)
         .as_array()
         .cloned()
@@ -615,7 +689,7 @@ fn accepts_references_across_sr_and_srd() {
         json!({ "context": { "includeDeclaration": false } }),
     );
     let uses = response
-        .result
+        .response_result
         .unwrap_or(Value::Null)
         .as_array()
         .cloned()
@@ -634,8 +708,8 @@ fn accepts_rename_as_workspace_edit() {
         0,
         json!({ "newName": "Spot" }),
     );
-    assert!(response.error.is_none(), "renamed {response:?}");
-    let changes = response.result.unwrap_or(Value::Null)["changes"].clone();
+    assert!(response.response_result.is_ok(), "renamed {response:?}");
+    let changes = response.response_result.unwrap_or(Value::Null)["changes"].clone();
     let schema = super::uri::file_uri(&project.path().join("types/main.srd"));
     let count = |uri: &str| changes[uri].as_array().map_or(0, Vec::len);
     assert!(
@@ -656,7 +730,7 @@ fn accepts_rename_as_workspace_edit() {
         0,
         json!({ "newName": "point" }),
     );
-    let changes = response.result.unwrap_or(Value::Null)["changes"].clone();
+    let changes = response.response_result.unwrap_or(Value::Null)["changes"].clone();
     assert!(
         count_in(&changes, &uri) == 2,
         "a local: its `let` and its read {changes}"
@@ -671,7 +745,7 @@ fn accepts_rename_as_workspace_edit() {
         json!({ "newName": "return" }),
     );
     assert!(
-        response.error.is_some(),
+        response.response_result.is_err(),
         "a reserved word is refused {response:?}"
     );
 }
@@ -690,8 +764,11 @@ fn complete(server: &mut Server, uri: &str, text: &str, typed: &str) -> Vec<(Str
         "textDocument/completion".to_owned(),
         json!({ "textDocument": { "uri": uri }, "position": position_of(text, offset, Encoding::Utf16) }),
     ));
-    assert!(response.error.is_none(), "completion answers {response:?}");
-    let result = response.result.unwrap_or(Value::Null);
+    assert!(
+        response.response_result.is_ok(),
+        "completion answers {response:?}"
+    );
+    let result = response.response_result.unwrap_or(Value::Null);
     let items = result
         .as_array()
         .or_else(|| result["items"].as_array())
@@ -870,7 +947,7 @@ fn accepts_navigation_between_the_preludes_layer_files() {
         "textDocument/definition".to_owned(),
         json!({ "textDocument": { "uri": uri }, "position": { "line": line, "character": 21 } }),
     ));
-    let locations = response.result.unwrap_or(Value::Null);
+    let locations = response.response_result.unwrap_or(Value::Null);
     let schema_line = schema.lines().count() as u64 - 1;
     assert!(
         locations[0]["uri"] == json!(schema_uri)
@@ -885,7 +962,7 @@ fn accepts_navigation_between_the_preludes_layer_files() {
         "textDocument/documentSymbol".to_owned(),
         json!({ "textDocument": { "uri": uri } }),
     ));
-    let symbols = response.result.unwrap_or(Value::Null);
+    let symbols = response.response_result.unwrap_or(Value::Null);
     let symbols = symbols.as_array().cloned().unwrap_or_default();
     assert!(
         symbols
@@ -914,13 +991,13 @@ fn accepts_formatting_a_layer_file_of_the_prelude() {
     let source = crate::source::SourceFile::new("stl/src/core/alloc.sr".to_owned(), messy)
         .expect("a layer file fits a source file");
     let expected = crate::format::format(&source).expect("the layer file formats");
-    let edits = response.result.unwrap_or(Value::Null);
+    let edits = response.response_result.clone().unwrap_or(Value::Null);
     assert!(
         edits.as_array().is_some_and(|edits| edits.len() == 1)
             && edits[0]["newText"] == json!(expected)
             && expected.ends_with("let extraOperation(): i32 { return 1; }\n"),
         "one edit with the file's own text laid out {edits} {:?}",
-        response.error
+        response.response_result.as_ref().err()
     );
 }
 
@@ -966,8 +1043,8 @@ fn accepts_formatting_the_open_text_as_one_edit() {
         "textDocument/formatting".to_owned(),
         json!({ "textDocument": { "uri": uri }, "options": { "tabSize": 4, "insertSpaces": true } }),
     ));
-    assert!(response.error.is_none(), "formatted {response:?}");
-    let edits = response.result.unwrap_or(Value::Null);
+    assert!(response.response_result.is_ok(), "formatted {response:?}");
+    let edits = response.response_result.unwrap_or(Value::Null);
     let expected = json!([{
         "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 1, "character": 0 } },
         "newText": "let main(): i32 { return 2; }\n"
@@ -997,10 +1074,10 @@ fn accepts_test_blocks_as_document_symbols() {
         json!({ "textDocument": { "uri": uri } }),
     ));
     assert!(
-        response.error.is_none(),
+        response.response_result.is_ok(),
         "documentSymbol answers {response:?}"
     );
-    let symbols = response.result.unwrap_or(Value::Null);
+    let symbols = response.response_result.unwrap_or(Value::Null);
     assert!(
         symbols[0]["name"] == "doubles"
             && symbols[0]["detail"] == "test"
@@ -1013,7 +1090,7 @@ fn accepts_test_blocks_as_document_symbols() {
         "textDocument/hover".to_owned(),
         json!({ "textDocument": { "uri": uri }, "position": { "line": 0, "character": 8 } }),
     ));
-    let hover = hover.result.unwrap_or(Value::Null);
+    let hover = hover.response_result.unwrap_or(Value::Null);
     let value = hover["contents"]["value"].as_str().unwrap_or_default();
     assert!(
         value.contains("test \"doubles\""),
@@ -1046,8 +1123,11 @@ fn accepts_navigation_inside_a_string_part() {
             params.extend(extra.clone());
         }
         let response = server.request(Request::new(RequestId::from(11), method.to_owned(), params));
-        assert!(response.error.is_none(), "{method} answers {response:?}");
-        response.result.unwrap_or(Value::Null)
+        assert!(
+            response.response_result.is_ok(),
+            "{method} answers {response:?}"
+        );
+        response.response_result.unwrap_or(Value::Null)
     };
     let hover = ask("textDocument/hover", "count} at", json!({}));
     let value = hover["contents"]["value"].as_str().unwrap_or_default();
@@ -1111,8 +1191,8 @@ fn code_actions(server: &mut Server, uri: &str, range: [u32; 4]) -> Vec<Value> {
             "context": { "diagnostics": [] }
         }),
     ));
-    assert!(response.error.is_none(), "{response:?}");
-    let result = response.result.unwrap_or(Value::Null);
+    assert!(response.response_result.is_ok(), "{response:?}");
+    let result = response.response_result.unwrap_or(Value::Null);
     result.as_array().cloned().unwrap_or_default()
 }
 
@@ -1265,10 +1345,10 @@ fn accepts_signature_help_at_an_open_paren() {
         json!({ "textDocument": { "uri": uri }, "position": position_of(source, offset, Encoding::Utf16) }),
     ));
     assert!(
-        response.error.is_none(),
+        response.response_result.is_ok(),
         "signature help answers {response:?}"
     );
-    let result = response.result.unwrap_or(Value::Null);
+    let result = response.response_result.unwrap_or(Value::Null);
     let signature = &result["signatures"][0];
     assert!(
         signature["label"] == "let add(a: i32, b: i32): i32",
@@ -1312,7 +1392,7 @@ fn hover_in(server: &mut Server, uri: &str, source: &str, needle: &str) -> Strin
         "textDocument/hover".to_owned(),
         json!({ "textDocument": { "uri": uri }, "position": position }),
     ));
-    response.result.unwrap_or(Value::Null)["contents"]["value"]
+    response.response_result.unwrap_or(Value::Null)["contents"]["value"]
         .as_str()
         .unwrap_or_default()
         .to_owned()
@@ -1412,7 +1492,7 @@ fn accepts_workspace_symbols_of_an_open_project() {
         "workspace/symbol".to_owned(),
         json!({ "query": "circ" }),
     ));
-    let symbols = response.result.unwrap_or(Value::Null);
+    let symbols = response.response_result.unwrap_or(Value::Null);
     assert!(
         symbols[0]["name"] == "Circle"
             && symbols[0]["location"]["uri"] == json!(schema_uri)
@@ -1458,7 +1538,7 @@ fn accepts_go_to_implementation_of_a_trait_and_its_method() {
         "textDocument/implementation".to_owned(),
         at(0, 7),
     ));
-    let locations = response.result.unwrap_or(Value::Null);
+    let locations = response.response_result.unwrap_or(Value::Null);
     assert!(
         locations.as_array().map(Vec::len) == Some(2)
             && locations[0]["uri"] == json!(schema_uri)
@@ -1471,7 +1551,7 @@ fn accepts_go_to_implementation_of_a_trait_and_its_method() {
         "textDocument/implementation".to_owned(),
         at(1, 7),
     ));
-    let locations = response.result.unwrap_or(Value::Null);
+    let locations = response.response_result.unwrap_or(Value::Null);
     assert!(
         locations.as_array().map(Vec::len) == Some(2)
             && locations[0]["uri"] == json!(uri)
@@ -1514,7 +1594,7 @@ fn accepts_semantic_tokens_with_their_legend() {
         "textDocument/semanticTokens/full".to_owned(),
         json!({ "textDocument": { "uri": uri } }),
     ));
-    let data = response.result.unwrap_or(Value::Null)["data"].clone();
+    let data = response.response_result.unwrap_or(Value::Null)["data"].clone();
     // (delta line, delta start, length, type, modifiers): `main` a
     // declared function, `i64` a library type, `s` and `p` read-only
     // declared locals (`p` 14 UTF-16 units after `s`), `Point` a type,
@@ -1527,3 +1607,50 @@ fn accepts_semantic_tokens_with_their_legend() {
 }
 
 mod inlay_hints;
+
+// A local bound to `()` hovers as `unit` (06 §15.16).
+#[test]
+fn accepts_hover_on_a_local_bound_to_the_unit_literal() {
+    let source = "let main(): i32 {\n  let nothing = ();\n  return 0;\n}\n";
+    let project = TempProject::with_source("lsp-hover-unit", source);
+    let uri = main_uri(&project);
+    let mut server = Server::new(Encoding::Utf16);
+    open(&mut server, &uri, source);
+    let offset = source.find("nothing").expect("needle");
+    let response = server.request(Request::new(
+        RequestId::from(7),
+        "textDocument/hover".to_owned(),
+        json!({ "textDocument": { "uri": uri },
+                "position": position_of(source, offset, Encoding::Utf16) }),
+    ));
+    let hover = response.response_result.unwrap_or(Value::Null);
+    let value = hover["contents"]["value"].as_str().unwrap_or_default();
+    assert!(
+        value.contains("let nothing: unit"),
+        "the local's type {hover}"
+    );
+}
+
+#[test]
+fn accepts_hover_on_a_string_literal_unions_text_function() {
+    let types = "type Keyword = | \"star\" | \"ship\";\n";
+    let source =
+        "let main(): i32 {\n  let found = Keyword.tryFromText(\"star\");\n  return 0;\n}\n";
+    let project = TempProject::with_files("lsp-hover-text", types, source);
+    let uri = main_uri(&project);
+    let mut server = Server::new(Encoding::Utf16);
+    open(&mut server, &uri, source);
+    let offset = source.find("tryFromText").expect("needle");
+    let response = server.request(Request::new(
+        RequestId::from(7),
+        "textDocument/hover".to_owned(),
+        json!({ "textDocument": { "uri": uri },
+                "position": position_of(source, offset, Encoding::Utf16) }),
+    ));
+    let hover = response.response_result.unwrap_or(Value::Null);
+    let value = hover["contents"]["value"].as_str().unwrap_or_default();
+    assert!(
+        value.contains("let Keyword.tryFromText(text: str): Option<Keyword>"),
+        "the generated function's signature {hover}"
+    );
+}

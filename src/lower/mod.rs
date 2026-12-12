@@ -16,6 +16,7 @@
 //! removes the drops of what was moved and guards with a flag the drops
 //! of what was moved on some paths only.
 
+mod assets;
 mod cell;
 mod chains;
 mod closures;
@@ -267,6 +268,9 @@ struct Lowerer<'a> {
     /// The symbol of each function queued or lowered.
     queued: HashSet<String>,
     global_symbols: BTreeMap<SymbolKey, GlobalRef>,
+    /// Each asset's global and its length, by the asset's name
+    /// (02 §08.02.03).
+    asset_globals: BTreeMap<String, (String, u64)>,
     /// The generic and type arguments of each queued instantiation, by
     /// symbol.
     instances: HashMap<String, (String, Vec<Type>)>,
@@ -333,6 +337,7 @@ impl<'a> Lowerer<'a> {
             nested: HashMap::new(),
             queued: HashSet::new(),
             global_symbols: BTreeMap::new(),
+            asset_globals: BTreeMap::new(),
             instances: HashMap::new(),
             queue: VecDeque::new(),
             global_queue: VecDeque::new(),
@@ -710,10 +715,12 @@ impl<'a> Lowerer<'a> {
                         destination: Some(Place::local(count)),
                         next: Some(1),
                     }),
+                    inlined_at: None,
                 },
                 ir::Block {
                     statements: Vec::new(),
                     terminator: terminator(ir::TerminatorKind::Return(Operand::Move(returned))),
+                    inlined_at: None,
                 },
             ],
             loc: None,
@@ -924,6 +931,7 @@ impl<'a> Lowerer<'a> {
                 Constant::Char(unescape(text).ok_or_else(|| bad("a character"))?)
             }
             Literal::Boolean(value) => Constant::Bool(*value),
+            Literal::Unit => Constant::Unit,
         })
     }
 }
@@ -937,7 +945,7 @@ fn is_prelude(key: &SymbolKey) -> bool {
 /// or call methods of numbers.
 /// Their bodies are lowered, except the ones that only call themselves:
 /// those operations are compiler-known and wait for a later slice.
-const LOWERED_PRELUDE_TYPES: [&str; 39] = [
+const LOWERED_PRELUDE_TYPES: [&str; 40] = [
     "Box",
     "Wrapping",
     "Saturating",
@@ -965,6 +973,7 @@ const LOWERED_PRELUDE_TYPES: [&str; 39] = [
     "AtomicI64",
     "AtomicU64",
     "AtomicUsize",
+    "AtomicPtr",
     "Thread",
     "JoinHandle",
     "RawThread",
@@ -983,7 +992,7 @@ const LOWERED_PRELUDE_TYPES: [&str; 39] = [
 /// Whether a call of `ty.name` is expanded where it is written instead of
 /// calling a function, so the operation has no function to name as a value.
 fn expands_in_place(ty: &SymbolKey, name: &str) -> bool {
-    if crate::typecheck::conversions::CONVERSIONS.contains(&name)
+    if crate::typecheck::conversions::is_number_conversion(name)
         && crate::typecheck::is_number_type_name(&ty.name)
     {
         return true;
@@ -1000,6 +1009,7 @@ fn expands_in_place(ty: &SymbolKey, name: &str) -> bool {
         || (is("String") && matches!(name, "fromUtf8" | "fromUtf8Lossy" | "len"))
         || (is("Row") && name == "toOwned")
         || (is("Array") && matches!(name, "filled" | "len"))
+        || (is("Vec") && name == "from")
         || (is("Slice") && matches!(name, "len" | "splitAt" | "splitAtMut"))
         || !matches!(
             crate::project::index_check(&ty.name, name),
@@ -1021,10 +1031,10 @@ fn round(value: f64, bits: u8) -> f64 {
 }
 
 fn float_kind(bits: u8) -> FloatKind {
-    if bits == 32 {
-        FloatKind::F32
-    } else {
-        FloatKind::F64
+    match bits {
+        16 => FloatKind::F16,
+        32 => FloatKind::F32,
+        _ => FloatKind::F64,
     }
 }
 
@@ -1402,6 +1412,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
                     kind: TerminatorKind::Abort(AbortKind::Unreachable),
                     loc: None,
                 }),
+                inlined_at: None,
             })
             .collect();
         let mut function = ir::Function {
@@ -2311,6 +2322,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             ExpressionKind::Index { value, index } => self.index_value(expression, value, index),
             ExpressionKind::Range { .. } => self.range_value(expression),
             ExpressionKind::Tuple(elements) => self.tuple(expression, elements, loc),
+            ExpressionKind::ArrayLiteral(elements) => self.array_literal(expression, elements, loc),
             ExpressionKind::Record { fields, .. } => self.record(expression, fields, loc),
             ExpressionKind::Lambda {
                 parameters, body, ..
@@ -2771,7 +2783,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
                 self.cx.index.references.get(&self.key(base.id)),
                 Some(ReferenceTarget::Local { .. })
             );
-            if crate::typecheck::conversions::CONVERSIONS.contains(&name.as_str())
+            if crate::typecheck::conversions::is_number_conversion(name)
                 && matches!(&base.kind, ExpressionKind::Name(ty) if crate::typecheck::is_number_type_name(ty))
                 && !local_base
                 && arguments.len() == 1
@@ -2803,6 +2815,15 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
                         .contains_key(&(ty.clone(), name.clone()))
                 {
                     return self.repr_call(call, &ty, name, arguments, loc);
+                }
+                if crate::typecheck::texts::TEXT_FUNCTIONS.contains(&name.as_str())
+                    && !self
+                        .cx
+                        .index
+                        .methods
+                        .contains_key(&(ty.clone(), name.clone()))
+                {
+                    return self.text_call(call, &ty, name, arguments, loc);
                 }
                 if crate::typecheck::is_box(&ty)
                     && matches!(name.as_str(), "new" | "newIn" | "tryNew" | "tryNewIn")
@@ -2841,6 +2862,9 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
                     self.reorder_call(call, &ty, name, arguments, &type_arguments, loc)?
                 {
                     return Ok(value);
+                }
+                if is_prelude(&ty) && crate::project::reads_asset(&ty.name, name) {
+                    return self.asset_bytes(call, arguments, loc);
                 }
                 if is_unlowered_prelude(&ty) {
                     return Err(self.unsupported(
@@ -3266,6 +3290,9 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
     ) -> Lowered<Value> {
         if name == "tryFrom" {
             return self.try_from(call, argument, loc);
+        }
+        if crate::typecheck::conversions::rounding(name).is_some() {
+            return self.rounding(call, name, argument, loc);
         }
         let source = self.type_of(argument)?;
         let target = self.type_of(call)?;

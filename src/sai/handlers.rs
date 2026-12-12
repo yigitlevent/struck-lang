@@ -197,6 +197,22 @@ pub(crate) fn symbol_inspect(
     if !allocations.is_empty() {
         result["allocations"] = json!(allocations);
     }
+    let assets = info
+        .declaration
+        .as_ref()
+        .filter(|_| session.at_least("1.41.0"))
+        .map(|declaration| {
+            crate::semantic::asset_facts(
+                &checked.analysis.types,
+                checked.resolved.manifest.as_ref(),
+                &checked.project.root,
+                declaration,
+            )
+        })
+        .unwrap_or_default();
+    if !assets.is_empty() {
+        result["assets"] = json!(assets);
+    }
     let pipelines = info
         .declaration
         .as_ref()
@@ -239,6 +255,10 @@ pub(crate) fn symbol_inspect(
             result["index_disjointness"] = json!(disjointness);
         }
     }
+    if params.examples {
+        let usage = super::usage::usages(&checked, &[info]).remove(0);
+        result["usage"] = json!(usage);
+    }
     output_options(
         "symbol.inspect",
         original_params,
@@ -271,6 +291,13 @@ pub(crate) fn type_inspect(
             json!({ "type": params.r#type }),
         )));
     };
+    // An alias is a type from 1.42.0 (01 §05.08).
+    if !session.at_least("1.42.0") && info.kind == crate::semantic::TypeDefinitionKind::Alias {
+        return Err(SaiCallError::Operation(SaiError::new(
+            "type.not_found",
+            json!({ "type": params.r#type }),
+        )));
+    }
     let mut info = info.clone();
     if !session.at_least("1.24.0") {
         info.derived_traits.clear();
@@ -419,7 +446,7 @@ pub(crate) fn layout_inspect(
     )
 }
 
-enum TextType {
+pub(crate) enum TextType {
     NotFound,
     Unresolved(String),
 }
@@ -427,7 +454,7 @@ enum TextType {
 /// The type `expression` names, its names looked up first in `module` and
 /// then anywhere (types are global within a package), its omitted
 /// trailing type arguments filled with their defaults.
-fn type_of_text(
+pub(crate) fn type_of_text(
     checked: &crate::driver::CheckedProject,
     module: &str,
     expression: &crate::ast::TypeExpression,

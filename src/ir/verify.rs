@@ -684,6 +684,9 @@ impl<'a> Verifier<'a> {
             }
             Constant::Float(_, kind) => IrType::Float(*kind),
             Constant::Str(_) => IrType::ptr(false, IrType::Str),
+            Constant::Bytes(bytes) => {
+                IrType::Array(Box::new(IrType::Int(IntKind::U8)), bytes.len() as u64)
+            }
             Constant::Function(symbol) => match self.functions.get(symbol.as_str()) {
                 Some(signature) => IrType::Fn(Box::new(signature.clone())),
                 None => {
@@ -923,6 +926,9 @@ impl<'a> Verifier<'a> {
                             || matches!(ty, IrType::Int(kind) if kind.signed())
                     }
                     UnOp::Not => matches!(ty, IrType::Int(_) | IrType::Bool),
+                    UnOp::Floor | UnOp::Ceil | UnOp::Round | UnOp::Trunc => {
+                        matches!(ty, IrType::Float(_))
+                    }
                 };
                 if !fits {
                     self.error(
@@ -966,6 +972,9 @@ impl<'a> Verifier<'a> {
                     (CastKind::IntToFloat, IrType::Int(_), IrType::Float(_)) => true,
                     (CastKind::FloatToInt, IrType::Float(_), IrType::Int(_)) => true,
                     (CastKind::FloatToFloat, IrType::Float(_), IrType::Float(_)) => true,
+                    (CastKind::Bits, IrType::Float(float), IrType::Int(int)) => {
+                        int.bits() == float.bits()
+                    }
                     (
                         CastKind::ArrayToSlice,
                         IrType::Ptr {

@@ -541,8 +541,8 @@ impl<'c, 'a> Analyzer<'c, 'a> {
                 }),
             );
             // A borrow re-issued for the local that holds a call's result
-            // (`let q = pass(&mut b)`) conflicts again at the same range,
-            // and `read(&p)` reads `p` before borrowing it: one conflict
+            // (`let q = pass(mut b)`) conflicts again at the same range,
+            // and `read(p)` reads `p` before borrowing it: one conflict
             // with one loan is reported once, at the outer range.
             self.push_conflict(diagnostic);
             self.facts.push(fact(

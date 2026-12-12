@@ -277,11 +277,7 @@ fn accepts_conformance_fixtures_that_pin_a_run() {
         let has_inputs = given.is_some();
         let given = given.unwrap_or_default();
         let project = TempProject::new("conformance-run");
-        for file in ["src/main.sr", "types/main.srd"] {
-            if let Ok(text) = std::fs::read_to_string(root.join(dir).join(file)) {
-                project.write(file, &text);
-            }
-        }
+        project.copy_fixture(&root.join(dir));
         let limits = Limits {
             budget: expected.budget,
             ..Limits::default()
@@ -290,11 +286,7 @@ fn accepts_conformance_fixtures_that_pin_a_run() {
         // A second run of a fresh copy must match the
         // first byte for byte: its outcome, report and destruction log.
         let again = TempProject::new("conformance-run");
-        for file in ["src/main.sr", "types/main.srd"] {
-            if let Ok(text) = std::fs::read_to_string(root.join(dir).join(file)) {
-                again.write(file, &text);
-            }
-        }
+        again.copy_fixture(&root.join(dir));
         assert_eq!(
             format!("{run:?}"),
             format!("{:?}", run_project_given(&again, limits, &given)),

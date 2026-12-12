@@ -687,8 +687,16 @@ impl<'a> Parser<'a> {
             TypeDefinition::Union(self.parse_variants()?)
         } else if !is_schema && self.take_keyword(Keyword::Nominal) {
             TypeDefinition::Nominal(self.parse_type_expression()?)
+        } else if !is_schema {
+            if !self.at_type_start() {
+                self.unexpected(
+                    "expected a record body, a union variant list, `nominal` and a type, or the type an alias names",
+                );
+                return None;
+            }
+            TypeDefinition::Alias(self.parse_type_expression()?)
         } else {
-            self.unexpected("expected a record body, union variant list or `nominal` and a type");
+            self.unexpected("expected a schema's record body");
             return None;
         };
         self.end_declaration("expected `;` after type declaration");
@@ -868,7 +876,7 @@ impl<'a> Parser<'a> {
             self.unexpected("`let rec` must declare a function");
             return None;
         }
-        self.parse_binding_after_name(start, mutable, mode, name)
+        self.parse_binding_after_name(start, mutable, mode, name, false)
             .map(DeclarationKind::Binding)
     }
 
@@ -878,6 +886,7 @@ impl<'a> Parser<'a> {
         mutable: bool,
         mode: BindingMode,
         name: String,
+        local: bool,
     ) -> Option<Binding> {
         let annotation = if self.take_symbol(Symbol::Colon).is_some() {
             self.parse_type_expression()
@@ -885,7 +894,11 @@ impl<'a> Parser<'a> {
             None
         };
         self.expect_symbol(Symbol::Assign, "expected `=` in binding declaration");
-        let value = self.parse_expression()?;
+        let value = if local {
+            self.parse_binding_value()?
+        } else {
+            self.parse_expression()?
+        };
         self.expect_symbol(Symbol::Semicolon, "expected `;` after binding declaration");
         Some(Binding {
             id: self.node_id(),
@@ -898,6 +911,29 @@ impl<'a> Parser<'a> {
                 start,
                 end: self.previous().span.end,
             },
+        })
+    }
+
+    /// A local `let`'s value: `move place` states that the `let` moves the
+    /// place (02 §06.01.04 "A `let` from a place", rule 5), as the `move`
+    /// mark on an argument does; `move` before a lambda is a `move` lambda.
+    fn parse_binding_value(&mut self) -> Option<Expression> {
+        if !self.at_keyword(Keyword::Move) || self.move_starts_lambda() {
+            return self.parse_expression();
+        }
+        let start = self.bump().span.start;
+        let operand = self.parse_expression()?;
+        let span = Span {
+            start,
+            end: operand.span.end,
+        };
+        Some(Expression {
+            id: self.node_id(),
+            kind: ExpressionKind::Unary {
+                operator: UnaryOperator::Move,
+                operand: Box::new(operand),
+            },
+            span,
         })
     }
 
@@ -1608,6 +1644,16 @@ impl<'a> Parser<'a> {
         Some(parameters)
     }
 
+    /// Whether a type expression can start at the current token.
+    fn at_type_start(&self) -> bool {
+        matches!(self.current().kind, TokenKind::Identifier)
+            || self.at_keyword(Keyword::Dyn)
+            || self.at_keyword(Keyword::Self_)
+            || self.at_symbol(Symbol::LeftParen)
+            || self.at_symbol(Symbol::Ampersand)
+            || self.at_symbol(Symbol::AndAnd)
+    }
+
     pub(crate) fn parse_type_expression(&mut self) -> Option<TypeExpression> {
         let unsized_head = std::mem::take(&mut self.unsized_head);
         let parameter_head = std::mem::take(&mut self.parameter_head);
@@ -1909,7 +1955,7 @@ impl<'a> Parser<'a> {
         let token = self.current().clone();
         let text = self.source.slice(token.span).unwrap_or_default().to_owned();
         let value = match &token.kind {
-            TokenKind::IntegerLiteral { suffix: None } => text.parse::<u64>().ok(),
+            TokenKind::IntegerLiteral { suffix: None, .. } => text.parse::<u64>().ok(),
             _ => None,
         };
         let Some(value) = value else {
@@ -2171,7 +2217,11 @@ impl<'a> Parser<'a> {
 /// else it was a name before it became a keyword, so it is reported (P0025)
 /// and read as that name: the file still parses and resolves, and the
 /// resolver adds a repair that renames it with every use.
-fn reserved_names(source: &SourceFile, tokens: &mut [Token], diagnostics: &mut Vec<Diagnostic>) {
+pub(super) fn reserved_names(
+    source: &SourceFile,
+    tokens: &mut [Token],
+    diagnostics: &mut Vec<Diagnostic>,
+) {
     for index in 0..tokens.len() {
         if tokens[index].kind != TokenKind::Keyword(Keyword::Test)
             || matches!(

@@ -48,7 +48,7 @@ impl<'a> Interpreter<'a> {
                 let (expected, new) = (next()?, next()?);
                 with_place(&field, |old| {
                     let found = old.clone();
-                    if same_int(&found, &expected) {
+                    if same_word(&found, &expected) {
                         *old = new;
                     }
                     found
@@ -82,7 +82,7 @@ impl<'a> Interpreter<'a> {
             // never changes.
             CellOp::Wait => {
                 let expected = next()?;
-                if with_place(&field, |value| same_int(value, &expected))? {
+                if with_place(&field, |value| same_word(value, &expected))? {
                     return fault(
                         "waits for a lock another thread holds: the interpreter runs each thread to its end when it is spawned",
                     );
@@ -96,7 +96,12 @@ impl<'a> Interpreter<'a> {
     }
 }
 
-/// Whether two values are the same integer, for `compareSwap` and `wait`.
-fn same_int(a: &Value<'_>, b: &Value<'_>) -> bool {
-    matches!((a, b), (Value::Int(x, _), Value::Int(y, _)) if x == y)
+/// Whether two values are the same integer, or pointers to the same place
+/// (02 §06.06), for `compareSwap` and `wait`.
+fn same_word<'a>(a: &Value<'a>, b: &Value<'a>) -> bool {
+    match (a, b) {
+        (Value::Int(x, _), Value::Int(y, _)) => x == y,
+        (Value::Pointer(x), Value::Pointer(y)) => Rc::ptr_eq(&x.slot, &y.slot) && x.path == y.path,
+        _ => false,
+    }
 }

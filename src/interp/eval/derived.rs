@@ -200,7 +200,8 @@ impl<'a> Interpreter<'a> {
                 let (x, y) = (x.borrow().clone(), y.borrow().clone());
                 self.derived_order(x, y, equality, range)
             }
-            (a, b) => compare(&a, &b),
+            (a, b) if equality => compare(&a, &b),
+            (a, b) => total_compare(&a, &b),
         }
     }
 

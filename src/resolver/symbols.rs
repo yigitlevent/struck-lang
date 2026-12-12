@@ -152,7 +152,9 @@ impl<'a> ModuleResolver<'a> {
                                 }
                             }
                         }
-                    } else if let TypeDefinition::Nominal(base) = &type_decl.definition {
+                    } else if let TypeDefinition::Nominal(base) | TypeDefinition::Alias(base) =
+                        &type_decl.definition
+                    {
                         self.resolve_type(base);
                     }
                     self.type_parameters.pop();
@@ -811,7 +813,7 @@ impl<'a> ModuleResolver<'a> {
                     }
                 }
             },
-            ExpressionKind::Tuple(elements) => {
+            ExpressionKind::Tuple(elements) | ExpressionKind::ArrayLiteral(elements) => {
                 for element in elements {
                     self.resolve_expression(element);
                 }
@@ -1641,7 +1643,7 @@ fn escaping_lambdas(value: &Expression, escaping: &mut BTreeSet<NodeId>) {
         ExpressionKind::Lambda { .. } => {
             escaping.insert(value.id);
         }
-        ExpressionKind::Tuple(elements) => {
+        ExpressionKind::Tuple(elements) | ExpressionKind::ArrayLiteral(elements) => {
             for element in elements {
                 escaping_lambdas(element, escaping);
             }

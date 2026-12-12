@@ -97,3 +97,39 @@ fn accepts_atomic_bool_operations() {
         "1111",
     );
 }
+
+// 02 §06.04.03: two threads swap an atomic pointer between two places;
+// the pointer left points at one of them.
+#[test]
+fn accepts_an_atomic_pointer_swapped_from_two_threads() {
+    returns(
+        "let main(): i32 {\
+           let mut a = 1;\
+           let mut b = 2;\
+           let pa = PointerMut.of(mut a);\
+           let pb = PointerMut.of(mut b);\
+           let shared = AtomicPtr.new(pa);\
+           let swaps = AtomicI32.new(0);\
+           Thread.scope((s) => {\
+             s.spawn(() => { let mut i = 0; while (i < 200) { let old = shared.swap(pb); let n = swaps.fetchAdd(1); i = i + 1; } });\
+             s.spawn(() => { let mut i = 0; while (i < 200) { let old = shared.swap(pa); let n = swaps.fetchAdd(1); i = i + 1; } });\
+           });\
+           let left = shared.load();\
+           let mut seen = 0;\
+           unsafe { seen = PointerMut.read(left); }\
+           if ((left == pa || left == pb) && (seen == 1 || seen == 2)) { return swaps.load() + 1; }\
+           return 0;\
+         }",
+        "401",
+    );
+}
+
+// 02 §06.04.03: store, swap, and a `compareExchange` that succeeds and one
+// that fails, compared by address.
+#[test]
+fn accepts_atomic_pointer_operations_natively() {
+    returns(
+        include_str!("../../../tests/fixtures/conformance/atomics/valid/atomic-ptr/src/main.sr"),
+        "1111",
+    );
+}

@@ -125,7 +125,12 @@ impl<'a> TypeChecker<'a> {
                 let DeclarationKind::Impl(implementation) = &declaration.kind else {
                     continue;
                 };
-                if !self.check_impl_parameters(module_index, implementation) {
+                // An impl on an alias is R0030.
+                let on_alias = matches!(
+                    self.references.get(&module.key(implementation.target.id)),
+                    Some(ReferenceTarget::Global(key)) if self.declarations.aliases.contains_key(key)
+                );
+                if on_alias || !self.check_impl_parameters(module_index, implementation) {
                     self.declarations
                         .invalid_impls
                         .insert((module_index, implementation.span.start));
@@ -180,9 +185,9 @@ impl<'a> TypeChecker<'a> {
                     self.type_generics(key)
                         .is_some_and(|(_, parameters)| !parameters.is_empty())
                 });
-                // `Self` is the target as written: `&str` for `impl T for
-                // &str`, as `&Slice<i32>` is for `impl T for &Slice<i32>`
-                // (01 §05.04.01).
+                // `Self` is the target as written: `View<str>` for
+                // `impl View<str>`, as `View<Slice<i32>>` is for
+                // `impl View<Slice<i32>>` (01 §05.04.01).
                 let self_type = if generic_impl
                     || generic_target
                     || !implementation.target.arguments.is_empty()

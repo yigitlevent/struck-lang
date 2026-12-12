@@ -514,3 +514,51 @@ fn accepts_array_filled_with_option_none() {
     );
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
+
+// 02 §06.01.04 "A `let` from a place": a `let` with no type from a
+// parameter of a `Copy` type copies the value, whatever the mode.
+#[test]
+fn accepts_a_let_that_copies_a_mut_parameter() {
+    let failing = [
+        (
+            "swap",
+            "",
+            "let swap(mut a: i32, mut b: i32): unit { let kept = a; a = b; b = kept; }",
+        ),
+        (
+            "returned copy",
+            "",
+            "let f(mut a: i32, b: i32): i32 { let t = a; a = b; return t; }",
+        ),
+        (
+            "read parameter",
+            "",
+            "let f(a: i32): i32 { let t = a; return t + a; }",
+        ),
+        (
+            "field of a mut parameter",
+            "type P = { x: i32; }",
+            "let f(mut p: P): i32 { let x = p.x; p.x = 1; return x; }",
+        ),
+        (
+            "mut this",
+            "type C = { n: i32; }\nimpl C = { let bump(mut this): i32; }",
+            "impl C = { let bump(mut this): i32 { let old = this.n; this.n = old + 1; return old; } }",
+        ),
+        (
+            "Copy record",
+            "type V = { x: i32; }\nimpl V = { when Copy; }",
+            "let f(mut v: V): V { let old = v; v.x = 2; return old; }",
+        ),
+        (
+            "mut for variable",
+            "",
+            "let f(mut xs: Vec<i32>): i32 { let mut s = 0; for (let mut x in xs) { let k = x; x = 0; s = s + k; } return s; }",
+        ),
+    ]
+    .into_iter()
+    .map(|(name, types, source)| (name, check_source(types, source).iter().map(|d| d.code.clone()).collect::<Vec<_>>()))
+    .filter(|(_, codes)| !codes.is_empty())
+    .collect::<Vec<_>>();
+    assert!(failing.is_empty(), "{failing:?}");
+}

@@ -59,7 +59,7 @@ fn rejects_schema_types_as_standalone_value() {
     );
 }
 
-// A string literal is a `&str` borrowing static text, and
+// A string literal is a `str` viewing static text, and
 // `str` is unsized (02 §07.03, §08.02).
 #[test]
 fn accepts_string_literals_as_borrowed_text() {
@@ -92,9 +92,9 @@ fn accepts_string_literals_as_borrowed_text() {
     );
 }
 
-// A `&Vec` or `&Array` passes as a `&Slice<T>` (and for
-// `&mut`), a `&String` as a `&str`; never the other way, and there is no
-// `&mut str` (02 §07.03).
+// A `Vec` or `Array` passes as a `Slice<T>` (and with `mut`), a
+// `String` as a `str`; never the other way, and there is no `mut` `str`
+// (02 §07.03).
 #[test]
 fn accepts_vectors_and_arrays_as_slices_and_strings_as_str() {
     let diagnostics = check_source(
@@ -247,7 +247,7 @@ fn rejects_a_misplaced_or_missing_array_length() {
 }
 
 // A borrowed view coerces only at the top of a type: a callback that wants
-// a `&Vec` is not one that takes a `&Slice` (02 §07.03).
+// a `Vec` is not one that takes a `Slice` (02 §07.03).
 #[test]
 fn rejects_a_vec_callback_where_a_slice_callback_is_expected() {
     let diagnostics = check_source(

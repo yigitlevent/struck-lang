@@ -3,8 +3,8 @@
 
 use super::super::cfg::{LoanId, Op};
 use super::{
-    box_arguments, branch_values, call_parts, holds_arena, is_static_text, partial_arguments,
-    type_holds_reference, without_turbofish, CfgBuilder, BOTH, OWNERSHIP,
+    box_arguments, branch_values, call_parts, holds_arena, partial_arguments, type_holds_reference,
+    without_turbofish, CfgBuilder, BOTH, OWNERSHIP,
 };
 use crate::ast::{RecordInitializer, UnaryOperator};
 use crate::ownership::*;
@@ -87,7 +87,7 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
     /// built from one, a call or place holding one. `Option.None` and a
     /// string literal lend nothing.
     pub(super) fn lends(&self, value: &Expression) -> bool {
-        if is_static_text(value) {
+        if self.is_static_text(value) {
             return false;
         }
         if borrow_operand(value).is_some() || self.is_reference(value) {
@@ -147,7 +147,7 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
     pub(super) fn reassign_reference(&mut self, target: &'a Expression, value: &'a Expression) {
         let local = match &target.kind {
             ExpressionKind::Name(_) => self.local(target),
-            // `*b = &q` re-points a `Box<&P>` local.
+            // Assigning through a `Box<View<P>>` local re-points it.
             ExpressionKind::Unary {
                 operator: UnaryOperator::Dereference,
                 operand,
@@ -304,7 +304,7 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
     }
 
     /// Whether `expression`'s value keeps loans: it
-    /// holds a borrow, as `&P`, `Option<&P>` or a closure do, or it is a
+    /// holds a borrow, as `View<P>`, `Option<View<P>>` or a closure do, or it is a
     /// box that may keep borrows.
     pub(super) fn keeps_loans(&self, expression: &Expression) -> bool {
         self.ty(expression)
@@ -312,14 +312,14 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
             || self.is_borrowing_box(expression)
     }
 
-    /// Whether `expression`'s value is or holds a reference, as `&P`,
-    /// `Option<&P>` or `(&P, i32)` do.
+    /// Whether `expression`'s value is or holds a view, as `View<P>`,
+    /// `Option<View<P>>` or `(View<P>, i32)` do.
     pub(super) fn holds_reference(&self, expression: &Expression) -> bool {
         self.ty(expression).is_some_and(type_holds_reference)
     }
 
     /// The container local `expression` names: one holding a reference
-    /// without being one, as an `Option<&P>` or a `Vec<&P>` local does.
+    /// without being one, as an `Option<View<P>>` or a `Vec<View<P>>` local does.
     pub(super) fn container_local(&self, expression: &Expression) -> Option<NodeKey> {
         (self.holds_reference(expression) && !self.is_reference(expression))
             .then(|| self.local(expression))
@@ -328,7 +328,7 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
     }
 
     /// A standard container's operation storing a value that keeps loans
-    /// (`Vec.push(&mut v, &p)`): the container local holds them while it
+    /// (`Vec.push(mut v, p)` into a `Vec<View<P>>`): the container local holds them while it
     /// lives. A container reached through a reference
     /// can't take a borrow: it outlives this function's loans (O0005).
     pub(super) fn store_into_container(
@@ -362,7 +362,7 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
             }
             _ => return,
         };
-        // Only a container of references (`Vec<&P>`) can keep one.
+        // Only a container of views (`Vec<View<P>>`) can keep one.
         let mut container = self.ty(target);
         while let Some(Type::Reference { target, .. }) = container {
             container = Some(&**target);
@@ -533,6 +533,10 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
         let Some((callee, arguments)) = call_parts(call) else {
             return;
         };
+        // `Keyword.toText(k)` borrows nothing (06 §15.05.01 "Text").
+        if self.is_static_text(call) {
+            return;
+        }
         let (receiver, mode, sources) = self.call_sources(callee);
         let Some(sources) = sources else {
             // An unknown callee (a function value): its single borrowed
@@ -638,7 +642,7 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
     }
 
     /// 02 §06.01 rule 3: a call of a generic function whose result mentions a
-    /// type parameter instantiated with a borrow (`T = &mut P`) returns a
+    /// type parameter instantiated with a borrow (`T = ViewMut<P>`) returns a
     /// borrow of every parameter whose type mentions that type parameter.
     /// `None` for a callee that isn't a generic function.
     pub(super) fn generic_result_sources(&self, callee: &Expression) -> Option<Vec<usize>> {
@@ -699,7 +703,7 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
                 self.bind_loan(owner, place, mutable, self.range(argument), through);
             } else if super::calls::is_temporary(operand)
                 && !self.is_global_value(operand)
-                && !is_static_text_through(operand)
+                && !self.is_static_text_through(operand)
             {
                 // A scalar is viewed only by a view of its own type.
                 let scalar = self.ty(operand).filter(|ty| is_scalar(ty)).cloned();
@@ -760,13 +764,30 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
             );
         }
     }
-}
 
-/// Static text, under any marks the checker added around it.
-fn is_static_text_through(expression: &Expression) -> bool {
-    match &expression.kind {
-        ExpressionKind::Unary { operand, .. } => is_static_text_through(operand),
-        _ => super::is_static_text(expression),
+    /// Whether `expression` is static text: a string literal, or a
+    /// string literal union's `toText` (06 §15.05.01 "Text"), a `str`
+    /// that borrows nothing a function owns (02 §07.03).
+    pub(super) fn is_static_text(&self, expression: &Expression) -> bool {
+        let call = match &expression.kind {
+            ExpressionKind::Literal(crate::ast::Literal::String(_)) => return true,
+            ExpressionKind::Call { .. } => expression,
+            ExpressionKind::Binary {
+                operator: crate::ast::BinaryOperator::Pipeline,
+                right,
+                ..
+            } if matches!(right.kind, ExpressionKind::Call { .. }) => right,
+            _ => return false,
+        };
+        self.context.types.text_calls.contains(&self.key(call.id))
+    }
+
+    /// Static text, under any marks the checker added around it.
+    fn is_static_text_through(&self, expression: &Expression) -> bool {
+        match &expression.kind {
+            ExpressionKind::Unary { operand, .. } => self.is_static_text_through(operand),
+            _ => self.is_static_text(expression),
+        }
     }
 }
 
