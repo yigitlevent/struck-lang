@@ -506,6 +506,11 @@ impl<'a> TypeChecker<'a> {
                         message: "the trait declares it here".to_owned(),
                         range: declaring.source.range(expected.span),
                     });
+                    diagnostic.repairs.extend(self.missing_method_repair(
+                        &group,
+                        &trait_ref.written(),
+                        expected,
+                    ));
                     self.output.diagnostics.push(diagnostic);
                 }
             }
@@ -983,4 +988,188 @@ fn restated_types(
         );
     }
     found
+}
+
+impl TypeChecker<'_> {
+    /// The repair of T0040 for a method the impl lacks: a stub in the
+    /// `.sr` beside the `.srd` that holds the impl, with the trait's
+    /// parameter names and a body that panics. It goes in the `when`
+    /// section, which it adds with the `impl` block when the `.sr` has
+    /// neither (01 §05.04.06). No `.sr` file, no repair.
+    fn missing_method_repair(
+        &self,
+        group: &ImplGroup,
+        trait_written: &str,
+        expected: &Function,
+    ) -> Option<crate::diagnostic::Repair> {
+        use crate::project::ModuleKind;
+        let modules = &self.project.modules;
+        let (schema_index, schema_block) = group
+            .blocks
+            .iter()
+            .find(|(index, _)| modules[*index].kind == ModuleKind::Schema)?;
+        let schema = &modules[*schema_index];
+        let (code_index, code) = modules.iter().enumerate().find(|(_, module)| {
+            module.kind == ModuleKind::Code && module.module_path == schema.module_path
+        })?;
+        let text = code.source.text();
+        let type_name = group
+            .target_name
+            .split('<')
+            .next()
+            .unwrap_or_default()
+            .trim();
+        let parameters: Vec<&str> = expected
+            .parameters
+            .iter()
+            .map(|parameter| parameter.name.as_str())
+            .collect();
+        let stub = format!(
+            "let {name}({}) {{\n  panic(\"not implemented: {type_name}.{name}\");\n}}",
+            parameters.join(", "),
+            name = expected.name,
+        );
+        let section = format!("when {trait_written} {{\n{}\n}}", indented(&stub, "  "));
+        let written_target = |span: Span| -> String {
+            code.source
+                .slice(span)
+                .unwrap_or_default()
+                .split_whitespace()
+                .collect()
+        };
+        let (at, replacement) = if let Some((_, block)) = group
+            .blocks
+            .iter()
+            .find(|(index, block)| *index == code_index && block.section)
+        {
+            if text[..block.span.end as usize].ends_with(';') {
+                // `when Trait;` becomes a section with a body.
+                let indent = line_indent(text, block.span.start as usize);
+                let end = block.span.end as usize;
+                (
+                    end - 1..end,
+                    format!(
+                        " {{\n{}\n{indent}}}",
+                        indented(&stub, &format!("{indent}  "))
+                    ),
+                )
+            } else {
+                insert_before_close(text, block.span, &stub)?
+            }
+        } else if let Some(block) =
+            code.ast
+                .declarations
+                .iter()
+                .find_map(|declaration| match &declaration.kind {
+                    crate::ast::DeclarationKind::Impl(block)
+                        if !block.section
+                            && block.trait_ref.is_none()
+                            && written_target(block.target.span)
+                                == group.target_name.split_whitespace().collect::<String>() =>
+                    {
+                        Some(block)
+                    }
+                    _ => None,
+                })
+        {
+            insert_before_close(text, block.span, &section)?
+        } else {
+            let slice = |span: Span| schema.source.slice(span).unwrap_or_default();
+            let parameters = match (
+                schema_block.type_parameters.first(),
+                schema_block.type_parameters.last(),
+            ) {
+                (Some(first), Some(last)) => format!(
+                    "<{}>",
+                    slice(Span {
+                        start: first.span.start,
+                        end: last.span.end,
+                    })
+                ),
+                _ => String::new(),
+            };
+            let before = match text {
+                "" => "",
+                _ if text.ends_with('\n') => "\n",
+                _ => "\n\n",
+            };
+            (
+                text.len()..text.len(),
+                format!(
+                    "{before}impl{parameters} {} = {{\n{}\n}}\n",
+                    slice(schema_block.target.span),
+                    indented(&section, "  ")
+                ),
+            )
+        };
+        Some(crate::diagnostic::Repair {
+            label: format!("add a stub for `{}`", expected.name),
+            certainty: crate::diagnostic::RepairCertainty::Proven,
+            edits: vec![crate::diagnostic::TextEdit {
+                range: code.source.range(Span {
+                    start: at.start as u32,
+                    end: at.end as u32,
+                }),
+                replacement,
+            }],
+        })
+    }
+}
+
+/// `member` placed as the last member of the braced block at `span`, one
+/// level deeper than the line the block starts on: the byte range the
+/// edit replaces and its text.
+fn insert_before_close(
+    text: &str,
+    span: Span,
+    member: &str,
+) -> Option<(std::ops::Range<usize>, String)> {
+    let start = span.start as usize;
+    let close = start + text[start..span.end as usize].rfind('}')?;
+    let indent = line_indent(text, start);
+    let inner = format!("{indent}  ");
+    let line_start = text[..close].rfind('\n').map_or(0, |at| at + 1);
+    if text[line_start..close].trim().is_empty() {
+        // The `}` is on its own line: the member goes on the lines above
+        // it, after a blank line when another member comes before it.
+        let after_open = text[..line_start].trim_end().ends_with('{');
+        let gap = if after_open { "" } else { "\n" };
+        Some((
+            line_start..line_start,
+            format!("{gap}{}\n", indented(member, &inner)),
+        ))
+    } else {
+        let open = start + text[start..close].rfind('{')?;
+        let inside = text[open + 1..close].trim();
+        let kept = if inside.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n\n", indented(inside, &inner))
+        };
+        Some((
+            open + 1..close,
+            format!("\n{kept}{}\n{indent}", indented(member, &inner)),
+        ))
+    }
+}
+
+/// The white space that starts the line holding byte `at`.
+fn line_indent(text: &str, at: usize) -> &str {
+    let line_start = text[..at].rfind('\n').map_or(0, |found| found + 1);
+    let line = &text[line_start..];
+    &line[..line.len() - line.trim_start().len()]
+}
+
+/// Each non-empty line of `text` with `indent` in front.
+fn indented(text: &str, indent: &str) -> String {
+    text.lines()
+        .map(|line| {
+            if line.is_empty() {
+                String::new()
+            } else {
+                format!("{indent}{line}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
