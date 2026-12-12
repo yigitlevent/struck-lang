@@ -559,13 +559,17 @@ impl<'a> TypeChecker<'a> {
     ) -> Type {
         let module = &self.project.modules[module_index];
         self.infer_expression(module_index, condition, Some(Type::Bool));
+        let outer = std::mem::replace(
+            &mut self.state.unguided_branch,
+            expected.is_none().then(|| module.key(then_value.id)),
+        );
         let then_type = self.infer_expression(module_index, then_value, expected.clone());
-        // Without an outer type the first branch guides the second,
-        // as its union when it is a variant: `x ? A.None : A.Some {…}`.
         let else_expected = expected
             .clone()
-            .or_else(|| Some(self.variant_union(&then_type)));
+            .or_else(|| self.earlier_branch_type(std::slice::from_ref(&then_type)));
+        self.state.unguided_branch = else_expected.is_none().then(|| module.key(else_value.id));
         let else_type = self.infer_expression(module_index, else_value, else_expected);
+        self.state.unguided_branch = outer;
         self.join_branches(
             vec![then_type, else_type],
             module.source.range(expression.span),

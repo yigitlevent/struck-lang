@@ -114,3 +114,32 @@ fn rejects_ordering_a_union_with_a_part_without_ord() {
     let codes = check_codes(SHAPES, "let f(s: Shape, t: Shape): bool { return s < t; }");
     assert!(codes == ["T0051"], "{codes:?}");
 }
+
+// 01 §05.03 "Cheap variants": a dot variant no branch can guide is one
+// diagnostic; the later `match` over the value it left reports nothing.
+#[test]
+fn rejects_a_dot_variant_with_no_union_once() {
+    let codes = check_codes(
+        "",
+        "let main(): i32 {\
+            let target: Option<i32> = .Some(8);\
+            let goal = match (target) { .Some(n) => { .None } .None => { .None } };\
+            return match (goal) { .Some(n) => { n } .None => { 0 } };\
+         }",
+    );
+    assert!(codes == ["T0092", "T0092"], "{codes:?}");
+}
+
+// 01 §05.03 "Cheap variants": an arm that never ends gives a later arm no
+// type, so the one after takes the first arm's.
+#[test]
+fn accepts_a_dot_variant_after_an_arm_that_never_ends() {
+    let codes = check_codes(
+        "type Way = | Keep | Stop | Drop;",
+        "let pick(way: Way, v: Option<i32>): Option<i32> {\
+            let goal = match (way) { .Keep => { v } .Stop => { panic(\"stop\") } .Drop => { .None } };\
+            return goal;\
+         }",
+    );
+    assert!(codes.is_empty(), "{codes:?}");
+}

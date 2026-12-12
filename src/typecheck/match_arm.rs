@@ -143,9 +143,17 @@ impl<'a> TypeChecker<'a> {
                 (Some(shared), Some(tail)) if super::infer::is_number_literal(tail) => {
                     Some(shared.clone())
                 }
-                _ => expected.clone(),
+                _ => expected
+                    .clone()
+                    .or_else(|| self.earlier_branch_type(&arm_types)),
             };
+            let tail = arm.block.tail.as_ref().filter(|_| hint.is_none());
+            let outer = std::mem::replace(
+                &mut self.state.unguided_branch,
+                tail.map(|tail| module.key(tail.id)),
+            );
             arm_types.push(self.check_block_expecting(module_index, &arm.block, hint));
+            self.state.unguided_branch = outer;
         }
 
         let missing = self.missing(&rows, std::slice::from_ref(&scrutinee_type), true);
