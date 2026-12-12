@@ -104,6 +104,7 @@ impl<'a> TypeChecker<'a> {
                 self.output
                     .parameter_modes
                     .insert(module.key(this.id), this.mode);
+                self.state.mode_views.insert(module.key(this.id));
                 self.state
                     .local_types
                     .insert(module.key(this.id), receiver.clone());
@@ -121,6 +122,7 @@ impl<'a> TypeChecker<'a> {
         {
             let key = module.key(parameter.id);
             self.output.parameter_modes.insert(key, parameter.mode);
+            self.state.mode_views.insert(key);
             self.state.local_types.insert(key, ty);
             // `move mut v` is an owned binding the body may change.
             self.state.local_mutability.insert(key, parameter.mutable);
@@ -311,6 +313,9 @@ impl<'a> TypeChecker<'a> {
         }
         let mut inferred = self.infer_expression(module_index, &binding.value, value_expected);
         self.state.borrowed_operand = previous;
+        if binding.mode == BindingMode::Value && binding.annotation.is_none() {
+            inferred = self.copy_through_mode_view(module_index, &binding.value, inferred);
+        }
         if binding.mode != BindingMode::Value {
             if !self.is_local_place(module, &binding.value) {
                 self.error(
@@ -640,6 +645,7 @@ impl<'a> TypeChecker<'a> {
         let element = element.unwrap_or(Type::Error);
         self.state.local_types.insert(key, element);
         self.state.local_mutability.insert(key, mutable);
+        self.state.mode_views.insert(key);
         self.check_block(module_index, body);
     }
 

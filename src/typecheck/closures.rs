@@ -292,6 +292,12 @@ impl CopyTypes {
 /// in `copy_types`, the types with a valid `impl Copy`, or a type a
 /// `where … : Copy` predicate names.
 pub(crate) fn is_copy_type(ty: &Type, copy_types: &CopyTypes) -> bool {
+    copy_within(ty, copy_types, &mut Vec::new())
+}
+
+/// `is_copy_type`, inside the nominal types `nominals`: one that is its
+/// own base, directly or not, is T0030 and not `Copy` (01 §05.07).
+fn copy_within(ty: &Type, copy_types: &CopyTypes, nominals: &mut Vec<SymbolKey>) -> bool {
     if copy_types.predicates.contains(ty) {
         return true;
     }
@@ -310,19 +316,29 @@ pub(crate) fn is_copy_type(ty: &Type, copy_types: &CopyTypes) -> bool {
         Type::Tuple(elements) => {
             return elements
                 .iter()
-                .all(|element| is_copy_type(element, copy_types))
+                .all(|element| copy_within(element, copy_types, nominals))
         }
         Type::Named(key, arguments) => {
             if copy_types.keys.contains(key) {
                 return true;
             }
             if let Some((parameters, base)) = copy_types.nominal.get(key) {
+                if nominals.contains(key) {
+                    return false;
+                }
                 let map = parameters
                     .iter()
                     .copied()
                     .zip(arguments.iter().cloned())
                     .collect();
-                return is_copy_type(&super::generics::substitute(base, &map), copy_types);
+                nominals.push(key.clone());
+                let copied = copy_within(
+                    &super::generics::substitute(base, &map),
+                    copy_types,
+                    nominals,
+                );
+                nominals.pop();
+                return copied;
             }
             let Some(rule) = copy_types.generic.get(key) else {
                 return false;
@@ -336,7 +352,7 @@ pub(crate) fn is_copy_type(ty: &Type, copy_types: &CopyTypes) -> bool {
             ) && rule.copied.iter().all(|parameter| {
                 bindings
                     .get(parameter)
-                    .is_none_or(|ty| is_copy_type(ty, copy_types))
+                    .is_none_or(|ty| copy_within(ty, copy_types, nominals))
             });
         }
         _ => {}

@@ -133,3 +133,14 @@ fn accepts_a_typed_lambda_parameter_taking_the_mode_of_its_function_type() {
         "`map` gives the value, so `p` takes it {codes:?}"
     );
 }
+
+// 01 §05.07: nominal types that are each other's base are T0030, and a
+// `let` of one still checks: whether it is `Copy` ends at the cycle.
+#[test]
+fn rejects_nominal_types_that_are_each_others_base() {
+    let codes = crate::driver::test_helpers::check_codes(
+        "type A = nominal B;\ntype B = nominal A;",
+        "let f(a: A): unit { let c = a; }",
+    );
+    assert!(codes.contains(&"T0030".to_owned()), "{codes:?}");
+}

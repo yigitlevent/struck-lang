@@ -150,6 +150,10 @@ pub(super) struct InferenceState {
     /// place"): the binding's range and the place's text, for the error
     /// when a use takes it.
     pub(super) view_lets: BTreeMap<NodeKey, (SourceRange, String)>,
+    /// The locals that are views because of how they are bound: parameters
+    /// and `for` bindings. A `let` with no type from one of a `Copy` type
+    /// copies the value (02 §06.01.04 "A `let` from a place").
+    pub(super) mode_views: BTreeSet<NodeKey>,
     /// The operand of the `&` or `&mut` being checked: a `*s` of an
     /// unsized type is a value only there (`&*s`, 02 §07.03).
     pub(super) borrowed_operand: Option<NodeKey>,

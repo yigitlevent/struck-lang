@@ -748,6 +748,39 @@ impl<'a> TypeChecker<'a> {
             && super::closures::is_copy_type(&target, &self.declarations.copy_types)
     }
 
+    /// `let name = a;` with `a` a parameter or a `for` binding, a view
+    /// because of its mode, of a `Copy` type: the `let` reads through and
+    /// binds the value (02 §06.01.04 "A `let` from a place"). Any other
+    /// value keeps its type `ty`.
+    pub(crate) fn copy_through_mode_view(
+        &mut self,
+        module_index: usize,
+        value: &Expression,
+        ty: Type,
+    ) -> Type {
+        let module = &self.project.modules[module_index];
+        if !matches!(value.kind, ExpressionKind::Name(_)) {
+            return ty;
+        }
+        let Some(crate::resolver::ReferenceTarget::Local { node, .. }) =
+            self.references.get(&module.key(value.id))
+        else {
+            return ty;
+        };
+        if !self.state.mode_views.contains(node) {
+            return ty;
+        }
+        match self.read_chain(&ty) {
+            Some((read, elaboration)) => {
+                self.output
+                    .elaborations
+                    .insert(module.key(value.id), elaboration);
+                read
+            }
+            None => ty,
+        }
+    }
+
     /// Whether `let name = value;` views `value` rather than moving it
     /// (02 §06.01.04 "A `let` from a place"): `value` is a place reached
     /// through a reference, of a type that isn't `Copy`, so moving it out
