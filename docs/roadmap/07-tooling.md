@@ -26,6 +26,7 @@
 
 | # | Item | Preq. | Work | Estimate | Complexity | Impact | Why it matters |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| <a id="row-242"></a>242 | One home for the Struck icon | — | A root folder `branding/` holds `struck.svg` and `struck.png`, the only icon files in git. `docs/theme/favicon.*` and `editors/vscode/icon.png` (today identical copies) leave git and `.gitignore`: `docs-site.yml` copies the icons into `docs/theme/` before `mdbook build`, and its `paths` gain `branding/**`; the extension's `vscode:prepublish` copies `icon.png` before `vsce package`. The compiler reads `branding/` with `include_bytes!`. The `.sr` file icons (`editors/vscode/icons/struck-{dark,light}.svg`) stay: only the extension uses them. | 30 minutes | Low | None | One icon file to change, and no copy drifts from it. |
 | <a id="row-27"></a>27 | Package manager | — | Resolve `dependencies` in `struck.json`, fill the lock file (a stub today), namespaced packages (06 §15.12 rule 6). | 3–4 weeks | Very high | High | Code can be shared between projects. |
 | <a id="row-31"></a>31 | Debugger integration | — | Debugger support over the DWARF the backend emits. | 1–2 weeks | Medium | Medium | Step through Struck source. |
 | <a id="row-226"></a>226 | Signed installers and updates | — | A command of the `struck` tool: build an installer for each desktop target, sign it, and check and apply a signed update. No design exists: the row starts with one. | 2–3 weeks | High | Low | A desktop program reaches users and stays current. |
