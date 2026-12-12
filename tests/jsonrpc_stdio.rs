@@ -144,12 +144,21 @@ fn accepts_disk_project_fixtures_that_match_golden_sai_results() {
     }
 
     let sai = struck_lang::sai::Sai::new(fixture_root.join("valid"));
-    let initialization = sai
+    let mut initialization = sai
         .dispatch(
             "sai.initialize",
             json!({ "supported_schema_versions": ["1.0.0"] }),
         )
         .unwrap();
+    // Each release moves the compiler version, so the golden leaves it out.
+    let version = initialization
+        .as_object_mut()
+        .and_then(|fields| fields.remove("compiler_version"));
+    assert_eq!(
+        version.as_ref().and_then(Value::as_str),
+        Some(env!("CARGO_PKG_VERSION")),
+        "{initialization}"
+    );
     assert_eq!(
         initialization,
         serde_json::from_str::<Value>(include_str!("fixtures/sai/golden/initialize.json")).unwrap()
