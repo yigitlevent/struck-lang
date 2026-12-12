@@ -868,7 +868,7 @@ impl<'a> Parser<'a> {
             self.unexpected("`let rec` must declare a function");
             return None;
         }
-        self.parse_binding_after_name(start, mutable, mode, name)
+        self.parse_binding_after_name(start, mutable, mode, name, false)
             .map(DeclarationKind::Binding)
     }
 
@@ -878,6 +878,7 @@ impl<'a> Parser<'a> {
         mutable: bool,
         mode: BindingMode,
         name: String,
+        local: bool,
     ) -> Option<Binding> {
         let annotation = if self.take_symbol(Symbol::Colon).is_some() {
             self.parse_type_expression()
@@ -885,7 +886,11 @@ impl<'a> Parser<'a> {
             None
         };
         self.expect_symbol(Symbol::Assign, "expected `=` in binding declaration");
-        let value = self.parse_expression()?;
+        let value = if local {
+            self.parse_binding_value()?
+        } else {
+            self.parse_expression()?
+        };
         self.expect_symbol(Symbol::Semicolon, "expected `;` after binding declaration");
         Some(Binding {
             id: self.node_id(),
@@ -898,6 +903,29 @@ impl<'a> Parser<'a> {
                 start,
                 end: self.previous().span.end,
             },
+        })
+    }
+
+    /// A local `let`'s value: `move place` states that the `let` moves the
+    /// place (02 §06.01.04 "A `let` from a place", rule 5), as the `move`
+    /// mark on an argument does; `move` before a lambda is a `move` lambda.
+    fn parse_binding_value(&mut self) -> Option<Expression> {
+        if !self.at_keyword(Keyword::Move) || self.move_starts_lambda() {
+            return self.parse_expression();
+        }
+        let start = self.bump().span.start;
+        let operand = self.parse_expression()?;
+        let span = Span {
+            start,
+            end: operand.span.end,
+        };
+        Some(Expression {
+            id: self.node_id(),
+            kind: ExpressionKind::Unary {
+                operator: UnaryOperator::Move,
+                operand: Box::new(operand),
+            },
+            span,
         })
     }
 

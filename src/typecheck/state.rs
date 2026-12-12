@@ -244,6 +244,8 @@ pub(super) struct Output {
     /// `TypeCheckOutput::parameter_modes`.
     pub(super) parameter_modes: BTreeMap<NodeKey, crate::ast::ParameterMode>,
     pub(super) owned_lets: BTreeMap<NodeKey, NodeKey>,
+    /// `TypeCheckOutput::stated_moves`.
+    pub(super) stated_moves: BTreeMap<NodeKey, (NodeKey, Diagnostic)>,
     pub(super) nominal_calls: BTreeMap<NodeKey, super::NominalCall>,
     /// The field accesses that name a flattened field of a table.
     pub(super) flattened_columns: BTreeSet<NodeKey>,

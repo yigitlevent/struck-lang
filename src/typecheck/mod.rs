@@ -455,6 +455,10 @@ pub struct TypeCheckOutput {
     /// Each `let` from a place its function owns, with the local the place
     /// is rooted at (02 §06.01.04 "A `let` from a place").
     pub owned_lets: BTreeMap<NodeKey, NodeKey>,
+    /// Each `let name = move place;` whose place, without `move`, could be
+    /// viewed, with its root and the W0004 it gets when no use needs the
+    /// `move` (02 §06.01.04 "A `let` from a place", rule 5).
+    pub stated_moves: BTreeMap<NodeKey, (NodeKey, Diagnostic)>,
     /// The methods of each `@dyn` trait a value is coerced to.
     pub dynamic_traits: BTreeMap<SymbolKey, DynamicTraitMethods>,
     /// Each declared type's `Send` and `Sync` (03 §10.01), its type
@@ -741,6 +745,7 @@ impl<'a> TypeChecker<'a> {
             positional_patterns: self.output.positional_patterns,
             pattern_references: self.output.pattern_references,
             owned_lets: self.output.owned_lets,
+            stated_moves: self.output.stated_moves,
             parameter_modes: self.output.parameter_modes,
             dynamic_traits,
             thread_safety,

@@ -616,7 +616,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Whether the `move` at the cursor starts a `move` lambda.
-    fn move_starts_lambda(&self) -> bool {
+    pub(crate) fn move_starts_lambda(&self) -> bool {
         self.looks_like_lambda_after(1)
     }
 

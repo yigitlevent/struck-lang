@@ -3,6 +3,7 @@
 //! `elaborations`; [`super::elaborate`] changes the tree after the check.
 
 use super::*;
+use crate::diagnostic::{Repair, RepairCertainty, TextEdit};
 
 impl<'a> TypeChecker<'a> {
     /// The type of a parameter written `written` under `mode`: a read
@@ -821,6 +822,70 @@ impl<'a> TypeChecker<'a> {
                 owned.then_some(*node)
             }
             _ => None,
+        }
+    }
+}
+
+impl TypeChecker<'_> {
+    /// `let name = move place;` (02 §06.01.04 "A `let` from a place", rule
+    /// 5): `move` is W0004 unless, without it, the `let` would view the
+    /// place. A place reached through a reference would be viewed, so its
+    /// `move` stays. One its function owns waits for the uses, which
+    /// `let_views` reads; any other value is moved with or without the word.
+    pub(crate) fn stated_move(
+        &mut self,
+        module_index: usize,
+        binding: &crate::ast::Binding,
+        operand: &Expression,
+        ty: &Type,
+    ) {
+        if matches!(self.resolve_type(ty), Type::Error | Type::Variable(_))
+            || self.let_views(module_index, operand, ty)
+        {
+            return;
+        }
+        let root = (binding.annotation.is_none() && !binding.mutable)
+            .then(|| self.owned_let_root(module_index, operand, ty))
+            .flatten();
+        let module = &self.project.modules[module_index];
+        let shown = module.source.slice(operand.span).unwrap_or("the value");
+        let why = if root.is_some() {
+            "a later use already takes it"
+        } else if super::closures::is_copy_type(
+            &self.resolve_type(ty),
+            &self.declarations.copy_types,
+        ) {
+            "its type is `Copy`, so the `let` copies it"
+        } else {
+            "only a `let` that would view its place changes with `move`"
+        };
+        let mut diagnostic = Diagnostic::error(
+            "W0004",
+            format!("the `let` takes `{shown}` without `move`: {why}"),
+            module.source.range(Span {
+                start: binding.value.span.start,
+                end: binding.value.span.start + 4,
+            }),
+        );
+        diagnostic.severity = crate::diagnostic::Severity::Warning;
+        diagnostic.repairs.push(Repair {
+            label: "remove `move`".to_owned(),
+            certainty: RepairCertainty::Proven,
+            edits: vec![TextEdit {
+                range: module.source.range(Span {
+                    start: binding.value.span.start,
+                    end: operand.span.start,
+                }),
+                replacement: String::new(),
+            }],
+        });
+        match root {
+            Some(root) => {
+                self.output
+                    .stated_moves
+                    .insert(module.key(binding.id), (root, diagnostic));
+            }
+            None => self.output.diagnostics.push(diagnostic),
         }
     }
 }

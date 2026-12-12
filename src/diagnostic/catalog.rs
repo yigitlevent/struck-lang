@@ -1238,6 +1238,12 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         cause: "A function's blocks nest more than 3 levels deep (06 §15.17). Each block of an `if`, an `else`, a loop, an `unsafe`, a `match` arm, a lambda or a nested function that holds a statement is one level. Move the inner part into a function, or return early; past 5 levels it is the error P0027.",
     },
     DiagnosticCode {
+        code: "W0004",
+        summary: "`move` on a `let` that moves without it",
+        rule: "ownership.redundant_move",
+        cause: "A `let` from a place is a move when a later use needs ownership, a `let` from any other value moves it, and only a `let` that would view its place changes with `move` (02 §06.01.04 \"A `let` from a place\"). This `let` moves without the word, so it adds nothing. The proven repair removes it, and `struck fix` applies it.",
+    },
+    DiagnosticCode {
         code: "W0005",
         summary: "`@derive` names traits the type has with nothing written",
         rule: "type.derive_inferred",

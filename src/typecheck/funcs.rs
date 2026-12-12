@@ -364,6 +364,13 @@ impl<'a> TypeChecker<'a> {
                 self.output.owned_lets.insert(module.key(binding.id), root);
             }
         }
+        if let ExpressionKind::Unary {
+            operator: UnaryOperator::Move,
+            operand,
+        } = &binding.value.kind
+        {
+            self.stated_move(module_index, binding, operand, &inferred);
+        }
         if let Some(annotation_type) = annotation_type {
             inferred = self.unify(
                 annotation_type,

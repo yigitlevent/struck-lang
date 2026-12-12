@@ -267,3 +267,39 @@ fn accepts_modes_on_a_lambda_parameter() {
         "each parameter's mode"
     );
 }
+
+// 02 §06.01.04 "A `let` from a place", rule 5: `move` states that a `let`
+// moves its place; the mark spans the word and the place.
+#[test]
+fn accepts_a_move_mark_on_a_let_value() {
+    let source = "let main() { let name = move entry.name; let run = move () => { }; }";
+    let output = parse_code(source);
+    assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    let DeclarationKind::Function(function) = &output.module.declarations[0].kind else {
+        panic!("expected a function");
+    };
+    let statements = &function.body.as_ref().unwrap().statements;
+    let [Statement::Binding(first), Statement::Binding(second)] = statements.as_slice() else {
+        panic!("expected two bindings, got {statements:?}");
+    };
+    assert_eq!(mark(&first.value), Some(UnaryOperator::Move), "{first:?}");
+    let span = first.value.span;
+    assert_eq!(
+        &source[span.start as usize..span.end as usize],
+        "move entry.name",
+        "the mark's span"
+    );
+    assert!(
+        matches!(second.value.kind, ExpressionKind::Lambda { .. }),
+        "`move` before a lambda is a `move` lambda: {second:?}"
+    );
+}
+
+#[test]
+fn rejects_a_move_mark_on_a_global_let() {
+    let output = parse_code("let g = move h;");
+    assert!(
+        !output.diagnostics.is_empty(),
+        "a global has no place to move"
+    );
+}

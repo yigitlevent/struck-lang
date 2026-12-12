@@ -19,14 +19,20 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 /// Turns each `let` in `types.owned_lets` that can view its place into a
 /// view: records `ViewBinding` for it, drops the borrows of its uses, and
 /// gives the binding and its uses the type `&T`.
+///
+/// A `let name = move place;` in `types.stated_moves` is decided the same
+/// way and never becomes a view: its W0004 is reported when the `let`
+/// would move without `move` (02 §06.01.04 "A `let` from a place", rule 5).
 pub(super) fn decide(project: &ResolvedProject, types: &mut TypeCheckOutput) {
-    if types.owned_lets.is_empty() {
+    if types.owned_lets.is_empty() && types.stated_moves.is_empty() {
         return;
     }
     let destructors = crate::resolver::destructor_map(project);
+    let stated = std::mem::take(&mut types.stated_moves);
     let candidates: BTreeMap<NodeKey, NodeKey> = types
         .owned_lets
         .iter()
+        .chain(stated.iter().map(|(binding, (root, _))| (binding, root)))
         .filter(|(binding, _)| {
             types
                 .local_types
@@ -35,6 +41,12 @@ pub(super) fn decide(project: &ResolvedProject, types: &mut TypeCheckOutput) {
         })
         .map(|(binding, root)| (*binding, *root))
         .collect();
+    // A stated move whose value has a `drop` would move without `move`.
+    for (binding, (_, diagnostic)) in &stated {
+        if !candidates.contains_key(binding) {
+            types.diagnostics.push(diagnostic.clone());
+        }
+    }
     if candidates.is_empty() {
         return;
     }
@@ -100,10 +112,16 @@ pub(super) fn decide(project: &ResolvedProject, types: &mut TypeCheckOutput) {
                 && (mention.start < last_use
                     || mention.loop_start.is_some_and(|start| start > span.start))
         };
-        if uses.spoiled.contains(binding)
+        let moves = uses.spoiled.contains(binding)
             || uses.captured_roots.contains(root)
-            || uses.root_mentions.iter().any(disturbs)
-        {
+            || uses.root_mentions.iter().any(disturbs);
+        if let Some((_, diagnostic)) = stated.get(binding) {
+            if moves {
+                types.diagnostics.push(diagnostic.clone());
+            }
+            continue;
+        }
+        if moves {
             continue;
         }
         let Some(target) = types.local_types.get(binding).cloned() else {

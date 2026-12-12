@@ -139,7 +139,7 @@ impl<'a> Parser<'a> {
                     self.unexpected("`let rec` must declare a function");
                     None
                 } else {
-                    self.parse_binding_after_name(start, mutable, mode, name)
+                    self.parse_binding_after_name(start, mutable, mode, name, true)
                         .map(|binding| {
                             ParsedStatement::Statement(Statement::Binding(Box::new(binding)))
                         })
