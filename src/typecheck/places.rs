@@ -1,3 +1,4 @@
+use crate::diagnostic::{Repair, RepairCertainty, TextEdit};
 use crate::resolver::{ReferenceTarget, ResolvedModule};
 
 use super::*;
@@ -88,6 +89,48 @@ impl<'a> TypeChecker<'a> {
             .method_receivers
             .get(&owner.into_member(name, crate::resolver::SymbolKind::Method))
             .copied()
+    }
+
+    /// Reports `r.unit()` where `unit` takes no `this` (T0099, 06 §15.06
+    /// "The declaration decides the call form"); the repair writes the type in place of the
+    /// receiver, proven when dropping the receiver drops nothing it runs.
+    pub(crate) fn check_receiver_taken(
+        &mut self,
+        module_index: usize,
+        value: &Expression,
+        receiver: &Type,
+        name: &str,
+    ) {
+        if self.impl_receiver_mode(receiver, name).is_some() {
+            return;
+        }
+        let Type::Named(key, _) = receiver else {
+            return;
+        };
+        let module = &self.project.modules[module_index];
+        let range = module.source.range(value.span);
+        let mut diagnostic = Diagnostic::error(
+            "T0099",
+            format!(
+                "`{name}` takes no `this`: call it through its type, `{}.{name}(…)`",
+                key.name
+            ),
+            range.clone(),
+        );
+        let certainty = if matches!(value.kind, ExpressionKind::Name(_)) {
+            RepairCertainty::Proven
+        } else {
+            RepairCertainty::Suggested
+        };
+        diagnostic.repairs.push(Repair {
+            label: format!("write `{}.{name}`", key.name),
+            certainty,
+            edits: vec![TextEdit {
+                range,
+                replacement: key.name.clone(),
+            }],
+        });
+        self.output.diagnostics.push(diagnostic);
     }
 
     /// Reports a `mut this` call on a receiver that can't be written.

@@ -138,7 +138,7 @@ fn rejects_a_foreign_data_read_outside_unsafe() {
     let all = diagnostics(
         "",
         "extern \"C\" {\n    import let counter: i32;\n    }\n\
-         let read_counter(): i32 {\n    return counter;\n    }",
+         let readCounter(): i32 {\n    return counter;\n    }",
     );
     assert_eq!(by_code(&all, "U0001").len(), 1, "{all:?}");
 }
@@ -386,5 +386,24 @@ fn rejects_parameters_with_no_c_mapping_naming_them_as_written() {
             "parameter `h: f16` crosses the C ABI only as a field of a `@repr(C)` record",
         ],
         "{all:?}"
+    );
+}
+
+// A `@repr(C)` record that holds itself has no size, so it has no C
+// layout (04 §12.05): the check ends instead of following it forever.
+#[test]
+fn rejects_a_record_that_holds_itself_at_the_c_boundary() {
+    let all = crate::driver::on_large_stack(|| {
+        diagnostics(
+            "@repr(C)\n\
+             type Point = { x: Point; y: i32; }",
+            "extern \"C\" {\n\
+                 import let length(p: Point): i32;\n\
+             }",
+        )
+    });
+    assert!(
+        !all.is_empty(),
+        "a record that holds itself can't cross: {all:?}"
     );
 }

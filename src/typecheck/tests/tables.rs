@@ -294,7 +294,7 @@ fn accepts_a_schema_whose_fields_have_their_declared_types() {
     let project = TempProject::with_files(
         "schema-field-types",
         "type schema Square = { side: f64; } type Shape = | Square | Dot;",
-        "let x: i32 = 0;",
+        "let X: i32 = 0;",
     );
     let out = project.check();
     let square = out

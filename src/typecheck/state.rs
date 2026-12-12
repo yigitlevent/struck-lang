@@ -183,6 +183,10 @@ pub(super) struct Deferred {
     pub(super) literal_variables: BTreeMap<u32, bool>,
     pub(super) pending_literal_checks: Vec<literals::PendingLiteralCheck>,
     pub(super) pending_instantiations: Vec<generics::PendingInstantiation>,
+    /// A user type's type arguments that hold a closure and no reference:
+    /// the type's name, the range, and the arguments, checked for views
+    /// once the capture kinds are final (02 §06.01.01 rule 5).
+    pub(super) closure_type_arguments: Vec<(String, SourceRange, Vec<Type>)>,
     /// Unifications with a projection whose base is not yet known
     /// (01 §05.06), applied with the bound equations.
     pub(super) projection_equations: Vec<projection::ProjectionEquation>,
@@ -223,10 +227,19 @@ pub(super) struct Output {
     pub(super) type_arguments: BTreeMap<NodeKey, Vec<(NodeKey, Type)>>,
     pub(super) bound_receivers: BTreeMap<NodeKey, ReceiverMode>,
     pub(super) method_calls: BTreeMap<NodeKey, MethodCall>,
+    /// Each operator on a type that takes operator traits: the trait
+    /// arguments of the impl or bound it calls.
+    pub(super) operator_impls: BTreeMap<NodeKey, Vec<Type>>,
     pub(super) pipeline_names: BTreeMap<NodeKey, super::PipelineName>,
     pub(super) allocations: BTreeMap<NodeKey, Allocation>,
     pub(super) asset_reads: BTreeMap<NodeKey, (String, SourceRange)>,
     pub(super) fn_bound_arguments: BTreeSet<NodeKey>,
+    /// The call arguments given to a parameter that runs on another thread
+    /// (03 §09.02 "Closures that leave their scope").
+    pub(super) thread_arguments: BTreeSet<NodeKey>,
+    /// The `move` parameters that run on another thread: each function's
+    /// key and the parameter's name.
+    pub(super) thread_parameters: BTreeSet<(SymbolKey, String)>,
     pub(super) text_calls: BTreeSet<NodeKey>,
     /// Expression statements of type `never` (`panic("…");`): a body
     /// ends there as at a `return`.

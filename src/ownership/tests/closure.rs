@@ -234,6 +234,20 @@ fn rejects_mutating_a_value_a_borrowed_lambda_argument_captures_in_the_same_call
     );
 }
 
+// A returned call whose result can't hold the lambda keeps it borrowing
+// (03 §09.02 "Closures that leave their scope").
+#[test]
+fn accepts_a_returned_call_that_reads_what_its_lambda_argument_captures() {
+    let diagnostics = checked(
+        "let run(f: dyn Fn() -> i32, n: i32): i32 { return f() + n; }\
+         let main(): i32 {\
+            let b = Bin { value: 1; };\
+            return run(() => { return b.value; }, b.value);\
+         }",
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
 #[test]
 fn rejects_mutating_a_value_a_borrowed_closure_argument_captures_in_the_same_call() {
     let diagnostics = checked(
@@ -505,11 +519,12 @@ fn rejects_a_borrow_conflict_through_a_method_value() {
 }
 
 // A spawned thread may outlive the function that starts it, so its closure
-// holds no borrow (03 §10.01): every capture is moved in.
+// holds no borrow (03 §10.01): a named closure decided its captures where
+// it was written (03 §09.02 "Closures that leave their scope").
 #[test]
 fn rejects_a_spawned_closure_that_borrows_a_local() {
     for body in [
-        "let v: Vec<i64> = Vec.new(); let h = Thread.spawn(() => { return Vec.len(v); });",
+        "let v: Vec<i64> = Vec.new(); let job = () => { return Vec.len(v); }; let h = Thread.spawn(move job);",
         "let v: Vec<i64> = Vec.new(); let r: View<Vec<i64>> = v; let h = Thread.spawn(move () => { return Vec.len(r); });",
     ] {
         let diagnostics = check_source(

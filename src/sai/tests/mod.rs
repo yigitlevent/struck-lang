@@ -1,6 +1,6 @@
 use super::*;
 use crate::sai::test_helpers::{
-    call, sai, temp_project, TempProject, DEFAULT_SOURCE, DEFAULT_TYPES,
+    call, run_main, sai, temp_project, TempProject, DEFAULT_SOURCE, DEFAULT_TYPES,
 };
 use crate::semantic::SCHEMA_VERSION;
 
@@ -23,6 +23,7 @@ mod impact;
 mod implementations;
 mod imports;
 mod layout;
+mod let_else;
 mod modes;
 mod nominal;
 mod performance;
@@ -30,6 +31,7 @@ mod pipeline_names;
 mod protocol;
 mod raw_pointers;
 mod rename;
+mod repairs;
 mod scope;
 mod search;
 mod self_path;

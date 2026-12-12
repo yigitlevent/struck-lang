@@ -245,7 +245,28 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
     /// function (O0005, 03 §10.01).
     pub(super) fn closure_for_a_thread(&mut self, value: &Expression) {
         let borrowed = self.closure_borrows(value);
-        if !borrowed.is_empty() {
+        // A capture of a parameter the function only borrows can't move
+        // in (03 §09.02 "How a closure captures").
+        let lent: Vec<String> = match self.ty(value) {
+            Some(Type::Closure { lambda, .. }) => self
+                .captures(*lambda)
+                .iter()
+                .filter(|capture| !capture.owned)
+                .map(|capture| format!("`{}`", capture.name))
+                .filter(|name| borrowed.contains(name))
+                .collect(),
+            _ => Vec::new(),
+        };
+        if !lent.is_empty() && lent.len() == borrowed.len() {
+            self.report(
+                "O0005",
+                &format!(
+                    "a closure that runs on another thread cannot keep {}: the function only borrows it; take it as a `move` parameter",
+                    lent.join(", ")
+                ),
+                self.range(value),
+            );
+        } else if !borrowed.is_empty() {
             self.report(
                 "O0005",
                 &format!(

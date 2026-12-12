@@ -112,6 +112,46 @@ fn rejects_each_removed_reference_form_as_a_syntax_error() {
         output.diagnostics
     );
 }
+// 06 §15.16: `export` on a `.srd` declaration is P0007, with the proven
+// repair that deletes the word; the declaration stays.
+#[test]
+fn rejects_export_on_a_schema_declaration() {
+    for (text, kind) in [
+        ("export type P = { x: i32; }", "type"),
+        ("export table T { x: i32; }", "table"),
+        ("export trait Area = { let area(this): f32; }", "trait"),
+    ] {
+        let source = SourceFile::new("main.srd", text).unwrap();
+        let output = parse(&source);
+        let found: Vec<_> = output
+            .diagnostics
+            .iter()
+            .map(|d| (d.code.as_str(), d.message.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [(
+                "P0007",
+                format!("`export` is not allowed on {kind} declarations").as_str()
+            )],
+            "{text}"
+        );
+        let repair = &output.diagnostics[0].repairs[0];
+        assert_eq!(
+            (
+                repair.edits[0].range.start_byte,
+                repair.edits[0].range.end_byte
+            ),
+            (0, 7),
+            "the repair deletes `export ` {repair:?}"
+        );
+        assert_eq!(
+            output.module.declarations.len(),
+            1,
+            "{text} keeps its declaration"
+        );
+    }
+}
 // Forbid export on import/extern/impl declarations
 #[test]
 fn rejects_export_on_import_declaration() {

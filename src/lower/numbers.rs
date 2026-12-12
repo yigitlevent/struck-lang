@@ -10,6 +10,7 @@ use crate::ir::{
     AggregateKind, BinOp, CastKind, CmpOp, Constant, FloatKind, IntKind, IrType, Loc, Operand,
     Place, Projection, Root, Rvalue, TerminatorKind,
 };
+use crate::source::Span;
 use crate::typecheck::Type;
 
 /// The smallest and largest values of `kind`, as the IR writes them (a
@@ -26,11 +27,13 @@ fn bounds(kind: IntKind) -> (i128, i128) {
 
 impl<'a> FnLowerer<'_, 'a> {
     /// An operator on a value of a user type (`a + b`, `-a`, `a += b`):
-    /// a call of the operator trait's method `name` of `owner`'s type, as
-    /// the interpreter calls it. `None` when `owner`'s type isn't named.
+    /// a call of the operator trait's method `name` of `owner`'s type, of
+    /// the impl the checker picked for the operator at `site` (01
+    /// §05.04.02 "How an operator is resolved"), as the interpreter calls
+    /// it. `None` when `owner`'s type isn't named.
     pub(super) fn operator_method(
         &mut self,
-        owner: &'a Expression,
+        (site, owner): (&'a Expression, &'a Expression),
         name: &str,
         args: Vec<Operand>,
         result: IrType,
@@ -43,9 +46,25 @@ impl<'a> FnLowerer<'_, 'a> {
         let Some(Type::Named(key, arguments)) = checked else {
             return Err(self.unsupported(owner.span, "an operator on this type"));
         };
+        let types = &self.cx.checked.analysis.types;
+        let wanted: Option<Vec<Type>> = types
+            .operator_impls
+            .get(&self.key(site.id))
+            .filter(|picked| !picked.is_empty())
+            .map(|picked| {
+                picked
+                    .iter()
+                    .map(|argument| types.instantiate(argument, &self.subst))
+                    .collect()
+            });
         let symbol = self
             .cx
-            .method_symbol(&super::Lowerer::union_of(&key), name, &arguments)
+            .impl_method_symbol(
+                &super::Lowerer::union_of(&key),
+                name,
+                &arguments,
+                wanted.as_deref(),
+            )
             .map_err(|error| self.at(owner.span, error))?;
         Ok(self.finish_call(crate::ir::Callee::Direct(symbol), args, result, loc))
     }
@@ -529,30 +548,29 @@ impl<'a> FnLowerer<'_, 'a> {
     /// and back unchanged, its sign kept; a float is finite and its whole
     /// part lies in `T`'s range. `T`'s bounds are a power of two (or 0)
     /// away from a float, so they compare exactly.
+    ///
+    /// `value` is of type `source`, and `result` is the `Option` made.
     pub(super) fn try_from(
         &mut self,
-        call: &'a Expression,
-        argument: &'a Expression,
+        span: Span,
+        (value, source): (Operand, IrType),
+        result: &Type,
         loc: Loc,
     ) -> Lowered<Value> {
-        let option = self.type_of(call)?;
+        let option = self.ir_type(result, span)?;
         let IrType::Named(union) = option else {
-            return Err(self.error(call.span, "`tryFrom` that doesn't make an `Option`"));
+            return Err(self.error(span, "`tryFrom` that doesn't make an `Option`"));
         };
         let some = self.cx.variant(&option, "Some").unwrap_or_default();
         let none = self.cx.variant(&option, "None").unwrap_or_default();
-        let target = match self.checked_type(self.key(call.id)) {
+        let target = match Some(result.clone()) {
             Some(Type::Named(_, arguments)) if !arguments.is_empty() => {
-                self.ir_type(&arguments[0], call.span)?
+                self.ir_type(&arguments[0], span)?
             }
-            _ => return Err(self.error(call.span, "`tryFrom` with no target type")),
+            _ => return Err(self.error(span, "`tryFrom` with no target type")),
         };
         let IrType::Int(kind) = target else {
-            return Err(self.error(call.span, "`tryFrom` to a type that isn't an integer"));
-        };
-        let source = self.type_of(argument)?;
-        let Some(value) = self.expression(argument)? else {
-            return Ok(None);
+            return Err(self.error(span, "`tryFrom` to a type that isn't an integer"));
         };
         let value = self.temp(source.clone(), Rvalue::Use(value), loc);
         let (fits, converted) = match source {
@@ -597,7 +615,7 @@ impl<'a> FnLowerer<'_, 'a> {
                 (fits, converted)
             }
             IrType::Float(width) => self.float_into(value, width, &target, kind, loc),
-            _ => return Err(self.error(call.span, "`tryFrom` of a value that isn't a number")),
+            _ => return Err(self.error(span, "`tryFrom` of a value that isn't a number")),
         };
         Ok(Some(self.pick(
             option,
@@ -669,15 +687,18 @@ impl<'a> FnLowerer<'_, 'a> {
     /// the float rounded to a whole float, then converted to the integer
     /// type `T` when it is in range, as `tryFrom` decides. The `try` form
     /// gives `None` out of range and the plain form panics.
+    ///
+    /// `value` is of type `source`, and `result` is the type made.
     pub(super) fn rounding(
         &mut self,
-        call: &'a Expression,
+        span: Span,
         name: &str,
-        argument: &'a Expression,
+        (value, source): (Operand, IrType),
+        result: &Type,
         loc: Loc,
     ) -> Lowered<Value> {
         let Some((rounding, tries)) = crate::typecheck::conversions::rounding(name) else {
-            return Err(self.error(call.span, "a rounding with no name"));
+            return Err(self.error(span, "a rounding with no name"));
         };
         let op = match rounding {
             "floor" => crate::ir::UnOp::Floor,
@@ -685,31 +706,27 @@ impl<'a> FnLowerer<'_, 'a> {
             "round" => crate::ir::UnOp::Round,
             _ => crate::ir::UnOp::Trunc,
         };
-        let checked = self.checked_type(self.key(call.id));
+        let checked = Some(result.clone());
         let target_type = match (&checked, tries) {
             (Some(Type::Named(_, arguments)), true) if !arguments.is_empty() => {
                 arguments[0].clone()
             }
             (Some(ty), false) => ty.clone(),
-            _ => return Err(self.error(call.span, "a rounding with no target type")),
+            _ => return Err(self.error(span, "a rounding with no target type")),
         };
-        let target = self.ir_type(&target_type, call.span)?;
+        let target = self.ir_type(&target_type, span)?;
         let IrType::Int(kind) = target else {
-            return Err(self.error(call.span, "a rounding to a type that isn't an integer"));
+            return Err(self.error(span, "a rounding to a type that isn't an integer"));
         };
-        let source = self.type_of(argument)?;
         let IrType::Float(width) = source else {
-            return Err(self.error(call.span, "a rounding of a value that isn't a float"));
-        };
-        let Some(value) = self.expression(argument)? else {
-            return Ok(None);
+            return Err(self.error(span, "a rounding of a value that isn't a float"));
         };
         let rounded = self.temp(source, Rvalue::Unary(op, value), loc);
         let (fits, converted) = self.float_into(rounded, width, &target, kind, loc);
         if tries {
-            let option = self.type_of(call)?;
+            let option = self.ir_type(result, span)?;
             let IrType::Named(union) = option else {
-                return Err(self.error(call.span, "a rounding that doesn't make an `Option`"));
+                return Err(self.error(span, "a rounding that doesn't make an `Option`"));
             };
             let some = self.cx.variant(&option, "Some").unwrap_or_default();
             let none = self.cx.variant(&option, "None").unwrap_or_default();

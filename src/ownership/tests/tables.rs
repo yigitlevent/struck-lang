@@ -20,6 +20,16 @@ fn accepts_disjoint_column_and_row_field_borrows() {
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
+// Distinct constant indexes of one column are distinct elements (07 §16.03).
+#[test]
+fn accepts_distinct_constant_indexes_of_one_column() {
+    let diagnostics = check_source(
+        TABLES,
+        "let f(mut t: Table<Player>) { let a: ViewMut<f32> = t.health[0]; let b: View<f32> = t.health[1]; a = b; }",
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
 #[test]
 fn rejects_overlapping_column_and_row_borrows() {
     for (source, code) in [
@@ -28,9 +38,9 @@ fn rejects_overlapping_column_and_row_borrows() {
             "let f(mut t: Table<Player>) { let a: SliceMut<Vec2> = t.position; let b: SliceMut<Vec2> = t.position; a[0] = b[0]; }",
             "O0004",
         ),
-        // Two indexes of one column overlap.
+        // Two indexes of one column that may be equal overlap.
         (
-            "let f(mut t: Table<Player>) { let a: ViewMut<f32> = t.health[0]; let b: View<f32> = t.health[1]; a = b; }",
+            "let f(mut t: Table<Player>, i: usize, j: usize) { let a: ViewMut<f32> = t.health[i]; let b: View<f32> = t.health[j]; a = b; }",
             "O0004",
         ),
         // A row view kept across `Table.push`.
@@ -151,7 +161,7 @@ fn rejects_a_private_column_outside_its_module() {
     let project = TempProject::new("ownership");
     project.write(
         "types/game.srd",
-        "export table Hidden { secret: i32; pub open: i32; }",
+        "table Hidden { secret: i32; pub open: i32; }",
     );
     project.write(
         "src/main.sr",

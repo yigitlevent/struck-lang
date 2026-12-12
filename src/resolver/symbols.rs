@@ -15,6 +15,8 @@ struct LocalSymbol {
 pub(super) enum LocalKind {
     Receiver,
     Parameter,
+    /// A `move` parameter: the function owns its value.
+    MoveParameter,
     Local,
     Function,
     LoopVariable,
@@ -25,7 +27,7 @@ impl LocalKind {
     fn describe(self) -> &'static str {
         match self {
             LocalKind::Receiver => "receiver",
-            LocalKind::Parameter => "parameter",
+            LocalKind::Parameter | LocalKind::MoveParameter => "parameter",
             LocalKind::Local => "local",
             LocalKind::Function => "local function",
             LocalKind::LoopVariable => "loop variable",
@@ -65,8 +67,8 @@ pub(super) struct ModuleResolver<'a> {
     /// The trait of the impl being resolved, and how it is written.
     impl_trait: Option<(SymbolKey, String)>,
     lambdas: Vec<OpenLambda>,
-    /// The lambdas a `return` gives out, as its value or inside a box,
-    /// a record or a tuple it returns.
+    /// The lambdas that leave their function: those a `return` gives out
+    /// and those in a field of a record or variant (03 §09.02).
     escaping: BTreeSet<NodeId>,
     /// The type parameters in scope, innermost list last: each name with its
     /// declaring node and range.
@@ -283,7 +285,7 @@ impl<'a> ModuleResolver<'a> {
             }
             self.insert_local(
                 parameter.name.clone(),
-                LocalKind::Parameter,
+                parameter_kind(parameter),
                 self.module.source.range(parameter.span),
                 parameter.id,
             );
@@ -856,6 +858,12 @@ impl<'a> ModuleResolver<'a> {
                 if let Some(path) = type_path {
                     self.resolve_expression_path(path, expression.span, expression.id);
                 }
+                // A record or variant holds no view (T0024): a lambda in a field leaves.
+                for field in fields {
+                    if let RecordInitializer::Field { value, .. } = field {
+                        escaping_lambdas(value, &mut self.escaping);
+                    }
+                }
                 for field in fields {
                     match field {
                         RecordInitializer::Field { value, .. }
@@ -919,7 +927,7 @@ impl<'a> ModuleResolver<'a> {
                     }
                     self.insert_local(
                         param.name.clone(),
-                        LocalKind::Parameter,
+                        parameter_kind(param),
                         self.module.source.range(param.span),
                         param.id,
                     );
@@ -1348,7 +1356,10 @@ impl<'a> ModuleResolver<'a> {
                 }
                 let owned = matches!(
                     local.kind,
-                    LocalKind::Local | LocalKind::LoopVariable | LocalKind::MatchBinding
+                    LocalKind::Local
+                        | LocalKind::MoveParameter
+                        | LocalKind::LoopVariable
+                        | LocalKind::MatchBinding
                 );
                 captures.push(Capture {
                     name: name.to_owned(),
@@ -1356,6 +1367,7 @@ impl<'a> ModuleResolver<'a> {
                     range: range.clone(),
                     reference,
                     declaration,
+                    owned,
                 });
             }
             return true;
@@ -1636,8 +1648,19 @@ fn capture_kind(is_move: bool) -> CaptureKind {
     }
 }
 
-/// Collects the lambdas `value`, a returned expression, gives out: itself,
-/// or one inside the `Box.new`, record, variant or tuple it builds.
+/// How a parameter's local captures: a `move` parameter is owned.
+fn parameter_kind(parameter: &crate::ast::Parameter) -> LocalKind {
+    if parameter.mode == crate::ast::ParameterMode::Move {
+        LocalKind::MoveParameter
+    } else {
+        LocalKind::Parameter
+    }
+}
+
+/// Collects the lambdas that leave their function through `value` (03
+/// §09.02 "How a closure captures"): itself, or one inside the box, record,
+/// variant or tuple it builds. The type checker adds those given to a
+/// returned call whose result can hold them.
 fn escaping_lambdas(value: &Expression, escaping: &mut BTreeSet<NodeId>) {
     match &value.kind {
         ExpressionKind::Lambda { .. } => {

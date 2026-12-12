@@ -32,11 +32,8 @@ fn accepts_resolving_record_field_types_in_the_defining_module() {
         "import z_geometry(Point);\
          let get(move point: Point): i32 { return point.value; }",
     );
-    project.write(
-        "types/z_geometry.srd",
-        "export type Point = { pub value: i32; }",
-    );
-    project.write("src/z_geometry.sr", "let helper = 1;");
+    project.write("types/z_geometry.srd", "type Point = { pub value: i32; }");
+    project.write("src/z_geometry.sr", "let HELPER = 1;");
     let checked = project.check();
     assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
 }
@@ -1188,14 +1185,14 @@ fn accepts_an_inherited_method_of_a_blanket_impl() {
 const TWO_GROW_TYPES: &str = "type Meters = { value: i32; }\
      trait Grow<T> = {\
         let grow(this, move by: T): i32;\
-        let grow_twice(this, move by: T): i32 { return this.grow(move by) * 2; }\
+        let growTwice(this, move by: T): i32 { return this.grow(move by) * 2; }\
      }\
      impl Meters = { when Grow<i32>; }\
      impl Meters = { when Grow<bool>; }";
 const TWO_GROW_SOURCE: &str =
     "impl Meters = { when Grow<i32> { let grow(this, by) { return this.value + by; } } }\
      impl Meters = { when Grow<bool> { let grow(this, by) { return this.value; } } }\
-     let main(): i32 { let m: Meters = { value: 1; }; return m.grow(3) + m.grow(true) + m.grow_twice(true); }";
+     let main(): i32 { let m: Meters = { value: 1; }; return m.grow(3) + m.grow(true) + m.growTwice(true); }";
 
 fn trait_arguments_at(
     checked: &TypeCheckOutput,
@@ -1222,7 +1219,7 @@ fn accepts_recording_the_impl_an_overloaded_call_picks() {
     assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
     let int = trait_arguments_at(&checked, "main.sr", TWO_GROW_SOURCE, "m.grow(3)");
     let boolean = trait_arguments_at(&checked, "main.sr", TWO_GROW_SOURCE, "m.grow(true)");
-    let inherited = trait_arguments_at(&checked, "main.sr", TWO_GROW_SOURCE, "m.grow_twice(true)");
+    let inherited = trait_arguments_at(&checked, "main.sr", TWO_GROW_SOURCE, "m.growTwice(true)");
     assert!(
         matches!(int.as_slice(), [Type::Integer { .. }]),
         "the i32 impl {int:?}"
@@ -1352,4 +1349,26 @@ fn rejects_arithmetic_from_a_float_bound_alone() {
          let main(): i32 { return 0; }",
     );
     assert!(codes == ["T0036"], "{codes:?}");
+}
+
+// 01 §05.04.02 "How an operator is resolved": an unsuffixed literal on the
+// right takes the `Rhs` of the one impl whose `Rhs` is a number of its
+// kind, through `+`, `+=` and a bound.
+#[test]
+fn accepts_a_literal_operand_that_takes_the_impls_rhs() {
+    let diagnostics = check_source(
+        "type Fraction = { num: i64; den: i64; }\
+         impl Fraction = { when Add { type Output = Fraction; } when Add<i64> { type Output = Fraction; } when AddAssign<i64>; }",
+        "impl Fraction = {\
+           when Add { let add(this, other) { return this; } }\
+           when Add<i64> { let add(this, other) { return this; } }\
+           when AddAssign<i64> { let addAssign(this, other) { } }\
+         }\
+         let bump<T: Add<i64, Output = T>>(move x: T): T { return x + 2; }\
+         let main(): i64 { let mut f = Fraction { num: 1; den: 2 } + 2; f += 3; return bump(f).num; }",
+    );
+    assert!(
+        diagnostics.is_empty(),
+        "each literal is an `i64` {diagnostics:?}"
+    );
 }

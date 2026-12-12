@@ -43,14 +43,14 @@ fn accepts_recursion_and_references() {
 fn accepts_globals_nested_functions_wrapping_and_anonymous_variants() {
     let got = returns(
         "type Shape = | Circle { radius: i32 } | { side: i32 }",
- "let base = 100;\
+ "let BASE = 100;\
          let measure(move shape: Shape): i32 { return match (shape) { Circle c => { c.radius } { side } => { side } }; }\
          let main(): i32 {\
            let twice(n: i32): i32 { return n * 2; }\
            let w = Wrapping { value: 250u8; } + Wrapping { value: 10u8; };\
            let square: Shape = { side: 3; };\
            let four = 4u8;\
-           return base + twice(measure(move square)) + rank(w.value.cmp(four));\
+           return BASE + twice(measure(move square)) + rank(w.value.cmp(four));\
          }\
          let rank(move order: Ordering): i32 { return match (order) { Less => { 1 } Equal => { 2 } Greater => { 3 } }; }",
     );

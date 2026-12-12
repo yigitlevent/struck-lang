@@ -118,7 +118,11 @@ impl<'a> TypeChecker<'a> {
                     continue;
                 };
                 let earlier: Vec<Vec<Space>> = rows.iter().chain(&arm_rows).cloned().collect();
-                if !self.useful(&earlier, std::slice::from_ref(&space), &types) {
+                // A let-else whose pattern always matches leaves through
+                // no path; it is no overlap (06 §15.10 "Let-else").
+                if !arm.from_let_else
+                    && !self.useful(&earlier, std::slice::from_ref(&space), &types)
+                {
                     let range = match &arm.pattern.kind {
                         PatternKind::Or(_) => span,
                         _ => arm.span,
@@ -154,6 +158,9 @@ impl<'a> TypeChecker<'a> {
             );
             arm_types.push(self.check_block_expecting(module_index, &arm.block, hint));
             self.state.unguided_branch = outer;
+            if arm.from_let_else && matches!(arm.pattern.kind, PatternKind::Ignore) {
+                self.check_let_else_leaves(module_index, &arm.block);
+            }
         }
 
         let missing = self.missing(&rows, std::slice::from_ref(&scrutinee_type), true);
@@ -194,6 +201,20 @@ impl<'a> TypeChecker<'a> {
             module.source.range(scrutinee.span),
             "match expression arms",
         )
+    }
+
+    /// The `else` block of `let <pattern> = <value> else <block>;` leaves:
+    /// every path through it returns or reaches a call of type `never`
+    /// (06 §15.10 "Let-else"), so the pattern's bindings hold after it.
+    fn check_let_else_leaves(&mut self, module_index: usize, block: &Block) {
+        let module = &self.project.modules[module_index];
+        if !self.block_leaves(module_index, block) {
+            self.error(
+                "T0096",
+                "the `else` block of a `let` with a pattern must leave: end it with `return`, a `panic` or another call of type `never`",
+                module.source.range(block.span),
+            );
+        }
     }
 
     /// `value is pattern` (01 §05.03 "`is` expressions"): whether the value

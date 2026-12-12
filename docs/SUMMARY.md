@@ -5,6 +5,8 @@
 - [Introduction](introduction.md)
 
 - [Changelog](changelog.md)
+  - [Compiler](changelog/compiler.md)
+  - [VS Code extension](changelog/vscode.md)
 
 - [Learn](learn/intro.md)
 

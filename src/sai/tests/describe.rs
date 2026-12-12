@@ -16,8 +16,8 @@ fn project() -> TempProject {
     );
     project.write(
         "types/shapes.srd",
-        "export type Square = { side: i32 };\n\
-         export trait Sized { let size(self): i32; }\n",
+        "type Square = { side: i32 };\n\
+         trait Sized { let size(self): i32; }\n",
     );
     project.write(
         "src/shapes.sr",

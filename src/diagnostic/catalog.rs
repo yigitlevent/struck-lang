@@ -143,7 +143,7 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         code: "P0007",
         summary: "Export on a declaration that cannot be exported",
         rule: "module.forbidden_export",
-        cause: "`export` applies only to `let` functions and bindings; `import`, `extern` and `impl` declarations cannot be exported.",
+        cause: "`export` applies only to `let` functions and bindings in `.sr` files (06 §15.12); `import`, `extern`, `impl`, `type`, `table` and `trait` declarations can't be exported. On a `.srd` declaration its proven repair deletes the word.",
     },
     DiagnosticCode {
         code: "P0008",
@@ -417,9 +417,9 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
     },
     DiagnosticCode {
         code: "R0023",
-        summary: "`RawBuffer` named outside the standard library",
+        summary: "A type only the standard library may name, named outside it",
         rule: "resolution.raw_buffer",
-        cause: "`RawBuffer<T>` is how the standard library's own modules reach memory, since 1.0 has no raw pointers (04 §11.01, 08). A project uses the collections built on it (`Vec`, `String`, `Box`) instead.",
+        cause: "`RawBuffer`, `RawTable`, `RawHandles`, `RawShared`, `RawCell`, `RawThread` and `ThreadJob` are how the standard library's own modules reach memory and threads (04 §11.02.16). A project uses the types written over them (`Vec`, `String`, `Table`, `Box`, `Rc`, `Cell`, `Thread`) instead.",
     },
     DiagnosticCode {
         code: "R0024",
@@ -450,6 +450,12 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         summary: "An impl on an alias",
         rule: "resolution.alias_impl",
         cause: "An alias is another name for a type (01 §05.08), and an impl names the type itself: `impl Point`, not `impl Spot` under `type Spot = Point;`.",
+    },
+    DiagnosticCode {
+        code: "R0031",
+        summary: "A name in the wrong case",
+        rule: "resolution.name_case",
+        cause: "Types, variants, traits and type parameters are PascalCase; functions, values, fields and parameters are camelCase (06 §15.03 \"Naming\"). A name in an `extern` block is the C symbol and is exempt. The repair renames the declaration and every use, and `struck fix` applies it.",
     },
     DiagnosticCode {
         code: "T0001",
@@ -998,6 +1004,12 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         cause: "`@derive` is not an attribute: `Clone`, `Eq`, `Ord` and `Show` come from a type's parts with nothing written, `Copy` is stated with `when Copy;` in the type's block, and no other trait is derived (01 §05.04.07).",
     },
     DiagnosticCode {
+        code: "T0096",
+        summary: "The `else` block of a let-else can finish",
+        rule: "types.let_else_falls_through",
+        cause: "`let <pattern> = <value> else { … };` binds the pattern's names for the rest of the block, so its `else` block must leave the function on every path: end it with `return`, a `panic` or another call of type `never` (06 §15.10 \"Let-else\").",
+    },
+    DiagnosticCode {
         code: "T0097",
         summary: "A writable view of a slice written `ViewMut<Slice<T>>`",
         rule: "type.slice_mut_name",
@@ -1008,6 +1020,18 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         summary: "An asset name that isn't a string literal the manifest lists",
         rule: "type.asset_name",
         cause: "`Asset.bytes` takes the name of an asset in `struck.json`'s `assets` (02 §08.02.03), written as a string literal, so the checker knows the file and a missing asset is never a run-time error.",
+    },
+    DiagnosticCode {
+        code: "T0099",
+        summary: "A function without `this` called on a value",
+        rule: "type.receiver_not_taken",
+        cause: "A function that declares no `this` is called through its type, `Rect.unit()`, not on a value (06 §15.06 \"The declaration decides the call form\"). The repair writes the type in place of the value.",
+    },
+    DiagnosticCode {
+        code: "T0100",
+        summary: "A union adopts a type that isn't a schema",
+        rule: "type.adopt_non_schema",
+        cause: "`| Rectangle` adopts the fields of a type declared `type schema Rectangle` (06 §15.05.01 \"Adopted schema variants\"). An ordinary record keeps its own identity: wrap it as a payload, `| Rect { r: Rectangle }`.",
     },
     DiagnosticCode {
         code: "O0001",

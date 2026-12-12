@@ -48,7 +48,7 @@ fn accepts_enforcing_record_backed_variant_identity() {
     let project = TempProject::new("typecheck");
     project.write(
         "types/main.srd",
-        "type Rectangle = { width: f32; }\
+        "type schema Rectangle = { width: f32; }\
          type Shape = | Rectangle | Empty;\
          impl Shape.Rectangle = { let widthValue(this): f32; }",
     );
@@ -68,7 +68,7 @@ fn accepts_enforcing_record_backed_variant_identity() {
     let invalid = TempProject::new("typecheck");
     invalid.write(
         "types/main.srd",
-        "type Rectangle = { width: f32; }\
+        "type schema Rectangle = { width: f32; }\
          type Shape = | Rectangle | Empty;\
          impl Rectangle = { let widthValue(this): f32; }",
     );
@@ -105,7 +105,7 @@ fn accepts_validating_adt_fields_and_constant_variant_values() {
         "type Point = { x: i32; x: i32; }\
          type Shape = | Point { x: i32; x: i32; } | Enabled = true;",
     );
-    project.write("src/main.sr", "let x = 1;");
+    project.write("src/main.sr", "let X = 1;");
     let checked = project.check();
     assert_eq!(
         checked
@@ -692,7 +692,7 @@ fn rejects_patterns_no_anonymous_or_literal_variant_has() {
 fn rejects_two_anonymous_variants_with_the_same_fields_or_two_equal_literals() {
     let diagnostics = check_source(
         "type Shape = | { side: f32; } | { side: i32; } | 1 | 1;",
-        "let x = 1;",
+        "let X = 1;",
     );
     let duplicates: Vec<_> = diagnostics.iter().filter(|d| d.code == "T0032").collect();
     assert_eq!(duplicates.len(), 2, "{diagnostics:?}");
@@ -735,7 +735,7 @@ fn accepts_negative_literal_variants_parse_match_and_construct() {
 fn rejects_two_named_variants_with_the_same_numeric_code() {
     let diagnostics = check_source(
         "type Status = | A = 1 | B = 0x1 | C = 2 | D = -2;",
-        "let x = 1;",
+        "let X = 1;",
     );
     let duplicates: Vec<_> = diagnostics.iter().filter(|d| d.code == "T0032").collect();
     assert_eq!(duplicates.len(), 1, "{diagnostics:?}");
@@ -789,9 +789,10 @@ fn rejects_nested_patterns_are_checked_for_exhaustiveness() {
 // A binding can't reuse a variant name.
 #[test]
 fn rejects_a_binding_named_like_a_variant() {
-    let nested = check_source(
+    let nested = check_source_allowing(
         NESTED_TYPES,
         "let f(move o: Outer): i32 { return match (o) { Wrap { inner: A } => { 1 } Empty => { 0 } }; }",
+        "R0031",
     );
     let reused = nested
         .iter()
@@ -802,9 +803,10 @@ fn rejects_a_binding_named_like_a_variant() {
         "{reused:?}"
     );
 
-    let payload = check_source(
+    let payload = check_source_allowing(
         SHAPE_TYPES,
         "let f(move s: Shape): f32 { return match (s) { Circle Dot => { 1.0 } Square { side } => { side } Dot => { 0.0 } }; }",
+        "R0031",
     );
     assert!(has_code(&payload, "T0033"), "{payload:?}");
 }
@@ -1017,10 +1019,59 @@ fn rejects_codes_on_a_union_with_an_adopted_schema_and_reports_a_range_once() {
         2,
         "the `@repr(u8)` and the call: {adopted:?}"
     );
-    let cascade = check_source("@repr(u8) type S = | A = 300 | B | C;", "let x = 1;");
+    let cascade = check_source("@repr(u8) type S = | A = 300 | B | C;", "let X = 1;");
     assert_eq!(
         cascade.iter().filter(|d| d.code == "T0069").count(),
         1,
         "{cascade:?}"
     );
+}
+
+// An arm whose block returns on every path is `never`, so it joins any
+// arm type (01 §05.02 "`never`").
+#[test]
+fn accepts_a_match_arm_that_returns_beside_a_value() {
+    let diagnostics = check_source(
+        "",
+        "let f(o: Option<i32>): i32 { let v = match (o) { .Some(x) => { x + 1 } .None => { return -1; } }; return v; }",
+    );
+    assert!(
+        diagnostics.is_empty(),
+        "the `.None` arm leaves {diagnostics:?}"
+    );
+}
+
+// A let-else before a block's value: the `else` block leaves, so the
+// rest of the block gives the value (06 §15.10 "Let-else").
+#[test]
+fn accepts_let_else_before_a_value() {
+    let diagnostics = check_source(
+        "",
+        "let f(o: Option<i32>, flag: bool): i32 { let v = match (flag) { true => { let .Some(x) = o else { return -1; }; x + 1 } false => { 0 } }; return v; }",
+    );
+    assert!(
+        diagnostics.is_empty(),
+        "the rest gives the value {diagnostics:?}"
+    );
+}
+
+// The `else` block of a let-else that can finish is T0096, and the
+// function's missing return isn't reported beside it.
+#[test]
+fn rejects_let_else_whose_else_block_falls_through() {
+    let diagnostics = check_source(
+        "",
+        "let f(o: Option<i32>): i32 { let .Some(x) = o else { let y = 1; }; return x; }\nlet g(o: Option<i32>): unit { let .Some(x) = o else { }; }",
+    );
+    assert_eq!(codes(&diagnostics), ["T0096", "T0096"], "{diagnostics:?}");
+}
+
+// A let-else whose pattern always matches is no overlap.
+#[test]
+fn accepts_let_else_with_a_pattern_that_always_matches() {
+    let diagnostics = check_source(
+        "",
+        "let f(p: (i32, i32)): i32 { let (a, b) = p else { return 0; }; return a + b; }",
+    );
+    assert!(diagnostics.is_empty(), "no overlap {diagnostics:?}");
 }

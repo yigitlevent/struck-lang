@@ -962,19 +962,28 @@ impl<'a> FnLowerer<'_, 'a> {
         let Some((values, ty)) = self.call_values(call, arguments)? else {
             return Ok(None);
         };
+        self.row_of(call.span, name, values, ty, loc)
+    }
+
+    /// The row view of `values` (a table and an index) after its check:
+    /// the core of a call and of the operation named as a value (04
+    /// §11.02.11).
+    pub(super) fn row_of(
+        &mut self,
+        span: Span,
+        name: &str,
+        values: Vec<(Operand, IrType)>,
+        ty: IrType,
+        loc: Loc,
+    ) -> Lowered<Value> {
         let [(pointer, pointer_type), (index, _)] = values.as_slice() else {
-            return Err(self.error(call.span, format!("`Table.{name}` without its arguments")));
+            return Err(self.error(span, format!("`Table.{name}` without its arguments")));
         };
-        let (table, _) = self.table_place(pointer.clone(), pointer_type.clone(), call.span)?;
-        let index = self.usize_local(index.clone(), call.span);
-        self.check_bounds(
-            index,
-            Operand::Copy(Self::field_of(&table, 1)),
-            true,
-            call.span,
-        );
+        let (table, _) = self.table_place(pointer.clone(), pointer_type.clone(), span)?;
+        let index = self.usize_local(index.clone(), span);
+        self.check_bounds(index, Operand::Copy(Self::field_of(&table, 1)), true, span);
         let IrType::Named(view) = ty else {
-            return Err(self.error(call.span, "a row view that isn't a record"));
+            return Err(self.error(span, "a row view that isn't a record"));
         };
         let row = self.table_view(&table, view, index, loc);
         Ok(Some(self.temp(ty, row, loc)))

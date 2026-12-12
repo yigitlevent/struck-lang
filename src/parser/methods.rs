@@ -205,6 +205,7 @@ impl<'a> Parser<'a> {
             let start_position = self.position;
             let attribute_start = self.current().span.start;
             let mut attributes = self.parse_attributes();
+            let export_start = self.current().span.start;
             let exported = self.take_keyword(Keyword::Export);
             let start = attributes.first().map_or_else(
                 || self.current().span.start,
@@ -331,6 +332,41 @@ impl<'a> Parser<'a> {
             }
             let kind = kind.map(|kind| self.take_effects(kind, &mut attributes, attribute_start));
             if let Some(kind) = kind {
+                // `export` on a schema declaration (06 §15.16): P0007, with
+                // the repair that deletes it; the declaration stays.
+                let schema = match &kind {
+                    DeclarationKind::Type(declaration) if declaration.table.is_some() => "table",
+                    DeclarationKind::Type(_) => "type",
+                    DeclarationKind::Trait(_) => "trait",
+                    _ => "",
+                };
+                if exported && !schema.is_empty() {
+                    let mut diagnostic = Diagnostic::error(
+                        "P0007",
+                        format!("`export` is not allowed on {schema} declarations"),
+                        self.source.range(keyword_span),
+                    );
+                    diagnostic.repairs.push(crate::diagnostic::Repair {
+                        label: "delete `export`".to_owned(),
+                        certainty: crate::diagnostic::RepairCertainty::Proven,
+                        edits: vec![crate::diagnostic::TextEdit {
+                            range: self.source.range(Span {
+                                start: export_start,
+                                end: keyword_span.start,
+                            }),
+                            replacement: String::new(),
+                        }],
+                    });
+                    self.diagnostics.push(diagnostic);
+                    let end = self.previous().span.end;
+                    declarations.push(Declaration {
+                        attributes,
+                        exported: false,
+                        kind,
+                        span: Span { start, end },
+                    });
+                    continue;
+                }
                 // Forbid `export` on import, extern, and impl declarations
                 if exported {
                     let forbidden_decl = match &kind {

@@ -389,9 +389,9 @@ fn accepts_sub_tables_of_a_union_natively() {
            let n: usize = Table.len(shapes);\
            let dots: usize = Table.len(shapes.Dot);\
            Table.clear(mut shapes);\
-           return sum * 100 + i32.fromLossy(n) * 10 + i32.fromLossy(dots) + i32.fromLossy(Table.len(shapes)) * 1000000 + removed_radius(move removed);\
+           return sum * 100 + i32.fromLossy(n) * 10 + i32.fromLossy(dots) + i32.fromLossy(Table.len(shapes)) * 1000000 + removedRadius(move removed);\
          }\
-         let removed_radius(move s: Shape): i32 { return match (s) { Circle c => { c.radius * 100000 } Square q => { 0 } Dot => { 0 } }; }",
+         let removedRadius(move s: Shape): i32 { return match (s) { Circle c => { c.radius * 100000 } Square q => { 0 } Dot => { 0 } }; }",
         "1500642",
     );
 }

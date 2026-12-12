@@ -542,3 +542,32 @@ fn accepts_self_call_in_an_inherited_default_body_natively() {
     let source = std::fs::read_to_string(fixture.join("src/main.sr")).unwrap();
     returns_project(&schema, &source, "43");
 }
+
+// 01 §05.04.02 "How an operator is resolved": with two impls of one
+// operator trait, `+` and `+=` call the one the right operand picks, in
+// plain and in generic code.
+#[test]
+fn accepts_operators_with_two_impls_of_one_trait_natively() {
+    returns_project(
+        "type Fraction = { num: i64; den: i64; }\
+         impl Fraction = {\
+           when Add { type Output = Fraction; }\
+           when Add<i64> { type Output = Fraction; }\
+           when AddAssign<i64>;\
+         }",
+        "impl Fraction = {\
+           when Add { let add(this, other) { return Fraction { num: this.num * other.den + other.num * this.den; den: this.den * other.den }; } }\
+           when Add<i64> { let add(this, other) { return Fraction { num: this.num + other * this.den; den: this.den }; } }\
+           when AddAssign<i64> { let addAssign(this, other) { this.num = this.num + other * this.den; } }\
+         }\
+         let bump<T: Add<i64, Output = T>>(move x: T): T { return x + 2; }\
+         let main(): i64 {\
+           let half = Fraction { num: 1; den: 2 };\
+           let mut f = half + Fraction { num: 1; den: 2 } + 2;\
+           f += 1;\
+           let g = bump(Fraction { num: 1; den: 3 });\
+           return f.num * 1000 + f.den * 100 + g.num * 10 + g.den;\
+         }",
+        "16473",
+    );
+}

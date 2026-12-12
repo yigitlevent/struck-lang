@@ -5,7 +5,7 @@ use crate::project::{load_project, normalize_source_path, ModuleSource, ProjectE
 use crate::resolver::{SymbolKey, SymbolKind};
 use crate::safety::SafetyFact;
 use crate::semantic::{
-    ExternItemInfo, SemanticModel, Signature, SymbolRef, TypeExpr, TypeRef,
+    ExternItemInfo, LayoutFieldType, SemanticModel, Signature, SymbolRef, TypeExpr, TypeRef,
     SUPPORTED_SCHEMA_VERSIONS,
 };
 use crate::source::SourceFile;
@@ -490,15 +490,6 @@ pub struct LayoutFieldInfo {
     pub padding: u64,
     pub alignment: u64,
     pub r#type: LayoutFieldType,
-}
-
-/// A layout field's type: a `TypeExpr` from schema 1.5.0, a type name
-/// before it.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(untagged)]
-pub enum LayoutFieldType {
-    Expr(TypeExpr),
-    Name(String),
 }
 
 // Takes `&usize`: serde's `skip_serializing_if` passes the field by reference.

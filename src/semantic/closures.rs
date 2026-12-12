@@ -5,7 +5,7 @@
 //! §16.04).
 
 use super::*;
-use crate::layout::{fields_layout, type_layout, LayoutField, TypeTable};
+use crate::layout::{fields_layout, type_layout, TypeTable};
 use crate::resolver::{CaptureKind, NodeKey};
 use std::collections::BTreeMap;
 
@@ -42,7 +42,32 @@ pub struct EnvironmentLayout {
     pub alignment: u64,
     pub padding: u64,
     /// One slot per capture, named after it, in capture order.
-    pub fields: Vec<LayoutField>,
+    pub fields: Vec<EnvironmentField>,
+}
+
+/// One slot of a closure's environment: a `LayoutField` (11.03.12), its
+/// type as the negotiated schema writes it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnvironmentField {
+    pub name: String,
+    pub offset: u64,
+    pub size: u64,
+    pub padding: u64,
+    pub alignment: u64,
+    pub r#type: LayoutFieldType,
+    /// The capture's type, for the SAI to write as a `TypeExpr`.
+    #[serde(skip)]
+    pub field_type: Option<Type>,
+}
+
+/// A layout field's type: a `TypeExpr` from schema 1.5.0 (an environment's
+/// from 1.43.0), a type name before it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum LayoutFieldType {
+    Expr(TypeExpr),
+    Name(String),
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -161,7 +186,19 @@ fn closure_info(
             size: facts.size,
             alignment: facts.alignment,
             padding: facts.padding,
-            fields: facts.fields,
+            fields: facts
+                .fields
+                .into_iter()
+                .map(|field| EnvironmentField {
+                    name: field.name,
+                    offset: field.offset,
+                    size: field.size,
+                    padding: field.padding,
+                    alignment: field.alignment,
+                    r#type: LayoutFieldType::Name(field.r#type),
+                    field_type: field.field_type,
+                })
+                .collect(),
         });
     ClosureInfo {
         range,

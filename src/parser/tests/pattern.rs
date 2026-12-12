@@ -97,3 +97,77 @@ fn rejects_a_refutable_or_mutable_for_pattern() {
         assert_eq!(codes, ["P0015"], "{text}: {:?}", output.diagnostics);
     }
 }
+
+/// The statements of the first function's body.
+fn body_of(output: &ParseOutput) -> &Block {
+    let DeclarationKind::Function(function) = &output.module.declarations[0].kind else {
+        panic!("expected a function");
+    };
+    function.body.as_ref().expect("a body")
+}
+
+// 06 §15.10 "Let-else": `let <pattern> = <value> else <block>;` is a
+// `match` over the rest of the block, the `else` block its `_` arm.
+#[test]
+fn accepts_let_else_as_a_match_over_the_rest_of_the_block() {
+    let text = "let f(o: Option<i32>): i32 {\n  let n = 1;\n  let .Some(x) = o else {\n    return 0;\n  };\n  let y = x + n;\n  return y;\n}\n";
+    let output = parse_code(text);
+    assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    let body = body_of(&output);
+    assert_eq!(body.statements.len(), 2, "{body:?}");
+    let Statement::Expression { expression, .. } = &body.statements[1] else {
+        panic!("a match statement {:?}", body.statements[1]);
+    };
+    let ExpressionKind::Match { scrutinee, arms } = &expression.kind else {
+        panic!("a match {expression:?}");
+    };
+    let span_text = |span: Span| &text[span.start as usize..span.end as usize];
+    assert_eq!(
+        span_text(expression.span),
+        "let .Some(x) = o else {\n    return 0;\n  };"
+    );
+    assert_eq!(span_text(scrutinee.span), "o");
+    assert_eq!(arms.len(), 2, "{arms:?}");
+    assert!(arms.iter().all(|arm| arm.from_let_else), "{arms:?}");
+    assert_eq!(span_text(arms[0].pattern.span), ".Some(x)");
+    assert_eq!(
+        arms[0].block.statements.len(),
+        2,
+        "the rest of the block {:?}",
+        arms[0].block
+    );
+    assert!(
+        matches!(arms[1].pattern.kind, PatternKind::Ignore),
+        "{:?}",
+        arms[1].pattern
+    );
+    assert_eq!(span_text(arms[1].block.span), "{\n    return 0;\n  }");
+}
+
+#[test]
+fn accepts_let_else_with_a_qualified_variant_and_a_tuple() {
+    for text in [
+        "let f(s: Shape): i32 { let Shape.Circle { r } = s else { return 0; }; return r; }",
+        "let f(p: (i32, Option<i32>)): i32 { let (a, .Some(b)) = p else { return 0; }; return a + b; }",
+    ] {
+        let output = parse_code(text);
+        assert!(output.diagnostics.is_empty(), "{text}: {:?}", output.diagnostics);
+        let body = body_of(&output);
+        assert!(
+            matches!(&body.statements[..], [Statement::Expression { expression, .. }] if matches!(expression.kind, ExpressionKind::Match { .. })),
+            "{text}: {body:?}"
+        );
+    }
+}
+
+#[test]
+fn rejects_let_else_without_a_block() {
+    for text in [
+        "let f(o: Option<i32>): i32 { let .Some(x) = o; return x; }",
+        "let f(o: Option<i32>): i32 { let .Some(x) = o else; return x; }",
+    ] {
+        let output = parse_code(text);
+        let codes: Vec<&str> = output.diagnostics.iter().map(|d| d.code.as_str()).collect();
+        assert!(codes.contains(&"P0001"), "{text}: {:?}", output.diagnostics);
+    }
+}

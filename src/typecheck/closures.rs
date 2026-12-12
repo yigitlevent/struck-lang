@@ -221,6 +221,59 @@ impl<'a> TypeChecker<'a> {
         self.output.captures.insert(lambda, captures);
     }
 
+    /// A user type's type argument may be a closure that holds no view
+    /// (02 §06.01.01 rule 5). Runs once the capture kinds
+    /// are final.
+    pub(crate) fn check_closure_type_arguments(&mut self) {
+        for (name, range, arguments) in std::mem::take(&mut self.deferred.closure_type_arguments) {
+            let mut seen = BTreeSet::new();
+            if arguments
+                .iter()
+                .any(|argument| self.holds_a_view(argument, &mut seen))
+            {
+                self.error(
+                    "T0024",
+                    format!(
+                        "`{name}` is a user type, and user types can't hold references; only compiler-known types such as `Option` can"
+                    ),
+                    range,
+                );
+            }
+        }
+    }
+
+    /// Whether a value of type `ty` holds a view: a reference, or a closure
+    /// that borrows a capture or keeps one that holds a view.
+    fn holds_a_view(&self, ty: &Type, seen: &mut BTreeSet<NodeKey>) -> bool {
+        match self.resolve_type(ty) {
+            Type::Reference { .. } => true,
+            Type::Closure { lambda, .. } => {
+                if !seen.insert(lambda) {
+                    return false;
+                }
+                self.output
+                    .captures
+                    .get(&lambda)
+                    .into_iter()
+                    .flatten()
+                    .any(|capture| {
+                        matches!(
+                            capture.kind,
+                            CaptureKind::Borrow | CaptureKind::BorrowMutable
+                        ) || self
+                            .state
+                            .local_types
+                            .get(&capture.declaration)
+                            .is_some_and(|ty| self.holds_a_view(ty, seen))
+                    })
+            }
+            Type::Named(_, arguments) | Type::Tuple(arguments) => arguments
+                .iter()
+                .any(|argument| self.holds_a_view(argument, seen)),
+            _ => false,
+        }
+    }
+
     /// Shared captures of `Copy` values copy. Runs once every type is known.
     pub(crate) fn finish_captures(&mut self) {
         let mut captures = std::mem::take(&mut self.output.captures);

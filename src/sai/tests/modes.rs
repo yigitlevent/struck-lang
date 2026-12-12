@@ -131,16 +131,6 @@ fn rejects_reporting_modes_to_a_client_before_1_20_0() {
     assert!(name.get("binding").is_none(), "{name}");
 }
 
-/// What running `main` of the project gives, as the interpreter reports it.
-fn run_main(project: &TempProject) -> String {
-    let loaded = crate::project::load_project(project.path()).unwrap();
-    crate::driver::on_large_stack(move || {
-        let checked = crate::driver::check_project(loaded);
-        let run = crate::interp::run_with(&checked, "main", crate::interp::Limits::default());
-        format!("{:?}", run.outcome)
-    })
-}
-
 // 02 §06.01.04 "A `let` from a place", rule 5: `struck fix` removes a
 // `move` the `let` doesn't need, and the program runs as before.
 #[test]

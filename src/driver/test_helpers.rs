@@ -10,14 +10,22 @@ use crate::test_support::TempProject;
 /// out when `types` is empty) and `src/main.sr`. The project must
 /// resolve.
 pub(crate) fn check_source(types: &str, source: &str) -> Vec<Diagnostic> {
+    check_source_allowing(types, source, "")
+}
+
+/// `check_source` for a program whose resolution gives one expected
+/// `allowed` code (the name-case rule of a binding the test names on
+/// purpose); the other resolution diagnostics still fail the test.
+pub(crate) fn check_source_allowing(types: &str, source: &str, allowed: &str) -> Vec<Diagnostic> {
     let project = TempProject::with_files("check", types, source);
     let loaded = load_project(project.path()).unwrap();
     let mut resolved = resolve_project(&loaded);
     assert!(
-        resolved.diagnostics.is_empty(),
+        resolved.diagnostics.iter().all(|d| d.code == allowed),
         "{:?}",
         resolved.diagnostics
     );
+    resolved.diagnostics.clear();
     super::analyze(&mut resolved).diagnostics
 }
 

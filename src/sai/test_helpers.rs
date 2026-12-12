@@ -19,3 +19,13 @@ pub(crate) fn sai(project: &TempProject) -> Sai {
 pub(crate) fn call(sai: &Sai, method: &str, params: Value) -> Value {
     sai.dispatch(method, params).unwrap()
 }
+
+/// What running `main` of the project gives, as the interpreter reports it.
+pub(crate) fn run_main(project: &TempProject) -> String {
+    let loaded = crate::project::load_project(project.path()).unwrap();
+    crate::driver::on_large_stack(move || {
+        let checked = crate::driver::check_project(loaded);
+        let run = crate::interp::run_with(&checked, "main", crate::interp::Limits::default());
+        format!("{:?}", run.outcome)
+    })
+}

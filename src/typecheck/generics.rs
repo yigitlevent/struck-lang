@@ -80,10 +80,30 @@ pub(crate) fn substitute(ty: &Type, map: &HashMap<NodeKey, Type>) -> Type {
         Type::Parameter { node, .. } => map.get(node).cloned().unwrap_or_else(|| ty.clone()),
         Type::Named(key, arguments) => Type::Named(key.clone(), all(arguments)),
         Type::Tuple(elements) => Type::Tuple(all(elements)),
-        Type::Reference { mutable, target } => Type::Reference {
-            mutable: *mutable,
-            target: Box::new(substitute(target, map)),
-        },
+        Type::Reference { mutable, target } => {
+            let viewed = substitute(target, map);
+            match viewed {
+                // `View<str>` and `View<Slice<T>>` name `str` and
+                // `Slice<T>` (02 §06.01.07): `View<T>` at `T = str` is
+                // `str`, as when written.
+                Type::Reference {
+                    mutable: false,
+                    target: inner_target,
+                } if !*mutable
+                    && matches!(**target, Type::Parameter { .. })
+                    && is_unsized_view_target(&inner_target) =>
+                {
+                    Type::Reference {
+                        mutable: false,
+                        target: inner_target,
+                    }
+                }
+                viewed => Type::Reference {
+                    mutable: *mutable,
+                    target: Box::new(viewed),
+                },
+            }
+        }
         Type::Function(parameters, result) => {
             Type::Function(all(parameters), Box::new(substitute(result, map)))
         }
@@ -123,6 +143,12 @@ pub(crate) fn substitute(ty: &Type, map: &HashMap<NodeKey, Type>) -> Type {
         },
         _ => ty.clone(),
     }
+}
+
+/// `str` or `Slice<T>`: what a read view of an unsized value views.
+pub fn is_unsized_view_target(ty: &Type) -> bool {
+    matches!(ty, Type::Str)
+        || matches!(ty, Type::Named(key, _) if super::is_prelude_type(key, "Slice"))
 }
 
 /// Whether `ty` satisfies the compiler-known bound `bound`: `Copy` is the
@@ -554,7 +580,7 @@ impl<'a> TypeChecker<'a> {
                 }
                 Generic::Local(_) | Generic::Method(_) => false,
             };
-            if user_type && arguments.iter().any(holds_borrow) {
+            if user_type && arguments.iter().any(holds_reference) {
                 self.error(
                     "T0024",
                     format!(
@@ -563,6 +589,14 @@ impl<'a> TypeChecker<'a> {
                     ),
                     pending.range.clone(),
                 );
+            } else if user_type && arguments.iter().any(holds_borrow) {
+                // A closure holds only the views it captures, known once
+                // the capture kinds are final.
+                self.deferred.closure_type_arguments.push((
+                    pending.name.clone(),
+                    pending.range.clone(),
+                    arguments.clone(),
+                ));
             }
             if let Some(site) = pending.site {
                 self.output.type_arguments.insert(
@@ -983,6 +1017,15 @@ fn named_arguments(ty: &Type) -> Vec<(SymbolKey, Vec<Type>)> {
 
 /// Whether a value of `ty` may hold a borrow: a reference, or a closure,
 /// which holds what it captures.
+/// Whether `ty` is or holds a reference, closures aside.
+fn holds_reference(ty: &Type) -> bool {
+    match ty {
+        Type::Reference { .. } => true,
+        Type::Named(_, arguments) | Type::Tuple(arguments) => arguments.iter().any(holds_reference),
+        _ => false,
+    }
+}
+
 pub(crate) fn holds_borrow(ty: &Type) -> bool {
     match ty {
         Type::Reference { .. } | Type::Closure { .. } => true,

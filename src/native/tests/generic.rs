@@ -99,17 +99,17 @@ fn accepts_two_impls_of_a_generic_trait_on_one_type_natively() {
         "type Meters = { value: i32; }\
          @dyn trait Grow<T> = {\
             let grow(this, move by: T): i32;\
-            let grow_twice(this, move by: T): i32 { return this.grow(move by) * 2; }\
+            let growTwice(this, move by: T): i32 { return this.grow(move by) * 2; }\
          }\
          impl Meters = { when Grow<i32> { let grow(this, by: i32): i32; } }\
          impl Meters = { when Grow<bool> { let grow(this, by: bool): i32; } }",
         "impl Meters = { when Grow<i32> { let grow(this, by) { return this.value + by; } } }
         impl Meters = { when Grow<bool> { let grow(this, by) { return this.value; } } }
-        let viaBound<M: Grow<bool>>(item: M): i32 { return item.grow_twice(true); }
+        let viaBound<M: Grow<bool>>(item: M): i32 { return item.growTwice(true); }
         let viaDyn(item: dyn Grow<i32>): i32 { return item.grow(5); }
         let main(): i32 {
             let m: Meters = { value: 1; }; let n: Meters = { value: 1; };
-            return m.grow(3) * 100 + n.grow(true) * 10 + m.grow_twice(3) + n.grow_twice(true)
+            return m.grow(3) * 100 + n.grow(true) * 10 + m.growTwice(3) + n.growTwice(true)
                 + viaBound(m) * 1000 + viaDyn(m) * 10000;
         }",
         "62420",

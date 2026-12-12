@@ -115,6 +115,50 @@ fn accepts_non_pub_field_access_in_mirrored_module() {
     );
 }
 
+// A `move` parameter given to `Thread.spawn` through another function runs
+// on another thread (04 §11.03.05 "Signature and OwnershipInfo").
+#[test]
+fn accepts_inspecting_a_parameter_that_runs_on_another_thread() {
+    let project = temp_project(
+        "",
+        "let start<F: Send + Fn() -> usize>(move f: F): JoinHandle<usize> { return Thread.spawn(move f); }\
+         let launch<F: Send + Fn() -> usize>(move f: F, n: usize): JoinHandle<usize> { return start(move f); }\
+         let main(): usize { let h = launch(() => { return 1; }, 2); return JoinHandle.join(move h); }",
+    );
+    let current = sai(&project);
+    call(
+        &current,
+        "sai.initialize",
+        json!({ "supported_schema_versions": ["1.44.0"] }),
+    );
+    let inspected = call(
+        &current,
+        "symbol.inspect",
+        json!({ "symbol": { "module": "main", "name": "launch", "kind": "function" } }),
+    );
+    let parameters = &inspected["ownership"]["parameters"];
+    assert_eq!(parameters[0]["on_a_thread"], json!(true), "{inspected}");
+    assert!(parameters[1].get("on_a_thread").is_none(), "{inspected}");
+
+    let older = sai(&project);
+    call(
+        &older,
+        "sai.initialize",
+        json!({ "supported_schema_versions": ["1.43.0"] }),
+    );
+    let inspected = call(
+        &older,
+        "symbol.inspect",
+        json!({ "symbol": { "module": "main", "name": "launch", "kind": "function" } }),
+    );
+    assert!(
+        inspected["ownership"]["parameters"][0]
+            .get("on_a_thread")
+            .is_none(),
+        "{inspected}"
+    );
+}
+
 #[test]
 fn accepts_inspecting_the_capture_facts_of_each_lambda_in_a_function() {
     let project = temp_project(
@@ -128,6 +172,11 @@ fn accepts_inspecting_the_capture_facts_of_each_lambda_in_a_function() {
          }",
     );
     let sai = sai(&project);
+    call(
+        &sai,
+        "sai.initialize",
+        json!({ "supported_schema_versions": ["1.43.0"] }),
+    );
     let inspected = call(
         &sai,
         "symbol.inspect",
@@ -165,6 +214,12 @@ fn accepts_inspecting_the_capture_facts_of_each_lambda_in_a_function() {
         "{inspected}"
     );
     assert_eq!(add["environment"]["fields"][1]["offset"], 8, "{inspected}");
+    // From 1.43.0 a field's type is a `TypeExpr`, as in `layout.inspect`.
+    assert_eq!(
+        add["environment"]["fields"][1]["type"],
+        json!({ "kind": "primitive", "name": "i32" }),
+        "{inspected}"
+    );
     assert_eq!(closures[1]["environment"]["size"], 0, "{inspected}");
     let copy_sites = add["copy_sites"].as_array().expect("copy sites");
     assert_eq!(copy_sites.len(), 1, "{inspected}");
@@ -654,9 +709,10 @@ fn accepts_inspecting_written_and_implied_variant_codes() {
     );
 }
 
-// `symbol.inspect` gives each O0004 between two index
-// projections its disjointness proof (1.7.0); the O0004 stays. A 1.6.0
-// client doesn't get the field.
+// `symbol.inspect` gives each pair of index projections the checker
+// compared its disjointness proof (1.7.0): the proven pair is accepted,
+// the unknown one is O0004 (07 §16.03). A 1.6.0 client doesn't get the
+// field.
 #[test]
 fn accepts_inspecting_the_index_disjointness_proof_of_each_conflict() {
     let project = temp_project(
@@ -687,11 +743,7 @@ fn accepts_inspecting_the_index_disjointness_proof_of_each_conflict() {
         .iter()
         .map(|diagnostic| diagnostic["code"].as_str().unwrap())
         .collect();
-    assert_eq!(
-        codes,
-        ["O0004", "O0004"],
-        "a proof is a fact, not an acceptance"
-    );
+    assert_eq!(codes, ["O0004"], "only the unknown pair is reported");
 
     call(
         &sai,

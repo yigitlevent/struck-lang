@@ -98,10 +98,10 @@ fn accepts_capture_kinds_follow_the_captured_type_and_use() {
         "type Bin = { value: i32; }",
         "let main(): i32 {\
             let count = 1;\
-            let Total = Bin { value: 1 };\
+            let total = Bin { value: 1 };\
             let mut written = Bin { value: 2 };\
             let owned = Bin { value: 3 };\
-            let read = () => { return count + Total.value; };\
+            let read = () => { return count + total.value; };\
             let write = () => { written.value = 5; };\
             let take = move () => { return owned.value; };\
             return read();\
@@ -119,9 +119,9 @@ fn accepts_capture_kinds_follow_the_captured_type_and_use() {
     assert_eq!(
         kinds,
         [
-            ("Total".to_owned(), CaptureKind::Borrow),
             ("count".to_owned(), CaptureKind::Copy),
             ("owned".to_owned(), CaptureKind::Move),
+            ("total".to_owned(), CaptureKind::Borrow),
             ("written".to_owned(), CaptureKind::BorrowMutable),
         ],
         "{:?}",

@@ -79,10 +79,10 @@ fn accepts_an_abort_that_runs_no_destructors_natively() {
 fn accepts_globals_initialized_on_first_use_natively() {
     returns(
         "let twice(n: i32): i32 { return n * 2; }\
-         let base = twice(21);\
+         let BASE = twice(21);\
          let mut count = twice(1);\
-         let unused = twice(2147483647);\
-         let main(): i32 { count += 1; return base + count + base; }",
+         let UNUSED = twice(2147483647);\
+         let main(): i32 { count += 1; return BASE + count + BASE; }",
         "87",
     );
 }
@@ -91,8 +91,8 @@ fn accepts_globals_initialized_on_first_use_natively() {
 fn accepts_a_global_initializer_that_aborts_on_first_use_natively() {
     aborts(
         "let twice(n: i32): i32 { return n * 2; }\
-         let big = twice(2147483647);\
-         let main(): i32 { let before = 1; return before + big; }",
+         let BIG = twice(2147483647);\
+         let main(): i32 { let before = 1; return before + BIG; }",
         "overflow at src/main.sr:1:33",
     );
 }
@@ -102,14 +102,14 @@ fn accepts_a_global_initializer_that_aborts_on_first_use_natively() {
 #[test]
 fn accepts_a_borrow_of_a_module_level_string() {
     prints(
-        "let greeting = String.from(\"hi\");\
-         let limit = 3;\
+        "let GREETING = String.from(\"hi\");\
+         let LIMIT = 3;\
          let first(n: i32): i32 { return n; }\
          let main(): unit {\
-           print(greeting);\
-           let again: View<String<Global>> = greeting;\
+           print(GREETING);\
+           let again: View<String<Global>> = GREETING;\
            print(again);\
-           let n = first(limit);\
+           let n = first(LIMIT);\
            if (n == 3) { print(\"three\"); }\
          }",
         &["hi", "hi", "three"],
@@ -119,9 +119,9 @@ fn accepts_a_borrow_of_a_module_level_string() {
 #[test]
 fn accepts_an_interpolated_literal_at_module_level() {
     prints(
-        "let name = \"world\";\
-         let greeting: String = \"hello {name}!\";\
-         let main(): unit { print(greeting); }",
+        "let NAME = \"world\";\
+         let GREETING: String = \"hello {NAME}!\";\
+         let main(): unit { print(GREETING); }",
         &["hello world!"],
     );
 }
@@ -130,12 +130,29 @@ fn accepts_an_interpolated_literal_at_module_level() {
 fn accepts_a_borrow_of_a_field_of_a_module_level_record() {
     prints_project(
         "type Config = { pub name: String; pub level: i32; }",
-        "let config = Config { name: String.from(\"prod\"); level: 2; };\
+        "let CONFIG = Config { name: String.from(\"prod\"); level: 2; };\
          let level(n: i32): i32 { return n; }\
          let main(): unit {\
-           print(config.name);\
-           if (level(config.level) == 2) { print(\"two\"); }\
+           print(CONFIG.name);\
+           if (level(CONFIG.level) == 2) { print(\"two\"); }\
          }",
         &["prod", "two"],
+    );
+}
+
+// A record whose construction leaves partway destroys the fields it
+// initialized, in reverse of their initialization order (02 §06.05).
+#[test]
+fn accepts_a_partly_built_record_destroyed_in_reverse_natively() {
+    logs(
+        "type Three = { a: Guard; b: Guard; c: Guard; }",
+        "let half(n: i32): Option<i32> { if (n > 0) { return Option.None; } return Option.Some(n); }\
+         let make(n: i32): Option<Three> {\
+           let t = Three { a: Guard { id: 1; }; b: Guard { id: 2; }; c: Guard { id: half(n) |> try; } };\
+           return Option.Some(t);\
+         }\
+         let main(): i32 { let r = make(5); return 0; }",
+        "0",
+        &["Guard { id: 2 }", "Guard { id: 1 }"],
     );
 }

@@ -91,10 +91,19 @@ pub(super) fn check_data_type(
 
 /// The diagnostic code for a record that cannot cross the C ABI: `B0001`
 /// when the `@repr(C)` guarantee is missing, `A0001` for field types with no
-/// C mapping. Recurses through nested records.
+/// C mapping. Recurses through nested records; a record that holds itself
+/// has no size, so no layout: `B0001`.
 pub(super) fn record_crossing_code(
     entry: &RecordEntry,
     records: &BTreeMap<SymbolKey, RecordEntry>,
+) -> Option<&'static str> {
+    crossing_code(entry, records, &mut Vec::new())
+}
+
+fn crossing_code<'r>(
+    entry: &'r RecordEntry,
+    records: &'r BTreeMap<SymbolKey, RecordEntry>,
+    visiting: &mut Vec<&'r SymbolKey>,
 ) -> Option<&'static str> {
     if !has_repr_c(&entry.attributes) {
         return Some("B0001");
@@ -109,11 +118,17 @@ pub(super) fn record_crossing_code(
             | Type::Float { .. } => {}
             Type::Str => return Some("A0001"),
             Type::Named(key, arguments) if arguments.is_empty() => {
-                let Some(nested) = records.get(key) else {
+                let Some((key, nested)) = records.get_key_value(key) else {
                     return Some("A0001");
                 };
-                if let Some(code) = record_crossing_code(nested, records) {
-                    return Some(code);
+                if visiting.contains(&key) {
+                    return Some("B0001");
+                }
+                visiting.push(key);
+                let code = crossing_code(nested, records, visiting);
+                visiting.pop();
+                if code.is_some() {
+                    return code;
                 }
             }
             _ => return Some("A0001"),
@@ -241,6 +256,26 @@ pub(super) fn resolve_type_expr(
     aliases: &BTreeMap<NodeKey, Type>,
     expr: &TypeExpression,
 ) -> Type {
+    // `(A, B)` names no symbol: its elements are its arguments.
+    if expr.tuple {
+        let elements = expr
+            .arguments
+            .iter()
+            .map(|argument| resolve_type_expr(module, references, aliases, argument))
+            .collect();
+        return with_references(Type::Tuple(elements), expr);
+    }
+    // `dyn Fn(A) -> R` names no symbol either.
+    if let Some(callable) = &expr.callable {
+        let resolve = |argument| resolve_type_expr(module, references, aliases, argument);
+        let function = Type::DynamicFunction {
+            parameters: callable.parameters.iter().map(resolve).collect(),
+            result: Box::new(resolve(&callable.result)),
+            effects: callable.effects,
+            capabilities: expr.capabilities,
+        };
+        return with_references(function, expr);
+    }
     let Some(ReferenceTarget::Global(key)) = references.get(&module.key(expr.id)) else {
         return Type::Error;
     };
@@ -257,7 +292,11 @@ pub(super) fn resolve_type_expr(
             .collect();
         Type::Named(key.clone(), arguments)
     };
-    let mut ty = base;
+    with_references(base, expr)
+}
+
+/// `ty` behind each reference marker `expr` writes.
+fn with_references(mut ty: Type, expr: &TypeExpression) -> Type {
     for reference in expr.references.iter().rev() {
         ty = Type::Reference {
             mutable: *reference == crate::ast::ReferenceKind::Mutable,

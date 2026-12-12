@@ -90,6 +90,19 @@ pub const MAX_NESTING: usize = 256;
 enum ParsedStatement {
     Statement(Statement),
     Tail(Expression),
+    /// `let <pattern> = <value> else <block>;`, which takes the rest of
+    /// its block (06 §15.10 "Let-else").
+    LetElse(LetElse),
+}
+
+/// A let-else statement before the rest of its block joins it.
+struct LetElse {
+    pattern: Pattern,
+    value: Expression,
+    otherwise: Block,
+    /// Where the `else` keyword is: the `_` arm's pattern.
+    else_span: Span,
+    span: Span,
 }
 
 mod block;

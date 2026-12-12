@@ -144,3 +144,21 @@ fn rejects_nominal_types_that_are_each_others_base() {
     );
     assert!(codes.contains(&"T0030".to_owned()), "{codes:?}");
 }
+
+// 06 §15.06 "The declaration decides the call form": a function without `this` is called
+// through its type.
+#[test]
+fn rejects_a_function_without_this_called_on_a_value() {
+    let diagnostics = check_source(
+        "type Rect = { w: f32; }\nimpl Rect = { let unit(): Rect; let area(this): f32; }",
+        "impl Rect = { let unit() { return Rect { w: 1.0; }; } let area(this) { return this.w; } }\n\
+         let main(): f32 { let r = Rect.unit(); let s = r.unit(); return s.area() + Rect.area(r); }",
+    );
+    let found: Vec<_> = diagnostics.iter().filter(|d| d.code == "T0099").collect();
+    assert!(found.len() == 1, "one T0099, at `r.unit` {diagnostics:?}");
+    let repair = &found[0].repairs[0];
+    assert!(
+        repair.edits[0].replacement == "Rect",
+        "the repair writes the type {repair:?}"
+    );
+}

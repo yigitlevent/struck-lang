@@ -25,6 +25,7 @@ mod fn_bounds;
 mod funcs;
 pub(crate) mod generic_impls;
 mod generics;
+pub use generics::is_unsized_view_target;
 mod globals;
 pub(crate) use generics::{holds_borrow, substitute};
 pub use generics::{Generic, Instantiation};
@@ -45,6 +46,7 @@ mod places;
 mod projection;
 mod stages;
 pub(crate) use projection::normalize_projections;
+mod leaving_closures;
 mod propagation;
 mod setup;
 mod symbols;
@@ -393,6 +395,11 @@ pub struct TypeCheckOutput {
     pub bound_receivers: BTreeMap<NodeKey, ReceiverMode>,
     /// Each method call, keyed by its callee expression.
     pub method_calls: BTreeMap<NodeKey, MethodCall>,
+    /// Each operator on a type that takes operator traits (01 §05.04.02),
+    /// by the operator's node (a compound assignment's by its target):
+    /// the trait arguments of the impl or bound it calls, in the caller's
+    /// type parameters.
+    pub operator_impls: BTreeMap<NodeKey, Vec<Type>>,
     /// Each short pipeline stage, keyed by its name expression (06 §15.08
     /// "Pipeline-directed names").
     pub pipeline_names: BTreeMap<NodeKey, PipelineName>,
@@ -418,6 +425,12 @@ pub struct TypeCheckOutput {
     pub declared_shapes: BTreeMap<SymbolKey, DeclaredShape>,
     /// The call arguments passed for an `Fn`-bounded type parameter: a generic body may call them more than once.
     pub fn_bound_arguments: BTreeSet<NodeKey>,
+    /// The call arguments given to a parameter that runs on another thread
+    /// (03 §09.02 "Closures that leave their scope").
+    pub thread_arguments: BTreeSet<NodeKey>,
+    /// The `move` parameters that run on another thread: each function's
+    /// key and the parameter's name.
+    pub thread_parameters: BTreeSet<(SymbolKey, String)>,
     /// Each `Union.toText(value)` call, by its call expression: its `str`
     /// is static text, borrowing nothing (06 §15.05.01 "Text").
     pub text_calls: BTreeSet<NodeKey>,
@@ -640,7 +653,9 @@ impl<'a> TypeChecker<'a> {
         self.default_literal_variables();
         self.check_unresolved_inference_sites();
         self.check_tables();
+        self.leaving_captures();
         self.finish_captures();
+        self.check_closure_type_arguments();
         self.check_capabilities();
         let thread_safety = self.thread_safety_of_types();
         let closure_thread_safety = self.thread_safety_of_closures();
@@ -720,6 +735,13 @@ impl<'a> TypeChecker<'a> {
             .filter(|(node, _)| !self.output.elaborations.contains_key(node))
             .collect();
         let moved_places = self.taking_ownership(given_places);
+        let operator_impls = std::mem::take(&mut self.output.operator_impls)
+            .into_iter()
+            .map(|(node, arguments)| {
+                let arguments = arguments.iter().map(|ty| self.resolve_type(ty)).collect();
+                (node, arguments)
+            })
+            .collect();
         let by_value_parameters = std::mem::take(&mut self.output.by_value_parameters);
         let moved_parameters = self.taking_ownership(by_value_parameters);
         TypeCheckOutput {
@@ -735,6 +757,7 @@ impl<'a> TypeChecker<'a> {
             implementations: self.declarations.implementations,
             bound_receivers: self.output.bound_receivers,
             method_calls: self.output.method_calls,
+            operator_impls,
             pipeline_names: self.output.pipeline_names,
             impl_patterns: self.declarations.impl_patterns,
             impl_trait_arguments: self.declarations.impl_trait_arguments,
@@ -744,6 +767,8 @@ impl<'a> TypeChecker<'a> {
             union_codes: self.declarations.union_codes,
             declared_shapes: self.declarations.declared_shapes,
             fn_bound_arguments: self.output.fn_bound_arguments,
+            thread_arguments: self.output.thread_arguments,
+            thread_parameters: self.output.thread_parameters,
             text_calls: self.output.text_calls,
             dynamic_coercions,
             view_coercions: self.output.view_coercions,
@@ -832,6 +857,11 @@ fn expression_always_returns(
     diverges: &dyn Fn(&Expression) -> bool,
 ) -> bool {
     match &expression.kind {
+        // A let-else's `else` block leaves, or T0096 says so: the rest of
+        // the block decides (06 §15.10 "Let-else").
+        ExpressionKind::Match { arms, .. } if arms.first().is_some_and(|arm| arm.from_let_else) => {
+            block_always_returns(&arms[0].block, diverges)
+        }
         ExpressionKind::Match { arms, .. } => {
             !arms.is_empty()
                 && arms

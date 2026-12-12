@@ -452,7 +452,7 @@ fn accepts_no_move_error_in_a_caller_of_a_function_with_a_broken_signature() {
 fn accepts_no_later_pass_in_a_file_with_an_error_outside_every_function() {
     let diagnostics = check_source(
         "type Bin = { value: i32; }",
-        "let limit: i32 = true;\
+        "let LIMIT: i32 = true;\
          let consume(move value: Bin) { }\
          let main(move value: Bin): i32 { consume(move value); consume(move value); return 0; }",
     );

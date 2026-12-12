@@ -539,6 +539,15 @@ pub(crate) enum Value<'a> {
     /// A scalar's built-in method (`wrappingAdd`), called with the scalar
     /// first: the callee of `n.wrappingAdd($)`.
     Builtin(String),
+    /// An index-checked prelude operation named as a value (`Vec.remove`):
+    /// its body, its type's name, and the place that named it, which its
+    /// check names (04 §11.02.11 "Function values").
+    Checked {
+        module: ModuleId,
+        function: &'a Function,
+        ty: String,
+        range: SourceRange,
+    },
     /// A box: its heap cell, and the arena it is in, if any. Only one
     /// owner holds it; a moved box leaves `Moved` behind.
     Box {
@@ -614,6 +623,7 @@ impl Value<'_> {
                 | Value::Ref(_)
                 | Value::Function(..)
                 | Value::Builtin(_)
+                | Value::Checked { .. }
                 | Value::Handle { .. }
         )
     }
@@ -700,7 +710,9 @@ impl fmt::Display for Value<'_> {
                 Err(_) => write!(f, "&<invalid>"),
             },
             Value::Function(_, function) => write!(f, "fn {}", function.name),
-            Value::Closure(_) | Value::Partial(..) | Value::Builtin(_) => write!(f, "closure"),
+            Value::Closure(_) | Value::Partial(..) | Value::Builtin(_) | Value::Checked { .. } => {
+                write!(f, "closure")
+            }
             Value::Box { cell, .. } => write!(f, "Box({})", cell.borrow()),
             Value::Arena(_) => write!(f, "Arena"),
             Value::Shared(block) => write!(f, "Shared({})", block.value.borrow()),

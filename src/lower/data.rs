@@ -406,6 +406,17 @@ impl<'a> FnLowerer<'_, 'a> {
         fields: &'a [RecordInitializer],
         loc: Loc,
     ) -> Lowered<Value> {
+        // The fields first: a lambda among them makes the closure type
+        // the record's type may take as an argument (`Holder<F>`).
+        let mut values: Vec<(String, Operand)> = Vec::new();
+        for field in fields {
+            if let RecordInitializer::Field { name, value, .. } = field {
+                let Some(value) = self.expression(value)? else {
+                    return Ok(None);
+                };
+                values.push((name.clone(), value));
+            }
+        }
         let ty = self.type_of(expression)?;
         let IrType::Named(index) = ty else {
             return Err(self.error(expression.span, "a record whose type isn't named"));
@@ -419,15 +430,6 @@ impl<'a> FnLowerer<'_, 'a> {
             .collect();
         let variant = self.record_variant(expression, &ty, &names)?;
         let declared = self.cx.field_names(&ty, variant);
-        let mut values: Vec<(String, Operand)> = Vec::new();
-        for field in fields {
-            if let RecordInitializer::Field { name, value, .. } = field {
-                let Some(value) = self.expression(value)? else {
-                    return Ok(None);
-                };
-                values.push((name.clone(), value));
-            }
-        }
         for field in fields {
             let RecordInitializer::Update(base) = field else {
                 continue;
@@ -547,6 +549,24 @@ impl<'a> FnLowerer<'_, 'a> {
                 Some(checked) => self.ir_type(&checked, operand.span)? == **target,
             };
             if by_reference {
+                return Ok(Some(self.temp(
+                    pointer.clone(),
+                    Rvalue::Use(Operand::Copy(place)),
+                    loc,
+                )));
+            }
+        }
+        // `View<str>` is `str` (02 §06.01.07): reading a `View<T>` element
+        // of a generic body at `T = str` passes the `str` itself.
+        if let (
+            false,
+            Some(Type::Reference {
+                mutable: false,
+                target,
+            }),
+        ) = (mutable, self.checked_type(self.key(operand.id)))
+        {
+            if crate::typecheck::is_unsized_view_target(&target) {
                 return Ok(Some(self.temp(
                     pointer.clone(),
                     Rvalue::Use(Operand::Copy(place)),

@@ -212,9 +212,22 @@ impl<'a> TypeChecker<'a> {
 
         if let Some(tail) = &block.tail {
             self.infer_expression(module_index, tail, expected)
+        } else if self.block_leaves(module_index, block) {
+            // A block that leaves on every path gives no value: it meets
+            // every type, as a `panic` does (01 §05.02 "`never`").
+            Type::Never
         } else {
             Type::Unit
         }
+    }
+
+    /// Whether every path through `block` returns or reaches a call of
+    /// type `never`.
+    pub(super) fn block_leaves(&self, module_index: usize, block: &Block) -> bool {
+        let module = &self.project.modules[module_index];
+        block_always_returns(block, &|expression| {
+            self.output.diverging.contains(&module.key(expression.id))
+        })
     }
 
     /// Checks one statement of a block.
@@ -709,8 +722,18 @@ impl<'a> TypeChecker<'a> {
             |this| this.infer_expression(module_index, target, None),
         );
         if operators::takes_operator_traits(&self.resolve_type(&target_type)) {
-            let value_type = self.infer_expression(module_index, value, None);
+            let hint = match operators::assignment_trait(op) {
+                Some((trait_name, _)) if super::infer::is_number_literal(value) => self
+                    .literal_operand_hint(
+                        &target_type,
+                        trait_name,
+                        super::infer::has_float_literal(value),
+                    ),
+                _ => None,
+            };
+            let value_type = self.infer_expression(module_index, value, hint);
             self.check_assignment_operator(
+                module.key(target.id),
                 op,
                 &target_type,
                 &value_type,

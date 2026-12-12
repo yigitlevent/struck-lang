@@ -29,6 +29,25 @@ fn accepts_a_thread_that_owns_a_vec_and_gives_it_back() {
     );
 }
 
+// A lambda given to a `move` parameter that reaches `Thread.spawn` through
+// two functions moves its captures (03 §09.02 "Closures that leave their
+// scope").
+#[test]
+fn accepts_a_lambda_spawned_through_two_functions_natively() {
+    returns(
+        "let start<F: Send + Fn() -> usize>(move f: F): JoinHandle<usize> { return Thread.spawn(move f); }\
+         let launch<F: Send + Fn() -> usize>(move f: F): JoinHandle<usize> { return start(move f); }\
+         let main(): usize {\
+           let mut v: Vec<i32> = Vec.new();\
+           Vec.push(mut v, 1);\
+           Vec.push(mut v, 2);\
+           let h = launch(() => { return Vec.len(v); });\
+           return JoinHandle.join(move h);\
+         }",
+        "2",
+    );
+}
+
 #[test]
 fn accepts_one_abort_report_when_two_threads_abort() {
     aborts(

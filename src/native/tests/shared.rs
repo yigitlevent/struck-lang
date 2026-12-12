@@ -75,13 +75,13 @@ fn accepts_rc_get_mut_only_with_one_owner_with(shared: &dyn Fn(&str) -> String) 
            let mut a = Rc.new(1);\
            let b = a.clone();\
            let shared = set(mut a, 5);\
-           let shared_read = read(move b);\
+           let sharedRead = read(move b);\
            let alone = set(mut a, 9);\
            let w = Rc.downgrade(a);\
            let watched = set(mut a, 11);\
            let mut total = 0;\
            if (!shared) { total = total + 1; }\
-           if (shared_read == -1) { total = total + 10; }\
+           if (sharedRead == -1) { total = total + 10; }\
            if (alone) { total = total + 100; }\
            if (!watched) { total = total + 1000; }\
            return total + read(move a);\

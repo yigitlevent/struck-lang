@@ -12,6 +12,35 @@ fn accepts_records_that_only_use_a_cyclic_record() {
     assert_eq!(codes(&diagnostics), ["T0030"], "{diagnostics:?}");
 }
 
+// A type argument a type holds by value is stored by value too: `Option`,
+// a tuple and `Array` hold theirs inline, `Box` and `Vec` on the heap
+// (01 §05.03).
+#[test]
+fn rejects_records_that_hold_themselves_through_a_type_argument() {
+    for fields in [
+        "next: Option<L>;",
+        "pair: (L, i32);",
+        "two: Array<L, 2>;",
+        "nested: Option<Option<L>>;",
+        "either: Result<i32, L>;",
+    ] {
+        let diagnostics = check_source(&format!("type L = {{ v: i32; {fields} }}"), "");
+        assert_eq!(codes(&diagnostics), ["T0030"], "{fields} {diagnostics:?}");
+    }
+}
+
+#[test]
+fn accepts_records_that_hold_themselves_on_the_heap() {
+    for fields in [
+        "next: Option<Box<L>>;",
+        "children: Vec<L>;",
+        "shared: Option<Rc<L>>;",
+    ] {
+        let diagnostics = check_source(&format!("type L = {{ v: i32; {fields} }}"), "");
+        assert!(diagnostics.is_empty(), "{fields} {diagnostics:?}");
+    }
+}
+
 #[test]
 fn accepts_writing_a_field_through_a_mutable_reference_parameter() {
     let diagnostics = check_source(BOX_TYPE, "let f(mut x: Bin): i32 { x.v = 2; return 0; }");
@@ -64,7 +93,7 @@ fn rejects_a_reference_field_or_module_level_borrow_by_its_rule() {
         ),
         (
             "",
-            "let base = 1; let shared: View<i32> = base;",
+            "let BASE = 1; let SHARED: View<i32> = BASE;",
             "a module-level binding cannot hold a view",
         ),
     ];
@@ -94,7 +123,7 @@ fn rejects_a_borrow_of_a_mutable_global() {
 fn rejects_a_mutable_borrow_of_a_global() {
     let diagnostics = check_source(
         "",
-        "let count = 1; let bump(mut n: i32): unit { n = n + 1; } let main(): unit { let r: ViewMut<i32> = count; bump(mut r); }",
+        "let COUNT = 1; let bump(mut n: i32): unit { n = n + 1; } let main(): unit { let r: ViewMut<i32> = COUNT; bump(mut r); }",
     );
     assert!(has_code(&diagnostics, "T0073"), "{diagnostics:?}");
 }
@@ -105,7 +134,36 @@ fn rejects_a_mutable_borrow_of_a_global() {
 fn rejects_a_module_level_binding_that_borrows_a_global() {
     let diagnostics = check_source(
         "",
-        "let x = 5; let r: View<i32> = x; let main(): i32 { return r; }",
+        "let X = 5; let R: View<i32> = X; let main(): i32 { return R; }",
     );
     assert!(has_code(&diagnostics, "T0024"), "{diagnostics:?}");
+}
+
+// A closure holds the views it captures, and only those (02 §06.01.01
+// rule 5): one that copies or moves its captures may be a
+// user type's type argument.
+#[test]
+fn accepts_a_closure_without_views_as_a_user_type_argument() {
+    for body in [
+        "let h = Holder { f: move (x: usize) => { return x * 10; } }; return (h.f)(2);",
+        "let v: Vec<i32> = Vec.new(); let h = Holder { f: () => { return Vec.len(v); } }; return (h.f)();",
+        "let n: usize = 3; let c = () => { return n; }; let h = Holder { f: c }; return (h.f)();",
+    ] {
+        let diagnostics = check_source(
+            "type Holder<F> = { f: F; }",
+            &format!("let main(): usize {{ {body} }}"),
+        );
+        assert!(diagnostics.is_empty(), "{body}: {diagnostics:?}");
+    }
+}
+
+#[test]
+fn rejects_a_closure_that_holds_a_view_as_a_user_type_argument() {
+    for source in [
+        "let count(v: Vec<i32>): usize { let h = Holder { f: () => { return Vec.len(v); } }; return (h.f)(); }",
+        "let main(): usize { let v: Vec<i32> = Vec.new(); let c = () => { return Vec.len(v); }; let h = Holder { f: c }; return (h.f)(); }",
+    ] {
+        let diagnostics = check_source("type Holder<F> = { f: F; }", source);
+        assert!(has_code(&diagnostics, "T0024"), "{source}: {diagnostics:?}");
+    }
 }

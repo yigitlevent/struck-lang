@@ -708,6 +708,12 @@ impl<'a> Interpreter<'a> {
                 result
             }
             Value::Builtin(name) => self.builtin_method(&name, arguments, range),
+            Value::Checked {
+                module,
+                function,
+                ty,
+                range,
+            } => self.run_prelude_body((module, function), &ty, arguments, range),
             Value::Partial(inner, holes) => {
                 let mut given = arguments.into_iter();
                 let mut full = Vec::new();
@@ -878,6 +884,49 @@ impl<'a> Interpreter<'a> {
         let (Value::Record { ty, .. } | Value::Variant { ty, .. }) = value else {
             return method;
         };
+        let wanted = self
+            .checked
+            .analysis
+            .types
+            .method_calls
+            .get(&self.key(callee.id))
+            .map(|call| call.trait_arguments.as_slice());
+        self.pick_overload(method, ty, receiver, name, wanted)
+    }
+
+    /// The method `name` an operator on a value of the user type `ty`
+    /// calls: of `ty`'s impls, the one the checker picked for the
+    /// operator at `site` (01 §05.04.02 "How an operator is resolved").
+    fn operator_overload(
+        &self,
+        ty: &SymbolKey,
+        site: &Expression,
+        receiver: &Expression,
+        name: &str,
+    ) -> Eval<'a, Method<'a>> {
+        let method = self.method(ty, name)?;
+        let wanted = self
+            .checked
+            .analysis
+            .types
+            .operator_impls
+            .get(&self.key(site.id))
+            .map(Vec::as_slice);
+        Ok(self.pick_overload(method, ty, receiver, name, wanted))
+    }
+
+    /// Of the impls of `ty` that have a method `name`, the one whose
+    /// target the receiver's checked type matches and whose trait
+    /// arguments are `wanted`, in this frame's type parameters; `method`
+    /// when only one impl has it.
+    fn pick_overload(
+        &self,
+        method: Method<'a>,
+        ty: &SymbolKey,
+        receiver: &Expression,
+        name: &str,
+        wanted: Option<&[Type]>,
+    ) -> Method<'a> {
         let Some(candidates) = self.index.overloads.get(&(ty.clone(), name.to_owned())) else {
             return method;
         };
@@ -888,16 +937,15 @@ impl<'a> Interpreter<'a> {
             .unwrap_or_default();
         let types = &self.checked.analysis.types;
         let receiver_type = self.receiver_type(receiver);
-        let wanted: Option<Vec<Type>> = types
-            .method_calls
-            .get(&self.key(callee.id))
-            .filter(|call| !call.trait_arguments.is_empty())
-            .map(|call| {
-                call.trait_arguments
-                    .iter()
-                    .map(|argument| self.checked.analysis.types.instantiate(argument, &subst))
-                    .collect()
-            });
+        let wanted: Option<Vec<Type>> =
+            wanted
+                .filter(|arguments| !arguments.is_empty())
+                .map(|arguments| {
+                    arguments
+                        .iter()
+                        .map(|argument| types.instantiate(argument, &subst))
+                        .collect()
+                });
         candidates
             .iter()
             .find(|candidate| {
@@ -1852,7 +1900,7 @@ impl<'a> Interpreter<'a> {
                 BinaryOperator::Remainder => "remAssign",
                 _ => return fault("compound assignment operator"),
             };
-            let method = self.method(ty, name)?;
+            let method = self.operator_overload(ty, target, target, name)?;
             let range = self.range(target.span);
             let result = self.call_value(
                 Value::Function(method.module, method.body),
@@ -2012,7 +2060,8 @@ impl<'a> Interpreter<'a> {
             return self.element_place(base, index).map(Some);
         };
         // `g[i]` on a user type: `*g.index(i)` (01 §05.04).
-        let method = self.method(&ty, if write { "indexMut" } else { "index" })?;
+        let name = if write { "indexMut" } else { "index" };
+        let method = self.operator_overload(&ty, expression, value, name)?;
         let at = self.expression(index)?;
         let range = self.range(expression.span);
         match self.apply(
@@ -2145,6 +2194,16 @@ impl<'a> Interpreter<'a> {
                 });
             }
             let method = self.method(&ty, name)?;
+            let checked =
+                crate::project::index_check(&ty.name, name) != crate::project::IndexCheck::None;
+            if checked && crate::typecheck::is_prelude_type(&ty, &ty.name) {
+                return Ok(Value::Checked {
+                    module: method.module,
+                    function: method.body,
+                    ty: ty.name.clone(),
+                    range: self.range(expression.span),
+                });
+            }
             return Ok(Value::Function(method.module, method.body));
         }
         // `S.area` in a body generic over `S` (03 §09.01): the method of the
@@ -2539,7 +2598,7 @@ impl<'a> Interpreter<'a> {
                         } else {
                             "neg"
                         };
-                        self.operator_method(name, vec![value], range)
+                        self.operator_method((expression, operand), name, vec![value], range)
                     }
                     (_, other) => fault(format!("`{operator:?}` on `{other}`")),
                 }
@@ -2548,8 +2607,11 @@ impl<'a> Interpreter<'a> {
     }
 
     /// Calls an operator trait's method on its first argument's type.
+    /// `site` is the operator and `receiver` its first operand, for the
+    /// impl the checker picked.
     fn operator_method(
         &mut self,
+        (site, receiver): (&Expression, &Expression),
         name: &str,
         arguments: Vec<Value<'a>>,
         range: SourceRange,
@@ -2560,7 +2622,13 @@ impl<'a> Interpreter<'a> {
             while let Value::Ref(place) = first {
                 first = peek(&place)?;
             }
-            method = self.method_for(&first, name);
+            method = match &first {
+                Value::Record { ty, .. } | Value::Variant { ty, .. } => {
+                    self.operator_overload(ty, site, receiver, name).ok()
+                }
+                _ => None,
+            }
+            .or_else(|| self.method_for(&first, name));
         }
         let Some(method) = method else {
             return self.builtin_method(name, arguments, range);
@@ -2636,7 +2704,7 @@ impl<'a> Interpreter<'a> {
                         BinaryOperator::Divide => "div",
                         _ => "rem",
                     };
-                    return self.operator_method(name, vec![a, b], range);
+                    return self.operator_method((expression, left), name, vec![a, b], range);
                 }
                 self.arithmetic(operator, a, b, range)
             }

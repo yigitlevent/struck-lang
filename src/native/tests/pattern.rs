@@ -259,3 +259,27 @@ fn accepts_a_union_mixing_literal_and_named_variants_natively() {
         "740",
     );
 }
+
+// 06 §15.10 "Let-else": each binding holds for the rest of its block, and
+// the `else` block leaves by `return` or `panic`.
+#[test]
+fn accepts_let_else_natively() {
+    returns(
+        "let pick(o: Option<i32>, p: (i32, i32)): i32 {\
+           let (a, b) = p else { return 0; };\
+           let .Some(x) = o else { panic(\"none\"); };\
+           return a + b + x;\
+         }\
+         let inner(o: Option<i32>, flag: bool): i32 {\
+           let v = match (flag) {\
+             true => { let .Some(x) = o else { return -1; }; x + 1 }\
+             false => { 0 }\
+           };\
+           return v;\
+         }\
+         let main(): i32 {\
+           return pick(.Some(1), (2, 3)) + inner(.Some(10), true) + inner(.None, true) + inner(.None, false);\
+         }",
+        "16",
+    );
+}

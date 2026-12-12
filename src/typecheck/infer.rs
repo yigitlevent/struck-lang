@@ -460,12 +460,14 @@ impl<'a> TypeChecker<'a> {
         let overloaded = operators::takes_operator_traits(&self.resolve_type(&operand_type));
         match operator {
             UnaryOperator::Not if overloaded => self.infer_unary_operator(
+                module.key(expression.id),
                 "Not",
                 "!",
                 &operand_type,
                 module.source.range(expression.span),
             ),
             UnaryOperator::Negative if overloaded => self.infer_unary_operator(
+                module.key(expression.id),
                 "Neg",
                 "-",
                 &operand_type,
@@ -768,6 +770,7 @@ impl<'a> TypeChecker<'a> {
             };
             let index_type = self.infer_expression(module_index, index, hint);
             let element = self.infer_index_operator(
+                module.key(expression.id),
                 &target,
                 &index_type,
                 module.source.range(expression.span),
@@ -1037,6 +1040,7 @@ impl<'a> TypeChecker<'a> {
                 if operators::takes_operator_traits(&self.resolve_type(&left_type)) =>
             {
                 self.infer_arithmetic_operator(
+                    module.key(expression.id),
                     operator,
                     &left_type,
                     &right_type,
@@ -1162,9 +1166,15 @@ impl<'a> TypeChecker<'a> {
             }
             // A hint of the wrong kind (a float for `1`) is not passed:
             // the operator's own check reports the mismatch once.
+            // `fraction + 2` with `when Add<i64>`: the impl's `Rhs`.
+            let overloaded = || {
+                let (trait_name, _) = operators::arithmetic_trait(operator)?;
+                this.literal_operand_hint(other?, trait_name, has_float_literal(operand))
+            };
             numeric(this, other)
                 .or_else(|| outer.clone())
                 .filter(|ty| this.is_float_hint(ty) == has_float_literal(operand))
+                .or_else(overloaded)
         };
         if (is_number_literal(left) || dot_variant(left))
             && !(is_number_literal(right) || dot_variant(right))
@@ -1861,14 +1871,30 @@ impl<'a> TypeChecker<'a> {
                             let mode = self.impl_receiver_mode(&resolved, name);
                             super::names::with_receiver(ty, &resolved, mode)
                         }
-                        Some(ty) => ty,
-                        None => self.field_type(
-                            module_index,
-                            &receiver,
-                            name,
-                            callee.span,
-                            type_qualifier,
-                        ),
+                        Some(ty) => {
+                            self.check_receiver_taken(module_index, value, &resolved, name);
+                            ty
+                        }
+                        // A field that holds a function value, `(job.run)()`:
+                        // lowering calls through its type (03 §09.01).
+                        None => {
+                            let ty = self.field_type(
+                                module_index,
+                                &receiver,
+                                name,
+                                callee.span,
+                                type_qualifier,
+                            );
+                            self.output
+                                .expression_types
+                                .insert(module.key(callee.id), ty.clone());
+                            self.output.expressions.push(TypedExpression {
+                                node: module.key(callee.id),
+                                range: module.source.range(callee.span),
+                                ty: ty.clone(),
+                            });
+                            ty
+                        }
                     };
                     // The receiver's type is still open: keep what a bound's
                     // method needs if it turns out to be a type parameter.

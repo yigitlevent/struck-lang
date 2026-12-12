@@ -38,6 +38,9 @@ pub(super) fn symbol_info(
                 .map(|parameter| OwnershipParameter {
                     name: parameter.name.clone(),
                     mode: parameter.passing,
+                    on_a_thread: checked
+                        .thread_parameters
+                        .contains(&(symbol.key.clone(), parameter.name.clone())),
                 })
                 .collect()
         })

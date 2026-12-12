@@ -154,3 +154,25 @@ fn accepts_a_rows_loop_with_a_call() {
     returns_project(BODIES, &source, "160");
     rows_each_pass(&source);
 }
+
+// Two elements at a loop index and an offset are lent to one call: the
+// proof makes them two addresses that don't alias (07 §16.03).
+#[test]
+fn accepts_a_loop_index_and_an_offset_lent_together_natively() {
+    returns(
+        "let order(mut low: i32, mut high: i32): unit {\
+           if (low > high) { let kept: i32 = low + 0; low = high; high = kept; }\
+         }\
+         let pass(mut v: Vec<i32>): unit {\
+           let mut i: usize = 0;\
+           while (i + 1 < Vec.len(v)) { order(mut v[i], mut v[i + 1]); i = i + 1; }\
+         }\
+         let main(): i32 {\
+           let mut v: Vec<i32> = Vec.new();\
+           Vec.push(mut v, 3); Vec.push(mut v, 1); Vec.push(mut v, 2);\
+           pass(mut v);\
+           return v[0] * 100 + v[1] * 10 + v[2];\
+         }",
+        "123",
+    );
+}
