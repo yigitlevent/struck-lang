@@ -937,7 +937,7 @@ impl<'a> Interpreter<'a> {
             }
         }
         if let ExpressionKind::Field { value: base, name } = &callee.kind {
-            if crate::typecheck::conversions::CONVERSIONS.contains(&name.as_str())
+            if crate::typecheck::conversions::is_number_conversion(name)
                 && matches!(&base.kind, ExpressionKind::Name(ty) if crate::typecheck::is_number_type_name(ty))
                 && !matches!(
                     self.index.references.get(&self.key(base.id)),

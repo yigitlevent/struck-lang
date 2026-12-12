@@ -379,9 +379,16 @@ impl<'a> TypeChecker<'a> {
             _ => None,
         };
         self.state.negated_literal = negated_integer.is_some();
-        // `-5` and `+5` pass a numeric expected type to the literal.
+        // `-5` and `+5` pass a numeric expected type to the literal, and
+        // the unknown that literal arms of a `match` share.
         let operand_expected = match operator {
-            UnaryOperator::Negative | UnaryOperator::Positive => self.number_hint(expected),
+            UnaryOperator::Negative | UnaryOperator::Positive => {
+                self.number_hint(expected).or_else(|| {
+                    expected
+                        .filter(|ty| matches!(self.resolve_type(ty), Type::Variable(_)))
+                        .cloned()
+                })
+            }
             // `&(x) => { … }` passes the `dyn Fn` it is borrowed as
             // to the lambda, which types its parameters from it.
             UnaryOperator::BorrowShared | UnaryOperator::BorrowMutable
@@ -766,8 +773,22 @@ impl<'a> TypeChecker<'a> {
     ) -> Type {
         let module = &self.project.modules[module_index];
         self.infer_expression(module_index, condition, Some(Type::Bool));
+        let then_tail = then_block.tail.as_ref().filter(|_| expected.is_none());
+        let outer = std::mem::replace(
+            &mut self.state.unguided_branch,
+            then_tail.map(|tail| module.key(tail.id)),
+        );
         let then_type = self.check_block_expecting(module_index, then_block, expected.clone());
-        let else_type = self.check_block_expecting(module_index, else_block, expected.clone());
+        let else_expected = expected
+            .clone()
+            .or_else(|| self.earlier_branch_type(std::slice::from_ref(&then_type)));
+        self.state.unguided_branch = else_block
+            .tail
+            .as_ref()
+            .filter(|_| else_expected.is_none())
+            .map(|tail| module.key(tail.id));
+        let else_type = self.check_block_expecting(module_index, else_block, else_expected);
+        self.state.unguided_branch = outer;
         self.join_branches(
             vec![then_type, else_type],
             module.source.range(expression.span),
@@ -1301,6 +1322,21 @@ impl<'a> TypeChecker<'a> {
                     .names_number_type(module, value)
                     .expect("checked the qualifier");
                 let ty = self.infer_conversion(module_index, call, callee, name, target, arguments);
+                self.expect_call_result(&ty, expected, module.source.range(span));
+                return Err(ty);
+            }
+            // `i32.floor(x)`: a float rounded into an integer type.
+            ExpressionKind::Field { value, name }
+                if conversions::ROUNDINGS.contains(&name.as_str())
+                    && explicit.is_none()
+                    && self
+                        .names_number_type(module, value)
+                        .is_some_and(|target| self.method_type(&target, name).is_none()) =>
+            {
+                let target = self
+                    .names_number_type(module, value)
+                    .expect("checked the qualifier");
+                let ty = self.infer_rounding(module_index, call, callee, name, target, arguments);
                 self.expect_call_result(&ty, expected, module.source.range(span));
                 return Err(ty);
             }

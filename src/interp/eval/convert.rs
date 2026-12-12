@@ -4,7 +4,8 @@
 //! wraps an integer to the target's width, truncates a float toward zero
 //! and saturates it at the target's bounds (NaN is 0), and rounds to the
 //! nearest float. `tryFrom` is `None` for a value outside the target's
-//! range, and for a NaN or infinite float.
+//! range, and for a NaN or infinite float. The roundings (`T.floor` and
+//! the others) round a float, then take it into `T` as `tryFrom` does.
 
 use super::*;
 
@@ -29,15 +30,20 @@ impl<'a> Interpreter<'a> {
             other => other,
         };
         let result = self.index.types.get(&self.key(call.id)).copied();
-        let target = match (name, result) {
-            ("tryFrom", Some(Type::Named(option, arguments))) if option.name == "Option" => {
+        let target = match result {
+            Some(Type::Named(option, arguments))
+                if name.starts_with("try") && option.name == "Option" =>
+            {
                 arguments.first()
             }
-            (_, ty) => ty,
+            ty => ty,
         };
         let Some(target) = target else {
             return fault(format!("`{name}` has no target type"));
         };
+        if let Some((rounding, tries)) = crate::typecheck::conversions::rounding(name) {
+            return self.rounding(call, name, rounding, tries, target, value);
+        }
         if let Type::Float { bits } = target {
             let wide = match value {
                 Value::Int(value, from) => from.to_f64(value),
@@ -67,6 +73,45 @@ impl<'a> Interpreter<'a> {
             ("tryFrom", None) => self.unit_variant("Option", "None"),
             (_, Some(value)) => Ok(Value::Int(value, ty)),
             (_, None) => fault(format!("`{name}` of a value that doesn't fit")),
+        }
+    }
+}
+
+impl<'a> Interpreter<'a> {
+    /// `target.name(value)`, which rounds the float `value` as `rounding`
+    /// says, then takes it into the integer type `target`: `None` from the
+    /// `try` form, else a panic, when it is no value of `target` (06 §15.09
+    /// "Float to integer").
+    fn rounding(
+        &self,
+        call: &'a Expression,
+        name: &str,
+        rounding: &str,
+        tries: bool,
+        target: &Type,
+        value: Value<'a>,
+    ) -> Eval<'a, Value<'a>> {
+        let Value::Float(float, _) = value else {
+            return fault(format!("`{name}` of `{value}`"));
+        };
+        let Some(ty) = IntType::of(target) else {
+            return fault(format!("`{name}` to a type that is no integer"));
+        };
+        let rounded = match rounding {
+            "floor" => float.floor(),
+            "ceil" => float.ceil(),
+            // Half away from zero.
+            "round" => float.round(),
+            _ => float.trunc(),
+        };
+        match (ty.exact_from_f64(rounded), tries) {
+            (Some(whole), true) => self.some(Value::Int(whole, ty)),
+            (None, true) => self.unit_variant("Option", "None"),
+            (Some(whole), false) => Ok(Value::Int(whole, ty)),
+            (None, false) => Err(Flow::Abort(Abort::Panic {
+                message: crate::typecheck::conversions::rounding_panic(name, target),
+                range: self.range(call.span),
+            })),
         }
     }
 }

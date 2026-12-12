@@ -987,7 +987,7 @@ const LOWERED_PRELUDE_TYPES: [&str; 40] = [
 /// Whether a call of `ty.name` is expanded where it is written instead of
 /// calling a function, so the operation has no function to name as a value.
 fn expands_in_place(ty: &SymbolKey, name: &str) -> bool {
-    if crate::typecheck::conversions::CONVERSIONS.contains(&name)
+    if crate::typecheck::conversions::is_number_conversion(name)
         && crate::typecheck::is_number_type_name(&ty.name)
     {
         return true;
@@ -2776,7 +2776,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
                 self.cx.index.references.get(&self.key(base.id)),
                 Some(ReferenceTarget::Local { .. })
             );
-            if crate::typecheck::conversions::CONVERSIONS.contains(&name.as_str())
+            if crate::typecheck::conversions::is_number_conversion(name)
                 && matches!(&base.kind, ExpressionKind::Name(ty) if crate::typecheck::is_number_type_name(ty))
                 && !local_base
                 && arguments.len() == 1
@@ -3280,6 +3280,9 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
     ) -> Lowered<Value> {
         if name == "tryFrom" {
             return self.try_from(call, argument, loc);
+        }
+        if crate::typecheck::conversions::rounding(name).is_some() {
+            return self.rounding(call, name, argument, loc);
         }
         let source = self.type_of(argument)?;
         let target = self.type_of(call)?;

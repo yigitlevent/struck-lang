@@ -923,6 +923,9 @@ impl<'a> Verifier<'a> {
                             || matches!(ty, IrType::Int(kind) if kind.signed())
                     }
                     UnOp::Not => matches!(ty, IrType::Int(_) | IrType::Bool),
+                    UnOp::Floor | UnOp::Ceil | UnOp::Round | UnOp::Trunc => {
+                        matches!(ty, IrType::Float(_))
+                    }
                 };
                 if !fits {
                     self.error(

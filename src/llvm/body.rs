@@ -437,6 +437,20 @@ impl FnEmitter<'_, '_> {
                     (UnOp::Neg, _) => self.value(format!("sub {text} 0, {value}")),
                     (UnOp::Not, IrType::Bool) => self.value(format!("xor i1 {value}, true")),
                     (UnOp::Not, _) => self.value(format!("xor {text} {value}, -1")),
+                    (UnOp::Floor | UnOp::Ceil | UnOp::Round | UnOp::Trunc, _) => {
+                        let name = match op {
+                            UnOp::Floor => "floor",
+                            UnOp::Ceil => "ceil",
+                            UnOp::Round => "round",
+                            _ => "trunc",
+                        };
+                        let suffix = if text == "float" { "f32" } else { "f64" };
+                        let intrinsic = format!("@llvm.{name}.{suffix}");
+                        self.emitter
+                            .intrinsics
+                            .insert(format!("declare {text} {intrinsic}({text})"));
+                        self.value(format!("call {text} {intrinsic}({text} {value})"))
+                    }
                 }
             }
             Rvalue::Compare(op, left, right) => {

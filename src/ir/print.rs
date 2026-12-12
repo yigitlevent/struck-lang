@@ -403,6 +403,10 @@ impl Printer<'_> {
                 let name = match op {
                     UnOp::Neg => "neg",
                     UnOp::Not => "not",
+                    UnOp::Floor => "floor",
+                    UnOp::Ceil => "ceil",
+                    UnOp::Round => "round",
+                    UnOp::Trunc => "trunc",
                 };
                 format!("{name} {}", self.operand(operand))
             }

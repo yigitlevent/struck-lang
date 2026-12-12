@@ -416,3 +416,68 @@ fn accepts_a_string_literal_union_from_and_to_text_natively() {
         &["ship", "unknown", "unknown", "star", "ship"],
     );
 }
+
+// 06 §15.09 "Float to integer": each rounding, natively and interpreted.
+#[test]
+fn accepts_float_to_integer_rounding_natively() {
+    prints(
+        include_str!(
+            "../../../tests/fixtures/conformance/conversions/valid/float-to-integer-rounding/src/main.sr"
+        ),
+        &["floor 2 -3 0", "ceil 3 -2 0", "round 3 -3 0", "trunc 2 -2 0"],
+    );
+}
+
+// The bounds of each integer type, from both float widths: the last value
+// in range rounds, and the first past it is `None`.
+#[test]
+fn accepts_roundings_at_the_bounds_of_each_integer_type_natively() {
+    returns(
+        "let count(value: Option<i64>): i64 {
+  return match (value) {
+    .Some(n) => { 1 }
+    .None => { 0 }
+  };
+}
+
+let wide(value: Option<u64>): i64 {
+  return match (value) {
+    .Some(n) => { 10 }
+    .None => { 0 }
+  };
+}
+
+let main(): i64 {
+  let low: f64 = -9223372036854775808.0;
+  let high: f64 = 9223372036854775808.0;
+  let small: f32 = -0.4;
+  let half: f64 = 0.5;
+  let below: f64 = 255.5;
+  let top: f64 = 18446744073709551615.0;
+  let byte = match (u8.tryRound(below)) {
+    .Some(n) => { i64.from(n) }
+    .None => { -1 }
+  };
+  let signed = match (i8.tryFloor(-128.9)) {
+    .Some(n) => { i64.from(n) }
+    .None => { -1000 }
+  };
+  return count(i64.tryFloor(low)) + count(i64.tryCeil(high)) + count(i64.tryRound(small))
+    + wide(u64.tryTrunc(top)) + wide(u64.tryCeil(-0.5)) + i64.round(half) + i64.round(-half)
+    + byte * 100 + signed;
+}",
+        "-1088",
+    );
+}
+
+#[test]
+fn rejects_rounding_infinity_natively() {
+    aborts(
+        "let main(): u16 {
+  let one: f32 = 1.0;
+  let zero: f32 = 0.0;
+  return u16.ceil(one / zero);
+}",
+        "panic at src/main.sr:4:10: `u16.ceil`: the float is NaN, infinite or past the range of `u16`",
+    );
+}

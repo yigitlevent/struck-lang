@@ -585,6 +585,10 @@ impl Parser {
             }
             "neg" => Rvalue::Unary(UnOp::Neg, self.operand()?),
             "not" => Rvalue::Unary(UnOp::Not, self.operand()?),
+            "floor" => Rvalue::Unary(UnOp::Floor, self.operand()?),
+            "ceil" => Rvalue::Unary(UnOp::Ceil, self.operand()?),
+            "round" => Rvalue::Unary(UnOp::Round, self.operand()?),
+            "trunc" => Rvalue::Unary(UnOp::Trunc, self.operand()?),
             "cast" => {
                 let name = self.ident()?;
                 let kind = CASTS

@@ -719,3 +719,26 @@ fn accepts_a_literal_arm_typed_by_another_arm() {
     );
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
+
+// 06 §15.09 "Literal typing", rule 1: a negative literal arm takes its type
+// from another arm, as a positive one does.
+#[test]
+fn accepts_a_negative_literal_arm_after_a_call() {
+    let codes = check_codes(
+        "",
+        "let twice(n: i64): i64 { return n * 2; }
+let main(): i64 {
+  let flag = true;
+  let byte = match (flag) {
+    true => { twice(3) }
+    false => { -1 }
+  };
+  let other = match (flag) {
+    true => { -2 }
+    false => { twice(3) }
+  };
+  return byte + other;
+}",
+    );
+    assert!(codes.is_empty(), "{codes:?}");
+}

@@ -116,6 +116,10 @@ const CONSTRUCTS: &[&str] = &[
     "checked",
     "neg",
     "not",
+    "floor",
+    "ceil",
+    "round",
+    "trunc",
     "compare",
     "cast_int_to_int",
     "cast_int_to_float",
@@ -474,6 +478,10 @@ fn rvalue_constructs(rvalue: &Rvalue, add: &mut impl FnMut(&'static str)) {
             add(match op {
                 UnOp::Neg => "neg",
                 UnOp::Not => "not",
+                UnOp::Floor => "floor",
+                UnOp::Ceil => "ceil",
+                UnOp::Round => "round",
+                UnOp::Trunc => "trunc",
             });
             vec![operand]
         }

@@ -780,6 +780,13 @@ pub enum BinOp {
 pub enum UnOp {
     Neg,
     Not,
+    /// A float rounded to a whole float, as LLVM's `floor`, `ceil`,
+    /// `round` (half away from zero) and `trunc` do (06 §15.09 "Float to
+    /// integer").
+    Floor,
+    Ceil,
+    Round,
+    Trunc,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

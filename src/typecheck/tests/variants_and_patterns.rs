@@ -143,3 +143,20 @@ fn accepts_a_dot_variant_after_an_arm_that_never_ends() {
     );
     assert!(codes.is_empty(), "{codes:?}");
 }
+
+// 01 §05.03 "Cheap variants", rule 2: an `if` branch that nothing outside
+// types takes the earlier branch's type.
+#[test]
+fn accepts_a_later_if_branch_typed_by_the_earlier_one() {
+    let codes = check_codes(
+        "",
+        "let main(): i64 {
+  let flag = true;
+  let small = if (flag) { 5i64 } else { 1 };
+  let negative = if (flag) { 5i64 } else { -1 };
+  let none = if (flag) { Option.Some { value: 3i64 } } else { .None };
+  return small + negative;
+}",
+    );
+    assert!(codes.is_empty(), "{codes:?}");
+}
