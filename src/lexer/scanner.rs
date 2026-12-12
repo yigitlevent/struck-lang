@@ -383,6 +383,24 @@ impl<'a> Scanner<'a> {
         found
     }
 
+    /// After a literal left open at a line break: a `quote` that is the
+    /// first thing on the next line, before `;`, `,`, `)` or the line's
+    /// end, closes it late. It joins the literal's token with no second
+    /// error, so the tokens after it are read as code.
+    fn skip_late_close(&mut self, quote: char) {
+        let text = &self.source.text()[self.pos..];
+        let after_break = if text.starts_with("\r\n") { 2 } else { 1 };
+        let rest = &text[after_break..];
+        let indent = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+        let rest = &rest[indent..];
+        let Some(next) = rest.strip_prefix(quote) else {
+            return;
+        };
+        if next.is_empty() || next.starts_with([';', ',', ')', '\n', '\r']) {
+            self.pos += after_break + indent + quote.len_utf8();
+        }
+    }
+
     pub(super) fn scan_quoted(&mut self, start: usize, quote: char) {
         self.pos += 1;
         let mut decoded = String::new();
@@ -403,6 +421,7 @@ impl<'a> Scanner<'a> {
                 self.error("L0007", "unescaped line break in literal", start, self.pos);
                 closed = true;
                 already_reported = true;
+                self.skip_late_close(quote);
                 break;
             }
             if ch == '\\' {

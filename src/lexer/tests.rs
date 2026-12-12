@@ -442,3 +442,40 @@ fn accepts_string_parts_in_vscode_grammar() {
         "the part's text is a name: {part}"
     );
 }
+
+// A literal left open at the end of a line is one L0007, and a
+// lone quote that starts the next line, before `;`, `,`, `)` or the line's
+// end, is its late close, not a second literal.
+#[test]
+fn rejects_a_literal_split_over_two_lines_with_one_error() {
+    let source = "let name = \"ada;\n  \";\nlet n = 0;";
+    let output = scan(source);
+    assert_eq!(codes(&output), vec!["L0007"], "{:?}", output.diagnostics);
+    let range = &output.diagnostics[0];
+    assert_eq!(
+        (range.primary.start_byte, range.primary.end_byte),
+        (11, 16),
+        "the error stays on the line that lacks the quote"
+    );
+    let kinds: Vec<&TokenKind> = output.tokens.iter().map(|token| &token.kind).collect();
+    assert!(
+        matches!(kinds[3], TokenKind::StringLiteral(text) if text == "ada;"),
+        "{kinds:?}"
+    );
+    assert_eq!(kinds[4], &TokenKind::Symbol(Symbol::Semicolon), "{kinds:?}");
+    assert_eq!(kinds[5], &TokenKind::Keyword(Keyword::Let), "{kinds:?}");
+}
+
+#[test]
+fn rejects_an_open_literal_and_reports_a_real_literal_on_the_next_line() {
+    let output = scan("let a = \"ada\nlet b = \"x\";");
+    assert_eq!(codes(&output), vec!["L0007"], "{:?}", output.diagnostics);
+    assert!(
+        output
+            .tokens
+            .iter()
+            .any(|token| matches!(&token.kind, TokenKind::StringLiteral(text) if text == "x")),
+        "{:?}",
+        output.tokens
+    );
+}
