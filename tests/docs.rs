@@ -47,6 +47,7 @@ fn site_pages() -> Vec<PathBuf> {
         .expect("docs/ holds design/")
         .to_path_buf();
     let mut pages = vec![docs.join("introduction.md"), docs.join("changelog.md")];
+    files_with(&docs.join("changelog"), &["md"], &mut pages);
     files_with(&docs.join("learn"), &["md"], &mut pages);
     pages.extend(design_pages());
     pages
