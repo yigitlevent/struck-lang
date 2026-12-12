@@ -554,6 +554,24 @@ impl<'a> FnLowerer<'_, 'a> {
                 )));
             }
         }
+        // `View<str>` is `str` (02 §06.01.07): reading a `View<T>` element
+        // of a generic body at `T = str` passes the `str` itself.
+        if let (
+            false,
+            Some(Type::Reference {
+                mutable: false,
+                target,
+            }),
+        ) = (mutable, self.checked_type(self.key(operand.id)))
+        {
+            if crate::typecheck::is_unsized_view_target(&target) {
+                return Ok(Some(self.temp(
+                    pointer.clone(),
+                    Rvalue::Use(Operand::Copy(place)),
+                    loc,
+                )));
+            }
+        }
         // An unsized place (a table's column, `*s`) is borrowed again
         // through the view it comes from.
         if let (IrType::Slice(element), Some((Projection::Deref, view))) =

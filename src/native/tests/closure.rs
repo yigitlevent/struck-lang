@@ -408,3 +408,17 @@ fn accepts_an_index_check_of_an_operation_value_natively() {
         "index out of bounds at src/main.sr:1:168: index 5, length 1",
     );
 }
+
+// 02 §06.01.07: a view of a view is a view, so `Slice.map`'s `Fn(View<T>)`
+// at `T = str` takes `String.len` and passes each `str` as it is.
+#[test]
+fn accepts_mapping_strs_with_a_str_function_natively() {
+    returns(
+        "let main(): i32 {\
+           let names: Vec<str> = Vec.from([\"ab\", \"cde\"]);\
+           let c = Slice.map(names, String.len);\
+           return i32.fromLossy(c[0] + c[1]);\
+         }",
+        "5",
+    );
+}

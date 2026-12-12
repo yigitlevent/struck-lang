@@ -25,6 +25,7 @@ mod fn_bounds;
 mod funcs;
 pub(crate) mod generic_impls;
 mod generics;
+pub use generics::is_unsized_view_target;
 mod globals;
 pub(crate) use generics::{holds_borrow, substitute};
 pub use generics::{Generic, Instantiation};

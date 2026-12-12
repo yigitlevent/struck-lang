@@ -606,3 +606,14 @@ fn rejects_a_method_call_with_a_hint_for_its_own_type_parameters() {
         "one placeholder, for `U` alone {diagnostics:?}"
     );
 }
+
+// 02 §06.01.07: a view of a view is a view, so `Fn(View<T>)` with
+// `T = str` is `Fn(str)`, which `String.len` is.
+#[test]
+fn accepts_a_str_function_where_a_bound_views_a_str() {
+    let codes = crate::driver::test_helpers::check_codes(
+        "",
+        "let main(): usize { let names: Vec<str> = Vec.from([\"ab\"]); let c = Slice.map(names, String.len); return c[0]; }",
+    );
+    assert!(codes.is_empty(), "`View<str>` is `str` {codes:?}");
+}

@@ -80,10 +80,30 @@ pub(crate) fn substitute(ty: &Type, map: &HashMap<NodeKey, Type>) -> Type {
         Type::Parameter { node, .. } => map.get(node).cloned().unwrap_or_else(|| ty.clone()),
         Type::Named(key, arguments) => Type::Named(key.clone(), all(arguments)),
         Type::Tuple(elements) => Type::Tuple(all(elements)),
-        Type::Reference { mutable, target } => Type::Reference {
-            mutable: *mutable,
-            target: Box::new(substitute(target, map)),
-        },
+        Type::Reference { mutable, target } => {
+            let viewed = substitute(target, map);
+            match viewed {
+                // `View<str>` and `View<Slice<T>>` name `str` and
+                // `Slice<T>` (02 §06.01.07): `View<T>` at `T = str` is
+                // `str`, as when written.
+                Type::Reference {
+                    mutable: false,
+                    target: inner_target,
+                } if !*mutable
+                    && matches!(**target, Type::Parameter { .. })
+                    && is_unsized_view_target(&inner_target) =>
+                {
+                    Type::Reference {
+                        mutable: false,
+                        target: inner_target,
+                    }
+                }
+                viewed => Type::Reference {
+                    mutable: *mutable,
+                    target: Box::new(viewed),
+                },
+            }
+        }
         Type::Function(parameters, result) => {
             Type::Function(all(parameters), Box::new(substitute(result, map)))
         }
@@ -123,6 +143,12 @@ pub(crate) fn substitute(ty: &Type, map: &HashMap<NodeKey, Type>) -> Type {
         },
         _ => ty.clone(),
     }
+}
+
+/// `str` or `Slice<T>`: what a read view of an unsized value views.
+pub fn is_unsized_view_target(ty: &Type) -> bool {
+    matches!(ty, Type::Str)
+        || matches!(ty, Type::Named(key, _) if super::is_prelude_type(key, "Slice"))
 }
 
 /// Whether `ty` satisfies the compiler-known bound `bound`: `Copy` is the
