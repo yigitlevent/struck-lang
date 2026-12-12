@@ -88,3 +88,22 @@ fn rejects_inferring_private_parameters_from_calls_and_unconstrained_parameters(
     );
     assert!(checked.diagnostics[0].primary.start_byte > 0);
 }
+
+// 02 §06.06: an `unsafe` block returns when the block it holds returns.
+#[test]
+fn accepts_a_function_whose_only_return_is_in_an_unsafe_block() {
+    let diagnostics = check_source(
+        "",
+        "let first(p: Pointer<i32>): i32 { unsafe { return Pointer.read(p); } }",
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn rejects_an_unsafe_block_with_a_path_that_does_not_return() {
+    let diagnostics = check_source(
+        "",
+        "let first(p: Pointer<i32>, ready: bool): i32 { unsafe { if (ready) { return Pointer.read(p); } } }",
+    );
+    assert_eq!(codes(&diagnostics), ["T0011"], "{diagnostics:?}");
+}

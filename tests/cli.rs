@@ -780,7 +780,7 @@ fn accepts_a_program_with_a_c_file_and_a_library() {
         "cli-build-link",
         "binary",
         "extern \"C\" { @effects() import let cRoot(x: f64): i32; }
-        @effects(unsafe) let main(): i32 { unsafe { return cRoot(49.0); } return 0; }",
+        @effects(unsafe) let main(): i32 { unsafe { return cRoot(49.0); } }",
     );
     project.write(
         "bridge.c",
@@ -803,7 +803,7 @@ fn rejects_a_link_with_a_missing_symbol_or_library_as_diagnostics() {
         "cli-build-missing",
         "binary",
         "extern \"C\" { @effects() import let cMissing(x: i32): i32; }
-        let main(): i32 { unsafe { return cMissing(1); } return 0; }",
+        let main(): i32 { unsafe { return cMissing(1); } }",
     );
     let (code, result) = build_json(&project, &[]);
     assert_eq!(code, Some(1), "{result}");

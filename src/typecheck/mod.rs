@@ -799,6 +799,7 @@ fn block_always_returns(block: &Block, diverges: &dyn Fn(&Expression) -> bool) -
         } => {
             block_always_returns(then_block, diverges) && block_always_returns(else_block, diverges)
         }
+        Statement::Unsafe { block, .. } => block_always_returns(block, diverges),
         _ => false,
     })
 }

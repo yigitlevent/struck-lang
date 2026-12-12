@@ -130,7 +130,7 @@ fn rejects_a_link_without_an_imported_symbol_or_library() {
     let project = TempProject::with_source(
         "native",
         "extern \"C\" { @effects() import let cMissing(x: i32): i32; }
-        let main(): i32 { unsafe { return cMissing(1); } return 0; }",
+        let main(): i32 { unsafe { return cMissing(1); } }",
     );
     if let Some(ran) = linked(&project, |_| Link::default()) {
         let Err(NativeError::Link(error)) = ran else {
