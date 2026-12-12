@@ -1,4 +1,4 @@
-# <img src="./editors/vscode/icon.png" alt="" width="40" align="top"> Struck
+# <img src="./branding/struck.png" alt="" width="40" align="top"> Struck
 
 [![CI](https://github.com/yigitlevent/struck-lang/actions/workflows/ci.yml/badge.svg?event=pull_request)](https://github.com/yigitlevent/struck-lang/actions/workflows/ci.yml)
 [![Compiler release](https://img.shields.io/github/v/release/yigitlevent/struck-lang?filter=struck-v*&label=struck)](https://github.com/yigitlevent/struck-lang/releases)
