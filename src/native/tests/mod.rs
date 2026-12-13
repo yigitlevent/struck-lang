@@ -24,6 +24,7 @@ mod destructor;
 mod encoding;
 mod ffi_tables;
 mod generic;
+mod io;
 mod literals;
 mod loops;
 mod nominal;

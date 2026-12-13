@@ -771,3 +771,31 @@ fn rejects_an_asset_file_that_does_not_exist() {
     );
     assert_eq!(codes_of(&project), vec!["M0008"], "a folder is no file");
 }
+
+// Every type and trait the prelude declares is reserved for it (R0017,
+// 02 §08.02.02).
+#[test]
+fn accepts_every_prelude_declaration_as_a_reserved_name() {
+    let source = crate::project::prelude_text(crate::project::PRELUDE_PATH).expect("the prelude");
+    let missing: Vec<&str> = source
+        .lines()
+        .filter_map(|line| {
+            let line = line.strip_prefix("@dyn ").unwrap_or(line);
+            ["type ", "trait ", "table "]
+                .iter()
+                .find_map(|keyword| line.strip_prefix(keyword))
+        })
+        .map(|rest| {
+            let rest = rest.strip_prefix("schema ").unwrap_or(rest);
+            let end = rest
+                .find(|c: char| !c.is_alphanumeric())
+                .unwrap_or(rest.len());
+            &rest[..end]
+        })
+        .filter(|name| {
+            !crate::project::PRELUDE_NAMES.contains(name)
+                && !crate::project::PRIVATE_TYPES.contains(name)
+        })
+        .collect();
+    assert!(missing.is_empty(), "not in PRELUDE_NAMES: {missing:?}");
+}
