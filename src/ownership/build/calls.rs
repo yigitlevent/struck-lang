@@ -148,7 +148,12 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
         sides: Sides,
         held: &mut CallLoans,
     ) {
-        let mode = self.receiver_mode(value, name);
+        let mut mode = self.receiver_mode(value, name);
+        // A view of a `Copy` value given to a method that takes `this` by
+        // value gives a copy of the value, as an operator does (02 §06.01.06).
+        if mode == Some(ReceiverMode::Consume) && self.views_copy(value) {
+            mode = Some(ReceiverMode::Shared);
+        }
         if sides.ownership {
             self.expression(value, mode == Some(ReceiverMode::Consume), OWNERSHIP);
             if mode != Some(ReceiverMode::Consume) {

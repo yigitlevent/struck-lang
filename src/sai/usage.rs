@@ -368,6 +368,10 @@ fn substitutions(info: &SymbolInfo) -> BTreeMap<String, TypeExpr> {
             TypeExpr::Primitive {
                 name: "f64".to_owned(),
             }
+        } else if bound == "Integer" {
+            TypeExpr::Primitive {
+                name: "i64".to_owned(),
+            }
         } else if bound == "Allocator" {
             TypeExpr::Named {
                 module: crate::project::PRELUDE_MODULE.to_owned(),

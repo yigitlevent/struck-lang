@@ -516,11 +516,12 @@ impl<'a> FnLowerer<'_, 'a> {
     ) -> Lowered<Option<Value>> {
         let is = |type_name| crate::typecheck::is_prelude_type(ty, type_name);
         let split = matches!(name, "splitAt" | "splitAtMut");
+        let swap = name == "swap";
         let array = is("Array") && matches!(name, "filled" | "len");
         let vec_from = is("Vec") && name == "from";
         if !(array
             || vec_from
-            || (is("Slice") && (name == "len" || split))
+            || (is("Slice") && (name == "len" || split || swap))
             || (is("String") && name == "len"))
         {
             return Ok(None);
@@ -540,6 +541,9 @@ impl<'a> FnLowerer<'_, 'a> {
             return Err(self.error(call.span, format!("`{name}` without its arguments")));
         };
         let pointer_type = types[0].clone();
+        if swap {
+            return self.slice_swap(call, &values, pointer_type).map(Some);
+        }
         if !split {
             return Ok(Some(Some(self.view_length(pointer, pointer_type, loc))));
         }
@@ -579,6 +583,44 @@ impl<'a> FnLowerer<'_, 'a> {
             Rvalue::Aggregate(crate::ir::AggregateKind::Tuple, vec![first, second]),
             loc,
         ))))
+    }
+
+    /// `Slice.swap(s, i, j)` (02 §07.06.04 "Swapping"): both bounds checks,
+    /// then the element at `i` moves to a temporary, the one at `j` into
+    /// its place, and the temporary into `j`.
+    fn slice_swap(
+        &mut self,
+        call: &'a Expression,
+        values: &[Operand],
+        pointer_type: IrType,
+    ) -> Lowered<Value> {
+        let loc = self.loc(call.span);
+        let [pointer, first, second] = values else {
+            return Err(self.error(call.span, "`swap` without its three arguments"));
+        };
+        let mut place = self.operand_place(pointer.clone(), pointer_type.clone(), loc);
+        let IrType::Ptr { target, .. } = pointer_type else {
+            return Err(self.error(call.span, "a swap in a value that isn't borrowed"));
+        };
+        place.projections.push(Projection::Deref);
+        let extent = self.extent(place, &target, call.span)?;
+        let first = self.usize_local(first.clone(), call.span);
+        let second = self.usize_local(second.clone(), call.span);
+        self.check_bounds(first, extent.length.clone(), true, call.span);
+        self.check_bounds(second, extent.length.clone(), true, call.span);
+        let at = |index| {
+            let mut element = extent.items.clone();
+            element.projections.push(Projection::Index(index));
+            element
+        };
+        let held = self.temp(
+            extent.element.clone(),
+            Rvalue::Use(Operand::Move(at(first))),
+            loc,
+        );
+        self.assign(at(first), Rvalue::Use(Operand::Move(at(second))), loc);
+        self.assign(at(second), Rvalue::Use(held), loc);
+        Ok(Some(Operand::Const(Constant::Unit)))
     }
 
     /// `Vec.from(a)` (02 §07.06.03): a `Vec` with room for the `N`

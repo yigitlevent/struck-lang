@@ -716,3 +716,19 @@ fn rejects_a_use_after_a_let_moved_the_field_naming_why() {
         "{declared:?}"
     );
 }
+
+// 02 §06.01.06: a view of a `Copy` value given to a method that takes
+// `this` by value gives a copy, as an operator does, and moves nothing.
+#[test]
+fn accepts_a_by_value_method_on_a_view_of_a_copy_value() {
+    let codes = crate::driver::test_helpers::check_codes(
+        "",
+        "let step(mut state: u64): u64 {\n\
+           state = state.wrappingAdd(3);\n\
+           let z = state;\n\
+           return z;\n\
+         }\n\
+         let main() { let mut s: u64 = 1; let _ = step(mut s); }",
+    );
+    assert!(codes.is_empty(), "the receiver is copied {codes:?}");
+}

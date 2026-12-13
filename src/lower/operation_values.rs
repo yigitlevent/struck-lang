@@ -21,6 +21,7 @@ enum Operation {
     Checked { strict: bool, symbol: String },
     /// A number conversion, a box constructor, `Array.len`,
     /// `Array.filled`, `Vec.from`, `Slice.splitAt`, `Slice.splitAtMut`,
+    /// `Slice.swap`,
     /// `String.fromUtf8`, `String.fromUtf8Lossy`, `Row.toOwned` or a
     /// pointer operation other than `of`: the call's expansion over the
     /// function's parameters.
@@ -38,7 +39,7 @@ fn expands_over_operands(ty: &SymbolKey, name: &str) -> bool {
     (crate::typecheck::is_box(ty) && crate::typecheck::is_box_constructor_name(name))
         || (is("Array") && matches!(name, "len" | "filled"))
         || (is("Vec") && name == "from")
-        || (is("Slice") && matches!(name, "splitAt" | "splitAtMut"))
+        || (is("Slice") && matches!(name, "splitAt" | "splitAtMut" | "swap"))
         || (is("String") && matches!(name, "fromUtf8" | "fromUtf8Lossy"))
         || (is("Row") && name == "toOwned")
         || pointer_operation(ty, name).is_some()

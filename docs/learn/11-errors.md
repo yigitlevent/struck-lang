@@ -83,11 +83,11 @@ let report(result: Result<i32, ShelfError>) {
   match (result) {
     | Ok { value }  => { print("{value} pages"); }
     | Err { error } => {
-      match (error) {
-        | NoSuchBook        => { print("no such book"); }
-        | TooLong { pages } => { print("too long: {pages}"); }
-      };
-    }
+        match (error) {
+          | NoSuchBook        => { print("no such book"); }
+          | TooLong { pages } => { print("too long: {pages}"); }
+        };
+      }
   };
 }
 

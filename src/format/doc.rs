@@ -91,6 +91,9 @@ enum Mode {
 
 static HARD: Doc = Doc::Hard;
 
+/// The width of the `| ` that starts every arm.
+const ARM_LEAD: usize = 2;
+
 /// Prints `docs` with the first line at column `indent`, the indentation
 /// included.
 pub(super) fn render(docs: &[Doc], indent: usize) -> String {
@@ -158,8 +161,10 @@ pub(super) fn render(docs: &[Doc], indent: usize) -> String {
                     for doc in arm.trail.iter().rev() {
                         stack.push((indent, mode, doc));
                     }
+                    // A body's lines indent from the pattern, past the
+                    // arm's `| ` (06 §15.15 "`match`").
                     for doc in arm.body.iter().rev() {
-                        stack.push((indent, mode, doc));
+                        stack.push((indent + ARM_LEAD, mode, doc));
                     }
                     for doc in arm.pattern.iter().rev() {
                         stack.push((indent, mode, doc));

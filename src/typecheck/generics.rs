@@ -175,7 +175,11 @@ pub fn is_unsized_view_target(ty: &Type) -> bool {
 pub(crate) fn satisfies_bound(ty: &Type, bound: &str, copy_types: &CopyTypes) -> bool {
     match ty {
         Type::Error | Type::Variable(_) => true,
-        Type::Parameter { bounds, .. } => bounds.iter().any(|declared| declared == bound),
+        Type::Parameter { bounds, .. } => bounds.iter().any(|declared| {
+            declared == bound
+                || declared == super::closures::INTEGER_BOUND
+                    && matches!(bound, "Copy" | "Send" | "Sync")
+        }),
         _ => match bound {
             "Copy" => is_copy_type(ty, copy_types),
             _ => false,

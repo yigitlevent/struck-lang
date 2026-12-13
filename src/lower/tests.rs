@@ -441,6 +441,7 @@ const PLACEHOLDER_SAMPLES: &[(&str, &str, &str)] = &[
     ("Vec", "from", "let m = Vec.from([1i64, 2]);"),
     ("Slice", "splitAt", "let (lo, hi) = Slice.splitAt(v, 1);"),
     ("Slice", "splitAtMut", "let (lo, hi) = Slice.splitAtMut(mut v, 1);"),
+    ("Slice", "swap", "Slice.swap(mut v, 0, 1);"),
     ("Slice", "zipMut", "for (let (x, y) in Slice.zipMut(mut v, w)) { x = x + y; }"),
     ("Slice", "sequence", "let m = Slice.sequence(v) |> Sequence.count();"),
     ("Slice", "sequenceMut", "for (let x in Slice.sequenceMut(mut v)) { x = x + 1; }"),

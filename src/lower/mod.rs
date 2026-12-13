@@ -949,10 +949,11 @@ fn is_prelude(key: &SymbolKey) -> bool {
 /// or call methods of numbers.
 /// Their bodies are lowered, except the ones that only call themselves:
 /// those operations are compiler-known and wait for a later slice.
-const LOWERED_PRELUDE_TYPES: [&str; 51] = [
+const LOWERED_PRELUDE_TYPES: [&str; 52] = [
     "Math",
     "Crc32",
     "Hash64",
+    "Random",
     "Sha256",
     "Process",
     "Env",
@@ -1024,7 +1025,7 @@ fn expands_in_place(ty: &SymbolKey, name: &str) -> bool {
         || (is("Row") && name == "toOwned")
         || (is("Array") && matches!(name, "filled" | "len"))
         || (is("Vec") && name == "from")
-        || (is("Slice") && matches!(name, "len" | "splitAt" | "splitAtMut"))
+        || (is("Slice") && matches!(name, "len" | "splitAt" | "splitAtMut" | "swap"))
         || !matches!(
             crate::project::index_check(&ty.name, name),
             crate::project::IndexCheck::None
@@ -2839,6 +2840,16 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
                 && matches!(&base.kind, ExpressionKind::Name(ty) if crate::typecheck::is_number_type_name(ty))
                 && !local_base
                 && arguments.len() == 1
+            {
+                return self.conversion(call, name, &arguments[0], loc);
+            }
+            // `T.fromLossy(n)` in a body generic over `T: Integer`, where
+            // `T` is a number type in this instantiation (01 §05.04.09).
+            if crate::typecheck::conversions::is_number_conversion(name)
+                && arguments.len() == 1
+                && self
+                    .parameter_type(base)
+                    .is_some_and(|ty| crate::typecheck::is_numeric(&ty))
             {
                 return self.conversion(call, name, &arguments[0], loc);
             }

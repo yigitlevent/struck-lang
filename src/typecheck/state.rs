@@ -39,6 +39,10 @@ pub(super) struct Declarations {
     pub(super) manual_capabilities: BTreeMap<SymbolKey, BTreeSet<threads::Capability>>,
     /// Each type parameter's trait bounds, converted.
     pub(super) parameter_bounds: HashMap<NodeKey, Vec<bounds::Bound>>,
+    /// The bounds a parameter has through another it declares, never
+    /// checked at a call: `T: Integer` gives `T: Add<T, Output = T>`
+    /// (01 §05.04.09).
+    pub(super) implied_bounds: HashMap<NodeKey, Vec<bounds::Bound>>,
     /// Each method's type, keyed by its declaration: the impls of one
     /// generic trait give a type several methods of one name.
     pub(super) method_node_types: HashMap<NodeKey, Type>,

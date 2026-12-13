@@ -354,6 +354,19 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
         })
     }
 
+    /// Whether `expression` is a view, through any number of views, of a
+    /// `Copy` value.
+    fn views_copy(&self, expression: &Expression) -> bool {
+        let mut ty = match self.ty(expression) {
+            Some(Type::Reference { target, .. }) => &**target,
+            _ => return false,
+        };
+        while let Type::Reference { target, .. } = ty {
+            ty = target;
+        }
+        is_copy_type(ty, &self.context.types.copy_types)
+    }
+
     fn is_reference(&self, expression: &Expression) -> bool {
         matches!(self.ty(expression), Some(Type::Reference { .. }))
     }

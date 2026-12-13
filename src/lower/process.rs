@@ -5,7 +5,7 @@ use super::{FnLowerer, Lowered, Value};
 use crate::ast::Expression;
 use crate::ir::{Callee, CmpOp, Constant, IntKind, IrType, Loc, Operand, Rvalue, TerminatorKind};
 use crate::project::ProcessOp;
-use crate::runtime::{ARG_BYTE, ARG_COUNT, ARG_LENGTH, EXIT, VAR_BYTE, VAR_LENGTH};
+use crate::runtime::{ARG_BYTE, ARG_COUNT, ARG_LENGTH, ENTROPY, EXIT, VAR_BYTE, VAR_LENGTH};
 
 impl<'a> FnLowerer<'_, 'a> {
     /// `RawProcess.name(arguments)`.
@@ -61,6 +61,9 @@ impl<'a> FnLowerer<'_, 'a> {
             ProcessOp::VarByte => {
                 let arguments = vec![next(&text), next(&word)];
                 self.runtime_call(VAR_BYTE, arguments, byte, loc)
+            }
+            ProcessOp::Entropy => {
+                self.runtime_call(ENTROPY, Vec::new(), IrType::Int(IntKind::U64), loc)
             }
             ProcessOp::End => {
                 let code = next(&IrType::Int(IntKind::I32));

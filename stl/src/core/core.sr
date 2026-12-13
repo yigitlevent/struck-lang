@@ -106,6 +106,7 @@ impl<T> Slice<T> = {
 
   let splitAt(s, mid) { return Slice.splitAt(s, mid); }
   let splitAtMut(s, mid) { return Slice.splitAtMut(s, mid); }
+  let swap(s, i, j) { return Slice.swap(s, i, j); }
 
   // A step's `Vec` is in `Global`: one allocation, none when it is empty.
   let map<U, F>(s, f) {
@@ -1346,5 +1347,105 @@ impl Hash64 = {
     h = h.wrappingMul(XX_PRIME_3);
     h ^= h >> 32;
     return h;
+  }
+}
+
+// SplitMix64's step: the next word of a seed's sequence (02 §07.06.13).
+let splitMix(mut state: u64): u64 {
+  state = state.wrappingAdd(0x9E37_79B9_7F4A_7C15);
+  let mut z = state;
+  z = (z ^ (z >> 30)).wrappingMul(0xBF58_476D_1CE4_E5B9);
+  z = (z ^ (z >> 27)).wrappingMul(0x94D0_49BB_1331_11EB);
+  return z ^ (z >> 31);
+}
+
+// The top 53 bits of `bits` as a float in [0, 1).
+let unitFloat(bits: u64): f64 {
+  return f64.fromLossy(bits >> 11) * (1.0 / 9_007_199_254_740_992.0);
+}
+
+impl Random = {
+  let fromSeed(seed) {
+    let mut state = seed;
+    let s0 = splitMix(mut state);
+    let s1 = splitMix(mut state);
+    let s2 = splitMix(mut state);
+    let s3 = splitMix(mut state);
+    return Random { s0: s0; s1: s1; s2: s2; s3: s3; };
+  }
+
+  let next(this) {
+    let result = this.s1.wrappingMul(5).rotateLeft(7).wrappingMul(9);
+    let t = this.s1 << 17;
+    this.s2 ^= this.s0;
+    this.s3 ^= this.s1;
+    this.s1 ^= this.s2;
+    this.s0 ^= this.s3;
+    this.s2 ^= t;
+    this.s3 = this.s3.rotateLeft(45);
+    return result;
+  }
+
+  // Each value of [low, high) as likely as the others: a draw below
+  // 2^128 mod span (or 2^64 mod span) is drawn again. The span is taken
+  // through `u128` with wrapping, so it is exact for every integer type.
+  let range<T: Integer>(this, low, high) {
+    if (high <= low) {
+      panic("`Random.range`: the range is empty, `high` is not above `low`");
+    }
+    let base = u128.fromLossy(low);
+    let span = u128.fromLossy(high).wrappingSub(base);
+    let mut offset: u128 = 0;
+    if (span <= 0xFFFF_FFFF_FFFF_FFFF) {
+      let narrow = u64.fromLossy(span);
+      let floor = narrow.wrappingNeg() % narrow;
+      let mut draw = this.next();
+      while (draw < floor) {
+        draw = this.next();
+      }
+      offset = u128.from(draw % narrow);
+    }
+    else {
+      let floor = span.wrappingNeg() % span;
+      let mut draw = (u128.from(this.next()) << 64) | u128.from(this.next());
+      while (draw < floor) {
+        draw = (u128.from(this.next()) << 64) | u128.from(this.next());
+      }
+      offset = draw % span;
+    }
+    return T.fromLossy(base.wrappingAdd(offset));
+  }
+
+  let float(this) { return unitFloat(this.next()); }
+
+  let pick<T>(this, items) {
+    let n = Slice.len(items);
+    if (n == 0) {
+      return Option.None;
+    }
+    return Slice.get(items, this.range(0, n));
+  }
+
+  // Fisher–Yates from the top: each place takes one of the elements not
+  // yet placed, each equally likely (02 §07.06.13).
+  let shuffle<T>(this, items) {
+    let mut left = Slice.len(items);
+    while (left > 1) {
+      let pick = this.range(0, left);
+      left = left - 1;
+      Slice.swap(mut items, left, pick);
+    }
+  }
+
+  let roll(seed, keys) {
+    let mut state = Hash64.seeded(seed);
+    for (let key in keys) {
+      let bytes: Array<u8, 8> = [
+        u8.fromLossy(key), u8.fromLossy(key >> 8), u8.fromLossy(key >> 16), u8.fromLossy(key >> 24),
+        u8.fromLossy(key >> 32), u8.fromLossy(key >> 40), u8.fromLossy(key >> 48), u8.fromLossy(key >> 56),
+      ];
+      state.update(bytes);
+    }
+    return unitFloat(state.finish());
   }
 }

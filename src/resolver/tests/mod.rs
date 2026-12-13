@@ -1651,7 +1651,7 @@ fn rejects_an_unknown_name_outside_a_stage_in_the_resolver() {
     assert!(resolved.open_stages.is_empty());
 }
 
-// `Float` is sealed (01 §05.04.02): only `f32` and `f64` satisfy it.
+// `Float` is sealed (01 §05.04.09): only `f32` and `f64` satisfy it.
 #[test]
 fn rejects_implementing_the_sealed_float_trait() {
     let project = TempProject::with_files(

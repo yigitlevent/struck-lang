@@ -548,6 +548,7 @@ pub enum ProcessOp {
     HasVar,
     VarLength,
     VarByte,
+    Entropy,
     End,
 }
 
@@ -806,6 +807,11 @@ pub const PRIMITIVES: &[(&str, &str, Primitive)] = &[
         "RawProcess",
         "varByte",
         Primitive::Process(ProcessOp::VarByte),
+    ),
+    (
+        "RawProcess",
+        "entropy",
+        Primitive::Process(ProcessOp::Entropy),
     ),
     ("RawProcess", "end", Primitive::Process(ProcessOp::End)),
     ("Math", "sqrt", Primitive::Math(MathOp::Sqrt)),

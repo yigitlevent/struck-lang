@@ -40,6 +40,7 @@ let main(): i32 {
 10. [Process and environment](./07.06.10-process-and-environment.md): the arguments, the environment variables and the exit code.
 11. [Math](./07.06.11-math.md): square roots, powers, logarithms, trigonometry, `abs`, `min`, `max` and `clamp`.
 12. [Hashing and checksums](./07.06.12-hashing-and-checksums.md): `Crc32`, `Hash64` and `Sha256`, at once or in pieces.
+13. [Random numbers](./07.06.13-random-numbers.md): `Random`, a seeded generator with the same numbers on every target.
 
 ## See also
 

@@ -1023,7 +1023,7 @@ fn float_suffix(raw: &str) -> Option<&str> {
 
 /// A number type: arithmetic, comparison and literals. `f16` is stored
 /// and converted only, so it is no number (06 §15.09.06).
-fn is_numeric(ty: &Type) -> bool {
+pub(crate) fn is_numeric(ty: &Type) -> bool {
     matches!(ty, Type::Integer { .. } | Type::Isize | Type::Usize) || is_float(ty)
 }
 

@@ -12,3 +12,4 @@ Traits provide shared behavior without class inheritance. Static dispatch and mo
 6. [`when` sections](./05.04.06-when-sections.md): a type's one `impl` block, and what a section takes from its trait.
 7. [Derived impls](./05.04.07-derived-impls.md): the `Clone`, `Eq`, `Ord` and `Show` a type has from its parts, with nothing written.
 8. [Bit operators](./05.04.08-bit-operators.md): `&`, `|`, `^`, `<<`, `>>` and `!` on integers, rotation, and their traits.
+9. [Number bounds](./05.04.09-number-bounds.md): `Integer` and `Float`, the sealed traits of one body for every integer or float type.

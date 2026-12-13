@@ -773,6 +773,26 @@ impl<'a> Interpreter<'a> {
                     ("1".to_owned(), half(start + mid, end)),
                 ]))
             }
+            // The elements at `i` and `j` trade places; either index at
+            // or past the length aborts (02 §07.06.04 "Swapping").
+            ("Slice", "swap") => {
+                let (container, start, end) = self.extent(&self.target(&next()?)?)?;
+                let first = index_of(&next()?)?;
+                let second = index_of(&next()?)?;
+                self.check_bounds(first, end - start, &range)?;
+                self.check_bounds(second, end - start, &range)?;
+                let swapped = with_place(&container, |value| match value {
+                    Value::Seq { items, .. } => {
+                        items.swap(start + first, start + second);
+                        true
+                    }
+                    _ => false,
+                })?;
+                if !swapped {
+                    return fault("`Slice.swap` of a value that is not a sequence");
+                }
+                Ok(Value::Unit)
+            }
             // `Vec.from(a)`: the elements of the array `a`, moved into
             // one new buffer (02 §07.06.03).
             ("Vec", "from") => match next()? {

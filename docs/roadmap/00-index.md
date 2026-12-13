@@ -6,7 +6,7 @@ The work still to do, in order. The design documents in [`docs/design/`](../desi
 
 ## Contents
 
-[Columns and rules](#columns-and-rules) explains the columns and how rows are ordered; [Validation and future work](#validation-and-future-work) links the work that has no row. Each area ([Language](01-language.md), [Standard library](02-standard-library.md), [Official packages](03-official-packages.md), [Concurrency](04-concurrency.md), [Performance](05-performance.md), [Targets](06-targets.md), [Tooling](07-tooling.md), [Bugs](08-bugs.md)) is a page with one or more tables; [Maybe](09-maybe.md) lists ideas that are neither rows nor turned down; [Not planned](10-not-planned.md) lists what Struck leaves out on purpose.
+[Columns and rules](#columns-and-rules) explains the columns and how rows are ordered; [Validation and future work](#validation-and-future-work) links the work that has no row. Each area ([Language](01-language.md), [Standard library](02-standard-library.md), [Official packages](03-official-packages.md), [Concurrency](04-concurrency.md), [Performance](05-performance.md), [Targets](06-targets.md), [Tooling](07-tooling.md), [Bugs](08-bugs.md), [Self-hosting](12-self-hosting.md)) is a page with one or more tables; [Maybe](09-maybe.md) lists ideas that are neither rows nor turned down; [Not planned](10-not-planned.md) lists what Struck leaves out on purpose.
 
 | Area | Table | What it holds | Rows |
 | --- | --- | --- | --- |
@@ -20,7 +20,7 @@ The work still to do, in order. The design documents in [`docs/design/`](../desi
 | Standard library | [Vectors and geometry](02-standard-library.md#vectors-and-geometry) | Small vectors, matrices, quaternions and shapes. | 3 |
 | Standard library | [Text and data formats](02-standard-library.md#text-and-data-formats) | Text operations, formatting, Unicode, regular expressions, CSV and JSON. | 6 |
 | Standard library | [Collections](02-standard-library.md#collections) | Maps, sets, queues and more sequence operations. | 3 |
-| Standard library | [Hashing, random numbers and cryptography](02-standard-library.md#hashing-random-numbers-and-cryptography) | Checksums, generators, identifiers and the cryptographic primitives. | 3 |
+| Standard library | [Hashing, random numbers and cryptography](02-standard-library.md#hashing-random-numbers-and-cryptography) | Checksums, generators, identifiers and the cryptographic primitives. | 2 |
 | Standard library | [Files, console and processes](02-standard-library.md#files-console-and-processes) | Readers and writers, files, paths, the console, the process and its children. | 7 |
 | Standard library | [Time](02-standard-library.md#time) | Instants, durations, dates and time zones. | 2 |
 | Standard library | [Network](02-standard-library.md#network) | Addresses, sockets and the poller. | 4 |
@@ -35,12 +35,13 @@ The work still to do, in order. The design documents in [`docs/design/`](../desi
 | Targets | [Targets](06-targets.md) | More native targets, WebAssembly, JavaScript interop and the platform layer. | 8 |
 | Tooling | [Semantic model and agents](07-tooling.md#semantic-model-and-agents) | SAI operations, what the model holds, and the adapters agents use. | 5 |
 | Tooling | [Testing](07-tooling.md#testing) | What `struck test` runs, generates, reports and measures. | 8 |
-| Tooling | [Commands and distribution](07-tooling.md#commands-and-distribution) | The package manager, the remaining commands, the debugger, installers and self-hosting. | 9 |
+| Tooling | [Commands and distribution](07-tooling.md#commands-and-distribution) | The package manager, the remaining commands, the debugger and installers. | 8 |
 | Tooling | [Interop](07-tooling.md#interop) | Declarations written from or for C, Rust and TypeScript. | 3 |
 | Tooling | [Compiler internals](07-tooling.md#compiler-internals) | Check time, the interpreter and what lowering covers: no change to the language. | 4 |
 | Tooling | [Editor and formatting](07-tooling.md#editor-and-formatting) | Editor features served over the semantic model, other editors, and formatter rules. | 2 |
-| Bugs | [Bugs](08-bugs.md) | Defects with no feature to fix them in. | 0 |
-| **Total** | | | **137** |
+| Bugs | [Bugs](08-bugs.md) | Defects with no feature to fix them in. | 1 |
+| Self-hosting | [Self-hosting](12-self-hosting.md) | Parts of the runtime and the compiler written in Struck. | 9 |
+| **Total** | | | **145** |
 
 ## Columns and rules
 

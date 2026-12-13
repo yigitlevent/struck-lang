@@ -197,9 +197,9 @@ impl<'a> TypeChecker<'a> {
             Type::Error => return Type::Error,
             Type::Variable(_) => return projection(base, arguments),
             Type::Parameter { node, .. } => {
-                let bounds = self.declarations.parameter_bounds.get(node);
+                let bounds = self.held_bounds(*node);
                 let mut bounded = false;
-                for bound in bounds.into_iter().flatten() {
+                for bound in &bounds {
                     if bound.trait_key != *trait_key
                         || bound.arguments.len() != arguments.len()
                         || !bound

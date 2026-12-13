@@ -25,6 +25,13 @@ pub(crate) const ROUNDINGS: [&str; 8] = [
     "floor", "ceil", "round", "trunc", "tryFloor", "tryCeil", "tryRound", "tryTrunc",
 ];
 
+/// Whether `ty` is a type parameter bounded by the prelude's `Integer`: it
+/// converts as an integer does, except by `from` (01 §05.04.09).
+pub(crate) fn is_integer_parameter(ty: &Type) -> bool {
+    matches!(ty, Type::Parameter { bounds, .. }
+        if bounds.iter().any(|bound| bound == super::closures::INTEGER_BOUND))
+}
+
 /// Whether `name` is a conversion or a rounding a number type has built in.
 pub(crate) fn is_number_conversion(name: &str) -> bool {
     CONVERSIONS.contains(&name) || ROUNDINGS.contains(&name)
@@ -79,6 +86,13 @@ impl<'a> TypeChecker<'a> {
     ) -> Option<Type> {
         if !matches!(expression.kind, ExpressionKind::Name(_)) {
             return None;
+        }
+        // `T.fromLossy(n)` in a body generic over `T: Integer`.
+        if let Some(crate::resolver::ReferenceTarget::Local { node, .. }) =
+            self.references.get(&module.key(expression.id))
+        {
+            let parameter = self.parameter_type(*node);
+            return is_integer_parameter(&parameter).then_some(parameter);
         }
         let key = self
             .references
@@ -221,7 +235,9 @@ impl<'a> TypeChecker<'a> {
             self.check_half_conversion(name, &source, &target, range);
             return;
         }
-        let numeric = is_numeric(&source) || self.pending_literal(&source).is_some();
+        let numeric = is_numeric(&source)
+            || is_integer_parameter(&source)
+            || self.pending_literal(&source).is_some();
         let target_text = display_type(&target);
         let problem = if source == Type::Error {
             None
@@ -230,9 +246,16 @@ impl<'a> TypeChecker<'a> {
                 "`{target_text}.{name}` converts a number, not `{}`",
                 display_type(&source)
             ))
-        } else if name == "tryFrom" && !is_integer(&target) {
+        } else if name == "tryFrom" && !is_integer(&target) && !is_integer_parameter(&target) {
             Some(format!(
                 "`tryFrom` converts to an integer type; use `{target_text}.from` or `{target_text}.fromLossy` for `{target_text}`"
+            ))
+        } else if name == "from" && (is_integer_parameter(&source) || is_integer_parameter(&target))
+        {
+            // Whether it loses nothing depends on the instance (01 §05.04.09).
+            Some(format!(
+                "`{target_text}.from` converts only without loss, and a `{}` may not fit in `{target_text}` in every instance; use `{target_text}.fromLossy` or `{target_text}.tryFrom`",
+                display_type(&source)
             ))
         } else if name == "from" && is_numeric(&source) && !widens(&source, &target) {
             Some(format!(

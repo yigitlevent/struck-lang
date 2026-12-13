@@ -1082,6 +1082,21 @@ impl<'a> Interpreter<'a> {
                 };
                 return self.conversion(call, name, value);
             }
+            // `T.fromLossy(n)` in a body generic over `T: Integer`, where
+            // `T` is a number type in this call (01 §05.04.09).
+            if crate::typecheck::conversions::is_number_conversion(name)
+                && arguments.len() + usize::from(first.is_some()) == 1
+                && self
+                    .parameter_type(base)
+                    .is_some_and(|ty| crate::typecheck::is_numeric(&ty))
+            {
+                let value = match (first, arguments.first()) {
+                    (Some(value), _) => value,
+                    (None, Some(argument)) => self.expression(argument)?,
+                    (None, None) => return fault(format!("`{name}` is missing its number")),
+                };
+                return self.instance_conversion(call, name, value);
+            }
             // `M.unit()` in a body generic over `M`: the type `M` stands
             // for in this call, a named type or a builtin one with its own
             // impl (`impl Arith for i64`).

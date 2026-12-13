@@ -110,6 +110,7 @@ impl<'a> TypeChecker<'a> {
             }
             "Ord" | "Number" if numeric => Some((Vec::new(), Vec::new())),
             "Float" if is_float(ty) => Some((Vec::new(), Vec::new())),
+            "Integer" if integer => Some((Vec::new(), Vec::new())),
             "WrappingArithmetic" | "SaturatingArithmetic" | "CheckedArithmetic" | "Rotate"
                 if matches!(ty, Type::Integer { .. } | Type::Isize | Type::Usize) =>
             {
@@ -163,11 +164,8 @@ impl<'a> TypeChecker<'a> {
         let ty = self.resolve_type(ty);
         if let Type::Parameter { node, .. } = &ty {
             return self
-                .declarations
-                .parameter_bounds
-                .get(node)
-                .into_iter()
-                .flatten()
+                .held_bounds(*node)
+                .iter()
                 .filter(|bound| &bound.trait_key == trait_key)
                 .map(|bound| (bound.arguments.clone(), bound.associated.clone()))
                 .collect();

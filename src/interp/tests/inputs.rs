@@ -36,6 +36,19 @@ fn accepts_entropy_seed_zero_by_default() {
     assert_eq!(inputs.entropy(), 0);
 }
 
+// Each entropy read is the next SplitMix64 output from the seed, as the C
+// runtime's harness build computes it (04 §11.01.06 "Run inputs").
+#[test]
+fn accepts_entropy_reads_as_splitmix_outputs_of_the_seed() {
+    let mut inputs = Inputs::new(RunInputs::default());
+    let reads = [inputs.read_entropy(), inputs.read_entropy()];
+    assert_eq!(
+        reads,
+        [0xE220_A839_7B1D_CDAF, 0x6E78_9E6A_A1B9_65F4],
+        "{reads:x?}"
+    );
+}
+
 #[test]
 fn accepts_given_inputs_read_in_order() {
     let given: RunInputs = serde_json::from_value(serde_json::json!({

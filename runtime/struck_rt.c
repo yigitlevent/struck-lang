@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/random.h>
 #include <unistd.h>
 
 int32_t struck_entry(void);
@@ -1018,6 +1019,31 @@ int64_t struck_var_length(const char *name, int64_t length)
 uint8_t struck_var_byte(const char *name, int64_t length, uint64_t at)
 {
   return (uint8_t)variable(name, length)[at];
+}
+
+/* The next 64 bits of entropy (02 §07.06.13). A standalone program reads
+ * the system's; a harness build gives the next SplitMix64 output from the
+ * seed `STRUCK_ENTROPY` (0 when unset), as the interpreter does
+ * (04 §11.01.06 "Run inputs"). */
+uint64_t struck_entropy(void)
+{
+#ifdef STRUCK_STANDALONE
+  uint64_t bits = 0;
+  if (getentropy(&bits, sizeof bits) != 0) {
+    fputs("no entropy from the system\n", stderr);
+    abort();
+  }
+  return bits;
+#else
+  static uint64_t reads = 0;
+  const char *given = getenv("STRUCK_ENTROPY");
+  uint64_t seed = given == NULL ? 0 : strtoull(given, NULL, 10);
+  uint64_t read = __atomic_add_fetch(&reads, 1, __ATOMIC_RELAXED);
+  uint64_t z = seed + read * 0x9E3779B97F4A7C15ull;
+  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+  z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+  return z ^ (z >> 31);
+#endif
 }
 
 /* `Process.exit(code)`: writes what is buffered and ends the process; no

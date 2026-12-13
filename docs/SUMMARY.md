@@ -48,6 +48,7 @@
   - [Maybe](roadmap/09-maybe.md)
   - [Not planned](roadmap/10-not-planned.md)
   - [Drafts](roadmap/11-drafts.md)
+  - [Self-hosting](roadmap/12-self-hosting.md)
 
 ---
 
@@ -69,6 +70,7 @@
       - [§05.04.06 `when` sections](design/01-foundation/05.04-traits-and-dispatch/05.04.06-when-sections.md)
       - [§05.04.07 Derived impls](design/01-foundation/05.04-traits-and-dispatch/05.04.07-derived-impls.md)
       - [§05.04.08 Bit operators](design/01-foundation/05.04-traits-and-dispatch/05.04.08-bit-operators.md)
+      - [§05.04.09 Number bounds](design/01-foundation/05.04-traits-and-dispatch/05.04.09-number-bounds.md)
     - [§05.05 Generic type identity](design/01-foundation/05.05-generic-type-identity.md)
     - [§05.06 Type substitution](design/01-foundation/05.06-type-substitution/index.md)
       - [§05.06.01 Instantiation](design/01-foundation/05.06-type-substitution/05.06.01-instantiation.md)
@@ -128,6 +130,7 @@
       - [§07.06.10 Process and environment](design/02-memory/07.06-standard-collection-api/07.06.10-process-and-environment.md)
       - [§07.06.11 Math](design/02-memory/07.06-standard-collection-api/07.06.11-math.md)
       - [§07.06.12 Hashing and checksums](design/02-memory/07.06-standard-collection-api/07.06.12-hashing-and-checksums.md)
+      - [§07.06.13 Random numbers](design/02-memory/07.06-standard-collection-api/07.06.13-random-numbers.md)
     - [§08.01 No mandatory runtime](design/02-memory/08.01-no-mandatory-runtime.md)
     - [§08.02 Standard library layers](design/02-memory/08.02-standard-library-layers/index.md)
       - [§08.02.01 Layers](design/02-memory/08.02-standard-library-layers/08.02.01-layers.md)

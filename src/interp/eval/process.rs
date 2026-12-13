@@ -40,6 +40,14 @@ impl<'a> Interpreter<'a> {
                     _ => fault(format!("no variable `{name}` to read")),
                 }
             }
+            ProcessOp::Entropy => Ok(Value::Int(
+                i128::from(self.inputs.read_entropy()),
+                IntType::of(&Type::Integer {
+                    signed: false,
+                    bits: 64,
+                })
+                .expect("u64"),
+            )),
             ProcessOp::End => match values.first() {
                 Some(Value::Int(code, _)) => Err(Flow::Abort(Abort::Exit {
                     code: i32::try_from(*code).unwrap_or_default(),

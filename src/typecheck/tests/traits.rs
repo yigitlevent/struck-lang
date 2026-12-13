@@ -1387,3 +1387,25 @@ fn accepts_a_literal_operand_that_takes_the_impls_rhs() {
         "each literal is an `i64` {diagnostics:?}"
     );
 }
+
+// 01 §05.04.04 rule 3: a typed value given to a read parameter is lent, so
+// it picks the impl whose parameter has its type.
+#[test]
+fn accepts_a_typed_argument_picking_a_generic_trait_impl_by_its_read_parameter() {
+    let codes = crate::driver::test_helpers::check_codes(
+        "type Rng = { state: u64; }\n\
+         trait Ranged<T> = { let range(mut this, low: T, high: T): T; }\n\
+         impl Rng = { when Ranged<i32>; when Ranged<u8>; }",
+        "impl Rng = {\n\
+           when Ranged<i32> { let range(this, low, high) { return low; } }\n\
+           when Ranged<u8> { let range(this, low, high) { return high; } }\n\
+         }\n\
+         let main(): i32 {\n\
+           let mut r = Rng { state: 0; };\n\
+           let x: u8 = 10;\n\
+           let b = r.range(x, x);\n\
+           return r.range(1i32, 7i32) + i32.from(b);\n\
+         }",
+    );
+    assert!(codes.is_empty(), "each call picks its impl {codes:?}");
+}

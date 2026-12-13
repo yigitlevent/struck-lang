@@ -174,9 +174,9 @@ test "report counts the hot readings" {
   let readings = makeReadings(40);
   match (report(readings)) {
     | Option.Some { value } => {
-      assert(value.count == 40);
-      assert(value.hot == 10);
-    }
+        assert(value.count == 40);
+        assert(value.hot == 10);
+      }
     | Option.None => { assert(false); }
   };
 }

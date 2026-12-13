@@ -71,6 +71,59 @@ fn accepts_an_exit_that_writes_what_was_printed_natively() {
     }
 }
 
+/// `Random.fromEntropy` in a harness build reads the run's `entropy`
+/// input, as the interpreter does (04 §11.01.06 "Run inputs").
+#[test]
+fn accepts_entropy_from_the_run_input_natively() {
+    let dir = "random/valid/entropy-from-the-run-input";
+    let project = TempProject::with_source(
+        "native",
+        include_str!(
+            "../../../tests/fixtures/conformance/random/valid/entropy-from-the-run-input/src/main.sr"
+        ),
+    );
+    let inputs = fixture_inputs(dir);
+    assert_eq!(inputs.entropy, 7, "{inputs:?}");
+    let given = compare_given(&project, None, &inputs);
+    let seeded = compare_given(&project, None, &RunInputs::default());
+    if let (Some((given, ..)), Some((seeded, ..))) = (given, seeded) {
+        assert_ne!(given, seeded, "seeds 7 and 0 gave the same number");
+    }
+}
+
+/// A standalone program reads the system's entropy: two runs give
+/// different numbers (02 §07.06.13).
+#[test]
+fn accepts_different_entropy_in_two_runs_of_a_standalone_program() {
+    if !clang_available() {
+        return;
+    }
+    let source = "let main(): i32 { let mut random = Random.fromEntropy(); \
+                  let bits = random.next(); let line: String = \"{bits}\"; \
+                  print(line); return 0; }";
+    let project = TempProject::with_source("native-entropy", source);
+    let loaded = load_project(project.path()).unwrap();
+    let exe = project.path().join("program");
+    let options = BuildOptions {
+        standalone: true,
+        ..BuildOptions::default()
+    };
+    let built = on_large_stack({
+        let exe = exe.clone();
+        move || build_for(&check_project(loaded), Some("main"), &options, &exe)
+    });
+    built.unwrap_or_else(|error| panic!("{error}"));
+    let run = || std::process::Command::new(&exe).output().unwrap().stdout;
+    let (first, second) = (run(), run());
+    assert!(!first.is_empty(), "printed nothing");
+    assert_ne!(
+        first,
+        second,
+        "two runs gave {:?}",
+        String::from_utf8_lossy(&first)
+    );
+}
+
 /// A program `struck build` makes exits with `main`'s value, or with the
 /// code `Process.exit` gives, writing what it printed first.
 #[test]

@@ -22,6 +22,28 @@ impl<'a> Interpreter<'a> {
         self.convert(call, name, value, result)
     }
 
+    /// The conversion `name` of `value` in a generic body, to the type the
+    /// call has in this instance: `T.fromLossy(n)` with `T` an `i32`
+    /// (01 §05.04.09).
+    pub(super) fn instance_conversion(
+        &self,
+        call: &'a Expression,
+        name: &str,
+        value: Value<'a>,
+    ) -> Eval<'a, Value<'a>> {
+        let subst = self
+            .frames
+            .last()
+            .map(|frame| frame.subst.clone())
+            .unwrap_or_default();
+        let result = self
+            .index
+            .types
+            .get(&self.key(call.id))
+            .map(|ty| self.checked.analysis.types.instantiate(ty, &subst));
+        self.convert(call, name, value, result.as_ref())
+    }
+
     /// The conversion `name` named as a value at `site` (`i64.from`),
     /// called with `value`: its target is the result of the function type
     /// the checker gave `site` (03 §09.01 rule 7).
