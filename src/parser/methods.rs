@@ -20,6 +20,8 @@ impl<'a> Parser<'a> {
             sections: Vec::new(),
             shorthand: None,
             match_stages: Vec::new(),
+            body_returns: false,
+            statement_returns: false,
             tests: 0,
         }
     }
@@ -1057,6 +1059,9 @@ impl<'a> Parser<'a> {
         let where_clause = self.parse_where_clause();
         let body = if self.at_symbol(Symbol::LeftBrace) {
             // Normal function with body: parse_block consumes the `{`
+            self.body_returns = result.as_ref().is_some_and(
+                |ty| !matches!(ty.path.as_slice(), [only] if only == "unit" || only == "never"),
+            );
             let block = self.parse_block(false)?;
             self.no_semicolon_after_brace();
             Some(block)

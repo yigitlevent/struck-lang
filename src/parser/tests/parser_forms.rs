@@ -61,9 +61,10 @@ fn lambda_body(expression: &Expression) -> &Expression {
 
 #[test]
 fn rejects_a_trailing_expression_in_a_functions_body() {
+    // 06 §15.03 rule 6: P0033, whose repair writes the `return`.
     let output = parse_code("let double(x: i32): i32 { x * 2 }");
     let codes: Vec<_> = output.diagnostics.iter().map(|d| d.code.as_str()).collect();
-    assert_eq!(codes, ["P0001"], "{:?}", output.diagnostics);
+    assert_eq!(codes, ["P0033"], "{:?}", output.diagnostics);
 }
 
 #[test]

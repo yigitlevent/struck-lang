@@ -278,6 +278,12 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         cause: "`x |> match ($) { … }` matches the piped value (06 §15.08 \"Pipelines\"): the subject is `$` alone, with no mark, and the stage is a pipeline's. A `$` in the subject beside other code, in an arm or in a guard, or a `match ($)` outside a pipeline has no value to fill it. Match the piped value with `match ($)`, and bind it in the arm's pattern.",
     },
     DiagnosticCode {
+        code: "P0033",
+        summary: "A function's result left without `return`",
+        rule: "syntax.missing_return",
+        cause: "A function gives its result only with `return` (06 §15.03 rule 6): a value written last in a body that has a result, with no `;`, is not returned. The repair writes `return` before it and `;` after it.",
+    },
+    DiagnosticCode {
         code: "R0001",
         summary: "Duplicate declaration",
         rule: "resolution.duplicate_declaration",

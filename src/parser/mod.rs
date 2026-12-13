@@ -69,6 +69,12 @@ struct Parser<'a> {
     /// The `$` of each `match ($)` that no pipeline stage has taken yet;
     /// those left when the module ends are `P0032` (06 §15.08 "Pipelines").
     match_stages: Vec<Span>,
+    /// Set before a function body whose result is a value: its block
+    /// takes it, so a value left bare before its `}` is P0033 (06 §15.03
+    /// rule 6).
+    body_returns: bool,
+    /// Whether the statement being parsed is directly in such a body.
+    statement_returns: bool,
 }
 
 /// A call argument that starts with `.field`: a lambda of one parameter,

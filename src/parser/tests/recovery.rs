@@ -89,3 +89,48 @@ fn accepts_recovery_stopping_at_a_statement_on_the_next_line() {
         output.module
     );
 }
+
+// 06 §15.03 rule 6: a function gives its result only with `return`, so a
+// value left bare before the body's `}` is P0033 at the value, with a
+// proven repair that writes the `return`.
+#[test]
+fn rejects_a_bare_result_value_with_a_return_repair() {
+    let text = "let area(w: i32, h: i32): i32 { w * h }";
+    let source = SourceFile::new("test.sr", text).unwrap();
+    let output = parse(&source);
+    let found: Vec<_> = output
+        .diagnostics
+        .iter()
+        .map(|d| {
+            (
+                d.code.as_str(),
+                &text[d.primary.start_byte as usize..d.primary.end_byte as usize],
+            )
+        })
+        .collect();
+    assert_eq!(found, [("P0033", "w * h")], "{:?}", output.diagnostics);
+    let repair = &output.diagnostics[0].repairs[0];
+    assert!(
+        repair.certainty == crate::diagnostic::RepairCertainty::Proven
+            && repair.edits.len() == 1
+            && repair.edits[0].replacement == "return w * h;",
+        "{repair:?}"
+    );
+    let edit = &repair.edits[0];
+    let fixed = format!(
+        "{}{}{}",
+        &text[..edit.range.start_byte as usize],
+        edit.replacement,
+        &text[edit.range.end_byte as usize..]
+    );
+    let fixed = SourceFile::new("test.sr", fixed).unwrap();
+    assert!(parse(&fixed).diagnostics.is_empty(), "the repair parses");
+    // A body with no result has nothing to return: the `;` is missing.
+    let unit = SourceFile::new("test.sr", "let f() { g() } let g() { }").unwrap();
+    let codes: Vec<_> = parse(&unit)
+        .diagnostics
+        .iter()
+        .map(|d| d.code.clone())
+        .collect();
+    assert_eq!(codes, ["P0001"], "{codes:?}");
+}
