@@ -310,6 +310,29 @@ fn accepts_explain_symbol_of_the_prelude_as_json() {
     assert!(example.contains("Vec.push(mut v, x);"), "{example}");
 }
 
+// 05 §14.01.04 rule 3: `--json` is the `symbol.inspect` result, with the
+// facts of the newest schema: the parameters a returned view views.
+#[test]
+fn accepts_explain_symbol_json_naming_what_a_result_views() {
+    let project = TempProject::with_files(
+        "cli-explain-views",
+        "type Book = { title: String; pages: i32; }",
+        "let titleOf(book: Book): str { return book.title; }\nlet main() {}",
+    );
+    let output = struck_in(&project.0, &["explain", "symbol", "titleOf", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    assert_eq!(
+        result["signature"]["views"],
+        serde_json::json!(["book"]),
+        "{result}"
+    );
+    assert_eq!(
+        result["signature"]["parameters"][0]["mode"], "read",
+        "{result}"
+    );
+}
+
 #[test]
 fn rejects_explain_symbol_without_a_known_name_with_exit_2() {
     let project = TempProject::with_files("cli-explain-unknown", GRAPH_SCHEMA, GRAPH_SOURCE);

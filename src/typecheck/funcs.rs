@@ -366,6 +366,16 @@ impl<'a> TypeChecker<'a> {
                 .slice(binding.value.span)
                 .unwrap_or("the place")
                 .to_owned();
+            self.output.let_choices.insert(
+                module.key(binding.id),
+                super::LetChoice {
+                    name: binding.name.clone(),
+                    place: place.clone(),
+                    binding: module.source.range(binding.span),
+                    value: module.source.range(binding.value.span),
+                    moves_because: None,
+                },
+            );
             self.state.view_lets.insert(
                 module.key(binding.id),
                 (module.source.range(binding.span), place),
@@ -378,8 +388,32 @@ impl<'a> TypeChecker<'a> {
             && binding.annotation.is_none()
             && !binding.mutable
         {
+            let choice = |moves_because: Option<String>| super::LetChoice {
+                name: binding.name.clone(),
+                place: module
+                    .source
+                    .slice(binding.value.span)
+                    .unwrap_or("the place")
+                    .to_owned(),
+                binding: module.source.range(binding.span),
+                value: module.source.range(binding.value.span),
+                moves_because,
+            };
             if let Some(root) = self.owned_let_root(module_index, &binding.value, &inferred) {
+                // `let_views` decides it once every use is known.
                 self.output.owned_lets.insert(module.key(binding.id), root);
+                self.output
+                    .let_choices
+                    .insert(module.key(binding.id), choice(None));
+            } else if let Some(declared) =
+                self.package_type_move(module_index, &binding.value, &inferred)
+            {
+                self.output.let_choices.insert(
+                    module.key(binding.id),
+                    choice(Some(format!(
+                        "its type holds `{declared}`, which the package declares"
+                    ))),
+                );
             }
         }
         if let ExpressionKind::Unary {

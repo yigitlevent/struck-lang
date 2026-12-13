@@ -138,3 +138,29 @@ fn rejects_a_box_matched_out_of_try_new_in_outliving_its_arena() {
         assert_eq!(count_code(&diagnostics, code), 1, "{source} {diagnostics:?}");
     }
 }
+
+// 03 §09.05 rule 1: `o |> try` gives the view `o` holds, and a `let` of it
+// keeps the loan the `Option` kept.
+#[test]
+fn accepts_a_let_of_the_view_a_try_gives_and_keeps_its_loan() {
+    let types = "type Book = { title: String; pages: i32; }";
+    let diagnostics = check_source(
+        types,
+        "let first(books: Slice<Book>): Option<i32> {\
+           let b = Slice.get(books, 0) |> try;\
+           let o = Slice.get(books, 1);\
+           let c = o |> try;\
+           return Option.Some { value: b.pages + c.pages };\
+         }",
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let diagnostics = check_source(
+        types,
+        "let first(mut books: Vec<Book>): Option<i32> {\
+           let b = Slice.get(books, 0) |> try;\
+           Vec.clear(mut books);\
+           return Option.Some { value: b.pages };\
+         }",
+    );
+    assert_eq!(count_code(&diagnostics, "O0004"), 1, "{diagnostics:?}");
+}

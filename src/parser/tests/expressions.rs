@@ -427,23 +427,20 @@ fn assert_chain(text: &str, want: &str) {
 
 // A literal with parts is the chain of `String.new`, `String.with` and
 // `String.withText` calls (06 §15.09). A call has the range
-// of the whole literal, a borrow the part with its braces, and the names
-// and fields the text inside them.
+// of the whole literal, and the names and fields the text inside the
+// braces.
 #[test]
 fn accepts_an_interpolated_string_as_a_chain_of_calls() {
     assert_chain(
         r#"let s = "{abc} is {row.name}!";"#,
-        r#"withText(with(withText(with(new(), &abc@abc@{abc}), " is "), &row@row.name@row.name@{row.name}), "!")"#,
+        r#"withText(with(withText(with(new(), abc@abc), " is "), row@row.name@row.name), "!")"#,
     );
 }
 
 // Empty text pieces add no `withText`.
 #[test]
 fn accepts_adjacent_parts_without_text_between() {
-    assert_chain(
-        r#"let s = "{a}{b}";"#,
-        "with(with(new(), &a@a@{a}), &b@b@{b})",
-    );
+    assert_chain(r#"let s = "{a}{b}";"#, "with(with(new(), a@a), b@b)");
 }
 
 // A test's name, an `extern` ABI, an attribute's argument, a match pattern

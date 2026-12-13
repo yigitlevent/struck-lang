@@ -270,6 +270,19 @@ impl Abort {
         self.parts().1
     }
 
+    /// Moves the report to `at`.
+    pub(crate) fn set_range(&mut self, at: SourceRange) {
+        match self {
+            Abort::Overflow { range }
+            | Abort::DivisionByZero { range }
+            | Abort::Panic { range, .. }
+            | Abort::OutOfMemory { range }
+            | Abort::Assert { range, .. }
+            | Abort::OutOfBounds { range, .. }
+            | Abort::Exit { range, .. } => *range = at,
+        }
+    }
+
     fn parts(&self) -> (&'static str, &SourceRange, Option<String>) {
         match self {
             Abort::Overflow { range } => ("overflow", range, None),

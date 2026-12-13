@@ -167,7 +167,7 @@ fn accepts_projects_with_read_only_overlays_and_strict_paths() {
 #[test]
 fn accepts_prelude_symbols_resolve_to_the_virtual_path() {
     let project = temp_project("", "let main() { let p: Probe = { value: 1 }; }");
-    crate::project::set_test_prelude(&project.0, "type Probe = { value: i32; }");
+    crate::project::set_test_prelude(&project.0, "type Probe = { pub value: i32; }");
     let sai = sai(&project);
     let resolved = call(
         &sai,

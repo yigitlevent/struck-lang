@@ -935,6 +935,41 @@ impl<'a> TypeChecker<'a> {
 }
 
 impl TypeChecker<'_> {
+    /// The type the package declares that makes a `let` from a field of
+    /// an owned local move it (02 §06.01.04 "A `let` from a place" rule 2),
+    /// as written for a message: `Book`. `None` for any other `let`.
+    pub(crate) fn package_type_move(
+        &self,
+        module_index: usize,
+        value: &Expression,
+        ty: &Type,
+    ) -> Option<String> {
+        let module = &self.project.modules[module_index];
+        let ty = self.resolve_type(ty);
+        if super::closures::is_copy_type(&ty, &self.declarations.copy_types)
+            || !matches!(value.kind, ExpressionKind::Field { .. })
+            || self.through_reference(module_index, value)
+        {
+            return None;
+        }
+        let declared = package_type(&ty)?;
+        let mut root = value;
+        while let ExpressionKind::Field { value, .. } = &root.kind {
+            root = value;
+        }
+        let Some(crate::resolver::ReferenceTarget::Local { node, .. }) =
+            self.references.get(&module.key(root.id))
+        else {
+            return None;
+        };
+        let owned = self
+            .state
+            .local_types
+            .get(node)
+            .is_some_and(|ty| !matches!(self.resolve_type(ty), Type::Reference { .. }));
+        owned.then(|| super::source_type(declared).unwrap_or_else(|| super::display_type(declared)))
+    }
+
     /// `let name = move place;` (02 §06.01.04 "A `let` from a place", rule
     /// 5): `move` is W0004 unless, without it, the `let` would view the
     /// place. A place reached through a reference would be viewed, so its
@@ -1000,6 +1035,22 @@ impl TypeChecker<'_> {
 
 /// Whether `ty` names only prelude types, so its destructors are the
 /// library's own (`String`, `Vec<T>`, `Option<T>`).
+/// The first type in `ty` that the package declares: one not of the
+/// prelude.
+fn package_type(ty: &Type) -> Option<&Type> {
+    match ty {
+        Type::Named(key, arguments) => {
+            if key.module.first().is_some_and(|module| module == "core") {
+                arguments.iter().find_map(package_type)
+            } else {
+                Some(ty)
+            }
+        }
+        Type::Tuple(elements) => elements.iter().find_map(package_type),
+        _ => None,
+    }
+}
+
 fn built_of_prelude_types(ty: &Type) -> bool {
     match ty {
         Type::Named(key, arguments) => {

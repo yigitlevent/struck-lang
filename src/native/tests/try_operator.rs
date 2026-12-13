@@ -457,3 +457,34 @@ fn accepts_panic_as_a_value_natively() {
         "panic at src/main.sr:1:64: boom",
     );
 }
+
+// 03 §09.05 rule 5: a panic inside the standard library is
+// reported at the call in the program that reached it.
+#[test]
+fn accepts_reporting_a_failed_unwrap_at_its_call_natively() {
+    aborts(
+        "let main(): i32 { let o: Option<i32> = Option.None; return Option.unwrap(o); }",
+        "panic at src/main.sr:1:60: called `Option.unwrap` on `None`",
+    );
+    aborts(
+        "let main(): i32 {\n  let o: Option<i32> = Option.None;\n  return Option.expect(o, \"need one\");\n}",
+        "panic at src/main.sr:3:10: need one",
+    );
+}
+
+#[test]
+fn accepts_try_on_an_error_built_from_a_variant_natively() {
+    returns_project(
+            "type ShelfError = | NoSuchBook | TooLong { pages: i32 }",
+            "let f(o: Option<i32>): Result<i32, ShelfError> {\
+               let v = Option.okOr(o, ShelfError.TooLong { pages: 9 }) |> try;\
+               return Result.Ok { value: v + 1 };\
+             }\
+             let main(): i32 {\
+               let bad = match (f(Option.None)) { Result.Ok ok => { 0 } Result.Err err => { 10 } };\
+               let good = match (f(Option.Some { value: 2 })) { Result.Ok ok => { ok.value } Result.Err err => { 0 } };\
+               return bad + good;\
+             }",
+        "13",
+    );
+}

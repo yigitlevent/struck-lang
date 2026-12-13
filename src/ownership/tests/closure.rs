@@ -561,6 +561,15 @@ fn rejects_two_scoped_threads_that_write_one_local() {
          }",
     );
     assert_eq!(count_code(&diagnostics, "O0004"), 1, "{diagnostics:?}");
+    let message = &diagnostics
+        .iter()
+        .find(|d| d.code == "O0004")
+        .expect("O0004")
+        .message;
+    assert!(
+        message.contains("cannot mutably borrow `n`"),
+        "the second closure writes `n` {message:?}"
+    );
 }
 
 #[test]

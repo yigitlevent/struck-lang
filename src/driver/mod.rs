@@ -64,6 +64,9 @@ pub struct Analysis {
     pub effects: std::collections::BTreeMap<crate::resolver::SymbolKey, crate::effect::EffectSet>,
     /// The functions whose set was computed from a body, not stated.
     pub computed_effects: std::collections::BTreeSet<crate::resolver::SymbolKey>,
+    /// The cause of each computed effect, by function (03 §09.03.02).
+    pub effect_causes:
+        std::collections::BTreeMap<crate::resolver::SymbolKey, Vec<crate::effects::EffectCause>>,
     /// Each lambda's effects, where they are known, keyed by the lambda.
     pub closure_effects:
         std::collections::BTreeMap<crate::resolver::NodeKey, crate::effect::EffectSet>,
@@ -94,6 +97,7 @@ impl Analysis {
             types: &self.types,
             effects: &self.effects,
             computed_effects: &self.computed_effects,
+            effect_causes: &self.effect_causes,
             result_sources: &self.result_sources,
             method_fields: &self.method_fields,
             safety_facts: &self.safety_facts,
@@ -191,6 +195,7 @@ pub fn analyze_for(
         safety_facts: safety.facts,
         effects: effects.known,
         computed_effects: effects.computed,
+        effect_causes: effects.causes,
         closure_effects: effects.closures,
         pipelines: effects.pipelines,
         thread_sites: effects.thread_sites,

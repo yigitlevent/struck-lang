@@ -47,6 +47,19 @@ pub(super) fn decide(project: &ResolvedProject, types: &mut TypeCheckOutput) {
             types.diagnostics.push(diagnostic.clone());
         }
     }
+    let with_drop: Vec<NodeKey> = types
+        .owned_lets
+        .keys()
+        .filter(|binding| !candidates.contains_key(binding))
+        .copied()
+        .collect();
+    for binding in &with_drop {
+        explain_move(
+            types,
+            binding,
+            "its value holds a type with a `drop`".to_owned(),
+        );
+    }
     if candidates.is_empty() {
         return;
     }
@@ -76,6 +89,7 @@ pub(super) fn decide(project: &ResolvedProject, types: &mut TypeCheckOutput) {
             roots: &roots,
             in_lambda: false,
             loop_start: None,
+            via: None,
             uses: &mut uses,
         };
         for declaration in &module.ast.declarations {
@@ -98,32 +112,82 @@ pub(super) fn decide(project: &ResolvedProject, types: &mut TypeCheckOutput) {
             }
         }
     }
-    for (binding, root) in &candidates {
-        let Some(span) = uses.lets.get(binding) else {
+    // The `let`s are decided together: another candidate `let`'s value
+    // takes the root only when that `let` moves, so start from every `let`
+    // a view and move one at a time until no choice changes.
+    let mut moving: BTreeSet<NodeKey> = candidates
+        .keys()
+        .filter(|binding| stated.contains_key(binding) || !uses.lets.contains_key(binding))
+        .copied()
+        .collect();
+    let mut decided: BTreeMap<NodeKey, bool> = BTreeMap::new();
+    let mut reasons: BTreeMap<NodeKey, Moved> = BTreeMap::new();
+    loop {
+        let mut changed = false;
+        for (binding, root) in &candidates {
+            let Some(span) = uses.lets.get(binding) else {
+                continue;
+            };
+            let last_use = uses.last_uses.get(binding).copied().unwrap_or(span.end);
+            // After the binding's last use its loan has ended, unless a loop
+            // the `let` is outside of runs the use again.
+            let disturbs = |mention: &RootMention| {
+                mention.root == *root
+                    && !mention.read
+                    && mention.via.is_none_or(|other| moving.contains(&other))
+                    && mention.start >= span.end
+                    && (mention.start < last_use
+                        || mention.loop_start.is_some_and(|start| start > span.start))
+            };
+            let reason = if uses.spoiled.contains(binding) {
+                Some(Moved::Taken)
+            } else if uses.captured_roots.contains(root) {
+                Some(Moved::Captured)
+            } else if uses.root_mentions.iter().any(disturbs) {
+                Some(Moved::RootUsed)
+            } else {
+                None
+            };
+            let moves = reason.is_some();
+            if let Some(reason) = reason {
+                reasons.insert(*binding, reason);
+            }
+            decided.insert(*binding, moves);
+            if moves && moving.insert(*binding) {
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for (binding, reason) in &reasons {
+        if stated.contains_key(binding) {
+            continue;
+        }
+        let Some(choice) = types.let_choices.get(binding) else {
             continue;
         };
-        let last_use = uses.last_uses.get(binding).copied().unwrap_or(span.end);
-        // After the binding's last use its loan has ended, unless a loop
-        // the `let` is outside of runs the use again.
-        let disturbs = |mention: &RootMention| {
-            mention.root == *root
-                && !mention.read
-                && mention.start >= span.end
-                && (mention.start < last_use
-                    || mention.loop_start.is_some_and(|start| start > span.start))
+        // The place as written starts with its root: `book` in `book.title`.
+        let root = choice.place.split('.').next().unwrap_or("the place");
+        let because = match reason {
+            Moved::Taken => format!("a use of `{}` needs its own value", choice.name),
+            Moved::Captured => format!("a closure uses `{root}`"),
+            Moved::RootUsed => format!("`{root}` is used while `{}` is", choice.name),
         };
-        let moves = uses.spoiled.contains(binding)
-            || uses.captured_roots.contains(root)
-            || uses.root_mentions.iter().any(disturbs);
-        if let Some((_, diagnostic)) = stated.get(binding) {
+        explain_move(types, binding, because);
+    }
+    for (binding, moves) in decided {
+        if let Some((_, diagnostic)) = stated.get(&binding) {
             if moves {
                 types.diagnostics.push(diagnostic.clone());
             }
             continue;
         }
-        if moves {
+        if moves || moving.contains(&binding) {
             continue;
         }
+        let binding = &binding;
         let Some(target) = types.local_types.get(binding).cloned() else {
             continue;
         };
@@ -147,6 +211,26 @@ pub(super) fn decide(project: &ResolvedProject, types: &mut TypeCheckOutput) {
                 });
             }
         }
+    }
+}
+
+/// Why a `let` from an owned place moves it (02 §06.01.04 "A `let` from a
+/// place" rules 1 and 2).
+#[derive(Clone, Copy)]
+enum Moved {
+    /// A use of the binding needs ownership.
+    Taken,
+    /// A closure uses the place's root.
+    Captured,
+    /// The root is used other than by a read while the binding is.
+    RootUsed,
+}
+
+/// Records why the `let` at `binding` moves, for the errors that follow
+/// from it (rule 6).
+fn explain_move(types: &mut TypeCheckOutput, binding: &NodeKey, because: String) {
+    if let Some(choice) = types.let_choices.get_mut(binding) {
+        choice.moves_because = Some(because);
     }
 }
 
@@ -190,6 +274,9 @@ struct RootMention {
     read: bool,
     /// Where the innermost loop around the mention starts.
     loop_start: Option<u32>,
+    /// The candidate `let` whose value the mention is, which takes the
+    /// root only if that `let` moves.
+    via: Option<NodeKey>,
 }
 
 /// How the value of an expression is used.
@@ -215,6 +302,8 @@ struct UseWalker<'w> {
     in_lambda: bool,
     /// Where the innermost loop around the walk starts.
     loop_start: Option<u32>,
+    /// The candidate `let` whose value is being walked.
+    via: Option<NodeKey>,
     uses: &'w mut Uses,
 }
 
@@ -250,8 +339,12 @@ impl UseWalker<'_> {
                         self.uses.spoiled.insert(key);
                     }
                     self.uses.lets.insert(key, binding.span);
+                    let outer = self.via.replace(key);
+                    self.expression(&binding.value, Context::Read);
+                    self.via = outer;
+                } else {
+                    self.expression(&binding.value, Context::Read);
                 }
-                self.expression(&binding.value, Context::Read);
             }
             Statement::Destructure { value, .. } => self.expression(value, Context::Read),
             Statement::Function(function) => {
@@ -483,6 +576,7 @@ impl UseWalker<'_> {
                     start: expression.span.start,
                     read: matches!(context, Context::Shared | Context::Base),
                     loop_start: self.loop_start,
+                    via: self.via,
                 });
             }
         }

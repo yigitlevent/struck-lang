@@ -550,6 +550,21 @@ fn accepts_calling_methods_through_a_dyn_trait_reference() {
 }
 
 #[test]
+fn accepts_a_record_literal_passed_to_a_dyn_trait_parameter() {
+    let diagnostics = check_source(
+        DYN_TRAITS,
+        &format!(
+            "{DYN_BODIES}\
+             let area(shape: dyn Shape2d): f32 {{ return shape.area(); }}\
+             let main(): f32 {{\
+                return area(Circle {{ radius: 2.0 }}) + area(Square {{ side: 1.0 }});\
+             }}"
+        ),
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn rejects_a_dyn_trait_with_a_method_that_cannot_be_called_dynamically() {
     let diagnostics = check_source(
         "@dyn trait Make = { let make(value: f32): Self; }\

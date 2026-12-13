@@ -161,6 +161,12 @@ pub(crate) fn symbol_inspect(
         "constraints": info.constraints,
         "declaration": info.declaration
     });
+    // From 1.46.0 a computed set gives the cause of each effect.
+    if !session.at_least("1.46.0") {
+        if let Some(effects) = result["effects"].as_object_mut() {
+            effects.remove("causes");
+        }
+    }
     // From 1.45.0 a method lists the fields of `this` it uses.
     if !session.at_least("1.45.0") {
         if let Some(ownership) = result["ownership"].as_object_mut() {

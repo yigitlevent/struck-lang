@@ -248,7 +248,7 @@ fn accepts_a_panic_on_a_conflicting_refcell_borrow() {
            let b = RefCell.borrowMut(r);\
            return a;\
          }",
-        "panic at <core>/prelude.sr: the `RefCell` is already borrowed",
+        "panic at src/main.sr:1:75: the `RefCell` is already borrowed",
     );
 }
 

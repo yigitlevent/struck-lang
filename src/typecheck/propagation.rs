@@ -95,6 +95,9 @@ impl<'a> TypeChecker<'a> {
                 if matches!(want, Type::Variable(_)) || matches!(have, Type::Variable(_)) {
                     self.unify(want, have, range, "`try` error type");
                 } else if want != have
+                    // A variant's errors are its union's (01 §05.03 "Cheap
+                    // variants").
+                    && want != self.variant_union(&have)
                     && !matches!(want, Type::Error)
                     && !matches!(have, Type::Error)
                 {

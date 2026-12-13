@@ -1297,6 +1297,28 @@ fn rejects_a_private_field_read_outside_its_module() {
     assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
 }
 
+#[test]
+fn rejects_a_record_literal_that_sets_a_private_field_outside_its_module() {
+    let project = TempProject::new("ownership");
+    project.write("types/geo.srd", "type Point = { x: i32; pub y: i32; }");
+    project.write(
+        "src/geo.sr",
+        "let origin(): Point { return Point { x: 0; y: 0 }; }",
+    );
+    project.write(
+        "src/main.sr",
+        "let f(): i32 { let p = Point { x: 1; y: 2 }; return p.y; }",
+    );
+    let diagnostics = project.diagnostics();
+    // Only `x` in `main`: `geo` builds its own record freely.
+    assert_eq!(count_code(&diagnostics, "R0024"), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert!(
+        diagnostics[0].primary.path == "src/main.sr",
+        "{diagnostics:?}"
+    );
+}
+
 // A `RefCell` guard borrows its cell, as a reference does (02 §06.04): it
 // can't be returned past the cell, and the cell can't move while it lives.
 #[test]

@@ -9,11 +9,12 @@ use std::collections::BTreeMap;
 
 pub const SCHEMA_VERSION: &str = "1.11.0";
 pub const SUPPORTED_SCHEMA_VERSIONS: &[&str] = &[
-    "1.45.0", "1.44.0", "1.43.0", "1.42.0", "1.41.0", "1.40.0", "1.39.0", "1.38.0", "1.37.0",
-    "1.36.0", "1.35.0", "1.34.0", "1.33.0", "1.32.0", "1.31.0", "1.30.0", "1.29.0", "1.28.0",
-    "1.27.0", "1.26.0", "1.25.0", "1.24.0", "1.23.0", "1.22.0", "1.21.0", "1.20.0", "1.19.0",
-    "1.18.0", "1.17.0", "1.16.0", "1.15.0", "1.14.0", "1.13.0", "1.12.0", "1.11.0", "1.10.0",
-    "1.9.0", "1.8.0", "1.7.0", "1.6.0", "1.5.0", "1.4.0", "1.3.0", "1.2.0", "1.1.0", "1.0.0",
+    "1.46.0", "1.45.0", "1.44.0", "1.43.0", "1.42.0", "1.41.0", "1.40.0", "1.39.0", "1.38.0",
+    "1.37.0", "1.36.0", "1.35.0", "1.34.0", "1.33.0", "1.32.0", "1.31.0", "1.30.0", "1.29.0",
+    "1.28.0", "1.27.0", "1.26.0", "1.25.0", "1.24.0", "1.23.0", "1.22.0", "1.21.0", "1.20.0",
+    "1.19.0", "1.18.0", "1.17.0", "1.16.0", "1.15.0", "1.14.0", "1.13.0", "1.12.0", "1.11.0",
+    "1.10.0", "1.9.0", "1.8.0", "1.7.0", "1.6.0", "1.5.0", "1.4.0", "1.3.0", "1.2.0", "1.1.0",
+    "1.0.0",
 ];
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -213,6 +214,20 @@ pub enum ResultMode {
 pub struct EffectInfo {
     pub status: EffectStatus,
     pub names: Vec<String>,
+    /// From 1.46.0, on a set computed from a body: where the body gets
+    /// each effect (03 §09.03.02). Left out when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub causes: Vec<EffectCauseInfo>,
+}
+
+/// The first call, drop or use in a body that brings one effect.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EffectCauseInfo {
+    pub effect: String,
+    /// `calls \`print\``.
+    pub what: String,
+    pub range: SourceRange,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -488,6 +503,8 @@ pub struct Checked<'a> {
     pub effects: &'a BTreeMap<SymbolKey, crate::effect::EffectSet>,
     /// The functions whose set was computed from a body (03 §09.03.01).
     pub computed_effects: &'a std::collections::BTreeSet<SymbolKey>,
+    /// The cause of each computed effect, by function (03 §09.03.02).
+    pub effect_causes: &'a BTreeMap<SymbolKey, Vec<crate::effects::EffectCause>>,
     /// The parameters each returned view views, by index.
     pub result_sources: &'a BTreeMap<SymbolKey, Vec<usize>>,
     /// The fields of `this` each method of the package uses.

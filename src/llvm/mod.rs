@@ -626,6 +626,11 @@ impl<'m> Emitter<'m> {
                     StatementKind::Drop(place) => {
                         let (address, ty) = f.address(place)?;
                         if f.emitter.needs_drop(&ty) {
+                            // A destructor a drop in the program runs names
+                            // its own place (03 §09.05).
+                            if f.site.is_none() {
+                                f.line("store ptr null, ptr @struck_alloc_site".to_owned());
+                            }
                             let symbol = f.emitter.glue_symbol(Glue::Drop, &ty);
                             f.line(format!("call void @{}(ptr {address})", quote(&symbol)));
                         }

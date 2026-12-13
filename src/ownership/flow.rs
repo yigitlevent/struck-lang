@@ -11,6 +11,16 @@ use super::indexes::{Comparison, DisjointnessFact, IndexProver, Proof};
 use super::*;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+/// The message of O0004 for a loan of a moved value.
+const BORROW_OF_MOVED: &str = "cannot borrow a moved value";
+
+/// Whether `outer` holds all of `inner`: an argument's mark and its place.
+fn covers(outer: &SourceRange, inner: &SourceRange) -> bool {
+    outer.path == inner.path
+        && outer.start_byte <= inner.start_byte
+        && inner.end_byte <= outer.end_byte
+}
+
 /// The dataflow state at one program point.
 #[derive(Clone, Default, PartialEq)]
 pub(crate) struct State {
@@ -689,6 +699,28 @@ impl<'c, 'a> Analyzer<'c, 'a> {
         });
     }
 
+    /// The note of the `let` whose view is the loan at `borrowed`: an
+    /// error that follows from the choice names it (02 §06.01.04 "A `let`
+    /// from a place" rule 6).
+    fn view_note(&self, borrowed: &SourceRange) -> Option<RelatedLocation> {
+        self.context
+            .types
+            .let_choices
+            .values()
+            .find(|choice| choice.moves_because.is_none() && choice.value == *borrowed)
+            .map(crate::typecheck::LetChoice::note)
+    }
+
+    /// The note of the `let` that made the move at `moved_at` (rule 6).
+    fn move_note(&self, moved_at: &SourceRange) -> Option<RelatedLocation> {
+        self.context
+            .types
+            .let_choices
+            .values()
+            .find(|choice| choice.moves_because.is_some() && choice.value == *moved_at)
+            .map(crate::typecheck::LetChoice::note)
+    }
+
     fn is_live(&self, loan: LoanId, point: &Point) -> bool {
         let holders = &self.graph.loans[loan].holders;
         point.pinned.contains(&loan)
@@ -738,6 +770,14 @@ impl<'c, 'a> Analyzer<'c, 'a> {
                         }
                     ),
                     range: moved_at.clone(),
+                });
+                diagnostic.related.extend(self.move_note(moved_at));
+                // A loan of the same moved value at this argument (`mut x`)
+                // is the same conflict, reported once (02 §06.01.03 rule 9).
+                self.diagnostics.retain(|seen| {
+                    !(seen.message == BORROW_OF_MOVED
+                        && covers(&seen.primary, range)
+                        && seen.related.iter().any(|note| note.range == *moved_at))
                 });
                 self.diagnostics.push(diagnostic);
             }
@@ -827,7 +867,7 @@ impl<'c, 'a> Analyzer<'c, 'a> {
             }
         }
         if let Some(loan) = conflict {
-            let diagnostic = borrow_diagnostic(
+            let mut diagnostic = borrow_diagnostic(
                 "O0004",
                 format!(
                     "cannot {} `{}` while it is borrowed",
@@ -843,6 +883,7 @@ impl<'c, 'a> Analyzer<'c, 'a> {
                     range: loan.range.clone(),
                 }),
             );
+            diagnostic.related.extend(self.view_note(&loan.range));
             // A borrow re-issued for the local that holds a call's result
             // (`let q = pass(mut b)`) conflicts again at the same range,
             // and `read(p)` reads `p` before borrowing it: one conflict
@@ -965,7 +1006,7 @@ impl<'c, 'a> Analyzer<'c, 'a> {
         else {
             return;
         };
-        self.diagnostics.push(borrow_diagnostic(
+        let mut diagnostic = borrow_diagnostic(
             "O0004",
             format!(
                 "cannot {} `{}` while it is borrowed",
@@ -980,7 +1021,9 @@ impl<'c, 'a> Analyzer<'c, 'a> {
                 ),
                 range: other.range.clone(),
             }),
-        ));
+        );
+        diagnostic.related.extend(self.view_note(&other.range));
+        self.diagnostics.push(diagnostic);
         self.facts.push(fact(
             data.range.clone(),
             Some(&data.place),
@@ -1043,13 +1086,13 @@ impl<'c, 'a> Analyzer<'c, 'a> {
                 let used = self
                     .diagnostics
                     .iter()
-                    .any(|seen| seen.code == "O0001" && seen.primary == data.range);
+                    .any(|seen| seen.code == "O0001" && covers(&data.range, &seen.primary));
                 if used {
                     return;
                 }
                 self.diagnostics.push(borrow_diagnostic(
                     "O0004",
-                    "cannot borrow a moved value",
+                    BORROW_OF_MOVED,
                     data.range.clone(),
                     Some(RelatedLocation {
                         message: "the value was moved here".to_owned(),

@@ -227,6 +227,9 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
                 }
             }
             ExpressionKind::Record { fields, .. } => {
+                if sides.ownership {
+                    self.check_private_initializers(expression, fields);
+                }
                 let written: Vec<&str> = fields
                     .iter()
                     .filter_map(|field| match field {

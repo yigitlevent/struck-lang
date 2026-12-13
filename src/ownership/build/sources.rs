@@ -280,6 +280,13 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
             }
         } else if let ExpressionKind::Lambda { .. } = value.kind {
             self.hold_captures(owner, value);
+        } else if let ExpressionKind::Unary {
+            operator: UnaryOperator::Try,
+            operand,
+        } = &value.kind
+        {
+            // `o |> try` is the view `o` holds (03 §09.05).
+            self.hold_callable(owner, operand);
         } else if let Some(branches) = branch_values(value) {
             // Either branch may be the value: it holds what each lends.
             for branch in branches {

@@ -2252,6 +2252,15 @@ impl<'a> TypeChecker<'a> {
         self.unify(record_type.clone(), found, range, "record spread");
     }
 
+    /// Whether `ty` is `dyn Trait` or a view of one.
+    fn is_dyn_view(&mut self, ty: &Type) -> bool {
+        let mut current = self.resolve_type(ty);
+        while let Type::Reference { target, .. } = current {
+            current = self.resolve_type(&target);
+        }
+        matches!(current, Type::DynamicTrait { .. })
+    }
+
     /// Checks a record's fields against the type it builds.
     fn record_fields(
         &mut self,
@@ -2262,6 +2271,10 @@ impl<'a> TypeChecker<'a> {
         expected: Option<Type>,
         initializers: &[RecordInitializer],
     ) -> Type {
+        // A typed record passed where a `dyn Trait` is expected keeps its own
+        // type: the call coerces it (01 §05.04.05 "Coercion and calls").
+        let expected =
+            expected.filter(|expected| explicit.is_none() || !self.is_dyn_view(expected));
         let module = &self.project.modules[module_index];
         let record_type = match (explicit, expected) {
             (Some(explicit), Some(expected)) => {

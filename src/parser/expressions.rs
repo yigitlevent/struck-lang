@@ -72,10 +72,21 @@ impl<'a> Parser<'a> {
                 }
             }
             // `x |> f(mut $)` marks the piped value: it is `(mut x) |> f($)`,
-            // so the call sees `f(mut x)` (03 §09.04.01). A marked `$` that
-            // comes first is dropped, `(mut x) |> f()`, so the stage stays a
-            // chain's step.
+            // so the call sees `f(mut x)` (03 §09.04.01). A `$` that comes
+            // first, marked or not, is dropped, `(mut x) |> f()`, so the
+            // stage stays a chain's step; a second `$` keeps it for P0011.
             if let ExpressionKind::Call { arguments, .. } = &mut right.kind {
+                let placeholders = arguments
+                    .iter()
+                    .filter(|argument| matches!(argument.kind, ExpressionKind::Placeholder))
+                    .count();
+                if placeholders == 1
+                    && arguments
+                        .first()
+                        .is_some_and(|first| matches!(first.kind, ExpressionKind::Placeholder))
+                {
+                    arguments.remove(0);
+                }
                 if arguments.first().is_some_and(|first| {
                     matches!(&first.kind, ExpressionKind::Unary { operator: UnaryOperator::Mut | UnaryOperator::Move, operand } if matches!(operand.kind, ExpressionKind::Placeholder))
                 }) {
@@ -1265,33 +1276,20 @@ impl<'a> Parser<'a> {
 
     /// The argument for the part whose inner text is at `part` (06
     /// "String literals"): the expression parsed from the part's own
-    /// tokens, so each node has the range of its text. A name or a field
-    /// path is borrowed, the borrow with the braces' range; any other
-    /// value is a temporary, which the read parameter takes as it is (02
-    /// §06.01.06). An empty part is P0001.
+    /// tokens, so each node has the range of its text. `with`'s read
+    /// parameter reads a place through a borrow and takes a temporary as it
+    /// is (02 §06.01.06). An empty part is P0001.
     fn interpolated_part(&mut self, part: Span) -> Expression {
         let braces = Span {
             start: part.start - 1,
             end: part.end + 1,
         };
-        let operand = self
-            .part_expression(part, braces)
+        self.part_expression(part, braces)
             .unwrap_or_else(|| Expression {
                 id: self.node_id(),
                 kind: ExpressionKind::Literal(Literal::String(String::new())),
                 span: part,
-            });
-        if !is_path(&operand) {
-            return operand;
-        }
-        Expression {
-            id: self.node_id(),
-            kind: ExpressionKind::Unary {
-                operator: UnaryOperator::BorrowShared,
-                operand: Box::new(operand),
-            },
-            span: braces,
-        }
+            })
     }
 
     /// The one expression the part at `part` holds; `None` after its error.
@@ -1395,14 +1393,5 @@ impl<'ast> Visitor<'ast> for Placeholders {
             } => self.visit_expression(left),
             _ => walk_expression(self, expression),
         }
-    }
-}
-
-/// Whether `expression` is a name or a field path, a place a part borrows.
-fn is_path(expression: &Expression) -> bool {
-    match &expression.kind {
-        ExpressionKind::Name(_) => true,
-        ExpressionKind::Field { value, .. } => is_path(value),
-        _ => false,
     }
 }

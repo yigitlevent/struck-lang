@@ -588,8 +588,12 @@ fn rejects_writing_a_private_field_from_another_module() {
     let diagnostics = project_diagnostics(&[
         ("types/geo.srd", "type Point = { x: i32; }"),
         (
+            "src/geo.sr",
+            "export let origin(): Point { return Point { x: 0 }; }",
+        ),
+        (
             "src/main.sr",
-            "import geo(Point); let main() { let mut p: Point = { x: 1 }; p.x = 2; }",
+            "import geo(Point, origin); let main() { let mut p = origin(); p.x = 2; }",
         ),
     ]);
     let private: Vec<_> = diagnostics

@@ -482,14 +482,22 @@ fn accepts_string_parts_in_vscode_grammar() {
         .expect("grammar has repository.strings.patterns");
     let part = strings
         .iter()
-        .find(|pattern| pattern["name"] == "meta.interpolation.struck")
+        .find(|pattern| pattern["name"] == "meta.template.expression.struck")
         .expect("a pattern for a part");
     assert_eq!(part["begin"], r"\{", "{part}");
     assert_eq!(part["end"], r#"\}|(?=")"#, "{part}");
-    assert_eq!(
-        part["contentName"], "meta.embedded.expression.struck",
-        "{part}"
-    );
+    // The scopes TypeScript gives `${…}`, which themes color: the braces
+    // as punctuation of the part, the code inside as code, not text.
+    assert_eq!(part["contentName"], "meta.embedded.line.struck", "{part}");
+    for (captures, side) in [("beginCaptures", "begin"), ("endCaptures", "end")] {
+        let scope = part[captures]["0"]["name"].as_str().unwrap_or_default();
+        assert!(
+            scope.contains(&format!(
+                "punctuation.definition.template-expression.{side}"
+            )) && scope.contains(&format!("punctuation.section.embedded.{side}")),
+            "the part's {side} brace: {scope}"
+        );
+    }
     let inner = part["patterns"].to_string();
     assert!(
         inner.contains("#part-braces") && inner.contains("$self"),

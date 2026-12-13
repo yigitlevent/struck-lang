@@ -722,6 +722,34 @@ impl<'a> Interpreter<'a> {
         range: SourceRange,
         owned: bool,
     ) -> Eval<'a, Value<'a>> {
+        // An abort inside the standard library reports the call in the
+        // program that reached it; one in a destructor a drop ran reports
+        // its own place (03 §09.05).
+        let library = match &callee {
+            Value::Function(module, _) => self.checked.resolved.modules[module.0 as usize]
+                .module_path
+                .first()
+                .is_some_and(|name| name == crate::project::PRELUDE_MODULE),
+            _ => false,
+        };
+        let at = (library && !is_prelude_path(&range.path)).then(|| range.clone());
+        let result = self.call_callee_here(callee, arguments, range, owned);
+        match (result, at) {
+            (Err(Flow::Abort(mut abort)), Some(at)) if is_prelude_path(&abort.range().path) => {
+                abort.set_range(at);
+                Err(Flow::Abort(abort))
+            }
+            (result, _) => result,
+        }
+    }
+
+    fn call_callee_here(
+        &mut self,
+        callee: Value<'a>,
+        arguments: Vec<Value<'a>>,
+        range: SourceRange,
+        owned: bool,
+    ) -> Eval<'a, Value<'a>> {
         match callee {
             Value::Function(module, function) => {
                 let prelude = self.checked.resolved.modules[module.0 as usize]
@@ -3444,4 +3472,9 @@ fn is_scalar(value: &Value<'_>) -> bool {
         value,
         Value::Bool(_) | Value::Int(..) | Value::Float(..) | Value::Char(_) | Value::Str(_)
     )
+}
+
+/// Whether `path` is one of the prelude's two files.
+fn is_prelude_path(path: &str) -> bool {
+    path == crate::project::PRELUDE_PATH || path == crate::project::PRELUDE_CODE_PATH
 }

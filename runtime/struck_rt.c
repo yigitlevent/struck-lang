@@ -1053,7 +1053,7 @@ void struck_thread_start(struck_thread *thread, void (*entry)(void *), void *job
   thread->job = (uint64_t)(uintptr_t)job;
   pthread_t id;
   if (pthread_create(&id, NULL, thread_main, thread) != 0)
-    struck_abort(5, struck_alloc_site, NULL, 0, 0, 0);
+    struck_abort(5, struck_alloc_site ? struck_alloc_site : "?", NULL, 0, 0, 0);
   thread->handle = (uint64_t)(uintptr_t)id;
 }
 

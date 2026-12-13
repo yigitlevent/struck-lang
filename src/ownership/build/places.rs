@@ -3,7 +3,7 @@
 
 use super::super::cfg::Op;
 use super::{CfgBuilder, Sides, BOTH, OWNERSHIP};
-use crate::ast::UnaryOperator;
+use crate::ast::{RecordInitializer, UnaryOperator};
 use crate::ownership::*;
 
 impl<'c, 'a> CfgBuilder<'c, 'a> {
@@ -473,7 +473,39 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
         let Some(key) = self.field_owner(value) else {
             return;
         };
-        let Some(record) = self.context.record_fields.get(&key) else {
+        let range = self.range(expression);
+        self.check_private_field_of(&key, field_name, range);
+    }
+
+    /// Checks the fields a record literal writes: building a value sets
+    /// its fields, so a private one is R0024 outside its module, as a read
+    /// is (06 §15.12 "Visibility, paths and discovery").
+    pub(super) fn check_private_initializers(
+        &mut self,
+        record: &Expression,
+        fields: &[RecordInitializer],
+    ) {
+        let Some(key) = self.field_owner(record) else {
+            return;
+        };
+        for field in fields {
+            if let RecordInitializer::Field {
+                name, name_span, ..
+            } = field
+            {
+                if name_span.start == name_span.end {
+                    continue;
+                }
+                let range = span_range(self.path, *name_span);
+                self.check_private_field_of(&key, name, range);
+            }
+        }
+    }
+
+    /// R0024 when `field_name` of the record `key` isn't `pub` and the
+    /// current module is neither the record's nor its test module.
+    fn check_private_field_of(&mut self, key: &SymbolKey, field_name: &str, range: SourceRange) {
+        let Some(record) = self.context.record_fields.get(key) else {
             return;
         };
         let Some(index) = record
@@ -491,7 +523,6 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
             return;
         }
         let declared = record.declared.get(index).cloned();
-        let range = self.range(expression);
         let mut diagnostic = Diagnostic::error(
             "R0024",
             format!(

@@ -86,10 +86,22 @@ pub(super) fn symbol_info(
             Some(names) => EffectInfo {
                 status: EffectStatus::Known,
                 names: names.names(),
+                causes: analysis
+                    .effect_causes
+                    .get(&symbol.key)
+                    .into_iter()
+                    .flatten()
+                    .map(|cause| EffectCauseInfo {
+                        effect: cause.effect.to_string(),
+                        what: cause.what.clone(),
+                        range: cause.range.clone(),
+                    })
+                    .collect(),
             },
             None => EffectInfo {
                 status: EffectStatus::Unknown,
                 names: Vec::new(),
+                causes: Vec::new(),
             },
         },
         effects_computed: analysis.computed_effects.contains(&symbol.key),

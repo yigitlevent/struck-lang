@@ -588,3 +588,131 @@ fn rejects_a_spread_of_an_owned_field_from_a_view() {
     );
     assert_eq!(codes, ["O0010"], "the spread takes `name`");
 }
+
+#[test]
+fn rejects_lending_a_partly_moved_value_with_one_diagnostic() {
+    // `mut book` lends `book` after `book.title` moved: one use of a moved
+    // value, reported once (02 §06.01.03 rule 9).
+    let diagnostics = check_source(
+        "type Book = { title: String; pages: i32; }",
+        "let addPages(mut book: Book, more: i32) { book.pages += more; }
+         let main() {
+           let mut book = Book { title: String.from(\"Dune\"); pages: 412 };
+           let t = book.title;
+           addPages(mut book, 20);
+           print(t);
+         }",
+    );
+    assert_eq!(count_code(&diagnostics, "O0001"), 1, "{diagnostics:?}");
+    assert_eq!(count_code(&diagnostics, "O0004"), 0, "{diagnostics:?}");
+}
+
+// 02 §06.01.04 "A `let` from a place" rule 2: reading the root through a
+// borrow while the binding lives leaves the `let` a view.
+#[test]
+fn accepts_reading_the_root_while_a_let_views_its_field() {
+    let failing = [
+        (
+            "read argument, binding read in a string part",
+            "let pagesOf(book: Book): i32 { return book.pages; }\n\
+             let main() { let book = Book { title: String.from(\"Dune\"); pages: 412 }; let p = book.title; let n = pagesOf(book); print(\"{n} {p}\"); }",
+        ),
+        (
+            "a second view of the field",
+            "let main() { let book = Book { title: String.from(\"Dune\"); pages: 412 }; let p = book.title; let q = book.title; print(\"{q} {p}\"); }",
+        ),
+    ]
+    .into_iter()
+    .map(|(name, source)| {
+        let codes = crate::driver::test_helpers::check_codes(
+            "type Book = { title: String; pages: i32; }",
+            source,
+        );
+        (name, codes)
+    })
+    .filter(|(_, codes)| !codes.is_empty())
+    .collect::<Vec<_>>();
+    assert!(failing.is_empty(), "{failing:?}");
+}
+
+// 02 §06.01.04 "A `let` from a place" rule 1: a second `let` that takes
+// the field still moves it, and the first `let`'s view conflicts with it.
+#[test]
+fn rejects_a_second_let_that_moves_the_field_a_first_one_views() {
+    let codes = crate::driver::test_helpers::check_codes(
+        "type Book = { title: String; pages: i32; }",
+        "let keep(move title: String) { }\n\
+         let main() { let book = Book { title: String.from(\"Dune\"); pages: 412 }; let p = book.title; let q = book.title; keep(move q); print(p); }",
+    );
+    assert!(
+        !codes.is_empty(),
+        "the second `let` takes the field {codes:?}"
+    );
+}
+
+/// The messages of the related locations of the diagnostics with `code`.
+fn related_messages(diagnostics: &[Diagnostic], code: &str) -> Vec<String> {
+    diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == code)
+        .flat_map(|diagnostic| diagnostic.related.iter().map(|note| note.message.clone()))
+        .collect()
+}
+
+// 02 §06.01.04 "A `let` from a place" rule 6: an error that follows from a
+// `let`'s choice names it, with the binding as a related location.
+#[test]
+fn rejects_a_write_while_a_let_views_the_place_naming_the_view() {
+    let diagnostics = check_source(
+        "type Entry = { name: String; label: String; }",
+        "let rename(mut entry: Entry): usize {
+           let name = entry.name;
+           entry.name = String.from(\"x\");
+           return String.len(name);
+         }",
+    );
+    let notes = related_messages(&diagnostics, "O0004");
+    assert!(
+        notes
+            .iter()
+            .any(|note| note == "`name` is a view of `entry.name` here, because no use takes it"),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn rejects_a_use_after_a_let_moved_the_field_naming_why() {
+    let types =
+        "type Book = { title: String; pages: i32; }\ntype Shelf = { book: Book; label: String; }";
+    let root_used = check_source(
+        types,
+        "let addPages(mut book: Book, more: i32) { book.pages += more; }
+         let main() {
+           let mut book = Book { title: String.from(\"Dune\"); pages: 412 };
+           let t = book.title;
+           addPages(mut book, 20);
+           print(t);
+         }",
+    );
+    let notes = related_messages(&root_used, "O0001");
+    assert!(
+        notes
+            .iter()
+            .any(|note| note == "`t` takes `book.title` here, because `book` is used while `t` is"),
+        "{root_used:?}"
+    );
+    let declared = check_source(
+        types,
+        "let main() {
+           let shelf = Shelf { book: Book { title: String.from(\"Dune\"); pages: 412 }; label: String.from(\"A\") };
+           let inside = shelf.book;
+           print(\"{inside.title} {shelf.book.pages}\");
+         }",
+    );
+    let notes = related_messages(&declared, "O0001");
+    assert!(
+        notes.iter().any(|note| note
+            == "`inside` takes `shelf.book` here, because its type holds `Book`, which the package declares"),
+        "{declared:?}"
+    );
+}

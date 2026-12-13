@@ -277,6 +277,8 @@ pub(super) struct Output {
     /// `TypeCheckOutput::parameter_modes`.
     pub(super) parameter_modes: BTreeMap<NodeKey, crate::ast::ParameterMode>,
     pub(super) owned_lets: BTreeMap<NodeKey, NodeKey>,
+    /// `TypeCheckOutput::let_choices`.
+    pub(super) let_choices: BTreeMap<NodeKey, super::LetChoice>,
     /// `TypeCheckOutput::stated_moves`.
     pub(super) stated_moves: BTreeMap<NodeKey, (NodeKey, Diagnostic)>,
     pub(super) nominal_calls: BTreeMap<NodeKey, super::NominalCall>,

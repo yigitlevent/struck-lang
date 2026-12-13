@@ -39,7 +39,17 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
                 });
             }
             if sides.borrow {
-                self.borrow_use(place, range, false);
+                if capture.kind == CaptureKind::BorrowMutable {
+                    // A capture the body writes lends the variable mutably.
+                    self.push(Op::Access {
+                        place,
+                        range,
+                        access: BorrowAccess::MutableBorrow,
+                        through: None,
+                    });
+                } else {
+                    self.borrow_use(place, range, false);
+                }
             }
         }
         // The body is its own graph, checked from the state here; its
