@@ -27,6 +27,9 @@ pub(super) struct Builder<'a> {
     last_end: u32,
     /// How many indents deep the document being built is.
     pub(super) depth: usize,
+    /// The condition or `for` header part being printed, whose operator
+    /// chains stay on their line (06 §15.15.01 "Width").
+    pub(super) condition: Option<Span>,
 }
 
 /// One line-level item of a block or a body: its comments, and its text
@@ -76,6 +79,7 @@ impl<'a> Builder<'a> {
             last: Last::Start,
             last_end: 0,
             depth: 0,
+            condition: None,
         }
     }
 

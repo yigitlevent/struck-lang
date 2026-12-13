@@ -965,6 +965,27 @@ pub enum BinaryOperator {
 }
 
 impl BinaryOperator {
+    /// How tightly the operator binds, loosest first (06 §15.11): two
+    /// operators of one level chain left to right.
+    pub fn precedence(self) -> u8 {
+        match self {
+            BinaryOperator::Pipeline => 0,
+            BinaryOperator::Or => 1,
+            BinaryOperator::And => 2,
+            BinaryOperator::Equal | BinaryOperator::NotEqual => 3,
+            BinaryOperator::Less
+            | BinaryOperator::LessEqual
+            | BinaryOperator::Greater
+            | BinaryOperator::GreaterEqual => 4,
+            BinaryOperator::BitOr => 5,
+            BinaryOperator::BitXor => 6,
+            BinaryOperator::BitAnd => 7,
+            BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight => 8,
+            BinaryOperator::Add | BinaryOperator::Subtract => 9,
+            BinaryOperator::Multiply | BinaryOperator::Divide | BinaryOperator::Remainder => 10,
+        }
+    }
+
     /// The operator trait method an arithmetic or bit operator calls on a
     /// user type, or its compound assignment's: `add`, `bitXorAssign`
     /// (01 §05.04.02).

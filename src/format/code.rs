@@ -222,21 +222,21 @@ impl Builder<'_> {
                 ..
             } => self.if_else(condition, then_block, else_block.as_deref(), out),
             Statement::ForEach { iterable, body, .. } => {
-                self.child(iterable, out);
+                self.condition(iterable, out);
                 self.block(body, out);
             }
             Statement::ForC(statement) => {
-                self.child(&statement.binding.value, out);
-                self.child(&statement.condition, out);
-                self.child(&statement.update_target, out);
-                self.child(&statement.update_value, out);
+                self.condition(&statement.binding.value, out);
+                self.condition(&statement.condition, out);
+                self.condition(&statement.update_target, out);
+                self.condition(&statement.update_value, out);
                 self.block(&statement.body, out);
             }
             Statement::Destructure { value, .. } => self.child(value, out),
             Statement::While {
                 condition, body, ..
             } => {
-                self.child(condition, out);
+                self.condition(condition, out);
                 self.block(body, out);
             }
         }
@@ -250,7 +250,7 @@ impl Builder<'_> {
         else_block: Option<&Block>,
         out: &mut Vec<Doc>,
     ) {
-        self.child(condition, out);
+        self.condition(condition, out);
         self.block(then_block, out);
         if let Some(else_block) = else_block {
             self.line(Doc::Hard, out);
@@ -258,7 +258,15 @@ impl Builder<'_> {
         }
     }
 
-    /// The tokens before `expression`, then the expression.
+    /// The condition of an `if` or a `while`, or a part of a `for`'s
+    /// header: its operator chains stay on their line (06 §15.15.01
+    /// "Width").
+    fn condition(&mut self, condition: &Expression, out: &mut Vec<Doc>) {
+        let outer = self.condition.replace(condition.span);
+        self.child(condition, out);
+        self.condition = outer;
+    }
+
     /// Whether `span` lies inside a string literal's token: the
     /// expression of a part, printed with its literal as written (06
     /// "String literals").
@@ -272,6 +280,7 @@ impl Builder<'_> {
         })
     }
 
+    /// The tokens before `expression`, then the expression.
     pub(super) fn child(&mut self, expression: &Expression, out: &mut Vec<Doc>) {
         let start = self.first(expression.span.start);
         self.to(start, out);
@@ -319,10 +328,7 @@ impl Builder<'_> {
                 ..
             } => self.pipeline(expression, out),
             ExpressionKind::Unary { operand, .. } => self.child(operand, out),
-            ExpressionKind::Binary { left, right, .. } => {
-                self.child(left, out);
-                self.child(right, out);
-            }
+            ExpressionKind::Binary { .. } => self.binary_chain(expression, out),
             ExpressionKind::Call { callee, arguments } => {
                 self.child(callee, out);
                 for argument in arguments {
@@ -569,12 +575,14 @@ impl Builder<'_> {
         self.emit(close, out);
     }
 
-    /// Whether `expression` follows `=` or `return`: broken, its first
-    /// operand starts a line too (06 §15.15 "Pipelines and `?:`").
+    /// Whether `expression` is the whole value after `=` or `return`:
+    /// broken, its first operand starts a line too (06 §15.15 "Pipelines
+    /// and `?:`"). An operand that starts where the value does is not.
     fn leads(&self, expression: &Expression) -> bool {
-        let head = self.first(expression.span.start);
+        let (head, end) = self.range(expression.span);
         head > 0
             && (self.is_keyword(head - 1, Keyword::Return) || self.is(head - 1, Symbol::Assign))
+            && self.is(end, Symbol::Semicolon)
     }
 
     /// `a ? b : c ? d : e`: when it doesn't fit, each `? …` and `: …` on
@@ -674,6 +682,72 @@ impl Builder<'_> {
         });
         group.push(inner);
         out.push(Doc::group(group, Fit::Width));
+    }
+
+    /// `a + b - c`: when it doesn't fit, each operator of the loosest
+    /// level starts a line, and after `=` or `return` the first operand too
+    /// (06 §15.15.03 "Pipelines and `?:`"). In a condition it stays on its
+    /// line.
+    fn binary_chain(&mut self, expression: &Expression, out: &mut Vec<Doc>) {
+        let ExpressionKind::Binary { operator, .. } = &expression.kind else {
+            return;
+        };
+        let level = operator.precedence();
+        let mut operands = Vec::new();
+        let mut current = expression;
+        while let ExpressionKind::Binary {
+            operator,
+            left,
+            right,
+        } = &current.kind
+        {
+            let nested = !std::ptr::eq(current, expression);
+            if operator.precedence() != level || (nested && self.parenthesized(current)) {
+                break;
+            }
+            operands.push(right.as_ref());
+            current = left;
+        }
+        operands.push(current);
+        operands.reverse();
+        let inside_condition = self.condition.is_some_and(|span| {
+            span.start <= expression.span.start && expression.span.end <= span.end
+        });
+        if inside_condition {
+            for operand in operands {
+                self.child(operand, out);
+            }
+            return;
+        }
+        let lead = self.leads(expression);
+        let mut group = Vec::new();
+        if !lead {
+            self.child(operands[0], &mut group);
+        }
+        let inner = self.indented(|builder, docs| {
+            if lead {
+                builder.line(Doc::Line, docs);
+                builder.child(operands[0], docs);
+            }
+            for operand in &operands[1..] {
+                // A `)` closing the operand before stays on its line; the
+                // break goes before the operator.
+                while builder.is(builder.cursor, Symbol::RightParen) {
+                    builder.emit(builder.cursor, docs);
+                }
+                builder.line(Doc::Line, docs);
+                builder.child(operand, docs);
+            }
+        });
+        group.push(inner);
+        out.push(Doc::group(group, Fit::Width));
+    }
+
+    /// Whether `expression` is written in parentheses: its first token is
+    /// a `(` that closes at its last.
+    fn parenthesized(&self, expression: &Expression) -> bool {
+        let (start, end) = self.range(expression.span);
+        self.is(start, Symbol::LeftParen) && end > start && self.matching(start) == end - 1
     }
 
     /// The tokens before `stage`, then the stage; a `match` stage from its

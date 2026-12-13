@@ -4,11 +4,13 @@
 
 - [Introduction](introduction.md)
 
+- [Learn](learn/intro.md)
+
+---
+
 - [Changelog](changelog.md)
   - [Compiler](changelog/compiler.md)
   - [VS Code extension](changelog/vscode.md)
-
-- [Learn](learn/intro.md)
 
 - [Roadmap](roadmap/00-index.md)
   - [Language](roadmap/01-language.md)
@@ -22,6 +24,8 @@
   - [Maybe](roadmap/09-maybe.md)
   - [Not planned](roadmap/10-not-planned.md)
   - [Drafts](roadmap/11-drafts.md)
+
+---
 
 - [Design](design/00-intro.md)
   - [01 Design foundation](design/01-foundation/index.md)
