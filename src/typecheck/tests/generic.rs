@@ -617,3 +617,22 @@ fn accepts_a_str_function_where_a_bound_views_a_str() {
     );
     assert!(codes.is_empty(), "`View<str>` is `str` {codes:?}");
 }
+
+// A parameter that reads its argument wants `&T`; a call that only its
+// context types takes `T` and is lent (02 §06.01.06).
+#[test]
+fn accepts_a_call_typed_by_a_parameter_that_reads_it() {
+    let diagnostics = crate::driver::test_helpers::check_source(
+        "trait Zero = { let zero(): Self; } type Meters = { v: i64; } impl Meters = { when Zero; }",
+        "impl Meters = { when Zero { let zero() { return Meters { v: 0; }; } } }
+let make<T: Zero>(): T { return T.zero(); }
+let read<T>(x: T): unit { }
+let near(x: f64, y: f64): bool { return x < y; }
+let main(): i32 {
+  read::<Meters>(make());
+  let close = near(Math.log(Math.e()), 1.0);
+  return 0;
+}",
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}

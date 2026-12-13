@@ -59,3 +59,18 @@ fn accepts_abs_of_the_smallest_integer_aborting_natively() {
         assert!(matches!(did, Did::Aborted(..)), "{did:?}");
     }
 }
+
+#[test]
+fn accepts_a_constant_lent_to_a_parameter_that_reads_it_natively() {
+    let project = TempProject::with_source(
+        "native",
+        "let near(x: f64, y: f64): bool { return Math.abs(x - y) < 0.000001; }
+let main(): i32 {
+  if (near(Math.log(Math.e()), 1.0)) { return 1; }
+  return 0;
+}",
+    );
+    if let Some((did, _, _)) = compare_printing(&project, None) {
+        assert_eq!(did, Did::Returned("1".to_owned()), "{did:?}");
+    }
+}

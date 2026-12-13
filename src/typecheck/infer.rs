@@ -1290,7 +1290,12 @@ impl<'a> TypeChecker<'a> {
                 module.source.range(span),
             );
         }
-        self.expect_call_result(&result, expected, module.source.range(span));
+        self.expect_call_result(
+            module.key(call.id),
+            &result,
+            expected,
+            module.source.range(span),
+        );
         let placeholders = if self.is_table_lookup(module_index, callee, arguments) {
             self.infer_lookup_arguments(module_index, arguments, &parameters)
         } else {
@@ -1335,7 +1340,12 @@ impl<'a> TypeChecker<'a> {
                 if let Some(ty) =
                     self.infer_nominal_call(module_index, call, value, name, &arguments[0])
                 {
-                    self.expect_call_result(&ty, expected, module.source.range(span));
+                    self.expect_call_result(
+                        module.key(call.id),
+                        &ty,
+                        expected,
+                        module.source.range(span),
+                    );
                     return Err(ty);
                 }
             }
@@ -1356,7 +1366,12 @@ impl<'a> TypeChecker<'a> {
                     .names_union_for(module, value, name)
                     .expect("checked the qualifier");
                 let ty = self.infer_repr_call(module_index, call, callee, name, union, arguments);
-                self.expect_call_result(&ty, expected, module.source.range(span));
+                self.expect_call_result(
+                    module.key(call.id),
+                    &ty,
+                    expected,
+                    module.source.range(span),
+                );
                 return Err(ty);
             }
             // `Keyword.toText(k)`: a string literal union's text.
@@ -1368,7 +1383,12 @@ impl<'a> TypeChecker<'a> {
                     .names_text_union_for(module, value, name)
                     .expect("checked the qualifier");
                 let ty = self.infer_text_call(module_index, call, name, union, arguments);
-                self.expect_call_result(&ty, expected, module.source.range(span));
+                self.expect_call_result(
+                    module.key(call.id),
+                    &ty,
+                    expected,
+                    module.source.range(span),
+                );
                 return Err(ty);
             }
             // `i32.from(x)`: a numeric conversion.
@@ -1383,7 +1403,12 @@ impl<'a> TypeChecker<'a> {
                     .names_number_type(module, value)
                     .expect("checked the qualifier");
                 let ty = self.infer_conversion(module_index, call, callee, name, target, arguments);
-                self.expect_call_result(&ty, expected, module.source.range(span));
+                self.expect_call_result(
+                    module.key(call.id),
+                    &ty,
+                    expected,
+                    module.source.range(span),
+                );
                 return Err(ty);
             }
             // `i32.floor(x)`: a float rounded into an integer type.
@@ -1398,7 +1423,12 @@ impl<'a> TypeChecker<'a> {
                     .names_number_type(module, value)
                     .expect("checked the qualifier");
                 let ty = self.infer_rounding(module_index, call, callee, name, target, arguments);
-                self.expect_call_result(&ty, expected, module.source.range(span));
+                self.expect_call_result(
+                    module.key(call.id),
+                    &ty,
+                    expected,
+                    module.source.range(span),
+                );
                 return Err(ty);
             }
             ExpressionKind::Field { value, name } => self.infer_method_callee(
@@ -1981,10 +2011,31 @@ impl<'a> TypeChecker<'a> {
     /// id(1);`. A result that doesn't fit is left
     /// for the caller's own check to report. A `dyn` expected type is left
     /// alone: a closure coerces to it only where it is used.
-    fn expect_call_result(&mut self, result: &Type, expected: Option<&Type>, range: SourceRange) {
+    fn expect_call_result(
+        &mut self,
+        call: NodeKey,
+        result: &Type,
+        expected: Option<&Type>,
+        range: SourceRange,
+    ) {
         let Some(expected) = expected else {
             return;
         };
+        // A call lent to a parameter that reads it gives the read type, as a
+        // literal does: `read::<Meters>(make())` makes a `Meters` and lends
+        // it (02 §06.01.06).
+        let read = match self.resolve_type(expected) {
+            Type::Reference {
+                mutable: false,
+                target,
+            } if self.state.argument == Some(call)
+                && matches!(self.resolve_type(result), Type::Variable(_)) =>
+            {
+                Some(*target)
+            }
+            _ => None,
+        };
+        let expected = read.as_ref().unwrap_or(expected);
         let mut open = BTreeSet::new();
         unresolved_variables(&self.resolve_type(result), &mut open);
         if open.is_empty() || has_dynamic(&self.resolve_type(expected)) {
