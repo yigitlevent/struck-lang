@@ -109,6 +109,57 @@ impl<'a> TypeChecker<'a> {
         })
     }
 
+    /// The branches' types once a view met beside a value is read: a
+    /// choice between `View<T>` and `T` has type `T`, for a `Copy` `T`
+    /// (02 §06.01.07 rule 2). `values` are the branches' value
+    /// expressions. A view of a value that isn't `Copy` beside the value
+    /// is T0002, and its branch an error.
+    pub(crate) fn read_view_branches(
+        &mut self,
+        module_index: usize,
+        types: Vec<Type>,
+        values: &[Option<&Expression>],
+    ) -> Vec<Type> {
+        let is_view = |this: &Self, ty: &Type| {
+            matches!(
+                this.resolve_type(ty),
+                Type::Reference { mutable: false, .. }
+            )
+        };
+        let is_value = |this: &Self, ty: &Type| match this.resolve_type(ty) {
+            Type::Error | Type::Never | Type::Reference { .. } => false,
+            Type::Variable(id) => this.deferred.literal_variables.contains_key(&id),
+            _ => true,
+        };
+        if !types.iter().any(|ty| is_value(self, ty)) || !types.iter().any(|ty| is_view(self, ty)) {
+            return types;
+        }
+        let module = &self.project.modules[module_index];
+        let mut read = Vec::with_capacity(types.len());
+        for (ty, value) in types.into_iter().zip(values) {
+            match value {
+                Some(value) if is_view(self, &ty) => {
+                    if self.read_chain(&ty).is_some() {
+                        read.push(self.read_operand(module_index, value, ty));
+                    } else {
+                        let text = module.source.slice(value.span).unwrap_or("the view");
+                        self.error(
+                            "T0002",
+                            format!(
+                                "this branch is a view of `{}` and another is a value: write `{text}.clone()`, or give every branch a view",
+                                display_type(&self.looked_through(&ty))
+                            ),
+                            module.source.range(value.span),
+                        );
+                        read.push(Type::Error);
+                    }
+                }
+                _ => read.push(ty),
+            }
+        }
+        read
+    }
+
     /// The union a variant's value belongs to, with the same arguments;
     /// any other type unchanged.
     pub(crate) fn variant_union(&self, ty: &Type) -> Type {

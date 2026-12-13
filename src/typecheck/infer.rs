@@ -612,8 +612,13 @@ impl<'a> TypeChecker<'a> {
         self.state.unguided_branch = else_expected.is_none().then(|| module.key(else_value.id));
         let else_type = self.infer_expression(module_index, else_value, else_expected);
         self.state.unguided_branch = outer;
-        self.join_branches(
+        let types = self.read_view_branches(
+            module_index,
             vec![then_type, else_type],
+            &[Some(then_value), Some(else_value)],
+        );
+        self.join_branches(
+            types,
             module.source.range(expression.span),
             "conditional branches",
         )
@@ -832,8 +837,13 @@ impl<'a> TypeChecker<'a> {
             .map(|tail| module.key(tail.id));
         let else_type = self.check_block_expecting(module_index, else_block, else_expected);
         self.state.unguided_branch = outer;
-        self.join_branches(
+        let types = self.read_view_branches(
+            module_index,
             vec![then_type, else_type],
+            &[then_block.tail.as_deref(), else_block.tail.as_deref()],
+        );
+        self.join_branches(
+            types,
             module.source.range(expression.span),
             "if-expression branches",
         )
