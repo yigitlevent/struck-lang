@@ -127,9 +127,12 @@ pub(crate) fn run_pure_tests(checked: &mut CheckedProject) {
         match run.outcome {
             Outcome::Returned(_) => {}
             Outcome::Aborted(abort) => failures.push(failure(&abort)),
-            // A limit, or something the interpreter can't run: `struck
-            // test` decides.
-            Outcome::Limit(_) | Outcome::Unsupported(_) | Outcome::Fault(_) => left += 1,
+            // A limit, something the interpreter can't run, or an exit,
+            // which a pure test can't reach: `struck test` decides.
+            Outcome::Limit(_)
+            | Outcome::Unsupported(_)
+            | Outcome::Fault(_)
+            | Outcome::Exited(_) => left += 1,
         }
     }
     checked.tests_left = left;

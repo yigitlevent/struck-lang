@@ -33,6 +33,7 @@ mod pattern;
 mod performance;
 mod pipelines;
 mod pointers;
+mod process;
 mod sequences;
 mod shared;
 mod show;
@@ -46,6 +47,30 @@ mod try_operator;
 enum Did {
     Returned(String),
     Aborted(String),
+    Exited(i32),
+}
+
+impl Did {
+    /// What the interpreter's run did; it must have run to an end.
+    fn of_run(run: &crate::interp::Run) -> Did {
+        match (&run.outcome, &run.report) {
+            (Outcome::Returned(value), _) => Did::Returned(value.clone()),
+            (Outcome::Aborted(_), Some(report)) => Did::Aborted(report.clone()),
+            (Outcome::Exited(code), _) => Did::Exited(*code),
+            (other, _) => panic!("the interpreter must run the program: {other:?}"),
+        }
+    }
+
+    /// What a native run did, or `None` when it did none of the three.
+    fn of_native(native: &crate::native::NativeRun) -> Option<Did> {
+        if let Some(value) = native.returned() {
+            return Some(Did::Returned(value));
+        }
+        if let Some(report) = native.report() {
+            return Some(Did::Aborted(report.to_owned()));
+        }
+        native.exited().map(Did::Exited)
+    }
 }
 
 /// What a run did, and each value its destructors saw, in order.
@@ -156,6 +181,7 @@ fn process_inputs(inputs: &RunInputs) -> ProcessInputs {
             .collect(),
         arguments: inputs.arguments.clone(),
         environment,
+        program: None,
     }
 }
 
@@ -197,20 +223,15 @@ fn compare_given(
             },
             &inputs,
         );
-        let expected = match (&run.outcome, &run.report) {
-            (Outcome::Returned(value), _) => Did::Returned(value.clone()),
-            (Outcome::Aborted(_), Some(report)) => Did::Aborted(report.clone()),
-            (other, _) => panic!("the interpreter must run the program: {other:?}"),
-        };
+        let expected = Did::of_run(&run);
+        let mut given = process_inputs(&inputs);
+        given.program = Some(checked.program_name());
         for level in ["-O0", "-O2"] {
-            let native =
-                build_and_run_given(&checked, "main", level, budget, &process_inputs(&inputs))
-                    .unwrap_or_else(|error| panic!("{level}: {error}"));
-            let got = match (native.returned(), native.report()) {
-                (Some(value), _) => Did::Returned(value),
-                (_, Some(report)) => Did::Aborted(report.to_owned()),
-                _ => panic!("{level}: the program neither returned nor aborted: {native:?}"),
-            };
+            let native = build_and_run_given(&checked, "main", level, budget, &given)
+                .unwrap_or_else(|error| panic!("{level}: {error}"));
+            let got = Did::of_native(&native).unwrap_or_else(|| {
+                panic!("{level}: the program neither returned, aborted nor exited: {native:?}")
+            });
             let short = run
                 .short_of_memory
                 .filter(|_| crate::opt::Passes::for_level(level).elide);

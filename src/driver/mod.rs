@@ -114,6 +114,26 @@ pub struct CheckedProject {
     pub tests_left: usize,
 }
 
+impl CheckedProject {
+    /// The program's name, first of its arguments (02 §07.06.10): the
+    /// manifest's `name`, else the root folder's, as `struck build` names
+    /// the executable.
+    #[must_use]
+    pub fn program_name(&self) -> String {
+        self.resolved
+            .manifest
+            .as_ref()
+            .map(|manifest| manifest.name.clone())
+            .unwrap_or_else(|| {
+                self.project
+                    .root
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "main".to_owned())
+            })
+    }
+}
+
 /// Runs the passes after resolution: types, ownership, then FFI.
 #[must_use]
 pub fn analyze(resolved: &mut ResolvedProject) -> Analysis {

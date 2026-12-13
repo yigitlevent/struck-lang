@@ -2,25 +2,30 @@ use super::*;
 
 /// Each IR pass alone, at `-O0`, does what the interpreter does.
 pub(super) fn each_pass_alone(project: &TempProject, budget: Option<usize>) {
+    each_pass_alone_given(project, budget, &RunInputs::default());
+}
+
+/// [`each_pass_alone`], both runs given `inputs`.
+fn each_pass_alone_given(project: &TempProject, budget: Option<usize>, inputs: &RunInputs) {
     if !clang_available() {
         return;
     }
     let loaded = load_project(project.path()).unwrap();
+    let inputs = inputs.clone();
     on_large_stack(move || {
         let checked = check_project(loaded);
-        let reference = run_with(
+        let reference = run_with_inputs(
             &checked,
             "main",
             Limits {
                 budget,
                 ..Limits::default()
             },
+            &inputs,
         );
-        let expected = match (&reference.outcome, &reference.report) {
-            (Outcome::Returned(value), _) => Did::Returned(value.clone()),
-            (Outcome::Aborted(_), Some(report)) => Did::Aborted(report.clone()),
-            (other, _) => panic!("the interpreter must run the program: {other:?}"),
-        };
+        let expected = Did::of_run(&reference);
+        let mut given = process_inputs(&inputs);
+        given.program = Some(checked.program_name());
         let alone = [
             Passes {
                 fold: true,
@@ -52,12 +57,10 @@ pub(super) fn each_pass_alone(project: &TempProject, budget: Option<usize>) {
             let exe = dir.path().join("program");
             build(&checked, "main", "-O0", passes, &Link::default(), &exe)
                 .unwrap_or_else(|error| panic!("{passes:?}: {error}"));
-            let native = run(&exe, budget).unwrap();
-            let got = match (native.returned(), native.report()) {
-                (Some(value), _) => Did::Returned(value),
-                (_, Some(report)) => Did::Aborted(report.to_owned()),
-                _ => panic!("{passes:?}: the program neither returned nor aborted: {native:?}"),
-            };
+            let native = run_given(&exe, budget, None, &given).unwrap();
+            let got = Did::of_native(&native).unwrap_or_else(|| {
+                panic!("{passes:?}: the program neither returned, aborted nor exited: {native:?}")
+            });
             let (printed, destroyed) = (native.printed(), native.destroyed());
             let checked = same_within_memory(
                 &Seen {
@@ -193,8 +196,11 @@ fn accepts_every_lowerable_conformance_run_natively() {
             later.push(format!("{id}: {reason}"));
             continue;
         }
-        compare_within(&project, budget);
-        each_pass_alone(&project, budget);
+        let inputs: RunInputs = std::fs::read_to_string(root.join(dir).join("inputs.json"))
+            .map(|text| serde_json::from_str(&text).unwrap_or_else(|error| panic!("{id}: {error}")))
+            .unwrap_or_default();
+        compare_given(&project, budget, &inputs);
+        each_pass_alone_given(&project, budget, &inputs);
         ran.push(id);
     }
     assert!(

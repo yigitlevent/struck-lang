@@ -61,6 +61,8 @@ pub(crate) enum Outcome {
     Returned(String),
     /// The program aborted. There is no unwinding: nothing more runs.
     Aborted(Abort),
+    /// The program called `Process.exit` with this code (02 §07.06.10).
+    Exited(i32),
     /// The program uses something the interpreter can't run yet.
     Unsupported(String),
     /// The interpreter found a state the checker should have ruled out,
@@ -108,6 +110,12 @@ pub(crate) enum Abort {
     OutOfBounds {
         index: usize,
         length: usize,
+        range: SourceRange,
+    },
+    /// `Process.exit(code)` (02 §07.06.10): the run ends as an abort does,
+    /// destroying nothing, but reports nothing and gives the code.
+    Exit {
+        code: i32,
         range: SourceRange,
     },
 }
@@ -206,6 +214,7 @@ fn run_found<'a>(
         Some((module, function)) => match interpreter.call_function(module, function, Vec::new()) {
             Ok(value) => Outcome::Returned(value.to_string()),
             Err(Flow::Return(value)) => Outcome::Returned(value.to_string()),
+            Err(Flow::Abort(Abort::Exit { code, .. })) => Outcome::Exited(code),
             Err(Flow::Abort(abort)) => Outcome::Aborted(abort),
             Err(Flow::Unsupported(what)) => Outcome::Unsupported(what),
             Err(Flow::Fault(what)) => Outcome::Fault(what),
@@ -283,6 +292,7 @@ impl Abort {
                 range,
                 Some(format!("index {index}, length {length}")),
             ),
+            Abort::Exit { code, range } => ("exit", range, Some(code.to_string())),
         }
     }
 }

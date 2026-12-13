@@ -171,6 +171,23 @@ fn accepts_panic_as_a_value_of_any_type() {
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
+// `Process.exit` returns `never` (02 §07.06.10): it ends a function
+// with no `return` after it, as `panic` does.
+#[test]
+fn accepts_a_function_that_ends_in_process_exit() {
+    let diagnostics = check_source(
+        "",
+        "let stop(code: i32): i32 {\
+            if (code == 0) { return 1; }\
+            Process.exit(code);\
+         }\
+         let pick(o: Option<i32>): i32 {\
+            return match (o) { Option.Some s => { s.value } Option.None => { Process.exit(3) } };\
+         }",
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
 #[test]
 fn rejects_panic_with_a_non_string_message() {
     let diagnostics = check_source("", "let f(): i32 { return panic(1); }");

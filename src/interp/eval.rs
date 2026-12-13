@@ -16,6 +16,7 @@ mod convert;
 mod derived;
 mod fused;
 mod pointer;
+mod process;
 pub(super) mod sequence;
 mod shared;
 mod threads;

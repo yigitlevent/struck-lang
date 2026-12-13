@@ -94,6 +94,9 @@ struct ExpectedRun {
     returns: Option<String>,
     #[serde(default)]
     aborts: Option<String>,
+    /// The code `Process.exit` ended the run with (02 §07.06.10).
+    #[serde(default)]
+    exits: Option<i32>,
     #[serde(default)]
     destroyed: Vec<String>,
     /// The allocation budget the run has, if any.
@@ -173,6 +176,14 @@ fn check_pinned_run(id: &str, expected: &ExpectedRun, run: &Run) -> Result<(), S
         }
         _ => {}
     }
+    if let Some(code) = expected.exits {
+        if run.outcome != Outcome::Exited(code) {
+            return Err(format!(
+                "{id}: exit: expected {code}, got {:?}",
+                run.outcome
+            ));
+        }
+    }
     if run.destroyed != expected.destroyed {
         return Err(format!(
             "{id}: destruction log: expected {:?}, got {:?}",
@@ -197,14 +208,15 @@ fn run_pinned_by_bless(
     budget: Option<usize>,
     inputs: bool,
 ) -> serde_json::Value {
-    let (kind, value) = match &run.outcome {
-        Outcome::Returned(value) => ("returns", value.clone()),
+    let (kind, value): (&str, serde_json::Value) = match &run.outcome {
+        Outcome::Returned(value) => ("returns", value.clone().into()),
+        Outcome::Exited(code) => ("exits", (*code).into()),
         Outcome::Aborted(_) => {
             let report = run
                 .report
                 .clone()
                 .unwrap_or_else(|| panic!("{id}: an abort must have a report to pin"));
-            ("aborts", report)
+            ("aborts", report.into())
         }
         Outcome::Unsupported(why) => panic!("{id}: the interpreter cannot pin this run yet: {why}"),
         Outcome::Fault(why) => panic!("{id}: the interpreter faulted on a checked program: {why}"),
@@ -257,9 +269,14 @@ fn accepts_conformance_fixtures_that_pin_a_run() {
             .unwrap_or_else(|error| panic!("{id}: bad `run`: {error}"));
         let bless = std::env::var("STRUCK_BLESS").ok().as_deref() == Some("1");
         if !bless {
+            let pinned = [
+                expected.returns.is_some(),
+                expected.aborts.is_some(),
+                expected.exits.is_some(),
+            ];
             assert!(
-                expected.returns.is_some() != expected.aborts.is_some(),
-                "{id}: `run` pins exactly one of `returns` and `aborts`"
+                pinned.iter().filter(|&&pinned| pinned).count() == 1,
+                "{id}: `run` pins exactly one of `returns`, `aborts` and `exits`"
             );
         }
         let source = fixture["source"].as_str().unwrap();

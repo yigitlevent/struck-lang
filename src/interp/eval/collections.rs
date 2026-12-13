@@ -28,6 +28,7 @@ pub(super) fn is_collection(ty: &SymbolKey) -> bool {
         "RawShared",
         "RawCell",
         "RawThread",
+        "RawProcess",
         "Pointer",
         "PointerMut",
     ]
@@ -706,6 +707,7 @@ impl<'a> Interpreter<'a> {
                 Primitive::Cell(op) => self.raw_cell(op, values),
                 Primitive::Thread(op) => self.raw_thread(op, values, range),
                 Primitive::Pointer(op) => self.raw_pointer(op, values),
+                Primitive::Process(op) => self.raw_process(op, values, range),
             };
         }
         if super::sequence::is_sequence_operation(ty, name) {

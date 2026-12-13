@@ -538,6 +538,19 @@ pub enum ThreadOp {
     Join,
 }
 
+/// `RawProcess`'s operations (02 §07.06.10): the process's arguments and
+/// environment variables, a byte at a time, and its end.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProcessOp {
+    ArgCount,
+    ArgLength,
+    ArgByte,
+    HasVar,
+    VarLength,
+    VarByte,
+    End,
+}
+
 /// The raw pointers' operations (02 §06.06), the same for `Pointer` and
 /// `PointerMut`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -561,6 +574,7 @@ pub enum Primitive {
     Cell(CellOp),
     Thread(ThreadOp),
     Pointer(PointerOp),
+    Process(ProcessOp),
 }
 
 /// Every primitive, with the type and the name the prelude declares it by.
@@ -694,6 +708,37 @@ pub const PRIMITIVES: &[(&str, &str, Primitive)] = &[
     ("RawThread", "start", Primitive::Thread(ThreadOp::Start)),
     ("RawThread", "put", Primitive::Thread(ThreadOp::Put)),
     ("RawThread", "join", Primitive::Thread(ThreadOp::Join)),
+    (
+        "RawProcess",
+        "argCount",
+        Primitive::Process(ProcessOp::ArgCount),
+    ),
+    (
+        "RawProcess",
+        "argLength",
+        Primitive::Process(ProcessOp::ArgLength),
+    ),
+    (
+        "RawProcess",
+        "argByte",
+        Primitive::Process(ProcessOp::ArgByte),
+    ),
+    (
+        "RawProcess",
+        "hasVar",
+        Primitive::Process(ProcessOp::HasVar),
+    ),
+    (
+        "RawProcess",
+        "varLength",
+        Primitive::Process(ProcessOp::VarLength),
+    ),
+    (
+        "RawProcess",
+        "varByte",
+        Primitive::Process(ProcessOp::VarByte),
+    ),
+    ("RawProcess", "end", Primitive::Process(ProcessOp::End)),
     ("RawCell", "new", Primitive::Cell(CellOp::New)),
     ("RawCell", "get", Primitive::Cell(CellOp::Get)),
     ("RawCell", "getMut", Primitive::Cell(CellOp::GetMut)),
@@ -984,6 +1029,7 @@ pub const PRIVATE_TYPES: &[&str] = &[
     "RawCell",
     "RawThread",
     "ThreadJob",
+    "RawProcess",
 ];
 
 /// The standard-library layer of each prelude name outside `core`
@@ -1027,6 +1073,9 @@ pub const LAYERS: &[(&str, crate::project::manifest::StlLayer)] = {
         ("ByteReader", Io),
         ("BufferedReader", Io),
         ("BufferedWriter", Io),
+        ("Process", Io),
+        ("Env", Io),
+        ("RawProcess", Io),
         ("AtomicBool", Concurrent),
         ("AtomicI32", Concurrent),
         ("AtomicU32", Concurrent),
