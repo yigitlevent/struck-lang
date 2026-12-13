@@ -24,7 +24,7 @@ const PERFORMANCE_SOURCE: &str =
        Vec.push(mut v, 4);\n\
        let i: usize = Vec.len(v) - 1;\n\
        let at = v[i];\n\
-       let total: i32 = v |> Vec.map((x: i32) => { return x + 1; }) |> Vec.sum();\n\
+       let total: i32 = v |> Vec.map(move $, (x: i32) => { return x + 1; }) |> Vec.sum();\n\
        return b + f(at) + shape.area() + i32.fromLossy(q.c) + total;\n\
      }";
 

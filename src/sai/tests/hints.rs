@@ -20,15 +20,15 @@ let main(): i64 {
   let stated: i32 = 4;
   let xs: Vec<i64> = Vec.new();
   for (let x in xs) { let y = x; }
-  let doubled = xs |> map((v) => v * 2) |> sum;
+  let doubled = xs |> map(move $, (v) => v * 2) |> sum;
   let points: Vec<Point> = Vec.new();
-  let big = points |> filter(.x > 1);
+  let big = points |> filter(move $, .x > 1);
   let entry = Entry { name: String.from(\"a\"); score: 1 };
   let name = entry.name;
   let n = String.len(name);
   let other = Entry { name: String.from(\"b\"); score: 2 };
   let owned = other.name;
-  let kept = keep(owned);
+  let kept = keep(move owned);
   let pair = Pair { a: 1; b: 2 };
   let first = Pair.pick::<i32>;
   let got = first(pair, 3);
@@ -175,8 +175,8 @@ fn accepts_chain_hints_for_fused_and_allocating_chains() {
     let unfused = r#"
 let main(): i64 {
   let xs: Vec<i64> = Vec.new();
-  let ys = xs |> map((v) => v + 1);
-  return ys |> sum;
+  let ys = xs |> map(move $, (v) => v + 1);
+  return ys |> sum(move $);
 }
 "#;
     let project = TempProject::with_files("sai-hints-unfused", TYPES, unfused);

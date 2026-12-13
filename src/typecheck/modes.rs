@@ -6,6 +6,39 @@ use super::*;
 use crate::diagnostic::{Repair, RepairCertainty, TextEdit};
 
 impl<'a> TypeChecker<'a> {
+    /// Where a mark on `left`, the piped value of `stage`, is written: on
+    /// the stage's `$`, or with a `$` of its own as the first argument
+    /// (02 §06.01.06 "Marks at a call", rule 5).
+    pub(crate) fn piped_mark(
+        &self,
+        module_index: usize,
+        left: &Expression,
+        stage: &Expression,
+    ) -> Option<(NodeKey, u32, &'static str)> {
+        let module = &self.project.modules[module_index];
+        let key = module.key(left.id);
+        let ExpressionKind::Call { callee, arguments } = &stage.kind else {
+            return Some((key, stage.span.end, "({mark} $)"));
+        };
+        if let Some(slot) = arguments
+            .iter()
+            .find(|argument| matches!(argument.kind, ExpressionKind::Placeholder))
+        {
+            return Some((key, slot.span.start, "{mark} "));
+        }
+        let text = module.source.slice(Span {
+            start: callee.span.end,
+            end: stage.span.end,
+        })?;
+        let at = callee.span.end + u32::try_from(text.find('(')?).ok()? + 1;
+        let template = if arguments.is_empty() {
+            "{mark} $"
+        } else {
+            "{mark} $, "
+        };
+        Some((key, at, template))
+    }
+
     /// The type of a parameter written `written` under `mode`: a read
     /// parameter's type may be unsized, as it is read through `&`.
     pub(crate) fn mode_parameter_type(
@@ -75,7 +108,12 @@ impl<'a> TypeChecker<'a> {
         } else {
             self.state.argument
         };
+        let moved = self.state.moved_operand;
+        if operator == UnaryOperator::Move {
+            self.state.moved_operand = Some(module.key(operand.id));
+        }
         let operand_type = self.infer_expression(module_index, operand, wanted);
+        self.state.moved_operand = moved;
         self.state.argument = argument;
         self.state.borrowed_operand = previous;
         let resolved = self.resolve_type(&operand_type);
@@ -111,7 +149,7 @@ impl<'a> TypeChecker<'a> {
                 self.output.elaborations.insert(key, Elaboration::Unmark);
                 self.error(
                     "T0083",
-                    "`mut` marks an argument the call changes, and this parameter takes it: write `move` or nothing",
+                    "`mut` marks an argument the call changes, and this parameter takes it: write `move`",
                     range,
                 );
                 return expected.cloned().unwrap_or(operand_type);
@@ -517,6 +555,42 @@ impl<'a> TypeChecker<'a> {
                         range,
                     );
                     return Some((inferred.clone(), expected.clone()));
+                }
+                // A named place given away is marked `move`; a `Copy`
+                // value is copied and has no mark (02 §06.01.06 "Marks at a
+                // call", rules 1, 3 and 6).
+                Type::Reference { .. } => {}
+                _ if argument
+                    && !literal
+                    && self.state.moved_operand != Some(key)
+                    && !super::closures::is_copy_type(&found, &self.declarations.copy_types) =>
+                {
+                    // A piped value's mark is written on its `$` (rule 5).
+                    let (message, at, replacement) = match self.state.piped_mark {
+                        Some((piped, at, template)) if piped == key => (
+                            "the call takes the piped value: write `move $`".to_owned(),
+                            at,
+                            template.replace("{mark}", "move"),
+                        ),
+                        _ => {
+                            let text = module.source.slice(expression.span).unwrap_or("x");
+                            (
+                                format!("the call takes this argument: write `move {text}`"),
+                                expression.span.start,
+                                "move ".to_owned(),
+                            )
+                        }
+                    };
+                    let mut diagnostic = Diagnostic::error("T0083", message, range.clone());
+                    diagnostic.repairs.push(Repair {
+                        label: "write `move`".to_owned(),
+                        certainty: RepairCertainty::Proven,
+                        edits: vec![TextEdit {
+                            range: module.source.range(Span { start: at, end: at }),
+                            replacement,
+                        }],
+                    });
+                    self.output.diagnostics.push(diagnostic);
                 }
                 _ => {}
             }

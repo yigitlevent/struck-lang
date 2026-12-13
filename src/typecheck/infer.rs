@@ -960,7 +960,11 @@ impl<'a> TypeChecker<'a> {
                     Some(slot) => arguments[slot] = left.clone(),
                     None => arguments.insert(0, left.clone()),
                 }
-                return self.infer_call(module_index, right, callee, &arguments, expected);
+                let mark = self.piped_mark(module_index, left, right);
+                let outer = std::mem::replace(&mut self.state.piped_mark, mark);
+                let ty = self.infer_call(module_index, right, callee, &arguments, expected);
+                self.state.piped_mark = outer;
+                return ty;
             }
             let left_type = self.infer_expression(module_index, left, None);
             return self.infer_pipeline_right(module_index, &left_type, right, expression.span);

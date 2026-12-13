@@ -159,6 +159,13 @@ pub(super) struct InferenceState {
     /// The operand of the `&` or `&mut` being checked: a `*s` of an
     /// unsized type is a value only there (`&*s`, 02 §07.03).
     pub(super) borrowed_operand: Option<NodeKey>,
+    /// The operand of the `move` mark being checked: it is marked, so it
+    /// needs no `move` (02 §06.01.06 "Marks at a call").
+    pub(super) moved_operand: Option<NodeKey>,
+    /// The piped value of the stage being checked as a call, the byte
+    /// where its mark is written and how (02 §06.01.06 "Marks at a call",
+    /// rule 5).
+    pub(super) piped_mark: Option<(NodeKey, u32, &'static str)>,
     /// The expression being inferred and how the one around it uses it:
     /// a column is a value only as a place.
     pub(super) place_use: Option<(NodeKey, tables::PlaceUse)>,

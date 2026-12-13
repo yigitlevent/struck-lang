@@ -506,7 +506,7 @@ fn accepts_inspecting_each_pipeline_and_whether_it_fuses() {
         "",
         "let double(x: i32): i32 { return x * 2; }\
          let totals(move v: Vec<i32>, move w: Vec<i32>): i32 {\
-            let fused = v |> Vec.map(double) |> Vec.sum();\
+            let fused = v |> Vec.map(move $, double) |> Vec.sum();\
             let kept: Vec<i32> = Vec.map(move w, double);\
             return fused + Vec.sum(move kept);\
          }\
@@ -553,7 +553,10 @@ fn accepts_inspecting_each_pipeline_and_whether_it_fuses() {
     let range = &pipelines[0]["range"];
     let text = &source[range["start_byte"].as_u64().unwrap() as usize
         ..range["end_byte"].as_u64().unwrap() as usize];
-    assert_eq!(text, "v |> Vec.map(double) |> Vec.sum()", "{inspected}");
+    assert_eq!(
+        text, "v |> Vec.map(move $, double) |> Vec.sum()",
+        "{inspected}"
+    );
     let plain = call(
         &sai,
         "symbol.inspect",

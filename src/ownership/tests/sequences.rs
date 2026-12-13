@@ -70,7 +70,7 @@ fn rejects_changing_what_a_sequence_step_captures() {
 #[test]
 fn rejects_sequence_borrows_lost_through_names_loops_and_returns() {
     for (source, code) in [
-        ("let f(mut v: Vec<i32>): usize { let q = Slice.sequence(v); let r = q |> Sequence.enumerate(); \
+        ("let f(mut v: Vec<i32>): usize { let q = Slice.sequence(v); let r = q |> Sequence.enumerate(move $); \
           Vec.push(v, 1); return Sequence.count(move r); }", "O0004"),
         ("let f(mut v: Vec<i32>): usize { let q = Slice.sequence(v); let r = Sequence.map(move q, (x: i32) => { let y: i32 = x; return y; }); \
           Vec.push(v, 1); return Sequence.count(move r); }", "O0004"),

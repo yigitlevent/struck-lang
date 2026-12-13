@@ -72,8 +72,26 @@ impl<'a> Parser<'a> {
                 }
             }
             // `x |> f(mut $)` marks the piped value: it is `(mut x) |> f($)`,
-            // so the call sees `f(mut x)` (03 §09.04.01).
+            // so the call sees `f(mut x)` (03 §09.04.01). A marked `$` that
+            // comes first is dropped, `(mut x) |> f()`, so the stage stays a
+            // chain's step.
             if let ExpressionKind::Call { arguments, .. } = &mut right.kind {
+                if arguments.first().is_some_and(|first| {
+                    matches!(&first.kind, ExpressionKind::Unary { operator: UnaryOperator::Mut | UnaryOperator::Move, operand } if matches!(operand.kind, ExpressionKind::Placeholder))
+                }) {
+                    let ExpressionKind::Unary { operator, .. } = arguments.remove(0).kind else {
+                        unreachable!()
+                    };
+                    let span = expression.span;
+                    expression = Expression {
+                        id: self.node_id(),
+                        kind: ExpressionKind::Unary {
+                            operator,
+                            operand: Box::new(expression),
+                        },
+                        span,
+                    };
+                }
                 for argument in arguments.iter_mut() {
                     let ExpressionKind::Unary { operator, operand } = &mut argument.kind else {
                         continue;

@@ -350,7 +350,7 @@ fn accepts_an_out_of_memory_abort_in_a_prelude_body_naming_the_call_natively() {
         ),
         (
             1,
-            "@effects(alloc) let main(): i32 { let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1); let w: Vec<i32> = Vec.map(v, (x: i32) => { return x * 2; }); return w[0]; }",
+            "@effects(alloc) let main(): i32 { let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1); let w: Vec<i32> = Vec.map(move v, (x: i32) => { return x * 2; }); return w[0]; }",
             "out of memory at src/main.sr:1:106",
         ),
         (

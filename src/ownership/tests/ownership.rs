@@ -349,7 +349,7 @@ fn rejects_moving_a_value_out_of_an_index() {
 fn rejects_reading_a_stage_input_after_the_stage_moved_it() {
     let diagnostics = checked(
         "let f(n: i32, move b: Bin): i32 { return n; }\
-         let main() { let b = Bin { value: 1; }; let n = b |> f(b.value, $); }",
+         let main() { let b = Bin { value: 1; }; let n = b |> f(b.value, move $); }",
     );
     assert_eq!(count_code(&diagnostics, "O0001"), 1, "{diagnostics:?}");
 }

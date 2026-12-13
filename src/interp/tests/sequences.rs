@@ -88,7 +88,7 @@ fn accepts_a_fused_chain_without_allocating() {
     let bound = |budget| {
         run_with_budget(
             "",
-            &source("let m: Vec<i32> = Slice.map(v, (x: i32) => { return x * 10; }); return m |> Vec.sum();"),
+            &source("let m: Vec<i32> = Slice.map(v, (x: i32) => { return x * 10; }); return m |> Vec.sum(move $);"),
             budget,
         )
         .outcome
@@ -147,7 +147,7 @@ fn accepts_a_sequence_whose_stages_run_at_consumption() {
            Vec.push(mut v, Guard { id: 0; }); Vec.push(mut v, Guard { id: 1; });\
            let q = Vec.drain(mut v) |> Sequence.map((move g: Guard) => { return g.id + 5; });\
            mark();\
-           return q |> Sequence.sum(); }",
+           return q |> Sequence.sum(move $); }",
     );
     assert_eq!(outcome, Outcome::Returned("11".into()), "{outcome:?}");
     let expected = ["Guard { id: 99 }", "Guard { id: 0 }", "Guard { id: 1 }"];
@@ -206,7 +206,7 @@ fn accepts_a_fused_chain_destroying_its_step_functions() {
         "",
         "let main(): i32 { let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1);\
            let g = Guard { id: 7; };\
-           return v |> Vec.map(move (x: i32) => { return x + g.id; }) |> Vec.sum(); }",
+           return v |> Vec.map(move $, move (x: i32) => { return x + g.id; }) |> Vec.sum(); }",
     );
     assert_eq!(outcome, Outcome::Returned("8".into()), "{outcome:?}");
     assert_eq!(log, ["Guard { id: 7 }"], "{log:?}");

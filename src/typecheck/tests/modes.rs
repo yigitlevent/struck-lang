@@ -162,3 +162,32 @@ fn rejects_a_function_without_this_called_on_a_value() {
         "the repair writes the type {repair:?}"
     );
 }
+
+#[test]
+fn rejects_a_missing_move_mark_with_a_repair() {
+    let diagnostics = check_source(
+        POINT,
+        "let take(move p: P): i32 { return p.v; }\
+         let main(): i32 { let b = P { v: 1; }; return take(b); }",
+    );
+    let codes: Vec<&str> = diagnostics.iter().map(|d| d.code.as_str()).collect();
+    assert_eq!(codes, ["T0083"], "the call takes `b` {codes:?}");
+    let repair = &diagnostics[0].repairs[0];
+    assert!(
+        repair.edits.len() == 1 && repair.edits[0].replacement == "move ",
+        "the repair writes `move` {repair:?}"
+    );
+}
+
+#[test]
+fn accepts_a_by_value_argument_that_is_a_temporary_or_copy() {
+    let codes = codes_of(
+        "let take(move p: P): i32 { return p.v; }\
+         let twice(move n: i32): i32 { return n * 2; }\
+         let main(): i32 { let n = 3; return take(P { v: 1; }) + twice(n); }",
+    );
+    assert!(
+        codes.is_empty(),
+        "a temporary and a `Copy` value need no mark {codes:?}"
+    );
+}

@@ -1249,7 +1249,7 @@ fn accepts_the_guaranteed_fusion_example_as_fused_in_both_namespaces() {
         &format!(
             "{PLAYER_FUNCTIONS}\
              let total(move players: Vec<Player>): i32 {{\
-                 return players |> Vec.filter(isAlive) |> Vec.map(calculateScore) |> Vec.sum(); }}\
+                 return players |> Vec.filter(move $, isAlive) |> Vec.map(calculateScore) |> Vec.sum(); }}\
              let borrowed(players: Vec<Player>): i32 {{\
                  return Vec.sum(Slice.map(players, scoreOf)); }}\
              let pairs(a: Vec<i32>, b: Vec<i32>): usize {{\
@@ -1327,7 +1327,7 @@ fn rejects_fusing_a_chain_that_drops_elements_with_io() {
         "impl File = { let drop(this) { print(\"close\"); } }\
          let fdOf(f: File): i32 { return f.fd; }\
          let open(move files: Vec<File>): usize {\
-             return files |> Vec.filter((f: File) => { return f.fd > 2; }) |> Vec.count(); }\
+             return files |> Vec.filter(move $, (f: File) => { return f.fd > 2; }) |> Vec.count(); }\
          let borrowed(files: Vec<File>): i32 { return Vec.sum(Slice.map(files, fdOf)); }",
     );
     let (pipelines, diagnostics) = pipelines(&project);
