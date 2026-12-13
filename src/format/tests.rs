@@ -135,6 +135,22 @@ fn accepts_a_union_with_one_variant_per_line() {
     assert!(got.as_deref() == Ok(want), "want\n{want}\ngot\n{got:#?}");
 }
 
+/// 06 §15.15.03: a method named `from` keeps its `(` tight, as any
+/// other name does, though `from` is a keyword.
+#[test]
+fn accepts_a_method_named_from_with_a_tight_paren() {
+    let got = formatted(
+        "types/main.srd",
+        "trait Make<T> = {\n  let from (value: T): Self;\n}\n",
+    );
+    let want = "trait Make<T> = {\n  let from(value: T): Self;\n}\n";
+    assert!(got.as_deref() == Ok(want), "want\n{want}\ngot\n{got:#?}");
+    expect_formatted(
+        "let make(): i32 { return i32.from (1u8); }\n",
+        "let make(): i32 { return i32.from(1u8); }\n",
+    );
+}
+
 #[test]
 fn accepts_else_on_its_own_line() {
     expect_formatted(

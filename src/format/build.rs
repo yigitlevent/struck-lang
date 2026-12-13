@@ -524,7 +524,13 @@ impl<'a> Builder<'a> {
         }
         if matches!(next_symbol, Some(LeftParen | LeftBracket)) {
             let member = previous > 0 && self.symbol(previous - 1) == Some(Dot);
+            // `let from(`: the keyword `from` named as a function.
+            let declared = self.is_keyword(previous, Keyword::From)
+                && previous > 0
+                && (self.is_keyword(previous - 1, Keyword::Let)
+                    || self.is_keyword(previous - 1, Keyword::Rec));
             let tight = self.word(previous)
+                || declared
                 || member
                 || matches!(previous_symbol, Some(RightParen | RightBracket))
                 || self.generic(previous, Greater);
