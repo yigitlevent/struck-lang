@@ -680,6 +680,12 @@ impl Parser {
                 }
             }
             "length" => Rvalue::Length(self.operand()?),
+            "repeat" => {
+                let operand = self.operand()?;
+                self.expect(",")?;
+                self.skip_space();
+                Rvalue::Repeat(operand, self.digits_u64()?)
+            }
             "column" => {
                 let row = self.type_ref()?;
                 let column = self.u32()?;

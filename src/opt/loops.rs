@@ -768,6 +768,7 @@ fn allowed(rvalue: &Rvalue) -> bool {
             | Rvalue::Compare(..)
             | Rvalue::Cast(..)
             | Rvalue::Aggregate(..)
+            | Rvalue::Repeat(..)
             | Rvalue::Length(_)
             | Rvalue::MakeSlice { .. }
             | Rvalue::Column { .. }
@@ -793,6 +794,7 @@ fn speculable(rvalue: &Rvalue, fixed: &dyn Fn(&Place) -> bool) -> bool {
         }
         Rvalue::Compare(_, a, b) => operand(a) && operand(b),
         Rvalue::Aggregate(_, parts) => parts.iter().all(operand),
+        Rvalue::Repeat(a, _) => operand(a),
         // Address arithmetic: the start place isn't read.
         Rvalue::MakeSlice { start, length, .. } => {
             mentioned(start).all(|local| fixed(&Place::local(local))) && operand(length)

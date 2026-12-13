@@ -134,6 +134,7 @@ const CONSTRUCTS: &[&str] = &[
     "aggregate_variant",
     "aggregate_array",
     "aggregate_box",
+    "repeat",
     "free",
     "type_box",
     "type_buffer",
@@ -474,6 +475,10 @@ fn rvalue_constructs(rvalue: &Rvalue, add: &mut impl FnMut(&'static str)) {
         Rvalue::Binary(_, left, right) => {
             add("binary");
             vec![left, right]
+        }
+        Rvalue::Repeat(operand, _) => {
+            add("repeat");
+            vec![operand]
         }
         Rvalue::Checked(_, left, right) => {
             add("checked");

@@ -12,6 +12,10 @@ use crate::ir::{
 use crate::project::IndexCheck;
 use crate::source::Span;
 
+/// The most elements `Array.filled` and `Vec.from` of an array lower one
+/// by one; a longer array is a loop over its indices (04 §11.02.15).
+const UNROLLED_LENGTH: u64 = 16;
+
 /// Where a collection's elements are, and how many there are.
 struct Extent {
     /// The place an element index (`[_i]`) follows.
@@ -603,8 +607,8 @@ impl<'a> FnLowerer<'_, 'a> {
         let room = Operand::Const(Constant::Int(i128::from(count), IntKind::Usize));
         let out = self.call_symbol(with_capacity, vec![room], result.clone(), loc);
         let out = self.operand_place(out, result.clone(), loc);
-        for index in 0..count {
-            let target = self.temp(
+        let push_at = |this: &mut Self, at: u32| {
+            let target = this.temp(
                 IrType::ptr(true, result.clone()),
                 Rvalue::Ref {
                     mutable: true,
@@ -612,18 +616,25 @@ impl<'a> FnLowerer<'_, 'a> {
                 },
                 loc,
             );
-            let at = self.usize_local(
-                Operand::Const(Constant::Int(i128::from(index), IntKind::Usize)),
-                call.span,
-            );
             let mut element = source.clone();
             element.projections.push(Projection::Index(at));
-            self.call_symbol(
+            this.call_symbol(
                 push.clone(),
                 vec![target, Operand::Move(element)],
                 IrType::Unit,
                 loc,
             );
+        };
+        if count > UNROLLED_LENGTH {
+            self.each_index(count, loc, push_at);
+        } else {
+            for index in 0..count {
+                let at = self.usize_local(
+                    Operand::Const(Constant::Int(i128::from(index), IntKind::Usize)),
+                    call.span,
+                );
+                push_at(self, at);
+            }
         }
         Ok(Some(Operand::Move(out)))
     }
@@ -669,12 +680,56 @@ impl<'a> FnLowerer<'_, 'a> {
         let IrType::Array(element, count) = ty.clone() else {
             return Err(self.error(call.span, "`Array.filled` that isn't an array"));
         };
-        let copies = vec![value; count as usize];
-        Ok(Some(self.temp(
-            ty,
-            Rvalue::Aggregate(crate::ir::AggregateKind::Array(*element), copies),
+        if count <= UNROLLED_LENGTH {
+            let copies = vec![value; count as usize];
+            return Ok(Some(self.temp(
+                ty,
+                Rvalue::Aggregate(crate::ir::AggregateKind::Array(*element), copies),
+                loc,
+            )));
+        }
+        // `x` is `Copy`: each slot takes a copy of it.
+        Ok(Some(self.temp(ty, Rvalue::Repeat(value, count), loc)))
+    }
+
+    /// Runs `body` with each index from 0 up to `count`, in order, as a
+    /// loop: `body` gets the `usize` local that holds the index.
+    fn each_index(
+        &mut self,
+        count: u64,
+        loc: crate::ir::Loc,
+        mut body: impl FnMut(&mut Self, u32),
+    ) {
+        let at = self.local(USIZE, None);
+        self.assign(
+            Place::local(at),
+            Rvalue::Use(Operand::Const(Constant::Int(0, IntKind::Usize))),
             loc,
-        )))
+        );
+        let head = self.new_block();
+        let inside = self.new_block();
+        let done = self.new_block();
+        self.goto(head, loc);
+        self.switch_to(head);
+        let length = Operand::Const(Constant::Int(i128::from(count), IntKind::Usize));
+        let more = self.temp(
+            IrType::Bool,
+            Rvalue::Compare(CmpOp::Lt, Operand::Copy(Place::local(at)), length),
+            loc,
+        );
+        self.terminate(
+            TerminatorKind::Branch {
+                condition: more,
+                then: inside,
+                otherwise: done,
+            },
+            loc,
+        );
+        self.switch_to(inside);
+        body(self, at);
+        self.increment(at, loc);
+        self.goto(head, loc);
+        self.switch_to(done);
     }
 
     /// An operation the known table gives an index check (`insert`,

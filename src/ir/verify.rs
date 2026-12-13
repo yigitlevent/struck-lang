@@ -1076,6 +1076,10 @@ impl<'a> Verifier<'a> {
                     }
                 }
             }
+            Rvalue::Repeat(operand, count) => {
+                let element = self.operand_type(operand)?;
+                Some(IrType::Array(Box::new(element), *count))
+            }
             Rvalue::Length(operand) => {
                 let ty = self.operand_type(operand)?;
                 let fits = matches!(&ty, IrType::Ptr { target, .. } if matches!(**target, IrType::Slice(_) | IrType::Str));
@@ -1701,6 +1705,7 @@ impl State {
                     | Rvalue::Unary(_, operand)
                     | Rvalue::Cast(_, operand, _)
                     | Rvalue::Length(operand)
+                    | Rvalue::Repeat(operand, _)
                     | Rvalue::MakeDyn {
                         pointer: operand, ..
                     } => self.operand(operand, problems),

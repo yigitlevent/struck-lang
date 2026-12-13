@@ -487,6 +487,7 @@ impl Printer<'_> {
                 format!("make_dyn {}, vtable {vtable}", self.operand(pointer))
             }
             Rvalue::Length(operand) => format!("length {}", self.operand(operand)),
+            Rvalue::Repeat(operand, count) => format!("repeat {}, {count}", self.operand(operand)),
             Rvalue::Column {
                 row,
                 column,

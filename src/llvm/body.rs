@@ -287,6 +287,36 @@ impl FnEmitter<'_, '_> {
                 }
                 Ok(())
             }
+            Rvalue::Repeat(operand, count) => {
+                let (address, ty) = self.address(place)?;
+                let IrType::Array(element, _) = ty else {
+                    return Err(format!("a repeat into `{ty:?}`, which isn't an array"));
+                };
+                let size = layout::layout(self.emitter.module, &element)?.size;
+                let usize = layout::layout(self.emitter.module, &IrType::Int(IntKind::Usize))?;
+                let counter = self.body.alloca(&usize);
+                let (head, step, done) = (
+                    self.body.fresh("head"),
+                    self.body.fresh("step"),
+                    self.body.fresh("done"),
+                );
+                self.line(format!("store i64 0, ptr {counter}"));
+                self.line(format!("br label %{head}"));
+                self.body.label(&head);
+                let at = self.value(format!("load i64, ptr {counter}"));
+                let more = self.value(format!("icmp ult i64 {at}, {count}"));
+                self.line(format!("br i1 {more}, label %{step}, label %{done}"));
+                self.body.label(&step);
+                let slot = self.value(format!(
+                    "getelementptr inbounds [{size} x i8], ptr {address}, i64 {at}"
+                ));
+                self.write(operand, &slot, &element)?;
+                let next = self.value(format!("add i64 {at}, 1"));
+                self.line(format!("store i64 {next}, ptr {counter}"));
+                self.line(format!("br label %{head}"));
+                self.body.label(&done);
+                Ok(())
+            }
             Rvalue::Checked(..) => {
                 let pair = self.rvalue(rvalue)?;
                 let (address, ty) = self.address(place)?;

@@ -768,3 +768,24 @@ fn accepts_one_function_per_compiler_expanded_operation_value() {
         "one function {lengths:?}"
     );
 }
+
+// 04 §11.02.15: a long `Array.filled` and `Vec.from` of an array lower to
+// a loop over the indices, so the IR doesn't grow with the length.
+#[test]
+fn accepts_a_long_array_filled_and_vec_from_lowered_as_loops() {
+    let program = lower_source(
+        "let main(): usize {
+  let b: Array<u8, 4096> = Array.filled(7u8);
+  let v = Vec.from(b);
+  return Vec.len(v);
+}",
+        "main",
+    )
+    .expect("lowers");
+    let text = crate::ir::print_module(&program.module);
+    let main: String = text
+        .split("\nfn ")
+        .filter(|function| function.contains("main"))
+        .collect();
+    assert!(main.len() < 20_000, "`main` lowers to {} bytes", main.len());
+}

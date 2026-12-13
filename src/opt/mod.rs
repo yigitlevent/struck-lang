@@ -169,6 +169,7 @@ fn rvalue_operands(rvalue: &mut Rvalue, visit: &mut dyn FnMut(&mut Operand)) {
         | Rvalue::Unary(_, a)
         | Rvalue::Cast(_, a, _)
         | Rvalue::Length(a)
+        | Rvalue::Repeat(a, _)
         | Rvalue::AtomicRmw(_, _, a) => visit(a),
         Rvalue::CompareExchange { expected, new, .. } => {
             visit(expected);
@@ -777,6 +778,7 @@ fn is_pure(rvalue: &Rvalue) -> bool {
         }
         Rvalue::Aggregate(AggregateKind::Box, _) => false,
         Rvalue::Aggregate(_, operands) => operands.iter().all(plain),
+        Rvalue::Repeat(a, _) => plain(a),
         Rvalue::Ref { .. } | Rvalue::Discriminant(_) => true,
         _ => false,
     }
