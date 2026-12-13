@@ -1169,3 +1169,178 @@ impl Math = {
     return x;
   }
 }
+
+// The CRC of a nibble (02 §07.06.12): a CRC is linear, so it is the XOR of
+// the CRCs of the nibble's set bits.
+let crcNibble(n: u32): u32 {
+  return (0u32.wrappingSub(n & 1) & 0x1DB7_1064) ^ (0u32.wrappingSub(n >> 1 & 1) & 0x3B6E_20C8) ^ (0u32.wrappingSub(n >> 2 & 1) & 0x76DC_4190) ^ (0u32.wrappingSub(n >> 3 & 1) & 0xEDB8_8320);
+}
+
+impl Crc32 = {
+  let of(bytes) {
+    let mut state = Crc32.new();
+    state.update(bytes);
+    return state.finish();
+  }
+
+  let new() { return Crc32 { crc: 0xFFFF_FFFF }; }
+
+  let update(this, bytes) {
+    let mut crc = this.crc;
+
+    for (let byte in bytes) {
+      crc ^= u32.from(byte);
+      crc = crc >> 4 ^ crcNibble(crc & 15);
+      crc = crc >> 4 ^ crcNibble(crc & 15);
+    }
+
+    this.crc = crc;
+  }
+
+  let finish(this) { return !this.crc; }
+}
+
+// XXH64's primes (02 §07.06.12).
+let xxPrime1: u64 = 0x9E37_79B1_85EB_CA87;
+let xxPrime2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+let xxPrime3: u64 = 0x1656_67B1_9E37_79F9;
+let xxPrime4: u64 = 0x85EB_CA77_C2B2_AE63;
+let xxPrime5: u64 = 0x27D4_EB2F_1656_67C5;
+
+let xxRound(acc: u64, input: u64): u64 {
+  return acc.wrappingAdd(input.wrappingMul(xxPrime2)).rotateLeft(31).wrappingMul(xxPrime1);
+}
+
+let xxMerge(acc: u64, v: u64): u64 {
+  return (acc ^ xxRound(0, v)).wrappingMul(xxPrime1).wrappingAdd(xxPrime4);
+}
+
+// One 32-byte stripe into the four accumulators.
+let xxStripe(mut state: Hash64, a: u64, b: u64, c: u64, d: u64): unit {
+  state.v1 = xxRound(state.v1, a);
+  state.v2 = xxRound(state.v2, b);
+  state.v3 = xxRound(state.v3, c);
+  state.v4 = xxRound(state.v4, d);
+}
+
+// Holds one byte of a stripe not yet whole, in `m0` to `m3`, and takes
+// the stripe when it is.
+let xxHold(mut state: Hash64, byte: u8): unit {
+  let word = u64.from(byte) << u32.fromLossy(state.held % 8 * 8);
+  let k = state.held / 8;
+  state.m0 |= k == 0 ? word : 0;
+  state.m1 |= k == 1 ? word : 0;
+  state.m2 |= k == 2 ? word : 0;
+  state.m3 |= k == 3 ? word : 0;
+  state.held += 1;
+
+  if (state.held == 32) {
+    xxStripe(mut state, state.m0, state.m1, state.m2, state.m3);
+    state.m0 = 0;
+    state.m1 = 0;
+    state.m2 = 0;
+    state.m3 = 0;
+    state.held = 0;
+  }
+}
+
+// The held bytes from `at`, little-endian, as one word.
+let xxHeld(state: Hash64, at: usize): u64 {
+  let k = at / 8;
+  let word = k == 0 ? state.m0 : k == 1 ? state.m1 : k == 2 ? state.m2 : state.m3;
+  return word >> u32.fromLossy(at % 8 * 8);
+}
+
+impl Hash64 = {
+  let of(bytes) {
+    let mut state = Hash64.new();
+    state.update(bytes);
+    return state.finish();
+  }
+
+  let new() { return Hash64.seeded(0); }
+
+  let seeded(seed) {
+    return Hash64 {
+      seed: seed;
+      v1: seed.wrappingAdd(xxPrime1).wrappingAdd(xxPrime2);
+      v2: seed.wrappingAdd(xxPrime2);
+      v3: seed;
+      v4: seed.wrappingSub(xxPrime1);
+      total: 0;
+      held: 0;
+      m0: 0;
+      m1: 0;
+      m2: 0;
+      m3: 0;
+    };
+  }
+
+  let update(this, bytes) {
+    let n = Slice.len(bytes);
+    this.total = this.total.wrappingAdd(u64.fromLossy(n));
+    let mut at: usize = 0;
+
+    while (this.held != 0 && at < n) {
+      xxHold(mut this, bytes[at]);
+      at += 1;
+    }
+
+    while (n - at >= 32) {
+      let a = u64.read(bytes, at, ByteOrder.Little) |> Option.unwrapOr(0);
+      let b = u64.read(bytes, at + 8, ByteOrder.Little) |> Option.unwrapOr(0);
+      let c = u64.read(bytes, at + 16, ByteOrder.Little) |> Option.unwrapOr(0);
+      let d = u64.read(bytes, at + 24, ByteOrder.Little) |> Option.unwrapOr(0);
+      xxStripe(mut this, a, b, c, d);
+      at += 32;
+    }
+
+    while (at < n) {
+      xxHold(mut this, bytes[at]);
+      at += 1;
+    }
+  }
+
+  let finish(this) {
+    let mut h: u64 = 0;
+
+    if (this.total >= 32) {
+      h = this.v1.rotateLeft(1).wrappingAdd(this.v2.rotateLeft(7)).wrappingAdd(this.v3.rotateLeft(12)).wrappingAdd(this.v4.rotateLeft(18));
+      h = xxMerge(h, this.v1);
+      h = xxMerge(h, this.v2);
+      h = xxMerge(h, this.v3);
+      h = xxMerge(h, this.v4);
+    }
+    else {
+      h = this.seed.wrappingAdd(xxPrime5);
+    }
+
+    h = h.wrappingAdd(this.total);
+    let mut at: usize = 0;
+
+    while (at + 8 <= this.held) {
+      h ^= xxRound(0, xxHeld(this, at));
+      h = h.rotateLeft(27).wrappingMul(xxPrime1).wrappingAdd(xxPrime4);
+      at += 8;
+    }
+
+    if (at + 4 <= this.held) {
+      h ^= (xxHeld(this, at) & 0xFFFF_FFFF).wrappingMul(xxPrime1);
+      h = h.rotateLeft(23).wrappingMul(xxPrime2).wrappingAdd(xxPrime3);
+      at += 4;
+    }
+
+    while (at < this.held) {
+      h ^= (xxHeld(this, at) & 0xFF).wrappingMul(xxPrime5);
+      h = h.rotateLeft(11).wrappingMul(xxPrime1);
+      at += 1;
+    }
+
+    h ^= h >> 33;
+    h = h.wrappingMul(xxPrime2);
+    h ^= h >> 29;
+    h = h.wrappingMul(xxPrime3);
+    h ^= h >> 32;
+    return h;
+  }
+}

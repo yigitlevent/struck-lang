@@ -1157,6 +1157,7 @@ pub const LAYERS: &[(&str, crate::project::manifest::StlLayer)] = {
         ("Hex", Collections),
         ("Base64", Collections),
         ("Base32", Collections),
+        ("Sha256", Collections),
         ("print", Io),
         ("IoError", Io),
         ("Reader", Io),

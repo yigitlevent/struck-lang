@@ -20,7 +20,7 @@ The work still to do, in order. The design documents in [`docs/design/`](../desi
 | Standard library | [Vectors and geometry](02-standard-library.md#vectors-and-geometry) | Small vectors, matrices, quaternions and shapes. | 3 |
 | Standard library | [Text and data formats](02-standard-library.md#text-and-data-formats) | Text operations, formatting, Unicode, regular expressions, CSV and JSON. | 6 |
 | Standard library | [Collections](02-standard-library.md#collections) | Maps, sets, queues and more sequence operations. | 3 |
-| Standard library | [Hashing, random numbers and cryptography](02-standard-library.md#hashing-random-numbers-and-cryptography) | Checksums, generators, identifiers and the cryptographic primitives. | 4 |
+| Standard library | [Hashing, random numbers and cryptography](02-standard-library.md#hashing-random-numbers-and-cryptography) | Checksums, generators, identifiers and the cryptographic primitives. | 3 |
 | Standard library | [Files, console and processes](02-standard-library.md#files-console-and-processes) | Readers and writers, files, paths, the console, the process and its children. | 7 |
 | Standard library | [Time](02-standard-library.md#time) | Instants, durations, dates and time zones. | 2 |
 | Standard library | [Network](02-standard-library.md#network) | Addresses, sockets and the poller. | 4 |
@@ -39,8 +39,8 @@ The work still to do, in order. The design documents in [`docs/design/`](../desi
 | Tooling | [Interop](07-tooling.md#interop) | Declarations written from or for C, Rust and TypeScript. | 3 |
 | Tooling | [Compiler internals](07-tooling.md#compiler-internals) | Check time, the interpreter and what lowering covers: no change to the language. | 4 |
 | Tooling | [Editor and formatting](07-tooling.md#editor-and-formatting) | Editor features served over the semantic model, other editors, and formatter rules. | 2 |
-| Bugs | [Bugs](08-bugs.md) | Defects with no feature to fix them in. | 0 |
-| **Total** | | | **131** |
+| Bugs | [Bugs](08-bugs.md) | Defects with no feature to fix them in. | 3 |
+| **Total** | | | **130** |
 
 ## Columns and rules
 

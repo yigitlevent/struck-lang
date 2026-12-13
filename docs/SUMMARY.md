@@ -99,6 +99,7 @@
       - [§07.06.09 Readers and writers](design/02-memory/07.06-standard-collection-api/07.06.09-readers-and-writers.md)
       - [§07.06.10 Process and environment](design/02-memory/07.06-standard-collection-api/07.06.10-process-and-environment.md)
       - [§07.06.11 Math](design/02-memory/07.06-standard-collection-api/07.06.11-math.md)
+      - [§07.06.12 Hashing and checksums](design/02-memory/07.06-standard-collection-api/07.06.12-hashing-and-checksums.md)
     - [§08.01 No mandatory runtime](design/02-memory/08.01-no-mandatory-runtime.md)
     - [§08.02 Standard library layers](design/02-memory/08.02-standard-library-layers/index.md)
       - [§08.02.01 Layers](design/02-memory/08.02-standard-library-layers/08.02.01-layers.md)

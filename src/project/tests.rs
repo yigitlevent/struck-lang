@@ -804,3 +804,41 @@ fn accepts_every_prelude_declaration_as_a_reserved_name() {
         .collect();
     assert!(missing.is_empty(), "not in PRELUDE_NAMES: {missing:?}");
 }
+
+/// 02 §07.06.12: `Crc32` and `Hash64` are `core`, so a project with
+/// `core` alone hashes; `Sha256` holds arrays and is `collections`.
+#[test]
+fn rejects_sha256_without_the_collections_layer() {
+    let project = TempProject::with_source(
+        "layers-hashing",
+        "let sums(bytes: Slice<u8>): bool {
+  let mut xx = Hash64.seeded(7);
+  xx.update(bytes);
+  return Crc32.of(bytes) == 0 && Hash64.of(bytes) != xx.finish();
+}
+
+let digest(): unit {
+  let sha = Sha256.new();
+}
+
+let main(): i32 {
+  return 0;
+}",
+    );
+    project.write(
+        "struck.json",
+        r#"{ "name": "demo", "version": "0.1.0", "stl": ["core"] }"#,
+    );
+    let diagnostics = diagnostics_of(&project);
+    let found: Vec<(&str, &str)> = diagnostics
+        .iter()
+        .map(|diagnostic| (diagnostic.code.as_str(), diagnostic.message.as_str()))
+        .collect();
+    assert!(
+        found.len() == 1
+            && found[0].0 == "M0007"
+            && found[0].1.contains("`Sha256`")
+            && found[0].1.contains("`collections`"),
+        "only `Sha256` needs a layer {found:?}"
+    );
+}

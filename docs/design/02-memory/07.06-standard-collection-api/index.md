@@ -39,6 +39,7 @@ let main(): i32 {
 9. [Readers and writers](./07.06.09-readers-and-writers.md): the `Reader` and `Writer` traits, `ByteReader` and the buffered adapters.
 10. [Process and environment](./07.06.10-process-and-environment.md): the arguments, the environment variables and the exit code.
 11. [Math](./07.06.11-math.md): square roots, powers, logarithms, trigonometry, `abs`, `min`, `max` and `clamp`.
+12. [Hashing and checksums](./07.06.12-hashing-and-checksums.md): `Crc32`, `Hash64` and `Sha256`, at once or in pieces.
 
 ## See also
 

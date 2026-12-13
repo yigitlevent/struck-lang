@@ -949,8 +949,11 @@ fn is_prelude(key: &SymbolKey) -> bool {
 /// or call methods of numbers.
 /// Their bodies are lowered, except the ones that only call themselves:
 /// those operations are compiler-known and wait for a later slice.
-const LOWERED_PRELUDE_TYPES: [&str; 48] = [
+const LOWERED_PRELUDE_TYPES: [&str; 51] = [
     "Math",
+    "Crc32",
+    "Hash64",
+    "Sha256",
     "Process",
     "Env",
     "RawProcess",
@@ -2443,9 +2446,17 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             }
             _ => {}
         }
-        let Some((place, ty)) = self.place(expression)? else {
+        let Some((mut place, mut ty)) = self.place(expression)? else {
             return Err(self.error(expression.span, "a name with no place"));
         };
+        // A borrowed `this` read as a value is the value it points at
+        // (01 §05.04.02 "Operands").
+        if let IrType::Ptr { target, .. } = &ty {
+            if **target == self.type_of(expression)? {
+                ty = (**target).clone();
+                place.projections.push(Projection::Deref);
+            }
+        }
         Ok(Some(self.read(place, ty, loc)))
     }
 

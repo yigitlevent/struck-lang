@@ -569,3 +569,38 @@ fn accepts_reading_an_asset_natively() {
         assert_eq!(did, Did::Returned("3500".to_owned()), "{did:?}");
     }
 }
+
+/// 01 §05.04.02 "Operands": a borrowed `this` of a `Copy` type read as a
+/// value is a copy of the value, bound or returned, as in the interpreter.
+#[test]
+fn accepts_a_borrowed_copy_receiver_read_as_a_value() {
+    let project = TempProject::with_files(
+        "native",
+        "type Point = { x: i32; }
+
+impl Point = {
+  when Copy;
+  let bumped(this): i32;
+  let same(this): Point;
+}",
+        "impl Point = {
+  let bumped(this) {
+    let mut held = this;
+    held.x += 1;
+    return held.x + this.x;
+  }
+
+  let same(this) {
+    return this;
+  }
+}
+
+let main(): i32 {
+  let p = Point { x: 20 };
+  return p.bumped() + p.same().x;
+}",
+    );
+    if let Some((did, _, _)) = compare_printing(&project, None) {
+        assert_eq!(did, Did::Returned("61".to_owned()), "{did:?}");
+    }
+}
