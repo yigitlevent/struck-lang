@@ -6,6 +6,7 @@
 
 | # | Item | Preq. | Work | Estimate | Complexity | Impact | Why it matters |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| <a id="row-248"></a>248 | Bit operators | — | `&`, `|`, `^`, `<<`, `>>` and `!` on integers, with `&=`, `|=`, `^=`, `<<=` and `>>=`, binding tighter than comparisons, and `rotateLeft` and `rotateRight` methods. A shift takes a `u32`, copies the sign bit on a signed `>>`, and aborts with `overflow` at the type's width or more. The operator traits `BitAnd`, `BitOr`, `BitXor`, `Shl`, `Shr` and their assignment forms let a user type such as a bit set have them. `<<` and `>>` are two adjacent `<` or `>` in an expression, so `Vec<Vec<T>>` still lexes. | 3–5 days | Medium | High | No program can mix bits: checksums, hashes, generators and bit sets all need them, and the IR has the operations but no surface form reaches them. |
 
 ## Types and inference
 
