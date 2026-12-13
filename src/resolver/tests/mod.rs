@@ -1694,3 +1694,41 @@ fn rejects_an_alias_that_reaches_itself() {
         "each names its path {cycles:?}"
     );
 }
+
+#[test]
+fn rejects_a_wrong_case_name_in_the_prelude() {
+    let project = TempProject::new("resolver");
+    crate::project::set_test_prelude(
+        &project.0,
+        "type Probe = { Value: i32; }\
+         trait Echo = { let Echo(this): i32; }",
+    );
+    project.write("src/main.sr", "let main(): i32 { return 0; }");
+    let resolved = resolve_project(&load_project(&project.0).unwrap());
+    let named: Vec<_> = resolved
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == "R0031")
+        .map(|diagnostic| {
+            (
+                diagnostic.primary.path.as_str(),
+                diagnostic.message.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        named,
+        [
+            (
+                "<core>/prelude.srd",
+                "field `Value` is not camelCase: write `value`"
+            ),
+            (
+                "<core>/prelude.srd",
+                "method `Echo` is not camelCase: write `echo`"
+            ),
+        ],
+        "{:?}",
+        resolved.diagnostics
+    );
+}
