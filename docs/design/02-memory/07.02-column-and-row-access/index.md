@@ -4,7 +4,25 @@
 
 A table is reached in three ways: through a column, a contiguous `Slice` of one field for every row; through a row view, a short-lived borrow of one row; and, for a `@handles` table, through a handle, a stable identity of a row. Columns are the path for bulk processing. A table itself is never indexed (`t[i]` is T0067).
 
+```struck-types
+type Vec2 = { x: f32; y: f32; }
+impl Vec2 = { when Copy; }
+impl Vec2 = { when Add { type Output = Vec2; } }
+impl Vec2 = { when Mul<f32> { type Output = Vec2; } }
+
+table Player { id: u32; position: Vec2; velocity: Vec2; health: f32; }
+```
+
 ```struck
+impl Vec2 = {
+  when Add {
+    let add(this, other) { return Vec2 { x: this.x + other.x; y: this.y + other.y; }; }
+  }
+  when Mul<f32> {
+    let mul(this, factor) { return Vec2 { x: this.x * factor; y: this.y * factor; }; }
+  }
+}
+
 let simulate(mut players: Table<Player>, dt: f32) {
   let positions: SliceMut<Vec2> = players.position;
   let velocities: Slice<Vec2> = players.velocity;

@@ -2216,6 +2216,41 @@ impl<'a> TypeChecker<'a> {
             ty
         }
     }
+    /// The spread `...value` of a record initializer. It takes the fields
+    /// not written beside it, and copies those that are `Copy`, so when every
+    /// one is, a view of the record is enough: it is read, not moved (06
+    /// §15.03 "Records, moves and borrows").
+    fn infer_record_spread(
+        &mut self,
+        module_index: usize,
+        value: &Expression,
+        record_type: &Type,
+        fields: &[FieldDeclaration],
+        initializers: &[RecordInitializer],
+    ) {
+        let written = |name: &str| {
+            initializers.iter().any(|initializer| {
+                matches!(initializer, RecordInitializer::Field { name: field, .. } if field == name)
+            })
+        };
+        let copies = fields.iter().all(|field| {
+            written(&field.name) || {
+                let ty = self.type_from_expression_for_field(record_type, field);
+                super::closures::is_copy_type(&ty, &self.declarations.copy_types)
+            }
+        });
+        if !copies {
+            self.infer_expression(module_index, value, Some(record_type.clone()));
+            return;
+        }
+        let found = self.infer_expression(module_index, value, None);
+        let found = match self.resolve_type(&found) {
+            Type::Reference { target, .. } => *target,
+            other => other,
+        };
+        let range = self.project.modules[module_index].source.range(value.span);
+        self.unify(record_type.clone(), found, range, "record spread");
+    }
 
     /// Checks a record's fields against the type it builds.
     fn record_fields(
@@ -2380,7 +2415,13 @@ impl<'a> TypeChecker<'a> {
                 }
                 RecordInitializer::Update(value) => {
                     has_update = true;
-                    self.infer_expression(module_index, value, Some(record_type.clone()));
+                    self.infer_record_spread(
+                        module_index,
+                        value,
+                        &record_type,
+                        &fields,
+                        initializers,
+                    );
                 }
             }
         }

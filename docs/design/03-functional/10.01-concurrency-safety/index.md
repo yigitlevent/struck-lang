@@ -4,7 +4,11 @@
 
 Concurrency builds on ownership and borrowing. Two prelude traits, `Send` and `Sync`, say what may cross a thread boundary, and the checker treats threads as borrows. Shared mutable state requires synchronization or another statically safe mechanism.
 
-``` struck
+```struck-types
+type Point = { x: f32; y: f32; }
+```
+
+```struck
 let needSend<T: Send>(move t: T): unit {}
 
 let main(): i32 {

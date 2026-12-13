@@ -562,3 +562,29 @@ fn accepts_a_let_that_copies_a_mut_parameter() {
     .collect::<Vec<_>>();
     assert!(failing.is_empty(), "{failing:?}");
 }
+
+// 06 §15.03 "Records, moves and borrows" rule 1: a spread takes the fields
+// not written, and copies those that are `Copy`, so it moves nothing out of
+// a view when every one of them is.
+#[test]
+fn accepts_a_spread_of_copy_fields_from_a_view() {
+    let codes = crate::driver::test_helpers::check_codes(
+        "type Q = { health: f32; armor: f32; }\ntype S = { name: String; health: f32; }",
+        "let b(player: Q): Q { return { health: 1.0; ...player }; }\n\
+         let c(player: S, move name: String): S { return { name: name; ...player }; }\n\
+         let main() {}",
+    );
+    assert!(
+        codes.is_empty(),
+        "a spread of `Copy` fields moves nothing {codes:?}"
+    );
+}
+
+#[test]
+fn rejects_a_spread_of_an_owned_field_from_a_view() {
+    let codes = crate::driver::test_helpers::check_codes(
+        "type S = { name: String; health: f32; }",
+        "let c(player: S): S { return { health: 1.0; ...player }; }\nlet main() {}",
+    );
+    assert_eq!(codes, ["O0010"], "the spread takes `name`");
+}

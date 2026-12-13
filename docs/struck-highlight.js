@@ -1,7 +1,8 @@
-// Struck highlighting for the docs site: registers `struck`, `struck-types`
-// and `struck-sketch` (an illustration no check runs) with mdBook's
-// highlight.js, then highlights those blocks,
-// which mdBook left plain because it ran before this file loaded.
+// Struck highlighting for the docs site: registers `struck`, `struck-types`,
+// `struck-tests` and `struck-sketch` (an illustration no check runs) with
+// mdBook's highlight.js, then highlights those blocks, which mdBook left
+// plain because it ran before this file loaded. mdBook names a block by the
+// first word of its info string, so `struck id=shapes uses=base` is `struck`.
 // The groups follow the VS Code grammar
 // (editors/vscode/syntaxes/struck.tmLanguage.json) so that struck.css can
 // give each the color VS Code gives its scope. Together they are the lexer's
@@ -33,7 +34,7 @@
   function struck(hljs) {
     return {
       name: "Struck",
-      aliases: ["struck-types", "struck-sketch"],
+      aliases: ["struck-types", "struck-tests", "struck-sketch"],
       keywords: {
         keyword: KEYWORDS.keyword,
         storage: KEYWORDS.storage,
@@ -67,7 +68,8 @@
   var highlight = hljs.highlightElement || hljs.highlightBlock;
   document
     .querySelectorAll(
-      "code.language-struck, code.language-struck-types, code.language-struck-sketch"
+      "code.language-struck, code.language-struck-types, code.language-struck-tests, " +
+        "code.language-struck-sketch"
     )
     .forEach(function (block) {
       delete block.dataset.highlighted;
