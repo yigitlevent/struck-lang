@@ -752,7 +752,13 @@ impl<'a> TypeChecker<'a> {
             let symbol = operators::assignment_trait(op).map_or("<<=", |(_, symbol)| symbol);
             self.require_integer(module_index, &target_type, span, symbol);
         } else {
-            let value_type = self.infer_expression(module_index, value, Some(target_type.clone()));
+            // The value reads a view as its value, as an operand of the
+            // matching operator does (02 §06.01.07).
+            let hint = super::infer::is_number_literal(value)
+                .then(|| self.number_hint(Some(&target_type)))
+                .flatten();
+            let value_type = self.infer_expression(module_index, value, hint);
+            let value_type = self.read_operand(module_index, value, value_type);
             let common = self.unify(
                 target_type,
                 value_type,

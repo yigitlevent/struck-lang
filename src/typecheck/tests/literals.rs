@@ -42,6 +42,23 @@ fn accepts_compound_assignment_on_mutable_numeric_places() {
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
+// 02 §06.01.07 rule 2: the right side of a compound assignment reads a
+// view as its value, as an operand of the matching operator does.
+#[test]
+fn accepts_a_view_on_the_right_of_a_compound_assignment() {
+    for op in ["+=", "-=", "*=", "/=", "%="] {
+        let diagnostics = check_source(
+            "",
+            &format!(
+                "let main(): i32 {{ let mut scores: Vec<i32> = Vec.new(); Vec.push(mut scores, 12); \
+                 let mut total = 1; for (let s in scores) {{ total {op} s; }} \
+                 let mut fixed: i32 = 1; for (let s in scores) {{ fixed {op} s; }} return total + fixed; }}"
+            ),
+        );
+        assert!(diagnostics.is_empty(), "{op}: {diagnostics:?}");
+    }
+}
+
 // Integer literals must fit their type.
 #[test]
 fn rejects_integer_literals_outside_their_type_range() {
