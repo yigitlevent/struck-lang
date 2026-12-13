@@ -765,9 +765,10 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
         }
     }
 
-    /// Whether `expression` is static text: a string literal, or a
-    /// string literal union's `toText` (06 §15.05.01 "Text"), a `str`
-    /// that borrows nothing a function owns (02 §07.03).
+    /// Whether `expression` is static text: a string literal, a string
+    /// literal union's `toText` (06 §15.05.01 "Text"), or a `?:`, `if` or
+    /// `match` whose every value is static text; a `str` that borrows
+    /// nothing a function owns (02 §07.03).
     pub(super) fn is_static_text(&self, expression: &Expression) -> bool {
         let call = match &expression.kind {
             ExpressionKind::Literal(crate::ast::Literal::String(_)) => return true,
@@ -777,7 +778,15 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
                 right,
                 ..
             } if matches!(right.kind, ExpressionKind::Call { .. }) => right,
-            _ => return false,
+            // A choice is static text when each of its values is.
+            _ => {
+                return super::branch_values(expression).is_some_and(|values| {
+                    !values.is_empty()
+                        && values
+                            .iter()
+                            .all(|value| self.is_static_text_through(value))
+                });
+            }
         };
         self.context.types.text_calls.contains(&self.key(call.id))
     }

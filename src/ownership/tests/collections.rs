@@ -67,6 +67,38 @@ fn accepts_string_literals_as_static_references() {
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
+// A choice between string literals is static text too, as each value is
+// (02 §07.03); a branch that views a local `String` is not.
+#[test]
+fn accepts_a_let_bound_to_a_choice_between_string_literals() {
+    let diagnostics = check_source(
+        "",
+        "let main(): str {\
+           let n = 7;\
+           let a = n > 5 ? \"big\" : \"small\";\
+           let b = if (n > 5) { \"big\" } else { \"small\" };\
+           let c = match (n > 5) { true => { \"big\" } false => { \"small\" } };\
+           print(a); print(b); print(c);\
+           return a;\
+         }",
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let viewing = check_source(
+        "",
+        "let view(s: str): str { return s; }\
+         let main() {\
+           let n = 7;\
+           let owned = String.from(\"big\");\
+           let a = n > 5 ? view(owned) : \"small\";\
+           print(a);\
+         }",
+    );
+    assert!(
+        viewing.iter().any(|diagnostic| diagnostic.code == "O0004"),
+        "{viewing:?}"
+    );
+}
+
 // A `for` over a view a call returns borrows what the view views, as a `let`
 // does (02 §07.04).
 #[test]
