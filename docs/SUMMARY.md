@@ -5,6 +5,10 @@
 - [Introduction](introduction.md)
 
 - [Learn](learn/intro.md)
+  - [1. A first project](learn/01-a-first-project.md)
+  - [2. Values and bindings](learn/02-values-and-bindings.md)
+  - [3. Functions](learn/03-functions.md)
+  - [4. Your own types](learn/04-your-own-types.md)
 
 ---
 

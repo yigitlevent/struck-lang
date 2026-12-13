@@ -557,10 +557,9 @@ impl<'a> TypeChecker<'a> {
             }
             (left, right) => {
                 let (expected, found) = self.mismatch_texts(&left, &right);
-                let hint = self.interpolated_hint(&left, &right, &range);
                 let mut diagnostic = Diagnostic::error(
                     "T0002",
-                    format!("{context} expected `{expected}`, found `{found}`{hint}"),
+                    format!("{context} expected `{expected}`, found `{found}`"),
                     range.clone(),
                 );
                 if let Some(repair) = self.float_conversion_repair(&left, &right, &range) {
@@ -608,37 +607,6 @@ impl<'a> TypeChecker<'a> {
                 replacement: written,
             }],
         })
-    }
-
-    /// For a literal with parts where a `str` is expected: it is a
-    /// `String` (06 §15.09), and how to pass it.
-    fn interpolated_hint(
-        &self,
-        expected: &Type,
-        found: &Type,
-        range: &SourceRange,
-    ) -> &'static str {
-        let wants_str = matches!(
-            expected,
-            Type::Reference { mutable: false, target } if **target == Type::Str
-        );
-        let is_string = matches!(found, Type::Named(key, _) if is_prelude_type(key, "String"));
-        let is_literal = self
-            .project
-            .modules
-            .iter()
-            .find(|module| module.source.path() == range.path)
-            .and_then(|module| {
-                module
-                    .source
-                    .slice(crate::source::Span::new(range.start_byte, range.end_byte)?)
-            })
-            .is_some_and(|text| text.starts_with('"'));
-        if wants_str && is_string && is_literal {
-            "; the literal is a `String` because it has a part: bind it to a local and pass that (`let line = \"…\"; print(line);`)"
-        } else {
-            ""
-        }
     }
 
     fn unify_arguments(

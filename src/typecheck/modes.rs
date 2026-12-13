@@ -370,8 +370,7 @@ impl<'a> TypeChecker<'a> {
             || (matches!(wanted, Type::Reference { mutable: false, .. })
                 && self.is_immutable_global_place(module, expression));
         // A temporary given to a read parameter is lent for the call
-        // (02 §06.01.06 "Modes"). A `str` parameter is met by its own
-        // coercion.
+        // (02 §06.01.06 "Modes"), a temporary `String` as a `str`.
         if let (
             true,
             false,
@@ -383,7 +382,9 @@ impl<'a> TypeChecker<'a> {
         {
             let mark = matches!(expression.kind, ExpressionKind::Unary { .. }) && marked;
             let unsized_target = matches!(self.resolve_type(target), Type::Str);
-            if !mark && !unsized_target && !matches!(found, Type::Reference { .. }) {
+            let string =
+                matches!(&found, Type::Named(name, _) if super::is_prelude_type(name, "String"));
+            if !mark && (!unsized_target || string) && !matches!(found, Type::Reference { .. }) {
                 let lent = Type::Reference {
                     mutable: false,
                     target: Box::new(inferred.clone()),

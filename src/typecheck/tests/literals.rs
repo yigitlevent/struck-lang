@@ -616,28 +616,22 @@ fn accepts_a_suffixed_literal_converted_from_its_own_type() {
     assert!(codes.is_empty(), "{codes:?}");
 }
 
-// A literal with a part is a `String` (06 §15.09): passed
-// where a `str` is expected, T0002 says why and how to pass it.
+// A literal with a part is a `String` (06 §15.09.05), lent to a read
+// `str` parameter for the call like any temporary; a plain literal is a
+// `str` and never passes as an owned `String`.
 #[test]
-fn rejects_an_interpolated_literal_where_a_str_is_expected() {
+fn accepts_an_interpolated_literal_where_a_str_is_read() {
     let diagnostics = check_source(
         "",
-        "let main(): i32 { let x = 1; print(\"{x} done\"); return 0; }",
+        "let make(): String { return String.from(\"made\"); }\
+         let main(): i32 { let x = 1; print(\"{x} done\"); print(make()); return 0; }",
     );
-    assert!(codes(&diagnostics) == ["T0002"], "{diagnostics:?}");
-    let message = &diagnostics[0].message;
-    assert!(
-        message.contains("has a part") && message.contains("bind it to a local"),
-        "the message names the fix: {message}"
-    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
     let plain = check_source(
         "",
         "let take(move s: String): unit { } let main(): i32 { take(\"done\"); return 0; }",
     );
-    assert!(
-        codes(&plain) == ["T0002"] && !plain[0].message.contains("has a part"),
-        "a plain literal gets no hint: {plain:?}"
-    );
+    assert!(codes(&plain) == ["T0002"], "{plain:?}");
 }
 
 #[test]

@@ -6,6 +6,7 @@
 
 | # | Item | Preq. | Work | Estimate | Complexity | Impact | Why it matters |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| <a id="row-254"></a>254 | `else if` | — | `if (a) { … } else if (b) { … } else { … }`, as a statement and as a value, which needs the last `else`. The parser desugars it to the forms that exist: an `else` block that holds only the next `if` (its tail in the value form), with the written `if`'s range on the new nodes. An `else` that holds only an `if` adds no nesting level (06 §15.17), so a long chain gets no W0003, and the formatter prints the braced form `else { if … }` as `else if`. W0008 is unchanged. Docs 06 §15.10, §15.16 (`if_statement`, `if_expression`), §15.17 rules 1 and 7, 01 §05.03 rule 4, and the tutorial's chapters 2 and 3, which teach around it. | 1 day | Low | Medium | A chain of tests is the most common shape of branching code, and without `else if` it becomes an early-returning function, a `?:` chain or nested blocks that hit the nesting limit. |
 
 ## Types and inference
 
