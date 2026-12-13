@@ -1368,3 +1368,43 @@ fn accepts_a_view_of_a_value_made_for_the_call_used_in_its_statement() {
     );
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
+
+// 02 §06.01.01 rule 1: a body that returns only static text views no
+// parameter, so a temporary argument may be destroyed after the call, and
+// a caller that returns the result views nothing either.
+#[test]
+fn accepts_a_temporary_given_to_a_function_returning_static_text() {
+    let diagnostics = check_source(
+        "",
+        "let describe(n: Vec<i32>): str { return Vec.len(n) > 2 ? \"many\" : \"few\"; }\
+         let pair(a: Vec<i32>, b: Vec<i32>): str { return \"x\"; }\
+         let wrap(a: Vec<i32>, b: Vec<i32>): str { return pair(a, b); }\
+         let main() {\
+           let word = describe(Vec.new());\
+           let other = wrap(Vec.new(), Vec.new());\
+           print(word); print(other);\
+         }",
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn rejects_a_temporary_kept_through_a_function_that_may_return_it() {
+    let diagnostics = check_source(
+        "",
+        "let pick(s: str, short: bool): str { return short ? \"x\" : s; }\
+         let main() {\
+           let n = 3;\
+           let word = pick(\"n{n}\", false);\
+           print(word);\
+         }",
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .map(|d| d.code.as_str())
+            .collect::<Vec<_>>()
+            == ["O0004"],
+        "{diagnostics:?}"
+    );
+}

@@ -380,9 +380,9 @@ pub(crate) enum SourcesKey {
 }
 
 /// The functions whose result's source is inferred from the body (02
-/// §06.01.01 rule 1): those with a body that return a view and have two or
-/// more parameters it could view, or return a `Box<dyn Fn>`, which may
-/// keep none. One parameter a view must view needs no inference.
+/// §06.01.01 rule 1): those with a body that return a view and have a
+/// parameter it could view, or return a `Box<dyn Fn>`, which may keep
+/// none. A body whose returns are all static text views no parameter.
 pub(crate) fn inferred_source_candidates(
     project: &ResolvedProject,
 ) -> Vec<(
@@ -396,9 +396,7 @@ pub(crate) fn inferred_source_candidates(
             && returns_borrow(function)
             && (returns_boxed_callable(function)
                 || (0..function.parameters.len())
-                    .filter(|index| is_borrowed_parameter(function, *index))
-                    .count()
-                    >= 2)
+                    .any(|index| is_borrowed_parameter(function, index)))
     };
     let receiver = |function: &Function| {
         function
