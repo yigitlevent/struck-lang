@@ -166,7 +166,9 @@ pub use known::{
     MathOp, PointerOp, Primitive, ProcessOp, SharedOp, TableOp, ThreadOp, ThreadSite, KNOWN,
     PRIMITIVES,
 };
-pub use known::{layer_of, read_through, LAYERS, PRIVATE_TYPES, READ_THROUGH};
+pub use known::{
+    layer_message, layer_of, member_layer, read_through, LAYERS, PRIVATE_TYPES, READ_THROUGH,
+};
 pub use path::module_path_for_source;
 pub use path::normalize_source_path;
 #[cfg(test)]

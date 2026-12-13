@@ -842,3 +842,37 @@ let main(): i32 {
         "only `Sha256` needs a layer {found:?}"
     );
 }
+
+/// 02 §08.02.01: a method declared in a later layer on a type of an
+/// earlier one is M0007 when its layer is left out, called by its type or
+/// on a value.
+#[test]
+fn rejects_a_method_of_a_layer_left_out_as_m0007() {
+    let project = TempProject::with_source(
+        "layers-methods",
+        "let seeded(): u64 {
+  let mut random = Random.fromEntropy();
+  return random.next();
+}
+
+let main(): i32 {
+  return 0;
+}",
+    );
+    project.write(
+        "struck.json",
+        r#"{ "name": "demo", "version": "0.1.0", "stl": ["core", "alloc", "collections"] }"#,
+    );
+    let diagnostics = diagnostics_of(&project);
+    let found: Vec<(&str, &str)> = diagnostics
+        .iter()
+        .map(|diagnostic| (diagnostic.code.as_str(), diagnostic.message.as_str()))
+        .collect();
+    assert!(
+        found.len() == 1
+            && found[0].0 == "M0007"
+            && found[0].1.contains("`Random.fromEntropy`")
+            && found[0].1.contains("`io`"),
+        "{found:?}"
+    );
+}

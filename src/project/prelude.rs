@@ -161,7 +161,7 @@ const PRELUDE_CODE: &str = concat!(
 );
 
 /// Each layer's declarations, in the order of [`PRELUDE_LAYERS`].
-const SCHEMA_LAYERS: [&str; 5] = [
+pub(super) const SCHEMA_LAYERS: [&str; 5] = [
     include_str!("../../stl/types/core/core.srd"),
     include_str!("../../stl/types/core/alloc.srd"),
     include_str!("../../stl/types/core/collections.srd"),

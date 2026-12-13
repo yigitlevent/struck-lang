@@ -1200,6 +1200,62 @@ pub fn layer_of(name: &str) -> Option<crate::project::manifest::StlLayer> {
         .map(|(_, layer)| *layer)
 }
 
+/// The layer outside `core` whose file declares the method `member` of
+/// the prelude type `owner` (`Random.fromEntropy` is `io`); `None` for a
+/// method `core` declares. Read from the layer files, so a method moved
+/// between them needs no edit here (02 §08.02.01).
+pub fn member_layer(owner: &str, member: &str) -> Option<crate::project::manifest::StlLayer> {
+    static MEMBERS: std::sync::OnceLock<Vec<(String, String, crate::project::manifest::StlLayer)>> =
+        std::sync::OnceLock::new();
+    MEMBERS
+        .get_or_init(later_layer_members)
+        .iter()
+        .find(|(ty, name, _)| ty == owner && name == member)
+        .map(|(_, _, layer)| *layer)
+}
+
+/// Each method the layer files after `core` declare, with its type and
+/// its layer.
+fn later_layer_members() -> Vec<(String, String, crate::project::manifest::StlLayer)> {
+    use crate::project::manifest::StlLayer;
+    let mut members = Vec::new();
+    for (name, text) in super::PRELUDE_LAYERS
+        .iter()
+        .zip(super::prelude::SCHEMA_LAYERS)
+        .skip(1)
+    {
+        let Some(layer) = StlLayer::ALL
+            .into_iter()
+            .find(|layer| layer.name() == *name)
+        else {
+            continue;
+        };
+        let Ok(source) = crate::source::SourceFile::new(super::PRELUDE_PATH, text.to_owned())
+        else {
+            continue;
+        };
+        for declaration in crate::parser::parse(&source).module.declarations {
+            let crate::ast::DeclarationKind::Impl(block) = declaration.kind else {
+                continue;
+            };
+            let ty = block.target.path.last().cloned().unwrap_or_default();
+            for method in block.methods {
+                members.push((ty.clone(), method.name, layer));
+            }
+        }
+    }
+    members
+}
+
+/// The M0007 message for `name`, of `layer` (02 §08.02.01).
+pub fn layer_message(name: &str, layer: crate::project::manifest::StlLayer) -> String {
+    format!(
+        "`{name}` is in the standard library's `{}` layer, which `struck.json` doesn't enable; add \"{}\" to its `stl`",
+        layer.name(),
+        layer.name()
+    )
+}
+
 /// A prelude type that reads through to the value it reaches (02 §06.04,
 /// 02 §07.06): `*p`, `p.field` and a method call on `p` reach the value,
 /// unless the type has a field or method of that name itself.

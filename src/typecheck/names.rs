@@ -57,6 +57,9 @@ impl<'a> TypeChecker<'a> {
                     }
                 }
             }
+            if self.member_of_layer_left_out(&resolved, name, module.source.range(span)) {
+                return Type::Error;
+            }
             self.error(
                 "T0006",
                 format!(
@@ -101,6 +104,9 @@ impl<'a> TypeChecker<'a> {
         if let Some(field) = fields.iter().find(|field| field.name == name) {
             self.type_from_expression_for_field(&resolved, field)
         } else {
+            if self.member_of_layer_left_out(&resolved, name, module.source.range(span)) {
+                return Type::Error;
+            }
             let note = self.derived_method_note(&resolved, name);
             self.error(
                 "T0006",
@@ -112,6 +118,35 @@ impl<'a> TypeChecker<'a> {
             );
             Type::Error
         }
+    }
+
+    /// M0007 in place of T0006 when `name` is a method of the prelude type
+    /// `resolved` that a layer the manifest leaves out declares, so the
+    /// error names the layer to add (02 §08.02.01). `false` otherwise.
+    fn member_of_layer_left_out(
+        &mut self,
+        resolved: &Type,
+        name: &str,
+        range: crate::source::SourceRange,
+    ) -> bool {
+        let Some(manifest) = &self.project.manifest else {
+            return false;
+        };
+        let owner = match resolved {
+            Type::Named(key, _) if key.module == [crate::project::PRELUDE_MODULE] => {
+                key.name.clone()
+            }
+            other => display_type(other),
+        };
+        let Some(layer) = crate::project::member_layer(&owner, name) else {
+            return false;
+        };
+        if manifest.stl.contains(&layer) {
+            return false;
+        }
+        let message = crate::project::layer_message(&SymbolKey::member_name(&owner, name), layer);
+        self.error("M0007", message, range);
+        true
     }
 
     /// The type of `field` of `owner_type`, with the owner's type arguments

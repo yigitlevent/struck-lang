@@ -1247,7 +1247,7 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         code: "M0007",
         summary: "Standard-library layer not enabled",
         rule: "manifest.layer_disabled",
-        cause: "The code uses a standard-library name from a layer that `struck.json`'s `stl` list leaves out: `Box`, `Arena`, `Allocator`, `Global` and `AllocError` are `alloc`; `Vec`, `String`, `Array`, `Table`, `Row`, `RowMut`, `Handle`, the encodings (`Hex`, `Base64`, `Base32`, `DecodeError`) and the raw collection types are `collections`; `print` is `io` (02 §08.02). Add the layer to `stl`, or use `\"default\"` for every layer.",
+        cause: "The code uses a standard-library name from a layer that `struck.json`'s `stl` list leaves out: `Box`, `Arena`, `Allocator`, `Global` and `AllocError` are `alloc`; `Vec`, `String`, `Array`, `Table`, `Row`, `RowMut`, `Handle`, the encodings (`Hex`, `Base64`, `Base32`, `DecodeError`) and the raw collection types are `collections`; `print` is `io` (02 §08.02). A method a later layer declares on an earlier layer's type is that later layer's: `Random.fromEntropy` is `io`, and `u16.write` is `collections`. Add the layer to `stl`, or use `\"default\"` for every layer.",
     },
     DiagnosticCode {
         code: "M0008",
