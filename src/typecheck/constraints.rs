@@ -139,7 +139,21 @@ impl<'a> TypeChecker<'a> {
         let constraints = std::mem::take(&mut self.deferred.numeric_constraints);
         for constraint in constraints {
             let ty = self.resolve_type(&constraint.ty);
-            if !matches!(ty, Type::Variable(_) | Type::Error) && !is_numeric(&ty) {
+            if matches!(ty, Type::Variable(_) | Type::Error) {
+                continue;
+            }
+            let integer = matches!(ty, Type::Integer { .. } | Type::Isize | Type::Usize);
+            if constraint.integer && !integer {
+                self.error(
+                    "T0019",
+                    format!(
+                        "{} requires an integer type, found `{}`",
+                        constraint.context,
+                        display_type(&ty)
+                    ),
+                    constraint.range,
+                );
+            } else if !is_numeric(&ty) {
                 self.error(
                     "T0019",
                     format!(

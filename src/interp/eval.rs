@@ -1607,6 +1607,9 @@ impl<'a> Interpreter<'a> {
                     _ => return unsupported(format!("`{name}` on an integer")),
                 };
                 let ty = *ty;
+                if let ("rotateLeft" | "rotateRight", Some(n)) = (name, b) {
+                    return Ok(Value::Int(ty.rotate(*a, n, name == "rotateLeft"), ty));
+                }
                 let (operation, b) = match (name, b) {
                     ("wrappingNeg", None) => ("neg", 0),
                     ("checkedNeg", None) => {
@@ -1956,13 +1959,8 @@ impl<'a> Interpreter<'a> {
             place = target;
         }
         if let Value::Record { ty, .. } | Value::Variant { ty, .. } = &left {
-            let name = match op {
-                BinaryOperator::Add => "addAssign",
-                BinaryOperator::Subtract => "subAssign",
-                BinaryOperator::Multiply => "mulAssign",
-                BinaryOperator::Divide => "divAssign",
-                BinaryOperator::Remainder => "remAssign",
-                _ => return fault("compound assignment operator"),
+            let Some(name) = op.trait_method(true) else {
+                return fault("compound assignment operator");
             };
             let method = self.operator_overload(ty, target, target, name)?;
             let range = self.range(target.span);
@@ -2707,6 +2705,9 @@ impl<'a> Interpreter<'a> {
                 let value = through_borrowed_this(self.expression(operand)?)?;
                 match (operator, value) {
                     (UnaryOperator::Not, Value::Bool(value)) => Ok(Value::Bool(!value)),
+                    (UnaryOperator::Not, Value::Int(value, ty)) => {
+                        Ok(Value::Int(ty.not(value), ty))
+                    }
                     (UnaryOperator::Negative, Value::Int(value, ty)) => match ty.negate(value) {
                         Some(negated) => Ok(Value::Int(negated, ty)),
                         None => Err(Flow::Abort(Abort::Overflow { range })),
@@ -2819,12 +2820,8 @@ impl<'a> Interpreter<'a> {
                 };
                 let (a, b) = (through_borrowed_this(a)?, through_borrowed_this(b)?);
                 if let Value::Record { .. } | Value::Variant { .. } = a {
-                    let name = match operator {
-                        BinaryOperator::Add => "add",
-                        BinaryOperator::Subtract => "sub",
-                        BinaryOperator::Multiply => "mul",
-                        BinaryOperator::Divide => "div",
-                        _ => "rem",
+                    let Some(name) = operator.trait_method(false) else {
+                        return fault(format!("`{operator:?}` on a record"));
                     };
                     return self.operator_method((expression, left), name, vec![a, b], range);
                 }
@@ -2943,6 +2940,13 @@ impl<'a> Interpreter<'a> {
         range: SourceRange,
     ) -> Eval<'a, Value<'a>> {
         match (a, b) {
+            (Value::Int(a, ty), Value::Int(b, _)) if bit_operation(operator).is_some() => {
+                let op = bit_operation(operator).expect("checked");
+                match ty.bits(op, a, b) {
+                    Some(value) => Ok(Value::Int(value, ty)),
+                    None => Err(Flow::Abort(Abort::Overflow { range })),
+                }
+            }
             (Value::Int(a, ty), Value::Int(b, _)) => {
                 let divides =
                     matches!(operator, BinaryOperator::Divide | BinaryOperator::Remainder);
@@ -3397,4 +3401,17 @@ fn builtin_key(name: String) -> SymbolKey {
         name,
         kind: crate::resolver::SymbolKind::Type,
     }
+}
+
+/// The bit operation behind a bit operator (01 §05.04.08).
+fn bit_operation(operator: BinaryOperator) -> Option<crate::integer::Bits> {
+    use crate::integer::Bits;
+    Some(match operator {
+        BinaryOperator::BitAnd => Bits::And,
+        BinaryOperator::BitOr => Bits::Or,
+        BinaryOperator::BitXor => Bits::Xor,
+        BinaryOperator::ShiftLeft => Bits::ShiftLeft,
+        BinaryOperator::ShiftRight => Bits::ShiftRight,
+        _ => return None,
+    })
 }

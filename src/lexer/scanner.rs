@@ -652,6 +652,9 @@ impl<'a> Scanner<'a> {
             ("*=", Symbol::StarEqual),
             ("/=", Symbol::SlashEqual),
             ("%=", Symbol::PercentEqual),
+            ("^=", Symbol::CaretEqual),
+            ("&=", Symbol::AmpersandEqual),
+            ("|=", Symbol::PipeEqual),
             ("&&", Symbol::AndAnd),
             ("||", Symbol::OrOr),
             ("@", Symbol::At),
@@ -678,6 +681,7 @@ impl<'a> Scanner<'a> {
             ("%", Symbol::Percent),
             ("!", Symbol::Bang),
             ("&", Symbol::Ampersand),
+            ("^", Symbol::Caret),
         ];
 
         for (text, symbol) in SYMBOLS {

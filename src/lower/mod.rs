@@ -17,6 +17,7 @@
 //! of what was moved on some paths only.
 
 mod assets;
+mod bits;
 mod cell;
 mod chains;
 mod closures;
@@ -2251,12 +2252,8 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
         // A user type's `addAssign(this: &mut Self, other)` and the like.
         let (inner, inner_ty) = self.deref_all(place.clone(), ty.clone());
         if matches!(inner_ty, IrType::Named(_)) {
-            let name = match op {
-                BinaryOperator::Add => "addAssign",
-                BinaryOperator::Subtract => "subAssign",
-                BinaryOperator::Multiply => "mulAssign",
-                BinaryOperator::Divide => "divAssign",
-                _ => "remAssign",
+            let Some(name) = op.trait_method(true) else {
+                return Err(self.unsupported(span, "a compound assignment operator"));
             };
             let this = self.temp(
                 IrType::ptr(true, inner_ty),
@@ -2478,8 +2475,10 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
                 let Some(value) = self.expression(operand)? else {
                     return Ok(None);
                 };
+                // A `bool`'s negation, or an integer's bits flipped.
+                let ty = self.type_of(expression)?;
                 Ok(Some(self.temp(
-                    IrType::Bool,
+                    ty,
                     Rvalue::Unary(ir::UnOp::Not, value),
                     loc,
                 )))
@@ -2637,12 +2636,8 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
                     let Some(b) = self.operator_operand(right)? else {
                         return Ok(None);
                     };
-                    let name = match operator {
-                        BinaryOperator::Add => "add",
-                        BinaryOperator::Subtract => "sub",
-                        BinaryOperator::Multiply => "mul",
-                        BinaryOperator::Divide => "div",
-                        _ => "rem",
+                    let Some(name) = operator.trait_method(false) else {
+                        return Err(self.unsupported(expression.span, "an operator on a record"));
                     };
                     return self.operator_method((expression, left), name, vec![a, b], ty, loc);
                 }
@@ -2673,6 +2668,9 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
         b: Operand,
         loc: Loc,
     ) -> Operand {
+        if let (Some(op), IrType::Int(kind)) = (bits::bit_op(operator), &ty) {
+            return self.bit_operation(op, *kind, a, b, loc);
+        }
         let op = match operator {
             BinaryOperator::Add => BinOp::Add,
             BinaryOperator::Subtract => BinOp::Sub,

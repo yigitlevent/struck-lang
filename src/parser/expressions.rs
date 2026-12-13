@@ -182,7 +182,7 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn parse_relational(&mut self) -> Option<Expression> {
-        let mut expression = self.parse_additive()?;
+        let mut expression = self.parse_bit_or()?;
         // `value is pattern`, at the precedence of a comparison (06 §15.11).
         if self.take_keyword(Keyword::Is) {
             let pattern = self.parse_or_pattern()?;
@@ -199,7 +199,10 @@ impl<'a> Parser<'a> {
                 span,
             });
         }
-        let operator = if self.take_symbol(Symbol::Less).is_some() {
+        // `x <<= 1` and `x >>= 1` are compound assignments, not comparisons.
+        let operator = if self.at_shift_assignment().is_some() {
+            None
+        } else if self.take_symbol(Symbol::Less).is_some() {
             Some(BinaryOperator::Less)
         } else if self.take_symbol(Symbol::LessEqual).is_some() {
             Some(BinaryOperator::LessEqual)
@@ -211,7 +214,7 @@ impl<'a> Parser<'a> {
             None
         };
         if let Some(operator) = operator {
-            let right = self.parse_additive()?;
+            let right = self.parse_bit_or()?;
             expression = self.binary(operator, expression, right);
             if self.at_symbol(Symbol::Less)
                 || self.at_symbol(Symbol::LessEqual)
@@ -222,6 +225,83 @@ impl<'a> Parser<'a> {
             }
         }
         Some(expression)
+    }
+
+    pub(crate) fn parse_bit_or(&mut self) -> Option<Expression> {
+        self.parse_left_associative(
+            Self::parse_bit_xor,
+            &[(Symbol::Pipe, BinaryOperator::BitOr)],
+        )
+    }
+
+    pub(crate) fn parse_bit_xor(&mut self) -> Option<Expression> {
+        self.parse_left_associative(
+            Self::parse_bit_and,
+            &[(Symbol::Caret, BinaryOperator::BitXor)],
+        )
+    }
+
+    pub(crate) fn parse_bit_and(&mut self) -> Option<Expression> {
+        self.parse_left_associative(
+            Self::parse_shift,
+            &[(Symbol::Ampersand, BinaryOperator::BitAnd)],
+        )
+    }
+
+    /// `a << n` and `a >> n`: each operator is two `<` or `>` tokens with
+    /// nothing between them, so `Vec<Vec<T>>` lexes as it always has
+    /// (06 §15.11).
+    pub(crate) fn parse_shift(&mut self) -> Option<Expression> {
+        let mut expression = self.parse_additive()?;
+        let mut levels = 0;
+        while let Some(operator) = self.at_shift() {
+            self.bump();
+            self.bump();
+            levels += 1;
+            if !self.enter() {
+                self.leave(levels);
+                return None;
+            }
+            let Some(right) = self.parse_additive() else {
+                self.leave(levels);
+                return None;
+            };
+            expression = self.binary(operator, expression, right);
+        }
+        self.leave(levels);
+        Some(expression)
+    }
+
+    /// The shift whose two tokens start here: `<` `<` or `>` `>`, adjacent.
+    pub(crate) fn at_shift(&self) -> Option<BinaryOperator> {
+        self.adjacent_pair(&[
+            (Symbol::Less, Symbol::Less, BinaryOperator::ShiftLeft),
+            (Symbol::Greater, Symbol::Greater, BinaryOperator::ShiftRight),
+        ])
+    }
+
+    /// The shift of a compound assignment whose two tokens start here:
+    /// `<` `<=` or `>` `>=`, adjacent.
+    pub(crate) fn at_shift_assignment(&self) -> Option<BinaryOperator> {
+        self.adjacent_pair(&[
+            (Symbol::Less, Symbol::LessEqual, BinaryOperator::ShiftLeft),
+            (
+                Symbol::Greater,
+                Symbol::GreaterEqual,
+                BinaryOperator::ShiftRight,
+            ),
+        ])
+    }
+
+    fn adjacent_pair(&self, pairs: &[(Symbol, Symbol, BinaryOperator)]) -> Option<BinaryOperator> {
+        let (first, second) = (self.current(), self.peek_n(1));
+        if first.span.end != second.span.start {
+            return None;
+        }
+        pairs.iter().find_map(|(a, b, operator)| {
+            (first.kind == TokenKind::Symbol(*a) && second.kind == TokenKind::Symbol(*b))
+                .then_some(*operator)
+        })
     }
 
     pub(crate) fn parse_additive(&mut self) -> Option<Expression> {
@@ -361,6 +441,9 @@ impl<'a> Parser<'a> {
                     | Symbol::StarEqual
                     | Symbol::SlashEqual
                     | Symbol::PercentEqual
+                    | Symbol::CaretEqual
+                    | Symbol::AmpersandEqual
+                    | Symbol::PipeEqual
                     | Symbol::FatArrow
                     | Symbol::Question
                     | Symbol::Colon

@@ -46,3 +46,18 @@ fn accepts_calls_of_an_effectful_function_without_stating_effects() {
     );
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
+
+// `-x` and `!x` are values made for the read: lent for the call
+// (02 §06.01.06 "Lending at a call").
+#[test]
+fn accepts_a_negation_lent_to_a_read_parameter() {
+    let diagnostics = check_source(
+        "",
+        "let main(x: i32, flag: bool): i32 {\
+            let line = \"{-x} {!flag} {!x}\";\
+            print(line);\
+            return 0;\
+         }",
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}

@@ -51,6 +51,7 @@ impl<'a> TypeChecker<'a> {
                 ty: ty.clone(),
                 range: module.source.range(span),
                 context: context.to_owned(),
+                integer: false,
             }),
             ty if is_numeric(&ty) => {}
             HALF => self.half_operand(context, module.source.range(span)),

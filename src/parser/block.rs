@@ -292,8 +292,7 @@ impl<'a> Parser<'a> {
         allow_tail: bool,
     ) -> Option<ParsedStatement> {
         let expression = self.parse_expression()?;
-        if let Some(op) = self.current_symbol().and_then(compound_operator) {
-            self.bump();
+        if let Some(op) = self.take_compound_operator() {
             let value = self.parse_expression()?;
             self.expect_symbol(Symbol::Semicolon, "expected `;` after compound assignment");
             return Some(ParsedStatement::Statement(Statement::CompoundAssignment {
@@ -466,10 +465,8 @@ impl<'a> Parser<'a> {
         let condition = self.parse_expression()?;
         self.expect_symbol(Symbol::Semicolon, "expected `;` after for-loop condition");
         let update_target = self.parse_expression()?;
-        let update_operator = self.current_symbol().and_then(compound_operator);
-        if update_operator.is_some() {
-            self.bump();
-        } else {
+        let update_operator = self.take_compound_operator();
+        if update_operator.is_none() {
             self.expect_symbol(Symbol::Assign, "expected assignment in for-loop update");
         }
         let update_value = self.parse_expression()?;
@@ -560,14 +557,28 @@ impl<'a> Parser<'a> {
     }
 }
 
-/// The operator a compound-assignment symbol applies: `+=` is `Add`.
-fn compound_operator(symbol: Symbol) -> Option<BinaryOperator> {
-    Some(match symbol {
-        Symbol::PlusEqual => BinaryOperator::Add,
-        Symbol::MinusEqual => BinaryOperator::Subtract,
-        Symbol::StarEqual => BinaryOperator::Multiply,
-        Symbol::SlashEqual => BinaryOperator::Divide,
-        Symbol::PercentEqual => BinaryOperator::Remainder,
-        _ => return None,
-    })
+impl Parser<'_> {
+    /// Takes a compound-assignment operator and gives the operator it
+    /// applies: `+=` is `Add`, and `<<=` (`<` then `<=`, adjacent) is
+    /// `ShiftLeft`.
+    fn take_compound_operator(&mut self) -> Option<BinaryOperator> {
+        if let Some(operator) = self.at_shift_assignment() {
+            self.bump();
+            self.bump();
+            return Some(operator);
+        }
+        let operator = match self.current_symbol()? {
+            Symbol::PlusEqual => BinaryOperator::Add,
+            Symbol::MinusEqual => BinaryOperator::Subtract,
+            Symbol::StarEqual => BinaryOperator::Multiply,
+            Symbol::SlashEqual => BinaryOperator::Divide,
+            Symbol::PercentEqual => BinaryOperator::Remainder,
+            Symbol::AmpersandEqual => BinaryOperator::BitAnd,
+            Symbol::PipeEqual => BinaryOperator::BitOr,
+            Symbol::CaretEqual => BinaryOperator::BitXor,
+            _ => return None,
+        };
+        self.bump();
+        Some(operator)
+    }
 }

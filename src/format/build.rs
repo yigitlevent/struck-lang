@@ -141,9 +141,9 @@ impl<'a> Builder<'a> {
         for at in open..self.tokens.len() {
             match self.symbol(at) {
                 Some(Symbol::LeftParen | Symbol::LeftBracket | Symbol::LeftBrace) => depth += 1,
-                Some(Symbol::Less) if self.roles.role[at] != Role::Binary => depth += 1,
+                Some(Symbol::Less) if self.generic(at, Symbol::Less) => depth += 1,
                 Some(Symbol::RightParen | Symbol::RightBracket | Symbol::RightBrace) => depth -= 1,
-                Some(Symbol::Greater) if self.roles.role[at] != Role::Binary => depth -= 1,
+                Some(Symbol::Greater) if self.generic(at, Symbol::Greater) => depth -= 1,
                 _ => {}
             }
             if depth == 0 {
@@ -450,7 +450,7 @@ impl<'a> Builder<'a> {
     }
 
     fn generic(&self, at: usize, symbol: Symbol) -> bool {
-        self.is(at, symbol) && self.roles.role[at] != Role::Binary
+        self.is(at, symbol) && !matches!(self.roles.role[at], Role::Binary | Role::Joined)
     }
 
     fn unary(&self, at: usize) -> bool {
@@ -485,6 +485,9 @@ impl<'a> Builder<'a> {
         use Symbol::*;
         let next_symbol = self.symbol(next);
         let previous_symbol = self.symbol(previous);
+        if self.roles.role[next] == Role::Joined {
+            return false;
+        }
         if matches!(
             next_symbol,
             Some(RightParen | RightBracket | Comma | Semicolon | DotDot)
@@ -544,9 +547,9 @@ impl<'a> Builder<'a> {
         if word(last) && word(first) {
             return true;
         }
-        const JOINED: [&str; 18] = [
+        const JOINED: [&str; 21] = [
             "..", "|>", "=>", "->", "==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "*=", "/=",
-            "%=", "//", "/*", "*/",
+            "%=", "^=", "&=", "|=", "//", "/*", "*/",
         ];
         let pair: String = [last, first].iter().collect();
         JOINED.contains(&pair.as_str())

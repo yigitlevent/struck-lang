@@ -158,13 +158,31 @@ fn respaced(text: &str, mut gap: impl FnMut() -> String) -> String {
     let source = SourceFile::new("respace.sr", text).expect("a small file");
     let lexed = crate::lexer::lex(&source);
     let mut out = String::new();
+    let mut previous: Option<&crate::lexer::Token> = None;
     for token in &lexed.tokens {
         if token.span.end == token.span.start {
             continue;
         }
-        if !out.is_empty() {
+        // A shift is two touching `<` or `>` (06 §15.11): a gap would
+        // make it two comparisons.
+        let angle = |token: &crate::lexer::Token| {
+            matches!(
+                &text[token.span.start as usize..token.span.end as usize],
+                "<" | ">"
+            )
+        };
+        let touching = previous.is_some_and(|previous| {
+            previous.span.end == token.span.start
+                && angle(previous)
+                && matches!(
+                    &text[token.span.start as usize..token.span.end as usize],
+                    "<" | ">" | "<=" | ">="
+                )
+        });
+        if !out.is_empty() && !touching {
             out.push_str(&gap());
         }
+        previous = Some(token);
         out.push_str(&text[token.span.start as usize..token.span.end as usize]);
     }
     out.push('\n');

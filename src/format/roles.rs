@@ -14,6 +14,9 @@ pub(super) enum Role {
     Binary,
     /// The `?` or `:` of a conditional: spaced on both sides.
     Ternary,
+    /// The second `<` or `>` of a shift, or the `<=` or `>=` of a shift
+    /// assignment: written against the token before it.
+    Joined,
     /// A unary `+`, written against its operand.
     UnaryPlus,
     /// A `:` in a module path, `utils:vec` or `physics2d:Body`.
@@ -85,6 +88,18 @@ impl Walk<'_> {
         let at = self.first(end);
         if at > 0 && self.is(at - 1, Symbol::RightBrace) && self.is(at, Symbol::Semicolon) {
             self.skip[at] = true;
+        }
+    }
+
+    /// Marks the two tokens of a `<<=` or `>>=` after the target that ends
+    /// at `end` (06 §15.11).
+    fn shift_assignment(&mut self, end: u32) {
+        let at = self.first(end);
+        if (self.is(at, Symbol::Less) && self.is(at + 1, Symbol::LessEqual))
+            || (self.is(at, Symbol::Greater) && self.is(at + 1, Symbol::GreaterEqual))
+        {
+            self.mark(at, Role::Binary);
+            self.mark(at + 1, Role::Joined);
         }
     }
 
@@ -266,6 +281,7 @@ impl Walk<'_> {
             }
             Statement::Assignment { target, value, .. }
             | Statement::CompoundAssignment { target, value, .. } => {
+                self.shift_assignment(target.span.end);
                 self.expression(target);
                 self.expression(value);
             }
@@ -290,6 +306,7 @@ impl Walk<'_> {
             Statement::ForC(statement) => {
                 self.binding(&statement.binding);
                 self.expression(&statement.condition);
+                self.shift_assignment(statement.update_target.span.end);
                 self.expression(&statement.update_target);
                 self.expression(&statement.update_value);
                 self.block(&statement.body);
@@ -316,9 +333,19 @@ impl Walk<'_> {
                 }
                 self.expression(operand);
             }
-            ExpressionKind::Binary { left, right, .. } => {
+            ExpressionKind::Binary {
+                left,
+                operator,
+                right,
+            } => {
                 let at = self.first(left.span.end);
                 self.mark(at, Role::Binary);
+                if matches!(
+                    operator,
+                    BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight
+                ) {
+                    self.mark(at + 1, Role::Joined);
+                }
                 self.expression(left);
                 self.expression(right);
             }

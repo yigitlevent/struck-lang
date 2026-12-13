@@ -624,13 +624,14 @@ fn is_toolchain_module(module: &[String]) -> bool {
 }
 
 /// Toolchain traits a project may not implement, each with who does:
-/// `Allocator` (02 §06.03), `Number` (03 §09.04) and `Float`
-/// (01 §05.04.02).
-const SEALED_TRAITS: [(&str, &str); 3] = [
+/// `Allocator` (02 §06.03), `Number` (03 §09.04), `Float` (01 §05.04.02)
+/// and `Rotate` (01 §05.04.08).
+const SEALED_TRAITS: [(&str, &str); 4] = [
     (
         "Allocator",
         "only the toolchain's `Global` and `Arena` implement it",
     ),
     ("Number", "only the numeric types satisfy it"),
     ("Float", "only `f32` and `f64` satisfy it"),
+    ("Rotate", "only the integer types satisfy it"),
 ];

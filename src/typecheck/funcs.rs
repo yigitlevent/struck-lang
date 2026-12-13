@@ -739,6 +739,18 @@ impl<'a> TypeChecker<'a> {
                 &value_type,
                 module.source.range(span),
             );
+        } else if super::bits::is_shift(op) {
+            // `x <<= n` takes `n: u32` (01 §05.04.08).
+            let amount = super::bits::SHIFT_AMOUNT;
+            let value_type = self.infer_expression(module_index, value, Some(amount.clone()));
+            self.unify(
+                amount,
+                value_type,
+                module.source.range(value.span),
+                "shift amount",
+            );
+            let symbol = operators::assignment_trait(op).map_or("<<=", |(_, symbol)| symbol);
+            self.require_integer(module_index, &target_type, span, symbol);
         } else {
             let value_type = self.infer_expression(module_index, value, Some(target_type.clone()));
             let common = self.unify(
@@ -747,7 +759,12 @@ impl<'a> TypeChecker<'a> {
                 module.source.range(span),
                 "compound assignment operands",
             );
-            self.require_numeric(&common, module, span, "compound assignment");
+            match operators::assignment_trait(op) {
+                Some((_, symbol)) if super::bits::is_bit_operator(op) => {
+                    self.require_integer(module_index, &common, span, symbol);
+                }
+                _ => self.require_numeric(&common, module, span, "compound assignment"),
+            }
         }
         self.report_key_column_write(module_index, target);
         if let Some(problem) = self.place_write_problem(module, target) {

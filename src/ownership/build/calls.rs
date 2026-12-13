@@ -651,14 +651,16 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
     }
 }
 
-/// A value made by the expression itself, not a place that names one.
-/// A signed literal (`-1`, a literal variant) is one too.
+/// A value made by the expression itself, not a place that names one: a
+/// literal, a call, or an operator's result (`-x`, `a + b`).
 pub(super) fn is_temporary(expression: &Expression) -> bool {
     match &expression.kind {
+        // `-x`, `+x` and `!x` make a new value (02 §06.01.06 "Lending at a
+        // call").
         ExpressionKind::Unary {
-            operator: UnaryOperator::Negative | UnaryOperator::Positive,
-            operand,
-        } => matches!(operand.kind, ExpressionKind::Literal(_)),
+            operator: UnaryOperator::Negative | UnaryOperator::Positive | UnaryOperator::Not,
+            ..
+        } => true,
         ExpressionKind::Name(_)
         | ExpressionKind::Field { .. }
         | ExpressionKind::Index { .. }

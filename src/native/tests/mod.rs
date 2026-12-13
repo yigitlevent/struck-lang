@@ -17,6 +17,7 @@ use super::test_helpers::{benchmark_root, build_both, measure, Benchmark};
 mod alloc;
 mod atomics;
 mod basics;
+mod bits;
 mod closure;
 mod collections;
 mod derived;

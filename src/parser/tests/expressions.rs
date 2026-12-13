@@ -653,3 +653,88 @@ fn accepts_indexing_after_a_name_as_indexing() {
         );
     }
 }
+
+/// The binding's value with every binary operator in parentheses, and
+/// names and literals as written: `((a | b) == c)`.
+fn nesting_of(source: &str) -> String {
+    fn show(expression: &Expression, source: &str) -> String {
+        match &expression.kind {
+            ExpressionKind::Binary {
+                operator,
+                left,
+                right,
+            } => format!(
+                "({} {operator:?} {})",
+                show(left, source),
+                show(right, source)
+            ),
+            _ => source[expression.span.start as usize..expression.span.end as usize].to_owned(),
+        }
+    }
+    let output = parse_code(source);
+    assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    let DeclarationKind::Binding(binding) = &output.module.declarations[0].kind else {
+        panic!("expected a binding");
+    };
+    show(&binding.value, source)
+}
+
+#[test]
+fn accepts_bit_operators_between_arithmetic_and_comparisons() {
+    let nesting = nesting_of("let v = a | b ^ c & d << e + f;");
+    assert_eq!(
+        nesting, "(a BitOr (b BitXor (c BitAnd (d ShiftLeft (e Add f)))))",
+        "decision order {nesting}"
+    );
+    let nesting = nesting_of("let v = x & 1 == 0;");
+    assert_eq!(nesting, "((x BitAnd 1) Equal 0)", "{nesting}");
+    let nesting = nesting_of("let v = a >> 2 >> 1 < b;");
+    assert_eq!(
+        nesting, "(((a ShiftRight 2) ShiftRight 1) Less b)",
+        "{nesting}"
+    );
+}
+
+#[test]
+fn accepts_nested_generic_arguments_beside_shifts() {
+    let output = parse_code(
+        "let run() {\
+            let v: Vec<Vec<i32>> = Vec.new();\
+            let w: Vec<Vec<i32>>= Vec.new();\
+            let x = id::<Vec<Vec<i32>>>(v) ;\
+            x <<= 2;\
+            x >>= 1;\
+            x ^= 3;\
+            x &= 4;\
+            x |= 5;\
+         }",
+    );
+    assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    let DeclarationKind::Function(function) = &output.module.declarations[0].kind else {
+        panic!("expected a function");
+    };
+    let operators: Vec<BinaryOperator> = function.body.as_ref().unwrap().statements[3..]
+        .iter()
+        .filter_map(|statement| match statement {
+            Statement::CompoundAssignment { op, .. } => Some(*op),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        operators,
+        [
+            BinaryOperator::ShiftLeft,
+            BinaryOperator::ShiftRight,
+            BinaryOperator::BitXor,
+            BinaryOperator::BitAnd,
+            BinaryOperator::BitOr
+        ],
+        "{operators:?}"
+    );
+}
+
+#[test]
+fn rejects_a_shift_written_with_a_space() {
+    let output = parse_code("let v = a > > b;");
+    assert!(!output.diagnostics.is_empty(), "a `> >` is no shift");
+}

@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 mod aliases;
 mod assets;
+mod bits;
 mod bounds;
 mod broken;
 mod state;
@@ -533,6 +534,8 @@ struct NumericConstraint {
     ty: Type,
     range: SourceRange,
     context: String,
+    /// The operator needs an integer: a bit operator (01 §05.04.08).
+    integer: bool,
 }
 
 struct FieldConstraint {

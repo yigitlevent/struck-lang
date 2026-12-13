@@ -473,15 +473,7 @@ impl<'a> TypeChecker<'a> {
                 &operand_type,
                 module.source.range(expression.span),
             ),
-            UnaryOperator::Not => {
-                self.unify(
-                    operand_type,
-                    Type::Bool,
-                    module.source.range(operand.span),
-                    "logical negation",
-                );
-                Type::Bool
-            }
+            UnaryOperator::Not => self.infer_not(module_index, operand, operand_type),
             UnaryOperator::Positive | UnaryOperator::Negative => {
                 self.require_numeric(
                     &operand_type,
@@ -1068,6 +1060,17 @@ impl<'a> TypeChecker<'a> {
                 self.require_numeric(&common, module, expression.span, "arithmetic operator");
                 common
             }
+            BinaryOperator::BitAnd
+            | BinaryOperator::BitOr
+            | BinaryOperator::BitXor
+            | BinaryOperator::ShiftLeft
+            | BinaryOperator::ShiftRight => self.infer_bit_operator(
+                module_index,
+                expression,
+                operator,
+                (left, right),
+                (left_type, right_type),
+            ),
             BinaryOperator::Pipeline => unreachable!(),
         }
     }
@@ -1146,6 +1149,11 @@ impl<'a> TypeChecker<'a> {
                 | BinaryOperator::Multiply
                 | BinaryOperator::Divide
                 | BinaryOperator::Remainder
+                | BinaryOperator::BitAnd
+                | BinaryOperator::BitOr
+                | BinaryOperator::BitXor
+                | BinaryOperator::ShiftLeft
+                | BinaryOperator::ShiftRight
         );
         let equality = matches!(operator, BinaryOperator::Equal | BinaryOperator::NotEqual);
         // A literal compared with a reference is compared with the value
@@ -1183,6 +1191,26 @@ impl<'a> TypeChecker<'a> {
                 .filter(|ty| this.is_float_hint(ty) == has_float_literal(operand))
                 .or_else(overloaded)
         };
+        // `x << 3`: the left operand's type is the result's, and an
+        // unsuffixed amount is a `u32` unless an impl takes another `Rhs`
+        // (01 §05.04.08).
+        if super::bits::is_shift(operator) {
+            let left_hint = if is_number_literal(left) {
+                outer.clone()
+            } else {
+                None
+            };
+            let left_type = infer(self, left, left_hint);
+            let right_hint = is_number_literal(right).then(|| {
+                operators::arithmetic_trait(operator)
+                    .and_then(|(trait_name, _)| {
+                        self.literal_operand_hint(&left_type, trait_name, has_float_literal(right))
+                    })
+                    .unwrap_or(super::bits::SHIFT_AMOUNT)
+            });
+            let right_type = infer(self, right, right_hint);
+            return (left_type, right_type);
+        }
         if (is_number_literal(left) || dot_variant(left))
             && !(is_number_literal(right) || dot_variant(right))
         {
@@ -2442,10 +2470,19 @@ pub(super) fn is_number_literal(expression: &Expression) -> bool {
                 | BinaryOperator::Subtract
                 | BinaryOperator::Multiply
                 | BinaryOperator::Divide
-                | BinaryOperator::Remainder,
+                | BinaryOperator::Remainder
+                | BinaryOperator::BitAnd
+                | BinaryOperator::BitOr
+                | BinaryOperator::BitXor,
             left,
             right,
         } => is_number_literal(left) && is_number_literal(right),
+        // `1 << 4`: a number of the left's type.
+        ExpressionKind::Binary {
+            operator: BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight,
+            left,
+            ..
+        } => is_number_literal(left),
         _ => false,
     }
 }

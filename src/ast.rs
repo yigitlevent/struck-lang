@@ -955,6 +955,44 @@ pub enum BinaryOperator {
     Multiply,
     Divide,
     Remainder,
+    /// `&`, `|` and `^` on integers (06 §15.11).
+    BitAnd,
+    BitOr,
+    BitXor,
+    /// `<<` and `>>`: two `<` or `>` with nothing between (06 §15.11).
+    ShiftLeft,
+    ShiftRight,
+}
+
+impl BinaryOperator {
+    /// The operator trait method an arithmetic or bit operator calls on a
+    /// user type, or its compound assignment's: `add`, `bitXorAssign`
+    /// (01 §05.04.02).
+    pub fn trait_method(self, assigning: bool) -> Option<&'static str> {
+        Some(match (self, assigning) {
+            (BinaryOperator::Add, false) => "add",
+            (BinaryOperator::Subtract, false) => "sub",
+            (BinaryOperator::Multiply, false) => "mul",
+            (BinaryOperator::Divide, false) => "div",
+            (BinaryOperator::Remainder, false) => "rem",
+            (BinaryOperator::BitAnd, false) => "bitAnd",
+            (BinaryOperator::BitOr, false) => "bitOr",
+            (BinaryOperator::BitXor, false) => "bitXor",
+            (BinaryOperator::ShiftLeft, false) => "shl",
+            (BinaryOperator::ShiftRight, false) => "shr",
+            (BinaryOperator::Add, true) => "addAssign",
+            (BinaryOperator::Subtract, true) => "subAssign",
+            (BinaryOperator::Multiply, true) => "mulAssign",
+            (BinaryOperator::Divide, true) => "divAssign",
+            (BinaryOperator::Remainder, true) => "remAssign",
+            (BinaryOperator::BitAnd, true) => "bitAndAssign",
+            (BinaryOperator::BitOr, true) => "bitOrAssign",
+            (BinaryOperator::BitXor, true) => "bitXorAssign",
+            (BinaryOperator::ShiftLeft, true) => "shlAssign",
+            (BinaryOperator::ShiftRight, true) => "shrAssign",
+            _ => return None,
+        })
+    }
 }
 
 /// Walks the syntax tree. Each `visit_*` method defaults to the matching

@@ -236,6 +236,9 @@ impl<'a> FnLowerer<'_, 'a> {
                 }
                 _ => self.scalar_cmp(a, b.clone(), result, loc),
             },
+            ("rotateLeft" | "rotateRight", [n], Some(kind)) => {
+                self.rotate(kind, a, n.clone(), name == "rotateLeft", loc)
+            }
             ("wrappingNeg", [], Some(kind)) => self.temp(
                 ty,
                 Rvalue::Binary(BinOp::Sub, Operand::Const(Constant::Int(0, kind)), a),
