@@ -1106,6 +1106,16 @@ impl<'a> Interpreter<'a> {
                     }
                 }
                 let method = self.method(&ty, name)?;
+                // The impl the checker picked, where several give `name`
+                // (01 §05.04.04 "Choosing the impl").
+                let wanted = self
+                    .checked
+                    .analysis
+                    .types
+                    .method_calls
+                    .get(&self.key(callee.id))
+                    .map(|call| call.trait_arguments.clone());
+                let method = self.pick_overload(method, &ty, base, name, wanted.as_deref());
                 let arguments = self.arguments(Vec::new(), first, arguments)?;
                 // A collection operation runs here; a partial application
                 // calls the prelude body, which comes back here.
@@ -2010,6 +2020,8 @@ impl<'a> Interpreter<'a> {
                 let value = peek(&place)?;
                 match followed(&value) {
                     Some(target) => Ok(Some(target)),
+                    // A scalar given where a view is read is read as it is.
+                    None if is_scalar(&value) => Ok(Some(place)),
                     None => fault(format!("dereference of `{value}`")),
                 }
             }
@@ -2314,6 +2326,14 @@ impl<'a> Interpreter<'a> {
                 });
             }
             let method = self.method(&ty, name)?;
+            let wanted = self
+                .checked
+                .analysis
+                .types
+                .method_calls
+                .get(&self.key(expression.id))
+                .map(|call| call.trait_arguments.clone());
+            let method = self.pick_overload(method, &ty, value, name, wanted.as_deref());
             let checked =
                 crate::project::index_check(&ty.name, name) != crate::project::IndexCheck::None;
             if checked && crate::typecheck::is_prelude_type(&ty, &ty.name) {
@@ -2666,6 +2686,7 @@ impl<'a> Interpreter<'a> {
                         self.frame().temporaries.push(slot(shared));
                         self.read(&place, key, Take::Value)
                     }
+                    scalar if is_scalar(&scalar) => Ok(scalar),
                     other => fault(format!("dereference of `{other}`")),
                 }
             }
@@ -3414,4 +3435,13 @@ fn bit_operation(operator: BinaryOperator) -> Option<crate::integer::Bits> {
         BinaryOperator::ShiftRight => Bits::ShiftRight,
         _ => return None,
     })
+}
+
+/// A number, `bool`, `char` or `str`: a function that reads one through a
+/// view is called with the value as it is (03 §09.01 "Methods as values").
+fn is_scalar(value: &Value<'_>) -> bool {
+    matches!(
+        value,
+        Value::Bool(_) | Value::Int(..) | Value::Float(..) | Value::Char(_) | Value::Str(_)
+    )
 }

@@ -1801,6 +1801,26 @@ impl<'a> TypeChecker<'a> {
         (!unsized_target).then_some(*target)
     }
 
+    /// `name` of the `dyn Trait` a `Box<dyn Trait>` holds, when the box
+    /// itself has no method `name` (01 §05.04.05).
+    fn boxed_dynamic_method(
+        &mut self,
+        resolved: &Type,
+        name: &str,
+    ) -> Option<super::bounds::Candidate> {
+        let Type::Named(key, arguments) = resolved else {
+            return None;
+        };
+        if read_through(key).is_none() || self.has_method(key, name) {
+            return None;
+        }
+        let inner = unwrap_reference_type(self.resolve_type(arguments.first()?));
+        if !matches!(inner, Type::DynamicTrait { .. }) {
+            return None;
+        }
+        self.dynamic_trait_method(&inner, name)
+    }
+
     /// The type of the callee `value.name` of a method call: `Ok` to go
     /// on checking the call, `Err` with the call's type when the callee's
     /// check settled the whole call (an overloaded call, an error).
@@ -1899,8 +1919,11 @@ impl<'a> TypeChecker<'a> {
                         ))
                     }
                 }
-            } else if let Some(candidate) = self.dynamic_trait_method(&resolved, name) {
-                // Through a `dyn Trait`.
+            } else if let Some(candidate) = self
+                .dynamic_trait_method(&resolved, name)
+                .or_else(|| self.boxed_dynamic_method(&resolved, name))
+            {
+                // Through a `dyn Trait`, or the one a `Box` holds (01 §05.04.05).
                 self.record_bound_receiver(module_index, callee, candidate.receiver);
                 self.record_method_call(module_index, callee, &candidate);
                 candidate.ty

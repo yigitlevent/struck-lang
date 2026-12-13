@@ -585,8 +585,12 @@ pub struct ExternFunction {
     pub result: TypeExpression,
     /// Override for the C symbol name, from `@link_name("...")`.
     pub link_name: Option<String>,
+    /// The `@link_name` attribute's span.
+    pub link_name_span: Option<Span>,
     /// `@effects(...)`; without one, the item has every effect.
     pub effects: Option<Effects>,
+    /// From `import` or `export` on: a diagnostic about the item starts
+    /// after its attributes (06 §15.14).
     pub span: Span,
 }
 
@@ -598,6 +602,10 @@ pub struct ExternData {
     pub ty: TypeExpression,
     /// Override for the C symbol name, from `@link_name("...")`.
     pub link_name: Option<String>,
+    /// The `@link_name` attribute's span.
+    pub link_name_span: Option<Span>,
+    /// From `import` or `export` on: a diagnostic about the item starts
+    /// after its attributes (06 §15.14).
     pub span: Span,
 }
 

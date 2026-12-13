@@ -9,7 +9,7 @@
 use super::cfg::{BlockId, BodyId, Graph, LoanId, Op};
 use super::indexes::{Comparison, DisjointnessFact, IndexProver, Proof};
 use super::*;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// The dataflow state at one program point.
 #[derive(Clone, Default, PartialEq)]
@@ -193,6 +193,9 @@ pub(crate) struct Analyzer<'c, 'a> {
     pub(crate) local_drops: Vec<LocalDrop>,
     /// Loans whose reference has a last use, which ends them there.
     last_used: BTreeSet<LoanId>,
+    /// Each local and loan that already gave an O0004: a later use of the
+    /// same local against the same loan is the same conflict.
+    conflicted: BTreeMap<(NodeKey, LoanId), SourceRange>,
     /// `end_borrow` facts at the end of a scope, for loans held by a
     /// reference: kept only for a loan with no last use.
     scope_ends: Vec<(LoanId, SafetyFact)>,
@@ -256,6 +259,7 @@ impl<'c, 'a> Analyzer<'c, 'a> {
             dropped: Vec::new(),
             local_drops: Vec::new(),
             last_used: BTreeSet::new(),
+            conflicted: BTreeMap::new(),
             scope_ends: Vec::new(),
         }
     }
@@ -797,14 +801,31 @@ impl<'c, 'a> Analyzer<'c, 'a> {
             })
             .map(|(loan, _)| *loan)
             .collect();
-        let conflict = blocking
+        let conflicting = blocking
             .into_iter()
-            .find(|loan| !self.index_disjoint(*loan, range, through, point))
-            .map(|loan| &graph.loans[loan]);
+            .find(|loan| !self.index_disjoint(*loan, range, through, point));
+        let conflict = conflicting.map(|loan| &graph.loans[loan]);
         if !point.report || (conflict.is_some() && refused_through) {
             return conflict.is_some();
         }
         let operation = reported_as.operation();
+        if let Some(id) = conflicting {
+            // Nested ranges are one use, which `push_conflict` keeps at the
+            // outer range.
+            let nests = |a: &SourceRange, b: &SourceRange| {
+                a.path == b.path
+                    && ((a.start_byte <= b.start_byte && b.end_byte <= a.end_byte)
+                        || (b.start_byte <= a.start_byte && a.end_byte <= b.end_byte))
+            };
+            match self.conflicted.get(&(place.declaration, id)) {
+                Some(first) if !nests(first, range) => return true,
+                Some(_) => {}
+                None => {
+                    self.conflicted
+                        .insert((place.declaration, id), range.clone());
+                }
+            }
+        }
         if let Some(loan) = conflict {
             let diagnostic = borrow_diagnostic(
                 "O0004",
@@ -1017,6 +1038,15 @@ impl<'c, 'a> Analyzer<'c, 'a> {
                     None,
                     vec![moved_at.clone()],
                 ));
+                // A use that already gave O0001 is one conflict, reported
+                // once (02 §06.01.03 rule 9).
+                let used = self
+                    .diagnostics
+                    .iter()
+                    .any(|seen| seen.code == "O0001" && seen.primary == data.range);
+                if used {
+                    return;
+                }
                 self.diagnostics.push(borrow_diagnostic(
                     "O0004",
                     "cannot borrow a moved value",

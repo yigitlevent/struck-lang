@@ -35,12 +35,10 @@ let best(entries: Slice<Entry>): i32 {
 }
 
 // Changes the list and takes the entry.
-@effects(alloc)
 let record(mut entries: Vec<Entry>, move entry: Entry) {
   Vec.push(mut entries, move entry);
 }
 
-@effects(alloc, io)
 let main() {
   let mut entries: Vec<Entry> = Vec.new();
   let ada = Entry { name: String.from("Ada"); score: 12 };
@@ -56,7 +54,7 @@ It prints `best score: 31`. Three things to notice:
 
 1. **The call shows what happens to each argument.** `record(mut entries, move ada)` changes `entries` and takes `ada`. `best(entries)` has no mark, so it only reads.
 2. **Types and code live in separate files.** The first block is `types/main.srd`, and the second is `src/main.sr`.
-3. **`@effects` states what a function may do.** `record` allocates, and `main` also prints.
+3. **The compiler infers effects.** `record` allocates, and `main` also prints; neither says so, and SAI reports it.
 
 ## Why the compiler answers questions
 
@@ -164,7 +162,7 @@ Each chapter is one file in this folder, named as shown.
    - Reading and writing a column
    - Rows: `Row<T>` and `RowMut<T>`
    - When a record in a list is the better choice
-   - Ask the compiler: `struck inspect layout`
+   - Ask the compiler: SAI `layout.inspect`
 
 ### Part III — Abstraction
 

@@ -98,6 +98,11 @@ impl Broken {
             let path = diagnostic.primary.path.as_str();
             if diagnostic.code.starts_with('L') || diagnostic.code.starts_with('P') {
                 broken.files.insert(path.to_owned());
+            } else if diagnostic.code.starts_with('O') {
+                // An ownership rule the types decide (O0010 out of a view)
+                // leaves the rest of the function to the ownership pass,
+                // so its other errors show too (04 §11.01 "What an error
+                // switches off").
             } else {
                 mark(&mut broken, path, diagnostic.primary.start_byte, true);
             }

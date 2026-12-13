@@ -159,15 +159,15 @@ fn accepts_check_in_the_working_directory() {
 #[test]
 fn rejects_a_borrow_conflict_with_exit_1_and_its_location() {
     let output = struck(&["check", "--root", &fixture_root(CONFLICT)]);
-    assert_eq!(output.status.code(), Some(1), "an O0004 project {output:?}");
+    assert_eq!(output.status.code(), Some(1), "an O0001 project {output:?}");
     let shown = text(&output.stdout);
     assert!(
-        shown.contains("src/main.sr:9:12: error[O0004]: cannot borrow a moved value"),
+        shown.contains("src/main.sr:9:12: error[O0001]: use of moved value `owned`"),
         "the code, file, line and column {shown}"
     );
     assert!(
-        shown.contains("2 errors"),
-        "the summary counts them (an O0001 follows) {shown}"
+        shown.contains("1 error"),
+        "one use of a moved value is one error (02 §06.01.03 rule 9) {shown}"
     );
 }
 

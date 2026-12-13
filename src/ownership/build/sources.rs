@@ -539,20 +539,12 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
         }
         let (receiver, mode, sources) = self.call_sources(callee);
         let Some(sources) = sources else {
-            // An unknown callee (a function value): its single borrowed
-            // argument, as before `from` clauses.
-            let borrowed: Vec<&Expression> = arguments
-                .iter()
-                .copied()
-                .filter(|argument| self.is_reference(argument))
-                .collect();
-            match borrowed[..] {
-                [argument] => self.borrow_from_argument(owner, argument),
-                _ => self.report(
-                    "O0004",
-                    "a reference returned from a call must borrow from exactly one borrowed argument",
-                    self.range(call),
-                ),
+            // A callee with no body to read (a function value) views every
+            // argument that can be viewed (02 §06.01.01 rule 2).
+            for argument in arguments.iter().copied() {
+                if self.is_reference(argument) {
+                    self.borrow_from_argument(owner, argument);
+                }
             }
             return;
         };

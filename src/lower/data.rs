@@ -1409,26 +1409,7 @@ impl<'a> FnLowerer<'_, 'a> {
             .or_else(|| body.declared_receiver())
             .unwrap_or(ReceiverMode::Shared);
         // The impl the checker picked, where the type has several.
-        let wanted: Option<Vec<Type>> = self
-            .cx
-            .checked
-            .analysis
-            .types
-            .method_calls
-            .get(&self.key(callee.id))
-            .filter(|call| !call.trait_arguments.is_empty())
-            .map(|call| {
-                call.trait_arguments
-                    .iter()
-                    .map(|argument| {
-                        self.cx
-                            .checked
-                            .analysis
-                            .types
-                            .instantiate(argument, &self.subst)
-                    })
-                    .collect()
-            });
+        let wanted = self.picked_trait_arguments(callee);
         let symbol = self
             .cx
             .impl_method_symbol(&ty, name, &type_arguments, wanted.as_deref())

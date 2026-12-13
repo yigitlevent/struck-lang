@@ -1694,11 +1694,29 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
                 ),
             ));
         }
+        let wanted = self.picked_trait_arguments(expression);
         let symbol = self
             .cx
-            .method_symbol(&ty, name, &type_arguments)
+            .impl_method_symbol(&ty, name, &type_arguments, wanted.as_deref())
             .map_err(|error| self.at(expression.span, error))?;
         Ok(Some(Operand::Const(Constant::Function(symbol))))
+    }
+
+    /// The trait arguments of the impl the checker picked for `callee`,
+    /// where the type has several impls of one generic trait with the
+    /// method (01 §05.04.04 "Choosing the impl").
+    pub(super) fn picked_trait_arguments(&self, callee: &Expression) -> Option<Vec<Type>> {
+        let types = &self.cx.checked.analysis.types;
+        types
+            .method_calls
+            .get(&self.key(callee.id))
+            .filter(|call| !call.trait_arguments.is_empty())
+            .map(|call| {
+                call.trait_arguments
+                    .iter()
+                    .map(|argument| types.instantiate(argument, &self.subst))
+                    .collect()
+            })
     }
 
     /// The type a type parameter's name stands for (`M` in `M.unit()`), in
@@ -2912,9 +2930,10 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
                     return Ok(value);
                 }
                 let type_arguments = self.type_arguments(self.key(callee.id));
+                let wanted = self.picked_trait_arguments(callee);
                 let symbol = self
                     .cx
-                    .method_symbol(&ty, name, &type_arguments)
+                    .impl_method_symbol(&ty, name, &type_arguments, wanted.as_deref())
                     .map_err(|error| self.at(call.span, error))?;
                 if let Some(value) =
                     self.checked_vector_call(call, &ty, name, &symbol, arguments)?
@@ -3228,6 +3247,16 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
         let mut lent = Vec::new();
         let mut loaded = Vec::with_capacity(args.len());
         for (index, arg) in args.into_iter().enumerate() {
+            // A scalar constant where a parameter views one is lent from a
+            // temporary.
+            let arg = match (&arg, signature.params.get(index)) {
+                (Operand::Const(constant), Some(IrType::Ptr { target, .. }))
+                    if constant_scalar_type(constant).as_ref() == Some(&**target) =>
+                {
+                    self.temp((**target).clone(), Rvalue::Use(arg), loc)
+                }
+                _ => arg,
+            };
             let (Operand::Copy(place) | Operand::Move(place)) = &arg else {
                 loaded.push(arg);
                 continue;
@@ -3428,4 +3457,15 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
 enum Arm<'a> {
     Expression(&'a Expression),
     Block(&'a Block),
+}
+
+/// The type of a scalar constant: a number, a `bool` or a `char`.
+fn constant_scalar_type(constant: &Constant) -> Option<IrType> {
+    match constant {
+        Constant::Bool(_) => Some(IrType::Bool),
+        Constant::Char(_) => Some(IrType::Char),
+        Constant::Int(_, kind) => Some(IrType::Int(*kind)),
+        Constant::Float(_, kind) => Some(IrType::Float(*kind)),
+        _ => None,
+    }
 }

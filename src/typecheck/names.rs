@@ -851,6 +851,27 @@ pub(crate) fn unsized_name(ty: &Type) -> Option<String> {
     }
 }
 
+/// `ty` with each read parameter's view taken off: a method that reads an
+/// `f32` fits where an `Fn(f32)` is wanted (03 §09.01).
+fn read_parameters_by_value(ty: Type) -> Type {
+    match ty {
+        Type::Function(parameters, result) => Type::Function(
+            parameters
+                .into_iter()
+                .map(|parameter| match parameter {
+                    Type::Reference {
+                        mutable: false,
+                        target,
+                    } => *target,
+                    other => other,
+                })
+                .collect(),
+            result,
+        ),
+        other => other,
+    }
+}
+
 impl TypeChecker<'_> {
     /// The type of `Type.method` named as a value (03 §09.01): the method's
     /// function type, its receiver first in the mode the method declares.
@@ -964,7 +985,9 @@ impl TypeChecker<'_> {
             .enumerate()
             .filter(|(_, candidate)| {
                 expected.as_ref().is_none_or(|expected| {
-                    super::traits::compatible(expected, &self.resolve_type(&candidate.ty))
+                    let ty = self.resolve_type(&candidate.ty);
+                    super::traits::compatible(expected, &ty)
+                        || super::traits::compatible(expected, &read_parameters_by_value(ty))
                 })
             })
             .map(|(index, _)| index)

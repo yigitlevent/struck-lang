@@ -40,14 +40,19 @@ pub(super) fn check_extern_declaration(
             ExternItem::Function(function) => {
                 check_link_name(
                     module,
-                    function.span,
+                    function.link_name_span.unwrap_or(function.span),
                     function.link_name.as_deref(),
                     diagnostics,
                 );
                 check_function_item(module, function, references, layout, checked, diagnostics);
             }
             ExternItem::Data(data) => {
-                check_link_name(module, data.span, data.link_name.as_deref(), diagnostics);
+                check_link_name(
+                    module,
+                    data.link_name_span.unwrap_or(data.span),
+                    data.link_name.as_deref(),
+                    diagnostics,
+                );
                 check_data_item(module, data, references, records, checked, diagnostics);
             }
         }
@@ -234,6 +239,15 @@ pub(super) fn check_data_item(
 /// `result`, and `subject` names it as the program writes it
 /// (`parameter `mut v: Vec2``), never with the `&` of its mode
 /// (02 §06.01.06).
+/// `str`, or a view of one.
+fn is_text(ty: &Type) -> bool {
+    match ty {
+        Type::Str => true,
+        Type::Reference { target, .. } => **target == Type::Str,
+        _ => false,
+    }
+}
+
 pub(super) fn check_crossing_type(
     module: &ResolvedModule,
     span: Span,
@@ -287,9 +301,11 @@ pub(super) fn check_crossing_type(
         | Type::Isize
         | Type::Usize
         | Type::Float { .. } => {}
-        Type::Str => {} // typecheck reported a `str` by value (T0061)
-        // `&str` crosses as a pointer plus a `usize` byte length.
-        Type::Reference { target, .. } if **target == Type::Str && as_result => {
+        // `&str` crosses as a pointer plus a `usize` byte length, and no
+        // foreign function returns either (04 §12.05).
+        Type::Str | Type::Reference { .. }
+            if as_result && is_text(ty) =>
+        {
             push_abi(
                 module,
                 span,
@@ -297,6 +313,8 @@ pub(super) fn check_crossing_type(
                 diagnostics,
             );
         }
+        // A `str` parameter is typecheck's when bare (T0061).
+        Type::Str => {}
         Type::Reference { target, .. } if **target == Type::Str => {}
         Type::Reference { target, .. } => match target.as_ref() {
             Type::Bool

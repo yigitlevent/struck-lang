@@ -49,6 +49,7 @@
   - Names: a section is `NN.MM`, both parts two digits, in the file name and the title (`06.03-allocation.md`, `# §06.03 Allocation`); the file name is the title in lower case with hyphens. A page of a section folder adds a third number.
   - Form: one sentence that says what the page is about, an example, the rules as a list or table, the diagnostics the rules give, then "See also". About 1,200 words at most; a longer section becomes a folder.
   - A rule about code is shown by an example that `struck check` accepts, or rejects with the stated code.
+  - An illustration no check can run (a prelude declaration, an IR excerpt, a `…` placeholder) is a `struck-sketch` block: highlighted as Struck, never checked.
   - One home per concept: explain it on one page and link to that page from the others.
   - No word about time (`today`, `yet`, `planned`, `already`): a page states the design, and what isn't built is a roadmap row. Only the SAI changelog says when.
   - No link to a plan or to a page of `docs/roadmap/`.

@@ -1,5 +1,6 @@
-// Struck highlighting for the docs site: registers `struck` and
-// `struck-types` with mdBook's highlight.js, then highlights those blocks,
+// Struck highlighting for the docs site: registers `struck`, `struck-types`
+// and `struck-sketch` (an illustration no check runs) with mdBook's
+// highlight.js, then highlights those blocks,
 // which mdBook left plain because it ran before this file loaded.
 // The groups follow the VS Code grammar
 // (editors/vscode/syntaxes/struck.tmLanguage.json) so that struck.css can
@@ -32,7 +33,7 @@
   function struck(hljs) {
     return {
       name: "Struck",
-      aliases: ["struck-types"],
+      aliases: ["struck-types", "struck-sketch"],
       keywords: {
         keyword: KEYWORDS.keyword,
         storage: KEYWORDS.storage,
@@ -65,7 +66,9 @@
 
   var highlight = hljs.highlightElement || hljs.highlightBlock;
   document
-    .querySelectorAll("code.language-struck, code.language-struck-types")
+    .querySelectorAll(
+      "code.language-struck, code.language-struck-types, code.language-struck-sketch"
+    )
     .forEach(function (block) {
       delete block.dataset.highlighted;
       block.textContent = block.textContent;

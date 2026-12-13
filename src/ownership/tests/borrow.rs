@@ -117,7 +117,7 @@ fn rejects_borrowing_a_moved_value_and_allows_borrow_after_reinitialization() {
     assert!(
         diagnostics
             .iter()
-            .any(|diagnostic| diagnostic.code == "O0004"),
+            .any(|diagnostic| diagnostic.code == "O0001"),
         "{diagnostics:?}"
     );
 
@@ -155,7 +155,7 @@ fn rejects_merging_moves_across_branches_before_allowing_borrows() {
     assert!(
         diagnostics
             .iter()
-            .any(|diagnostic| diagnostic.code == "O0004"),
+            .any(|diagnostic| diagnostic.code == "O0001"),
         "{diagnostics:?}"
     );
 }

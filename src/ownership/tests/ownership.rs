@@ -95,7 +95,7 @@ fn rejects_record_construction_consumes_field_values() {
     assert!(
         diagnostics
             .iter()
-            .any(|diagnostic| diagnostic.code == "O0004"),
+            .any(|diagnostic| diagnostic.code == "O0001"),
         "{diagnostics:?}"
     );
 }

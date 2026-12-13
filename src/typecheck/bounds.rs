@@ -577,7 +577,9 @@ impl<'a> TypeChecker<'a> {
         for ((argument, shape), parameter) in arguments.iter().zip(shapes).zip(parameters) {
             match shape {
                 ArgumentShape::Integer | ArgumentShape::Float => {
-                    self.infer_expression(module_index, argument, Some(parameter));
+                    let target = unwrap_reference_type(parameter.clone());
+                    self.infer_expression(module_index, argument, Some(target));
+                    self.lend_to_read(module_index, argument, &parameter);
                 }
                 ArgumentShape::Placeholder => {
                     placeholders.push(self.infer_expression(
@@ -590,7 +592,15 @@ impl<'a> TypeChecker<'a> {
                     let range = self.project.modules[module_index]
                         .source
                         .range(argument.span);
-                    self.unify(parameter, ty, range, "argument");
+                    // A value is read through a read parameter's view.
+                    let target = match self.resolve_type(&ty) {
+                        Type::Reference { .. } => parameter.clone(),
+                        _ => {
+                            self.lend_to_read(module_index, argument, &parameter);
+                            unwrap_reference_type(parameter.clone())
+                        }
+                    };
+                    self.unify(target, ty, range, "argument");
                 }
             }
         }
@@ -604,6 +614,21 @@ impl<'a> TypeChecker<'a> {
             parameters: placeholders,
             result: Box::new(result),
             generics: self.enclosing_generic_arguments(),
+        }
+    }
+
+    /// An unmarked value given to a read parameter is lent for the call
+    /// (02 §06.01.06 "Modes").
+    fn lend_to_read(&mut self, module_index: usize, argument: &Expression, parameter: &Type) {
+        let read = matches!(
+            self.resolve_type(parameter),
+            Type::Reference { mutable: false, .. }
+        );
+        if read && !matches!(argument.kind, ExpressionKind::Unary { .. }) {
+            let key = self.project.modules[module_index].key(argument.id);
+            self.output
+                .elaborations
+                .insert(key, Elaboration::Borrow { mutable: false });
         }
     }
 
@@ -624,6 +649,14 @@ impl<'a> TypeChecker<'a> {
                 parameters.len() == shapes.len()
                     && parameters.iter().zip(shapes).all(|(parameter, shape)| {
                         let parameter = self.resolve_type(parameter);
+                        // A read parameter is a view; a literal is read
+                        // through it (02 §06.01.07).
+                        let parameter = match shape {
+                            ArgumentShape::Integer | ArgumentShape::Float => {
+                                unwrap_reference_type(parameter)
+                            }
+                            _ => parameter,
+                        };
                         match shape {
                             ArgumentShape::Integer => matches!(
                                 parameter,

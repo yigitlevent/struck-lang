@@ -103,8 +103,10 @@ fn rejects_a_ref_binding_of_a_field_an_earlier_arm_moved() {
         "match (h) { Full { bin, n: _ } => { take(move bin); } Empty => {} };\
          let v: View<Holder> = h; match (v) { Full { bin: b, n: _ } => { read(b); } Empty => {} };",
     );
-    // As a view of `h.bin` after the move would be.
-    assert_eq!(count_code(&diagnostics, "O0004"), 1, "{diagnostics:?}");
+    // As a view of `h.bin` after the move would be: one use of a moved
+    // value, reported once (02 §06.01.03 rule 9).
+    assert_eq!(count_code(&diagnostics, "O0001"), 1, "{diagnostics:?}");
+    assert_eq!(count_code(&diagnostics, "O0004"), 0, "{diagnostics:?}");
 }
 
 #[test]

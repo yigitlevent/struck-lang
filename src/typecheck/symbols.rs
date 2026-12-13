@@ -104,7 +104,11 @@ impl<'a> TypeChecker<'a> {
                         }
                     }
                     // `drop` has its own form, reported as O0009.
-                    if method.result.is_none() && method.name != "drop" {
+                    // A method with no signature at all is R0014 alone.
+                    let unsigned = self.project.diagnostics.iter().any(|seen| {
+                        seen.code == "R0014" && seen.primary == module.source.range(method.span)
+                    });
+                    if method.result.is_none() && method.name != "drop" && !unsigned {
                         self.error(
                             "T0001",
                             format!(
@@ -697,7 +701,11 @@ impl<'a> TypeChecker<'a> {
                 None => Type::Error,
             })
             .collect::<Vec<_>>();
+        // A foreign `str` result is the ABI's to refuse (A0001, 04 §12.05),
+        // not T0061.
+        let outer = std::mem::replace(&mut self.state.names_unsized, true);
         let result = self.result_type_from_expression(module, &result);
+        self.state.names_unsized = outer;
         Some(Type::Function(parameters, Box::new(result)))
     }
 
