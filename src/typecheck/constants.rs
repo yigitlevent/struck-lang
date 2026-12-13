@@ -2,6 +2,7 @@ use crate::resolver::{ResolvedModule, SymbolKey, SymbolKind};
 
 use super::threads::callable_parameters;
 use super::*;
+use crate::diagnostic::{Repair, RepairCertainty, TextEdit};
 use crate::source::{SourceRange, Span};
 
 impl<'a> TypeChecker<'a> {
@@ -556,14 +557,56 @@ impl<'a> TypeChecker<'a> {
             (left, right) => {
                 let (expected, found) = self.mismatch_texts(&left, &right);
                 let hint = self.interpolated_hint(&left, &right, &range);
-                self.error(
+                let mut diagnostic = Diagnostic::error(
                     "T0002",
                     format!("{context} expected `{expected}`, found `{found}`{hint}"),
-                    range,
+                    range.clone(),
                 );
+                if let Some(repair) = self.float_conversion_repair(&left, &right, &range) {
+                    diagnostic.repairs.push(repair);
+                }
+                self.output.diagnostics.push(diagnostic);
                 Type::Error
             }
         }
+    }
+
+    /// For an integer where a float is expected: the repair that converts
+    /// it, `f64.from(n)`, or `f64.fromLossy(n)` when some integer of its
+    /// type is no float of that width (06 §15.09, 02 §07.06.11).
+    fn float_conversion_repair(
+        &self,
+        expected: &Type,
+        found: &Type,
+        range: &SourceRange,
+    ) -> Option<Repair> {
+        if !matches!(expected, Type::Float { bits: 32 | 64 })
+            || !matches!(found, Type::Integer { .. } | Type::Isize | Type::Usize)
+        {
+            return None;
+        }
+        let text = self
+            .project
+            .modules
+            .iter()
+            .find(|module| module.source.path() == range.path)?
+            .source
+            .slice(Span::new(range.start_byte, range.end_byte)?)?;
+        let target = display_type(expected);
+        let name = if super::conversions::widens(found, expected) {
+            "from"
+        } else {
+            "fromLossy"
+        };
+        let written = format!("{target}.{name}({text})");
+        Some(Repair {
+            label: format!("write `{written}`"),
+            certainty: RepairCertainty::Proven,
+            edits: vec![TextEdit {
+                range: range.clone(),
+                replacement: written,
+            }],
+        })
     }
 
     /// For a literal with parts where a `str` is expected: it is a

@@ -33,6 +33,7 @@ mod foreign_nominals;
 mod foreign_tables;
 mod memory;
 pub use memory::PANIC_VALUE;
+mod math;
 mod numbers;
 mod operation_values;
 mod parallel;
@@ -947,7 +948,8 @@ fn is_prelude(key: &SymbolKey) -> bool {
 /// or call methods of numbers.
 /// Their bodies are lowered, except the ones that only call themselves:
 /// those operations are compiler-known and wait for a later slice.
-const LOWERED_PRELUDE_TYPES: [&str; 47] = [
+const LOWERED_PRELUDE_TYPES: [&str; 48] = [
+    "Math",
     "Process",
     "Env",
     "RawProcess",
@@ -2864,6 +2866,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
                         Primitive::Thread(op) => self.raw_thread(call, op, arguments, loc),
                         Primitive::Pointer(op) => self.raw_pointer(call, op, arguments, loc),
                         Primitive::Process(op) => self.raw_process(op, arguments, loc),
+                        Primitive::Math(op) => self.math(call, op, arguments, loc),
                     };
                 }
                 if crate::typecheck::is_prelude_type(&ty, "Table")

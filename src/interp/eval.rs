@@ -15,6 +15,7 @@ pub(super) mod collections;
 mod convert;
 mod derived;
 mod fused;
+mod math;
 mod pointer;
 mod process;
 pub(super) mod sequence;

@@ -81,6 +81,7 @@ pub const PRELUDE_NAMES: &[&str] = &[
     "BufferedWriter",
     "Process",
     "Env",
+    "Math",
     "RawProcess",
     "RawBuffer",
     "RawShared",

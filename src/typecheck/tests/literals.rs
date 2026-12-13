@@ -742,3 +742,58 @@ let main(): i64 {
     );
     assert!(codes.is_empty(), "{codes:?}");
 }
+
+#[test]
+fn accepts_a_literal_expression_lent_to_a_read_of_a_number() {
+    // A parameter of an open `T` reads its argument, so it wants `&T`:
+    // `-1.0` and `1 + 1` take the number's type, as a bare `1.0` does.
+    let codes = check_codes(
+        "",
+        "let id<T>(x: T): unit { }
+let main(): i32 {
+  id::<f64>(-1.0);
+  id::<f64>(1.0 + 1.0);
+  id::<i64>(-1);
+  id::<i64>(1 + 1);
+  return 0;
+}",
+    );
+    assert!(codes.is_empty(), "{codes:?}");
+}
+
+#[test]
+fn rejects_an_integer_where_a_float_is_expected_with_the_conversion() {
+    // 02 §07.06.11: the repair writes `from`, or `fromLossy` when some
+    // integer of the type is no float of that width.
+    let diagnostics = check_source(
+        "",
+        "let side(area: i32, big: i64): unit { let a: f64 = Math.sqrt(area); let b: f64 = Math.sqrt(big); }",
+    );
+    let repairs: Vec<&str> = diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == "T0002")
+        .flat_map(|diagnostic| &diagnostic.repairs)
+        .flat_map(|repair| &repair.edits)
+        .map(|edit| edit.replacement.as_str())
+        .collect();
+    assert_eq!(
+        repairs,
+        ["f64.from(area)", "f64.fromLossy(big)"],
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn rejects_an_integer_for_a_float_bound_with_a_hint() {
+    let diagnostics = check_source(
+        "",
+        "let main(): i32 { let n: i32 = 4; let r = Math.sqrt(n); return 0; }",
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "T0037"
+                && diagnostic.message.contains("f64.from(n)")),
+        "{diagnostics:?}"
+    );
+}

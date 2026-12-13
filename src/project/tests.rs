@@ -333,7 +333,12 @@ fn accepts_every_known_operation_declared_in_the_prelude() {
 fn accepts_the_operations_of_the_raw_types_as_the_primitives() {
     let mut declared: Vec<(String, String)> = prelude_operations()
         .into_iter()
-        .filter(|(ty, _)| ty.starts_with("Raw") || ty.starts_with("Pointer"))
+        .filter(|(ty, name)| {
+            ty.starts_with("Raw")
+                || ty.starts_with("Pointer")
+                // `min`, `max` and `clamp` are Struck (02 §07.06.11).
+                || (ty == "Math" && !["min", "max", "clamp"].contains(&name.as_str()))
+        })
         .collect();
     declared.sort();
     let mut listed: Vec<(String, String)> = crate::project::PRIMITIVES

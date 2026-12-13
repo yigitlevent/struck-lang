@@ -38,6 +38,7 @@ let main(): i32 {
 8. [Bytes and encodings](./07.06.08-bytes-and-encodings.md): hex, Base64 and Base32, and integers read and written in a byte order.
 9. [Readers and writers](./07.06.09-readers-and-writers.md): the `Reader` and `Writer` traits, `ByteReader` and the buffered adapters.
 10. [Process and environment](./07.06.10-process-and-environment.md): the arguments, the environment variables and the exit code.
+11. [Math](./07.06.11-math.md): square roots, powers, logarithms, trigonometry, `abs`, `min`, `max` and `clamp`.
 
 ## See also
 

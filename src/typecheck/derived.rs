@@ -336,10 +336,20 @@ impl<'a> TypeChecker<'a> {
 
 impl<'a> TypeChecker<'a> {
     /// What a T0037 adds when the bound is a derived trait the type lacks:
-    /// ": its field `shape` (`Box<dyn Area>`) has none".
+    /// ": its field `shape` (`Box<dyn Area>`) has none"; or, for an integer
+    /// where `Float` is bound, the conversion to write.
     pub(crate) fn derived_bound_note(&self, ty: &Type, trait_key: &SymbolKey) -> String {
         if trait_key.module != [PRELUDE_MODULE] {
             return String::new();
+        }
+        // An integer converts to a float by name (06 §15.09).
+        if trait_key.name == "Float"
+            && matches!(
+                self.resolve_type(ty),
+                Type::Integer { .. } | Type::Isize | Type::Usize
+            )
+        {
+            return "; convert the integer first, as in `f64.from(n)`".to_owned();
         }
         self.derived_blocker(ty, &trait_key.name)
             .map(|blocker| format!(": {blocker}"))

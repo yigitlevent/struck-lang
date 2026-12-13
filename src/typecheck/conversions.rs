@@ -442,7 +442,7 @@ impl<'a> TypeChecker<'a> {
 
 /// Whether every value of the number type `source` is exactly a value of
 /// `target`. `isize` and `usize` are at least 16 bits and at most 64.
-fn widens(source: &Type, target: &Type) -> bool {
+pub(crate) fn widens(source: &Type, target: &Type) -> bool {
     if source == target {
         return true;
     }

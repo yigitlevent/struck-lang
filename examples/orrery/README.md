@@ -24,13 +24,12 @@ next to a broken one that shows the error path.
 ## Run it
 
 ```sh
-struck build --root examples/orrery --link c/host.c -l m
+struck build --root examples/orrery --link c/host.c
 examples/orrery/.out/x86_64-unknown-linux-gnu/debug/orrery
 ```
 
 Inside the project, `struck run start` does both. The build needs `clang`.
-`--link c/host.c` adds the C side of the FFI and `-l m` adds libm, for
-`sqrt`.
+`--link c/host.c` adds the C side of the FFI.
 
 ## Layout
 
@@ -74,7 +73,7 @@ examples/orrery/
 | `Journal` | A private field, `this: &mut Self` methods, a destructor that prints (`io`) |
 | `host.sr`, `Summary` | `extern "C"`, `@link_name`, a `@repr(C)` record passed by reference, a `Table<Body>` passed to C as a record of column pointers (the `name` column left out, with an A0003 note), `unsafe` blocks behind wrappers |
 | `BodyKind` | A union with numeric codes (`@repr(u8)`), used as a sort key |
-| Everywhere | Effects computed from each body: none on the kernels, `alloc` on the parser, `io` on reports, `unsafe` where `sqrt` is reached; `@effects` only on the `extern` items |
+| Everywhere | Effects computed from each body: none on the kernels, `alloc` on the parser, `io` on reports, `unsafe` where the digest is reached; `@effects` only on the `extern` items |
 
 ## Output
 
@@ -154,7 +153,6 @@ Each of these checks, or should; the list is what the example avoided.
 - **No `break`, `continue` or `else if`.** Blocks may nest at most 4
   levels (P0027), so the lexer reads one token per call (`lexAt`) and
   returns early, and `fly` hands a pilot's turn to `steerTowards`.
-- **No square root, no fixed decimals.** `sqrt` comes from libm. `Show`
-  for a float writes its shortest digits, so `format.sr` writes two
+- **No fixed decimals.** `Show` for a float writes its shortest digits, so `format.sr` writes two
   decimals by hand (`formatFixed`) and pads columns itself (roadmap row 94).
 - **No file input.** The scripts are built in `main.sr`.

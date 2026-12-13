@@ -27,6 +27,7 @@ mod generic;
 mod io;
 mod literals;
 mod loops;
+mod math;
 mod nominal;
 mod parallel;
 mod pattern;

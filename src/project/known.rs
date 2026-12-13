@@ -551,6 +551,74 @@ pub enum ProcessOp {
     End,
 }
 
+/// `Math`'s float functions and `abs` (02 §07.06.11). `Floor` to `Abs`
+/// give the same bits on every target; the others are the C library's.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MathOp {
+    Sqrt,
+    Floor,
+    Ceil,
+    Round,
+    Trunc,
+    Abs,
+    Pow,
+    Exp,
+    Log,
+    Log2,
+    Log10,
+    Sin,
+    Cos,
+    Tan,
+    Asin,
+    Acos,
+    Atan,
+    Atan2,
+    Hypot,
+    Pi,
+    E,
+    Tau,
+}
+
+impl MathOp {
+    /// The C library's function for a float of `bits` bits, for an
+    /// operation that calls one.
+    pub fn c_function(self, bits: u8) -> Option<&'static str> {
+        let (double, single) = match self {
+            MathOp::Sqrt => ("sqrt", "sqrtf"),
+            MathOp::Floor => ("floor", "floorf"),
+            MathOp::Ceil => ("ceil", "ceilf"),
+            MathOp::Round => ("round", "roundf"),
+            MathOp::Trunc => ("trunc", "truncf"),
+            MathOp::Abs => ("fabs", "fabsf"),
+            MathOp::Pow => ("pow", "powf"),
+            MathOp::Exp => ("exp", "expf"),
+            MathOp::Log => ("log", "logf"),
+            MathOp::Log2 => ("log2", "log2f"),
+            MathOp::Log10 => ("log10", "log10f"),
+            MathOp::Sin => ("sin", "sinf"),
+            MathOp::Cos => ("cos", "cosf"),
+            MathOp::Tan => ("tan", "tanf"),
+            MathOp::Asin => ("asin", "asinf"),
+            MathOp::Acos => ("acos", "acosf"),
+            MathOp::Atan => ("atan", "atanf"),
+            MathOp::Atan2 => ("atan2", "atan2f"),
+            MathOp::Hypot => ("hypot", "hypotf"),
+            MathOp::Pi | MathOp::E | MathOp::Tau => return None,
+        };
+        Some(if bits == 32 { single } else { double })
+    }
+
+    /// The operands it takes: two for `pow`, `atan2` and `hypot`, none for
+    /// a constant.
+    pub fn arity(self) -> usize {
+        match self {
+            MathOp::Pow | MathOp::Atan2 | MathOp::Hypot => 2,
+            MathOp::Pi | MathOp::E | MathOp::Tau => 0,
+            _ => 1,
+        }
+    }
+}
+
 /// The raw pointers' operations (02 §06.06), the same for `Pointer` and
 /// `PointerMut`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -575,6 +643,7 @@ pub enum Primitive {
     Thread(ThreadOp),
     Pointer(PointerOp),
     Process(ProcessOp),
+    Math(MathOp),
 }
 
 /// Every primitive, with the type and the name the prelude declares it by.
@@ -739,6 +808,28 @@ pub const PRIMITIVES: &[(&str, &str, Primitive)] = &[
         Primitive::Process(ProcessOp::VarByte),
     ),
     ("RawProcess", "end", Primitive::Process(ProcessOp::End)),
+    ("Math", "sqrt", Primitive::Math(MathOp::Sqrt)),
+    ("Math", "floor", Primitive::Math(MathOp::Floor)),
+    ("Math", "ceil", Primitive::Math(MathOp::Ceil)),
+    ("Math", "round", Primitive::Math(MathOp::Round)),
+    ("Math", "trunc", Primitive::Math(MathOp::Trunc)),
+    ("Math", "abs", Primitive::Math(MathOp::Abs)),
+    ("Math", "pow", Primitive::Math(MathOp::Pow)),
+    ("Math", "exp", Primitive::Math(MathOp::Exp)),
+    ("Math", "log", Primitive::Math(MathOp::Log)),
+    ("Math", "log2", Primitive::Math(MathOp::Log2)),
+    ("Math", "log10", Primitive::Math(MathOp::Log10)),
+    ("Math", "sin", Primitive::Math(MathOp::Sin)),
+    ("Math", "cos", Primitive::Math(MathOp::Cos)),
+    ("Math", "tan", Primitive::Math(MathOp::Tan)),
+    ("Math", "asin", Primitive::Math(MathOp::Asin)),
+    ("Math", "acos", Primitive::Math(MathOp::Acos)),
+    ("Math", "atan", Primitive::Math(MathOp::Atan)),
+    ("Math", "atan2", Primitive::Math(MathOp::Atan2)),
+    ("Math", "hypot", Primitive::Math(MathOp::Hypot)),
+    ("Math", "pi", Primitive::Math(MathOp::Pi)),
+    ("Math", "e", Primitive::Math(MathOp::E)),
+    ("Math", "tau", Primitive::Math(MathOp::Tau)),
     ("RawCell", "new", Primitive::Cell(CellOp::New)),
     ("RawCell", "get", Primitive::Cell(CellOp::Get)),
     ("RawCell", "getMut", Primitive::Cell(CellOp::GetMut)),

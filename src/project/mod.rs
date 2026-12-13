@@ -163,7 +163,8 @@ pub(crate) use known::prelude_methods;
 pub use known::{
     acts_on_whole_union_table, chain_role, index_check, is_placeholder_body, known,
     known_qualified, primitive, reads_asset, BufferOp, CellOp, Chain, HandlesOp, IndexCheck, Known,
-    PointerOp, Primitive, ProcessOp, SharedOp, TableOp, ThreadOp, ThreadSite, KNOWN, PRIMITIVES,
+    MathOp, PointerOp, Primitive, ProcessOp, SharedOp, TableOp, ThreadOp, ThreadSite, KNOWN,
+    PRIMITIVES,
 };
 pub use known::{layer_of, read_through, LAYERS, PRIVATE_TYPES, READ_THROUGH};
 pub use path::module_path_for_source;

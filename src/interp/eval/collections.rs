@@ -29,6 +29,7 @@ pub(super) fn is_collection(ty: &SymbolKey) -> bool {
         "RawCell",
         "RawThread",
         "RawProcess",
+        "Math",
         "Pointer",
         "PointerMut",
     ]
@@ -708,6 +709,7 @@ impl<'a> Interpreter<'a> {
                 Primitive::Thread(op) => self.raw_thread(op, values, range),
                 Primitive::Pointer(op) => self.raw_pointer(op, values),
                 Primitive::Process(op) => self.raw_process(op, values, range),
+                Primitive::Math(op) => self.math(call, op, values, range),
             };
         }
         if super::sequence::is_sequence_operation(ty, name) {
@@ -718,7 +720,7 @@ impl<'a> Interpreter<'a> {
                 return self.union_table(call, name, variants, values, range);
             }
         }
-        if matches!(ty, "Vec" | "String" | "Table" | "Slice") {
+        if matches!(ty, "Vec" | "String" | "Table" | "Slice" | "Math") {
             if let Some(method) = self.prelude_body(ty, name) {
                 return self.run_prelude_body((method.module, method.body), ty, values, range);
             }
