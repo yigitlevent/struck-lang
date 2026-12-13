@@ -14,7 +14,7 @@ examples/calculator/
 ├── .gitignore          ignores `.out/`, where `struck build` writes
 ├── types/              every type lives here (.srd)
 │   ├── token.srd       Token, TokenKind, Symbol
-│   ├── lexer.srd       Lexing, Pending: the lexer's fold state
+│   ├── lexer.srd       Pending: the token the lexer is reading
 │   ├── ast.srd         Expr, BinOp, Builtin, Statement
 │   ├── error.srd       CalcError
 │   ├── arith.srd       trait Arith; impl for i64        ↔ src/arith.sr
@@ -27,24 +27,24 @@ examples/calculator/
     ├── eval.sr         Statement → N, generic over `N: Arith + Ord + Copy`
     ├── arith.sr        checked i64 arithmetic
     ├── fraction.sr     exact rationals: operators, Ord (Eq derived)
-    ├── format.sr       errors and results → text
-    └── list.sr         `pushed`, a by-value Vec.push
+    └── format.sr       errors and results → text
+└── tests/
+    └── eval.tests.sr   integer and exact division, errors at their offset
 ```
 
 ## What it exercises
 
 | Part | Language feature |
 | --- | --- |
-| `Expr` with `Box<Expr>` children | Recursive unions, `Box`, `ref` patterns, `&**inner` |
+| `Expr` with `Box<Expr>` children | Recursive unions, `Box`, `move` parameters |
 | One tree, two number types | A user trait (`Arith`) with an `i64` impl, generic functions with bounds |
 | `Fraction` | Private fields, inherent `impl`, a derived `Eq`, a written `Ord`, operator traits with `Output = Option<Fraction>` |
-| Variables and `ans` | Generic records (`Session<N>`), closures in `Slice.find` and `Vec.retain` |
-| `max`, `min`, `abs` | `Ordering`, arity checks |
-| `Symbol` | A payload-free union compared through its numeric codes (`Symbol.toRepr`) |
-| Summary | A `table` with column slices (`Slice.sum(&history.value)`), `Sequence` pipelines, `Table.sortBy` |
-| Lexer | A `Vec.fold` over the line's enumerated bytes whose step pushes tokens: a step's function may allocate |
-| Parser | Recursion with the position passed by value, `try` through tuples |
-| Output lines | String literals with parts (`"{count} results, sum {total}, …"`), each part shown through the prelude's `Show` |
+| Variables and `ans` | Generic records (`Session<N>`), closures in `Slice.find` and `Vec.retain`, `mut` parameters |
+| `max`, `min`, `abs` | A union of string literals read with `Builtin.tryFromText`, `Math.max` and `Math.min` |
+| `Symbol` | A `@repr(u8)` union whose codes are byte literals, read with `Symbol.tryFromRepr` |
+| Lexer | A `for` loop over the line's enumerated bytes, `if … is` and `try` inside it |
+| Parser | Recursion with the position passed by value, let-else, `try` through tuples |
+| Summary | A `table` with column slices (`Slice.sum(history.value)`), `Sequence` pipelines, `Table.sortBy` |
 | Everywhere | `Result` errors with byte offsets; effects computed from each body, `@effects(alloc)` stated only on the `Arith` trait's `format` |
 
 ## Expected output
@@ -72,19 +72,5 @@ x =   =>  error: unexpected token at 4  |  exact: error: unexpected token at 4
 ```
 
 `main` returns the number of lines whose answers differed from the
-expected ones, so exit code 0 means every line passed. The output is
-worked out by hand: the program has been type-checked, never run.
-
-## What it is waiting on
-
-- **Package-wide types.** 06 §15.12 says every type in `types/` is
-  visible to every module, but the resolver only looks in the module's own
-  mirror (`types/lexer.srd` ↔ `src/lexer.sr`), its imports and the prelude.
-  So today `src/parser.sr` can't see `Token`. Merged into one
-  `types/main.srd` + `src/main.sr`, the code checks with no diagnostics.
-- **A `struck run` / `struck build` command.** The CLI only has `--stdio`
-  (SAI); the native backend is reachable from Rust tests only.
-- **stdin.** With input, `main` would become a read-eval-print loop.
-
-The friction met while writing it is collected in
-[Possible functional programming ideas](../../docs/roadmap/11-drafts.md#functional-programming).
+expected ones, so exit code 0 means every line passed. `struck run start`
+builds and runs it; `struck test` runs `tests/eval.tests.sr`.

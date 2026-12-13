@@ -76,6 +76,26 @@ fn accepts_or_patterns_guards_and_positional_payloads_in_arms() {
     );
 }
 
+// 06 §15.05 "Or-patterns": an arm may start with `|`.
+#[test]
+fn accepts_a_leading_bar_before_an_arm() {
+    let output =
+        parse_code("let value = match (s) { | .Circle | .Square => { 1 } | .Dot => { 0 } };");
+    assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    let arms = arms_of(&output);
+    assert!(arms.len() == 2, "two arms {arms:?}");
+    assert!(
+        matches!(&arms[0].pattern.kind, PatternKind::Or(alternatives) if alternatives.len() == 2),
+        "the first arm is one or-pattern {:?}",
+        arms[0].pattern.kind
+    );
+    assert!(
+        matches!(arms[1].pattern.kind, PatternKind::Variant { .. }),
+        "the second arm is one variant {:?}",
+        arms[1].pattern.kind
+    );
+}
+
 #[test]
 fn accepts_an_or_pattern_binding_one_node_in_each_pattern() {
     let output =

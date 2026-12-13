@@ -512,27 +512,31 @@ impl Builder<'_> {
             let mut built = Vec::new();
             for (arm, end) in arms.iter().zip(ends) {
                 let (lead, _) = builder.lead(builder.cursor);
+                // Every arm starts with `| ` (06 §15.15 "`match`").
+                if builder.is(builder.cursor, Symbol::Pipe) {
+                    builder.drop_token(builder.cursor);
+                }
                 builder.last = super::build::Last::Start;
-                let mut pattern = Vec::new();
+                let mut pattern = vec![Doc::Text("| ".to_owned())];
                 // A guard aligns with the patterns (06 §15.05 "Guards").
                 let pattern_end = match &arm.guard {
                     Some(guard) => builder.first(guard.span.end) + 1,
                     None => builder.range(arm.pattern.span).1,
                 };
-                // A long or-pattern breaks before each `|` (06 §15.15).
+                // An or-pattern starts a line before each `|` (06 §15.15
+                // "`match`").
                 if let PatternKind::Or(alternatives) = &arm.pattern.kind {
-                    let mut group = Vec::new();
                     for alternative in &alternatives[1..] {
                         let bar = builder.first(alternative.span.start) - 1;
-                        builder.to(bar, &mut group);
-                        builder.line(Doc::Line, &mut group);
+                        builder.to(bar, &mut pattern);
+                        builder.line(Doc::Hard, &mut pattern);
                     }
-                    builder.to(builder.range(arm.pattern.span).1, &mut group);
-                    pattern.push(Doc::group(group, Fit::Width));
                 }
                 builder.to(pattern_end, &mut pattern);
                 let rendered = render(&pattern, 0);
-                let width = (!rendered.contains('\n')).then(|| rendered.chars().count());
+                let mut lines = rendered.lines().map(|line| line.chars().count());
+                let widest_line = lines.clone().max().unwrap_or(0);
+                let last = lines.next_back().unwrap_or(0);
                 let mut body = Vec::new();
                 let (block_open, _) = builder.range(arm.block.span);
                 builder.to(block_open, &mut body);
@@ -544,25 +548,27 @@ impl Builder<'_> {
                 }
                 builder.to(end, &mut body);
                 let trail = builder.trail();
-                built.push((lead, pattern, width, body, trail));
+                built.push((lead, pattern, widest_line, last, body, trail));
             }
+            // `=>` aligns after the widest line of any pattern.
             let widest = built
                 .iter()
-                .filter_map(|(_, _, width, _, _)| *width)
+                .map(|(_, _, widest_line, ..)| *widest_line)
                 .max()
                 .unwrap_or(0);
             let arms = built
                 .into_iter()
-                .map(|(lead, mut pattern, width, body, trail)| {
-                    let pad = widest - width.unwrap_or(widest);
-                    pattern.push(Doc::IfBreak(
+                .map(|(lead, pattern, _, last, body, trail)| {
+                    let mut padded = vec![Doc::IfBreak(
                         Box::new(Doc::Text(String::new())),
-                        Box::new(Doc::Text(" ".repeat(pad))),
-                    ));
-                    pattern.extend(body);
+                        Box::new(Doc::Text(" ".repeat(widest - last))),
+                    )];
+                    padded.extend(body);
                     Arm {
                         lead,
-                        body: pattern,
+                        pattern,
+                        last,
+                        body: padded,
                         trail,
                     }
                 })

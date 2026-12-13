@@ -393,9 +393,17 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
                 self.placeholder_reference(callee, arguments.len(), index, argument);
                 continue;
             }
+            // An element of a container of read views (`parts[1]` of a
+            // `Slice<str>`) is a read view, copied as a name's is
+            // (02 §06.01.07).
+            let read_view_place = matches!(
+                argument.kind,
+                ExpressionKind::Index { .. } | ExpressionKind::Field { .. }
+            ) && !self.is_mutable_reference(argument);
             if sides.borrow
                 && self.is_reference(argument)
                 && !matches!(argument.kind, ExpressionKind::Name(_))
+                && !read_view_place
                 && !self.is_static_text(argument)
             {
                 self.report(

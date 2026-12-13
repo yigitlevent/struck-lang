@@ -145,9 +145,9 @@ type Shape =
 ```struck
 let area(shape: Shape): i32 {
   return match (shape) {
-    Circle { radius }      => { 3 * radius * radius }
-    Rect { width, height } => { width * height }
-    Dot                    => { 0 }
+    | Circle { radius }      => { 3 * radius * radius }
+    | Rect { width, height } => { width * height }
+    | Dot                    => { 0 }
   };
 }
 

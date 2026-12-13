@@ -31,7 +31,7 @@ pub(super) enum Doc {
     Indent(Vec<Doc>, bool),
     Group(Vec<Doc>, Fit, bool),
     /// The arms of a `match`, one per line: each on one line when every one
-    /// fits, otherwise each broken.
+    /// fits after its pattern's last line, otherwise each broken.
     Arms(Vec<Arm>, bool),
 }
 
@@ -39,6 +39,11 @@ pub(super) enum Doc {
 pub(super) struct Arm {
     /// Comments on their own lines before the arm, each ending in `Hard`.
     pub(super) lead: Vec<Doc>,
+    /// The pattern and guard: an or-pattern starts a line for each `|`
+    /// (06 §15.15 "`match`"), which breaks neither the arm nor the others.
+    pub(super) pattern: Vec<Doc>,
+    /// The width of the pattern's last line, where the body starts.
+    pub(super) last: usize,
     pub(super) body: Vec<Doc>,
     /// A comment after the arm on its line.
     pub(super) trail: Vec<Doc>,
@@ -141,15 +146,22 @@ pub(super) fn render(docs: &[Doc], indent: usize) -> String {
             }
             Doc::Arms(arms, hard) => {
                 let flat = !*hard
-                    && arms
-                        .iter()
-                        .all(|arm| printer.fits(&arm.body, &[(indent, Mode::Break, &HARD)]));
+                    && arms.iter().all(|arm| {
+                        printer.fits_at(
+                            printer.col + arm.last,
+                            &arm.body,
+                            &[(indent, Mode::Break, &HARD)],
+                        )
+                    });
                 let mode = if flat { Mode::Flat } else { Mode::Break };
                 for (at, arm) in arms.iter().enumerate().rev() {
                     for doc in arm.trail.iter().rev() {
                         stack.push((indent, mode, doc));
                     }
                     for doc in arm.body.iter().rev() {
+                        stack.push((indent, mode, doc));
+                    }
+                    for doc in arm.pattern.iter().rev() {
                         stack.push((indent, mode, doc));
                     }
                     for doc in arm.lead.iter().rev() {
@@ -216,7 +228,12 @@ impl Printer {
     /// Whether `docs`, flat, and what follows them up to the next line
     /// break fit in what is left of the line.
     fn fits(&self, docs: &[Doc], rest: &[(usize, Mode, &Doc)]) -> bool {
-        let mut left = WIDTH as isize - self.col as isize;
+        self.fits_at(self.col, docs, rest)
+    }
+
+    /// Whether `docs` and what follows them fit, started at column `col`.
+    fn fits_at(&self, col: usize, docs: &[Doc], rest: &[(usize, Mode, &Doc)]) -> bool {
+        let mut left = WIDTH as isize - col as isize;
         let mut local: Vec<(Mode, &Doc)> = docs.iter().rev().map(|doc| (Mode::Flat, doc)).collect();
         let mut next_rest = rest.len();
         loop {

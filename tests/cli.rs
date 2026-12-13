@@ -862,6 +862,29 @@ fn accepts_building_and_running_the_calculator_example() {
     assert_eq!(ran.status.code(), Some(0), "every line agrees {ran:?}");
 }
 
+/// The program of the tutorial's chapter 18 prints what the chapter says.
+#[test]
+fn accepts_building_and_running_the_station_example() {
+    if !clang_runs() {
+        return;
+    }
+    let root = fixture_root("examples/station");
+    let checked = struck(&["check", "--root", &root]);
+    assert_eq!(text(&checked.stdout), "no errors\n", "{checked:?}");
+    let out = TempProject::new("cli-build-station");
+    let exe = out.0.join("station");
+    let output = struck(&["build", "--root", &root, "--out", &exe.to_string_lossy()]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let ran = Command::new(&exe)
+        .output()
+        .expect("the station program runs");
+    assert_eq!(
+        text(&ran.stdout),
+        "station 0 has 250 readings\n1000 readings, mean 20.0, 250 hot\n",
+        "chapter 18's output {ran:?}"
+    );
+}
+
 // `struck inspect performance`.
 
 const PERFORMANCE_SCHEMA: &str = "@dyn trait Shape = { let area(this): i32; }\n\

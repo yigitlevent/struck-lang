@@ -8,14 +8,12 @@
 //     primary := number | name | name "(" expr ("," expr)* ")" | "(" expr ")"
 //
 // Every parse function takes the position by value and returns the tree it
-// read with the position after it, `(expr, next)`. The `*` repetitions are
-// tail recursions (`exprRest`, `termRest`, `parseArgs`).
-
-import list(pushed);
-
+// read with the position after it, `(expr, next)`. `expr` and `term` are
+// one function, `parseLevel`, whose `level` picks the operators.
 
 let peek(tokens: Vec<Token>, pos: usize): Token {
-  // `lex` always ends the list with `End`, so `pos` never runs past it.
+  // `lex` always ends the list with `End`, and no parse function reads
+  // past it.
   return tokens[pos];
 }
 
@@ -26,56 +24,47 @@ let isSymbol(kind: TokenKind, expected: Symbol): bool {
 // The text of a name token; empty for any other token.
 let nameOf(text: str, token: Token): str {
   let len: usize = match (token.kind) {
-    .Name(len)        => { len }
-    .Number | .Symbol => { 0 }
+    | .Name(len) => { len }
+    | .Number
+    | .Symbol
+    | .End       => { 0 }
   };
 
   return text[token.at..token.at + len];
 }
 
-let addOp(kind: TokenKind): Option<BinOp> {
-  return isSymbol(kind, .Plus) ? .Some(.Add) : isSymbol(kind, .Minus) ? .Some(.Sub) : .None;
-}
+// The binary operator `kind` is at `level`: 0 for `+ -`, 1 for `* / %`.
+let operator(kind: TokenKind, level: u8): Option<BinOp> {
+  let .Symbol(symbol) = kind else { return .None; };
 
-let mulOp(kind: TokenKind): Option<BinOp> {
-  return
-    isSymbol(kind, .Star)
-    ? .Some(.Mul)
-    : isSymbol(kind, .Slash)
-    ? .Some(.Div)
-    : isSymbol(kind, .Percent)
-    ? .Some(.Rem)
-    : .None;
-}
+  let (op, opLevel) = match (symbol) {
+    | .Plus       => { (BinOp.Add, 0) }
+    | .Minus      => { (.Sub, 0) }
+    | .Star       => { (.Mul, 1) }
+    | .Slash      => { (.Div, 1) }
+    | .Percent    => { (.Rem, 1) }
+    | .LeftParen
+    | .RightParen
+    | .Comma
+    | .Equals     => { return .None; }
+  };
 
-let builtin(name: str): Option<Builtin> {
-  return
-    name == "max"
-    ? .Some(.Max)
-    : name == "min"
-    ? .Some(.Min)
-    : name == "abs"
-    ? .Some(.Abs)
-    : .None;
+  return opLevel == level ? .Some(op) : .None;
 }
 
 let unexpected(token: Token): CalcError { return .UnexpectedToken { at: token.at }; }
 
-let binary(op: BinOp, move lhs: Expr, move rhs: Expr, at: usize): Expr {
-  return Expr.Binary { op: op; lhs: Box.new(move lhs); rhs: Box.new(move rhs); at: at };
-}
-
 // The arguments after a call's "(", up to and past its ")".
-let rec parseArgs(text: str, tokens: Vec<Token>, pos: usize, move args: Vec<Expr>): Result<(Vec<Expr>, usize), CalcError> {
-  let (arg, next) = parseExpr(text, tokens, pos) |> try;
-  let more = args |> pushed(move $, move arg);
+let rec parseArgs(text: str, tokens: Vec<Token>, pos: usize, mut args: Vec<Expr>): Result<usize, CalcError> {
+  let (arg, next) = parseLevel(text, tokens, pos, 0) |> try;
+  Vec.push(mut args, move arg);
   let after = peek(tokens, next);
 
   return
     isSymbol(after.kind, .Comma)
-    ? parseArgs(text, tokens, next + 1, move more)
+    ? parseArgs(text, tokens, next + 1, mut args)
     : isSymbol(after.kind, .RightParen)
-    ? .Ok((more, next + 1))
+    ? .Ok(next + 1)
     : .Err(.MissingRightParen { at: after.at });
 }
 
@@ -89,14 +78,15 @@ let rec parseName(text: str, tokens: Vec<Token>, pos: usize): Result<(Expr, usiz
   }
 
   let unknown: CalcError = .UnknownFunction { at: token.at };
-  let function = builtin(name) |> okOr(unknown) |> try;
-  let (args, next) = parseArgs(text, tokens, pos + 2, Vec.new()) |> try;
+  let function = Builtin.tryFromText(name) |> okOr(unknown) |> try;
+  let mut args: Vec<Expr> = Vec.new();
+  let next = parseArgs(text, tokens, pos + 2, mut args) |> try;
   return .Ok((.Call { function: function; args: args; at: token.at }, next));
 }
 
 // "(" expr ")", with `pos` just past the "(".
 let rec parseGroup(text: str, tokens: Vec<Token>, pos: usize): Result<(Expr, usize), CalcError> {
-  let (inner, next) = parseExpr(text, tokens, pos) |> try;
+  let (inner, next) = parseLevel(text, tokens, pos, 0) |> try;
   let close = peek(tokens, next);
 
   return
@@ -109,10 +99,11 @@ let rec parsePrimary(text: str, tokens: Vec<Token>, pos: usize): Result<(Expr, u
   let token = peek(tokens, pos);
 
   return match (token.kind) {
-    .Number(value)                            => { .Ok((.Number(value), pos + 1)) }
-    .Name                                     => { parseName(text, tokens, pos) }
-    .Symbol(symbol) if (symbol == .LeftParen) => { parseGroup(text, tokens, pos + 1) }
-    .Symbol                                   => { .Err(unexpected(token)) }
+    | .Number(value)                            => { .Ok((.Number(value), pos + 1)) }
+    | .Name                                     => { parseName(text, tokens, pos) }
+    | .Symbol(symbol) if (symbol == .LeftParen) => { parseGroup(text, tokens, pos + 1) }
+    | .Symbol
+    | .End                                      => { .Err(unexpected(token)) }
   };
 }
 
@@ -127,63 +118,46 @@ let rec parseUnary(text: str, tokens: Vec<Token>, pos: usize): Result<(Expr, usi
   return .Ok((.Neg { inner: Box.new(move inner); at: token.at }, next));
 }
 
-// The `(("*" | "/" | "%") unary)*` after a term's first operand `lhs`.
-let rec termRest(text: str, tokens: Vec<Token>, move lhs: Expr, pos: usize): Result<(Expr, usize), CalcError> {
+// An operand of `level`'s operators: the next level, or a unary.
+let rec parseOperand(text: str, tokens: Vec<Token>, pos: usize, level: u8): Result<(Expr, usize), CalcError> {
+  return level == 0 ? parseLevel(text, tokens, pos, 1) : parseUnary(text, tokens, pos);
+}
+
+// `lhs` and the operators of `level` after it, joined left to right.
+let rec levelRest(text: str, tokens: Vec<Token>, move lhs: Expr, pos: usize, level: u8): Result<(Expr, usize), CalcError> {
   let token = peek(tokens, pos);
+  let .Some(op) = operator(token.kind, level) else { return .Ok((lhs, pos)); };
+  let (rhs, next) = parseOperand(text, tokens, pos + 1, level) |> try;
 
-  return match (mulOp(token.kind)) {
-    .Some(op) => {
-      let (rhs, next) = parseUnary(text, tokens, pos + 1) |> try;
-      termRest(text, tokens, binary(op, move lhs, move rhs, token.at), next)
-    }
-    .None => {
-      .Ok((lhs, pos))
-    }
+  let joined: Expr = .Binary {
+    op: op;
+    lhs: Box.new(move lhs);
+    rhs: Box.new(move rhs);
+    at: token.at;
   };
+
+  return levelRest(text, tokens, move joined, next, level);
 }
 
-let rec parseTerm(text: str, tokens: Vec<Token>, pos: usize): Result<(Expr, usize), CalcError> {
-  let (lhs, next) = parseUnary(text, tokens, pos) |> try;
-  return termRest(text, tokens, move lhs, next);
-}
-
-// The `(("+" | "-") term)*` after an expression's first term `lhs`.
-let rec exprRest(text: str, tokens: Vec<Token>, move lhs: Expr, pos: usize): Result<(Expr, usize), CalcError> {
-  let token = peek(tokens, pos);
-
-  return match (addOp(token.kind)) {
-    .Some(op) => {
-      let (rhs, next) = parseTerm(text, tokens, pos + 1) |> try;
-      exprRest(text, tokens, binary(op, move lhs, move rhs, token.at), next)
-    }
-    .None => {
-      .Ok((lhs, pos))
-    }
-  };
-}
-
-let rec parseExpr(text: str, tokens: Vec<Token>, pos: usize): Result<(Expr, usize), CalcError> {
-  let (lhs, next) = parseTerm(text, tokens, pos) |> try;
-  return exprRest(text, tokens, move lhs, next);
+let rec parseLevel(text: str, tokens: Vec<Token>, pos: usize, level: u8): Result<(Expr, usize), CalcError> {
+  let (lhs, next) = parseOperand(text, tokens, pos, level) |> try;
+  return levelRest(text, tokens, move lhs, next, level);
 }
 
 // A whole line. Anything left after the expression is an error: "1 2" is
 // not a line.
 export let parse(text: str, move tokens: Vec<Token>): Result<Statement, CalcError> {
   let first = peek(tokens, 0);
-  // `&&` stops at a non-name, so `peek(&tokens, 1)` exists: a name is
+  // `&&` stops at a non-name, so `peek(tokens, 1)` exists: a name is
   // always followed by at least `End`.
   let assigns = first.kind is .Name && isSymbol(peek(tokens, 1).kind, .Equals);
-  let start: usize = assigns ? 2 : 0;
-  let (value, next) = parseExpr(text, tokens, start) |> try;
+  let (value, next) = parseLevel(text, tokens, assigns ? 2 : 0, 0) |> try;
   let rest = peek(tokens, next);
 
-  if (!isSymbol(rest.kind, .End)) {
+  if (!(rest.kind is .End)) {
     return .Err(unexpected(rest));
   }
 
-  return
-    assigns
-    ? .Ok(.Assign { name: String.from(nameOf(text, first)); value: value })
-    : .Ok(.Eval(value));
+  let target: Option<String> = assigns ? .Some(String.from(nameOf(text, first))) : .None;
+  return .Ok(Statement { target: target; value: value });
 }

@@ -12,20 +12,8 @@
 // function takes the position by value and returns what it read with the
 // position after it.
 
-let NEWLINE: u8 = 10;
-let SPACE: u8 = 32;
-let HASH: u8 = 35;
-let MINUS: u8 = 45;
-let DOT: u8 = 46;
-let ZERO: u8 = 48;
-let NINE: u8 = 57;
-let LOWER_A: u8 = 97;
-let LOWER_Z: u8 = 122;
-let OPEN: u8 = 123;
-let CLOSE: u8 = 125;
-
-let isLetter(b: u8): bool { return b >= LOWER_A && b <= LOWER_Z; }
-let isDigit(b: u8): bool { return b >= ZERO && b <= NINE; }
+let isLetter(b: u8): bool { return b >= b'a' && b <= b'z'; }
+let isDigit(b: u8): bool { return b >= b'0' && b <= b'9'; }
 
 // Whether a digit is at `at`; false past the end.
 let digitAt(bytes: Slice<u8>, at: usize): bool {
@@ -46,23 +34,23 @@ let skipWhile<F: Fn(u8) -> bool>(bytes: Slice<u8>, start: usize, move check: F):
 // The number at `start` (`-12`, `3.75`) and the offset just past it. The
 // caller has checked that a digit follows the optional sign.
 let scanNumber(bytes: Slice<u8>, start: usize): (f64, usize) {
-  let negative = bytes[start] == MINUS;
+  let negative = bytes[start] == b'-';
   let mut at = negative ? start + 1 : start;
   let mut whole: f64 = 0.0;
 
   while (digitAt(bytes, at)) {
-    whole = whole * 10.0 + f64.from(bytes[at] - ZERO);
+    whole = whole * 10.0 + f64.from(bytes[at] - b'0');
     at = at + 1;
   }
 
   let mut part: f64 = 0.0;
   let mut scale: f64 = 1.0;
 
-  if (at < Slice.len(bytes) && bytes[at] == DOT) {
+  if (at < Slice.len(bytes) && bytes[at] == b'.') {
     at = at + 1;
 
     while (digitAt(bytes, at)) {
-      part = part * 10.0 + f64.from(bytes[at] - ZERO);
+      part = part * 10.0 + f64.from(bytes[at] - b'0');
       scale = scale * 10.0;
       at = at + 1;
     }
@@ -91,12 +79,12 @@ export let lex(bytes: Slice<u8>, mut tokens: Vec<Token, Arena>): Result<usize, S
 let lexAt(bytes: Slice<u8>, at: usize, mut tokens: Vec<Token, Arena>): Result<usize, ScriptError> {
   let b = bytes[at];
 
-  if (b == SPACE || b == NEWLINE) {
+  if (b == b' ' || b == b'\n') {
     return .Ok(at + 1);
   }
 
-  if (b == HASH) {
-    return .Ok(skipWhile(bytes, at, (c: u8) => c != NEWLINE));
+  if (b == b'#') {
+    return .Ok(skipWhile(bytes, at, (c: u8) => c != b'\n'));
   }
 
   if (isLetter(b)) {
@@ -105,25 +93,28 @@ let lexAt(bytes: Slice<u8>, at: usize, mut tokens: Vec<Token, Arena>): Result<us
     return .Ok(end);
   }
 
-  if (isDigit(b) || (b == MINUS && digitAt(bytes, at + 1))) {
+  if (isDigit(b) || (b == b'-' && digitAt(bytes, at + 1))) {
     let (value, end) = scanNumber(bytes, at);
     Vec.push(tokens, Token { kind: .Number { value: value }; at: at });
     return .Ok(end);
   }
 
-  if (b != OPEN && b != CLOSE) {
+  if (b != b'{' && b != b'}') {
     return .Err(.UnexpectedByte { at: at });
   }
 
-  Vec.push(tokens, Token { kind: b == OPEN ? .Open : .Close; at: at });
+  Vec.push(tokens, Token { kind: b == b'{' ? .Open : .Close; at: at });
   return .Ok(at + 1);
 }
 
 // The text of a word token; empty for any other token.
 let wordOf(text: str, token: Token): str {
   let len: usize = match (token.kind) {
-    .Word(len)                      => { len }
-    .Number | .Open | .Close | .End => { 0 }
+    | .Word(len) => { len }
+    | .Number
+    | .Open
+    | .Close
+    | .End       => { 0 }
   };
 
   return text[token.at..token.at + len];
@@ -183,17 +174,21 @@ let order(text: str, tokens: Slice<Token>, pos: usize): Result<(Order, usize), S
   let word = OrderWord.tryFromText(wordOf(text, tokens[pos]));
 
   return match (word) {
-    .Some("coast") => { .Ok((.Coast, pos + 1)) }
-    .Some("chase") => {
+    | .Some("coast") => {
+      .Ok((.Coast, pos + 1))
+    }
+    | .Some("chase") => {
       let (target, afterName) = name(text, tokens, pos + 1) |> try;
       let (gain, next) = number(tokens, keyword(text, tokens, afterName, "gain") |> try) |> try;
       Result.Ok { value: (.Chase { target: target; gain: gain; at: tokens[pos + 1].at }, next) }
     }
-    .Some("brake") => {
+    | .Some("brake") => {
       let (target, next) = name(text, tokens, pos + 1) |> try;
       .Ok((.Brake { target: target; at: tokens[pos + 1].at }, next))
     }
-    .None => { .Err(.UnknownOrder { at: tokens[pos].at }) }
+    | .None => {
+      .Err(.UnknownOrder { at: tokens[pos].at })
+    }
   };
 }
 
@@ -241,20 +236,30 @@ let rec command(text: str, tokens: Slice<Token>, pos: usize): Result<(Command, u
   let word = CommandWord.tryFromText(wordOf(text, tokens[pos]));
 
   return match (word) {
-    .Some("star") => { massive(text, tokens, pos + 1, BodyKind.Star) }
-    .Some("planet") => { massive(text, tokens, pos + 1, BodyKind.Planet) }
-    .Some("ship") => { ship(text, tokens, pos + 1) }
-    .Some("report") => { .Ok((.Report, pos + 1)) }
-    .Some("run") => {
+    | .Some("star") => {
+      massive(text, tokens, pos + 1, BodyKind.Star)
+    }
+    | .Some("planet") => {
+      massive(text, tokens, pos + 1, BodyKind.Planet)
+    }
+    | .Some("ship") => {
+      ship(text, tokens, pos + 1)
+    }
+    | .Some("report") => {
+      .Ok((.Report, pos + 1))
+    }
+    | .Some("run") => {
       let (ticks, next) = count(tokens, pos + 1) |> try;
       .Ok((.Run { ticks: ticks }, next))
     }
-    .Some("repeat") => {
+    | .Some("repeat") => {
       let (times, open) = count(tokens, pos + 1) |> try;
       let (body, next) = block(text, tokens, open) |> try;
       .Ok((.Repeat { count: times; body: body }, next))
     }
-    .None => { .Err(.UnknownCommand { at: tokens[pos].at }) }
+    | .None => {
+      .Err(.UnknownCommand { at: tokens[pos].at })
+    }
   };
 }
 
@@ -268,9 +273,11 @@ let rec commands(text: str, tokens: Slice<Token>, start: usize, nested: bool): R
 
   while (open) {
     let done = match (tokens[pos].kind) {
-      .Close                  => { nested }
-      .End                    => { true }
-      .Word | .Number | .Open => { false }
+      | .Close  => { nested }
+      | .End    => { true }
+      | .Word
+      | .Number
+      | .Open   => { false }
     };
 
     if (done) {

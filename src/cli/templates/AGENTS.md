@@ -60,14 +60,14 @@ impl Point = {
 
 ## `match`
 
-`match` must cover every variant. Each arm is a block, and the match is an expression:
+`match` must cover every variant. Each arm starts with `|` and is a block, and the match is an expression:
 
 ```struck
 let area(shape: Shape): i32 {
   return match (shape) {
-    Circle { radius } => { 3 * radius * radius }
-    Square { side }   => { side * side }
-    Empty             => { 0 }
+    | Circle { radius } => { 3 * radius * radius }
+    | Square { side }   => { side * side }
+    | Empty             => { 0 }
   };
 }
 ```
@@ -86,8 +86,8 @@ let inspect(point: Point): i32 { return point.sum(); }
 
 let firstOr(values: Vec<i32>, fallback: i32): i32 {
   return match (Vec.get(values, 0)) {
-    Option.Some { value } => { value }
-    Option.None           => { fallback }
+    | Option.Some { value } => { value }
+    | Option.None           => { fallback }
   };
 }
 

@@ -18,8 +18,8 @@ report
 repeat 3 { run 400 report }
 ```
 
-Struck has no file input yet, so this script is built in `src/main.sr`,
-next to a broken one that shows the error path.
+Struck has no file input, so this script is built in `src/main.sr`, next
+to a broken one that shows the error path.
 
 ## Run it
 
@@ -67,10 +67,11 @@ examples/orrery/
 | `Event.Crashed` | The removed row's `name` moves into the event: no copy |
 | `script.sr` | Unions with payloads, a word read as a union of string literals (`CommandWord.tryFromText`), exhaustive `match`, tuples as results, `try`, `let rec` for nested `repeat` blocks, a function passed as a value (`skipWhile(bytes, at, isLetter)`) |
 | `read` in `main.sr` | An `Arena`: the bytes and tokens of a script are freed together |
-| `nameOf` | A returned borrow with two sources, `from registry, fallback` |
-| `report` | A partial application, `cell($, 9)`; closures that capture; string literals with parts (`"tick {world.tick}: {stars}, …"`) |
-| `describe`, `Census`, `hitBy` | `Sequence` pipelines: `filter`, `find`, `count` |
-| `Journal` | A private field, `this: &mut Self` methods, a destructor that prints (`io`) |
+| `nameOf` | A returned borrow with two sources, `registry` and `fallback` |
+| `report` | A partial application, `cell($, 9)`; string literals with parts (`"tick {world.tick}: {stars}, …"`) |
+| `describe`, `Census`, `hitBy` | `Sequence` pipelines: `filter`, `find`, `map`, `count` |
+| `fly`, `crash` | `is` tests that bind (`own is .Some(ship) && goal is .Some(target)`) |
+| `Journal` | A private field, `mut this` methods, a destructor that prints (`io`) |
 | `host.sr`, `Summary` | `extern "C"`, `@link_name`, a `@repr(C)` record passed by reference, a `Table<Body>` passed to C as a record of column pointers (the `name` column left out, with an A0003 note), `unsafe` blocks behind wrappers |
 | `BodyKind` | A union with numeric codes (`@repr(u8)`), used as a sort key |
 | Everywhere | Effects computed from each body: none on the kernels, `alloc` on the parser, `io` on reports, `unsafe` where the digest is reached; `@effects` only on the `extern` items |
@@ -136,20 +137,16 @@ rejected. A build in every mode (`--mode debug|release|small`) prints the same t
 
 Each of these checks, or should; the list is what the example avoided.
 
-- **String literal variants.** `type Keyword = | "star" | "ship";` checks,
-  but the native backend can't build a value of one or match on one, so the
-  parser compares words with `==`.
 - **A flattened field read whole.** `bodies.position[i]` checks, but the
   native backend has no lowering for it. `gravity` reads
   `bodies.position.x[i]` and `bodies.position.y[i]`.
-- **A returned borrow of a loop item.** `for (let entry in registry) { return &entry.name; }`
-  is O0005 in a function declared `from registry`, and so is the same
-  through `Slice.find`. `nameOf` indexes: `&registry[i].name`.
-- **A reference parameter behind `$`.** `padLeft($, 9)`, whose first
-  parameter is a `&str`, is O0022: a lambda borrows it instead. `cell($, 9)`
-  takes its number by value.
-- **A borrow of a temporary.** `measured("stars", &Census { … }, …)` is
-  T0073, so each gauge is bound to a local first.
+- **A view parameter behind `$`.** `padLeft($, 9)`, whose first parameter
+  is a `str`, is O0022: a lambda borrows it instead. `cell($, 9)` takes its
+  number by value.
+- **A loop over a `Slice<str>`.** `for (let part in parts) { String.push(mut text, part); }`
+  is T0002 ("expected `str`, found `str`"), and with `"{part}\n"` it checks
+  but the native build fails IR verification, so each script pushes its
+  lines one call at a time.
 - **No `break`, `continue` or `else if`.** Blocks may nest at most 4
   levels (P0027), so the lexer reads one token per call (`lexAt`) and
   returns early, and `fly` hands a pilot's turn to `steerTowards`.

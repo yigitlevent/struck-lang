@@ -146,6 +146,25 @@ pub(crate) fn substitute(ty: &Type, map: &HashMap<NodeKey, Type>) -> Type {
 }
 
 /// `str` or `Slice<T>`: what a read view of an unsized value views.
+/// A view of `element`, `ViewMut` when `mutable`. A read view of a read
+/// view of `str` or a slice is that view (02 §06.01.07): a loop over a
+/// `Slice<str>` binds each element as a `str`.
+pub(crate) fn view_of(mutable: bool, element: Type) -> Type {
+    match element {
+        Type::Reference {
+            mutable: false,
+            target,
+        } if !mutable && is_unsized_view_target(&target) => Type::Reference {
+            mutable: false,
+            target,
+        },
+        element => Type::Reference {
+            mutable,
+            target: Box::new(element),
+        },
+    }
+}
+
 pub fn is_unsized_view_target(ty: &Type) -> bool {
     matches!(ty, Type::Str)
         || matches!(ty, Type::Named(key, _) if super::is_prelude_type(key, "Slice"))

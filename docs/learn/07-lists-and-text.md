@@ -181,8 +181,8 @@ type List =
 ```struck
 let sum(list: List): i32 {
   return match (list) {
-    Node { value, next } => { value + sum(next) }
-    End                  => { 0 }
+    | Node { value, next } => { value + sum(next) }
+    | End                  => { 0 }
   };
 }
 

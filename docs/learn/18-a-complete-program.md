@@ -78,9 +78,9 @@ let band(celsius: f32): Band {
 
 let isHot(celsius: f32): bool {
   return match (band(celsius)) {
-    Band.Hot => { true }
-    Band.Cold => { false }
-    Band.Mild => { false }
+    | Band.Hot  => { true }
+    | Band.Cold => { false }
+    | Band.Mild => { false }
   };
 }
 ```
@@ -144,8 +144,8 @@ let main() {
   let first = fromStation(readings, 0);
   print("station 0 has {first} readings");
   match (report(readings)) {
-    Option.Some { value } => { print("{value.count} readings, mean {value.mean}, {value.hot} hot"); }
-    Option.None => { print("no readings"); }
+    | Option.Some { value } => { print("{value.count} readings, mean {value.mean}, {value.hot} hot"); }
+    | Option.None           => { print("no readings"); }
   };
 }
 ```
@@ -173,11 +173,11 @@ test "isHot splits at 30 degrees" {
 test "report counts the hot readings" {
   let readings = makeReadings(40);
   match (report(readings)) {
-    Option.Some { value } => {
+    | Option.Some { value } => {
       assert(value.count == 40);
       assert(value.hot == 10);
     }
-    Option.None => { assert(false); }
+    | Option.None => { assert(false); }
   };
 }
 
@@ -221,8 +221,8 @@ let measure(): usize {
   let mut readings = makeReadings(1000000);
   calibrate(mut readings);
   return match (report(readings)) {
-    Option.Some { value } => { value.hot }
-    Option.None => { 0 }
+    | Option.Some { value } => { value.hot }
+    | Option.None           => { 0 }
   };
 }
 ```
@@ -270,8 +270,8 @@ let measureCollected(): usize {
   let mut readings = makeReadings(1000000);
   calibrate(mut readings);
   return match (reportCollected(readings)) {
-    Option.Some { value } => { value.hot }
-    Option.None => { 0 }
+    | Option.Some { value } => { value.hot }
+    | Option.None           => { 0 }
   };
 }
 ```

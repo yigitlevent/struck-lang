@@ -26,8 +26,8 @@ There is no null in Struck. A function that may have no answer says so in its re
 ```struck
 let pagesAt(books: Slice<Book>, index: usize): Option<i32> {
   return match (Slice.get(books, index)) {
-    Some { value } => { Option.Some { value: value.pages } }
-    None           => { Option.None }
+    | Some { value } => { Option.Some { value: value.pages } }
+    | None           => { Option.None }
   };
 }
 
@@ -81,11 +81,11 @@ let check(pages: i32): Result<i32, ShelfError> {
 
 let report(result: Result<i32, ShelfError>) {
   match (result) {
-    Ok { value }  => { print("{value} pages"); }
-    Err { error } => {
+    | Ok { value }  => { print("{value} pages"); }
+    | Err { error } => {
       match (error) {
-        NoSuchBook        => { print("no such book"); }
-        TooLong { pages } => { print("too long: {pages}"); }
+        | NoSuchBook        => { print("no such book"); }
+        | TooLong { pages } => { print("too long: {pages}"); }
       };
     }
   };
@@ -135,8 +135,8 @@ let check(pages: i32): Result<i32, ShelfError> {
 
 let pagesAt(books: Slice<Book>, index: usize): Option<i32> {
   return match (Slice.get(books, index)) {
-    Some { value } => { Option.Some { value: value.pages } }
-    None           => { Option.None }
+    | Some { value } => { Option.Some { value: value.pages } }
+    | None           => { Option.None }
   };
 }
 
@@ -160,8 +160,8 @@ It prints `true true`. `Option.okOr(o, e)` turns a `None` into an `Err` holding 
 ```struck
 let pagesAt(books: Slice<Book>, index: usize): Option<i32> {
   return match (Slice.get(books, index)) {
-    Some { value } => { Option.Some { value: value.pages } }
-    None           => { Option.None }
+    | Some { value } => { Option.Some { value: value.pages } }
+    | None           => { Option.None }
   };
 }
 
@@ -247,8 +247,8 @@ let lend(pages: i32): Result<i32, LibraryError> {
 
 let main() {
   match (lend(1200)) {
-    Ok { value }  => { print("lent {value}"); }
-    Err { error } => { print("failed: {error}"); }
+    | Ok { value }  => { print("lent {value}"); }
+    | Err { error } => { print("failed: {error}"); }
   };
 }
 ```

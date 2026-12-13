@@ -1013,10 +1013,7 @@ impl<'a> TypeChecker<'a> {
                 if let Some(lend) = lend {
                     self.output.elaborations.insert(iterable_key, lend);
                 }
-                Some(Type::Reference {
-                    mutable,
-                    target: Box::new(element),
-                })
+                Some(super::generics::view_of(mutable, element))
             }
             Some(_) => {
                 self.error(

@@ -459,22 +459,29 @@ impl<'a> FnLowerer<'_, 'a> {
             let row = self.table_view(&table, view, index, loc);
             self.assign(Place::local(variable), row, loc);
         } else {
-            let variable = self.local(
-                IrType::ptr(mutable, extent.element.clone()),
-                Some(name.to_owned()),
-            );
+            // A read view of an element that is itself a read view of text
+            // or a slice is that view (02 §06.01.07): it is copied.
+            let copied = !mutable
+                && matches!(&extent.element, IrType::Ptr { mutable: false, target } if matches!(**target, IrType::Str | IrType::Slice(_)));
+            let variable_type = if copied {
+                extent.element.clone()
+            } else {
+                IrType::ptr(mutable, extent.element.clone())
+            };
+            let variable = self.local(variable_type, Some(name.to_owned()));
             let key = self.key(binding_id);
             self.vars.insert(key, variable);
             let mut element = extent.items.clone();
             element.projections.push(Projection::Index(index));
-            self.assign(
-                Place::local(variable),
+            let value = if copied {
+                Rvalue::Use(Operand::Copy(element))
+            } else {
                 Rvalue::Ref {
                     mutable,
                     place: element,
-                },
-                loc,
-            );
+                }
+            };
+            self.assign(Place::local(variable), value, loc);
         }
         if self.block(body)?.is_some() {
             // The index is below the length, so adding one never overflows.

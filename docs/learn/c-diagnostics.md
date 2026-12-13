@@ -272,7 +272,7 @@ let main() {
 ```struck
 let area(shape: Shape): i32 {
   return match (shape) { // T0025
-    Circle { radius } => { 3 * radius * radius }
+    | Circle { radius } => { 3 * radius * radius }
   };
 }
 ```

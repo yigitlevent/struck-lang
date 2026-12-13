@@ -95,9 +95,9 @@ Each of the three has the type `Shape`, so a function that takes a `Shape` takes
 ```struck
 let area(shape: Shape): i32 {
   return match (shape) {
-    Circle { radius }      => { 3 * radius * radius }
-    Rect { width, height } => { width * height }
-    Dot                    => { 0 }
+    | Circle { radius }      => { 3 * radius * radius }
+    | Rect { width, height } => { width * height }
+    | Dot                    => { 0 }
   };
 }
 
@@ -122,8 +122,8 @@ A `match` must cover every variant. One that leaves a variant out is T0025:
 ```struck
 let area(shape: Shape): i32 {
   return match (shape) { // T0025
-    Circle { radius } => { 3 * radius * radius }
-    Dot               => { 0 }
+    | Circle { radius } => { 3 * radius * radius }
+    | Dot               => { 0 }
   };
 }
 ```
@@ -141,10 +141,10 @@ For the same reason, a `match` on a number or on text is never complete. Test th
 ```struck
 let describe(shape: Shape): str {
   return match (shape) {
-    Circle { radius } if (radius > 10) => { "a big circle" }
-    Circle { radius: _ }               => { "a circle" }
-    Rect { width, height: _ }          => { "a rectangle" }
-    Dot                                => { "a dot" }
+    | Circle { radius } if (radius > 10) => { "a big circle" }
+    | Circle { radius: _ }               => { "a circle" }
+    | Rect { width, height: _ }          => { "a rectangle" }
+    | Dot                                => { "a dot" }
   };
 }
 

@@ -25,8 +25,8 @@ let main() {
   print("{config.name} retries {describe(other)}");
   let weak = Rc.downgrade(config);
   let seen = match (Weak.upgrade(weak)) {
-    Option.Some { value } => { value.retries }
-    Option.None => { 0 }
+    | Option.Some { value } => { value.retries }
+    | Option.None           => { 0 }
   };
   print("upgrade gave {seen}");
 }
@@ -63,12 +63,12 @@ let main() {
   let mut config = Rc.new(Config { name: String.from("fast"); retries: 3 });
   let other = config.clone();
   match (Rc.getMut(mut config)) {
-    Option.Some { value } => { value.retries = 9; }
-    Option.None => { print("shared, can't change"); }
+    | Option.Some { value } => { value.retries = 9; }
+    | Option.None           => { print("shared, can't change"); }
   };
   match (Rc.tryUnwrap(move other)) {
-    Ok ok => { print("alone"); }
-    Err err => { print("still shared"); }
+    | Ok ok   => { print("alone"); }
+    | Err err => { print("still shared"); }
   };
 }
 ```

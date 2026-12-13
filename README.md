@@ -70,9 +70,10 @@ struck explain O0001       # says what a diagnostic code means and how to fix it
 
 Every command takes `--help`. To remove the compiler, run `cargo uninstall struck-lang`.
 
-Two complete projects are in the repository:
+Three complete projects are in the repository:
 
 - [`examples/calculator`](./examples/calculator/): a calculator with a lexer, a parser, generics and traits.
+- [`examples/station`](./examples/station/): the temperature report that the tutorial's chapter 18 builds, with a table, a fused pipeline and a `parallel for`.
 - [`examples/orrery`](./examples/orrery/): a larger program with tables, `dyn` traits, an arena and calls to C.
 
 ## Editor support

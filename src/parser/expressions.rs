@@ -1202,6 +1202,8 @@ impl<'a> Parser<'a> {
                 break;
             }
             let arm_span_start = self.current().span.start;
+            // An arm may start with `|` (06 §15.05 "Or-patterns").
+            self.take_symbol(Symbol::Pipe);
             let pattern = self.parse_or_pattern()?;
             // `pattern if (condition) =>` (06 §15.05 "Guards").
             let guard = if self.take_keyword(Keyword::If) {
