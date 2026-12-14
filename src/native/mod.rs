@@ -758,6 +758,9 @@ fn run_given(
     let exe = &std::path::absolute(exe)
         .map_err(|error| NativeError::Tool(format!("couldn't find {}: {error}", exe.display())))?;
     let mut command = Command::new(exe);
+    // Windows has no separate first argument: there the executable's path
+    // stays the program's name.
+    #[cfg(unix)]
     if let Some(program) = &inputs.program {
         use std::os::unix::process::CommandExt as _;
         command.arg0(program);
