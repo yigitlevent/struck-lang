@@ -19,6 +19,7 @@ let total(xs: Slice<i32>): i32 {
 3. [Operations and callbacks](./07.03.03-operations-and-callbacks.md): how operations take their container, and call-scoped views in callbacks.
 4. [References in containers](./07.03.04-references-in-containers.md): containers that hold borrows, and what the checker tracks.
 5. [Maps and heterogeneous collections](./07.03.05-maps-and-heterogeneous-collections.md): map iteration order and what `Vec<Shape>` costs.
+6. [Queues and bit sets](./07.03.06-queues-and-bit-sets.md): `Deque`, `PriorityQueue`, `BitSet` and `Reverse`.
 
 ## See also
 

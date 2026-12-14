@@ -559,10 +559,11 @@ impl<'a> FnLowerer<'_, 'a> {
             // The first `n` slots: `second` was their count.
             BufferOp::Slice | BufferOp::SliceMut => {
                 let zero = Operand::Const(Constant::Int(0, IntKind::Usize));
+                // The count is read before the index is set to 0.
                 let count = Operand::Copy(Place::local(index));
-                self.assign(Place::local(index), Rvalue::Use(zero), loc);
                 let length = self.local(IrType::Int(IntKind::Usize), None);
                 self.assign(Place::local(length), Rvalue::Use(count), loc);
+                self.assign(Place::local(index), Rvalue::Use(zero), loc);
                 let mutable = op == BufferOp::SliceMut;
                 let ty = IrType::ptr(mutable, IrType::Slice(Box::new(element)));
                 let kind = if mutable {

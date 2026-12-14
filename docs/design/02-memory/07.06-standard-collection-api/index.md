@@ -42,6 +42,7 @@ let main(): i32 {
 12. [Hashing and checksums](./07.06.12-hashing-and-checksums.md): `Crc32`, `Hash64` and `Sha256`, at once or in pieces.
 13. [Random numbers](./07.06.13-random-numbers.md): `Random`, a seeded generator with the same numbers on every target.
 14. [Fixed decimals and padding](./07.06.14-fixed-decimals-and-padding.md): `toFixed`, and `String.padLeft` and `padRight` for columns.
+16. [`Deque`, `PriorityQueue` and `BitSet`](./07.06.16-deque-priority-queue-and-bit-set.md): the ring buffer, the binary heap, the bit set and `Reverse`.
 
 ## See also
 

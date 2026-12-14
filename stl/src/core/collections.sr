@@ -1752,3 +1752,479 @@ impl Sha256 = {
     return out;
   }
 }
+
+// The slot of position `i` from the front of a deque whose ring starts at
+// `head`: `head + i`, wrapped at `capacity`.
+// It is the prelude's own: no program can name it.
+let dequeSlot(head: usize, capacity: usize, i: usize): usize {
+  let slot = head + i;
+
+  if (slot >= capacity) {
+    return slot - capacity;
+  }
+
+  return slot;
+}
+
+// Room for `n` more: at least double, and at least 4. The elements past
+// the end of the old buffer move to the end of the new one, so the ring
+// stays in order.
+let dequeReserve<T, A: Allocator>(mut d: Deque<T, A>, n: usize): unit {
+  if (n > 0 && d.capacity - d.count < n) {
+    let old = d.capacity;
+    let grown = growth(old, d.count + n, 4);
+    RawBuffer.resize(mut d.items, old, grown);
+
+    if (d.head + d.count > old) {
+      let tail = old - d.head;
+      RawBuffer.shift(mut d.items, d.head, grown - tail, tail);
+      d.head = grown - tail;
+    }
+
+    d.capacity = grown;
+  }
+}
+
+impl<T> Deque<T> = {
+  let new() { return Deque { items: RawBuffer.empty(); head: 0; count: 0; capacity: 0 }; }
+
+  let withCapacity(n) {
+    let mut d: Deque<T> = Deque.new();
+    dequeReserve(mut d, n);
+    return d;
+  }
+}
+
+impl<T: Clone> Deque<T> = {
+  when Clone {
+    let clone(this) {
+      let mut out: Deque<T> = Deque.withCapacity(this.count);
+
+      for (let mut k: usize = 0; k < this.count; k = k + 1) {
+        out.pushBack(RawBuffer.at(this.items, dequeSlot(this.head, this.capacity, k)).clone());
+      }
+
+      return out;
+    }
+  }
+}
+
+impl<T, A: Allocator> Deque<T, A> = {
+  let newIn(a) { return Deque { items: RawBuffer.emptyIn(a); head: 0; count: 0; capacity: 0 }; }
+  let len(this) { return this.count; }
+
+  let get(this, i) {
+    if (i < this.count) {
+      return Option.Some { value: RawBuffer.at(this.items, dequeSlot(this.head, this.capacity, i)) };
+    }
+
+    return Option.None;
+  }
+
+  let front(this) {
+    if (this.count > 0) {
+      return Option.Some { value: RawBuffer.at(this.items, this.head) };
+    }
+
+    return Option.None;
+  }
+
+  let back(this) {
+    if (this.count > 0) {
+      return Option.Some { value: RawBuffer.at(this.items, dequeSlot(this.head, this.capacity, this.count - 1)) };
+    }
+
+    return Option.None;
+  }
+
+  let pushBack(this, x) {
+    dequeReserve(mut this, 1);
+    RawBuffer.write(mut this.items, dequeSlot(this.head, this.capacity, this.count), move x);
+    this.count = this.count + 1;
+  }
+
+  let pushFront(this, x) {
+    dequeReserve(mut this, 1);
+
+    if (this.head == 0) {
+      this.head = this.capacity - 1;
+    }
+    else {
+      this.head = this.head - 1;
+    }
+
+    RawBuffer.write(mut this.items, this.head, move x);
+    this.count = this.count + 1;
+  }
+
+  let popBack(this) {
+    if (this.count == 0) {
+      return Option.None;
+    }
+
+    this.count = this.count - 1;
+    return Option.Some { value: RawBuffer.read(this.items, dequeSlot(this.head, this.capacity, this.count)) };
+  }
+
+  let popFront(this) {
+    if (this.count == 0) {
+      return Option.None;
+    }
+
+    let x = RawBuffer.read(this.items, this.head);
+    this.head = dequeSlot(this.head, this.capacity, 1);
+    this.count = this.count - 1;
+    return Option.Some { value: x };
+  }
+
+  // A ring that wraps keeps its wrapped part in scratch memory while the
+  // rest moves down, then puts it after the rest.
+  let asSlice(this) {
+    if (this.head + this.count > this.capacity) {
+      let tail = this.capacity - this.head;
+      let wrapped = this.count - tail;
+      let mut held: RawBuffer<T> = RawBuffer.scratch(wrapped);
+
+      for (let mut k: usize = 0; k < wrapped; k = k + 1) {
+        RawBuffer.write(mut held, k, RawBuffer.read(this.items, k));
+      }
+
+      RawBuffer.shift(mut this.items, this.head, 0, tail);
+
+      for (let mut k: usize = 0; k < wrapped; k = k + 1) {
+        RawBuffer.write(mut this.items, tail + k, RawBuffer.read(held, k));
+      }
+
+      RawBuffer.freeScratch(mut held, wrapped);
+      this.head = 0;
+    }
+    else {
+      if (this.head > 0) {
+        RawBuffer.shift(mut this.items, this.head, 0, this.count);
+        this.head = 0;
+      }
+    }
+
+    return RawBuffer.slice(this.items, this.count);
+  }
+
+  // Destroys the elements back first.
+  let clear(this) {
+    while (this.count > 0) {
+      this.count = this.count - 1;
+      let gone = RawBuffer.read(this.items, dequeSlot(this.head, this.capacity, this.count));
+    }
+
+    this.head = 0;
+  }
+
+  // Destroys the elements front first, then frees the buffer.
+  let drop(this) {
+    while (this.count > 0) {
+      let gone = RawBuffer.read(this.items, this.head);
+      this.head = dequeSlot(this.head, this.capacity, 1);
+      this.count = this.count - 1;
+    }
+
+    RawBuffer.free(mut this.items, this.capacity);
+  }
+
+  when Index<usize> {
+    let index(this, at) {
+      if (at >= this.count) {
+        panic("index out of bounds");
+      }
+
+      return RawBuffer.at(this.items, dequeSlot(this.head, this.capacity, at));
+    }
+  }
+
+  when IndexMut<usize> {
+    let indexMut(this, at) {
+      if (at >= this.count) {
+        panic("index out of bounds");
+      }
+
+      return RawBuffer.atMut(mut this.items, dequeSlot(this.head, this.capacity, at));
+    }
+  }
+}
+
+// Whether `a` is above `b` by `Ord`.
+let heapAbove<T: Ord>(a: T, b: T): bool {
+  return match (a.cmp(b)) {
+    | Less    => { false }
+    | Equal   => { false }
+    | Greater => { true }
+  };
+}
+
+// Moves the element at `at` up while it is above its parent.
+let heapUp<T: Ord, A: Allocator>(mut v: Vec<T, A>, at: usize): unit {
+  let mut i = at;
+
+  while (i > 0) {
+    let parent = (i - 1) / 2;
+
+    if (!heapAbove(v[i], v[parent])) {
+      return;
+    }
+
+    Slice.swap(mut v, i, parent);
+    i = parent;
+  }
+}
+
+// Moves the element at `at` down, among the first `n`, while a child is
+// above it.
+let heapDown<T: Ord, A: Allocator>(mut v: Vec<T, A>, at: usize, n: usize): unit {
+  let mut i = at;
+
+  while (true) {
+    let left = 2 * i + 1;
+
+    if (left >= n) {
+      return;
+    }
+
+    let mut child = left;
+
+    if (left + 1 < n && heapAbove(v[left + 1], v[left])) {
+      child = left + 1;
+    }
+
+    if (!heapAbove(v[child], v[i])) {
+      return;
+    }
+
+    Slice.swap(mut v, i, child);
+    i = child;
+  }
+}
+
+impl<T: Ord> PriorityQueue<T> = {
+  let new() { return PriorityQueue { items: Vec.new() }; }
+  let withCapacity(n) { return PriorityQueue { items: Vec.withCapacity(n) }; }
+}
+
+impl<T: Ord, A: Allocator> PriorityQueue<T, A> = {
+  let newIn(a) { return PriorityQueue { items: Vec.newIn(a) }; }
+  let len(this) { return Vec.len(this.items); }
+  let peek(this) { return Vec.get(this.items, 0); }
+
+  let push(this, x) {
+    Vec.push(mut this.items, move x);
+    heapUp(mut this.items, Vec.len(this.items) - 1);
+  }
+
+  // The last element takes the top's place and moves down.
+  let pop(this) {
+    let n = Vec.len(this.items);
+
+    if (n == 0) {
+      return Option.None;
+    }
+
+    let top = Vec.swapRemove(mut this.items, 0);
+    heapDown(mut this.items, 0, n - 1);
+    return Option.Some { value: top };
+  }
+
+  let clear(this) { Vec.clear(mut this.items); }
+
+  // Heap sort: the top goes to the end of the heap, which shrinks by one.
+  let intoSortedVec(this) {
+    let mut v = this.items;
+
+    for (let mut end = Vec.len(v); end > 1; end = end - 1) {
+      Slice.swap(mut v, 0, end - 1);
+      heapDown(mut v, 0, end - 1);
+    }
+
+    return v;
+  }
+}
+
+// The number of bits set in `x`, by adding them in ever wider groups.
+let bitsSet(x: u64): usize {
+  let pairs = x - (x >> 1 & 0x5555_5555_5555_5555);
+  let nibbles = (pairs & 0x3333_3333_3333_3333) + (pairs >> 2 & 0x3333_3333_3333_3333);
+  let bytes = nibbles + (nibbles >> 4) & 0x0F0F_0F0F_0F0F_0F0F;
+  return usize.fromLossy(bytes.wrappingMul(0x0101_0101_0101_0101) >> 56);
+}
+
+// Bit `n % 64` of a word.
+let bitOf(n: usize): u64 {
+  let one: u64 = 1;
+  return one << u32.fromLossy(n % 64);
+}
+
+impl BitSet = {
+  let new() { return BitSet { words: Vec.new() }; }
+}
+
+impl<A: Allocator> BitSet<A> = {
+  let newIn(a) { return BitSet { words: Vec.newIn(a) }; }
+
+  let insert(this, n) {
+    let w = n / 64;
+
+    if (w >= Vec.len(this.words)) {
+      Vec.reserve(mut this.words, w + 1 - Vec.len(this.words));
+
+      while (Vec.len(this.words) <= w) {
+        Vec.push(mut this.words, 0);
+      }
+    }
+
+    let bit = bitOf(n);
+    let word: u64 = this.words[w];
+
+    if (word & bit != 0) {
+      return false;
+    }
+
+    this.words[w] = word | bit;
+    return true;
+  }
+
+  let remove(this, n) {
+    let w = n / 64;
+
+    if (w >= Vec.len(this.words)) {
+      return false;
+    }
+
+    let bit = bitOf(n);
+    let word: u64 = this.words[w];
+
+    if (word & bit == 0) {
+      return false;
+    }
+
+    this.words[w] = word ^ bit;
+    return true;
+  }
+
+  let contains(this, n) {
+    let w = n / 64;
+
+    if (w >= Vec.len(this.words)) {
+      return false;
+    }
+
+    let word: u64 = this.words[w];
+    return word & bitOf(n) != 0;
+  }
+
+  let count(this) {
+    let mut total: usize = 0;
+
+    for (let word in this.words) {
+      total = total + bitsSet(word);
+    }
+
+    return total;
+  }
+
+  // From word `start / 64`, shifted past the bits below `start`, to the
+  // first word with a bit set; then its lowest bit.
+  let next(this, start) {
+    let mut w = start / 64;
+    let mut shift = start % 64;
+
+    while (w < Vec.len(this.words)) {
+      let word: u64 = this.words[w];
+      let mut rest = word >> u32.fromLossy(shift);
+
+      if (rest != 0) {
+        while (rest & 1 == 0) {
+          rest = rest >> 1;
+          shift = shift + 1;
+        }
+
+        return Option.Some { value: w * 64 + shift };
+      }
+
+      w = w + 1;
+      shift = 0;
+    }
+
+    return Option.None;
+  }
+
+  let clear(this) { Vec.clear(mut this.words); }
+
+  let union<B>(this, other) {
+    let theirs = Vec.len(other.words);
+
+    if (theirs > Vec.len(this.words)) {
+      Vec.reserve(mut this.words, theirs - Vec.len(this.words));
+
+      while (Vec.len(this.words) < theirs) {
+        Vec.push(mut this.words, 0);
+      }
+    }
+
+    for (let mut i: usize = 0; i < theirs; i = i + 1) {
+      let word: u64 = this.words[i];
+      let otherWord: u64 = other.words[i];
+      this.words[i] = word | otherWord;
+    }
+  }
+
+  let intersection<B>(this, other) {
+    let theirs = Vec.len(other.words);
+
+    for (let mut i: usize = 0; i < Vec.len(this.words); i = i + 1) {
+      if (i < theirs) {
+        let word: u64 = this.words[i];
+        let otherWord: u64 = other.words[i];
+        this.words[i] = word & otherWord;
+      }
+      else {
+        this.words[i] = 0;
+      }
+    }
+  }
+
+  let difference<B>(this, other) {
+    let theirs = Vec.len(other.words);
+
+    for (let mut i: usize = 0; i < Vec.len(this.words) && i < theirs; i = i + 1) {
+      let word: u64 = this.words[i];
+      let otherWord: u64 = other.words[i];
+      this.words[i] = word ^ (word & otherWord);
+    }
+  }
+
+  // A word one set has and the other doesn't must be 0.
+  when Eq {
+    let eq(this, other) {
+      let mine = Vec.len(this.words);
+      let theirs = Vec.len(other.words);
+      let mut i: usize = 0;
+
+      while (i < mine || i < theirs) {
+        let mut a: u64 = 0;
+        let mut b: u64 = 0;
+
+        if (i < mine) {
+          a = this.words[i];
+        }
+
+        if (i < theirs) {
+          b = other.words[i];
+        }
+
+        if (a != b) {
+          return false;
+        }
+
+        i = i + 1;
+      }
+
+      return true;
+    }
+  }
+}

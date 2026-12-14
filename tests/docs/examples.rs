@@ -420,15 +420,64 @@ fn shown(pins: &BTreeSet<(usize, String)>) -> String {
         .join(" ")
 }
 
-fn example_pages() -> Vec<PathBuf> {
+/// The parts the examples are checked in, each a test of its own, so that
+/// none takes more than the suite's time limit alone (AGENTS.md "Heavy
+/// runs"): a part is the pages under its folders of `docs/`. Every page is
+/// in exactly one part.
+const PARTS: [(&str, &[&str]); 4] = [
+    ("learn", &["learn/"]),
+    ("memory", &["design/02-memory/"]),
+    ("syntax", &["design/06-syntax/", "design/07-validation/"]),
+    (
+        "design",
+        &[
+            "design/00-intro.md",
+            "design/01-foundation/",
+            "design/03-functional/",
+            "design/04-compiler/",
+            "design/05-tooling/",
+        ],
+    ),
+];
+
+/// Every page with examples, as its path under `docs/` with `/` between
+/// folders.
+fn all_example_pages() -> Vec<String> {
     let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs");
     let mut pages = Vec::new();
     super::files_with(&docs.join("learn"), &["md"], &mut pages);
     super::files_with(&docs.join("design"), &["md"], &mut pages);
+    pages
+        .iter()
+        .map(|page| {
+            let relative = page.strip_prefix(&docs).unwrap_or(page);
+            relative
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/")
+        })
+        .collect()
+}
+
+/// The parts that hold `page`.
+fn parts_of(page: &str) -> Vec<&'static str> {
+    PARTS
+        .iter()
+        .filter(|(_, folders)| folders.iter().any(|folder| page.starts_with(folder)))
+        .map(|(name, _)| *name)
+        .collect()
+}
+
+/// The pages of `part`, less those `STRUCK_DOCS_ONLY` leaves out.
+fn example_pages(part: &str) -> Vec<PathBuf> {
+    let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs");
     let only = std::env::var("STRUCK_DOCS_ONLY").unwrap_or_default();
     let wanted: Vec<&str> = only.split(',').filter(|text| !text.is_empty()).collect();
-    pages
+    all_example_pages()
         .into_iter()
+        .filter(|page| parts_of(page).contains(&part))
+        .map(|page| docs.join(page))
         .filter(|page| {
             let shown = page.display().to_string();
             wanted.is_empty() || wanted.iter().any(|text| shown.contains(text))
@@ -437,10 +486,46 @@ fn example_pages() -> Vec<PathBuf> {
 }
 
 #[test]
-fn accepts_every_docs_example_with_the_codes_it_pins() {
+fn accepts_every_example_page_in_exactly_one_part() {
+    let wrong: Vec<String> = all_example_pages()
+        .into_iter()
+        .filter_map(|page| {
+            let parts = parts_of(&page);
+            (parts.len() != 1).then(|| format!("{page}: in {parts:?}"))
+        })
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "each page of `docs/learn/` and `docs/design/` is in exactly one part of `PARTS`:\n{}",
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn accepts_every_learn_example_with_the_codes_it_pins() {
+    check_part("learn");
+}
+
+#[test]
+fn accepts_every_memory_example_with_the_codes_it_pins() {
+    check_part("memory");
+}
+
+#[test]
+fn accepts_every_syntax_example_with_the_codes_it_pins() {
+    check_part("syntax");
+}
+
+#[test]
+fn accepts_every_other_design_example_with_the_codes_it_pins() {
+    check_part("design");
+}
+
+/// Checks every example of the pages of `part`.
+fn check_part(part: &str) {
     let docs = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut units: Vec<(String, Vec<Block>, usize)> = Vec::new();
-    for page in example_pages() {
+    for page in example_pages(part) {
         let text = fs::read_to_string(&page).expect("the page is readable");
         let blocks: Vec<Block> = blocks_of(&text)
             .into_iter()
@@ -459,7 +544,10 @@ fn accepts_every_docs_example_with_the_codes_it_pins() {
     }
     let next = AtomicUsize::new(0);
     let workers = std::thread::available_parallelism().map_or(4, usize::from);
-    let scratch = std::env::temp_dir().join(format!("struck-docs-examples-{}", std::process::id()));
+    let scratch = std::env::temp_dir().join(format!(
+        "struck-docs-examples-{part}-{}",
+        std::process::id()
+    ));
     let mut failures: Vec<String> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|worker| {

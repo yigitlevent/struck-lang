@@ -598,6 +598,35 @@ fn rejects_a_destructor_that_allocates() {
 }
 
 #[test]
+fn rejects_a_destructor_that_grows_a_deque() {
+    let codes = check_codes(
+        BIN,
+        "impl Bin = { let drop(mut this) {\
+             let mut d: Deque<i32> = Deque.new();\
+             d.pushBack(this.value);\
+             d.pushFront(this.value);\
+         } }",
+    );
+    assert_eq!(codes, ["O0008", "O0008"]);
+}
+
+#[test]
+fn rejects_a_destructor_that_grows_a_heap_or_a_bit_set() {
+    let codes = check_codes(
+        BIN,
+        "impl Bin = { let drop(mut this) {\
+             let mut q: PriorityQueue<i32> = PriorityQueue.new();\
+             q.push(this.value);\
+             let mut s = BitSet.new();\
+             let grew = s.insert(3);\
+             let t = BitSet.new();\
+             s.union(t);\
+         } }",
+    );
+    assert_eq!(codes, ["O0008", "O0008", "O0008"]);
+}
+
+#[test]
 fn accepts_a_destructor_with_io_it_declares() {
     let codes = check_codes(
         "type Bin = { value: i32; } impl Bin = { let drop(mut this): unit; }",

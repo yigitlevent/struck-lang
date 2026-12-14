@@ -34,7 +34,7 @@
 | # | Item | Preq. | Work | Estimate | Complexity | Impact | Why it matters |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | <a id="row-4"></a>4 | `UnorderedMap`, `OrderedMap` and their sets | — | The two maps of 02 §07.03, with their hashing and ordering traits (hashing with `Hash64`, 02 §07.06.12), written in Struck over the private memory types like `Vec`; and the sets `UnorderedSet` and `OrderedSet`, each a map with no value (02 §07.03 doesn't name them: add them there); interpreter and native tests. | 1–2 weeks | High | High | Programs need keyed lookup; there is no map or set today. |
-| <a id="row-133"></a>133 | Double-ended queue, priority queue and bit set | — | `Deque<T>` (a ring buffer), `PriorityQueue<T: Ord>` (a binary heap) and `BitSet`, written in Struck over the private memory types like `Vec`. The enum-keyed form of the draft [Enum-indexed arrays and bit sets](11-drafts.md#enum-indexed-arrays-and-bit-sets-row-210) is row 210; the row checks that this `BitSet` doesn't block it. Docs: 02 §07.03. | 1 week | Medium | Medium | Queues, schedulers and graph searches need them. |
+| <a id="row-290"></a>290 | `for` over a deque, a heap and a bit set | [285](#row-285) | `Deque.sequence` (front to back, by an index the step moves on), `PriorityQueue.sequence` (heap order) and `BitSet.sequence` (rising order), each over row 285's `Sequence.unfold`, so a `for` loop and the sequence steps take them as they take a `Vec`. Docs: 02 §07.06.16. | 1 day | Low | Medium | `Deque.asSlice` moves the elements to iterate them, and `BitSet.next` is a hand-written loop. |
 
 ## Hashing, random numbers and cryptography
 

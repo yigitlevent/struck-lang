@@ -450,6 +450,13 @@ fn accepts_the_same_allocating_operations_as_before() {
         "Table.tryAdd",
         "Table.addHandle",
         "Table.tryAddHandle",
+        "Deque.withCapacity",
+        "Deque.pushBack",
+        "Deque.pushFront",
+        "PriorityQueue.withCapacity",
+        "PriorityQueue.push",
+        "BitSet.insert",
+        "BitSet.union",
     ];
     assert_same_set(&before, |known| known.allocates);
 }
@@ -465,6 +472,8 @@ fn accepts_the_same_element_dropping_operations_as_before() {
         "Vec.zip",
         "Vec.clear",
         "Vec.retain",
+        "Deque.clear",
+        "PriorityQueue.clear",
         "RawShared.destroy",
         "Sequence.filter",
         "Sequence.find",
@@ -848,6 +857,48 @@ let main(): i32 {
             && found[0].1.contains("`Sha256`")
             && found[0].1.contains("`collections`"),
         "only `Sha256` needs a layer {found:?}"
+    );
+}
+
+/// 02 §07.03.06: `Deque`, `PriorityQueue` and `BitSet` are `collections`;
+/// `Reverse` is `core`.
+#[test]
+fn rejects_the_queues_and_bit_set_without_the_collections_layer() {
+    let project = TempProject::with_source(
+        "layers-queues",
+        "let make(): unit {
+  let d: Deque<i32> = Deque.new();
+  let q: PriorityQueue<i32> = PriorityQueue.new();
+  let s = BitSet.new();
+}
+
+let main(): i32 {
+  let r = Reverse { value: 1 };
+  return r.value;
+}",
+    );
+    project.write(
+        "struck.json",
+        r#"{ "name": "demo", "version": "0.1.0", "stl": ["core"] }"#,
+    );
+    let diagnostics = diagnostics_of(&project);
+    let layered: Vec<&str> = diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == "M0007")
+        .map(|diagnostic| diagnostic.message.as_str())
+        .collect();
+    for name in ["Deque", "PriorityQueue", "BitSet"] {
+        assert!(
+            layered
+                .iter()
+                .any(|message| message.contains(&format!("`{name}`"))
+                    && message.contains("`collections`")),
+            "{name}: {layered:?}"
+        );
+    }
+    assert!(
+        !layered.iter().any(|message| message.contains("`Reverse`")),
+        "`Reverse` is `core` {layered:?}"
     );
 }
 

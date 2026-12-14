@@ -234,11 +234,11 @@ These sections came from the former document 08, Future extensions. Each one is 
 **Extension.** Two prelude types, taken from Odin's `[Enum]T` and `bit_set[Enum]`:
 
 - `EnumArray<E, T>` holds one `T` per case of `E`. Its literal must name every case, and leaving one out is an exhaustiveness error like a `match` without an arm. `colors[Color.Red]` never fails a bounds check.
-- `BitSet<E>` holds one bit per case of `E`, stored in the smallest unsigned integer that fits. It has `insert`, `remove`, `contains` and the set operators through the standard operator traits.
+- `EnumSet<E>` holds one bit per case of `E`, stored in the smallest unsigned integer that fits. It has `insert`, `remove`, `contains` and the set operators through the standard operator traits.
 
 ```struck
 let names: EnumArray<Color, str> = EnumArray { Red: "red"; Green: "green"; Blue: "blue"; };
-let mut seen: BitSet<Color> = BitSet.empty();
+let mut seen: EnumSet<Color> = EnumSet.empty();
 seen.insert(Color.Red);
 ```
 
@@ -248,7 +248,7 @@ seen.insert(Color.Red);
 
 1. **Literal form.** Does `EnumArray` need its own literal, or can it be built with `EnumArray.fromFn(f)`, which calls `f` once per case?
 2. **Case codes.** When cases have numeric codes (`| Ok = 200`), is the array still dense, indexed by case order rather than by code?
-3. **Layout.** Both types should have a fixed layout that `layout.inspect` reports, so `BitSet` can cross `extern "C"` as an integer.
+3. **Layout.** Both types should have a fixed layout that `layout.inspect` reports, so `EnumSet` can cross `extern "C"` as an integer. It is named apart from the growable `BitSet` of `usize` (02 §07.03.06).
 
 ### Abort cleanup (row 236)
 
