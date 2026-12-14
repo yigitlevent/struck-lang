@@ -1,5 +1,40 @@
 # Changelog
 
+## [0.5.0](https://github.com/yigitlevent/struck-lang/compare/struck-v0.4.0...struck-v0.5.0) (2026-12-14)
+
+
+### Features
+
+* add Random, the Integer bound, Slice.swap and system entropy ([4d4afa7](https://github.com/yigitlevent/struck-lang/commit/4d4afa7a1bdd18890e26a3b3d991e01e84bb17d9))
+* allow a leading `|` before a match arm and format every arm with it ([f33d3e2](https://github.com/yigitlevent/struck-lang/commit/f33d3e2ace0210ebff111c0c84a273bbc1634d9c))
+* bit operators on integers ([01881d4](https://github.com/yigitlevent/struck-lang/commit/01881d441a888a89ea21bb186df1c2f7e26951e8))
+* compiler-known operations as function values ([13c480f](https://github.com/yigitlevent/struck-lang/commit/13c480fe9a425a50bc305449227016a84cd5ddd1))
+* fix the bugs found while writing the learn book ([de0ac1e](https://github.com/yigitlevent/struck-lang/commit/de0ac1e02b177c827eab56508e608d7eaf87fc8f))
+* **ownership:** a method call lends only the fields the method uses ([c5cf123](https://github.com/yigitlevent/struck-lang/commit/c5cf123572ed22220bfd72f0cd1227736bb170cb))
+* **stl:** Checked&lt;T&gt; for checked arithmetic over several steps ([63ad37d](https://github.com/yigitlevent/struck-lang/commit/63ad37d80a5ca046bbff1d0f5357c673ed69a24d))
+* **stl:** Math functions and constants ([00a73a8](https://github.com/yigitlevent/struck-lang/commit/00a73a8712334ace9939ac2efa4c8d7365fbf654))
+* **stl:** process arguments, environment and exit ([e66f39f](https://github.com/yigitlevent/struck-lang/commit/e66f39f0e8e2e07426b6843b611e42987eda613f))
+* **stl:** Reader and Writer traits with buffered adapters ([c2e9d81](https://github.com/yigitlevent/struck-lang/commit/c2e9d81659e5360f4b4a612b069c913733666c4f))
+
+
+### Bug fixes
+
+* bind a choice between string literals with a let ([b4a21df](https://github.com/yigitlevent/struck-lang/commit/b4a21dff8efb1eb17735af414140d738e27bd330))
+* break a long chain of binary operators in the formatter ([9c5d82a](https://github.com/yigitlevent/struck-lang/commit/9c5d82a659e29242c18894bc41abd0ca641c9c1a))
+* check name case in the standard library ([15786ed](https://github.com/yigitlevent/struck-lang/commit/15786edf30a7ca0c14727778ac3e7ed270cf03ca))
+* format a method named `from` with a tight `(` ([8caabe5](https://github.com/yigitlevent/struck-lang/commit/8caabe5774940d328e20e666ee0b39e8d9ebcfad))
+* lend a temporary String to a str parameter ([10dd7f9](https://github.com/yigitlevent/struck-lang/commit/10dd7f94afdd8d7643e0fd53747252099ed2cdfe))
+* let a label outlive a temporary argument ([8328a46](https://github.com/yigitlevent/struck-lang/commit/8328a469978b2e53b20481bd4b6ea43d9ad9e819))
+* lower long Array.filled and Vec.from as loops ([890902f](https://github.com/yigitlevent/struck-lang/commit/890902f5605fa15a03ed5b483e51f5b96a158de2))
+* make the design pages and the compiler agree ([2e666d7](https://github.com/yigitlevent/struck-lang/commit/2e666d781011c834d87e69c2ac9f576f8bdeccf7))
+* point a missing `return` at the value, with a repair ([8390bc2](https://github.com/yigitlevent/struck-lang/commit/8390bc204ac51a56fe133c3a3a2d56a2c00d1045))
+* point a missing `return` at the value, with a repair ([b056d14](https://github.com/yigitlevent/struck-lang/commit/b056d149adf9ad900fe0f9f4f2be15d00999a063))
+* read a view branch beside a value in match, if and ?: ([240ab98](https://github.com/yigitlevent/struck-lang/commit/240ab98e0b079dbfcdb72a44032ca4c8630af8b3))
+* read a view on the right of a compound assignment ([8c2e4a5](https://github.com/yigitlevent/struck-lang/commit/8c2e4a5e828630437bdaa7125fe7805596f44010))
+* report a method of a layer left out as M0007 ([a5eaecb](https://github.com/yigitlevent/struck-lang/commit/a5eaecbddda027f27ab98b3e1fc5bf2f28d2288c))
+* treat a `str` element of a `Slice<str>` as a `str` ([f33d3e2](https://github.com/yigitlevent/struck-lang/commit/f33d3e2ace0210ebff111c0c84a273bbc1634d9c))
+* **typecheck:** lend a generic call's result to a read parameter ([73a6db8](https://github.com/yigitlevent/struck-lang/commit/73a6db890df338e97ecdfecc9628c747f98c237b))
+
 ## [0.4.0](https://github.com/yigitlevent/struck-lang/compare/struck-v0.3.0...struck-v0.4.0) (2026-12-12)
 
 

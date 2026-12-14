@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.0](https://github.com/yigitlevent/struck-lang/compare/vscode-v0.2.0...vscode-v0.3.0) (2026-12-14)
+
+
+### Features
+
+* bit operators on integers ([01881d4](https://github.com/yigitlevent/struck-lang/commit/01881d441a888a89ea21bb186df1c2f7e26951e8))
+* fix the bugs found while writing the learn book ([de0ac1e](https://github.com/yigitlevent/struck-lang/commit/de0ac1e02b177c827eab56508e608d7eaf87fc8f))
+
 ## [0.2.0](https://github.com/yigitlevent/struck-lang/compare/vscode-v0.1.0...vscode-v0.2.0) (2026-12-12)
 
 
