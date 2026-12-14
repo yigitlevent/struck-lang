@@ -15,7 +15,9 @@ pub(super) mod collections;
 mod convert;
 mod derived;
 mod fused;
+mod math;
 mod pointer;
+mod process;
 pub(super) mod sequence;
 mod shared;
 mod threads;
@@ -600,11 +602,20 @@ impl<'a> Interpreter<'a> {
             temporaries: Vec::new(),
         });
         let result = self.scoped(|this| {
+            let mut lent = Vec::new();
             for (parameter, argument) in parameters.iter().zip(arguments) {
                 let argument = this.loaded_copy(module, parameter, argument)?;
+                let argument = this.lent_value(module, parameter, argument, &mut lent);
                 this.declare(parameter.id, argument);
             }
-            this.block(body)
+            let result = this.block(body);
+            // A value lent for the call is the caller's, given away: it is
+            // destroyed when the call ends.
+            for held in lent {
+                let value = std::mem::replace(&mut *held.borrow_mut(), Value::Moved);
+                this.release(value)?;
+            }
+            result
         });
         self.frames.pop();
         match result {
@@ -650,6 +661,47 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    /// `argument` for a parameter that reads its value through a view: a
+    /// function given where a bound passes the value is called with the
+    /// value, and the call lends it (03 §09.01 "Methods as values"). The
+    /// value's slot goes on `lent`.
+    fn lent_value(
+        &self,
+        module: ModuleId,
+        parameter: &Parameter,
+        argument: Value<'a>,
+        lent: &mut Vec<Slot<'a>>,
+    ) -> Value<'a> {
+        // Only a value with parts is read through a place; a scalar or a
+        // `str` is read as it is.
+        let aggregate = matches!(
+            argument,
+            Value::Record { .. }
+                | Value::Variant { .. }
+                | Value::Seq { .. }
+                | Value::Box { .. }
+                | Value::Shared(_)
+        );
+        if !aggregate || parameter.mode != crate::ast::ParameterMode::Read {
+            return argument;
+        }
+        let key = NodeKey {
+            module,
+            node: parameter.id,
+        };
+        match self.checked.analysis.types.local_types.get(&key) {
+            Some(Type::Reference { mutable: false, .. }) => {
+                let held = slot(argument);
+                lent.push(held.clone());
+                Value::Ref(Place {
+                    slot: held,
+                    path: Vec::new(),
+                })
+            }
+            _ => argument,
+        }
+    }
+
     /// Calls `callee`, which the call owns: a closure is destroyed after
     /// it, with what it moved in once no copy of it is left.
     fn call_value(
@@ -664,6 +716,34 @@ impl<'a> Interpreter<'a> {
     /// Calls `callee`; `owned` says whether the call destroys it, not when
     /// it is only borrowed.
     fn call_callee(
+        &mut self,
+        callee: Value<'a>,
+        arguments: Vec<Value<'a>>,
+        range: SourceRange,
+        owned: bool,
+    ) -> Eval<'a, Value<'a>> {
+        // An abort inside the standard library reports the call in the
+        // program that reached it; one in a destructor a drop ran reports
+        // its own place (03 §09.05).
+        let library = match &callee {
+            Value::Function(module, _) => self.checked.resolved.modules[module.0 as usize]
+                .module_path
+                .first()
+                .is_some_and(|name| name == crate::project::PRELUDE_MODULE),
+            _ => false,
+        };
+        let at = (library && !is_prelude_path(&range.path)).then(|| range.clone());
+        let result = self.call_callee_here(callee, arguments, range, owned);
+        match (result, at) {
+            (Err(Flow::Abort(mut abort)), Some(at)) if is_prelude_path(&abort.range().path) => {
+                abort.set_range(at);
+                Err(Flow::Abort(abort))
+            }
+            (result, _) => result,
+        }
+    }
+
+    fn call_callee_here(
         &mut self,
         callee: Value<'a>,
         arguments: Vec<Value<'a>>,
@@ -708,6 +788,7 @@ impl<'a> Interpreter<'a> {
                 result
             }
             Value::Builtin(name) => self.builtin_method(&name, arguments, range),
+            Value::Operation(module, site) => self.operation_value(module, site, arguments, range),
             Value::Checked {
                 module,
                 function,
@@ -1001,6 +1082,21 @@ impl<'a> Interpreter<'a> {
                 };
                 return self.conversion(call, name, value);
             }
+            // `T.fromLossy(n)` in a body generic over `T: Integer`, where
+            // `T` is a number type in this call (01 §05.04.09).
+            if crate::typecheck::conversions::is_number_conversion(name)
+                && arguments.len() + usize::from(first.is_some()) == 1
+                && self
+                    .parameter_type(base)
+                    .is_some_and(|ty| crate::typecheck::is_numeric(&ty))
+            {
+                let value = match (first, arguments.first()) {
+                    (Some(value), _) => value,
+                    (None, Some(argument)) => self.expression(argument)?,
+                    (None, None) => return fault(format!("`{name}` is missing its number")),
+                };
+                return self.instance_conversion(call, name, value);
+            }
             // `M.unit()` in a body generic over `M`: the type `M` stands
             // for in this call, a named type or a builtin one with its own
             // impl (`impl Arith for i64`).
@@ -1053,6 +1149,16 @@ impl<'a> Interpreter<'a> {
                     }
                 }
                 let method = self.method(&ty, name)?;
+                // The impl the checker picked, where several give `name`
+                // (01 §05.04.04 "Choosing the impl").
+                let wanted = self
+                    .checked
+                    .analysis
+                    .types
+                    .method_calls
+                    .get(&self.key(callee.id))
+                    .map(|call| call.trait_arguments.clone());
+                let method = self.pick_overload(method, &ty, base, name, wanted.as_deref());
                 let arguments = self.arguments(Vec::new(), first, arguments)?;
                 // A collection operation runs here; a partial application
                 // calls the prelude body, which comes back here.
@@ -1347,7 +1453,18 @@ impl<'a> Interpreter<'a> {
         if values.iter().any(Option::is_none) {
             return unsupported("a partial application of a box constructor");
         }
-        let mut values = values.into_iter().flatten();
+        self.allocate_values(name, values.into_iter().flatten().collect(), range)
+    }
+
+    /// `Box.name` called with `values`: the value, then the allocator of
+    /// an `In` form.
+    fn allocate_values(
+        &mut self,
+        name: &str,
+        values: Vec<Value<'a>>,
+        range: SourceRange,
+    ) -> Eval<'a, Value<'a>> {
+        let mut values = values.into_iter();
         let (Some(value), allocator) = (values.next(), values.next()) else {
             return fault(format!("`Box.{name}` without a value"));
         };
@@ -1543,6 +1660,9 @@ impl<'a> Interpreter<'a> {
                     _ => return unsupported(format!("`{name}` on an integer")),
                 };
                 let ty = *ty;
+                if let ("rotateLeft" | "rotateRight", Some(n)) = (name, b) {
+                    return Ok(Value::Int(ty.rotate(*a, n, name == "rotateLeft"), ty));
+                }
                 let (operation, b) = match (name, b) {
                     ("wrappingNeg", None) => ("neg", 0),
                     ("checkedNeg", None) => {
@@ -1892,13 +2012,8 @@ impl<'a> Interpreter<'a> {
             place = target;
         }
         if let Value::Record { ty, .. } | Value::Variant { ty, .. } = &left {
-            let name = match op {
-                BinaryOperator::Add => "addAssign",
-                BinaryOperator::Subtract => "subAssign",
-                BinaryOperator::Multiply => "mulAssign",
-                BinaryOperator::Divide => "divAssign",
-                BinaryOperator::Remainder => "remAssign",
-                _ => return fault("compound assignment operator"),
+            let Some(name) = op.trait_method(true) else {
+                return fault("compound assignment operator");
             };
             let method = self.operator_overload(ty, target, target, name)?;
             let range = self.range(target.span);
@@ -1948,6 +2063,8 @@ impl<'a> Interpreter<'a> {
                 let value = peek(&place)?;
                 match followed(&value) {
                     Some(target) => Ok(Some(target)),
+                    // A scalar given where a view is read is read as it is.
+                    None if is_scalar(&value) => Ok(Some(place)),
                     None => fault(format!("dereference of `{value}`")),
                 }
             }
@@ -2178,6 +2295,61 @@ impl<'a> Interpreter<'a> {
 
     /// `value.name`: a variant or a method of a named type, else a field,
     /// read in place when `value` has one.
+    /// Whether `value.name` names a number conversion (`i64.from`) or a
+    /// box constructor (`Box.new`), which the checker types at the call.
+    fn names_operation(&self, value: &'a Expression, name: &str) -> bool {
+        let conversion = crate::typecheck::conversions::is_number_conversion(name)
+            && matches!(&value.kind, ExpressionKind::Name(ty) if crate::typecheck::is_number_type_name(ty))
+            && !matches!(
+                self.index.references.get(&self.key(value.id)),
+                Some(ReferenceTarget::Local { .. })
+            );
+        let site_typed = |ty: &SymbolKey| {
+            crate::typecheck::is_box(ty) && crate::typecheck::is_box_constructor_name(name)
+                || crate::typecheck::is_prelude_type(ty, "Array") && name == "filled"
+                || crate::typecheck::is_prelude_type(ty, "Arena") && name == "new"
+        };
+        conversion || self.named_type(value).is_some_and(|ty| site_typed(&ty))
+    }
+
+    /// A call of the operation named as a value at `site` (03 §09.01
+    /// rule 7).
+    fn operation_value(
+        &mut self,
+        module: ModuleId,
+        site: &'a Expression,
+        arguments: Vec<Value<'a>>,
+        range: SourceRange,
+    ) -> Eval<'a, Value<'a>> {
+        let ExpressionKind::Field { name, .. } = &site.kind else {
+            return fault("an operation value names no operation");
+        };
+        if crate::typecheck::conversions::is_number_conversion(name) {
+            let mut arguments = arguments.into_iter();
+            let (Some(value), None) = (arguments.next(), arguments.next()) else {
+                return fault(format!("`{name}` takes one number"));
+            };
+            return self.conversion_value(module, site, name, value);
+        }
+        if name == "new" && arguments.is_empty() {
+            return Ok(Value::Arena(Rc::new(Cell::new(0))));
+        }
+        if name == "filled" {
+            let result = match self.index.types.get(&NodeKey {
+                module,
+                node: site.id,
+            }) {
+                Some(Type::Function(_, result)) => Some((**result).clone()),
+                _ => None,
+            };
+            let Some(value) = arguments.into_iter().next() else {
+                return fault("`Array.filled` takes one value");
+            };
+            return collections::filled(value, result.as_ref(), range);
+        }
+        self.allocate_values(name, arguments, range)
+    }
+
     fn field_value(
         &mut self,
         expression: &'a Expression,
@@ -2185,6 +2357,9 @@ impl<'a> Interpreter<'a> {
         name: &'a str,
         key: NodeKey,
     ) -> Eval<'a, Value<'a>> {
+        if self.names_operation(value, name) {
+            return Ok(Value::Operation(self.module(), expression));
+        }
         if let Some(ty) = self.named_type(value) {
             if self.has_variant(&ty, name) {
                 return Ok(Value::Variant {
@@ -2194,6 +2369,14 @@ impl<'a> Interpreter<'a> {
                 });
             }
             let method = self.method(&ty, name)?;
+            let wanted = self
+                .checked
+                .analysis
+                .types
+                .method_calls
+                .get(&self.key(expression.id))
+                .map(|call| call.trait_arguments.clone());
+            let method = self.pick_overload(method, &ty, value, name, wanted.as_deref());
             let checked =
                 crate::project::index_check(&ty.name, name) != crate::project::IndexCheck::None;
             if checked && crate::typecheck::is_prelude_type(&ty, &ty.name) {
@@ -2546,6 +2729,7 @@ impl<'a> Interpreter<'a> {
                         self.frame().temporaries.push(slot(shared));
                         self.read(&place, key, Take::Value)
                     }
+                    scalar if is_scalar(&scalar) => Ok(scalar),
                     other => fault(format!("dereference of `{other}`")),
                 }
             }
@@ -2585,6 +2769,9 @@ impl<'a> Interpreter<'a> {
                 let value = through_borrowed_this(self.expression(operand)?)?;
                 match (operator, value) {
                     (UnaryOperator::Not, Value::Bool(value)) => Ok(Value::Bool(!value)),
+                    (UnaryOperator::Not, Value::Int(value, ty)) => {
+                        Ok(Value::Int(ty.not(value), ty))
+                    }
                     (UnaryOperator::Negative, Value::Int(value, ty)) => match ty.negate(value) {
                         Some(negated) => Ok(Value::Int(negated, ty)),
                         None => Err(Flow::Abort(Abort::Overflow { range })),
@@ -2697,12 +2884,8 @@ impl<'a> Interpreter<'a> {
                 };
                 let (a, b) = (through_borrowed_this(a)?, through_borrowed_this(b)?);
                 if let Value::Record { .. } | Value::Variant { .. } = a {
-                    let name = match operator {
-                        BinaryOperator::Add => "add",
-                        BinaryOperator::Subtract => "sub",
-                        BinaryOperator::Multiply => "mul",
-                        BinaryOperator::Divide => "div",
-                        _ => "rem",
+                    let Some(name) = operator.trait_method(false) else {
+                        return fault(format!("`{operator:?}` on a record"));
                     };
                     return self.operator_method((expression, left), name, vec![a, b], range);
                 }
@@ -2821,6 +3004,13 @@ impl<'a> Interpreter<'a> {
         range: SourceRange,
     ) -> Eval<'a, Value<'a>> {
         match (a, b) {
+            (Value::Int(a, ty), Value::Int(b, _)) if bit_operation(operator).is_some() => {
+                let op = bit_operation(operator).expect("checked");
+                match ty.bits(op, a, b) {
+                    Some(value) => Ok(Value::Int(value, ty)),
+                    None => Err(Flow::Abort(Abort::Overflow { range })),
+                }
+            }
             (Value::Int(a, ty), Value::Int(b, _)) => {
                 let divides =
                     matches!(operator, BinaryOperator::Divide | BinaryOperator::Remainder);
@@ -3275,4 +3465,31 @@ fn builtin_key(name: String) -> SymbolKey {
         name,
         kind: crate::resolver::SymbolKind::Type,
     }
+}
+
+/// The bit operation behind a bit operator (01 §05.04.08).
+fn bit_operation(operator: BinaryOperator) -> Option<crate::integer::Bits> {
+    use crate::integer::Bits;
+    Some(match operator {
+        BinaryOperator::BitAnd => Bits::And,
+        BinaryOperator::BitOr => Bits::Or,
+        BinaryOperator::BitXor => Bits::Xor,
+        BinaryOperator::ShiftLeft => Bits::ShiftLeft,
+        BinaryOperator::ShiftRight => Bits::ShiftRight,
+        _ => return None,
+    })
+}
+
+/// A number, `bool`, `char` or `str`: a function that reads one through a
+/// view is called with the value as it is (03 §09.01 "Methods as values").
+fn is_scalar(value: &Value<'_>) -> bool {
+    matches!(
+        value,
+        Value::Bool(_) | Value::Int(..) | Value::Float(..) | Value::Char(_) | Value::Str(_)
+    )
+}
+
+/// Whether `path` is one of the prelude's two files.
+fn is_prelude_path(path: &str) -> bool {
+    path == crate::project::PRELUDE_PATH || path == crate::project::PRELUDE_CODE_PATH
 }

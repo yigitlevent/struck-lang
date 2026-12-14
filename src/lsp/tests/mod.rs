@@ -408,6 +408,11 @@ fn accepts_hover_on_method_shows_srd_signature() {
         value.contains("let sum(this): i32;") && value.contains("Adds the coordinates."),
         "the schema signature and its comment {hover}"
     );
+    // The fields of `this` the call lends (02 §06.01.08).
+    assert!(
+        value.contains("lends of `this`: reads `x`, `y`"),
+        "the receiver's fields {hover}"
+    );
 }
 
 #[test]

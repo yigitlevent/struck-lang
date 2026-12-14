@@ -72,8 +72,37 @@ impl<'a> Parser<'a> {
                 }
             }
             // `x |> f(mut $)` marks the piped value: it is `(mut x) |> f($)`,
-            // so the call sees `f(mut x)` (03 §09.04.01).
+            // so the call sees `f(mut x)` (03 §09.04.01). A `$` that comes
+            // first, marked or not, is dropped, `(mut x) |> f()`, so the
+            // stage stays a chain's step; a second `$` keeps it for P0011.
             if let ExpressionKind::Call { arguments, .. } = &mut right.kind {
+                let placeholders = arguments
+                    .iter()
+                    .filter(|argument| matches!(argument.kind, ExpressionKind::Placeholder))
+                    .count();
+                if placeholders == 1
+                    && arguments
+                        .first()
+                        .is_some_and(|first| matches!(first.kind, ExpressionKind::Placeholder))
+                {
+                    arguments.remove(0);
+                }
+                if arguments.first().is_some_and(|first| {
+                    matches!(&first.kind, ExpressionKind::Unary { operator: UnaryOperator::Mut | UnaryOperator::Move, operand } if matches!(operand.kind, ExpressionKind::Placeholder))
+                }) {
+                    let ExpressionKind::Unary { operator, .. } = arguments.remove(0).kind else {
+                        unreachable!()
+                    };
+                    let span = expression.span;
+                    expression = Expression {
+                        id: self.node_id(),
+                        kind: ExpressionKind::Unary {
+                            operator,
+                            operand: Box::new(expression),
+                        },
+                        span,
+                    };
+                }
                 for argument in arguments.iter_mut() {
                     let ExpressionKind::Unary { operator, operand } = &mut argument.kind else {
                         continue;
@@ -182,7 +211,7 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn parse_relational(&mut self) -> Option<Expression> {
-        let mut expression = self.parse_additive()?;
+        let mut expression = self.parse_bit_or()?;
         // `value is pattern`, at the precedence of a comparison (06 §15.11).
         if self.take_keyword(Keyword::Is) {
             let pattern = self.parse_or_pattern()?;
@@ -199,7 +228,10 @@ impl<'a> Parser<'a> {
                 span,
             });
         }
-        let operator = if self.take_symbol(Symbol::Less).is_some() {
+        // `x <<= 1` and `x >>= 1` are compound assignments, not comparisons.
+        let operator = if self.at_shift_assignment().is_some() {
+            None
+        } else if self.take_symbol(Symbol::Less).is_some() {
             Some(BinaryOperator::Less)
         } else if self.take_symbol(Symbol::LessEqual).is_some() {
             Some(BinaryOperator::LessEqual)
@@ -211,7 +243,7 @@ impl<'a> Parser<'a> {
             None
         };
         if let Some(operator) = operator {
-            let right = self.parse_additive()?;
+            let right = self.parse_bit_or()?;
             expression = self.binary(operator, expression, right);
             if self.at_symbol(Symbol::Less)
                 || self.at_symbol(Symbol::LessEqual)
@@ -222,6 +254,83 @@ impl<'a> Parser<'a> {
             }
         }
         Some(expression)
+    }
+
+    pub(crate) fn parse_bit_or(&mut self) -> Option<Expression> {
+        self.parse_left_associative(
+            Self::parse_bit_xor,
+            &[(Symbol::Pipe, BinaryOperator::BitOr)],
+        )
+    }
+
+    pub(crate) fn parse_bit_xor(&mut self) -> Option<Expression> {
+        self.parse_left_associative(
+            Self::parse_bit_and,
+            &[(Symbol::Caret, BinaryOperator::BitXor)],
+        )
+    }
+
+    pub(crate) fn parse_bit_and(&mut self) -> Option<Expression> {
+        self.parse_left_associative(
+            Self::parse_shift,
+            &[(Symbol::Ampersand, BinaryOperator::BitAnd)],
+        )
+    }
+
+    /// `a << n` and `a >> n`: each operator is two `<` or `>` tokens with
+    /// nothing between them, so `Vec<Vec<T>>` lexes as it always has
+    /// (06 §15.11).
+    pub(crate) fn parse_shift(&mut self) -> Option<Expression> {
+        let mut expression = self.parse_additive()?;
+        let mut levels = 0;
+        while let Some(operator) = self.at_shift() {
+            self.bump();
+            self.bump();
+            levels += 1;
+            if !self.enter() {
+                self.leave(levels);
+                return None;
+            }
+            let Some(right) = self.parse_additive() else {
+                self.leave(levels);
+                return None;
+            };
+            expression = self.binary(operator, expression, right);
+        }
+        self.leave(levels);
+        Some(expression)
+    }
+
+    /// The shift whose two tokens start here: `<` `<` or `>` `>`, adjacent.
+    pub(crate) fn at_shift(&self) -> Option<BinaryOperator> {
+        self.adjacent_pair(&[
+            (Symbol::Less, Symbol::Less, BinaryOperator::ShiftLeft),
+            (Symbol::Greater, Symbol::Greater, BinaryOperator::ShiftRight),
+        ])
+    }
+
+    /// The shift of a compound assignment whose two tokens start here:
+    /// `<` `<=` or `>` `>=`, adjacent.
+    pub(crate) fn at_shift_assignment(&self) -> Option<BinaryOperator> {
+        self.adjacent_pair(&[
+            (Symbol::Less, Symbol::LessEqual, BinaryOperator::ShiftLeft),
+            (
+                Symbol::Greater,
+                Symbol::GreaterEqual,
+                BinaryOperator::ShiftRight,
+            ),
+        ])
+    }
+
+    fn adjacent_pair(&self, pairs: &[(Symbol, Symbol, BinaryOperator)]) -> Option<BinaryOperator> {
+        let (first, second) = (self.current(), self.peek_n(1));
+        if first.span.end != second.span.start {
+            return None;
+        }
+        pairs.iter().find_map(|(a, b, operator)| {
+            (first.kind == TokenKind::Symbol(*a) && second.kind == TokenKind::Symbol(*b))
+                .then_some(*operator)
+        })
     }
 
     pub(crate) fn parse_additive(&mut self) -> Option<Expression> {
@@ -361,6 +470,9 @@ impl<'a> Parser<'a> {
                     | Symbol::StarEqual
                     | Symbol::SlashEqual
                     | Symbol::PercentEqual
+                    | Symbol::CaretEqual
+                    | Symbol::AmpersandEqual
+                    | Symbol::PipeEqual
                     | Symbol::FatArrow
                     | Symbol::Question
                     | Symbol::Colon
@@ -1090,6 +1202,8 @@ impl<'a> Parser<'a> {
                 break;
             }
             let arm_span_start = self.current().span.start;
+            // An arm may start with `|` (06 §15.05 "Or-patterns").
+            self.take_symbol(Symbol::Pipe);
             let pattern = self.parse_or_pattern()?;
             // `pattern if (condition) =>` (06 §15.05 "Guards").
             let guard = if self.take_keyword(Keyword::If) {
@@ -1164,33 +1278,20 @@ impl<'a> Parser<'a> {
 
     /// The argument for the part whose inner text is at `part` (06
     /// "String literals"): the expression parsed from the part's own
-    /// tokens, so each node has the range of its text. A name or a field
-    /// path is borrowed, the borrow with the braces' range; any other
-    /// value is a temporary, which the read parameter takes as it is (02
-    /// §06.01.06). An empty part is P0001.
+    /// tokens, so each node has the range of its text. `with`'s read
+    /// parameter reads a place through a borrow and takes a temporary as it
+    /// is (02 §06.01.06). An empty part is P0001.
     fn interpolated_part(&mut self, part: Span) -> Expression {
         let braces = Span {
             start: part.start - 1,
             end: part.end + 1,
         };
-        let operand = self
-            .part_expression(part, braces)
+        self.part_expression(part, braces)
             .unwrap_or_else(|| Expression {
                 id: self.node_id(),
                 kind: ExpressionKind::Literal(Literal::String(String::new())),
                 span: part,
-            });
-        if !is_path(&operand) {
-            return operand;
-        }
-        Expression {
-            id: self.node_id(),
-            kind: ExpressionKind::Unary {
-                operator: UnaryOperator::BorrowShared,
-                operand: Box::new(operand),
-            },
-            span: braces,
-        }
+            })
     }
 
     /// The one expression the part at `part` holds; `None` after its error.
@@ -1294,14 +1395,5 @@ impl<'ast> Visitor<'ast> for Placeholders {
             } => self.visit_expression(left),
             _ => walk_expression(self, expression),
         }
-    }
-}
-
-/// Whether `expression` is a name or a field path, a place a part borrows.
-fn is_path(expression: &Expression) -> bool {
-    match &expression.kind {
-        ExpressionKind::Name(_) => true,
-        ExpressionKind::Field { value, .. } => is_path(value),
-        _ => false,
     }
 }

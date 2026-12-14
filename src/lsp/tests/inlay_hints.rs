@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 const CODE: &str = "let main(): i64 {
   let total = 1 + 2;
   let xs: Vec<i64> = Vec.new();
-  let doubled = xs |> map((v) => v * 2) |> sum;
+  let doubled = xs |> map(move $, (v) => v * 2) |> sum;
   return doubled + total;
 }
 ";
@@ -85,7 +85,7 @@ fn accepts_type_hints_after_each_unannotated_let() {
                 json!(1)
             ),
             (
-                json!({ "line": 3, "character": 28 }),
+                json!({ "line": 3, "character": 36 }),
                 json!(": i64"),
                 json!(1)
             ),

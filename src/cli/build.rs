@@ -195,13 +195,7 @@ fn build(root: &Path, project: crate::project::Project, request: Request) -> Out
             standalone: true,
             ..BuildOptions::for_mode(request.mode)
         };
-        let name = manifest
-            .map(|manifest| manifest.name.clone())
-            .unwrap_or_else(|| {
-                root.file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "main".to_owned())
-            });
+        let name = checked.program_name();
         let artifact = request.out.clone().unwrap_or_else(|| {
             let profile = request.mode.name();
             let file = match emit {

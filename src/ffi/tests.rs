@@ -346,6 +346,25 @@ fn rejects_reading_through_an_atomic_pointer_outside_unsafe() {
     assert!(by_code(&all, "R0005").is_empty(), "{all:?}");
 }
 
+// A raw pointer's `read` named as a value outside `unsafe` could be called
+// anywhere, so naming it is U0001 too, once (02 §06.06, 03 §09.01).
+#[test]
+fn rejects_a_pointer_read_named_as_a_value_outside_unsafe() {
+    let all = diagnostics(
+        "",
+        "let get<F: Fn(Pointer<i32>) -> i32>(move f: F, p: Pointer<i32>): i32 { return f(p); }\n\
+         let to<F: Fn(Pointer<i32>) -> Pointer<u32>>(move f: F, p: Pointer<i32>): i32 { return 0; }\n\
+         let main(): i32 { let x: i32 = 5; let p = Pointer.of(x); return get(Pointer.read, p) + to(Pointer.cast::<u32>, p); }",
+    );
+    assert_eq!(by_code(&all, "U0001").len(), 2, "{all:?}");
+    let inside = diagnostics(
+        "",
+        "let get<F: Fn(Pointer<i32>) -> i32>(move f: F, p: Pointer<i32>): i32 { return f(p); }\n\
+         let main(): i32 { let x: i32 = 5; let p = Pointer.of(x); unsafe { return get(Pointer.read, p); } }",
+    );
+    assert!(by_code(&inside, "U0001").is_empty(), "{inside:?}");
+}
+
 // A message names a parameter as the declaration writes it, never with a
 // `&` no program can write (02 §06.01.06).
 #[test]

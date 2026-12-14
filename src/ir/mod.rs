@@ -703,6 +703,8 @@ pub enum Rvalue {
         place: Place,
     },
     Aggregate(AggregateKind, Vec<Operand>),
+    /// An array of `count` copies of the `Copy` operand (04 §11.02.15).
+    Repeat(Operand, u64),
     /// The index of the variant a union holds, as a `u32`.
     Discriminant(Place),
     /// A pointer to the vtable's type as a pointer to its `dyn` type.

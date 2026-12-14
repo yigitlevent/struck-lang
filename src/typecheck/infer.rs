@@ -473,15 +473,7 @@ impl<'a> TypeChecker<'a> {
                 &operand_type,
                 module.source.range(expression.span),
             ),
-            UnaryOperator::Not => {
-                self.unify(
-                    operand_type,
-                    Type::Bool,
-                    module.source.range(operand.span),
-                    "logical negation",
-                );
-                Type::Bool
-            }
+            UnaryOperator::Not => self.infer_not(module_index, operand, operand_type),
             UnaryOperator::Positive | UnaryOperator::Negative => {
                 self.require_numeric(
                     &operand_type,
@@ -620,8 +612,13 @@ impl<'a> TypeChecker<'a> {
         self.state.unguided_branch = else_expected.is_none().then(|| module.key(else_value.id));
         let else_type = self.infer_expression(module_index, else_value, else_expected);
         self.state.unguided_branch = outer;
-        self.join_branches(
+        let types = self.read_view_branches(
+            module_index,
             vec![then_type, else_type],
+            &[Some(then_value), Some(else_value)],
+        );
+        self.join_branches(
+            types,
             module.source.range(expression.span),
             "conditional branches",
         )
@@ -637,6 +634,13 @@ impl<'a> TypeChecker<'a> {
         name: &str,
         expected: Option<&Type>,
     ) -> Result<Type, Type> {
+        // `i64.from`, `Box.new`: an operation the compiler types at its
+        // call, named as a value (03 §09.01 rule 7).
+        if let Some(ty) =
+            self.infer_operation_value(module_index, expression, value, name, expected)
+        {
+            return Ok(ty);
+        }
         let module = &self.project.modules[module_index];
         let value_key = module.key(value.id);
         let receiver = self.with_place_use(value_key, PlaceUse::Base, |this| {
@@ -833,8 +837,13 @@ impl<'a> TypeChecker<'a> {
             .map(|tail| module.key(tail.id));
         let else_type = self.check_block_expecting(module_index, else_block, else_expected);
         self.state.unguided_branch = outer;
-        self.join_branches(
+        let types = self.read_view_branches(
+            module_index,
             vec![then_type, else_type],
+            &[then_block.tail.as_deref(), else_block.tail.as_deref()],
+        );
+        self.join_branches(
+            types,
             module.source.range(expression.span),
             "if-expression branches",
         )
@@ -961,7 +970,11 @@ impl<'a> TypeChecker<'a> {
                     Some(slot) => arguments[slot] = left.clone(),
                     None => arguments.insert(0, left.clone()),
                 }
-                return self.infer_call(module_index, right, callee, &arguments, expected);
+                let mark = self.piped_mark(module_index, left, right);
+                let outer = std::mem::replace(&mut self.state.piped_mark, mark);
+                let ty = self.infer_call(module_index, right, callee, &arguments, expected);
+                self.state.piped_mark = outer;
+                return ty;
             }
             let left_type = self.infer_expression(module_index, left, None);
             return self.infer_pipeline_right(module_index, &left_type, right, expression.span);
@@ -1061,6 +1074,17 @@ impl<'a> TypeChecker<'a> {
                 self.require_numeric(&common, module, expression.span, "arithmetic operator");
                 common
             }
+            BinaryOperator::BitAnd
+            | BinaryOperator::BitOr
+            | BinaryOperator::BitXor
+            | BinaryOperator::ShiftLeft
+            | BinaryOperator::ShiftRight => self.infer_bit_operator(
+                module_index,
+                expression,
+                operator,
+                (left, right),
+                (left_type, right_type),
+            ),
             BinaryOperator::Pipeline => unreachable!(),
         }
     }
@@ -1139,6 +1163,11 @@ impl<'a> TypeChecker<'a> {
                 | BinaryOperator::Multiply
                 | BinaryOperator::Divide
                 | BinaryOperator::Remainder
+                | BinaryOperator::BitAnd
+                | BinaryOperator::BitOr
+                | BinaryOperator::BitXor
+                | BinaryOperator::ShiftLeft
+                | BinaryOperator::ShiftRight
         );
         let equality = matches!(operator, BinaryOperator::Equal | BinaryOperator::NotEqual);
         // A literal compared with a reference is compared with the value
@@ -1176,6 +1205,26 @@ impl<'a> TypeChecker<'a> {
                 .filter(|ty| this.is_float_hint(ty) == has_float_literal(operand))
                 .or_else(overloaded)
         };
+        // `x << 3`: the left operand's type is the result's, and an
+        // unsuffixed amount is a `u32` unless an impl takes another `Rhs`
+        // (01 §05.04.08).
+        if super::bits::is_shift(operator) {
+            let left_hint = if is_number_literal(left) {
+                outer.clone()
+            } else {
+                None
+            };
+            let left_type = infer(self, left, left_hint);
+            let right_hint = is_number_literal(right).then(|| {
+                operators::arithmetic_trait(operator)
+                    .and_then(|(trait_name, _)| {
+                        self.literal_operand_hint(&left_type, trait_name, has_float_literal(right))
+                    })
+                    .unwrap_or(super::bits::SHIFT_AMOUNT)
+            });
+            let right_type = infer(self, right, right_hint);
+            return (left_type, right_type);
+        }
         if (is_number_literal(left) || dot_variant(left))
             && !(is_number_literal(right) || dot_variant(right))
         {
@@ -1283,7 +1332,12 @@ impl<'a> TypeChecker<'a> {
                 module.source.range(span),
             );
         }
-        self.expect_call_result(&result, expected, module.source.range(span));
+        self.expect_call_result(
+            module.key(call.id),
+            &result,
+            expected,
+            module.source.range(span),
+        );
         let placeholders = if self.is_table_lookup(module_index, callee, arguments) {
             self.infer_lookup_arguments(module_index, arguments, &parameters)
         } else {
@@ -1328,7 +1382,12 @@ impl<'a> TypeChecker<'a> {
                 if let Some(ty) =
                     self.infer_nominal_call(module_index, call, value, name, &arguments[0])
                 {
-                    self.expect_call_result(&ty, expected, module.source.range(span));
+                    self.expect_call_result(
+                        module.key(call.id),
+                        &ty,
+                        expected,
+                        module.source.range(span),
+                    );
                     return Err(ty);
                 }
             }
@@ -1349,7 +1408,12 @@ impl<'a> TypeChecker<'a> {
                     .names_union_for(module, value, name)
                     .expect("checked the qualifier");
                 let ty = self.infer_repr_call(module_index, call, callee, name, union, arguments);
-                self.expect_call_result(&ty, expected, module.source.range(span));
+                self.expect_call_result(
+                    module.key(call.id),
+                    &ty,
+                    expected,
+                    module.source.range(span),
+                );
                 return Err(ty);
             }
             // `Keyword.toText(k)`: a string literal union's text.
@@ -1361,7 +1425,12 @@ impl<'a> TypeChecker<'a> {
                     .names_text_union_for(module, value, name)
                     .expect("checked the qualifier");
                 let ty = self.infer_text_call(module_index, call, name, union, arguments);
-                self.expect_call_result(&ty, expected, module.source.range(span));
+                self.expect_call_result(
+                    module.key(call.id),
+                    &ty,
+                    expected,
+                    module.source.range(span),
+                );
                 return Err(ty);
             }
             // `i32.from(x)`: a numeric conversion.
@@ -1376,7 +1445,12 @@ impl<'a> TypeChecker<'a> {
                     .names_number_type(module, value)
                     .expect("checked the qualifier");
                 let ty = self.infer_conversion(module_index, call, callee, name, target, arguments);
-                self.expect_call_result(&ty, expected, module.source.range(span));
+                self.expect_call_result(
+                    module.key(call.id),
+                    &ty,
+                    expected,
+                    module.source.range(span),
+                );
                 return Err(ty);
             }
             // `i32.floor(x)`: a float rounded into an integer type.
@@ -1391,7 +1465,12 @@ impl<'a> TypeChecker<'a> {
                     .names_number_type(module, value)
                     .expect("checked the qualifier");
                 let ty = self.infer_rounding(module_index, call, callee, name, target, arguments);
-                self.expect_call_result(&ty, expected, module.source.range(span));
+                self.expect_call_result(
+                    module.key(call.id),
+                    &ty,
+                    expected,
+                    module.source.range(span),
+                );
                 return Err(ty);
             }
             ExpressionKind::Field { value, name } => self.infer_method_callee(
@@ -1406,6 +1485,61 @@ impl<'a> TypeChecker<'a> {
             _ => self.infer_expression(module_index, callee, None),
         };
         Ok(ty)
+    }
+
+    /// The type of `value.name` named as a value when the compiler types
+    /// that operation at its call: a number conversion (`i64.from`) or a
+    /// box constructor (`Box.new`). `None` for any other name.
+    fn infer_operation_value(
+        &mut self,
+        module_index: usize,
+        expression: &Expression,
+        value: &Expression,
+        name: &str,
+        expected: Option<&Type>,
+    ) -> Option<Type> {
+        if self.reads_asset(module_index, expression) {
+            let module = &self.project.modules[module_index];
+            self.error(
+                "T0098",
+                "the asset's name must be a string literal, so the checker knows the file: call `Asset.bytes(\"logo\")` instead of naming it as a value".to_owned(),
+                module.source.range(expression.span),
+            );
+            return Some(Type::Error);
+        }
+        let module = &self.project.modules[module_index];
+        if name == "of" && self.names_raw_pointer(module, value) {
+            self.error(
+                "T0101",
+                "`of` takes the address of the place it's given, and a function value gets a copy: call it on the place, `Pointer.of(x)`".to_owned(),
+                module.source.range(expression.span),
+            );
+            return Some(Type::Error);
+        }
+        if conversions::CONVERSIONS.contains(&name) {
+            if let Some(target) = self
+                .names_number_type(module, value)
+                .filter(|target| self.method_type(target, name).is_none())
+            {
+                return Some(self.infer_conversion_value(
+                    module_index,
+                    expression,
+                    name,
+                    target,
+                    expected,
+                ));
+            }
+        }
+        if super::is_box_constructor_name(name) && self.names_box(module, value) {
+            let range = module.source.range(expression.span);
+            let ty = self
+                .box_constructor_type(module_index, expression, value, name)
+                .unwrap_or_else(|ty| ty);
+            // The element type comes from the expected `Fn` type.
+            self.fill_from_expected_function(&ty, expected, range);
+            return Some(ty);
+        }
+        None
     }
 
     /// The type of the callee `Box.new` or one of its allocator-aware
@@ -1667,6 +1801,26 @@ impl<'a> TypeChecker<'a> {
         (!unsized_target).then_some(*target)
     }
 
+    /// `name` of the `dyn Trait` a `Box<dyn Trait>` holds, when the box
+    /// itself has no method `name` (01 §05.04.05).
+    fn boxed_dynamic_method(
+        &mut self,
+        resolved: &Type,
+        name: &str,
+    ) -> Option<super::bounds::Candidate> {
+        let Type::Named(key, arguments) = resolved else {
+            return None;
+        };
+        if read_through(key).is_none() || self.has_method(key, name) {
+            return None;
+        }
+        let inner = unwrap_reference_type(self.resolve_type(arguments.first()?));
+        if !matches!(inner, Type::DynamicTrait { .. }) {
+            return None;
+        }
+        self.dynamic_trait_method(&inner, name)
+    }
+
     /// The type of the callee `value.name` of a method call: `Ok` to go
     /// on checking the call, `Err` with the call's type when the callee's
     /// check settled the whole call (an overloaded call, an error).
@@ -1765,8 +1919,11 @@ impl<'a> TypeChecker<'a> {
                         ))
                     }
                 }
-            } else if let Some(candidate) = self.dynamic_trait_method(&resolved, name) {
-                // Through a `dyn Trait`.
+            } else if let Some(candidate) = self
+                .dynamic_trait_method(&resolved, name)
+                .or_else(|| self.boxed_dynamic_method(&resolved, name))
+            {
+                // Through a `dyn Trait`, or the one a `Box` holds (01 §05.04.05).
                 self.record_bound_receiver(module_index, callee, candidate.receiver);
                 self.record_method_call(module_index, callee, &candidate);
                 candidate.ty
@@ -1919,10 +2076,31 @@ impl<'a> TypeChecker<'a> {
     /// id(1);`. A result that doesn't fit is left
     /// for the caller's own check to report. A `dyn` expected type is left
     /// alone: a closure coerces to it only where it is used.
-    fn expect_call_result(&mut self, result: &Type, expected: Option<&Type>, range: SourceRange) {
+    fn expect_call_result(
+        &mut self,
+        call: NodeKey,
+        result: &Type,
+        expected: Option<&Type>,
+        range: SourceRange,
+    ) {
         let Some(expected) = expected else {
             return;
         };
+        // A call lent to a parameter that reads it gives the read type, as a
+        // literal does: `read::<Meters>(make())` makes a `Meters` and lends
+        // it (02 §06.01.06).
+        let read = match self.resolve_type(expected) {
+            Type::Reference {
+                mutable: false,
+                target,
+            } if self.state.argument == Some(call)
+                && matches!(self.resolve_type(result), Type::Variable(_)) =>
+            {
+                Some(*target)
+            }
+            _ => None,
+        };
+        let expected = read.as_ref().unwrap_or(expected);
         let mut open = BTreeSet::new();
         unresolved_variables(&self.resolve_type(result), &mut open);
         if open.is_empty() || has_dynamic(&self.resolve_type(expected)) {
@@ -2038,6 +2216,50 @@ impl<'a> TypeChecker<'a> {
             ty
         }
     }
+    /// The spread `...value` of a record initializer. It takes the fields
+    /// not written beside it, and copies those that are `Copy`, so when every
+    /// one is, a view of the record is enough: it is read, not moved (06
+    /// §15.03 "Records, moves and borrows").
+    fn infer_record_spread(
+        &mut self,
+        module_index: usize,
+        value: &Expression,
+        record_type: &Type,
+        fields: &[FieldDeclaration],
+        initializers: &[RecordInitializer],
+    ) {
+        let written = |name: &str| {
+            initializers.iter().any(|initializer| {
+                matches!(initializer, RecordInitializer::Field { name: field, .. } if field == name)
+            })
+        };
+        let copies = fields.iter().all(|field| {
+            written(&field.name) || {
+                let ty = self.type_from_expression_for_field(record_type, field);
+                super::closures::is_copy_type(&ty, &self.declarations.copy_types)
+            }
+        });
+        if !copies {
+            self.infer_expression(module_index, value, Some(record_type.clone()));
+            return;
+        }
+        let found = self.infer_expression(module_index, value, None);
+        let found = match self.resolve_type(&found) {
+            Type::Reference { target, .. } => *target,
+            other => other,
+        };
+        let range = self.project.modules[module_index].source.range(value.span);
+        self.unify(record_type.clone(), found, range, "record spread");
+    }
+
+    /// Whether `ty` is `dyn Trait` or a view of one.
+    fn is_dyn_view(&mut self, ty: &Type) -> bool {
+        let mut current = self.resolve_type(ty);
+        while let Type::Reference { target, .. } = current {
+            current = self.resolve_type(&target);
+        }
+        matches!(current, Type::DynamicTrait { .. })
+    }
 
     /// Checks a record's fields against the type it builds.
     fn record_fields(
@@ -2049,6 +2271,10 @@ impl<'a> TypeChecker<'a> {
         expected: Option<Type>,
         initializers: &[RecordInitializer],
     ) -> Type {
+        // A typed record passed where a `dyn Trait` is expected keeps its own
+        // type: the call coerces it (01 §05.04.05 "Coercion and calls").
+        let expected =
+            expected.filter(|expected| explicit.is_none() || !self.is_dyn_view(expected));
         let module = &self.project.modules[module_index];
         let record_type = match (explicit, expected) {
             (Some(explicit), Some(expected)) => {
@@ -2202,7 +2428,13 @@ impl<'a> TypeChecker<'a> {
                 }
                 RecordInitializer::Update(value) => {
                     has_update = true;
-                    self.infer_expression(module_index, value, Some(record_type.clone()));
+                    self.infer_record_spread(
+                        module_index,
+                        value,
+                        &record_type,
+                        &fields,
+                        initializers,
+                    );
                 }
             }
         }
@@ -2329,10 +2561,19 @@ pub(super) fn is_number_literal(expression: &Expression) -> bool {
                 | BinaryOperator::Subtract
                 | BinaryOperator::Multiply
                 | BinaryOperator::Divide
-                | BinaryOperator::Remainder,
+                | BinaryOperator::Remainder
+                | BinaryOperator::BitAnd
+                | BinaryOperator::BitOr
+                | BinaryOperator::BitXor,
             left,
             right,
         } => is_number_literal(left) && is_number_literal(right),
+        // `1 << 4`: a number of the left's type.
+        ExpressionKind::Binary {
+            operator: BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight,
+            left,
+            ..
+        } => is_number_literal(left),
         _ => false,
     }
 }
@@ -2379,7 +2620,7 @@ impl TypeChecker<'_> {
 }
 
 /// The prelude type `name` with `arguments`.
-fn prelude_type(name: &str, arguments: Vec<Type>) -> Type {
+pub(crate) fn prelude_type(name: &str, arguments: Vec<Type>) -> Type {
     Type::Named(
         SymbolKey {
             module: vec![crate::project::PRELUDE_MODULE.to_owned()],

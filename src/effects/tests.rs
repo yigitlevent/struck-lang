@@ -1249,7 +1249,7 @@ fn accepts_the_guaranteed_fusion_example_as_fused_in_both_namespaces() {
         &format!(
             "{PLAYER_FUNCTIONS}\
              let total(move players: Vec<Player>): i32 {{\
-                 return players |> Vec.filter(isAlive) |> Vec.map(calculateScore) |> Vec.sum(); }}\
+                 return players |> Vec.filter(move $, isAlive) |> Vec.map(calculateScore) |> Vec.sum(); }}\
              let borrowed(players: Vec<Player>): i32 {{\
                  return Vec.sum(Slice.map(players, scoreOf)); }}\
              let pairs(a: Vec<i32>, b: Vec<i32>): usize {{\
@@ -1277,6 +1277,22 @@ fn accepts_the_guaranteed_fusion_example_as_fused_in_both_namespaces() {
                 true
             ),
         ],
+        "{pipelines:?}"
+    );
+}
+
+#[test]
+fn accepts_a_chain_whose_stages_write_the_piped_value_as_fused() {
+    // `x |> f($, a)` is `x |> f(a)` (03 §09.04.01): the stage is still a step.
+    let project = temp_project(
+        "",
+        "let isBig(n: i32): bool { return n > 2; }\
+         let big(v: Vec<i32>): usize { return v |> Slice.filter($, isBig) |> Vec.count($); }",
+    );
+    let (pipelines, diagnostics) = pipelines(&project);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert!(
+        matches!(&pipelines[..], [p] if p.fused && p.consumer == "Vec.count" && p.steps == ["Slice.filter"]),
         "{pipelines:?}"
     );
 }
@@ -1327,7 +1343,7 @@ fn rejects_fusing_a_chain_that_drops_elements_with_io() {
         "impl File = { let drop(this) { print(\"close\"); } }\
          let fdOf(f: File): i32 { return f.fd; }\
          let open(move files: Vec<File>): usize {\
-             return files |> Vec.filter((f: File) => { return f.fd > 2; }) |> Vec.count(); }\
+             return files |> Vec.filter(move $, (f: File) => { return f.fd > 2; }) |> Vec.count(); }\
          let borrowed(files: Vec<File>): i32 { return Vec.sum(Slice.map(files, fdOf)); }",
     );
     let (pipelines, diagnostics) = pipelines(&project);
@@ -1473,6 +1489,31 @@ fn accepts_the_effects_of_an_inherited_method() {
         "{:?}",
         output.effects
     );
+}
+
+#[test]
+fn accepts_knowing_the_effects_of_dropping_a_record_with_a_text_field() {
+    // `String` is `String<A = Global>`: dropping it runs `Global`'s drop,
+    // never an unknown `A` (04 §11.03.08 "Type, effects and constraints").
+    let project = temp_project(
+        "type Entry = { name: String; score: i32; }",
+        "let makeEntry() { let entry = Entry { name: String.from(\"Ada\"); score: 1 }; }\
+         let dropText(move s: String) {}",
+    );
+    let output = project.output();
+    assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    for name in ["makeEntry", "dropText"] {
+        let key = crate::resolver::SymbolKey {
+            module: vec!["main".to_owned()],
+            name: name.to_owned(),
+            kind: crate::resolver::SymbolKind::Function,
+        };
+        assert!(
+            output.effects.contains_key(&key),
+            "{name} has known effects {:?}",
+            output.effects.keys().collect::<Vec<_>>()
+        );
+    }
 }
 
 #[test]

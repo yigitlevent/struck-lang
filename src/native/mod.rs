@@ -54,6 +54,15 @@ impl NativeRun {
             .map(|(_, text)| text)
     }
 
+    /// The status `Process.exit` ended the program with (02 §07.06.10): a
+    /// run that wrote no result and made no abort report.
+    pub fn exited(&self) -> Option<i32> {
+        if self.returned().is_some() || self.report().is_some() {
+            return None;
+        }
+        self.status
+    }
+
     /// The abort report, when the program aborted with status 101.
     /// Each value a destructor ran for, rendered, in order.
     pub fn destroyed(&self) -> Vec<String> {
@@ -712,6 +721,9 @@ pub struct ProcessInputs {
     pub files: Vec<(String, String)>,
     pub arguments: Vec<String>,
     pub environment: Vec<(String, String)>,
+    /// The program's name, its first argument (02 §07.06.10); the
+    /// executable's path when `None`.
+    pub program: Option<String>,
 }
 
 /// [`run`] with `workers` threads running each `parallel for`, the
@@ -746,6 +758,10 @@ fn run_given(
     let exe = &std::path::absolute(exe)
         .map_err(|error| NativeError::Tool(format!("couldn't find {}: {error}", exe.display())))?;
     let mut command = Command::new(exe);
+    if let Some(program) = &inputs.program {
+        use std::os::unix::process::CommandExt as _;
+        command.arg0(program);
+    }
     command
         .current_dir(folder.path())
         .args(&inputs.arguments)

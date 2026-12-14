@@ -182,6 +182,7 @@ fn moves(rvalue: &Rvalue) -> Vec<&Place> {
         | Rvalue::Unary(_, operand)
         | Rvalue::Cast(_, operand, _)
         | Rvalue::Length(operand)
+        | Rvalue::Repeat(operand, _)
         | Rvalue::MakeDyn {
             pointer: operand, ..
         }

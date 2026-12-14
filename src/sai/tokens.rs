@@ -284,7 +284,9 @@ fn classify(finder: &Finder, start: usize, end: usize) -> Option<ClassifiedToken
         modifiers.push(NameModifier::Declaration);
     }
     let readonly = match kind {
-        NameKind::Parameter | NameKind::Variable if target.kind == SymbolAtKind::Local => {
+        NameKind::Parameter | NameKind::Variable | NameKind::Function
+            if target.kind == SymbolAtKind::Local =>
+        {
             !written_mut(finder, &target)
         }
         NameKind::Variable => true,
@@ -319,7 +321,8 @@ fn owner_kind(finder: &Finder, module: &str, name: &str) -> NameKind {
 }
 
 /// A local is a parameter, a `let` or pattern binding, or a type
-/// parameter, by the node that declares it.
+/// parameter, by the node that declares it; a binding that holds a
+/// function is a function.
 fn local_kind(finder: &Finder, target: &SymbolAt) -> NameKind {
     let resolved = &finder.checked.resolved;
     let Some(declaration) = target.declarations.first() else {
@@ -351,6 +354,14 @@ fn local_kind(finder: &Finder, target: &SymbolAt) -> NameKind {
         NameKind::Parameter
     } else if resolved.type_parameters.contains_key(&node) {
         NameKind::TypeParameter
+    } else if matches!(
+        target.r#type,
+        Some(
+            TypeExpr::Function { .. } | TypeExpr::Closure { .. } | TypeExpr::DynamicFunction { .. }
+        )
+    ) {
+        // Called like a function, so shown as one (04 §11.03.16).
+        NameKind::Function
     } else {
         NameKind::Variable
     }

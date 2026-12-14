@@ -4,7 +4,7 @@
 
 The `|>` operator chains calls, and pipeline and transformation semantics are **hybrid**: eager by default, laziness opt-in through one named type, `Sequence<T>`. This section is the home of pipeline fusion.
 
-```struck
+```struck-sketch
 let result = players
   |> Vec.filter(isAlive)
   |> Vec.map(calculateScore)

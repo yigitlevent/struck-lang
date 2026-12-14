@@ -203,3 +203,26 @@ fn accepts_the_names_inside_an_expression_part() {
     assert_eq!(at["target"]["kind"], json!("local"), "{at}");
     assert_eq!(at["target"]["name"], json!("done"), "{at}");
 }
+
+// 04 §11.03.16: a local that holds a function is called like one, so it is
+// a `function`, at its `let` and at each use.
+#[test]
+fn accepts_classifying_a_local_that_holds_a_function_as_a_function() {
+    let project = TempProject::with_source(
+        "sai-tokens-lambda",
+        "let main() {\n  let add = (x: i32, y: i32) => x + y;\n  let a = add(2, 3);\n  print(\"{a}\");\n}\n",
+    );
+    let tokens = classified(&project);
+    for expected in ["add function declaration readonly", "add function readonly"] {
+        assert!(
+            tokens.iter().any(|token| token == expected),
+            "{expected} in {tokens:?}"
+        );
+    }
+    assert!(
+        tokens
+            .iter()
+            .any(|token| token == "a variable declaration readonly"),
+        "{tokens:?}"
+    );
+}

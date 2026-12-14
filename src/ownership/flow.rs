@@ -9,7 +9,17 @@
 use super::cfg::{BlockId, BodyId, Graph, LoanId, Op};
 use super::indexes::{Comparison, DisjointnessFact, IndexProver, Proof};
 use super::*;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+/// The message of O0004 for a loan of a moved value.
+const BORROW_OF_MOVED: &str = "cannot borrow a moved value";
+
+/// Whether `outer` holds all of `inner`: an argument's mark and its place.
+fn covers(outer: &SourceRange, inner: &SourceRange) -> bool {
+    outer.path == inner.path
+        && outer.start_byte <= inner.start_byte
+        && inner.end_byte <= outer.end_byte
+}
 
 /// The dataflow state at one program point.
 #[derive(Clone, Default, PartialEq)]
@@ -193,6 +203,9 @@ pub(crate) struct Analyzer<'c, 'a> {
     pub(crate) local_drops: Vec<LocalDrop>,
     /// Loans whose reference has a last use, which ends them there.
     last_used: BTreeSet<LoanId>,
+    /// Each local and loan that already gave an O0004: a later use of the
+    /// same local against the same loan is the same conflict.
+    conflicted: BTreeMap<(NodeKey, LoanId), SourceRange>,
     /// `end_borrow` facts at the end of a scope, for loans held by a
     /// reference: kept only for a loan with no last use.
     scope_ends: Vec<(LoanId, SafetyFact)>,
@@ -256,6 +269,7 @@ impl<'c, 'a> Analyzer<'c, 'a> {
             dropped: Vec::new(),
             local_drops: Vec::new(),
             last_used: BTreeSet::new(),
+            conflicted: BTreeMap::new(),
             scope_ends: Vec::new(),
         }
     }
@@ -685,6 +699,28 @@ impl<'c, 'a> Analyzer<'c, 'a> {
         });
     }
 
+    /// The note of the `let` whose view is the loan at `borrowed`: an
+    /// error that follows from the choice names it (02 §06.01.04 "A `let`
+    /// from a place" rule 6).
+    fn view_note(&self, borrowed: &SourceRange) -> Option<RelatedLocation> {
+        self.context
+            .types
+            .let_choices
+            .values()
+            .find(|choice| choice.moves_because.is_none() && choice.value == *borrowed)
+            .map(crate::typecheck::LetChoice::note)
+    }
+
+    /// The note of the `let` that made the move at `moved_at` (rule 6).
+    fn move_note(&self, moved_at: &SourceRange) -> Option<RelatedLocation> {
+        self.context
+            .types
+            .let_choices
+            .values()
+            .find(|choice| choice.moves_because.is_some() && choice.value == *moved_at)
+            .map(crate::typecheck::LetChoice::note)
+    }
+
     fn is_live(&self, loan: LoanId, point: &Point) -> bool {
         let holders = &self.graph.loans[loan].holders;
         point.pinned.contains(&loan)
@@ -734,6 +770,14 @@ impl<'c, 'a> Analyzer<'c, 'a> {
                         }
                     ),
                     range: moved_at.clone(),
+                });
+                diagnostic.related.extend(self.move_note(moved_at));
+                // A loan of the same moved value at this argument (`mut x`)
+                // is the same conflict, reported once (02 §06.01.03 rule 9).
+                self.diagnostics.retain(|seen| {
+                    !(seen.message == BORROW_OF_MOVED
+                        && covers(&seen.primary, range)
+                        && seen.related.iter().any(|note| note.range == *moved_at))
                 });
                 self.diagnostics.push(diagnostic);
             }
@@ -797,16 +841,33 @@ impl<'c, 'a> Analyzer<'c, 'a> {
             })
             .map(|(loan, _)| *loan)
             .collect();
-        let conflict = blocking
+        let conflicting = blocking
             .into_iter()
-            .find(|loan| !self.index_disjoint(*loan, range, through, point))
-            .map(|loan| &graph.loans[loan]);
+            .find(|loan| !self.index_disjoint(*loan, range, through, point));
+        let conflict = conflicting.map(|loan| &graph.loans[loan]);
         if !point.report || (conflict.is_some() && refused_through) {
             return conflict.is_some();
         }
         let operation = reported_as.operation();
+        if let Some(id) = conflicting {
+            // Nested ranges are one use, which `push_conflict` keeps at the
+            // outer range.
+            let nests = |a: &SourceRange, b: &SourceRange| {
+                a.path == b.path
+                    && ((a.start_byte <= b.start_byte && b.end_byte <= a.end_byte)
+                        || (b.start_byte <= a.start_byte && a.end_byte <= b.end_byte))
+            };
+            match self.conflicted.get(&(place.declaration, id)) {
+                Some(first) if !nests(first, range) => return true,
+                Some(_) => {}
+                None => {
+                    self.conflicted
+                        .insert((place.declaration, id), range.clone());
+                }
+            }
+        }
         if let Some(loan) = conflict {
-            let diagnostic = borrow_diagnostic(
+            let mut diagnostic = borrow_diagnostic(
                 "O0004",
                 format!(
                     "cannot {} `{}` while it is borrowed",
@@ -822,6 +883,7 @@ impl<'c, 'a> Analyzer<'c, 'a> {
                     range: loan.range.clone(),
                 }),
             );
+            diagnostic.related.extend(self.view_note(&loan.range));
             // A borrow re-issued for the local that holds a call's result
             // (`let q = pass(mut b)`) conflicts again at the same range,
             // and `read(p)` reads `p` before borrowing it: one conflict
@@ -944,7 +1006,7 @@ impl<'c, 'a> Analyzer<'c, 'a> {
         else {
             return;
         };
-        self.diagnostics.push(borrow_diagnostic(
+        let mut diagnostic = borrow_diagnostic(
             "O0004",
             format!(
                 "cannot {} `{}` while it is borrowed",
@@ -959,7 +1021,9 @@ impl<'c, 'a> Analyzer<'c, 'a> {
                 ),
                 range: other.range.clone(),
             }),
-        ));
+        );
+        diagnostic.related.extend(self.view_note(&other.range));
+        self.diagnostics.push(diagnostic);
         self.facts.push(fact(
             data.range.clone(),
             Some(&data.place),
@@ -968,6 +1032,28 @@ impl<'c, 'a> Analyzer<'c, 'a> {
             None,
             vec![other.range.clone()],
         ));
+        self.annotate(loan);
+    }
+
+    /// Gives the O0004 at a field a method call lends its own message,
+    /// which names the method and the field, and the method's use of the
+    /// field as a related location (02 §06.01.08).
+    fn annotate(&mut self, loan: LoanId) {
+        let data = &self.graph.loans[loan];
+        let Some((message, used)) = &data.note else {
+            return;
+        };
+        if let Some(diagnostic) = self
+            .diagnostics
+            .iter_mut()
+            .rev()
+            .find(|diagnostic| diagnostic.code == "O0004" && diagnostic.primary == data.range)
+        {
+            diagnostic.message.clone_from(message);
+            if !diagnostic.related.contains(used) {
+                diagnostic.related.push(used.clone());
+            }
+        }
     }
 
     /// Issues `loan` unless its place is moved or the borrow conflicts.
@@ -995,9 +1081,18 @@ impl<'c, 'a> Analyzer<'c, 'a> {
                     None,
                     vec![moved_at.clone()],
                 ));
+                // A use that already gave O0001 is one conflict, reported
+                // once (02 §06.01.03 rule 9).
+                let used = self
+                    .diagnostics
+                    .iter()
+                    .any(|seen| seen.code == "O0001" && covers(&data.range, &seen.primary));
+                if used {
+                    return;
+                }
                 self.diagnostics.push(borrow_diagnostic(
                     "O0004",
-                    "cannot borrow a moved value",
+                    BORROW_OF_MOVED,
                     data.range.clone(),
                     Some(RelatedLocation {
                         message: "the value was moved here".to_owned(),
@@ -1023,6 +1118,9 @@ impl<'c, 'a> Analyzer<'c, 'a> {
             data.through,
             &data.range,
         ) {
+            if point.report {
+                self.annotate(loan);
+            }
             state.refused.insert(loan);
             return;
         }

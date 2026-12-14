@@ -449,6 +449,80 @@ fn accepts_compiler_expanded_operations_as_values_natively() {
     );
 }
 
+// 04 §11.02.11 "Function values": a number conversion, `Box.new` and
+// `Array.len` named as values are functions holding their expansion.
+#[test]
+fn accepts_conversions_box_new_and_array_len_as_values_natively() {
+    returns(
+        "let ap<F: Fn(i32) -> i64>(move f: F, x: i32): i64 { return f(x); }\
+         let bx<F: Fn(i32) -> Box<i32>>(move f: F, x: i32): Box<i32> { return f(x); }\
+         let al<F: Fn(Array<i32, 2>) -> usize>(move f: F, a: Array<i32, 2>): usize { return f(a); }\
+         let main(): i64 {\
+           let boxed = bx(Box.new, 40);\
+           let xs: Vec<f64> = Vec.from([1.5, 2.5]);\
+           let narrow = Slice.map(xs, f32.fromLossy);\
+           let small = Slice.map(Vec.from([7i64, 300i64]), u8.tryFrom);\
+           let kept: i64 = Option.isSome(small[1]) ? 1000 : 100;\
+           return ap(i64.from, 3) + i64.from(boxed + 0) + i64.fromLossy(al(Array.len, [1, 2])) + i64.fromLossy(narrow[1]) + kept;\
+         }",
+        "147",
+    );
+}
+
+// 04 §11.02.11 "Function values": `Array.filled`, `Vec.from`,
+// `Slice.splitAt`, `String.fromUtf8Lossy` and `Row.toOwned` named as
+// values.
+#[test]
+fn accepts_building_operations_as_values_natively() {
+    returns_project(
+        "table Player { hp: i32; }",
+        "let fill<F: Fn(i32) -> Array<i32, 3>>(move f: F): i32 { let a = f(2); return a[0] + a[2]; }\
+         let grow<F: Fn(Array<i32, 2>) -> Vec<i32>>(move f: F): usize { let v = f([5, 6]); return Vec.len(v); }\
+         let split<F: Fn(Slice<i32>, usize) -> (Slice<i32>, Slice<i32>)>(move f: F, s: Slice<i32>): usize { let (a, b) = f(s, 1); return Slice.len(a) * 10 + Slice.len(b); }\
+         let text<F: Fn(Slice<u8>) -> String>(move f: F, b: Slice<u8>): usize { let s = f(b); return String.len(s); }\
+         let own<F: Fn(Row<Player>) -> Player>(move f: F, t: Table<Player>): i32 { let p = f(Table.row(t, 0)); return p.hp; }\
+         let main(): usize {\
+           let v: Vec<i32> = Vec.from([1, 2, 3]);\
+           let b: Vec<u8> = Vec.from([104u8, 105u8]);\
+           let mut t: Table<Player> = Table.new();\
+           Table.push(mut t, Player { hp: 7 });\
+           return usize.fromLossy(fill(Array.filled)) * 10000 + grow(Vec.from) * 1000 + split(Slice.splitAt, v) * 10 + text(String.fromUtf8Lossy, b) + usize.fromLossy(own(Row.toOwned, t)) * 100000;\
+         }",
+        "742122",
+    );
+}
+
+// 04 §11.02.11 "Function values": the pointer operations other than `of`
+// named as values (02 §06.06).
+#[test]
+fn accepts_pointer_operations_as_values_natively() {
+    returns(
+        "let step<F: Fn(Pointer<i32>, isize) -> Pointer<i32>>(move f: F, p: Pointer<i32>): Pointer<i32> { return f(p, 1); }\
+         let get<F: Fn(Pointer<i32>) -> i32>(move f: F, p: Pointer<i32>): i32 { return f(p); }\
+         let put<F: Fn(PointerMut<i32>, i32) -> unit>(move f: F, p: PointerMut<i32>): unit { f(p, 9); }\
+         let main(): i32 {\
+           let mut xs: Array<i32, 2> = [3, 4];\
+           unsafe {\
+             let first = Pointer.of(xs[0]);\
+             let second = step(Pointer.offset, first);\
+             put(PointerMut.write, PointerMut.of(mut xs[0]));\
+             return get(Pointer.read, second) * 10 + xs[0];\
+           }\
+         }",
+        "49",
+    );
+}
+
+// 04 §11.02.11 "Function values": `Arena.new` named as a value.
+#[test]
+fn accepts_arena_new_as_a_value_natively() {
+    returns(
+        "let make<F: Fn() -> Arena>(move f: F): i32 { let arena = f(); let b = Box.newIn(5, arena); return b + 1; }\
+         let main(): i32 { return make(Arena.new); }",
+        "6",
+    );
+}
+
 // A value's index check aborts at the call through the value, as the
 // interpreter's does.
 #[test]

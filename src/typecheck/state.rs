@@ -39,6 +39,10 @@ pub(super) struct Declarations {
     pub(super) manual_capabilities: BTreeMap<SymbolKey, BTreeSet<threads::Capability>>,
     /// Each type parameter's trait bounds, converted.
     pub(super) parameter_bounds: HashMap<NodeKey, Vec<bounds::Bound>>,
+    /// The bounds a parameter has through another it declares, never
+    /// checked at a call: `T: Integer` gives `T: Add<T, Output = T>`
+    /// (01 §05.04.09).
+    pub(super) implied_bounds: HashMap<NodeKey, Vec<bounds::Bound>>,
     /// Each method's type, keyed by its declaration: the impls of one
     /// generic trait give a type several methods of one name.
     pub(super) method_node_types: HashMap<NodeKey, Type>,
@@ -159,6 +163,13 @@ pub(super) struct InferenceState {
     /// The operand of the `&` or `&mut` being checked: a `*s` of an
     /// unsized type is a value only there (`&*s`, 02 §07.03).
     pub(super) borrowed_operand: Option<NodeKey>,
+    /// The operand of the `move` mark being checked: it is marked, so it
+    /// needs no `move` (02 §06.01.06 "Marks at a call").
+    pub(super) moved_operand: Option<NodeKey>,
+    /// The piped value of the stage being checked as a call, the byte
+    /// where its mark is written and how (02 §06.01.06 "Marks at a call",
+    /// rule 5).
+    pub(super) piped_mark: Option<(NodeKey, u32, &'static str)>,
     /// The expression being inferred and how the one around it uses it:
     /// a column is a value only as a place.
     pub(super) place_use: Option<(NodeKey, tables::PlaceUse)>,
@@ -270,6 +281,8 @@ pub(super) struct Output {
     /// `TypeCheckOutput::parameter_modes`.
     pub(super) parameter_modes: BTreeMap<NodeKey, crate::ast::ParameterMode>,
     pub(super) owned_lets: BTreeMap<NodeKey, NodeKey>,
+    /// `TypeCheckOutput::let_choices`.
+    pub(super) let_choices: BTreeMap<NodeKey, super::LetChoice>,
     /// `TypeCheckOutput::stated_moves`.
     pub(super) stated_moves: BTreeMap<NodeKey, (NodeKey, Diagnostic)>,
     pub(super) nominal_calls: BTreeMap<NodeKey, super::NominalCall>,

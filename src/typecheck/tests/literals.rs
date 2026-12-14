@@ -42,6 +42,23 @@ fn accepts_compound_assignment_on_mutable_numeric_places() {
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
+// 02 §06.01.07 rule 2: the right side of a compound assignment reads a
+// view as its value, as an operand of the matching operator does.
+#[test]
+fn accepts_a_view_on_the_right_of_a_compound_assignment() {
+    for op in ["+=", "-=", "*=", "/=", "%="] {
+        let diagnostics = check_source(
+            "",
+            &format!(
+                "let main(): i32 {{ let mut scores: Vec<i32> = Vec.new(); Vec.push(mut scores, 12); \
+                 let mut total = 1; for (let s in scores) {{ total {op} s; }} \
+                 let mut fixed: i32 = 1; for (let s in scores) {{ fixed {op} s; }} return total + fixed; }}"
+            ),
+        );
+        assert!(diagnostics.is_empty(), "{op}: {diagnostics:?}");
+    }
+}
+
 // Integer literals must fit their type.
 #[test]
 fn rejects_integer_literals_outside_their_type_range() {
@@ -616,28 +633,22 @@ fn accepts_a_suffixed_literal_converted_from_its_own_type() {
     assert!(codes.is_empty(), "{codes:?}");
 }
 
-// A literal with a part is a `String` (06 §15.09): passed
-// where a `str` is expected, T0002 says why and how to pass it.
+// A literal with a part is a `String` (06 §15.09.05), lent to a read
+// `str` parameter for the call like any temporary; a plain literal is a
+// `str` and never passes as an owned `String`.
 #[test]
-fn rejects_an_interpolated_literal_where_a_str_is_expected() {
+fn accepts_an_interpolated_literal_where_a_str_is_read() {
     let diagnostics = check_source(
         "",
-        "let main(): i32 { let x = 1; print(\"{x} done\"); return 0; }",
+        "let make(): String { return String.from(\"made\"); }\
+         let main(): i32 { let x = 1; print(\"{x} done\"); print(make()); return 0; }",
     );
-    assert!(codes(&diagnostics) == ["T0002"], "{diagnostics:?}");
-    let message = &diagnostics[0].message;
-    assert!(
-        message.contains("has a part") && message.contains("bind it to a local"),
-        "the message names the fix: {message}"
-    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
     let plain = check_source(
         "",
         "let take(move s: String): unit { } let main(): i32 { take(\"done\"); return 0; }",
     );
-    assert!(
-        codes(&plain) == ["T0002"] && !plain[0].message.contains("has a part"),
-        "a plain literal gets no hint: {plain:?}"
-    );
+    assert!(codes(&plain) == ["T0002"], "{plain:?}");
 }
 
 #[test]
@@ -741,4 +752,59 @@ let main(): i64 {
 }",
     );
     assert!(codes.is_empty(), "{codes:?}");
+}
+
+#[test]
+fn accepts_a_literal_expression_lent_to_a_read_of_a_number() {
+    // A parameter of an open `T` reads its argument, so it wants `&T`:
+    // `-1.0` and `1 + 1` take the number's type, as a bare `1.0` does.
+    let codes = check_codes(
+        "",
+        "let id<T>(x: T): unit { }
+let main(): i32 {
+  id::<f64>(-1.0);
+  id::<f64>(1.0 + 1.0);
+  id::<i64>(-1);
+  id::<i64>(1 + 1);
+  return 0;
+}",
+    );
+    assert!(codes.is_empty(), "{codes:?}");
+}
+
+#[test]
+fn rejects_an_integer_where_a_float_is_expected_with_the_conversion() {
+    // 02 §07.06.11: the repair writes `from`, or `fromLossy` when some
+    // integer of the type is no float of that width.
+    let diagnostics = check_source(
+        "",
+        "let side(area: i32, big: i64): unit { let a: f64 = Math.sqrt(area); let b: f64 = Math.sqrt(big); }",
+    );
+    let repairs: Vec<&str> = diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == "T0002")
+        .flat_map(|diagnostic| &diagnostic.repairs)
+        .flat_map(|repair| &repair.edits)
+        .map(|edit| edit.replacement.as_str())
+        .collect();
+    assert_eq!(
+        repairs,
+        ["f64.from(area)", "f64.fromLossy(big)"],
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn rejects_an_integer_for_a_float_bound_with_a_hint() {
+    let diagnostics = check_source(
+        "",
+        "let main(): i32 { let n: i32 = 4; let r = Math.sqrt(n); return 0; }",
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "T0037"
+                && diagnostic.message.contains("f64.from(n)")),
+        "{diagnostics:?}"
+    );
 }

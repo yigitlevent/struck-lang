@@ -366,6 +366,16 @@ impl<'a> TypeChecker<'a> {
                 .slice(binding.value.span)
                 .unwrap_or("the place")
                 .to_owned();
+            self.output.let_choices.insert(
+                module.key(binding.id),
+                super::LetChoice {
+                    name: binding.name.clone(),
+                    place: place.clone(),
+                    binding: module.source.range(binding.span),
+                    value: module.source.range(binding.value.span),
+                    moves_because: None,
+                },
+            );
             self.state.view_lets.insert(
                 module.key(binding.id),
                 (module.source.range(binding.span), place),
@@ -378,8 +388,32 @@ impl<'a> TypeChecker<'a> {
             && binding.annotation.is_none()
             && !binding.mutable
         {
+            let choice = |moves_because: Option<String>| super::LetChoice {
+                name: binding.name.clone(),
+                place: module
+                    .source
+                    .slice(binding.value.span)
+                    .unwrap_or("the place")
+                    .to_owned(),
+                binding: module.source.range(binding.span),
+                value: module.source.range(binding.value.span),
+                moves_because,
+            };
             if let Some(root) = self.owned_let_root(module_index, &binding.value, &inferred) {
+                // `let_views` decides it once every use is known.
                 self.output.owned_lets.insert(module.key(binding.id), root);
+                self.output
+                    .let_choices
+                    .insert(module.key(binding.id), choice(None));
+            } else if let Some(declared) =
+                self.package_type_move(module_index, &binding.value, &inferred)
+            {
+                self.output.let_choices.insert(
+                    module.key(binding.id),
+                    choice(Some(format!(
+                        "its type holds `{declared}`, which the package declares"
+                    ))),
+                );
             }
         }
         if let ExpressionKind::Unary {
@@ -739,15 +773,38 @@ impl<'a> TypeChecker<'a> {
                 &value_type,
                 module.source.range(span),
             );
+        } else if super::bits::is_shift(op) {
+            // `x <<= n` takes `n: u32` (01 §05.04.08).
+            let amount = super::bits::SHIFT_AMOUNT;
+            let value_type = self.infer_expression(module_index, value, Some(amount.clone()));
+            self.unify(
+                amount,
+                value_type,
+                module.source.range(value.span),
+                "shift amount",
+            );
+            let symbol = operators::assignment_trait(op).map_or("<<=", |(_, symbol)| symbol);
+            self.require_integer(module_index, &target_type, span, symbol);
         } else {
-            let value_type = self.infer_expression(module_index, value, Some(target_type.clone()));
+            // The value reads a view as its value, as an operand of the
+            // matching operator does (02 §06.01.07).
+            let hint = super::infer::is_number_literal(value)
+                .then(|| self.number_hint(Some(&target_type)))
+                .flatten();
+            let value_type = self.infer_expression(module_index, value, hint);
+            let value_type = self.read_operand(module_index, value, value_type);
             let common = self.unify(
                 target_type,
                 value_type,
                 module.source.range(span),
                 "compound assignment operands",
             );
-            self.require_numeric(&common, module, span, "compound assignment");
+            match operators::assignment_trait(op) {
+                Some((_, symbol)) if super::bits::is_bit_operator(op) => {
+                    self.require_integer(module_index, &common, span, symbol);
+                }
+                _ => self.require_numeric(&common, module, span, "compound assignment"),
+            }
         }
         self.report_key_column_write(module_index, target);
         if let Some(problem) = self.place_write_problem(module, target) {
@@ -956,10 +1013,7 @@ impl<'a> TypeChecker<'a> {
                 if let Some(lend) = lend {
                     self.output.elaborations.insert(iterable_key, lend);
                 }
-                Some(Type::Reference {
-                    mutable,
-                    target: Box::new(element),
-                })
+                Some(super::generics::view_of(mutable, element))
             }
             Some(_) => {
                 self.error(

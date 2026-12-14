@@ -104,7 +104,7 @@ pub(super) fn check_layers(output: &mut ResolvedProject) {
         if manifest.stl.contains(&layer) {
             continue;
         }
-        let message = layer_message(owner, layer);
+        let message = crate::project::layer_message(owner, layer);
         // A string literal with parts names `String` once per piece, all
         // at the literal (06 §15.09): one report.
         if diagnostics.iter().any(|diagnostic: &Diagnostic| {
@@ -173,20 +173,11 @@ pub(super) fn check_layers(output: &mut ResolvedProject) {
         }
         *diagnostic = Diagnostic::error(
             "M0007",
-            layer_message(name, layer),
+            crate::project::layer_message(name, layer),
             diagnostic.primary.clone(),
         );
     }
     output.diagnostics.extend(diagnostics);
-}
-
-/// The M0007 message for `name`, of `layer`.
-fn layer_message(name: &str, layer: crate::project::manifest::StlLayer) -> String {
-    format!(
-        "`{name}` is in the standard library's `{}` layer, which `struck.json` doesn't enable; add \"{}\" to its `stl`",
-        layer.name(),
-        layer.name()
-    )
 }
 
 /// The name a diagnostic's range starts with, in a module's source.

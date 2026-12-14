@@ -119,7 +119,7 @@ struct Analysis<'c, 'a> {
     outside_drops: BTreeMap<NodeKey, Vec<&'c (Dropped, SourceRange)>>,
     /// Each record and union: its type parameters and the types of its
     /// fields, every variant's included, to find what dropping one runs.
-    contents: BTreeMap<SymbolKey, (Vec<NodeKey>, Vec<Type>)>,
+    contents: BTreeMap<SymbolKey, members::Contents>,
     /// The type parameters each generic function or method may drop a
     /// value of: a call adds the drops of the types passed for them.
     parameter_drops: BTreeMap<SymbolKey, BTreeSet<NodeKey>>,
@@ -162,9 +162,22 @@ struct DropSet {
 
 /// The effects analysis's results: its diagnostics, and each function's
 /// known effects for `symbol.inspect` (absent when they aren't known).
+/// Where a function's body gets one of its effects: the first call, drop
+/// or use in it that brings the effect (03 §09.03.02).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EffectCause {
+    pub effect: Effect,
+    /// `calls \`print\``, `drops a \`File\``.
+    pub what: String,
+    pub range: SourceRange,
+}
+
 pub(crate) struct EffectsResult {
     pub(crate) diagnostics: Vec<Diagnostic>,
     pub(crate) known: BTreeMap<SymbolKey, EffectSet>,
+    /// For each function in `known` whose set a body computed, the cause
+    /// of each of its effects.
+    pub(crate) causes: BTreeMap<SymbolKey, Vec<EffectCause>>,
     /// The functions in `known` whose set the pass computed from a body;
     /// the rest have the set an `@effects` states (03 §09.03.01).
     pub(crate) computed: BTreeSet<SymbolKey>,
@@ -326,6 +339,7 @@ pub(crate) fn check_effects<'c, 'a>(context: &'c Context<'a>, drops: &'c Drops) 
 
     let mut diagnostics = fusion.diagnostics;
     let mut known: BTreeMap<SymbolKey, EffectSet> = BTreeMap::new();
+    let mut causes: BTreeMap<SymbolKey, Vec<EffectCause>> = BTreeMap::new();
     for module in &project.modules {
         if context.types.broken.file(&module.source_path) {
             continue;
@@ -379,6 +393,11 @@ pub(crate) fn check_effects<'c, 'a>(context: &'c Context<'a>, drops: &'c Drops) 
                         effects.insert(Effect::Panic);
                     }
                     if !uncertain.contains(&member.key) {
+                        let sources = analysis.body_sources(module_id, member.function);
+                        let found = effect_causes(context.path(module_id), effects, &sources);
+                        if !found.is_empty() {
+                            causes.insert(member.key.clone(), found);
+                        }
                         known.insert(member.key, effects);
                     }
                 }
@@ -453,11 +472,32 @@ pub(crate) fn check_effects<'c, 'a>(context: &'c Context<'a>, drops: &'c Drops) 
     EffectsResult {
         diagnostics,
         known,
+        causes,
         computed,
         closures: known_closures,
         pipelines: fusion.pipelines,
         thread_sites: threads::thread_sites(context, &analysis.nested),
     }
+}
+
+/// The first source of each effect in `effects`, in source order. An
+/// effect no source names (a call through a bound that may panic) has none.
+fn effect_causes(path: &str, effects: EffectSet, sources: &[Source]) -> Vec<EffectCause> {
+    let mut ordered: Vec<&Source> = sources.iter().collect();
+    ordered.sort_by_key(|source| (source.span.start, source.span.end));
+    effects
+        .iter()
+        .filter_map(|effect| {
+            let source = ordered
+                .iter()
+                .find(|source| source.effects.contains(effect))?;
+            Some(EffectCause {
+                effect,
+                what: source.what.clone(),
+                range: crate::ownership::span_range(path, source.span),
+            })
+        })
+        .collect()
 }
 
 /// The top-level functions and impl methods of `module`, keyed as the

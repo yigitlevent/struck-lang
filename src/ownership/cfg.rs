@@ -89,6 +89,10 @@ pub(crate) struct LoanData {
     /// The reference local a reborrow goes through (`&mut *r`, or `r` lent
     /// to a call). Loans that reference holds don't conflict with this one.
     pub(crate) through: Option<NodeKey>,
+    /// For a field a method call lends (02 §06.01.08): the message of a
+    /// conflict, naming the method and the field, and where the method
+    /// uses the field.
+    pub(crate) note: Option<(String, crate::diagnostic::RelatedLocation)>,
 }
 
 pub(crate) enum Op {

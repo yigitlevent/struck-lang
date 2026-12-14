@@ -25,10 +25,11 @@ A citation of "§06.01 rule N" names a rule of [Borrow lifetimes](./06.01.01-bor
 1. [Ownership](./06.01.02-ownership.md): the ownership rules, bindings in patterns, `Copy` and `Clone`, and why leaking is safe.
 2. [Moves](./06.01.03-moves.md): how the checker follows moves through every path of a function.
 3. [Parameter modes](./06.01.06-parameter-modes.md): read, `mut` and `move` parameters, the marks at a call, and lending an argument for a call.
-4. [Places](./06.01.04-places.md): what a place is, which places are disjoint, and whether a `let` from a place views it or moves it.
-5. [Views](./06.01.07-views.md): `str`, `Slice<T>`, `Row<T>` and `View<T>`, the four types that view another value.
-6. [Borrow lifetimes](./06.01.01-borrow-lifetimes.md): the numbered rules 1 to 9, each with an accepted and a rejected example.
-7. [Worked examples](./06.01.05-worked-examples.md): longer examples of the borrow lifetime rules.
+4. [What a method call lends](./06.01.08-what-a-method-call-lends.md): the fields of the receiver a method's body uses.
+5. [Places](./06.01.04-places.md): what a place is, which places are disjoint, and whether a `let` from a place views it or moves it.
+6. [Views](./06.01.07-views.md): `str`, `Slice<T>`, `Row<T>` and `View<T>`, the four types that view another value.
+7. [Borrow lifetimes](./06.01.01-borrow-lifetimes.md): the numbered rules 1 to 9, each with an accepted and a rejected example.
+8. [Worked examples](./06.01.05-worked-examples.md): longer examples of the borrow lifetime rules.
 
 ## See also
 

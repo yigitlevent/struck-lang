@@ -6,7 +6,7 @@ The `struck` command checks, formats, tests, builds and runs a project, and serv
 
 ```sh
 $ struck --version
-struck 0.1.0
+struck <version>
 $ struck --version extra
 error: the subcommand 'extra' cannot be used with '--version'
 $ echo $?
@@ -38,11 +38,6 @@ $ echo $?
 | `struck inspect graph [target] [--module <m>] [--depth <n>] [--direction in\|out\|both] [--edges <kinds>] [--format json\|dot]` | Prints the symbol graph of a symbol, a module, a file or the project (SAI `symbol.graph`) ([§13.04](../13.04-semantic-context-and-inspection-api.md)) |
 | `struck api diff <base>[..<head>] [--base-root <dir>] [--json]` | Prints what changed between two git revisions, a revision and the files on disk, or another folder and the project, each change with its compatibility rule; exits 0 when the API is compatible, 1 when a change breaks it, 2 on a usage error or a base it can't read (SAI `change.analyze`) ([§13.07](../13.07-semantic-diff-and-impact-analysis.md)) |
 | `struck context [path] [--symbol <name>] [--module <m>] [--changed [<revision>]] [--json]` | Prints the declarations of a file or folder, a symbol, a module, or what changed since a git revision (`HEAD` by default), as Struck source; exits 2 on a usage error (SAI `context.render`) ([§13.04](../13.04-semantic-context-and-inspection-api.md#project-context)) |
-| `struck inspect layout "Table<Player>"` | Prints a type's layout ([§13.04](../13.04-semantic-context-and-inspection-api.md)) |
-| `struck doc` | Generates documentation ([§14.02](../14.02-ecosystem.md)) |
-| `struck doc search "mutable table access"` | Searches the documentation ([§13.10](../13.10-documentation-for-llm-retrieval.md)) |
-| `struck bench` | Runs benchmarks ([§14.02](../14.02-ecosystem.md)) |
-| `struck optimize suggest src/physics.sr` | Suggests optimizations for a file ([§13.11](../13.11-advanced-and-distinctive-facilities.md)) |
 | `struck --stdio` | Serves SAI as newline-delimited JSON-RPC, the working directory as the project root |
 | `struck --lsp` | Serves the Language Server Protocol on stdio, for editors ([page](./14.01.06-the-language-server.md)) |
 

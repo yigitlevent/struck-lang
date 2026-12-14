@@ -159,15 +159,15 @@ fn accepts_check_in_the_working_directory() {
 #[test]
 fn rejects_a_borrow_conflict_with_exit_1_and_its_location() {
     let output = struck(&["check", "--root", &fixture_root(CONFLICT)]);
-    assert_eq!(output.status.code(), Some(1), "an O0004 project {output:?}");
+    assert_eq!(output.status.code(), Some(1), "an O0001 project {output:?}");
     let shown = text(&output.stdout);
     assert!(
-        shown.contains("src/main.sr:9:12: error[O0004]: cannot borrow a moved value"),
+        shown.contains("src/main.sr:9:12: error[O0001]: use of moved value `owned`"),
         "the code, file, line and column {shown}"
     );
     assert!(
-        shown.contains("2 errors"),
-        "the summary counts them (an O0001 follows) {shown}"
+        shown.contains("1 error"),
+        "one use of a moved value is one error (02 §06.01.03 rule 9) {shown}"
     );
 }
 
@@ -308,6 +308,29 @@ fn accepts_explain_symbol_of_the_prelude_as_json() {
     assert_eq!(result["symbol"]["module"], "core", "{result}");
     let example = result["usage"]["example"].as_str().expect("an example");
     assert!(example.contains("Vec.push(mut v, x);"), "{example}");
+}
+
+// 05 §14.01.04 rule 3: `--json` is the `symbol.inspect` result, with the
+// facts of the newest schema: the parameters a returned view views.
+#[test]
+fn accepts_explain_symbol_json_naming_what_a_result_views() {
+    let project = TempProject::with_files(
+        "cli-explain-views",
+        "type Book = { title: String; pages: i32; }",
+        "let titleOf(book: Book): str { return book.title; }\nlet main() {}",
+    );
+    let output = struck_in(&project.0, &["explain", "symbol", "titleOf", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    assert_eq!(
+        result["signature"]["views"],
+        serde_json::json!(["book"]),
+        "{result}"
+    );
+    assert_eq!(
+        result["signature"]["parameters"][0]["mode"], "read",
+        "{result}"
+    );
 }
 
 #[test]
@@ -837,6 +860,29 @@ fn accepts_building_and_running_the_calculator_example() {
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let ran = Command::new(&exe).output().expect("the calculator runs");
     assert_eq!(ran.status.code(), Some(0), "every line agrees {ran:?}");
+}
+
+/// The program of the tutorial's chapter 18 prints what the chapter says.
+#[test]
+fn accepts_building_and_running_the_station_example() {
+    if !clang_runs() {
+        return;
+    }
+    let root = fixture_root("examples/station");
+    let checked = struck(&["check", "--root", &root]);
+    assert_eq!(text(&checked.stdout), "no errors\n", "{checked:?}");
+    let out = TempProject::new("cli-build-station");
+    let exe = out.0.join("station");
+    let output = struck(&["build", "--root", &root, "--out", &exe.to_string_lossy()]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let ran = Command::new(&exe)
+        .output()
+        .expect("the station program runs");
+    assert_eq!(
+        text(&ran.stdout),
+        "station 0 has 250 readings\n1000 readings, mean 20.0, 250 hot\n",
+        "chapter 18's output {ran:?}"
+    );
 }
 
 // `struck inspect performance`.

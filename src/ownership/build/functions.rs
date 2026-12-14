@@ -234,6 +234,11 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
         // or, for a callee without one, its single borrowed argument.
         if let Some((callee, arguments)) = call_parts(value) {
             let (receiver, mode, sources) = self.call_sources(callee);
+            // A callee whose returns view none of its parameters returns
+            // static text (02 §06.01.01 rule 1).
+            if sources.as_ref().is_some_and(Vec::is_empty) {
+                return;
+            }
             let lenders: Vec<&Expression> = match sources {
                 Some(sources) => {
                     let offset = usize::from(mode.is_some());

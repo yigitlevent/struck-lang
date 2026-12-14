@@ -94,15 +94,25 @@ pub(super) fn render(root: &Path, diagnostic: &Diagnostic) -> String {
         .chain(diagnostic.related.iter().map(|related| &related.range))
     {
         if sources.get(&range.path).is_none() {
-            if let Some(file) = std::fs::read_to_string(root.join(&range.path))
-                .ok()
-                .and_then(|text| SourceFile::new(range.path.clone(), text).ok())
+            // A prelude place reads the prelude's text, whose positions
+            // every set of layers keeps (02 §08.02).
+            let text = match crate::project::prelude_text(&range.path) {
+                Some(text) => Some(text.to_owned()),
+                None => std::fs::read_to_string(root.join(&range.path)).ok(),
+            };
+            if let Some(file) = text.and_then(|text| SourceFile::new(range.path.clone(), text).ok())
             {
                 let _ = sources.insert(file);
             }
         }
     }
-    render_human(diagnostic, &sources).unwrap_or_else(|_| {
+    // A related place that still can't be read is left out.
+    let readable = |range: &crate::source::SourceRange| sources.slice(range).is_some();
+    let mut shown = diagnostic.clone();
+    if readable(&shown.primary) {
+        shown.related.retain(|related| readable(&related.range));
+    }
+    render_human(&shown, &sources).unwrap_or_else(|_| {
         let severity = match diagnostic.severity {
             Severity::Error => "error",
             Severity::Warning => "warning",

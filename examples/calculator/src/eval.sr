@@ -1,68 +1,46 @@
 // Evaluation, generic over the number type: the same tree gives an `i64`
 // or a `Fraction`, depending on the session it runs in.
 
-let nameIs<N>(binding: Binding<N>, name: str): bool {
-  let own: str = binding.name;
-  return own == name;
-}
-
 let lookup<N: Copy>(session: Session<N>, name: str, at: usize): Result<N, CalcError> {
   let unknown: CalcError = .UnknownName { at: at };
 
   return
     session.bindings
-    |> Slice.find((b: Binding<N>) => nameIs(b, name))
+    |> Slice.find((b: Binding<N>) => b.name == name)
     |> map(.value)
     |> okOr(unknown);
 }
 
 // Sets `name` to `value`, replacing any earlier value.
 let bind<N: Copy>(mut session: Session<N>, name: str, value: N): unit {
-  Vec.retain(mut session.bindings, (b: Binding<N>) => !nameIs(b, name));
+  Vec.retain(mut session.bindings, (b: Binding<N>) => b.name != name);
   Vec.push(mut session.bindings, Binding { name: String.from(name); value: value });
 }
 
-let larger<N: Ord + Copy>(a: N, b: N): N {
-  return match (a.cmp(b)) {
-    .Less             => { b }
-    .Equal | .Greater => { a }
-  };
-}
-
-let smaller<N: Ord + Copy>(a: N, b: N): N {
-  return match (a.cmp(b)) {
-    .Less | .Equal => { a }
-    .Greater       => { b }
-  };
-}
-
 let absolute<N: Arith + Ord + Copy>(x: N, at: usize): Result<N, CalcError> {
-  let zero = N.fromInt(0);
   let overflow: CalcError = .Overflow { at: at };
-
-  return match (x.cmp(zero)) {
-    .Less             => { x.negate() |> okOr(overflow) }
-    .Equal | .Greater => { .Ok(x) }
-  };
+  return x < N.fromInt(0) ? x.negate() |> okOr(overflow) : .Ok(x);
 }
 
 let apply<N: Arith + Copy>(op: BinOp, lhs: N, rhs: N, at: usize): Result<N, CalcError> {
   let overflow: CalcError = .Overflow { at: at };
 
   return match (op) {
-    .Add                          => { lhs.plus(rhs) |> okOr(overflow) }
-    .Sub                          => { lhs.minus(rhs) |> okOr(overflow) }
-    .Mul                          => { lhs.times(rhs) |> okOr(overflow) }
-    .Div | .Rem if (rhs.isZero()) => { .Err(.DivideByZero { at: at }) }
-    .Div                          => { lhs.over(rhs) |> okOr(overflow) }
-    .Rem                          => { lhs.modulo(rhs) |> okOr(overflow) }
+    | .Add                   => { lhs.plus(rhs) |> okOr(overflow) }
+    | .Sub                   => { lhs.minus(rhs) |> okOr(overflow) }
+    | .Mul                   => { lhs.times(rhs) |> okOr(overflow) }
+    | .Div
+    | .Rem if (rhs.isZero()) => { .Err(.DivideByZero { at: at }) }
+    | .Div                   => { lhs.over(rhs) |> okOr(overflow) }
+    | .Rem                   => { lhs.modulo(rhs) |> okOr(overflow) }
   };
 }
 
 let rec call<N: Arith + Ord + Copy>(function: Builtin, args: Vec<Expr>, session: Session<N>, at: usize): Result<N, CalcError> {
   let arity: usize = match (function) {
-    .Max | .Min => { 2 }
-    .Abs        => { 1 }
+    | "max"
+    | "min" => { 2 }
+    | "abs" => { 1 }
   };
 
   if (Vec.len(args) != arity) {
@@ -72,47 +50,42 @@ let rec call<N: Arith + Ord + Copy>(function: Builtin, args: Vec<Expr>, session:
   let first = eval(args[0], session) |> try;
 
   return match (function) {
-    .Max => { .Ok(larger(first, eval(args[1], session) |> try)) }
-    .Min => { .Ok(smaller(first, eval(args[1], session) |> try)) }
-    .Abs => { absolute(first, at) }
+    | "max" => { .Ok(Math.max(first, eval(args[1], session) |> try)) }
+    | "min" => { .Ok(Math.min(first, eval(args[1], session) |> try)) }
+    | "abs" => { absolute(first, at) }
   };
 }
 
 export let rec eval<N: Arith + Ord + Copy>(e: Expr, session: Session<N>): Result<N, CalcError> {
   return match (e) {
-    .Number(value) => {
-      .Ok(N.fromInt(value))
-    }
-    .Var { name: name, at } => {
-      lookup(session, name, at)
-    }
-    .Neg { inner: inner, at } => {
-      let overflow: CalcError = .Overflow { at: at };
-      (eval(inner, session) |> try).negate() |> okOr(overflow)
-    }
-    .Binary { op, lhs: lhs, rhs: rhs, at } => {
-      apply(op, eval(lhs, session) |> try, eval(rhs, session) |> try, at)
-    }
-    .Call { function, args: args, at } => {
-      call(function, args, session, at)
-    }
+    | .Number(value) => {
+        .Ok(N.fromInt(value))
+      }
+    | .Var { name, at } => {
+        lookup(session, name, at)
+      }
+    | .Neg { inner, at } => {
+        let overflow: CalcError = .Overflow { at: at };
+        (eval(inner, session) |> try).negate() |> okOr(overflow)
+      }
+    | .Binary { op, lhs, rhs, at } => {
+        apply(op, eval(lhs, session) |> try, eval(rhs, session) |> try, at)
+      }
+    | .Call { function, args, at } => {
+        call(function, args, session, at)
+      }
   };
 }
 
 // Runs one line: evaluates it, stores an assignment, and sets `ans`. A line
 // that fails changes nothing.
 export let run<N: Arith + Ord + Copy>(mut session: Session<N>, statement: Statement): Result<N, CalcError> {
-  return match (statement) {
-    .Assign { name: name, value: value } => {
-      let result = eval(value, session) |> try;
-      bind(session, name, result);
-      bind(session, "ans", result);
-      .Ok(result)
-    }
-    .Eval(value) => {
-      let result = eval(value, session) |> try;
-      bind(session, "ans", result);
-      .Ok(result)
-    }
-  };
+  let result = eval(statement.value, session) |> try;
+
+  if (statement.target is .Some(name)) {
+    bind(session, name, result);
+  }
+
+  bind(session, "ans", result);
+  return .Ok(result);
 }

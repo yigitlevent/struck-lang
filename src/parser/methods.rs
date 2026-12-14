@@ -20,6 +20,8 @@ impl<'a> Parser<'a> {
             sections: Vec::new(),
             shorthand: None,
             match_stages: Vec::new(),
+            body_returns: false,
+            statement_returns: false,
             tests: 0,
         }
     }
@@ -1057,6 +1059,9 @@ impl<'a> Parser<'a> {
         let where_clause = self.parse_where_clause();
         let body = if self.at_symbol(Symbol::LeftBrace) {
             // Normal function with body: parse_block consumes the `{`
+            self.body_returns = result.as_ref().is_some_and(
+                |ty| !matches!(ty.path.as_slice(), [only] if only == "unit" || only == "never"),
+            );
             let block = self.parse_block(false)?;
             self.no_semicolon_after_brace();
             Some(block)
@@ -1551,8 +1556,8 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn parse_extern_item(&mut self) -> Option<ExternItem> {
-        let start = self.current().span.start;
         let mut link_name = None;
+        let mut link_name_span = None;
         let mut effects = None;
         for attribute in self.parse_attributes() {
             if attribute.name == "effects" && effects.is_none() {
@@ -1564,6 +1569,7 @@ impl<'a> Parser<'a> {
                 match attribute.arguments.as_slice() {
                     [AttributeArgument::Literal(Literal::String(name))] => {
                         link_name = Some(name.clone());
+                        link_name_span = Some(attribute.span);
                     }
                     _ => {
                         self.unexpected("`@link_name` takes one string literal");
@@ -1575,6 +1581,7 @@ impl<'a> Parser<'a> {
                 return None;
             }
         }
+        let start = self.current().span.start;
         let direction = if self.take_keyword(Keyword::Import) {
             ExternDirection::Import
         } else if self.take_keyword(Keyword::Export) {
@@ -1613,6 +1620,7 @@ impl<'a> Parser<'a> {
                 parameters,
                 result,
                 link_name,
+                link_name_span,
                 effects,
                 span: Span {
                     start,
@@ -1638,6 +1646,7 @@ impl<'a> Parser<'a> {
                 name,
                 ty,
                 link_name,
+                link_name_span,
                 span: Span {
                     start,
                     end: self.previous().span.end,

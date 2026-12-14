@@ -37,17 +37,10 @@ impl CallSite<'_> {
 
 /// The operator trait method behind a binary operator, if any.
 fn binary_method(operator: BinaryOperator, assigning: bool) -> Option<&'static str> {
+    if let Some(method) = operator.trait_method(assigning) {
+        return Some(method);
+    }
     Some(match (operator, assigning) {
-        (BinaryOperator::Add, false) => "add",
-        (BinaryOperator::Subtract, false) => "sub",
-        (BinaryOperator::Multiply, false) => "mul",
-        (BinaryOperator::Divide, false) => "div",
-        (BinaryOperator::Remainder, false) => "rem",
-        (BinaryOperator::Add, true) => "addAssign",
-        (BinaryOperator::Subtract, true) => "subAssign",
-        (BinaryOperator::Multiply, true) => "mulAssign",
-        (BinaryOperator::Divide, true) => "divAssign",
-        (BinaryOperator::Remainder, true) => "remAssign",
         (BinaryOperator::Equal | BinaryOperator::NotEqual, false) => "eq",
         (
             BinaryOperator::Less

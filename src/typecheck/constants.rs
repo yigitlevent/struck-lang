@@ -2,6 +2,7 @@ use crate::resolver::{ResolvedModule, SymbolKey, SymbolKind};
 
 use super::threads::callable_parameters;
 use super::*;
+use crate::diagnostic::{Repair, RepairCertainty, TextEdit};
 use crate::source::{SourceRange, Span};
 
 impl<'a> TypeChecker<'a> {
@@ -50,6 +51,7 @@ impl<'a> TypeChecker<'a> {
                 ty: ty.clone(),
                 range: module.source.range(span),
                 context: context.to_owned(),
+                integer: false,
             }),
             ty if is_numeric(&ty) => {}
             HALF => self.half_operand(context, module.source.range(span)),
@@ -105,6 +107,57 @@ impl<'a> TypeChecker<'a> {
         types.fold(first, |joined, ty| {
             self.unify(joined, ty, range.clone(), context)
         })
+    }
+
+    /// The branches' types once a view met beside a value is read: a
+    /// choice between `View<T>` and `T` has type `T`, for a `Copy` `T`
+    /// (02 §06.01.07 rule 2). `values` are the branches' value
+    /// expressions. A view of a value that isn't `Copy` beside the value
+    /// is T0002, and its branch an error.
+    pub(crate) fn read_view_branches(
+        &mut self,
+        module_index: usize,
+        types: Vec<Type>,
+        values: &[Option<&Expression>],
+    ) -> Vec<Type> {
+        let is_view = |this: &Self, ty: &Type| {
+            matches!(
+                this.resolve_type(ty),
+                Type::Reference { mutable: false, .. }
+            )
+        };
+        let is_value = |this: &Self, ty: &Type| match this.resolve_type(ty) {
+            Type::Error | Type::Never | Type::Reference { .. } => false,
+            Type::Variable(id) => this.deferred.literal_variables.contains_key(&id),
+            _ => true,
+        };
+        if !types.iter().any(|ty| is_value(self, ty)) || !types.iter().any(|ty| is_view(self, ty)) {
+            return types;
+        }
+        let module = &self.project.modules[module_index];
+        let mut read = Vec::with_capacity(types.len());
+        for (ty, value) in types.into_iter().zip(values) {
+            match value {
+                Some(value) if is_view(self, &ty) => {
+                    if self.read_chain(&ty).is_some() {
+                        read.push(self.read_operand(module_index, value, ty));
+                    } else {
+                        let text = module.source.slice(value.span).unwrap_or("the view");
+                        self.error(
+                            "T0002",
+                            format!(
+                                "this branch is a view of `{}` and another is a value: write `{text}.clone()`, or give every branch a view",
+                                display_type(&self.looked_through(&ty))
+                            ),
+                            module.source.range(value.span),
+                        );
+                        read.push(Type::Error);
+                    }
+                }
+                _ => read.push(ty),
+            }
+        }
+        read
     }
 
     /// The union a variant's value belongs to, with the same arguments;
@@ -555,46 +608,56 @@ impl<'a> TypeChecker<'a> {
             }
             (left, right) => {
                 let (expected, found) = self.mismatch_texts(&left, &right);
-                let hint = self.interpolated_hint(&left, &right, &range);
-                self.error(
+                let mut diagnostic = Diagnostic::error(
                     "T0002",
-                    format!("{context} expected `{expected}`, found `{found}`{hint}"),
-                    range,
+                    format!("{context} expected `{expected}`, found `{found}`"),
+                    range.clone(),
                 );
+                if let Some(repair) = self.float_conversion_repair(&left, &right, &range) {
+                    diagnostic.repairs.push(repair);
+                }
+                self.output.diagnostics.push(diagnostic);
                 Type::Error
             }
         }
     }
 
-    /// For a literal with parts where a `str` is expected: it is a
-    /// `String` (06 §15.09), and how to pass it.
-    fn interpolated_hint(
+    /// For an integer where a float is expected: the repair that converts
+    /// it, `f64.from(n)`, or `f64.fromLossy(n)` when some integer of its
+    /// type is no float of that width (06 §15.09, 02 §07.06.11).
+    fn float_conversion_repair(
         &self,
         expected: &Type,
         found: &Type,
         range: &SourceRange,
-    ) -> &'static str {
-        let wants_str = matches!(
-            expected,
-            Type::Reference { mutable: false, target } if **target == Type::Str
-        );
-        let is_string = matches!(found, Type::Named(key, _) if is_prelude_type(key, "String"));
-        let is_literal = self
+    ) -> Option<Repair> {
+        if !matches!(expected, Type::Float { bits: 32 | 64 })
+            || !matches!(found, Type::Integer { .. } | Type::Isize | Type::Usize)
+        {
+            return None;
+        }
+        let text = self
             .project
             .modules
             .iter()
-            .find(|module| module.source.path() == range.path)
-            .and_then(|module| {
-                module
-                    .source
-                    .slice(crate::source::Span::new(range.start_byte, range.end_byte)?)
-            })
-            .is_some_and(|text| text.starts_with('"'));
-        if wants_str && is_string && is_literal {
-            "; the literal is a `String` because it has a part: bind it to a local and pass that (`let line = \"…\"; print(line);`)"
+            .find(|module| module.source.path() == range.path)?
+            .source
+            .slice(Span::new(range.start_byte, range.end_byte)?)?;
+        let target = display_type(expected);
+        let name = if super::conversions::widens(found, expected) {
+            "from"
         } else {
-            ""
-        }
+            "fromLossy"
+        };
+        let written = format!("{target}.{name}({text})");
+        Some(Repair {
+            label: format!("write `{written}`"),
+            certainty: RepairCertainty::Proven,
+            edits: vec![TextEdit {
+                range: range.clone(),
+                replacement: written,
+            }],
+        })
     }
 
     fn unify_arguments(

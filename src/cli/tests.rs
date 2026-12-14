@@ -423,3 +423,49 @@ fn accepts_a_new_project_with_an_assets_folder() {
         checked.analysis.diagnostics
     );
 }
+
+/// The diagnostics a full check gives for `types` and `source`, each as
+/// `struck check` prints it.
+fn rendered(label: &str, types: &str, source: &str) -> Vec<String> {
+    let project = TempProject::with_files(label, types, source);
+    let loaded = crate::project::load_project(project.path()).unwrap();
+    let mut resolved = crate::resolver::resolve_project(&loaded);
+    let mut diagnostics = resolved.diagnostics.clone();
+    diagnostics.extend(crate::driver::analyze(&mut resolved).diagnostics);
+    diagnostics
+        .iter()
+        .map(|diagnostic| render(&project.0, diagnostic))
+        .collect()
+}
+
+#[test]
+fn accepts_a_prelude_place_rendered_with_its_line_and_column() {
+    let shown = rendered(
+        "cli-prelude-related",
+        "type Bin = { value: i32; }\nimpl Bin = { let drop(mut this): unit; }\n",
+        "impl Bin = {\n  let drop(mut this) { let line = \"{this.value}\"; }\n}\nlet main() {}\n",
+    );
+    let o0008 = shown.iter().find(|line| line.contains("error[O0008]"));
+    assert!(
+        o0008.is_some_and(|line| line.starts_with("src/main.sr:2:")
+            && line.contains("<core>/prelude.sr:")
+            && !line.contains('@')),
+        "the O0008 rendering {shown:?}"
+    );
+}
+
+#[test]
+fn accepts_a_missing_trait_method_rendered_with_its_line_and_column() {
+    let shown = rendered(
+        "cli-prelude-trait",
+        "type Bin = { value: i32; }\nimpl Bin = { when Clone; }\n",
+        "let main() {}\n",
+    );
+    let t0040 = shown.iter().find(|line| line.contains("error[T0040]"));
+    assert!(
+        t0040.is_some_and(|line| line.starts_with("types/main.srd:2:")
+            && line.contains("<core>/prelude.srd:")
+            && !line.contains('@')),
+        "the T0040 rendering {shown:?}"
+    );
+}

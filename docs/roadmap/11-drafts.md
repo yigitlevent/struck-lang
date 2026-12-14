@@ -37,13 +37,13 @@ Struck promises F#-inspired functional programming ([01](../design/01-foundation
 
 The aim is that the functional version of a program is also its shortest version, with nothing hidden: no implicit conversions, no whitespace-sensitive syntax and no loss of exhaustiveness.
 
-`examples/calculator/` is an integer calculator written in a functional style: the lexer and parser are recursions that pass the position by value and return `(value, next)`, and `main` is the pipeline `text |> lex |> Result.andThen($, evaluate)`. It checks with no diagnostics. The gap in FP §5 was hit while writing it, and its "today" claim was checked against the parser and checker.
+`examples/calculator/` is a calculator written in a functional style: the parser is a recursion that passes the position by value and returns `(value, next)`, and one syntax tree evaluates as `i64` and as an exact fraction through a user trait. It checks with no diagnostics. The gap in FP §5 was hit while writing it, and its "today" claim was checked against the parser and checker.
 
 In this part, a bare `§N` means FP §N.
 
 ### FP §5. Variant-typed errors (row 194)
 
-**Today.** A written variant takes its union's type where a union is expected (01 §05.03), but `okOr`'s error is a type parameter, so `okOr($, CalcError.Overflow { at: at })` infers `E` as the variant `CalcError.Overflow`, and `|> try` fails with T0057; `.Overflow { at: at }` there is T0092. The calculator keeps two `let e: CalcError = …;` lines only to fix that. The fix is in inference: the `try`'s expected `Result<_, CalcError>`, or the function's error type, should reach the variant.
+**Today.** A written variant takes its union's type where a union is expected (01 §05.03), but `okOr`'s error is a type parameter, so `okOr($, CalcError.Overflow { at: at })` infers `E` as the variant `CalcError.Overflow`, and `|> try` fails with T0057; `.Overflow { at: at }` there is T0092. The calculator writes a `let e: CalcError = …;` line before each such `okOr` only to fix that. The fix is in inference: the `try`'s expected `Result<_, CalcError>`, or the function's error type, should reach the variant.
 
 ### Beyond syntax
 
@@ -93,11 +93,11 @@ type Shape = | Circle { radius: f32 } | Rectangle | { side: f32 } | 42 | Hexagon
 // src/shapes.sr
 export let area(shape: Shape): f32 {
   return match (shape) {
-    Circle { radius } => { PI * radius * radius }
-    Rectangle { width, height } => { width * height }
-    { side } => { side * side }
-    42 => { 42.0 }
-    Hexagon => { 0.0 }
+    | Circle { radius }           => { PI * radius * radius }
+    | Rectangle { width, height } => { width * height }
+    | { side }                    => { side * side }
+    | 42                          => { 42.0 }
+    | Hexagon                     => { 0.0 }
   };
 }
 ```

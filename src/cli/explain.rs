@@ -1,7 +1,7 @@
 //! `struck explain`: SAI `code.explain` for one code, and
 //! `symbol.inspect` for one symbol.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use serde_json::json;
@@ -79,7 +79,7 @@ pub(super) fn symbol(root: Option<PathBuf>, name: &str, examples: bool, as_json:
         Ok(root) => root,
         Err(code) => return code,
     };
-    let sai = Sai::new(root.clone());
+    let sai = Sai::newest(root.clone());
     let candidates = match target_of(&sai, &root, name) {
         Ok(Target::Symbol(symbol)) => vec![(symbol.module, symbol.name)],
         Ok(_) => return usage(&format!("`{name}` is not a symbol")),
@@ -114,7 +114,7 @@ pub(super) fn symbol(root: Option<PathBuf>, name: &str, examples: bool, as_json:
                         Ok(value.to_string())
                     } else {
                         serde_json::from_value::<SymbolInspectResult>(value)
-                            .map(|result| symbol_text(&result))
+                            .map(|result| symbol_text(&result, &root))
                             .map_err(|error| error.to_string())
                     };
                     return match shown {
@@ -141,6 +141,20 @@ pub(super) fn symbol(root: Option<PathBuf>, name: &str, examples: bool, as_json:
         }
     }
     usage(&format!("no symbol `{name}` in the project or the prelude"))
+}
+
+/// `path:line:column` of `range`'s start, or `path` alone when the file
+/// can't be read.
+fn place(root: &Path, range: &crate::source::SourceRange) -> String {
+    let Ok(text) = std::fs::read_to_string(root.join(&range.path)) else {
+        return range.path.clone();
+    };
+    let Some(before) = text.get(..range.start_byte as usize) else {
+        return range.path.clone();
+    };
+    let line = before.matches('\n').count() + 1;
+    let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+    format!("{}:{line}:{column}", range.path)
 }
 
 /// `ty` as source writes it: a prelude type bare, and a trailing
@@ -197,7 +211,7 @@ fn shown_type(ty: &TypeExpr) -> String {
 }
 
 /// The symbol's facts as text.
-fn symbol_text(result: &SymbolInspectResult) -> String {
+fn symbol_text(result: &SymbolInspectResult, root: &Path) -> String {
     let symbol = &result.symbol;
     let mut text = format!("{}:{}", symbol.module, symbol.name);
     if let Some(signature) = &result.signature {
@@ -234,6 +248,20 @@ fn symbol_text(result: &SymbolInspectResult) -> String {
             result.effects.names.join(", ")
         };
         text.push_str(&format!("\neffects: {effects}"));
+        // Where the body gets each effect (03 §09.03.02), in the program's
+        // own files.
+        let own = result.effects.causes.iter().filter(|cause| {
+            cause.range.path != crate::project::PRELUDE_CODE_PATH
+                && cause.range.path != crate::project::PRELUDE_PATH
+        });
+        for cause in own {
+            text.push_str(&format!(
+                "\n  {}: {} at {}",
+                cause.effect,
+                cause.what,
+                place(root, &cause.range)
+            ));
+        }
     }
     if !result.constraints.is_empty() {
         text.push_str(&format!("\nconstraints: {}", result.constraints.join(", ")));

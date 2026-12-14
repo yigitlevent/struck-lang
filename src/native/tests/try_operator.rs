@@ -2,25 +2,30 @@ use super::*;
 
 /// Each IR pass alone, at `-O0`, does what the interpreter does.
 pub(super) fn each_pass_alone(project: &TempProject, budget: Option<usize>) {
+    each_pass_alone_given(project, budget, &RunInputs::default());
+}
+
+/// [`each_pass_alone`], both runs given `inputs`.
+fn each_pass_alone_given(project: &TempProject, budget: Option<usize>, inputs: &RunInputs) {
     if !clang_available() {
         return;
     }
     let loaded = load_project(project.path()).unwrap();
+    let inputs = inputs.clone();
     on_large_stack(move || {
         let checked = check_project(loaded);
-        let reference = run_with(
+        let reference = run_with_inputs(
             &checked,
             "main",
             Limits {
                 budget,
                 ..Limits::default()
             },
+            &inputs,
         );
-        let expected = match (&reference.outcome, &reference.report) {
-            (Outcome::Returned(value), _) => Did::Returned(value.clone()),
-            (Outcome::Aborted(_), Some(report)) => Did::Aborted(report.clone()),
-            (other, _) => panic!("the interpreter must run the program: {other:?}"),
-        };
+        let expected = Did::of_run(&reference);
+        let mut given = process_inputs(&inputs);
+        given.program = Some(checked.program_name());
         let alone = [
             Passes {
                 fold: true,
@@ -52,12 +57,10 @@ pub(super) fn each_pass_alone(project: &TempProject, budget: Option<usize>) {
             let exe = dir.path().join("program");
             build(&checked, "main", "-O0", passes, &Link::default(), &exe)
                 .unwrap_or_else(|error| panic!("{passes:?}: {error}"));
-            let native = run(&exe, budget).unwrap();
-            let got = match (native.returned(), native.report()) {
-                (Some(value), _) => Did::Returned(value),
-                (_, Some(report)) => Did::Aborted(report.to_owned()),
-                _ => panic!("{passes:?}: the program neither returned nor aborted: {native:?}"),
-            };
+            let native = run_given(&exe, budget, None, &given).unwrap();
+            let got = Did::of_native(&native).unwrap_or_else(|| {
+                panic!("{passes:?}: the program neither returned, aborted nor exited: {native:?}")
+            });
             let (printed, destroyed) = (native.printed(), native.destroyed());
             let checked = same_within_memory(
                 &Seen {
@@ -193,8 +196,11 @@ fn accepts_every_lowerable_conformance_run_natively() {
             later.push(format!("{id}: {reason}"));
             continue;
         }
-        compare_within(&project, budget);
-        each_pass_alone(&project, budget);
+        let inputs: RunInputs = std::fs::read_to_string(root.join(dir).join("inputs.json"))
+            .map(|text| serde_json::from_str(&text).unwrap_or_else(|error| panic!("{id}: {error}")))
+            .unwrap_or_default();
+        compare_given(&project, budget, &inputs);
+        each_pass_alone_given(&project, budget, &inputs);
         ran.push(id);
     }
     assert!(
@@ -449,5 +455,36 @@ fn accepts_panic_as_a_value_natively() {
            return run(fail, \"boom\");\n\
          }",
         "panic at src/main.sr:1:64: boom",
+    );
+}
+
+// 03 §09.05 rule 5: a panic inside the standard library is
+// reported at the call in the program that reached it.
+#[test]
+fn accepts_reporting_a_failed_unwrap_at_its_call_natively() {
+    aborts(
+        "let main(): i32 { let o: Option<i32> = Option.None; return Option.unwrap(o); }",
+        "panic at src/main.sr:1:60: called `Option.unwrap` on `None`",
+    );
+    aborts(
+        "let main(): i32 {\n  let o: Option<i32> = Option.None;\n  return Option.expect(o, \"need one\");\n}",
+        "panic at src/main.sr:3:10: need one",
+    );
+}
+
+#[test]
+fn accepts_try_on_an_error_built_from_a_variant_natively() {
+    returns_project(
+            "type ShelfError = | NoSuchBook | TooLong { pages: i32 }",
+            "let f(o: Option<i32>): Result<i32, ShelfError> {\
+               let v = Option.okOr(o, ShelfError.TooLong { pages: 9 }) |> try;\
+               return Result.Ok { value: v + 1 };\
+             }\
+             let main(): i32 {\
+               let bad = match (f(Option.None)) { Result.Ok ok => { 0 } Result.Err err => { 10 } };\
+               let good = match (f(Option.Some { value: 2 })) { Result.Ok ok => { ok.value } Result.Err err => { 0 } };\
+               return bad + good;\
+             }",
+        "13",
     );
 }

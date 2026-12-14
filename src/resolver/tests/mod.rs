@@ -588,8 +588,12 @@ fn rejects_writing_a_private_field_from_another_module() {
     let diagnostics = project_diagnostics(&[
         ("types/geo.srd", "type Point = { x: i32; }"),
         (
+            "src/geo.sr",
+            "export let origin(): Point { return Point { x: 0 }; }",
+        ),
+        (
             "src/main.sr",
-            "import geo(Point); let main() { let mut p: Point = { x: 1 }; p.x = 2; }",
+            "import geo(Point, origin); let main() { let mut p = origin(); p.x = 2; }",
         ),
     ]);
     let private: Vec<_> = diagnostics
@@ -1647,7 +1651,7 @@ fn rejects_an_unknown_name_outside_a_stage_in_the_resolver() {
     assert!(resolved.open_stages.is_empty());
 }
 
-// `Float` is sealed (01 §05.04.02): only `f32` and `f64` satisfy it.
+// `Float` is sealed (01 §05.04.09): only `f32` and `f64` satisfy it.
 #[test]
 fn rejects_implementing_the_sealed_float_trait() {
     let project = TempProject::with_files(
@@ -1692,5 +1696,43 @@ fn rejects_an_alias_that_reaches_itself() {
             .any(|message| message.contains("`A` → `B` → `A`"))
             && cycles.iter().any(|message| message.contains("`L` → `L`")),
         "each names its path {cycles:?}"
+    );
+}
+
+#[test]
+fn rejects_a_wrong_case_name_in_the_prelude() {
+    let project = TempProject::new("resolver");
+    crate::project::set_test_prelude(
+        &project.0,
+        "type Probe = { Value: i32; }\
+         trait Echo = { let Echo(this): i32; }",
+    );
+    project.write("src/main.sr", "let main(): i32 { return 0; }");
+    let resolved = resolve_project(&load_project(&project.0).unwrap());
+    let named: Vec<_> = resolved
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == "R0031")
+        .map(|diagnostic| {
+            (
+                diagnostic.primary.path.as_str(),
+                diagnostic.message.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        named,
+        [
+            (
+                "<core>/prelude.srd",
+                "field `Value` is not camelCase: write `value`"
+            ),
+            (
+                "<core>/prelude.srd",
+                "method `Echo` is not camelCase: write `echo`"
+            ),
+        ],
+        "{:?}",
+        resolved.diagnostics
     );
 }

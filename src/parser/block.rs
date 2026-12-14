@@ -7,6 +7,7 @@ impl<'a> Parser<'a> {
 
     fn parse_block_body(&mut self, allow_tail: bool) -> Option<Block> {
         let start = self.current().span.start;
+        let returns = std::mem::take(&mut self.body_returns);
         self.expect_symbol(Symbol::LeftBrace, "expected `{` to begin block");
         let mut statements = Vec::new();
         // Each let-else with the number of statements before it.
@@ -14,6 +15,7 @@ impl<'a> Parser<'a> {
         let mut tail = None;
         while !self.at_eof() && !self.at_symbol(Symbol::RightBrace) {
             let before = self.position;
+            self.statement_returns = returns;
             match self.parse_statement(allow_tail) {
                 Some(ParsedStatement::Statement(statement)) => statements.push(statement),
                 Some(ParsedStatement::LetElse(let_else)) => {
@@ -287,13 +289,39 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// A value left bare before the `}` of a function body that has a
+    /// result: a function gives its result only with `return` (06 §15.03
+    /// rule 6). The repair writes it, and the body reads as if it had.
+    fn bare_result(&mut self, expression: Expression) -> ParsedStatement {
+        let range = self.source.range(expression.span);
+        let text = self.source.slice(expression.span).unwrap_or_default();
+        let mut diagnostic = Diagnostic::error(
+            "P0033",
+            "a function gives its result only with `return`: write `return …;`",
+            range.clone(),
+        );
+        diagnostic.repairs.push(crate::diagnostic::Repair {
+            label: "write `return` and `;`".to_owned(),
+            certainty: crate::diagnostic::RepairCertainty::Proven,
+            edits: vec![crate::diagnostic::TextEdit {
+                range,
+                replacement: format!("return {text};"),
+            }],
+        });
+        self.diagnostics.push(diagnostic);
+        ParsedStatement::Statement(Statement::Return {
+            span: expression.span,
+            value: Some(Box::new(expression)),
+        })
+    }
+
     pub(crate) fn parse_expression_statement(
         &mut self,
         allow_tail: bool,
     ) -> Option<ParsedStatement> {
+        let returns = std::mem::take(&mut self.statement_returns);
         let expression = self.parse_expression()?;
-        if let Some(op) = self.current_symbol().and_then(compound_operator) {
-            self.bump();
+        if let Some(op) = self.take_compound_operator() {
             let value = self.parse_expression()?;
             self.expect_symbol(Symbol::Semicolon, "expected `;` after compound assignment");
             return Some(ParsedStatement::Statement(Statement::CompoundAssignment {
@@ -330,6 +358,9 @@ impl<'a> Parser<'a> {
         }
         if allow_tail && self.at_symbol(Symbol::RightBrace) {
             return Some(ParsedStatement::Tail(expression));
+        }
+        if returns && self.at_symbol(Symbol::RightBrace) {
+            return Some(self.bare_result(expression));
         }
         self.unexpected("expected `;` after expression");
         // A statement on the next line: the `;` was forgotten at this
@@ -466,10 +497,8 @@ impl<'a> Parser<'a> {
         let condition = self.parse_expression()?;
         self.expect_symbol(Symbol::Semicolon, "expected `;` after for-loop condition");
         let update_target = self.parse_expression()?;
-        let update_operator = self.current_symbol().and_then(compound_operator);
-        if update_operator.is_some() {
-            self.bump();
-        } else {
+        let update_operator = self.take_compound_operator();
+        if update_operator.is_none() {
             self.expect_symbol(Symbol::Assign, "expected assignment in for-loop update");
         }
         let update_value = self.parse_expression()?;
@@ -560,14 +589,28 @@ impl<'a> Parser<'a> {
     }
 }
 
-/// The operator a compound-assignment symbol applies: `+=` is `Add`.
-fn compound_operator(symbol: Symbol) -> Option<BinaryOperator> {
-    Some(match symbol {
-        Symbol::PlusEqual => BinaryOperator::Add,
-        Symbol::MinusEqual => BinaryOperator::Subtract,
-        Symbol::StarEqual => BinaryOperator::Multiply,
-        Symbol::SlashEqual => BinaryOperator::Divide,
-        Symbol::PercentEqual => BinaryOperator::Remainder,
-        _ => return None,
-    })
+impl Parser<'_> {
+    /// Takes a compound-assignment operator and gives the operator it
+    /// applies: `+=` is `Add`, and `<<=` (`<` then `<=`, adjacent) is
+    /// `ShiftLeft`.
+    fn take_compound_operator(&mut self) -> Option<BinaryOperator> {
+        if let Some(operator) = self.at_shift_assignment() {
+            self.bump();
+            self.bump();
+            return Some(operator);
+        }
+        let operator = match self.current_symbol()? {
+            Symbol::PlusEqual => BinaryOperator::Add,
+            Symbol::MinusEqual => BinaryOperator::Subtract,
+            Symbol::StarEqual => BinaryOperator::Multiply,
+            Symbol::SlashEqual => BinaryOperator::Divide,
+            Symbol::PercentEqual => BinaryOperator::Remainder,
+            Symbol::AmpersandEqual => BinaryOperator::BitAnd,
+            Symbol::PipeEqual => BinaryOperator::BitOr,
+            Symbol::CaretEqual => BinaryOperator::BitXor,
+            _ => return None,
+        };
+        self.bump();
+        Some(operator)
+    }
 }

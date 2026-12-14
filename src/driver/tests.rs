@@ -36,8 +36,8 @@ pub(crate) fn sized_project(label: &str, modules: usize) -> TempProject {
                  let total{k}(n: i64): i64 {{\n\
                  \x20   let v = build{k}(n);\n\
                  \x20   let doubled = v |> Slice.map((p: P{i}) => {{ return p.x + p.y; }});\n\
-                 \x20   let kept = doubled |> Vec.filter((x: i64) => {{ return x > 3; }});\n\
-                 \x20   return kept |> Vec.fold(sum{k}(n), (a: i64, x: i64) => {{ return a + x; }});\n\
+                 \x20   let kept = doubled |> Vec.filter(move $, (x: i64) => {{ return x > 3; }});\n\
+                 \x20   return kept |> Vec.fold(move $, sum{k}(n), (a: i64, x: i64) => {{ return a + x; }});\n\
                  }}\n\
                  let pick{k}(o: Option<i64>): i64 {{\n\
                  \x20   return match (o) {{ Some {{ value: x }} => {{ x + {k} }} None => {{ 0 }} }};\n\

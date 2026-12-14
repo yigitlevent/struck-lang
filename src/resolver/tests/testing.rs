@@ -115,7 +115,7 @@ fn checked(files: &[(&str, &str)]) -> Vec<Diagnostic> {
     })
 }
 
-const SHAPES_TYPES: &str = "type Circle = {\n    radius: f32;\n}\n";
+const SHAPES_TYPES: &str = "type Circle = {\n    pub radius: f32;\n}\n";
 const SHAPES: &str = "let square(x: f32): f32 {\n    return x * x;\n}\n\n\
                       export let area(move c: Circle): f32 {\n    return square(c.radius) * 3.0;\n}\n";
 

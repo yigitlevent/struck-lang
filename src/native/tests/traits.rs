@@ -571,3 +571,15 @@ fn accepts_operators_with_two_impls_of_one_trait_natively() {
         "16473",
     );
 }
+
+// 01 §05.04.02: `Checked<T>`'s operators, each over the impl its right
+// operand picks, give `None` once a step fails, as the interpreter does.
+#[test]
+fn accepts_a_checked_expression_natively() {
+    returns(
+        include_str!(
+            "../../../tests/fixtures/conformance/numbers/valid/checked-expression/src/main.sr"
+        ),
+        "350612",
+    );
+}

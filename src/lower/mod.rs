@@ -17,6 +17,7 @@
 //! of what was moved on some paths only.
 
 mod assets;
+mod bits;
 mod cell;
 mod chains;
 mod closures;
@@ -33,10 +34,12 @@ mod foreign_nominals;
 mod foreign_tables;
 mod memory;
 pub use memory::PANIC_VALUE;
+mod math;
 mod numbers;
 mod operation_values;
 mod parallel;
 mod pointer;
+mod process;
 mod reorder;
 mod sequences;
 mod shared;
@@ -946,9 +949,21 @@ fn is_prelude(key: &SymbolKey) -> bool {
 /// or call methods of numbers.
 /// Their bodies are lowered, except the ones that only call themselves:
 /// those operations are compiler-known and wait for a later slice.
-const LOWERED_PRELUDE_TYPES: [&str; 40] = [
+const LOWERED_PRELUDE_TYPES: [&str; 52] = [
+    "Math",
+    "Crc32",
+    "Hash64",
+    "Random",
+    "Sha256",
+    "Process",
+    "Env",
+    "RawProcess",
     "Box",
     "Wrapping",
+    "Checked",
+    "ByteReader",
+    "BufferedReader",
+    "BufferedWriter",
     "Saturating",
     "Arena",
     "Table",
@@ -1004,14 +1019,13 @@ fn expands_in_place(ty: &SymbolKey, name: &str) -> bool {
     let is = |type_name| ty.name == type_name;
     is_unlowered_prelude(ty)
         || (is("Box") && matches!(name, "new" | "newIn" | "tryNew" | "tryNewIn"))
-        || (is("Arena") && name == "new")
         || crate::project::primitive(&ty.name, name).is_some()
         || (is("Table") && matches!(name, "row" | "rowMut"))
         || (is("String") && matches!(name, "fromUtf8" | "fromUtf8Lossy" | "len"))
         || (is("Row") && name == "toOwned")
         || (is("Array") && matches!(name, "filled" | "len"))
         || (is("Vec") && name == "from")
-        || (is("Slice") && matches!(name, "len" | "splitAt" | "splitAtMut"))
+        || (is("Slice") && matches!(name, "len" | "splitAt" | "splitAtMut" | "swap"))
         || !matches!(
             crate::project::index_check(&ty.name, name),
             crate::project::IndexCheck::None
@@ -1119,6 +1133,11 @@ struct FnLowerer<'l, 'a> {
     /// which the checker types instead of the stage's call; then the
     /// value's own type.
     piped: Option<(NodeKey, Operand, IrType, IrType)>,
+    /// In the function of an operation named as a value (04 §11.02.11
+    /// "Function values"): the node that named it, the function's own
+    /// parameters with the result's IR type, and the result's checked
+    /// type. The call lowerings take them in place of a call's.
+    preset: Option<(NodeKey, PipedArguments, Type)>,
     /// Each sequence binding's chain, waiting for its consumer.
     plans: HashMap<NodeKey, chains::Plan>,
     /// The chain loops over owned elements the code is inside, innermost
@@ -1166,6 +1185,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             lambda: None,
             captured: HashMap::new(),
             piped: None,
+            preset: None,
             plans: HashMap::new(),
             chains: Vec::new(),
             bind_log: None,
@@ -1273,6 +1293,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             lambda: None,
             captured: HashMap::new(),
             piped: None,
+            preset: None,
             plans: HashMap::new(),
             chains: Vec::new(),
             bind_log: None,
@@ -1674,11 +1695,29 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
                 ),
             ));
         }
+        let wanted = self.picked_trait_arguments(expression);
         let symbol = self
             .cx
-            .method_symbol(&ty, name, &type_arguments)
+            .impl_method_symbol(&ty, name, &type_arguments, wanted.as_deref())
             .map_err(|error| self.at(expression.span, error))?;
         Ok(Some(Operand::Const(Constant::Function(symbol))))
+    }
+
+    /// The trait arguments of the impl the checker picked for `callee`,
+    /// where the type has several impls of one generic trait with the
+    /// method (01 §05.04.04 "Choosing the impl").
+    pub(super) fn picked_trait_arguments(&self, callee: &Expression) -> Option<Vec<Type>> {
+        let types = &self.cx.checked.analysis.types;
+        types
+            .method_calls
+            .get(&self.key(callee.id))
+            .filter(|call| !call.trait_arguments.is_empty())
+            .map(|call| {
+                call.trait_arguments
+                    .iter()
+                    .map(|argument| types.instantiate(argument, &self.subst))
+                    .collect()
+            })
     }
 
     /// The type a type parameter's name stands for (`M` in `M.unit()`), in
@@ -2235,12 +2274,8 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
         // A user type's `addAssign(this: &mut Self, other)` and the like.
         let (inner, inner_ty) = self.deref_all(place.clone(), ty.clone());
         if matches!(inner_ty, IrType::Named(_)) {
-            let name = match op {
-                BinaryOperator::Add => "addAssign",
-                BinaryOperator::Subtract => "subAssign",
-                BinaryOperator::Multiply => "mulAssign",
-                BinaryOperator::Divide => "divAssign",
-                _ => "remAssign",
+            let Some(name) = op.trait_method(true) else {
+                return Err(self.unsupported(span, "a compound assignment operator"));
             };
             let this = self.temp(
                 IrType::ptr(true, inner_ty),
@@ -2430,9 +2465,17 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             }
             _ => {}
         }
-        let Some((place, ty)) = self.place(expression)? else {
+        let Some((mut place, mut ty)) = self.place(expression)? else {
             return Err(self.error(expression.span, "a name with no place"));
         };
+        // A borrowed `this` read as a value is the value it points at
+        // (01 §05.04.02 "Operands").
+        if let IrType::Ptr { target, .. } = &ty {
+            if **target == self.type_of(expression)? {
+                ty = (**target).clone();
+                place.projections.push(Projection::Deref);
+            }
+        }
         Ok(Some(self.read(place, ty, loc)))
     }
 
@@ -2462,8 +2505,10 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
                 let Some(value) = self.expression(operand)? else {
                     return Ok(None);
                 };
+                // A `bool`'s negation, or an integer's bits flipped.
+                let ty = self.type_of(expression)?;
                 Ok(Some(self.temp(
-                    IrType::Bool,
+                    ty,
                     Rvalue::Unary(ir::UnOp::Not, value),
                     loc,
                 )))
@@ -2621,12 +2666,8 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
                     let Some(b) = self.operator_operand(right)? else {
                         return Ok(None);
                     };
-                    let name = match operator {
-                        BinaryOperator::Add => "add",
-                        BinaryOperator::Subtract => "sub",
-                        BinaryOperator::Multiply => "mul",
-                        BinaryOperator::Divide => "div",
-                        _ => "rem",
+                    let Some(name) = operator.trait_method(false) else {
+                        return Err(self.unsupported(expression.span, "an operator on a record"));
                     };
                     return self.operator_method((expression, left), name, vec![a, b], ty, loc);
                 }
@@ -2657,6 +2698,9 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
         b: Operand,
         loc: Loc,
     ) -> Operand {
+        if let (Some(op), IrType::Int(kind)) = (bits::bit_op(operator), &ty) {
+            return self.bit_operation(op, *kind, a, b, loc);
+        }
         let op = match operator {
             BinaryOperator::Add => BinOp::Add,
             BinaryOperator::Subtract => BinOp::Sub,
@@ -2799,6 +2843,16 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             {
                 return self.conversion(call, name, &arguments[0], loc);
             }
+            // `T.fromLossy(n)` in a body generic over `T: Integer`, where
+            // `T` is a number type in this instantiation (01 §05.04.09).
+            if crate::typecheck::conversions::is_number_conversion(name)
+                && arguments.len() == 1
+                && self
+                    .parameter_type(base)
+                    .is_some_and(|ty| crate::typecheck::is_numeric(&ty))
+            {
+                return self.conversion(call, name, &arguments[0], loc);
+            }
             // `M.unit()` in a body generic over `M`: the type `M` stands
             // for in this instantiation, a named type or a builtin one with
             // its own impl (`impl Arith for i64`).
@@ -2849,6 +2903,8 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
                         Primitive::Cell(op) => self.raw_cell(call, op, arguments, loc),
                         Primitive::Thread(op) => self.raw_thread(call, op, arguments, loc),
                         Primitive::Pointer(op) => self.raw_pointer(call, op, arguments, loc),
+                        Primitive::Process(op) => self.raw_process(op, arguments, loc),
+                        Primitive::Math(op) => self.math(call, op, arguments, loc),
                     };
                 }
                 if crate::typecheck::is_prelude_type(&ty, "Table")
@@ -2885,9 +2941,10 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
                     return Ok(value);
                 }
                 let type_arguments = self.type_arguments(self.key(callee.id));
+                let wanted = self.picked_trait_arguments(callee);
                 let symbol = self
                     .cx
-                    .method_symbol(&ty, name, &type_arguments)
+                    .impl_method_symbol(&ty, name, &type_arguments, wanted.as_deref())
                     .map_err(|error| self.at(call.span, error))?;
                 if let Some(value) =
                     self.checked_vector_call(call, &ty, name, &symbol, arguments)?
@@ -2999,6 +3056,16 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
         self.call_with(call, symbol, Vec::new(), arguments, loc)
     }
 
+    /// The checked type of the call `call`, or in an operation value's
+    /// function, the type its operation gives.
+    pub(super) fn call_type(&self, call: &Expression) -> Option<Type> {
+        let key = self.key(call.id);
+        match &self.preset {
+            Some((node, _, result)) if *node == key => Some(result.clone()),
+            _ => self.checked_type(key),
+        }
+    }
+
     /// Calls `symbol` with `args` and then the arguments, evaluated left
     /// to right; the result is owned until the statement ends.
     fn call_with(
@@ -3022,6 +3089,11 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
         arguments: &'a [Expression],
     ) -> Lowered<Option<PipedArguments>> {
         let key = self.key(call.id);
+        if let Some((node, preset, _)) = &self.preset {
+            if *node == key {
+                return Ok(Some(preset.clone()));
+            }
+        }
         let (mut piped, result) = match self.piped.take() {
             Some((stage, value, result, ty)) if stage == key => (Some((value, ty)), Some(result)),
             other => {
@@ -3121,7 +3193,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
         ty: IrType,
         loc: Loc,
     ) -> Value {
-        let args = self.loaded_copy_reads(&callee, args);
+        let (args, lent) = self.loaded_copy_reads(&callee, args, loc);
         let args = self.columns_arguments(&callee, args, loc);
         let (args, wrapped) = self.nominal_arguments(&callee, args);
         if let Some((records, base)) = wrapped {
@@ -3156,6 +3228,9 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
                     loc,
                 );
                 self.switch_to(next);
+                for place in lent {
+                    self.statement_kind(StatementKind::Drop(place), loc);
+                }
                 Some(match destination {
                     Some(local) => self.hold(local),
                     None => Operand::Const(Constant::Unit),
@@ -3164,33 +3239,67 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
         }
     }
 
-    /// `args` for a call through a function pointer: a function that
-    /// takes a `Copy` value is called where a bound reads it through `&`,
-    /// so each such argument is loaded (02 §06.01.06 "Modes").
+    /// The arguments of an indirect call matched to its signature: a
+    /// pointer to the value a parameter takes is read through, and a value
+    /// where a parameter views it is lent (03 §09.01 rule 2). The places of
+    /// moved values that were lent come second, to drop after the call.
     pub(super) fn loaded_copy_reads(
-        &self,
+        &mut self,
         callee: &ir::Callee,
         args: Vec<Operand>,
-    ) -> Vec<Operand> {
+        loc: Loc,
+    ) -> (Vec<Operand>, Vec<Place>) {
         let ir::Callee::Indirect(Operand::Copy(pointer) | Operand::Move(pointer)) = callee else {
-            return args;
+            return (args, Vec::new());
         };
         let IrType::Fn(signature) = self.place_type(pointer) else {
-            return args;
+            return (args, Vec::new());
         };
-        args.into_iter()
-            .zip(signature.params.iter().map(Some).chain(std::iter::repeat(None)))
-            .map(|(arg, wanted)| match (arg, wanted) {
-                (Operand::Copy(mut place) | Operand::Move(mut place), Some(wanted))
-                    if matches!(self.place_type(&place), IrType::Ptr { ref target, .. } if **target == *wanted)
-                        && !matches!(wanted, IrType::Ptr { .. }) =>
+        let mut lent = Vec::new();
+        let mut loaded = Vec::with_capacity(args.len());
+        for (index, arg) in args.into_iter().enumerate() {
+            // A scalar constant where a parameter views one is lent from a
+            // temporary.
+            let arg = match (&arg, signature.params.get(index)) {
+                (Operand::Const(constant), Some(IrType::Ptr { target, .. }))
+                    if constant_scalar_type(constant).as_ref() == Some(&**target) =>
                 {
+                    self.temp((**target).clone(), Rvalue::Use(arg), loc)
+                }
+                _ => arg,
+            };
+            let (Operand::Copy(place) | Operand::Move(place)) = &arg else {
+                loaded.push(arg);
+                continue;
+            };
+            let have = self.place_type(place);
+            let arg = match signature.params.get(index) {
+                Some(IrType::Ptr { target, .. }) if have == **target => {
+                    if matches!(arg, Operand::Move(_)) {
+                        lent.push(place.clone());
+                    }
+                    self.temp(
+                        IrType::ptr(false, (**target).clone()),
+                        Rvalue::Ref {
+                            mutable: false,
+                            place: place.clone(),
+                        },
+                        loc,
+                    )
+                }
+                Some(wanted)
+                    if !matches!(wanted, IrType::Ptr { .. })
+                        && matches!(&have, IrType::Ptr { target, .. } if **target == *wanted) =>
+                {
+                    let mut place = place.clone();
                     place.projections.push(Projection::Deref);
                     Operand::Copy(place)
                 }
-                (arg, _) => arg,
-            })
-            .collect()
+                _ => arg,
+            };
+            loaded.push(arg);
+        }
+        (loaded, lent)
     }
 
     /// `panic(message)`: an abort that reports the message, at the call.
@@ -3359,4 +3468,15 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
 enum Arm<'a> {
     Expression(&'a Expression),
     Block(&'a Block),
+}
+
+/// The type of a scalar constant: a number, a `bool` or a `char`.
+fn constant_scalar_type(constant: &Constant) -> Option<IrType> {
+    match constant {
+        Constant::Bool(_) => Some(IrType::Bool),
+        Constant::Char(_) => Some(IrType::Char),
+        Constant::Int(_, kind) => Some(IrType::Int(*kind)),
+        Constant::Float(_, kind) => Some(IrType::Float(*kind)),
+        _ => None,
+    }
 }

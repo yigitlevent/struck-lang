@@ -12,7 +12,6 @@ use crate::ast::{
     VariantForm,
 };
 use crate::diagnostic::{Diagnostic, Repair, RepairCertainty, TextEdit};
-use crate::project::PRELUDE_MODULE;
 use crate::source::{SourceRange, Span};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -262,11 +261,7 @@ fn is_free(output: &ResolvedProject, uses: &[SourceRange], fixed: &str) -> bool 
 
 pub(super) fn wrong_case_names(output: &ResolvedProject) -> Vec<Declared> {
     let mut found = Vec::new();
-    // The prelude declares the primitive types, which are lowercase.
     for module in &output.modules {
-        if module.module_path == [PRELUDE_MODULE] {
-            continue;
-        }
         let key = |name: &str, kind| {
             Some(Binding::Global(SymbolKey {
                 module: module.module_path.clone(),
@@ -366,9 +361,11 @@ pub(super) fn wrong_case_names(output: &ResolvedProject) -> Vec<Declared> {
         if local.name == "this" || Case::Camel.holds(&local.name) {
             continue;
         }
-        let Some(module) = output.modules.iter().find(|module| {
-            module.source_path == local.declaration.path && module.module_path != [PRELUDE_MODULE]
-        }) else {
+        let Some(module) = output
+            .modules
+            .iter()
+            .find(|module| module.source_path == local.declaration.path)
+        else {
             continue;
         };
         let span = Span {

@@ -340,6 +340,15 @@ impl<'a> TypeChecker<'a> {
         let (primary_module, primary) = group.blocks[0].clone();
         let module = &self.project.modules[primary_module];
         let trait_ref = primary.trait_ref.clone()?;
+        // An impl the orphan rule rejects (R0021) is one error: its missing
+        // methods aren't reported as well (01 §05.04.03).
+        let orphan = {
+            let range = module.source.range(trait_ref.span);
+            self.project
+                .diagnostics
+                .iter()
+                .any(|seen| seen.code == "R0021" && seen.primary == range)
+        };
         let written: Vec<Type> = trait_ref
             .arguments
             .iter()
@@ -492,7 +501,7 @@ impl<'a> TypeChecker<'a> {
                     }
                 }
                 // The impl inherits the trait's default.
-                None if expected.body.is_some() => {}
+                None if expected.body.is_some() || orphan => {}
                 None => {
                     let mut diagnostic = Diagnostic::error(
                         "T0040",

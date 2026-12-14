@@ -170,6 +170,7 @@ impl<'a> FnLowerer<'_, 'a> {
                 lambda: None,
                 captured: std::collections::HashMap::new(),
                 piped: None,
+                preset: None,
                 plans: std::collections::HashMap::new(),
                 chains: Vec::new(),
                 bind_log: None,
@@ -235,6 +236,9 @@ impl<'a> FnLowerer<'_, 'a> {
                 }
                 _ => self.scalar_cmp(a, b.clone(), result, loc),
             },
+            ("rotateLeft" | "rotateRight", [n], Some(kind)) => {
+                self.rotate(kind, a, n.clone(), name == "rotateLeft", loc)
+            }
             ("wrappingNeg", [], Some(kind)) => self.temp(
                 ty,
                 Rvalue::Binary(BinOp::Sub, Operand::Const(Constant::Int(0, kind)), a),

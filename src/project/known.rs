@@ -538,6 +538,88 @@ pub enum ThreadOp {
     Join,
 }
 
+/// `RawProcess`'s operations (02 §07.06.10): the process's arguments and
+/// environment variables, a byte at a time, and its end.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProcessOp {
+    ArgCount,
+    ArgLength,
+    ArgByte,
+    HasVar,
+    VarLength,
+    VarByte,
+    Entropy,
+    End,
+}
+
+/// `Math`'s float functions and `abs` (02 §07.06.11). `Floor` to `Abs`
+/// give the same bits on every target; the others are the C library's.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MathOp {
+    Sqrt,
+    Floor,
+    Ceil,
+    Round,
+    Trunc,
+    Abs,
+    Pow,
+    Exp,
+    Log,
+    Log2,
+    Log10,
+    Sin,
+    Cos,
+    Tan,
+    Asin,
+    Acos,
+    Atan,
+    Atan2,
+    Hypot,
+    Pi,
+    E,
+    Tau,
+}
+
+impl MathOp {
+    /// The C library's function for a float of `bits` bits, for an
+    /// operation that calls one.
+    pub fn c_function(self, bits: u8) -> Option<&'static str> {
+        let (double, single) = match self {
+            MathOp::Sqrt => ("sqrt", "sqrtf"),
+            MathOp::Floor => ("floor", "floorf"),
+            MathOp::Ceil => ("ceil", "ceilf"),
+            MathOp::Round => ("round", "roundf"),
+            MathOp::Trunc => ("trunc", "truncf"),
+            MathOp::Abs => ("fabs", "fabsf"),
+            MathOp::Pow => ("pow", "powf"),
+            MathOp::Exp => ("exp", "expf"),
+            MathOp::Log => ("log", "logf"),
+            MathOp::Log2 => ("log2", "log2f"),
+            MathOp::Log10 => ("log10", "log10f"),
+            MathOp::Sin => ("sin", "sinf"),
+            MathOp::Cos => ("cos", "cosf"),
+            MathOp::Tan => ("tan", "tanf"),
+            MathOp::Asin => ("asin", "asinf"),
+            MathOp::Acos => ("acos", "acosf"),
+            MathOp::Atan => ("atan", "atanf"),
+            MathOp::Atan2 => ("atan2", "atan2f"),
+            MathOp::Hypot => ("hypot", "hypotf"),
+            MathOp::Pi | MathOp::E | MathOp::Tau => return None,
+        };
+        Some(if bits == 32 { single } else { double })
+    }
+
+    /// The operands it takes: two for `pow`, `atan2` and `hypot`, none for
+    /// a constant.
+    pub fn arity(self) -> usize {
+        match self {
+            MathOp::Pow | MathOp::Atan2 | MathOp::Hypot => 2,
+            MathOp::Pi | MathOp::E | MathOp::Tau => 0,
+            _ => 1,
+        }
+    }
+}
+
 /// The raw pointers' operations (02 §06.06), the same for `Pointer` and
 /// `PointerMut`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -561,6 +643,8 @@ pub enum Primitive {
     Cell(CellOp),
     Thread(ThreadOp),
     Pointer(PointerOp),
+    Process(ProcessOp),
+    Math(MathOp),
 }
 
 /// Every primitive, with the type and the name the prelude declares it by.
@@ -694,6 +778,64 @@ pub const PRIMITIVES: &[(&str, &str, Primitive)] = &[
     ("RawThread", "start", Primitive::Thread(ThreadOp::Start)),
     ("RawThread", "put", Primitive::Thread(ThreadOp::Put)),
     ("RawThread", "join", Primitive::Thread(ThreadOp::Join)),
+    (
+        "RawProcess",
+        "argCount",
+        Primitive::Process(ProcessOp::ArgCount),
+    ),
+    (
+        "RawProcess",
+        "argLength",
+        Primitive::Process(ProcessOp::ArgLength),
+    ),
+    (
+        "RawProcess",
+        "argByte",
+        Primitive::Process(ProcessOp::ArgByte),
+    ),
+    (
+        "RawProcess",
+        "hasVar",
+        Primitive::Process(ProcessOp::HasVar),
+    ),
+    (
+        "RawProcess",
+        "varLength",
+        Primitive::Process(ProcessOp::VarLength),
+    ),
+    (
+        "RawProcess",
+        "varByte",
+        Primitive::Process(ProcessOp::VarByte),
+    ),
+    (
+        "RawProcess",
+        "entropy",
+        Primitive::Process(ProcessOp::Entropy),
+    ),
+    ("RawProcess", "end", Primitive::Process(ProcessOp::End)),
+    ("Math", "sqrt", Primitive::Math(MathOp::Sqrt)),
+    ("Math", "floor", Primitive::Math(MathOp::Floor)),
+    ("Math", "ceil", Primitive::Math(MathOp::Ceil)),
+    ("Math", "round", Primitive::Math(MathOp::Round)),
+    ("Math", "trunc", Primitive::Math(MathOp::Trunc)),
+    ("Math", "abs", Primitive::Math(MathOp::Abs)),
+    ("Math", "pow", Primitive::Math(MathOp::Pow)),
+    ("Math", "exp", Primitive::Math(MathOp::Exp)),
+    ("Math", "log", Primitive::Math(MathOp::Log)),
+    ("Math", "log2", Primitive::Math(MathOp::Log2)),
+    ("Math", "log10", Primitive::Math(MathOp::Log10)),
+    ("Math", "sin", Primitive::Math(MathOp::Sin)),
+    ("Math", "cos", Primitive::Math(MathOp::Cos)),
+    ("Math", "tan", Primitive::Math(MathOp::Tan)),
+    ("Math", "asin", Primitive::Math(MathOp::Asin)),
+    ("Math", "acos", Primitive::Math(MathOp::Acos)),
+    ("Math", "atan", Primitive::Math(MathOp::Atan)),
+    ("Math", "atan2", Primitive::Math(MathOp::Atan2)),
+    ("Math", "hypot", Primitive::Math(MathOp::Hypot)),
+    ("Math", "pi", Primitive::Math(MathOp::Pi)),
+    ("Math", "e", Primitive::Math(MathOp::E)),
+    ("Math", "tau", Primitive::Math(MathOp::Tau)),
     ("RawCell", "new", Primitive::Cell(CellOp::New)),
     ("RawCell", "get", Primitive::Cell(CellOp::Get)),
     ("RawCell", "getMut", Primitive::Cell(CellOp::GetMut)),
@@ -984,6 +1126,7 @@ pub const PRIVATE_TYPES: &[&str] = &[
     "RawCell",
     "RawThread",
     "ThreadJob",
+    "RawProcess",
 ];
 
 /// The standard-library layer of each prelude name outside `core`
@@ -1020,8 +1163,17 @@ pub const LAYERS: &[(&str, crate::project::manifest::StlLayer)] = {
         ("Hex", Collections),
         ("Base64", Collections),
         ("Base32", Collections),
+        ("Sha256", Collections),
         ("print", Io),
         ("IoError", Io),
+        ("Reader", Io),
+        ("Writer", Io),
+        ("ByteReader", Io),
+        ("BufferedReader", Io),
+        ("BufferedWriter", Io),
+        ("Process", Io),
+        ("Env", Io),
+        ("RawProcess", Io),
         ("AtomicBool", Concurrent),
         ("AtomicI32", Concurrent),
         ("AtomicU32", Concurrent),
@@ -1046,6 +1198,62 @@ pub fn layer_of(name: &str) -> Option<crate::project::manifest::StlLayer> {
         .iter()
         .find(|(owner, _)| *owner == name)
         .map(|(_, layer)| *layer)
+}
+
+/// The layer outside `core` whose file declares the method `member` of
+/// the prelude type `owner` (`Random.fromEntropy` is `io`); `None` for a
+/// method `core` declares. Read from the layer files, so a method moved
+/// between them needs no edit here (02 §08.02.01).
+pub fn member_layer(owner: &str, member: &str) -> Option<crate::project::manifest::StlLayer> {
+    static MEMBERS: std::sync::OnceLock<Vec<(String, String, crate::project::manifest::StlLayer)>> =
+        std::sync::OnceLock::new();
+    MEMBERS
+        .get_or_init(later_layer_members)
+        .iter()
+        .find(|(ty, name, _)| ty == owner && name == member)
+        .map(|(_, _, layer)| *layer)
+}
+
+/// Each method the layer files after `core` declare, with its type and
+/// its layer.
+fn later_layer_members() -> Vec<(String, String, crate::project::manifest::StlLayer)> {
+    use crate::project::manifest::StlLayer;
+    let mut members = Vec::new();
+    for (name, text) in super::PRELUDE_LAYERS
+        .iter()
+        .zip(super::prelude::SCHEMA_LAYERS)
+        .skip(1)
+    {
+        let Some(layer) = StlLayer::ALL
+            .into_iter()
+            .find(|layer| layer.name() == *name)
+        else {
+            continue;
+        };
+        let Ok(source) = crate::source::SourceFile::new(super::PRELUDE_PATH, text.to_owned())
+        else {
+            continue;
+        };
+        for declaration in crate::parser::parse(&source).module.declarations {
+            let crate::ast::DeclarationKind::Impl(block) = declaration.kind else {
+                continue;
+            };
+            let ty = block.target.path.last().cloned().unwrap_or_default();
+            for method in block.methods {
+                members.push((ty.clone(), method.name, layer));
+            }
+        }
+    }
+    members
+}
+
+/// The M0007 message for `name`, of `layer` (02 §08.02.01).
+pub fn layer_message(name: &str, layer: crate::project::manifest::StlLayer) -> String {
+    format!(
+        "`{name}` is in the standard library's `{}` layer, which `struck.json` doesn't enable; add \"{}\" to its `stl`",
+        layer.name(),
+        layer.name()
+    )
 }
 
 /// A prelude type that reads through to the value it reaches (02 §06.04,

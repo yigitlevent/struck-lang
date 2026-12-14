@@ -71,7 +71,15 @@ impl<'a> TypeChecker<'a> {
     /// The type a number literal may take from `ty`: a number, or a
     /// literal variable that has not met one yet.
     pub(crate) fn number_hint(&self, ty: Option<&Type>) -> Option<Type> {
-        let ty = self.written_type(ty?);
+        let ty = match self.written_type(ty?) {
+            // A number lent to a read takes the number's type, as a bare
+            // literal does (06 §15.09).
+            Type::Reference {
+                mutable: false,
+                target,
+            } => self.resolve_type(&target),
+            ty => ty,
+        };
         (is_numeric(&ty) || self.pending_literal(&ty).is_some()).then_some(ty)
     }
 

@@ -161,11 +161,25 @@ impl<'ast> Visitor<'ast> for UnsafeBoundaries<'_> {
                         );
                     }
                 }
-                ExpressionKind::Call { callee, .. } if self.unsafe_operation(callee) => {
+                ExpressionKind::Call { callee, arguments } if self.unsafe_operation(callee) => {
                     self.unsafe_required(
                         "a raw pointer's `read`, `write`, `offset` and `cast` require an `unsafe` block",
                         callee.span,
                     );
+                    for argument in arguments {
+                        self.visit_expression(argument);
+                    }
+                    return;
+                }
+                // Named as a value, it can be called anywhere (03 §09.01).
+                ExpressionKind::Field { .. } | ExpressionKind::Turbofish { .. }
+                    if self.unsafe_operation(expression) =>
+                {
+                    self.unsafe_required(
+                        "a raw pointer's `read`, `write`, `offset` and `cast` require an `unsafe` block, named as a value too",
+                        expression.span,
+                    );
+                    return;
                 }
                 ExpressionKind::Call { callee, .. }
                     if matches!(callee.kind, ExpressionKind::Name(_))

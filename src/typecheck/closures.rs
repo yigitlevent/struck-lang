@@ -340,6 +340,11 @@ impl CopyTypes {
     }
 }
 
+/// The prelude's `Integer`, as a type parameter's bounds list it: a
+/// `T: Integer` is `Copy`, `Send` and `Sync`, as every integer is
+/// (01 §05.04.09).
+pub(crate) const INTEGER_BOUND: &str = "Integer";
+
 /// Whether values of `ty` are copied rather than moved: a copy builtin, a
 /// type parameter bounded by `Copy`, a user type (or one of its variants)
 /// in `copy_types`, the types with a valid `impl Copy`, or a type a
@@ -355,7 +360,11 @@ fn copy_within(ty: &Type, copy_types: &CopyTypes, nominals: &mut Vec<SymbolKey>)
         return true;
     }
     match ty {
-        Type::Parameter { bounds, .. } => return bounds.iter().any(|bound| bound == "Copy"),
+        Type::Parameter { bounds, .. } => {
+            return bounds
+                .iter()
+                .any(|bound| bound == "Copy" || bound == INTEGER_BOUND)
+        }
         Type::Projection {
             trait_key,
             associated,

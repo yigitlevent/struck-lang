@@ -48,7 +48,11 @@
 - **Design pages:** `tests/docs.rs` checks them.
   - Names: a section is `NN.MM`, both parts two digits, in the file name and the title (`06.03-allocation.md`, `# §06.03 Allocation`); the file name is the title in lower case with hyphens. A page of a section folder adds a third number.
   - Form: one sentence that says what the page is about, an example, the rules as a list or table, the diagnostics the rules give, then "See also". About 1,200 words at most; a longer section becomes a folder.
-  - A rule about code is shown by an example that `struck check` accepts, or rejects with the stated code.
+  - A rule about code is shown by an example that `struck check` accepts, or rejects with the stated code. `tests/docs/examples.rs` checks every `struck`, `struck-types` and `struck-tests` block of `docs/learn/` and `docs/design/` (`STRUCK_DOCS_ONLY=<path text>,…` for some pages):
+    - A code at the start of a line's comment (`// T0040: …`, `// O0003, O0010`) is a pin: the block gives exactly its pins, each on its line. A block with no pin is accepted.
+    - Each block is checked with the page's other pin-free `struck-types` blocks and impl-only `struck` blocks, nearest first, leaving out one that declares a name the block's file has already. Words after the language add to that: `id=<name>` names a block, `uses=<name>` (repeatable) joins a named block, `alone` takes no shared block, and `file=<path>` puts the block in another file of the project (`file=src/geometry.sr`).
+    - A `struck-types` block shown without its bodies is not asked for them (R0013, R0016, T0040), unless it pins them.
+  - An illustration no check can run (a prelude declaration, an IR excerpt, a `…` placeholder) is a `struck-sketch` block: highlighted as Struck, never checked.
   - One home per concept: explain it on one page and link to that page from the others.
   - No word about time (`today`, `yet`, `planned`, `already`): a page states the design, and what isn't built is a roadmap row. Only the SAI changelog says when.
   - No link to a plan or to a page of `docs/roadmap/`.

@@ -117,7 +117,7 @@ fn rejects_borrowing_a_moved_value_and_allows_borrow_after_reinitialization() {
     assert!(
         diagnostics
             .iter()
-            .any(|diagnostic| diagnostic.code == "O0004"),
+            .any(|diagnostic| diagnostic.code == "O0001"),
         "{diagnostics:?}"
     );
 
@@ -155,7 +155,7 @@ fn rejects_merging_moves_across_branches_before_allowing_borrows() {
     assert!(
         diagnostics
             .iter()
-            .any(|diagnostic| diagnostic.code == "O0004"),
+            .any(|diagnostic| diagnostic.code == "O0001"),
         "{diagnostics:?}"
     );
 }
@@ -210,7 +210,7 @@ fn rejects_treating_implicit_method_receivers_as_shared_borrows() {
     let diagnostics = check_source(
         "type Bin = { value: i32; }\
      impl Bin = { let inspect(this, mut value: i32): unit; }",
-        "impl Bin = { let inspect(this, mut value: i32) { } }\
+        "impl Bin = { let inspect(this, mut value: i32) { value = this.value; } }\
      let main() {\
          let mut value: Bin = Bin { value: 1; };\
          value.inspect(mut value.value);\
@@ -222,6 +222,22 @@ fn rejects_treating_implicit_method_receivers_as_shared_borrows() {
             .any(|diagnostic| diagnostic.code == "O0004"),
         "{diagnostics:?}"
     );
+}
+
+// A method whose body uses no field of `this` lends nothing of the
+// receiver (02 §06.01.08 "At the call").
+#[test]
+fn accepts_a_receiver_whose_method_uses_none_of_its_fields() {
+    let diagnostics = check_source(
+        "type Bin = { value: i32; }\
+     impl Bin = { let inspect(this, mut value: i32): unit; }",
+        "impl Bin = { let inspect(this, mut value: i32) { } }\
+     let main() {\
+         let mut value: Bin = Bin { value: 1; };\
+         value.inspect(mut value.value);\
+     }",
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
 #[test]
@@ -1281,6 +1297,28 @@ fn rejects_a_private_field_read_outside_its_module() {
     assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
 }
 
+#[test]
+fn rejects_a_record_literal_that_sets_a_private_field_outside_its_module() {
+    let project = TempProject::new("ownership");
+    project.write("types/geo.srd", "type Point = { x: i32; pub y: i32; }");
+    project.write(
+        "src/geo.sr",
+        "let origin(): Point { return Point { x: 0; y: 0 }; }",
+    );
+    project.write(
+        "src/main.sr",
+        "let f(): i32 { let p = Point { x: 1; y: 2 }; return p.y; }",
+    );
+    let diagnostics = project.diagnostics();
+    // Only `x` in `main`: `geo` builds its own record freely.
+    assert_eq!(count_code(&diagnostics, "R0024"), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert!(
+        diagnostics[0].primary.path == "src/main.sr",
+        "{diagnostics:?}"
+    );
+}
+
 // A `RefCell` guard borrows its cell, as a reference does (02 §06.04): it
 // can't be returned past the cell, and the cell can't move while it lives.
 #[test]
@@ -1351,4 +1389,44 @@ fn accepts_a_view_of_a_value_made_for_the_call_used_in_its_statement() {
          let main(): i32 { return read(same(P { x: 3; })) + same(P { x: 4; }).x; }",
     );
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+// 02 §06.01.01 rule 1: a body that returns only static text views no
+// parameter, so a temporary argument may be destroyed after the call, and
+// a caller that returns the result views nothing either.
+#[test]
+fn accepts_a_temporary_given_to_a_function_returning_static_text() {
+    let diagnostics = check_source(
+        "",
+        "let describe(n: Vec<i32>): str { return Vec.len(n) > 2 ? \"many\" : \"few\"; }\
+         let pair(a: Vec<i32>, b: Vec<i32>): str { return \"x\"; }\
+         let wrap(a: Vec<i32>, b: Vec<i32>): str { return pair(a, b); }\
+         let main() {\
+           let word = describe(Vec.new());\
+           let other = wrap(Vec.new(), Vec.new());\
+           print(word); print(other);\
+         }",
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn rejects_a_temporary_kept_through_a_function_that_may_return_it() {
+    let diagnostics = check_source(
+        "",
+        "let pick(s: str, short: bool): str { return short ? \"x\" : s; }\
+         let main() {\
+           let n = 3;\
+           let word = pick(\"n{n}\", false);\
+           print(word);\
+         }",
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .map(|d| d.code.as_str())
+            .collect::<Vec<_>>()
+            == ["O0004"],
+        "{diagnostics:?}"
+    );
 }

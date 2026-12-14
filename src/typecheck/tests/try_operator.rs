@@ -171,6 +171,23 @@ fn accepts_panic_as_a_value_of_any_type() {
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
+// `Process.exit` returns `never` (02 §07.06.10): it ends a function
+// with no `return` after it, as `panic` does.
+#[test]
+fn accepts_a_function_that_ends_in_process_exit() {
+    let diagnostics = check_source(
+        "",
+        "let stop(code: i32): i32 {\
+            if (code == 0) { return 1; }\
+            Process.exit(code);\
+         }\
+         let pick(o: Option<i32>): i32 {\
+            return match (o) { Option.Some s => { s.value } Option.None => { Process.exit(3) } };\
+         }",
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
 #[test]
 fn rejects_panic_with_a_non_string_message() {
     let diagnostics = check_source("", "let f(): i32 { return panic(1); }");
@@ -244,4 +261,19 @@ fn rejects_inferring_a_type_argument_from_panic_alone() {
          let a(): i32 { return id::<i32>(panic(\"m\")); }",
     );
     assert!(written.is_empty(), "{written:?}");
+}
+
+// 03 §09.05 rule 2: a variant's errors are its union's, so `try` passes an
+// error built from a variant to a function that returns the union.
+#[test]
+fn accepts_try_on_an_error_built_from_a_variant() {
+    let diagnostics = check_source(
+        "type ShelfError = | NoSuchBook | TooLong { pages: i32 }",
+        "let f(o: Option<i32>): Result<i32, ShelfError> {\
+           let v = Option.okOr(o, ShelfError.NoSuchBook) |> try;\
+           let w = Option.okOr(o, ShelfError.TooLong { pages: 3 }) |> try;\
+           return Result.Ok { value: v + w };\
+         }",
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }

@@ -7,11 +7,14 @@ use crate::resolver::{NodeKey, ResolvedModule, ResolvedProject, SymbolKey, Symbo
 use crate::typecheck::Type;
 use std::collections::BTreeMap;
 
+/// A type's parameters, each with its default, and its field types.
+pub(super) type Contents = (Vec<(NodeKey, Option<Type>)>, Vec<Type>);
+
 /// The type parameters and field types of every record and union.
 pub(super) fn contents(
     context: &Context,
     project: &ResolvedProject,
-) -> BTreeMap<SymbolKey, (Vec<NodeKey>, Vec<Type>)> {
+) -> BTreeMap<SymbolKey, Contents> {
     let mut found = BTreeMap::new();
     for module in &project.modules {
         for declaration in &module.ast.declarations {
@@ -36,7 +39,13 @@ pub(super) fn contents(
             let parameters = declaration
                 .type_parameters
                 .iter()
-                .map(|parameter| module.key(parameter.id))
+                .map(|parameter| {
+                    let default = parameter
+                        .default
+                        .as_ref()
+                        .and_then(|ty| context.written_type(module.id, ty));
+                    (module.key(parameter.id), default)
+                })
                 .collect();
             let types = fields
                 .iter()

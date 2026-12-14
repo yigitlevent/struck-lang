@@ -4,11 +4,37 @@
 
 - [Introduction](introduction.md)
 
+- [Learn](learn/intro.md)
+  - [1. A first project](learn/01-a-first-project.md)
+  - [2. Values and bindings](learn/02-values-and-bindings.md)
+  - [3. Functions](learn/03-functions.md)
+  - [4. Your own types](learn/04-your-own-types.md)
+  - [5. Ownership](learn/05-ownership.md)
+  - [6. Borrows and views](learn/06-borrows-and-views.md)
+  - [7. Lists and text](learn/07-lists-and-text.md)
+  - [8. Tables](learn/08-tables.md)
+  - [9. Pipelines](learn/09-pipelines.md)
+  - [10. Effects](learn/10-effects.md)
+  - [11. Errors](learn/11-errors.md)
+  - [12. Traits and generics](learn/12-traits-and-generics.md)
+  - [13. Modules and packages](learn/13-modules-and-packages.md)
+  - [14. Tests](learn/14-tests.md)
+  - [15. The compiler as a tool](learn/15-the-compiler-as-a-tool.md)
+  - [16. Shared ownership and threads](learn/16-shared-ownership-and-threads.md)
+  - [17. Calling C](learn/17-calling-c.md)
+  - [18. A complete program](learn/18-a-complete-program.md)
+  - [A. The `struck` commands](learn/a-commands.md)
+  - [B. How SAI works](learn/b-how-sai-works.md)
+  - [C. Diagnostics you will meet](learn/c-diagnostics.md)
+  - [D. For Rust programmers](learn/d-for-rust-programmers.md)
+  - [E. For C programmers](learn/e-for-c-programmers.md)
+  - [F. Glossary](learn/f-glossary.md)
+
+---
+
 - [Changelog](changelog.md)
   - [Compiler](changelog/compiler.md)
   - [VS Code extension](changelog/vscode.md)
-
-- [Learn](learn/intro.md)
 
 - [Roadmap](roadmap/00-index.md)
   - [Language](roadmap/01-language.md)
@@ -22,6 +48,9 @@
   - [Maybe](roadmap/09-maybe.md)
   - [Not planned](roadmap/10-not-planned.md)
   - [Drafts](roadmap/11-drafts.md)
+  - [Self-hosting](roadmap/12-self-hosting.md)
+
+---
 
 - [Design](design/00-intro.md)
   - [01 Design foundation](design/01-foundation/index.md)
@@ -40,6 +69,8 @@
       - [§05.04.05 `dyn`](design/01-foundation/05.04-traits-and-dispatch/05.04.05-dyn.md)
       - [§05.04.06 `when` sections](design/01-foundation/05.04-traits-and-dispatch/05.04.06-when-sections.md)
       - [§05.04.07 Derived impls](design/01-foundation/05.04-traits-and-dispatch/05.04.07-derived-impls.md)
+      - [§05.04.08 Bit operators](design/01-foundation/05.04-traits-and-dispatch/05.04.08-bit-operators.md)
+      - [§05.04.09 Number bounds](design/01-foundation/05.04-traits-and-dispatch/05.04.09-number-bounds.md)
     - [§05.05 Generic type identity](design/01-foundation/05.05-generic-type-identity.md)
     - [§05.06 Type substitution](design/01-foundation/05.06-type-substitution/index.md)
       - [§05.06.01 Instantiation](design/01-foundation/05.06-type-substitution/05.06.01-instantiation.md)
@@ -58,6 +89,7 @@
       - [§06.01.05 Worked examples](design/02-memory/06.01-ownership-and-borrowing/06.01.05-worked-examples.md)
       - [§06.01.06 Parameter modes](design/02-memory/06.01-ownership-and-borrowing/06.01.06-parameter-modes.md)
       - [§06.01.07 Views](design/02-memory/06.01-ownership-and-borrowing/06.01.07-views.md)
+      - [§06.01.08 What a method call lends](design/02-memory/06.01-ownership-and-borrowing/06.01.08-what-a-method-call-lends.md)
     - [§06.02 Mutability](design/02-memory/06.02-mutability.md)
     - [§06.03 Allocation](design/02-memory/06.03-allocation.md)
     - [§06.04 Shared ownership](design/02-memory/06.04-shared-ownership/index.md)
@@ -94,6 +126,11 @@
       - [§07.06.06 `Table`](design/02-memory/07.06-standard-collection-api/07.06.06-table.md)
       - [§07.06.07 Transformations](design/02-memory/07.06-standard-collection-api/07.06.07-transformations.md)
       - [§07.06.08 Bytes and encodings](design/02-memory/07.06-standard-collection-api/07.06.08-bytes-and-encodings.md)
+      - [§07.06.09 Readers and writers](design/02-memory/07.06-standard-collection-api/07.06.09-readers-and-writers.md)
+      - [§07.06.10 Process and environment](design/02-memory/07.06-standard-collection-api/07.06.10-process-and-environment.md)
+      - [§07.06.11 Math](design/02-memory/07.06-standard-collection-api/07.06.11-math.md)
+      - [§07.06.12 Hashing and checksums](design/02-memory/07.06-standard-collection-api/07.06.12-hashing-and-checksums.md)
+      - [§07.06.13 Random numbers](design/02-memory/07.06-standard-collection-api/07.06.13-random-numbers.md)
     - [§08.01 No mandatory runtime](design/02-memory/08.01-no-mandatory-runtime.md)
     - [§08.02 Standard library layers](design/02-memory/08.02-standard-library-layers/index.md)
       - [§08.02.01 Layers](design/02-memory/08.02-standard-library-layers/08.02.01-layers.md)

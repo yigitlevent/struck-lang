@@ -2,7 +2,7 @@
 
 [02 Memory](../index.md) · [Design documents](../../00-intro.md)
 
-These pages give the signatures the `alloc` and `collections` layers declare (and `core`'s byte order), in `.srd` form, one page per type family. An operation that is not listed here does not exist.
+These pages give the signatures the `alloc` and `collections` layers declare (and `core`'s byte order and `io`'s readers, writers and process), in `.srd` form, one page per type family. An operation that is not listed here does not exist.
 
 ```struck
 let main(): i32 {
@@ -36,6 +36,11 @@ let main(): i32 {
 6. [`Table`](./07.06.06-table.md): the table operations, handles and union tables.
 7. [Transformations](./07.06.07-transformations.md): `map`, `filter`, `zip` and the other eager steps, for `Slice` and `Vec`.
 8. [Bytes and encodings](./07.06.08-bytes-and-encodings.md): hex, Base64 and Base32, and integers read and written in a byte order.
+9. [Readers and writers](./07.06.09-readers-and-writers.md): the `Reader` and `Writer` traits, `ByteReader` and the buffered adapters.
+10. [Process and environment](./07.06.10-process-and-environment.md): the arguments, the environment variables and the exit code.
+11. [Math](./07.06.11-math.md): square roots, powers, logarithms, trigonometry, `abs`, `min`, `max` and `clamp`.
+12. [Hashing and checksums](./07.06.12-hashing-and-checksums.md): `Crc32`, `Hash64` and `Sha256`, at once or in pieces.
+13. [Random numbers](./07.06.13-random-numbers.md): `Random`, a seeded generator with the same numbers on every target.
 
 ## See also
 

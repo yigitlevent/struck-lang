@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/random.h>
 #include <unistd.h>
 
 int32_t struck_entry(void);
@@ -964,6 +965,95 @@ void struck_print(const char *text, int64_t length)
   putchar(3);
 }
 
+/* The process (02 §07.06.10). The arguments are kept by a constructor,
+ * which the C library calls with `main`'s, so a Struck object linked into a
+ * C program has them too. */
+static int process_argc;
+static char **process_argv;
+
+__attribute__((constructor)) static void keep_arguments(int argc, char **argv)
+{
+  process_argc = argc;
+  process_argv = argv;
+}
+
+uint64_t struck_arg_count(void) { return (uint64_t)process_argc; }
+
+uint64_t struck_arg_length(uint64_t index)
+{
+  return strlen(process_argv[index]);
+}
+
+uint8_t struck_arg_byte(uint64_t index, uint64_t at)
+{
+  return (uint8_t)process_argv[index][at];
+}
+
+/* The variable whose name is `length` bytes at `name`, or NULL. The test
+ * harness's own variables (`STRUCK_BUDGET` and the others) are hidden
+ * outside a standalone program. */
+static const char *variable(const char *name, int64_t length)
+{
+  if (length < 0 || memchr(name, 0, (size_t)length) != NULL)
+    return NULL;
+#ifndef STRUCK_STANDALONE
+  if (length >= 7 && memcmp(name, "STRUCK_", 7) == 0)
+    return NULL;
+#endif
+  char *key = malloc((size_t)length + 1);
+  if (key == NULL)
+    return NULL;
+  memcpy(key, name, (size_t)length);
+  key[length] = 0;
+  const char *value = getenv(key);
+  free(key);
+  return value;
+}
+
+int64_t struck_var_length(const char *name, int64_t length)
+{
+  const char *value = variable(name, length);
+  return value == NULL ? -1 : (int64_t)strlen(value);
+}
+
+uint8_t struck_var_byte(const char *name, int64_t length, uint64_t at)
+{
+  return (uint8_t)variable(name, length)[at];
+}
+
+/* The next 64 bits of entropy (02 §07.06.13). A standalone program reads
+ * the system's; a harness build gives the next SplitMix64 output from the
+ * seed `STRUCK_ENTROPY` (0 when unset), as the interpreter does
+ * (04 §11.01.06 "Run inputs"). */
+uint64_t struck_entropy(void)
+{
+#ifdef STRUCK_STANDALONE
+  uint64_t bits = 0;
+  if (getentropy(&bits, sizeof bits) != 0) {
+    fputs("no entropy from the system\n", stderr);
+    abort();
+  }
+  return bits;
+#else
+  static uint64_t reads = 0;
+  const char *given = getenv("STRUCK_ENTROPY");
+  uint64_t seed = given == NULL ? 0 : strtoull(given, NULL, 10);
+  uint64_t read = __atomic_add_fetch(&reads, 1, __ATOMIC_RELAXED);
+  uint64_t z = seed + read * 0x9E3779B97F4A7C15ull;
+  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+  z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+  return z ^ (z >> 31);
+#endif
+}
+
+/* `Process.exit(code)`: writes what is buffered and ends the process; no
+ * destructor runs. */
+_Noreturn void struck_exit(int32_t code)
+{
+  fflush(stdout);
+  _exit(code);
+}
+
 /* Threads (03 §10.01). A thread's block starts with this header; the rest
  * holds its result, which the thread stores before it ends. */
 typedef struct
@@ -989,7 +1079,7 @@ void struck_thread_start(struck_thread *thread, void (*entry)(void *), void *job
   thread->job = (uint64_t)(uintptr_t)job;
   pthread_t id;
   if (pthread_create(&id, NULL, thread_main, thread) != 0)
-    struck_abort(5, struck_alloc_site, NULL, 0, 0, 0);
+    struck_abort(5, struck_alloc_site ? struck_alloc_site : "?", NULL, 0, 0, 0);
   thread->handle = (uint64_t)(uintptr_t)id;
 }
 

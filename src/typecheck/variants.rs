@@ -397,11 +397,19 @@ impl TypeChecker<'_> {
     /// The type a later `match` arm or `?:` branch expects when no type
     /// outside guides it: the first earlier branch's whose type is known,
     /// as its union when it is a variant (01 §05.03 "Cheap variants").
-    /// `None` when every earlier branch is an error or never ends.
+    /// `None` when every earlier branch is an error or never ends. A view
+    /// of a `Copy` value guides as the value, which the choice reads, and
+    /// a view of any other value doesn't guide (02 §06.01.07).
     pub(crate) fn earlier_branch_type(&self, earlier: &[Type]) -> Option<Type> {
-        earlier.iter().find_map(|ty| match self.resolve_type(ty) {
-            Type::Error | Type::Never | Type::Variable(_) => None,
-            known => Some(self.variant_union(&known)),
-        })
+        earlier
+            .iter()
+            .find_map(|ty| match self.resolve_type(ty) {
+                Type::Error | Type::Never | Type::Variable(_) => None,
+                view @ Type::Reference { mutable: false, .. } => {
+                    Some(self.read_chain(&view).map(|(target, _)| target))
+                }
+                known => Some(Some(self.variant_union(&known))),
+            })
+            .flatten()
     }
 }

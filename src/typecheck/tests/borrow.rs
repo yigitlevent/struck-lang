@@ -167,3 +167,37 @@ fn rejects_a_closure_that_holds_a_view_as_a_user_type_argument() {
         assert!(has_code(&diagnostics, "T0024"), "{source}: {diagnostics:?}");
     }
 }
+
+// 02 §06.01.07 rule 2: a choice between a view of a `Copy` value and a
+// value has the value's type, and the view branch is read.
+#[test]
+fn accepts_branches_that_mix_a_view_with_its_value() {
+    let diagnostics = check_source(
+        "",
+        "let main(): i32 { let mut scores: Vec<i32> = Vec.new(); Vec.push(mut scores, 12); \
+         let found = match (Vec.get(scores, 5)) { Option.Some { value } => { value } Option.None => { -1 } }; \
+         let other = match (Vec.get(scores, 0)) { Option.None => { -1 } Option.Some { value } => { value } }; \
+         let mut t = found + other; \
+         for (let s in scores) { let b = if (t > 0) { s } else { 3 }; let c = t > 0 ? s : 4; t = t + b + c; } \
+         return t; }",
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+// A view of a value that isn't `Copy` can't be read as the value.
+#[test]
+fn rejects_branches_that_mix_a_view_of_a_string_with_a_string() {
+    let diagnostics = check_source(
+        "",
+        "let main(): usize { let mut names: Vec<String> = Vec.new(); Vec.push(mut names, String.from(\"a\")); \
+         let mut n = 0usize; \
+         for (let s in names) { let pick = n > 0 ? s : String.from(\"b\"); n = n + String.len(pick); } \
+         return n; }",
+    );
+    assert!(
+        diagnostics.len() == 1
+            && diagnostics[0].code == "T0002"
+            && diagnostics[0].message.contains("clone"),
+        "{diagnostics:?}"
+    );
+}

@@ -221,6 +221,7 @@ fn run_one(
             }
             failure(report)
         }
+        Outcome::Exited(code) => failure(format!("the test called `Process.exit({code})`")),
         Outcome::Limit(_) => failure(format!(
             "calls nested deeper than {DEPTH}: a recursion that never ends?"
         )),

@@ -24,12 +24,27 @@ impl FnEmitter<'_, '_> {
         self.emitter.bytes(&at)
     }
 
-    /// The place a failed allocation names: `loc`, or in a prelude
-    /// function the call in the program that ran it.
+    /// The place a failed allocation or an abort names: `loc`, or in a
+    /// prelude function the call in the program that ran it. Code of the
+    /// program inlined into a prelude function keeps its own place.
     pub(super) fn allocation_site(&mut self, loc: Option<Loc>) -> String {
-        match &self.site {
-            Some(site) => site.clone(),
-            None => self.location(loc),
+        let in_program = loc.is_some_and(|loc| {
+            self.emitter
+                .module
+                .files
+                .get(loc.file as usize)
+                .map(String::as_str)
+                != Some(crate::project::PRELUDE_CODE_PATH)
+        });
+        match self.site.clone() {
+            // A drop in the program stores no place: the destructor names
+            // its own.
+            Some(site) if !in_program => {
+                let own = self.location(loc);
+                let none = self.value(format!("icmp eq ptr {site}, null"));
+                self.value(format!("select i1 {none}, ptr {own}, ptr {site}"))
+            }
+            _ => self.location(loc),
         }
     }
 
@@ -285,6 +300,36 @@ impl FnEmitter<'_, '_> {
                     self.emitter
                         .set_variant(&mut self.body, &address, &ty, variant)?;
                 }
+                Ok(())
+            }
+            Rvalue::Repeat(operand, count) => {
+                let (address, ty) = self.address(place)?;
+                let IrType::Array(element, _) = ty else {
+                    return Err(format!("a repeat into `{ty:?}`, which isn't an array"));
+                };
+                let size = layout::layout(self.emitter.module, &element)?.size;
+                let usize = layout::layout(self.emitter.module, &IrType::Int(IntKind::Usize))?;
+                let counter = self.body.alloca(&usize);
+                let (head, step, done) = (
+                    self.body.fresh("head"),
+                    self.body.fresh("step"),
+                    self.body.fresh("done"),
+                );
+                self.line(format!("store i64 0, ptr {counter}"));
+                self.line(format!("br label %{head}"));
+                self.body.label(&head);
+                let at = self.value(format!("load i64, ptr {counter}"));
+                let more = self.value(format!("icmp ult i64 {at}, {count}"));
+                self.line(format!("br i1 {more}, label %{step}, label %{done}"));
+                self.body.label(&step);
+                let slot = self.value(format!(
+                    "getelementptr inbounds [{size} x i8], ptr {address}, i64 {at}"
+                ));
+                self.write(operand, &slot, &element)?;
+                let next = self.value(format!("add i64 {at}, 1"));
+                self.line(format!("store i64 {next}, ptr {counter}"));
+                self.line(format!("br label %{head}"));
+                self.body.label(&done);
                 Ok(())
             }
             Rvalue::Checked(..) => {
@@ -847,7 +892,9 @@ impl FnEmitter<'_, '_> {
                 }
             }
             TerminatorKind::Abort(abort) => {
-                let at = self.location(loc);
+                // In a prelude function, the call in the program that ran
+                // it (03 §09.05).
+                let at = self.allocation_site(loc);
                 let (code, message, index, length) = match abort {
                     AbortKind::Overflow => (ABORT_OVERFLOW, None, None, None),
                     AbortKind::DivideByZero => (ABORT_DIVIDE_BY_ZERO, None, None, None),

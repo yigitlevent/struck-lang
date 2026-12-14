@@ -57,6 +57,9 @@ impl<'a> TypeChecker<'a> {
                     }
                 }
             }
+            if self.member_of_layer_left_out(&resolved, name, module.source.range(span)) {
+                return Type::Error;
+            }
             self.error(
                 "T0006",
                 format!(
@@ -101,6 +104,9 @@ impl<'a> TypeChecker<'a> {
         if let Some(field) = fields.iter().find(|field| field.name == name) {
             self.type_from_expression_for_field(&resolved, field)
         } else {
+            if self.member_of_layer_left_out(&resolved, name, module.source.range(span)) {
+                return Type::Error;
+            }
             let note = self.derived_method_note(&resolved, name);
             self.error(
                 "T0006",
@@ -112,6 +118,35 @@ impl<'a> TypeChecker<'a> {
             );
             Type::Error
         }
+    }
+
+    /// M0007 in place of T0006 when `name` is a method of the prelude type
+    /// `resolved` that a layer the manifest leaves out declares, so the
+    /// error names the layer to add (02 §08.02.01). `false` otherwise.
+    fn member_of_layer_left_out(
+        &mut self,
+        resolved: &Type,
+        name: &str,
+        range: crate::source::SourceRange,
+    ) -> bool {
+        let Some(manifest) = &self.project.manifest else {
+            return false;
+        };
+        let owner = match resolved {
+            Type::Named(key, _) if key.module == [crate::project::PRELUDE_MODULE] => {
+                key.name.clone()
+            }
+            other => display_type(other),
+        };
+        let Some(layer) = crate::project::member_layer(&owner, name) else {
+            return false;
+        };
+        if manifest.stl.contains(&layer) {
+            return false;
+        }
+        let message = crate::project::layer_message(&SymbolKey::member_name(&owner, name), layer);
+        self.error("M0007", message, range);
+        true
     }
 
     /// The type of `field` of `owner_type`, with the owner's type arguments
@@ -308,6 +343,23 @@ impl<'a> TypeChecker<'a> {
                 .get(&module.key(expression.id))
                 .and_then(global_reference)
                 .is_some_and(super::is_box)
+    }
+
+    /// Whether `expression` names `Pointer` or `PointerMut` (02 §06.06).
+    pub(crate) fn names_raw_pointer(
+        &self,
+        module: &ResolvedModule,
+        expression: &Expression,
+    ) -> bool {
+        matches!(expression.kind, ExpressionKind::Name(_))
+            && self
+                .references
+                .get(&module.key(expression.id))
+                .and_then(global_reference)
+                .is_some_and(|key| {
+                    super::is_prelude_type(key, "Pointer")
+                        || super::is_prelude_type(key, "PointerMut")
+                })
     }
 
     pub(crate) fn is_type_qualifier(
@@ -834,6 +886,27 @@ pub(crate) fn unsized_name(ty: &Type) -> Option<String> {
     }
 }
 
+/// `ty` with each read parameter's view taken off: a method that reads an
+/// `f32` fits where an `Fn(f32)` is wanted (03 §09.01).
+fn read_parameters_by_value(ty: Type) -> Type {
+    match ty {
+        Type::Function(parameters, result) => Type::Function(
+            parameters
+                .into_iter()
+                .map(|parameter| match parameter {
+                    Type::Reference {
+                        mutable: false,
+                        target,
+                    } => *target,
+                    other => other,
+                })
+                .collect(),
+            result,
+        ),
+        other => other,
+    }
+}
+
 impl TypeChecker<'_> {
     /// The type of `Type.method` named as a value (03 §09.01): the method's
     /// function type, its receiver first in the mode the method declares.
@@ -889,7 +962,15 @@ impl TypeChecker<'_> {
                             range,
                             module.key(expression.id),
                         );
-                        return Some(with_receiver(ty, &resolved, method.receiver));
+                        let ty = with_receiver(ty, &resolved, method.receiver);
+                        // Type arguments, a length among them, come from the
+                        // expected `Fn` type (03 §09.01 rule 7).
+                        self.fill_from_expected_function(
+                            &ty,
+                            expected,
+                            module.source.range(expression.span),
+                        );
+                        return Some(ty);
                     }
                     self.impl_method_candidates(&methods)
                 } else if !arguments.is_empty() {
@@ -933,20 +1014,15 @@ impl TypeChecker<'_> {
                 candidate
             })
             .collect();
-        // A generic's `F: Fn(A) -> R` is what an argument passed for `F` must be.
-        let expected = expected.map(|expected| match self.resolve_type(expected) {
-            Type::Variable(variable) => match self.variable_fn_bound(variable) {
-                Some((parameters, result)) => Type::Function(parameters, Box::new(result)),
-                None => Type::Variable(variable),
-            },
-            other => other,
-        });
+        let expected = expected.map(|expected| self.expected_value_type(expected));
         let fitting: Vec<usize> = candidates
             .iter()
             .enumerate()
             .filter(|(_, candidate)| {
                 expected.as_ref().is_none_or(|expected| {
-                    super::traits::compatible(expected, &self.resolve_type(&candidate.ty))
+                    let ty = self.resolve_type(&candidate.ty);
+                    super::traits::compatible(expected, &ty)
+                        || super::traits::compatible(expected, &read_parameters_by_value(ty))
                 })
             })
             .map(|(index, _)| index)
@@ -988,6 +1064,73 @@ impl TypeChecker<'_> {
                 );
                 Some(Type::Error)
             }
+        }
+    }
+}
+
+impl TypeChecker<'_> {
+    /// The type a value named where `expected` is wanted must have: a
+    /// generic's `F: Fn(A) -> R` for an argument passed for `F`.
+    pub(crate) fn expected_value_type(&mut self, expected: &Type) -> Type {
+        match self.resolve_type(expected) {
+            Type::Variable(variable) => match self.variable_fn_bound(variable) {
+                Some((parameters, result)) => Type::Function(parameters, Box::new(result)),
+                None => Type::Variable(variable),
+            },
+            other => other,
+        }
+    }
+
+    /// Fills the open type arguments of the function value `ty` from the
+    /// function type `expected` gives it: each parameter, the value a view
+    /// parameter views, and the result (03 §09.01 rule 7).
+    pub(crate) fn fill_from_expected_function(
+        &mut self,
+        ty: &Type,
+        expected: Option<&Type>,
+        range: SourceRange,
+    ) {
+        let Type::Function(parameters, result) = ty else {
+            return;
+        };
+        let Some((wanted, wanted_result)) = self.expected_function(expected) else {
+            return;
+        };
+        if wanted.len() != parameters.len() {
+            return;
+        }
+        for (parameter, wanted) in parameters.iter().zip(wanted) {
+            let parameter = match (self.resolve_type(parameter), self.resolve_type(&wanted)) {
+                (Type::Reference { target, .. }, wanted)
+                    if !matches!(wanted, Type::Reference { .. } | Type::Variable(_)) =>
+                {
+                    *target
+                }
+                (parameter, _) => parameter,
+            };
+            self.unify_if_compatible(wanted, parameter, &range);
+        }
+        self.unify_if_compatible(wanted_result, (**result).clone(), &range);
+    }
+
+    /// Unifies `wanted` and `have` when they can agree; a mismatch is left
+    /// for the check of the argument or the bound to report.
+    fn unify_if_compatible(&mut self, wanted: Type, have: Type, range: &SourceRange) {
+        let (wanted, have) = (self.resolve_type(&wanted), self.resolve_type(&have));
+        if wanted != have && super::traits::compatible(&wanted, &have) {
+            self.unify(wanted, have, range.clone(), "the function value");
+        }
+    }
+
+    /// The parameters and result of the function type `expected` gives a
+    /// value, directly or through an `Fn` bound.
+    pub(crate) fn expected_function(
+        &mut self,
+        expected: Option<&Type>,
+    ) -> Option<(Vec<Type>, Type)> {
+        match self.expected_value_type(expected?) {
+            Type::Function(parameters, result) => Some((parameters, *result)),
+            _ => None,
         }
     }
 }

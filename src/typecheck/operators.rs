@@ -25,6 +25,11 @@ pub(crate) fn arithmetic_trait(operator: BinaryOperator) -> Option<(&'static str
         BinaryOperator::Multiply => ("Mul", "*"),
         BinaryOperator::Divide => ("Div", "/"),
         BinaryOperator::Remainder => ("Rem", "%"),
+        BinaryOperator::BitAnd => ("BitAnd", "&"),
+        BinaryOperator::BitOr => ("BitOr", "|"),
+        BinaryOperator::BitXor => ("BitXor", "^"),
+        BinaryOperator::ShiftLeft => ("Shl", "<<"),
+        BinaryOperator::ShiftRight => ("Shr", ">>"),
         _ => return None,
     })
 }
@@ -37,6 +42,11 @@ pub(crate) fn assignment_trait(operator: BinaryOperator) -> Option<(&'static str
         BinaryOperator::Multiply => ("MulAssign", "*="),
         BinaryOperator::Divide => ("DivAssign", "/="),
         BinaryOperator::Remainder => ("RemAssign", "%="),
+        BinaryOperator::BitAnd => ("BitAndAssign", "&="),
+        BinaryOperator::BitOr => ("BitOrAssign", "|="),
+        BinaryOperator::BitXor => ("BitXorAssign", "^="),
+        BinaryOperator::ShiftLeft => ("ShlAssign", "<<="),
+        BinaryOperator::ShiftRight => ("ShrAssign", ">>="),
         _ => return None,
     })
 }
@@ -75,6 +85,7 @@ impl<'a> TypeChecker<'a> {
         }
         let output = |ty: &Type| vec![("Output".to_owned(), ty.clone())];
         let numeric = is_numeric(ty);
+        let integer = matches!(ty, Type::Integer { .. } | Type::Isize | Type::Usize);
         match trait_key.name.as_str() {
             "Add" | "Sub" | "Mul" | "Div" | "Rem" if numeric => {
                 Some((vec![ty.clone()], output(ty)))
@@ -88,10 +99,19 @@ impl<'a> TypeChecker<'a> {
             {
                 Some((Vec::new(), output(ty)))
             }
-            "Not" if *ty == Type::Bool => Some((Vec::new(), output(ty))),
+            "Not" if *ty == Type::Bool || integer => Some((Vec::new(), output(ty))),
+            "BitAnd" | "BitOr" | "BitXor" if integer => Some((vec![ty.clone()], output(ty))),
+            "Shl" | "Shr" if integer => Some((vec![super::bits::SHIFT_AMOUNT], output(ty))),
+            "BitAndAssign" | "BitOrAssign" | "BitXorAssign" if integer => {
+                Some((vec![ty.clone()], Vec::new()))
+            }
+            "ShlAssign" | "ShrAssign" if integer => {
+                Some((vec![super::bits::SHIFT_AMOUNT], Vec::new()))
+            }
             "Ord" | "Number" if numeric => Some((Vec::new(), Vec::new())),
             "Float" if is_float(ty) => Some((Vec::new(), Vec::new())),
-            "WrappingArithmetic" | "SaturatingArithmetic" | "CheckedArithmetic"
+            "Integer" if integer => Some((Vec::new(), Vec::new())),
+            "WrappingArithmetic" | "SaturatingArithmetic" | "CheckedArithmetic" | "Rotate"
                 if matches!(ty, Type::Integer { .. } | Type::Isize | Type::Usize) =>
             {
                 Some((Vec::new(), Vec::new()))
@@ -144,11 +164,8 @@ impl<'a> TypeChecker<'a> {
         let ty = self.resolve_type(ty);
         if let Type::Parameter { node, .. } = &ty {
             return self
-                .declarations
-                .parameter_bounds
-                .get(node)
-                .into_iter()
-                .flatten()
+                .held_bounds(*node)
+                .iter()
                 .filter(|bound| &bound.trait_key == trait_key)
                 .map(|bound| (bound.arguments.clone(), bound.associated.clone()))
                 .collect();

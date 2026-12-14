@@ -162,7 +162,11 @@ impl TypeChecker<'_> {
                     },
                     span: stage.span,
                 };
-                self.infer_call(module_index, &call, &qualified, &arguments, expected)
+                let mark = self.piped_mark(module_index, left, stage);
+                let outer = std::mem::replace(&mut self.state.piped_mark, mark);
+                let ty = self.infer_call(module_index, &call, &qualified, &arguments, expected);
+                self.state.piped_mark = outer;
+                ty
             }
             Lookup::Missing(searched, skipped) => {
                 let range = module.source.range(callee.span);

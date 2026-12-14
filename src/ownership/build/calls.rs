@@ -148,7 +148,12 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
         sides: Sides,
         held: &mut CallLoans,
     ) {
-        let mode = self.receiver_mode(value, name);
+        let mut mode = self.receiver_mode(value, name);
+        // A view of a `Copy` value given to a method that takes `this` by
+        // value gives a copy of the value, as an operator does (02 §06.01.06).
+        if mode == Some(ReceiverMode::Consume) && self.views_copy(value) {
+            mode = Some(ReceiverMode::Shared);
+        }
         if sides.ownership {
             self.expression(value, mode == Some(ReceiverMode::Consume), OWNERSHIP);
             if mode != Some(ReceiverMode::Consume) {
@@ -167,6 +172,42 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
                         access: BorrowAccess::Move,
                         through,
                     });
+                } else if let Some(fields) = self.lent_fields(value, name) {
+                    // Only the fields the method uses (02 §06.01.08).
+                    let shown = self.context.project.modules[self.module.0 as usize]
+                        .source
+                        .slice(callee.span)
+                        .unwrap_or(name)
+                        .to_owned();
+                    for (field, mutable, reach) in fields {
+                        let verb = if mutable { "writes" } else { "reads" };
+                        let through_note = reach
+                            .through
+                            .as_ref()
+                            .map(|method| format!(" (through `{method}`)"))
+                            .unwrap_or_default();
+                        let note = (
+                            format!(
+                                "`{shown}` {verb} `{field}`{through_note}, which is borrowed here"
+                            ),
+                            crate::diagnostic::RelatedLocation {
+                                message: format!(
+                                    "`{field}` is {} here",
+                                    if mutable { "written" } else { "read" }
+                                ),
+                                range: reach.range,
+                            },
+                        );
+                        let mut part = place.clone();
+                        part.projections.push(Projection::Field(field));
+                        if through.is_some() {
+                            self.reborrow_fact(self.range(value), &part, mutable, through);
+                        }
+                        self.reserve(held, part, mutable, self.range(value), through);
+                        if let Some(loan) = held.loans.last() {
+                            self.graph.loans[*loan].note = Some(note);
+                        }
+                    }
                 } else {
                     let mutable = mode == Some(ReceiverMode::Mutable);
                     if through.is_some() {
@@ -184,6 +225,32 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
                 held.lent.push(temporary);
             }
         }
+    }
+
+    /// The fields of the receiver `value` a call of its method `name` lends,
+    /// each with whether it is lent `mut`; `None` when the call lends the
+    /// whole receiver: a method called through a bound or a `dyn` value,
+    /// one of another package, one whose list says so, or one whose result
+    /// views `this` (02 §06.01.08).
+    fn lent_fields(
+        &self,
+        value: &Expression,
+        name: &str,
+    ) -> Option<Vec<(String, bool, super::super::method_fields::Reach)>> {
+        if self
+            .context
+            .types
+            .bound_receivers
+            .contains_key(&self.key(value.id))
+        {
+            return None;
+        }
+        let owner = named_type_key(self.ty(value))?;
+        let uses = self
+            .context
+            .method_fields
+            .get(&owner.member(name, SymbolKind::Method))?;
+        super::super::method_fields::lent_fields(uses)
     }
 
     /// Reserves a loan of `place` for the call: issued now, and a mutable
@@ -331,9 +398,17 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
                 self.placeholder_reference(callee, arguments.len(), index, argument);
                 continue;
             }
+            // An element of a container of read views (`parts[1]` of a
+            // `Slice<str>`) is a read view, copied as a name's is
+            // (02 §06.01.07).
+            let read_view_place = matches!(
+                argument.kind,
+                ExpressionKind::Index { .. } | ExpressionKind::Field { .. }
+            ) && !self.is_mutable_reference(argument);
             if sides.borrow
                 && self.is_reference(argument)
                 && !matches!(argument.kind, ExpressionKind::Name(_))
+                && !read_view_place
                 && !self.is_static_text(argument)
             {
                 self.report(
@@ -589,14 +664,16 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
     }
 }
 
-/// A value made by the expression itself, not a place that names one.
-/// A signed literal (`-1`, a literal variant) is one too.
+/// A value made by the expression itself, not a place that names one: a
+/// literal, a call, or an operator's result (`-x`, `a + b`).
 pub(super) fn is_temporary(expression: &Expression) -> bool {
     match &expression.kind {
+        // `-x`, `+x` and `!x` make a new value (02 §06.01.06 "Lending at a
+        // call").
         ExpressionKind::Unary {
-            operator: UnaryOperator::Negative | UnaryOperator::Positive,
-            operand,
-        } => matches!(operand.kind, ExpressionKind::Literal(_)),
+            operator: UnaryOperator::Negative | UnaryOperator::Positive | UnaryOperator::Not,
+            ..
+        } => true,
         ExpressionKind::Name(_)
         | ExpressionKind::Field { .. }
         | ExpressionKind::Index { .. }

@@ -227,14 +227,30 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
                 }
             }
             ExpressionKind::Record { fields, .. } => {
+                if sides.ownership {
+                    self.check_private_initializers(expression, fields);
+                }
+                let written: Vec<&str> = fields
+                    .iter()
+                    .filter_map(|field| match field {
+                        RecordInitializer::Field { name, .. } => Some(name.as_str()),
+                        RecordInitializer::Update(_) => None,
+                    })
+                    .collect();
                 for field in fields {
                     match field {
-                        RecordInitializer::Field { value, .. }
-                        | RecordInitializer::Update(value) => {
+                        RecordInitializer::Field { value, .. } => {
                             if sides.ownership {
                                 self.escaping_box(value, "stored in a record");
                             }
                             self.expression(value, true, sides);
+                        }
+                        RecordInitializer::Update(value) => {
+                            if sides.ownership {
+                                self.escaping_box(value, "stored in a record");
+                            }
+                            let moves = !self.spread_copies(value, &written);
+                            self.expression(value, moves, sides);
                         }
                     }
                 }

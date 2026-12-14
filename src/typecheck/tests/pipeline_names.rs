@@ -101,7 +101,7 @@ fn accepts_a_chain_of_short_stages() {
          let main(): i32 {\n\
            let mut numbers: Vec<i32> = Vec.new();\n\
            numbers |> push(mut $, 4);\n\
-           return numbers |> filter(isEven) |> map(double) |> sum;\n\
+           return numbers |> filter(move $, isEven) |> map(double) |> sum;\n\
          }\n",
     );
     assert!(diagnostics.is_empty(), "{diagnostics:#?}");

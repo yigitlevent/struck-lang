@@ -74,10 +74,17 @@ impl<'a> FnLowerer<'_, 'a> {
         let Some(Type::Named(key, arguments)) = type_arguments.first().cloned() else {
             return Err(self.error(call.span, "`Row.toOwned` without its row type"));
         };
-        let symbol = self
-            .cx
-            .method_symbol(&key, "clone", &arguments)
-            .map_err(|error| self.at(call.span, error))?;
+        // A record with no `clone` of its own has the derived one
+        // (01 §05.04.07).
+        let row_type = Type::Named(key.clone(), arguments.clone());
+        let symbol = if self.cx.derives(&row_type, "clone") {
+            self.cx
+                .derived_symbol(&row_type, "clone", self.module, call.span)?
+        } else {
+            self.cx
+                .method_symbol(&key, "clone", &arguments)
+                .map_err(|error| self.at(call.span, error))?
+        };
         let holder = self.local(IrType::Named(view), None);
         self.assign(Place::local(holder), Rvalue::Use(value), loc);
         let index = self.local(USIZE, None);

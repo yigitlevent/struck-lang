@@ -61,6 +61,8 @@ pub(crate) enum Outcome {
     Returned(String),
     /// The program aborted. There is no unwinding: nothing more runs.
     Aborted(Abort),
+    /// The program called `Process.exit` with this code (02 §07.06.10).
+    Exited(i32),
     /// The program uses something the interpreter can't run yet.
     Unsupported(String),
     /// The interpreter found a state the checker should have ruled out,
@@ -108,6 +110,12 @@ pub(crate) enum Abort {
     OutOfBounds {
         index: usize,
         length: usize,
+        range: SourceRange,
+    },
+    /// `Process.exit(code)` (02 §07.06.10): the run ends as an abort does,
+    /// destroying nothing, but reports nothing and gives the code.
+    Exit {
+        code: i32,
         range: SourceRange,
     },
 }
@@ -206,6 +214,7 @@ fn run_found<'a>(
         Some((module, function)) => match interpreter.call_function(module, function, Vec::new()) {
             Ok(value) => Outcome::Returned(value.to_string()),
             Err(Flow::Return(value)) => Outcome::Returned(value.to_string()),
+            Err(Flow::Abort(Abort::Exit { code, .. })) => Outcome::Exited(code),
             Err(Flow::Abort(abort)) => Outcome::Aborted(abort),
             Err(Flow::Unsupported(what)) => Outcome::Unsupported(what),
             Err(Flow::Fault(what)) => Outcome::Fault(what),
@@ -261,6 +270,19 @@ impl Abort {
         self.parts().1
     }
 
+    /// Moves the report to `at`.
+    pub(crate) fn set_range(&mut self, at: SourceRange) {
+        match self {
+            Abort::Overflow { range }
+            | Abort::DivisionByZero { range }
+            | Abort::Panic { range, .. }
+            | Abort::OutOfMemory { range }
+            | Abort::Assert { range, .. }
+            | Abort::OutOfBounds { range, .. }
+            | Abort::Exit { range, .. } => *range = at,
+        }
+    }
+
     fn parts(&self) -> (&'static str, &SourceRange, Option<String>) {
         match self {
             Abort::Overflow { range } => ("overflow", range, None),
@@ -283,6 +305,7 @@ impl Abort {
                 range,
                 Some(format!("index {index}, length {length}")),
             ),
+            Abort::Exit { code, range } => ("exit", range, Some(code.to_string())),
         }
     }
 }
@@ -539,6 +562,10 @@ pub(crate) enum Value<'a> {
     /// A scalar's built-in method (`wrappingAdd`), called with the scalar
     /// first: the callee of `n.wrappingAdd($)`.
     Builtin(String),
+    /// An operation the checker types at its call, named as a value: a
+    /// number conversion (`i64.from`) or a box constructor (`Box.new`), by
+    /// its module and the expression that names it (03 §09.01 rule 7).
+    Operation(ModuleId, &'a crate::ast::Expression),
     /// An index-checked prelude operation named as a value (`Vec.remove`):
     /// its body, its type's name, and the place that named it, which its
     /// check names (04 §11.02.11 "Function values").
@@ -623,6 +650,7 @@ impl Value<'_> {
                 | Value::Ref(_)
                 | Value::Function(..)
                 | Value::Builtin(_)
+                | Value::Operation(..)
                 | Value::Checked { .. }
                 | Value::Handle { .. }
         )
@@ -710,7 +738,11 @@ impl fmt::Display for Value<'_> {
                 Err(_) => write!(f, "&<invalid>"),
             },
             Value::Function(_, function) => write!(f, "fn {}", function.name),
-            Value::Closure(_) | Value::Partial(..) | Value::Builtin(_) | Value::Checked { .. } => {
+            Value::Closure(_)
+            | Value::Partial(..)
+            | Value::Builtin(_)
+            | Value::Operation(..)
+            | Value::Checked { .. } => {
                 write!(f, "closure")
             }
             Value::Box { cell, .. } => write!(f, "Box({})", cell.borrow()),

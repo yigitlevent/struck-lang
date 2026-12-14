@@ -56,6 +56,7 @@ pub(crate) struct Inputs {
     given: RunInputs,
     next_line: usize,
     clock_reads: u64,
+    entropy_reads: u64,
     changed: BTreeSet<String>,
 }
 
@@ -121,5 +122,18 @@ impl Inputs {
 
     pub(crate) fn entropy(&self) -> u64 {
         self.given.entropy
+    }
+
+    /// The next entropy read: the next SplitMix64 output from the seed,
+    /// as a harness build of the C runtime gives it.
+    pub(crate) fn read_entropy(&mut self) -> u64 {
+        self.entropy_reads += 1;
+        let mut z = self
+            .given
+            .entropy
+            .wrapping_add(self.entropy_reads.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
     }
 }

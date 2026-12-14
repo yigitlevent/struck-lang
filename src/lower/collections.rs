@@ -12,6 +12,10 @@ use crate::ir::{
 use crate::project::IndexCheck;
 use crate::source::Span;
 
+/// The most elements `Array.filled` and `Vec.from` of an array lower one
+/// by one; a longer array is a loop over its indices (04 §11.02.15).
+const UNROLLED_LENGTH: u64 = 16;
+
 /// Where a collection's elements are, and how many there are.
 struct Extent {
     /// The place an element index (`[_i]`) follows.
@@ -455,22 +459,29 @@ impl<'a> FnLowerer<'_, 'a> {
             let row = self.table_view(&table, view, index, loc);
             self.assign(Place::local(variable), row, loc);
         } else {
-            let variable = self.local(
-                IrType::ptr(mutable, extent.element.clone()),
-                Some(name.to_owned()),
-            );
+            // A read view of an element that is itself a read view of text
+            // or a slice is that view (02 §06.01.07): it is copied.
+            let copied = !mutable
+                && matches!(&extent.element, IrType::Ptr { mutable: false, target } if matches!(**target, IrType::Str | IrType::Slice(_)));
+            let variable_type = if copied {
+                extent.element.clone()
+            } else {
+                IrType::ptr(mutable, extent.element.clone())
+            };
+            let variable = self.local(variable_type, Some(name.to_owned()));
             let key = self.key(binding_id);
             self.vars.insert(key, variable);
             let mut element = extent.items.clone();
             element.projections.push(Projection::Index(index));
-            self.assign(
-                Place::local(variable),
+            let value = if copied {
+                Rvalue::Use(Operand::Copy(element))
+            } else {
                 Rvalue::Ref {
                     mutable,
                     place: element,
-                },
-                loc,
-            );
+                }
+            };
+            self.assign(Place::local(variable), value, loc);
         }
         if self.block(body)?.is_some() {
             // The index is below the length, so adding one never overflows.
@@ -505,11 +516,12 @@ impl<'a> FnLowerer<'_, 'a> {
     ) -> Lowered<Option<Value>> {
         let is = |type_name| crate::typecheck::is_prelude_type(ty, type_name);
         let split = matches!(name, "splitAt" | "splitAtMut");
+        let swap = name == "swap";
         let array = is("Array") && matches!(name, "filled" | "len");
         let vec_from = is("Vec") && name == "from";
         if !(array
             || vec_from
-            || (is("Slice") && (name == "len" || split))
+            || (is("Slice") && (name == "len" || split || swap))
             || (is("String") && name == "len"))
         {
             return Ok(None);
@@ -529,6 +541,9 @@ impl<'a> FnLowerer<'_, 'a> {
             return Err(self.error(call.span, format!("`{name}` without its arguments")));
         };
         let pointer_type = types[0].clone();
+        if swap {
+            return self.slice_swap(call, &values, pointer_type).map(Some);
+        }
         if !split {
             return Ok(Some(Some(self.view_length(pointer, pointer_type, loc))));
         }
@@ -570,6 +585,44 @@ impl<'a> FnLowerer<'_, 'a> {
         ))))
     }
 
+    /// `Slice.swap(s, i, j)` (02 §07.06.04 "Swapping"): both bounds checks,
+    /// then the element at `i` moves to a temporary, the one at `j` into
+    /// its place, and the temporary into `j`.
+    fn slice_swap(
+        &mut self,
+        call: &'a Expression,
+        values: &[Operand],
+        pointer_type: IrType,
+    ) -> Lowered<Value> {
+        let loc = self.loc(call.span);
+        let [pointer, first, second] = values else {
+            return Err(self.error(call.span, "`swap` without its three arguments"));
+        };
+        let mut place = self.operand_place(pointer.clone(), pointer_type.clone(), loc);
+        let IrType::Ptr { target, .. } = pointer_type else {
+            return Err(self.error(call.span, "a swap in a value that isn't borrowed"));
+        };
+        place.projections.push(Projection::Deref);
+        let extent = self.extent(place, &target, call.span)?;
+        let first = self.usize_local(first.clone(), call.span);
+        let second = self.usize_local(second.clone(), call.span);
+        self.check_bounds(first, extent.length.clone(), true, call.span);
+        self.check_bounds(second, extent.length.clone(), true, call.span);
+        let at = |index| {
+            let mut element = extent.items.clone();
+            element.projections.push(Projection::Index(index));
+            element
+        };
+        let held = self.temp(
+            extent.element.clone(),
+            Rvalue::Use(Operand::Move(at(first))),
+            loc,
+        );
+        self.assign(at(first), Rvalue::Use(Operand::Move(at(second))), loc);
+        self.assign(at(second), Rvalue::Use(held), loc);
+        Ok(Some(Operand::Const(Constant::Unit)))
+    }
+
     /// `Vec.from(a)` (02 §07.06.03): a `Vec` with room for the `N`
     /// elements of the array `a`, each moved in by a push, in index order.
     fn vec_from_array(
@@ -585,9 +638,7 @@ impl<'a> FnLowerer<'_, 'a> {
         let IrType::Array(_, count) = ty.clone() else {
             return Err(self.error(call.span, "`Vec.from` of a value that isn't an array"));
         };
-        let Some(crate::typecheck::Type::Named(vec_key, arguments)) =
-            self.checked_type(self.key(call.id))
-        else {
+        let Some(crate::typecheck::Type::Named(vec_key, arguments)) = self.call_type(call) else {
             return Err(self.error(call.span, "`Vec.from` with no checked type"));
         };
         let Some(element) = arguments.first().cloned() else {
@@ -605,8 +656,8 @@ impl<'a> FnLowerer<'_, 'a> {
         let room = Operand::Const(Constant::Int(i128::from(count), IntKind::Usize));
         let out = self.call_symbol(with_capacity, vec![room], result.clone(), loc);
         let out = self.operand_place(out, result.clone(), loc);
-        for index in 0..count {
-            let target = self.temp(
+        let push_at = |this: &mut Self, at: u32| {
+            let target = this.temp(
                 IrType::ptr(true, result.clone()),
                 Rvalue::Ref {
                     mutable: true,
@@ -614,18 +665,25 @@ impl<'a> FnLowerer<'_, 'a> {
                 },
                 loc,
             );
-            let at = self.usize_local(
-                Operand::Const(Constant::Int(i128::from(index), IntKind::Usize)),
-                call.span,
-            );
             let mut element = source.clone();
             element.projections.push(Projection::Index(at));
-            self.call_symbol(
+            this.call_symbol(
                 push.clone(),
                 vec![target, Operand::Move(element)],
                 IrType::Unit,
                 loc,
             );
+        };
+        if count > UNROLLED_LENGTH {
+            self.each_index(count, loc, push_at);
+        } else {
+            for index in 0..count {
+                let at = self.usize_local(
+                    Operand::Const(Constant::Int(i128::from(index), IntKind::Usize)),
+                    call.span,
+                );
+                push_at(self, at);
+            }
         }
         Ok(Some(Operand::Move(out)))
     }
@@ -671,12 +729,56 @@ impl<'a> FnLowerer<'_, 'a> {
         let IrType::Array(element, count) = ty.clone() else {
             return Err(self.error(call.span, "`Array.filled` that isn't an array"));
         };
-        let copies = vec![value; count as usize];
-        Ok(Some(self.temp(
-            ty,
-            Rvalue::Aggregate(crate::ir::AggregateKind::Array(*element), copies),
+        if count <= UNROLLED_LENGTH {
+            let copies = vec![value; count as usize];
+            return Ok(Some(self.temp(
+                ty,
+                Rvalue::Aggregate(crate::ir::AggregateKind::Array(*element), copies),
+                loc,
+            )));
+        }
+        // `x` is `Copy`: each slot takes a copy of it.
+        Ok(Some(self.temp(ty, Rvalue::Repeat(value, count), loc)))
+    }
+
+    /// Runs `body` with each index from 0 up to `count`, in order, as a
+    /// loop: `body` gets the `usize` local that holds the index.
+    fn each_index(
+        &mut self,
+        count: u64,
+        loc: crate::ir::Loc,
+        mut body: impl FnMut(&mut Self, u32),
+    ) {
+        let at = self.local(USIZE, None);
+        self.assign(
+            Place::local(at),
+            Rvalue::Use(Operand::Const(Constant::Int(0, IntKind::Usize))),
             loc,
-        )))
+        );
+        let head = self.new_block();
+        let inside = self.new_block();
+        let done = self.new_block();
+        self.goto(head, loc);
+        self.switch_to(head);
+        let length = Operand::Const(Constant::Int(i128::from(count), IntKind::Usize));
+        let more = self.temp(
+            IrType::Bool,
+            Rvalue::Compare(CmpOp::Lt, Operand::Copy(Place::local(at)), length),
+            loc,
+        );
+        self.terminate(
+            TerminatorKind::Branch {
+                condition: more,
+                then: inside,
+                otherwise: done,
+            },
+            loc,
+        );
+        self.switch_to(inside);
+        body(self, at);
+        self.increment(at, loc);
+        self.goto(head, loc);
+        self.switch_to(done);
     }
 
     /// An operation the known table gives an index check (`insert`,

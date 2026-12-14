@@ -585,8 +585,12 @@ pub struct ExternFunction {
     pub result: TypeExpression,
     /// Override for the C symbol name, from `@link_name("...")`.
     pub link_name: Option<String>,
+    /// The `@link_name` attribute's span.
+    pub link_name_span: Option<Span>,
     /// `@effects(...)`; without one, the item has every effect.
     pub effects: Option<Effects>,
+    /// From `import` or `export` on: a diagnostic about the item starts
+    /// after its attributes (06 §15.14).
     pub span: Span,
 }
 
@@ -598,6 +602,10 @@ pub struct ExternData {
     pub ty: TypeExpression,
     /// Override for the C symbol name, from `@link_name("...")`.
     pub link_name: Option<String>,
+    /// The `@link_name` attribute's span.
+    pub link_name_span: Option<Span>,
+    /// From `import` or `export` on: a diagnostic about the item starts
+    /// after its attributes (06 §15.14).
     pub span: Span,
 }
 
@@ -955,6 +963,65 @@ pub enum BinaryOperator {
     Multiply,
     Divide,
     Remainder,
+    /// `&`, `|` and `^` on integers (06 §15.11).
+    BitAnd,
+    BitOr,
+    BitXor,
+    /// `<<` and `>>`: two `<` or `>` with nothing between (06 §15.11).
+    ShiftLeft,
+    ShiftRight,
+}
+
+impl BinaryOperator {
+    /// How tightly the operator binds, loosest first (06 §15.11): two
+    /// operators of one level chain left to right.
+    pub fn precedence(self) -> u8 {
+        match self {
+            BinaryOperator::Pipeline => 0,
+            BinaryOperator::Or => 1,
+            BinaryOperator::And => 2,
+            BinaryOperator::Equal | BinaryOperator::NotEqual => 3,
+            BinaryOperator::Less
+            | BinaryOperator::LessEqual
+            | BinaryOperator::Greater
+            | BinaryOperator::GreaterEqual => 4,
+            BinaryOperator::BitOr => 5,
+            BinaryOperator::BitXor => 6,
+            BinaryOperator::BitAnd => 7,
+            BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight => 8,
+            BinaryOperator::Add | BinaryOperator::Subtract => 9,
+            BinaryOperator::Multiply | BinaryOperator::Divide | BinaryOperator::Remainder => 10,
+        }
+    }
+
+    /// The operator trait method an arithmetic or bit operator calls on a
+    /// user type, or its compound assignment's: `add`, `bitXorAssign`
+    /// (01 §05.04.02).
+    pub fn trait_method(self, assigning: bool) -> Option<&'static str> {
+        Some(match (self, assigning) {
+            (BinaryOperator::Add, false) => "add",
+            (BinaryOperator::Subtract, false) => "sub",
+            (BinaryOperator::Multiply, false) => "mul",
+            (BinaryOperator::Divide, false) => "div",
+            (BinaryOperator::Remainder, false) => "rem",
+            (BinaryOperator::BitAnd, false) => "bitAnd",
+            (BinaryOperator::BitOr, false) => "bitOr",
+            (BinaryOperator::BitXor, false) => "bitXor",
+            (BinaryOperator::ShiftLeft, false) => "shl",
+            (BinaryOperator::ShiftRight, false) => "shr",
+            (BinaryOperator::Add, true) => "addAssign",
+            (BinaryOperator::Subtract, true) => "subAssign",
+            (BinaryOperator::Multiply, true) => "mulAssign",
+            (BinaryOperator::Divide, true) => "divAssign",
+            (BinaryOperator::Remainder, true) => "remAssign",
+            (BinaryOperator::BitAnd, true) => "bitAndAssign",
+            (BinaryOperator::BitOr, true) => "bitOrAssign",
+            (BinaryOperator::BitXor, true) => "bitXorAssign",
+            (BinaryOperator::ShiftLeft, true) => "shlAssign",
+            (BinaryOperator::ShiftRight, true) => "shrAssign",
+            _ => return None,
+        })
+    }
 }
 
 /// Walks the syntax tree. Each `visit_*` method defaults to the matching

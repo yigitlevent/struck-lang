@@ -441,6 +441,7 @@ const PLACEHOLDER_SAMPLES: &[(&str, &str, &str)] = &[
     ("Vec", "from", "let m = Vec.from([1i64, 2]);"),
     ("Slice", "splitAt", "let (lo, hi) = Slice.splitAt(v, 1);"),
     ("Slice", "splitAtMut", "let (lo, hi) = Slice.splitAtMut(mut v, 1);"),
+    ("Slice", "swap", "Slice.swap(mut v, 0, 1);"),
     ("Slice", "zipMut", "for (let (x, y) in Slice.zipMut(mut v, w)) { x = x + y; }"),
     ("Slice", "sequence", "let m = Slice.sequence(v) |> Sequence.count();"),
     ("Slice", "sequenceMut", "for (let x in Slice.sequenceMut(mut v)) { x = x + 1; }"),
@@ -481,19 +482,42 @@ const PLACEHOLDER_SAMPLES: &[(&str, &str, &str)] = &[
     ("PointerMut", "write", "let p = PointerMut.of(mut w[0]); unsafe { PointerMut.write(p, 5); }"),
     ("PointerMut", "offset", "let p = PointerMut.of(mut v[0]); unsafe { PointerMut.write(PointerMut.offset(p, 1), 5); }"),
     ("PointerMut", "cast", "let p = PointerMut.of(mut w[0]); unsafe { PointerMut.write(PointerMut.cast::<u8>(p), 5); }"),
+    ("Math", "sqrt", "let m: f64 = Math.sqrt(0.5);"),
+    ("Math", "floor", "let m: f64 = Math.floor(0.5);"),
+    ("Math", "ceil", "let m: f64 = Math.ceil(0.5);"),
+    ("Math", "round", "let m: f64 = Math.round(0.5);"),
+    ("Math", "trunc", "let m: f64 = Math.trunc(0.5);"),
+    ("Math", "exp", "let m: f64 = Math.exp(0.5);"),
+    ("Math", "log", "let m: f64 = Math.log(0.5);"),
+    ("Math", "log2", "let m: f64 = Math.log2(0.5);"),
+    ("Math", "log10", "let m: f64 = Math.log10(0.5);"),
+    ("Math", "sin", "let m: f64 = Math.sin(0.5);"),
+    ("Math", "cos", "let m: f64 = Math.cos(0.5);"),
+    ("Math", "tan", "let m: f64 = Math.tan(0.5);"),
+    ("Math", "asin", "let m: f64 = Math.asin(0.5);"),
+    ("Math", "acos", "let m: f64 = Math.acos(0.5);"),
+    ("Math", "atan", "let m: f64 = Math.atan(0.5);"),
+    ("Math", "pow", "let m: f32 = Math.pow(0.5, 2.0);"),
+    ("Math", "atan2", "let m: f32 = Math.atan2(0.5, 2.0);"),
+    ("Math", "hypot", "let m: f32 = Math.hypot(0.5, 2.0);"),
+    ("Math", "pi", "let m: f64 = Math.pi();"),
+    ("Math", "e", "let m: f64 = Math.e();"),
+    ("Math", "tau", "let m: f64 = Math.tau();"),
+    ("Math", "abs", "let m = Math.abs(-3i64); let n = Math.abs(-0.5f64);"),
 ];
 
 /// The types whose placeholder bodies only the prelude's own bodies call:
 /// the memory under the collections, the shared types and threads. The
-/// samples reach them through `Vec`, `String`, `Table`, `Rc`, `Cell` and
-/// `Thread`.
-const INTERNAL_TYPES: [&str; 6] = [
+/// samples reach them through `Vec`, `String`, `Table`, `Rc`, `Cell`,
+/// `Thread`, `Process` and `Env`.
+const INTERNAL_TYPES: [&str; 7] = [
     "RawBuffer",
     "RawTable",
     "RawHandles",
     "RawShared",
     "RawCell",
     "RawThread",
+    "RawProcess",
 ];
 
 // A prelude body that only calls itself stands for an
@@ -674,22 +698,6 @@ fn accepts_one_function_per_instance_of_an_operation_value() {
     assert_eq!(picks.len(), 2, "{picks:?}");
 }
 
-// An operation the compiler expands where it is called and that has no
-// function of its own can't be named as a value (04 §11.02.11).
-#[test]
-fn rejects_a_compiler_expanded_operation_as_a_value() {
-    let error = lower_source(
-        "let pick<F: Fn(Slice<i32>, usize) -> (Slice<i32>, Slice<i32>)>(move f: F, s: Slice<i32>): usize { let (a, b) = f(s, 1); return Slice.len(a); }\
-         let main(): usize { let v: Vec<i32> = Vec.from([1, 2]); return pick(Slice.splitAt, v); }",
-        "main",
-    )
-    .unwrap_err();
-    assert!(
-        error.message.contains("`Slice.splitAt` as a value"),
-        "{error:?}"
-    );
-}
-
 // A table of a union is one table header per variant, in declaration
 // order: 24 bytes each on a 64-bit target, as `layout.inspect` reports
 // (02 §07.01), and the module verifies.
@@ -760,4 +768,25 @@ fn accepts_one_function_per_compiler_expanded_operation_value() {
         ["struck.String.len<&str>"],
         "one function {lengths:?}"
     );
+}
+
+// 04 §11.02.15: a long `Array.filled` and `Vec.from` of an array lower to
+// a loop over the indices, so the IR doesn't grow with the length.
+#[test]
+fn accepts_a_long_array_filled_and_vec_from_lowered_as_loops() {
+    let program = lower_source(
+        "let main(): usize {
+  let b: Array<u8, 4096> = Array.filled(7u8);
+  let v = Vec.from(b);
+  return Vec.len(v);
+}",
+        "main",
+    )
+    .expect("lowers");
+    let text = crate::ir::print_module(&program.module);
+    let main: String = text
+        .split("\nfn ")
+        .filter(|function| function.contains("main"))
+        .collect();
+    assert!(main.len() < 20_000, "`main` lowers to {} bytes", main.len());
 }

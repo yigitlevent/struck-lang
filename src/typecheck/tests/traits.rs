@@ -550,6 +550,21 @@ fn accepts_calling_methods_through_a_dyn_trait_reference() {
 }
 
 #[test]
+fn accepts_a_record_literal_passed_to_a_dyn_trait_parameter() {
+    let diagnostics = check_source(
+        DYN_TRAITS,
+        &format!(
+            "{DYN_BODIES}\
+             let area(shape: dyn Shape2d): f32 {{ return shape.area(); }}\
+             let main(): f32 {{\
+                return area(Circle {{ radius: 2.0 }}) + area(Square {{ side: 1.0 }});\
+             }}"
+        ),
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn rejects_a_dyn_trait_with_a_method_that_cannot_be_called_dynamically() {
     let diagnostics = check_source(
         "@dyn trait Make = { let make(value: f32): Self; }\
@@ -1371,4 +1386,26 @@ fn accepts_a_literal_operand_that_takes_the_impls_rhs() {
         diagnostics.is_empty(),
         "each literal is an `i64` {diagnostics:?}"
     );
+}
+
+// 01 §05.04.04 rule 3: a typed value given to a read parameter is lent, so
+// it picks the impl whose parameter has its type.
+#[test]
+fn accepts_a_typed_argument_picking_a_generic_trait_impl_by_its_read_parameter() {
+    let codes = crate::driver::test_helpers::check_codes(
+        "type Rng = { state: u64; }\n\
+         trait Ranged<T> = { let range(mut this, low: T, high: T): T; }\n\
+         impl Rng = { when Ranged<i32>; when Ranged<u8>; }",
+        "impl Rng = {\n\
+           when Ranged<i32> { let range(this, low, high) { return low; } }\n\
+           when Ranged<u8> { let range(this, low, high) { return high; } }\n\
+         }\n\
+         let main(): i32 {\n\
+           let mut r = Rng { state: 0; };\n\
+           let x: u8 = 10;\n\
+           let b = r.range(x, x);\n\
+           return r.range(1i32, 7i32) + i32.from(b);\n\
+         }",
+    );
+    assert!(codes.is_empty(), "each call picks its impl {codes:?}");
 }

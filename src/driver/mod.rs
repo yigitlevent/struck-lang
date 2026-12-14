@@ -64,6 +64,9 @@ pub struct Analysis {
     pub effects: std::collections::BTreeMap<crate::resolver::SymbolKey, crate::effect::EffectSet>,
     /// The functions whose set was computed from a body, not stated.
     pub computed_effects: std::collections::BTreeSet<crate::resolver::SymbolKey>,
+    /// The cause of each computed effect, by function (03 §09.03.02).
+    pub effect_causes:
+        std::collections::BTreeMap<crate::resolver::SymbolKey, Vec<crate::effects::EffectCause>>,
     /// Each lambda's effects, where they are known, keyed by the lambda.
     pub closure_effects:
         std::collections::BTreeMap<crate::resolver::NodeKey, crate::effect::EffectSet>,
@@ -79,6 +82,9 @@ pub struct Analysis {
     pub result_sources: std::collections::BTreeMap<crate::resolver::SymbolKey, Vec<usize>>,
     /// Each pair of index projections the borrow checker compared (07 §16.03).
     pub index_disjointness: Vec<crate::ownership::DisjointnessFact>,
+    /// The fields of `this` each method of the package uses (02 §06.01.08).
+    pub method_fields:
+        std::collections::BTreeMap<crate::resolver::SymbolKey, crate::ownership::FieldUse>,
     /// Every diagnostic from resolution onward, in [`sort_diagnostics`] order.
     pub diagnostics: Vec<Diagnostic>,
 }
@@ -91,7 +97,9 @@ impl Analysis {
             types: &self.types,
             effects: &self.effects,
             computed_effects: &self.computed_effects,
+            effect_causes: &self.effect_causes,
             result_sources: &self.result_sources,
+            method_fields: &self.method_fields,
             safety_facts: &self.safety_facts,
             diagnostics: &self.diagnostics,
         }
@@ -108,6 +116,26 @@ pub struct CheckedProject {
     /// The pure tests a check left to `struck test`, past its limits
     /// (05 §13.08); `verify` counts them, and a check without it has none.
     pub tests_left: usize,
+}
+
+impl CheckedProject {
+    /// The program's name, first of its arguments (02 §07.06.10): the
+    /// manifest's `name`, else the root folder's, as `struck build` names
+    /// the executable.
+    #[must_use]
+    pub fn program_name(&self) -> String {
+        self.resolved
+            .manifest
+            .as_ref()
+            .map(|manifest| manifest.name.clone())
+            .unwrap_or_else(|| {
+                self.project
+                    .root
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "main".to_owned())
+            })
+    }
 }
 
 /// Runs the passes after resolution: types, ownership, then FFI.
@@ -167,6 +195,7 @@ pub fn analyze_for(
         safety_facts: safety.facts,
         effects: effects.known,
         computed_effects: effects.computed,
+        effect_causes: effects.causes,
         closure_effects: effects.closures,
         pipelines: effects.pipelines,
         thread_sites: effects.thread_sites,
@@ -174,6 +203,7 @@ pub fn analyze_for(
         parallel_loops: safety.parallel_loops,
         result_sources: safety.result_sources,
         index_disjointness: safety.index_disjointness,
+        method_fields: safety.method_fields,
         diagnostics,
     }
 }

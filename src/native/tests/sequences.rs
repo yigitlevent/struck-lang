@@ -10,7 +10,7 @@ fn accepts_float_sums_folds_and_loops_over_chains_natively() {
            for (let mut k = 0; k < 7; k = k + 1) { Vec.push(mut v, 0.1 * f64.fromLossy(k)); }\
            let s = v |> Slice.sum();\
            let w = v |> Slice.map((x: f64) => { return x * 2.0; });\
-           let t = w |> Vec.sum();\
+           let t = w |> Vec.sum(move $);\
            let mut acc = 0i64;\
            for (let p in v |> Slice.enumerate()) { let (i, x) = p; acc = acc + i64.fromLossy(i) * i64.fromLossy(x * 10.0); }\
            let folded = v |> Slice.fold(0i64, (a: i64, x: f64) => { return a + i64.fromLossy(x * 100.0); });\
@@ -57,7 +57,7 @@ fn accepts_owned_elements_through_chains_and_sequences_natively() {
            let mut v = make(4);\
            let mut w = make(2);\
            let q = Vec.drain(mut v) |> Sequence.zip(Vec.drain(mut w) |> Sequence.map((move g: Guard) => { return g.id + 50; }));\
-           let z = q |> Sequence.map(pick) |> Sequence.sum();\
+           let z = q |> Sequence.map(move $, pick) |> Sequence.sum();\
            total = total + z;\
            let paired: Vec<(Guard, Guard)> = Vec.zip(make(2), make(3));\
            let all = Slice.sequence(paired) |> Sequence.count();\
@@ -94,7 +94,7 @@ fn accepts_mutable_sequences_and_a_sum_overflow_natively() {
         "@effects(alloc) let main(): i32 {\
            let mut v: Vec<i32> = Vec.new();\
            Vec.push(mut v, 2147483647); Vec.push(mut v, 1);\
-           return Vec.sum(v);\
+           return Vec.sum(move v);\
          }",
         "overflow at src/main.sr:1:121",
     );
@@ -106,7 +106,7 @@ fn accepts_a_return_out_of_a_loop_over_owned_chain_elements_natively() {
         "",
         "let pick(move v: Vec<Guard>, wanted: i32): i32 { \
              let outer = Guard { id: 100; }; \
-             for (let g in v |> Vec.map((move g: Guard) => { return Guard { id: g.id + 10; }; })) { \
+             for (let g in v |> Vec.map(move $, (move g: Guard) => { return Guard { id: g.id + 10; }; })) { \
                  let inner = Guard { id: 200; }; \
                  if (g.id == wanted) { return g.id; } \
              } \
@@ -148,7 +148,7 @@ fn accepts_sequences_made_elsewhere_and_passed_as_values_natively() {
          let doubled(s: Slice<i32>): Sequence<i32> { \
              return Slice.sequence(s) |> Sequence.map((x: i32) => { return x * 2; }); \
          } \
-         let total(move q: Sequence<i32>): i32 { return q |> Sequence.sum(); } \
+         let total(move q: Sequence<i32>): i32 { return q |> Sequence.sum(move $); } \
          let take(mut v: Vec<Guard>): Sequence<Guard> { return Vec.drain(v); } \
          let main(): i32 { \
              let mut v: Vec<i32> = Vec.new(); \
@@ -223,7 +223,7 @@ fn accepts_ranges_as_sequences_natively() {
            let t: Result<usize, usize> = (2..n) |> Sequence.tryFold(0usize, (move a: usize, x: usize) => { if (x > 3usize) { return .Err(x); } return .Ok(a + x); });\
            (0..3) |> Sequence.forEach((k: usize) => { print(\"t\"); });\
            let q = (3..n);\
-           let left = q |> Sequence.count();\
+           let left = q |> Sequence.count(move $);\
            let empty = (4..2) |> Sequence.count();\
            let boxed = upTo(4) |> Sequence.sum();\
            let u = match (t) { .Ok(v) => { v } .Err(e) => { 100usize + e } };\

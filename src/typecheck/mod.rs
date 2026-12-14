@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 mod aliases;
 mod assets;
+mod bits;
 mod bounds;
 mod broken;
 mod state;
@@ -364,6 +365,42 @@ pub struct ShapeField {
     pub flatten: bool,
 }
 
+/// The choice a `let` from a place made (02 §06.01.04 "A `let` from a
+/// place" rule 6).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LetChoice {
+    /// The binding's name.
+    pub name: String,
+    /// The place as written: `entry.name`.
+    pub place: String,
+    /// The `let` statement.
+    pub binding: SourceRange,
+    /// The place the `let` reads.
+    pub value: SourceRange,
+    /// Why the `let` moves the place; `None` when it views it.
+    pub moves_because: Option<String>,
+}
+
+impl LetChoice {
+    /// The related location an error that follows from the choice adds.
+    pub fn note(&self) -> crate::diagnostic::RelatedLocation {
+        let message = match &self.moves_because {
+            None => format!(
+                "`{}` is a view of `{}` here, because no use takes it",
+                self.name, self.place
+            ),
+            Some(reason) => format!(
+                "`{}` takes `{}` here, because {reason}",
+                self.name, self.place
+            ),
+        };
+        crate::diagnostic::RelatedLocation {
+            message,
+            range: self.binding.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct TypeCheckOutput {
     /// The code the later passes skip (04 §11.01 "What an error switches
@@ -477,6 +514,10 @@ pub struct TypeCheckOutput {
     /// Each `let` from a place its function owns, with the local the place
     /// is rooted at (02 §06.01.04 "A `let` from a place").
     pub owned_lets: BTreeMap<NodeKey, NodeKey>,
+    /// What each `let` from a place chose, view or move, so an error that
+    /// follows from the choice names it (02 §06.01.04 "A `let` from a
+    /// place" rule 6).
+    pub let_choices: BTreeMap<NodeKey, LetChoice>,
     /// Each `let name = move place;` whose place, without `move`, could be
     /// viewed, with its root and the W0004 it gets when no use needs the
     /// `move` (02 §06.01.04 "A `let` from a place", rule 5).
@@ -533,6 +574,8 @@ struct NumericConstraint {
     ty: Type,
     range: SourceRange,
     context: String,
+    /// The operator needs an integer: a bit operator (01 §05.04.08).
+    integer: bool,
 }
 
 struct FieldConstraint {
@@ -781,6 +824,7 @@ impl<'a> TypeChecker<'a> {
             positional_patterns: self.output.positional_patterns,
             pattern_references: self.output.pattern_references,
             owned_lets: self.output.owned_lets,
+            let_choices: self.output.let_choices,
             stated_moves: self.output.stated_moves,
             parameter_modes: self.output.parameter_modes,
             dynamic_traits,
@@ -979,7 +1023,7 @@ fn float_suffix(raw: &str) -> Option<&str> {
 
 /// A number type: arithmetic, comparison and literals. `f16` is stored
 /// and converted only, so it is no number (06 §15.09.06).
-fn is_numeric(ty: &Type) -> bool {
+pub(crate) fn is_numeric(ty: &Type) -> bool {
     matches!(ty, Type::Integer { .. } | Type::Isize | Type::Usize) || is_float(ty)
 }
 

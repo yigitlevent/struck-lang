@@ -572,6 +572,75 @@ fn accepts_a_generic_operation_as_a_value() {
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
+// A number conversion named as a value takes its source type from the
+// expected `Fn` type (03 §09.01 rule 7).
+#[test]
+fn accepts_a_number_conversion_as_a_value() {
+    let diagnostics = check_source(
+        "",
+        "let ap<F: Fn(i32) -> i64>(move f: F, x: i32): i64 { return f(x); }\
+         let main(): i64 { return ap(i64.from, 3); }\
+         let halves(xs: Slice<f64>): Vec<f32> { return Slice.map(xs, f32.fromLossy); }\
+         let fits(xs: Slice<i64>): Vec<Option<u8>> { return Slice.map(xs, u8.tryFrom); }",
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+// A conversion value is checked as its call is: `i8.from` of an `i32` may
+// lose the value (T0059), and nothing fixing the source is T0003.
+#[test]
+fn rejects_a_number_conversion_value_that_loses_or_has_no_source() {
+    let narrowing = check_source(
+        "",
+        "let ap<F: Fn(i32) -> i8>(move f: F, x: i32): i8 { return f(x); }\
+         let main(): i8 { return ap(i8.from, 3); }",
+    );
+    assert!(has_code(&narrowing, "T0059"), "{narrowing:?}");
+    let unfixed = check_source("", "let main() { let f = i64.from; }");
+    assert!(has_code(&unfixed, "T0003"), "{unfixed:?}");
+}
+
+// `Pointer.of` takes the place its argument names: a function value gets
+// a copy, so naming it as a value is T0101 (03 §09.01 rule 7).
+#[test]
+fn rejects_pointer_of_as_a_value() {
+    for ty in ["Pointer", "PointerMut"] {
+        let diagnostics = check_source(
+            "",
+            &format!(
+                "let ap<F: Fn(i32) -> {ty}<i32>>(move f: F): i32 {{ return 1; }}\
+                 let main(): i32 {{ return ap({ty}.of); }}"
+            ),
+        );
+        assert_eq!(codes(&diagnostics), vec!["T0101"], "{ty}: {diagnostics:?}");
+    }
+}
+
+// `Box.new` named as a value takes its element type from the expected
+// `Fn` type (03 §09.01 rule 7).
+#[test]
+fn accepts_box_new_as_a_value() {
+    let diagnostics = check_source(
+        "",
+        "let bx<F: Fn(i32) -> Box<i32>>(move f: F, x: i32): Box<i32> { return f(x); }\
+         let main(): Box<i32> { return bx(Box.new, 4); }\
+         let boxed(o: Option<i32>): Option<Box<i32>> { return Option.map(o, Box.new); }",
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+// `Array.len` named as a value takes the array's length from the bound
+// (03 §09.01 rule 7).
+#[test]
+fn accepts_array_len_as_a_value() {
+    let diagnostics = check_source(
+        "",
+        "let al<F: Fn(Array<i32, 2>) -> usize>(move f: F, a: Array<i32, 2>): usize { return f(a); }\
+         let main(): usize { return al(Array.len, [1, 2]); }",
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
 #[test]
 fn accepts_a_generic_operation_value_with_a_turbofish() {
     let types =

@@ -333,7 +333,12 @@ fn accepts_every_known_operation_declared_in_the_prelude() {
 fn accepts_the_operations_of_the_raw_types_as_the_primitives() {
     let mut declared: Vec<(String, String)> = prelude_operations()
         .into_iter()
-        .filter(|(ty, _)| ty.starts_with("Raw") || ty.starts_with("Pointer"))
+        .filter(|(ty, name)| {
+            ty.starts_with("Raw")
+                || ty.starts_with("Pointer")
+                // `min`, `max` and `clamp` are Struck (02 §07.06.11).
+                || (ty == "Math" && !["min", "max", "clamp"].contains(&name.as_str()))
+        })
         .collect();
     declared.sort();
     let mut listed: Vec<(String, String)> = crate::project::PRIMITIVES
@@ -770,4 +775,104 @@ fn rejects_an_asset_file_that_does_not_exist() {
         r#"{ "name": "demo", "version": "0.1.0", "assets": { "fonts": "fonts" } }"#,
     );
     assert_eq!(codes_of(&project), vec!["M0008"], "a folder is no file");
+}
+
+// Every type and trait the prelude declares is reserved for it (R0017,
+// 02 §08.02.02).
+#[test]
+fn accepts_every_prelude_declaration_as_a_reserved_name() {
+    let source = crate::project::prelude_text(crate::project::PRELUDE_PATH).expect("the prelude");
+    let missing: Vec<&str> = source
+        .lines()
+        .filter_map(|line| {
+            let line = line.strip_prefix("@dyn ").unwrap_or(line);
+            ["type ", "trait ", "table "]
+                .iter()
+                .find_map(|keyword| line.strip_prefix(keyword))
+        })
+        .map(|rest| {
+            let rest = rest.strip_prefix("schema ").unwrap_or(rest);
+            let end = rest
+                .find(|c: char| !c.is_alphanumeric())
+                .unwrap_or(rest.len());
+            &rest[..end]
+        })
+        .filter(|name| {
+            !crate::project::PRELUDE_NAMES.contains(name)
+                && !crate::project::PRIVATE_TYPES.contains(name)
+        })
+        .collect();
+    assert!(missing.is_empty(), "not in PRELUDE_NAMES: {missing:?}");
+}
+
+/// 02 §07.06.12: `Crc32` and `Hash64` are `core`, so a project with
+/// `core` alone hashes; `Sha256` holds arrays and is `collections`.
+#[test]
+fn rejects_sha256_without_the_collections_layer() {
+    let project = TempProject::with_source(
+        "layers-hashing",
+        "let sums(bytes: Slice<u8>): bool {
+  let mut xx = Hash64.seeded(7);
+  xx.update(bytes);
+  return Crc32.of(bytes) == 0 && Hash64.of(bytes) != xx.finish();
+}
+
+let digest(): unit {
+  let sha = Sha256.new();
+}
+
+let main(): i32 {
+  return 0;
+}",
+    );
+    project.write(
+        "struck.json",
+        r#"{ "name": "demo", "version": "0.1.0", "stl": ["core"] }"#,
+    );
+    let diagnostics = diagnostics_of(&project);
+    let found: Vec<(&str, &str)> = diagnostics
+        .iter()
+        .map(|diagnostic| (diagnostic.code.as_str(), diagnostic.message.as_str()))
+        .collect();
+    assert!(
+        found.len() == 1
+            && found[0].0 == "M0007"
+            && found[0].1.contains("`Sha256`")
+            && found[0].1.contains("`collections`"),
+        "only `Sha256` needs a layer {found:?}"
+    );
+}
+
+/// 02 §08.02.01: a method declared in a later layer on a type of an
+/// earlier one is M0007 when its layer is left out, called by its type or
+/// on a value.
+#[test]
+fn rejects_a_method_of_a_layer_left_out_as_m0007() {
+    let project = TempProject::with_source(
+        "layers-methods",
+        "let seeded(): u64 {
+  let mut random = Random.fromEntropy();
+  return random.next();
+}
+
+let main(): i32 {
+  return 0;
+}",
+    );
+    project.write(
+        "struck.json",
+        r#"{ "name": "demo", "version": "0.1.0", "stl": ["core", "alloc", "collections"] }"#,
+    );
+    let diagnostics = diagnostics_of(&project);
+    let found: Vec<(&str, &str)> = diagnostics
+        .iter()
+        .map(|diagnostic| (diagnostic.code.as_str(), diagnostic.message.as_str()))
+        .collect();
+    assert!(
+        found.len() == 1
+            && found[0].0 == "M0007"
+            && found[0].1.contains("`Random.fromEntropy`")
+            && found[0].1.contains("`io`"),
+        "{found:?}"
+    );
 }

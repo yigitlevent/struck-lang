@@ -5,7 +5,7 @@ use super::{
     call_parts, collect_bindings, BindingKind, CfgBuilder, PatternBinding, Scope, Sides, BORROW,
     BOTH, OWNERSHIP,
 };
-use crate::ast::{Binding, BindingMode, Block, Expression, Pattern, Statement};
+use crate::ast::{Binding, BindingMode, Block, Expression, Pattern, Statement, UnaryOperator};
 use crate::ownership::*;
 use crate::typecheck::is_copy_type;
 
@@ -344,7 +344,14 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
         if by_value
             && self.is_reference(value)
             && borrow_operand(value).is_none()
-            && !matches!(value.kind, ExpressionKind::Name(_))
+            && !matches!(
+                value.kind,
+                ExpressionKind::Name(_)
+                    | ExpressionKind::Unary {
+                        operator: UnaryOperator::Try,
+                        ..
+                    }
+            )
             && !self.is_static_text(value)
         {
             self.report(

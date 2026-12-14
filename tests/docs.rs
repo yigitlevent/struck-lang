@@ -2,12 +2,15 @@
 //! tests keep them reachable and timeless: every link between pages leads to
 //! a page and a heading, every section the code cites exists, no page links
 //! to a plan, the roadmap or a draft, no page says when something happens,
-//! the introduction lists every page, and `docs/SUMMARY.md` lists the docs
-//! site's pages.
+//! the introduction lists every page, `docs/SUMMARY.md` lists the docs
+//! site's pages, and every Struck example gives the codes it pins.
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+
+#[path = "docs/examples.rs"]
+mod examples;
 
 fn design_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/design")

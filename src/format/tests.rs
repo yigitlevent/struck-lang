@@ -135,6 +135,22 @@ fn accepts_a_union_with_one_variant_per_line() {
     assert!(got.as_deref() == Ok(want), "want\n{want}\ngot\n{got:#?}");
 }
 
+/// 06 §15.15.03: a method named `from` keeps its `(` tight, as any
+/// other name does, though `from` is a keyword.
+#[test]
+fn accepts_a_method_named_from_with_a_tight_paren() {
+    let got = formatted(
+        "types/main.srd",
+        "trait Make<T> = {\n  let from (value: T): Self;\n}\n",
+    );
+    let want = "trait Make<T> = {\n  let from(value: T): Self;\n}\n";
+    assert!(got.as_deref() == Ok(want), "want\n{want}\ngot\n{got:#?}");
+    expect_formatted(
+        "let make(): i32 { return i32.from (1u8); }\n",
+        "let make(): i32 { return i32.from(1u8); }\n",
+    );
+}
+
 #[test]
 fn accepts_else_on_its_own_line() {
     expect_formatted(
@@ -158,13 +174,31 @@ fn respaced(text: &str, mut gap: impl FnMut() -> String) -> String {
     let source = SourceFile::new("respace.sr", text).expect("a small file");
     let lexed = crate::lexer::lex(&source);
     let mut out = String::new();
+    let mut previous: Option<&crate::lexer::Token> = None;
     for token in &lexed.tokens {
         if token.span.end == token.span.start {
             continue;
         }
-        if !out.is_empty() {
+        // A shift is two touching `<` or `>` (06 §15.11): a gap would
+        // make it two comparisons.
+        let angle = |token: &crate::lexer::Token| {
+            matches!(
+                &text[token.span.start as usize..token.span.end as usize],
+                "<" | ">"
+            )
+        };
+        let touching = previous.is_some_and(|previous| {
+            previous.span.end == token.span.start
+                && angle(previous)
+                && matches!(
+                    &text[token.span.start as usize..token.span.end as usize],
+                    "<" | ">" | "<=" | ">="
+                )
+        });
+        if !out.is_empty() && !touching {
             out.push_str(&gap());
         }
+        previous = Some(token);
         out.push_str(&text[token.span.start as usize..token.span.end as usize]);
     }
     out.push('\n');

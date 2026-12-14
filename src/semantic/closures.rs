@@ -114,10 +114,12 @@ pub fn closure_facts(
                     Some(names) => EffectInfo {
                         status: EffectStatus::Known,
                         names: names.names(),
+                        causes: Vec::new(),
                     },
                     None => EffectInfo {
                         status: EffectStatus::Unknown,
                         names: Vec::new(),
+                        causes: Vec::new(),
                     },
                 },
                 thread_safety: types
@@ -209,6 +211,7 @@ fn closure_info(
         effects: EffectInfo {
             status: EffectStatus::Unknown,
             names: Vec::new(),
+            causes: Vec::new(),
         },
         thread_safety: None,
     }

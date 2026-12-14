@@ -18,6 +18,62 @@ impl<'a> Interpreter<'a> {
         name: &str,
         value: Value<'a>,
     ) -> Eval<'a, Value<'a>> {
+        let result = self.index.types.get(&self.key(call.id)).copied();
+        self.convert(call, name, value, result)
+    }
+
+    /// The conversion `name` of `value` in a generic body, to the type the
+    /// call has in this instance: `T.fromLossy(n)` with `T` an `i32`
+    /// (01 §05.04.09).
+    pub(super) fn instance_conversion(
+        &self,
+        call: &'a Expression,
+        name: &str,
+        value: Value<'a>,
+    ) -> Eval<'a, Value<'a>> {
+        let subst = self
+            .frames
+            .last()
+            .map(|frame| frame.subst.clone())
+            .unwrap_or_default();
+        let result = self
+            .index
+            .types
+            .get(&self.key(call.id))
+            .map(|ty| self.checked.analysis.types.instantiate(ty, &subst));
+        self.convert(call, name, value, result.as_ref())
+    }
+
+    /// The conversion `name` named as a value at `site` (`i64.from`),
+    /// called with `value`: its target is the result of the function type
+    /// the checker gave `site` (03 §09.01 rule 7).
+    pub(super) fn conversion_value(
+        &self,
+        module: ModuleId,
+        site: &'a Expression,
+        name: &str,
+        value: Value<'a>,
+    ) -> Eval<'a, Value<'a>> {
+        let key = NodeKey {
+            module,
+            node: site.id,
+        };
+        let result = match self.index.types.get(&key) {
+            Some(Type::Function(_, result)) => Some(&**result),
+            _ => None,
+        };
+        self.convert(site, name, value, result)
+    }
+
+    /// The conversion `name` of `value` into `result`, the type the call
+    /// or the value at `call` gives.
+    fn convert(
+        &self,
+        call: &'a Expression,
+        name: &str,
+        value: Value<'a>,
+        result: Option<&Type>,
+    ) -> Eval<'a, Value<'a>> {
         let value = match value {
             Value::Ref(place) => peek(&place)?,
             Value::Char(c) => Value::Int(
@@ -29,7 +85,6 @@ impl<'a> Interpreter<'a> {
             ),
             other => other,
         };
-        let result = self.index.types.get(&self.key(call.id)).copied();
         let target = match result {
             Some(Type::Named(option, arguments))
                 if name.starts_with("try") && option.name == "Option" =>

@@ -513,3 +513,28 @@ fn accepts_f16_rounding_natively() {
         "111111111111",
     );
 }
+
+// 06 §15.09.05 rule 7: a temporary `String` given to a read `str`
+// parameter is lent for the call and destroyed after it, so a loop of
+// such calls never holds more than one at once.
+#[test]
+fn accepts_a_temporary_string_lent_as_str_natively() {
+    let project = TempProject::with_source(
+        "native",
+        "let width(text: str): i32 { return i32.fromLossy(String.len(text)); }\
+         let make(n: i32): String { return \"n{n}\"; }\
+         let main(): i32 {\
+           let mut total = 0;\
+           for (let mut i = 0; i < 100; i += 1) {\
+             total += width(\"at {i}\");\
+             total += width(make(i));\
+           }\
+           print(\"total {total}\");\
+           return total;\
+         }",
+    );
+    if let Some((did, _, printed)) = compare_printing(&project, Some(4)) {
+        assert_eq!(did, Did::Returned("780".to_owned()), "{did:?}");
+        assert_eq!(printed, ["total 780"], "{printed:?}");
+    }
+}

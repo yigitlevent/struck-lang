@@ -1,11 +1,259 @@
 // The `io` layer of the standard library (02 §08.02).
 
-// The one error of the `io` layer's operations. `Other` holds the system's
-// error number. It has `Eq` and `Show` from its parts (01 §05.04.07).
+// The one error of the `io` layer's operations. `InvalidData` is input
+// not in the form the reader expects, such as a line that isn't UTF-8;
+// `Other` holds the system's error number. It has `Eq` and `Show` from its
+// parts (01 §05.04.07).
 type IoError =
   | NotFound
   | PermissionDenied
   | EndOfInput
   | Interrupted
-  | Other { code: i32; }
+  | InvalidData
+  | Other { code: i32 }
 
+// A source of bytes (02 §07.06.09). `read` writes from 1 to `len(into)`
+// bytes and gives how many: a short read is not an error, and 0 means the
+// input ended, or `into` is empty. The default methods retry `Interrupted`.
+trait Reader = {
+  @effects(io, block, alloc)
+  let read(mut this, mut into: Slice<u8>): Result<usize, IoError>;
+
+  // Fills all of `into`, or fails with `EndOfInput` when the input ends
+  // first.
+  @effects(io, block, alloc)
+  let readExact(mut this, mut into: Slice<u8>): Result<unit, IoError> {
+    let mut done: usize = 0;
+
+    while (done < Slice.len(into)) {
+      let (_, rest) = Slice.splitAtMut(mut into, done);
+
+      match (this.read(mut rest)) {
+        | Result.Ok ok => {
+            if (ok.value == 0) {
+            return Result.Err { error: IoError.EndOfInput };
+          }
+
+            done = done + ok.value;
+          }
+        | Result.Err err => {
+            if (err.error != IoError.Interrupted) {
+              return Result.Err { error: err.error };
+            }
+          }
+      };
+    }
+
+    return Result.Ok { value: () };
+  }
+
+  // Appends the rest of the input to `out` and gives how many bytes.
+  @effects(io, block, alloc)
+  let readAll(mut this, mut out: Vec<u8>): Result<usize, IoError> {
+    let mut chunk: Array<u8, 256> = Array.filled(0u8);
+    let mut total: usize = 0;
+    let mut more = true;
+
+    while (more) {
+      match (this.read(mut chunk)) {
+        | Result.Ok ok => {
+            if (ok.value == 0) {
+            more = false;
+          }
+
+            for (let mut i: usize = 0; i < ok.value; i = i + 1) {
+            Vec.push(mut out, chunk[i]);
+          }
+
+            total = total + ok.value;
+          }
+        | Result.Err err => {
+            if (err.error != IoError.Interrupted) {
+              return Result.Err { error: err.error };
+            }
+          }
+      };
+    }
+
+    return Result.Ok { value: total };
+  }
+
+  // Writes the rest of the input to `to` and gives how many bytes.
+  @effects(io, block, alloc)
+  let copyTo<W: Writer>(mut this, mut to: W): Result<usize, IoError> {
+    let mut chunk: Array<u8, 256> = Array.filled(0u8);
+    let mut total: usize = 0;
+    let mut more = true;
+
+    while (more) {
+      match (this.read(mut chunk)) {
+        | Result.Ok ok => {
+            if (ok.value == 0) {
+            more = false;
+          }
+
+            let (part, _) = Slice.splitAt(chunk, ok.value);
+            to.writeAll(part) |> try;
+            total = total + ok.value;
+          }
+        | Result.Err err => {
+            if (err.error != IoError.Interrupted) {
+              return Result.Err { error: err.error };
+            }
+          }
+      };
+    }
+
+    return Result.Ok { value: total };
+  }
+}
+
+// A sink of bytes (02 §07.06.09). `write` takes from 1 to `len(bytes)`
+// bytes and gives how many: a short write is not an error. `flush` passes
+// on what the writer holds.
+trait Writer = {
+  @effects(io, block, alloc)
+  let write(mut this, bytes: Slice<u8>): Result<usize, IoError>;
+  @effects(io, block, alloc)
+  let flush(mut this): Result<unit, IoError>;
+
+  // Writes all of `bytes`, retrying `Interrupted`; a writer that takes
+  // none fails with `EndOfInput`.
+  @effects(io, block, alloc)
+  let writeAll(mut this, bytes: Slice<u8>): Result<unit, IoError> {
+    let mut done: usize = 0;
+
+    while (done < Slice.len(bytes)) {
+      let (_, rest) = Slice.splitAt(bytes, done);
+
+      match (this.write(rest)) {
+        | Result.Ok ok => {
+            if (ok.value == 0) {
+            return Result.Err { error: IoError.EndOfInput };
+          }
+
+            done = done + ok.value;
+          }
+        | Result.Err err => {
+            if (err.error != IoError.Interrupted) {
+              return Result.Err { error: err.error };
+            }
+          }
+      };
+    }
+
+    return Result.Ok { value: () };
+  }
+}
+
+// Bytes in memory read from the start: a parser is tested without a file.
+type ByteReader = {
+  bytes: Vec<u8>;
+  at: usize;
+}
+
+impl ByteReader = {
+  let over(move bytes: Vec<u8>): ByteReader;
+  when Reader;
+}
+
+// A `Vec<u8>` is a `Writer` that appends.
+impl<A: Allocator> Vec<u8, A> = {
+  when Writer;
+}
+
+// A reader that reads its source in blocks. It owns the source: `into`
+// gives it back.
+type BufferedReader<R> = {
+  source: R;
+  buffer: Vec<u8>;
+  at: usize;
+  filled: usize;
+}
+
+impl<R: Reader> BufferedReader<R> = {
+  let new(move source: R): BufferedReader<R>;
+  let into(move this): R;
+  // Sets `line` to the next line without its end (`\n` or `\r\n`) and
+  // gives `true`, or `false` at the end of the input. A line that isn't
+  // UTF-8 is `InvalidData`.
+  let readLine(mut this, mut line: String): Result<bool, IoError>;
+  when Reader;
+}
+
+// A writer that passes its bytes on in blocks. It owns the sink: `into`
+// gives it back. Its destructor can't flush, since a flush may block
+// (02 §06.05), so one destroyed with bytes it holds panics: call `flush`.
+type BufferedWriter<W> = {
+  sink: W;
+  buffer: Vec<u8>;
+}
+
+impl<W: Writer> BufferedWriter<W> = {
+  let new(move sink: W): BufferedWriter<W>;
+  let into(move this): W;
+  let drop(mut this): unit;
+  when Writer;
+}
+
+// The process the program runs as (02 §07.06.10): its arguments, its
+// environment and its end.
+type Process = {}
+
+impl Process = {
+  // The arguments, the program's name first.
+  let args(): Vec<String>;
+  // Ends the process with `code`, running no destructors.
+  let exit(code: i32): never;
+}
+
+type Env = {}
+
+impl Env = {
+  // The variable `name`, or `None` when the environment has none.
+  let get(name: str): Option<String>;
+}
+
+// The runtime's view of the process (04 §11.02): its arguments and
+// variables a byte at a time, and its end. `io` only.
+type RawProcess = {}
+
+impl RawProcess = {
+  @effects(io)
+  let argCount(): usize;
+  @effects(io)
+  let argLength(index: usize): usize;
+  @effects(io)
+  let argByte(index: usize, at: usize): u8;
+  @effects(io)
+  let hasVar(name: str): bool;
+  @effects(io)
+  let varLength(name: str): usize;
+  @effects(io)
+  let varByte(name: str, at: usize): u8;
+  @effects(io)
+  let entropy(): u64;
+  @effects(io)
+  let end(code: i32): never;
+}
+
+// A generator seeded from the system's entropy (02 §07.06.13): its
+// numbers differ from run to run. A test run's entropy is its `entropy`
+// input (04 §11.01.06 "Run inputs").
+impl Random = {
+  let fromEntropy(): Random;
+}
+
+// A hash state is a `Writer`, so a stream is hashed as it is copied
+// (02 §07.06.12).
+impl Crc32 = {
+  when Writer;
+}
+
+impl Hash64 = {
+  when Writer;
+}
+
+impl Sha256 = {
+  when Writer;
+}

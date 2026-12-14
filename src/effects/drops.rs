@@ -137,10 +137,15 @@ impl<'a> Analysis<'_, 'a> {
                 }
                 visiting.push(key.clone());
                 if let Some((parameters, fields)) = self.contents.get(key) {
+                    // A parameter the type is written without, `String` for
+                    // `String<A = Global>`, is its default.
                     let map: std::collections::HashMap<NodeKey, Type> = parameters
                         .iter()
-                        .copied()
-                        .zip(arguments.iter().cloned())
+                        .enumerate()
+                        .filter_map(|(at, (node, default))| {
+                            let ty = arguments.get(at).or(default.as_ref())?;
+                            Some((*node, ty.clone()))
+                        })
                         .collect();
                     for field in fields {
                         let field = self.context.types.instantiate(field, &map);

@@ -58,7 +58,91 @@ pub(crate) enum ArgumentShape {
     Typed(Type),
 }
 
+/// The bounds `T: Integer` gives `T`, each as an integer has it built in
+/// (01 §05.04.09): the operators on two `T`s give a `T`, a shift takes a
+/// `u32`, and `T` compares, shows and has the integer arithmetic traits.
+fn integer_bounds(ty: Type) -> Vec<Bound> {
+    let prelude = super::operators::prelude_trait;
+    let output = || vec![("Output".to_owned(), ty.clone())];
+    let mut bounds = Vec::new();
+    for name in [
+        "Add", "Sub", "Mul", "Div", "Rem", "BitAnd", "BitOr", "BitXor",
+    ] {
+        bounds.push(Bound {
+            trait_key: prelude(name),
+            arguments: vec![ty.clone()],
+            associated: output(),
+        });
+    }
+    for name in ["Shl", "Shr"] {
+        bounds.push(Bound {
+            trait_key: prelude(name),
+            arguments: vec![super::bits::SHIFT_AMOUNT],
+            associated: output(),
+        });
+    }
+    bounds.push(Bound {
+        trait_key: prelude("Not"),
+        arguments: Vec::new(),
+        associated: output(),
+    });
+    for name in [
+        "AddAssign",
+        "SubAssign",
+        "MulAssign",
+        "DivAssign",
+        "RemAssign",
+        "BitAndAssign",
+        "BitOrAssign",
+        "BitXorAssign",
+    ] {
+        bounds.push(Bound {
+            trait_key: prelude(name),
+            arguments: vec![ty.clone()],
+            associated: Vec::new(),
+        });
+    }
+    for name in ["ShlAssign", "ShrAssign"] {
+        bounds.push(Bound {
+            trait_key: prelude(name),
+            arguments: vec![super::bits::SHIFT_AMOUNT],
+            associated: Vec::new(),
+        });
+    }
+    for name in [
+        "Eq",
+        "Ord",
+        "Clone",
+        "Show",
+        "Number",
+        "WrappingArithmetic",
+        "SaturatingArithmetic",
+        "CheckedArithmetic",
+        "Rotate",
+    ] {
+        bounds.push(Bound {
+            trait_key: prelude(name),
+            arguments: Vec::new(),
+            associated: Vec::new(),
+        });
+    }
+    bounds
+}
+
 impl<'a> TypeChecker<'a> {
+    /// Every bound the type parameter at `node` holds: those it declares
+    /// and those they imply (01 §05.04.09).
+    pub(crate) fn held_bounds(&self, node: NodeKey) -> Vec<Bound> {
+        let declarations = &self.declarations;
+        let declared = declarations
+            .parameter_bounds
+            .get(&node)
+            .into_iter()
+            .flatten();
+        let implied = declarations.implied_bounds.get(&node).into_iter().flatten();
+        declared.chain(implied).cloned().collect()
+    }
+
     /// Converts every type parameter's trait bounds (T0035 for a wrong
     /// number of trait arguments, T0041 for an associated type the trait
     /// doesn't declare).
@@ -82,6 +166,13 @@ impl<'a> TypeChecker<'a> {
                         bounds.push(bound);
                     }
                 }
+            }
+            if bounds
+                .iter()
+                .any(|bound| bound.trait_key == super::operators::prelude_trait("Integer"))
+            {
+                let implied = integer_bounds(self.parameter_type(*node));
+                self.declarations.implied_bounds.insert(*node, implied);
             }
             self.declarations.parameter_bounds.insert(*node, bounds);
         }
@@ -242,12 +333,7 @@ impl<'a> TypeChecker<'a> {
         explicit: Option<(&[TypeExpression], &crate::resolver::ResolvedModule)>,
         site: NodeKey,
     ) -> Vec<Candidate> {
-        let bounds = self
-            .declarations
-            .parameter_bounds
-            .get(&parameter)
-            .cloned()
-            .unwrap_or_default();
+        let bounds = self.held_bounds(parameter);
         let self_type = self.parameter_type(parameter);
         self.methods_of_bounds(self_type, bounds, name, range, explicit, site)
     }
@@ -577,7 +663,9 @@ impl<'a> TypeChecker<'a> {
         for ((argument, shape), parameter) in arguments.iter().zip(shapes).zip(parameters) {
             match shape {
                 ArgumentShape::Integer | ArgumentShape::Float => {
-                    self.infer_expression(module_index, argument, Some(parameter));
+                    let target = unwrap_reference_type(parameter.clone());
+                    self.infer_expression(module_index, argument, Some(target));
+                    self.lend_to_read(module_index, argument, &parameter);
                 }
                 ArgumentShape::Placeholder => {
                     placeholders.push(self.infer_expression(
@@ -590,7 +678,15 @@ impl<'a> TypeChecker<'a> {
                     let range = self.project.modules[module_index]
                         .source
                         .range(argument.span);
-                    self.unify(parameter, ty, range, "argument");
+                    // A value is read through a read parameter's view.
+                    let target = match self.resolve_type(&ty) {
+                        Type::Reference { .. } => parameter.clone(),
+                        _ => {
+                            self.lend_to_read(module_index, argument, &parameter);
+                            unwrap_reference_type(parameter.clone())
+                        }
+                    };
+                    self.unify(target, ty, range, "argument");
                 }
             }
         }
@@ -604,6 +700,21 @@ impl<'a> TypeChecker<'a> {
             parameters: placeholders,
             result: Box::new(result),
             generics: self.enclosing_generic_arguments(),
+        }
+    }
+
+    /// An unmarked value given to a read parameter is lent for the call
+    /// (02 §06.01.06 "Modes").
+    fn lend_to_read(&mut self, module_index: usize, argument: &Expression, parameter: &Type) {
+        let read = matches!(
+            self.resolve_type(parameter),
+            Type::Reference { mutable: false, .. }
+        );
+        if read && !matches!(argument.kind, ExpressionKind::Unary { .. }) {
+            let key = self.project.modules[module_index].key(argument.id);
+            self.output
+                .elaborations
+                .insert(key, Elaboration::Borrow { mutable: false });
         }
     }
 
@@ -624,6 +735,24 @@ impl<'a> TypeChecker<'a> {
                 parameters.len() == shapes.len()
                     && parameters.iter().zip(shapes).all(|(parameter, shape)| {
                         let parameter = self.resolve_type(parameter);
+                        // A read parameter is a view; a literal is read
+                        // through it (02 §06.01.07).
+                        let parameter = match shape {
+                            ArgumentShape::Integer | ArgumentShape::Float => {
+                                unwrap_reference_type(parameter)
+                            }
+                            // A value given to a read parameter is lent.
+                            ArgumentShape::Typed(ty)
+                                if !matches!(self.resolve_type(ty), Type::Reference { .. })
+                                    && matches!(
+                                        parameter,
+                                        Type::Reference { mutable: false, .. }
+                                    ) =>
+                            {
+                                unwrap_reference_type(parameter)
+                            }
+                            _ => parameter,
+                        };
                         match shape {
                             ArgumentShape::Integer => matches!(
                                 parameter,
@@ -898,12 +1027,7 @@ impl<'a> TypeChecker<'a> {
             Type::Parameter { .. } | Type::Projection { .. } => {
                 // A projection's bounds are its declaration's (01 §05.06).
                 let declared: Vec<Bound> = match ty {
-                    Type::Parameter { node, .. } => self
-                        .declarations
-                        .parameter_bounds
-                        .get(node)
-                        .cloned()
-                        .unwrap_or_default(),
+                    Type::Parameter { node, .. } => self.held_bounds(*node),
                     _ => self.projection_bounds(ty),
                 };
                 let mut matching = declared.iter().filter(|declared| {

@@ -159,6 +159,112 @@ fn accepts_inspecting_a_parameter_that_runs_on_another_thread() {
     );
 }
 
+// A method gives the fields of `this` its call lends (02 §06.01.08), from
+// 1.45.0.
+#[test]
+fn accepts_inspecting_the_fields_a_method_call_lends() {
+    let project = temp_project(
+        "type Fleet = { ships: Vec<i32>; burned: i32; }\
+         impl Fleet = { let note(mut this, fuel: i32): unit; let log(mut this): unit; }",
+        "let count(fleet: Fleet): i32 { return fleet.burned; }\
+         impl Fleet = {\
+           let note(mut this, fuel: i32): unit { this.burned = this.burned + fuel; }\
+           let log(mut this): unit { this.burned = count(this); }\
+         }",
+    );
+    let inspect = |sai: &_, method: &str| {
+        call(
+            sai,
+            "symbol.inspect",
+            json!({ "symbol": { "module": "main", "name": method, "kind": "method" } }),
+        )
+    };
+    let current = sai(&project);
+    call(
+        &current,
+        "sai.initialize",
+        json!({ "supported_schema_versions": ["1.45.0"] }),
+    );
+    let note = inspect(&current, "Fleet.note");
+    let fields = &note["ownership"]["receiver_fields"];
+    assert_eq!(fields["writes"], json!(["burned"]), "{note}");
+    assert!(fields.get("whole").is_none(), "{note}");
+    let log = inspect(&current, "Fleet.log");
+    let whole = log["ownership"]["receiver_fields"]["whole"].as_str();
+    assert!(whole.is_some_and(|why| why.contains("as a value")), "{log}");
+
+    let older = sai(&project);
+    call(
+        &older,
+        "sai.initialize",
+        json!({ "supported_schema_versions": ["1.44.0"] }),
+    );
+    let note = inspect(&older, "Fleet.note");
+    assert!(note["ownership"].get("receiver_fields").is_none(), "{note}");
+}
+
+// A computed set gives the call that brings each effect (03 §09.03.02),
+// from 1.46.0.
+#[test]
+fn accepts_inspecting_the_cause_of_each_effect() {
+    let source = "let report(n: i32) { let b = Box.new(n); print(\"count\"); }";
+    let project = temp_project("", source);
+    let inspect = |sai: &_| {
+        call(
+            sai,
+            "symbol.inspect",
+            json!({ "symbol": { "module": "main", "name": "report", "kind": "function" } }),
+        )
+    };
+    let current = sai(&project);
+    call(
+        &current,
+        "sai.initialize",
+        json!({ "supported_schema_versions": ["1.46.0"] }),
+    );
+    let inspected = inspect(&current);
+    let causes = inspected["effects"]["causes"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let shown: Vec<(String, String, u64)> = causes
+        .iter()
+        .map(|cause| {
+            (
+                cause["effect"].as_str().unwrap_or("").to_owned(),
+                cause["what"].as_str().unwrap_or("").to_owned(),
+                cause["range"]["start_byte"].as_u64().unwrap_or(0),
+            )
+        })
+        .collect();
+    let at = |text: &str| source.find(text).and_then(|at| u64::try_from(at).ok());
+    assert_eq!(
+        shown,
+        [
+            (
+                "alloc".to_owned(),
+                "calls `Box.new`".to_owned(),
+                at("Box.new").unwrap_or(0)
+            ),
+            (
+                "io".to_owned(),
+                "calls `print`".to_owned(),
+                at("print").unwrap_or(0)
+            ),
+        ],
+        "{inspected}"
+    );
+
+    let older = sai(&project);
+    call(
+        &older,
+        "sai.initialize",
+        json!({ "supported_schema_versions": ["1.45.0"] }),
+    );
+    let inspected = inspect(&older);
+    assert!(inspected["effects"].get("causes").is_none(), "{inspected}");
+}
+
 #[test]
 fn accepts_inspecting_the_capture_facts_of_each_lambda_in_a_function() {
     let project = temp_project(
@@ -462,7 +568,7 @@ fn accepts_inspecting_each_pipeline_and_whether_it_fuses() {
         "",
         "let double(x: i32): i32 { return x * 2; }\
          let totals(move v: Vec<i32>, move w: Vec<i32>): i32 {\
-            let fused = v |> Vec.map(double) |> Vec.sum();\
+            let fused = v |> Vec.map(move $, double) |> Vec.sum();\
             let kept: Vec<i32> = Vec.map(move w, double);\
             return fused + Vec.sum(move kept);\
          }\
@@ -509,7 +615,10 @@ fn accepts_inspecting_each_pipeline_and_whether_it_fuses() {
     let range = &pipelines[0]["range"];
     let text = &source[range["start_byte"].as_u64().unwrap() as usize
         ..range["end_byte"].as_u64().unwrap() as usize];
-    assert_eq!(text, "v |> Vec.map(double) |> Vec.sum()", "{inspected}");
+    assert_eq!(
+        text, "v |> Vec.map(move $, double) |> Vec.sum()",
+        "{inspected}"
+    );
     let plain = call(
         &sai,
         "symbol.inspect",

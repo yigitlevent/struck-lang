@@ -93,6 +93,10 @@ pub enum Symbol {
     StarEqual,
     SlashEqual,
     PercentEqual,
+    Caret,
+    CaretEqual,
+    AmpersandEqual,
+    PipeEqual,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

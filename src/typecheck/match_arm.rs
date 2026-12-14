@@ -196,6 +196,9 @@ impl<'a> TypeChecker<'a> {
         if arm_types.is_empty() {
             return Type::Unit;
         }
+        let values: Vec<Option<&Expression>> =
+            arms.iter().map(|arm| arm.block.tail.as_deref()).collect();
+        let arm_types = self.read_view_branches(module_index, arm_types, &values);
         self.join_branches(
             arm_types,
             module.source.range(scrutinee.span),

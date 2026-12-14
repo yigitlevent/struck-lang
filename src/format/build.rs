@@ -27,6 +27,9 @@ pub(super) struct Builder<'a> {
     last_end: u32,
     /// How many indents deep the document being built is.
     pub(super) depth: usize,
+    /// The condition or `for` header part being printed, whose operator
+    /// chains stay on their line (06 §15.15.01 "Width").
+    pub(super) condition: Option<Span>,
 }
 
 /// One line-level item of a block or a body: its comments, and its text
@@ -76,6 +79,7 @@ impl<'a> Builder<'a> {
             last: Last::Start,
             last_end: 0,
             depth: 0,
+            condition: None,
         }
     }
 
@@ -141,9 +145,9 @@ impl<'a> Builder<'a> {
         for at in open..self.tokens.len() {
             match self.symbol(at) {
                 Some(Symbol::LeftParen | Symbol::LeftBracket | Symbol::LeftBrace) => depth += 1,
-                Some(Symbol::Less) if self.roles.role[at] != Role::Binary => depth += 1,
+                Some(Symbol::Less) if self.generic(at, Symbol::Less) => depth += 1,
                 Some(Symbol::RightParen | Symbol::RightBracket | Symbol::RightBrace) => depth -= 1,
-                Some(Symbol::Greater) if self.roles.role[at] != Role::Binary => depth -= 1,
+                Some(Symbol::Greater) if self.generic(at, Symbol::Greater) => depth -= 1,
                 _ => {}
             }
             if depth == 0 {
@@ -450,7 +454,7 @@ impl<'a> Builder<'a> {
     }
 
     fn generic(&self, at: usize, symbol: Symbol) -> bool {
-        self.is(at, symbol) && self.roles.role[at] != Role::Binary
+        self.is(at, symbol) && !matches!(self.roles.role[at], Role::Binary | Role::Joined)
     }
 
     fn unary(&self, at: usize) -> bool {
@@ -485,6 +489,9 @@ impl<'a> Builder<'a> {
         use Symbol::*;
         let next_symbol = self.symbol(next);
         let previous_symbol = self.symbol(previous);
+        if self.roles.role[next] == Role::Joined {
+            return false;
+        }
         if matches!(
             next_symbol,
             Some(RightParen | RightBracket | Comma | Semicolon | DotDot)
@@ -521,7 +528,13 @@ impl<'a> Builder<'a> {
         }
         if matches!(next_symbol, Some(LeftParen | LeftBracket)) {
             let member = previous > 0 && self.symbol(previous - 1) == Some(Dot);
+            // `let from(`: the keyword `from` named as a function.
+            let declared = self.is_keyword(previous, Keyword::From)
+                && previous > 0
+                && (self.is_keyword(previous - 1, Keyword::Let)
+                    || self.is_keyword(previous - 1, Keyword::Rec));
             let tight = self.word(previous)
+                || declared
                 || member
                 || matches!(previous_symbol, Some(RightParen | RightBracket))
                 || self.generic(previous, Greater);
@@ -544,9 +557,9 @@ impl<'a> Builder<'a> {
         if word(last) && word(first) {
             return true;
         }
-        const JOINED: [&str; 18] = [
+        const JOINED: [&str; 21] = [
             "..", "|>", "=>", "->", "==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "*=", "/=",
-            "%=", "//", "/*", "*/",
+            "%=", "^=", "&=", "|=", "//", "/*", "*/",
         ];
         let pair: String = [last, first].iter().collect();
         JOINED.contains(&pair.as_str())

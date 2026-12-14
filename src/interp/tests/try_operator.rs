@@ -99,7 +99,7 @@ fn accepts_a_try_after_a_consuming_receiver_or_piped_value_that_destroys_it() {
          let fail(): Result<i32, i32> { return Result.Err { error: 0; }; }\
          let pass(move guard: Guard, n: i32): i32 { return n; }\
          let viaReceiver(): Result<i32, i32> { let g = Guard { id: 1; }; return Result.Ok { value: g.consume(fail() |> try); }; }\
-         let viaPipe(): Result<i32, i32> { let g = Guard { id: 2; }; return Result.Ok { value: g |> pass(fail() |> try); }; }\
+         let viaPipe(): Result<i32, i32> { let g = Guard { id: 2; }; return Result.Ok { value: g |> pass(move $, fail() |> try); }; }\
          let main(): i32 { let a = viaReceiver(); let b = viaPipe(); return 0; }",
     );
     assert_eq!(log, ["Guard { id: 1 }", "Guard { id: 2 }"], "{log:?}");

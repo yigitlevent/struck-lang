@@ -22,6 +22,7 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
             holders: BTreeSet::new(),
             two_phase: false,
             through,
+            note: None,
         });
         self.graph.loans.len() - 1
     }

@@ -23,7 +23,54 @@ pub enum Arithmetic {
     Remainder,
 }
 
+/// A bit operation (01 §05.04.08).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Bits {
+    And,
+    Or,
+    Xor,
+    ShiftLeft,
+    ShiftRight,
+}
+
 impl Width {
+    /// `a op b` on held values. A shift's `b` is its amount: `None` when it
+    /// is the width or more. `>>` copies the sign bit of a signed type.
+    pub fn bits(self, op: Bits, a: i128, b: i128) -> Option<i128> {
+        let amount = || u32::try_from(b).ok().filter(|n| *n < u32::from(self.bits));
+        Some(match op {
+            Bits::And => a & b,
+            Bits::Or => a | b,
+            Bits::Xor => a ^ b,
+            Bits::ShiftLeft => self.wrap(a.wrapping_shl(amount()?)),
+            Bits::ShiftRight if self.held_as_bits() => ((a as u128) >> amount()?) as i128,
+            Bits::ShiftRight => a >> amount()?,
+        })
+    }
+
+    /// `!a`: every bit flipped.
+    pub fn not(self, a: i128) -> i128 {
+        self.wrap(!a)
+    }
+
+    /// `a` rotated left (or right) by `n` modulo the width.
+    pub fn rotate(self, a: i128, n: i128, left: bool) -> i128 {
+        let bits = u32::from(self.bits);
+        let n = n.rem_euclid(i128::from(bits)) as u32;
+        let n = if left { n } else { (bits - n) % bits };
+        if bits >= 128 {
+            return (a as u128).rotate_left(n) as i128;
+        }
+        let mask = (1u128 << bits) - 1;
+        let value = (a as u128) & mask;
+        let rotated = if n == 0 {
+            value
+        } else {
+            ((value << n) | (value >> (bits - n))) & mask
+        };
+        self.wrap(rotated as i128)
+    }
+
     /// Whether this is `u128`, held as its bits.
     pub fn held_as_bits(self) -> bool {
         !self.signed && self.bits >= 128

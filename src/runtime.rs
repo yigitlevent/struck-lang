@@ -16,6 +16,18 @@ pub const PANIC_VALUE: &str = "struck.panic.value";
 /// for it to end.
 pub const THREAD_START: &str = "struck_thread_start";
 pub const THREAD_JOIN: &str = "struck_thread_join";
+/// The process's arguments and variables, a byte at a time, and its end
+/// (02 §07.06.10). A variable's length is -1 when there is none.
+pub const ARG_COUNT: &str = "struck_arg_count";
+pub const ARG_LENGTH: &str = "struck_arg_length";
+pub const ARG_BYTE: &str = "struck_arg_byte";
+pub const VAR_LENGTH: &str = "struck_var_length";
+pub const VAR_BYTE: &str = "struck_var_byte";
+pub const EXIT: &str = "struck_exit";
+/// The next 64 bits of entropy (02 §07.06.13): the system's in a
+/// standalone program, and the next of a seeded sequence in a harness
+/// build (04 §11.01.06 "Run inputs").
+pub const ENTROPY: &str = "struck_entropy";
 /// Writes a float's text (02 §07.06) and gives its length in bytes.
 pub const FLOAT_TEXT: &str = "struck_float_text";
 /// Wait while the `u32` at an address is the expected value (it may

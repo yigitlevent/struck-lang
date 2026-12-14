@@ -332,6 +332,41 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
             .is_some_and(|ty| is_copy_type(ty, &self.context.types.copy_types))
     }
 
+    /// Whether the spread `...value` copies every field it takes: those of
+    /// its record type not in `written`, each `Copy` (06 §15.03 "Records,
+    /// moves and borrows"). Then it reads `value` and moves nothing.
+    fn spread_copies(&self, value: &Expression, written: &[&str]) -> bool {
+        let mut ty = self.ty(value);
+        while let Some(Type::Reference { target, .. }) = ty {
+            ty = Some(target);
+        }
+        let Some(Type::Named(key, _)) = ty else {
+            return false;
+        };
+        let Some(record) = self.context.record_fields.get(key) else {
+            return false;
+        };
+        record.fields.iter().all(|(name, field, _)| {
+            written.contains(&name.as_str())
+                || field
+                    .as_ref()
+                    .is_some_and(|field| is_copy_type(field, &self.context.types.copy_types))
+        })
+    }
+
+    /// Whether `expression` is a view, through any number of views, of a
+    /// `Copy` value.
+    fn views_copy(&self, expression: &Expression) -> bool {
+        let mut ty = match self.ty(expression) {
+            Some(Type::Reference { target, .. }) => &**target,
+            _ => return false,
+        };
+        while let Type::Reference { target, .. } = ty {
+            ty = target;
+        }
+        is_copy_type(ty, &self.context.types.copy_types)
+    }
+
     fn is_reference(&self, expression: &Expression) -> bool {
         matches!(self.ty(expression), Some(Type::Reference { .. }))
     }

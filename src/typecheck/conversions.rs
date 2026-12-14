@@ -25,6 +25,13 @@ pub(crate) const ROUNDINGS: [&str; 8] = [
     "floor", "ceil", "round", "trunc", "tryFloor", "tryCeil", "tryRound", "tryTrunc",
 ];
 
+/// Whether `ty` is a type parameter bounded by the prelude's `Integer`: it
+/// converts as an integer does, except by `from` (01 §05.04.09).
+pub(crate) fn is_integer_parameter(ty: &Type) -> bool {
+    matches!(ty, Type::Parameter { bounds, .. }
+        if bounds.iter().any(|bound| bound == super::closures::INTEGER_BOUND))
+}
+
 /// Whether `name` is a conversion or a rounding a number type has built in.
 pub(crate) fn is_number_conversion(name: &str) -> bool {
     CONVERSIONS.contains(&name) || ROUNDINGS.contains(&name)
@@ -46,7 +53,7 @@ pub(crate) fn rounding(name: &str) -> Option<(&'static str, bool)> {
 
 /// The prelude traits a builtin type may have built in, whose methods it
 /// takes by name: `a.cmp(&b)`, `n.clone()`, `a.wrappingAdd(b)`.
-const BUILTIN_TRAITS: [&str; 19] = [
+const BUILTIN_TRAITS: [&str; 20] = [
     "Add",
     "Sub",
     "Mul",
@@ -66,6 +73,7 @@ const BUILTIN_TRAITS: [&str; 19] = [
     "WrappingArithmetic",
     "SaturatingArithmetic",
     "CheckedArithmetic",
+    "Rotate",
 ];
 
 impl<'a> TypeChecker<'a> {
@@ -78,6 +86,13 @@ impl<'a> TypeChecker<'a> {
     ) -> Option<Type> {
         if !matches!(expression.kind, ExpressionKind::Name(_)) {
             return None;
+        }
+        // `T.fromLossy(n)` in a body generic over `T: Integer`.
+        if let Some(crate::resolver::ReferenceTarget::Local { node, .. }) =
+            self.references.get(&module.key(expression.id))
+        {
+            let parameter = self.parameter_type(*node);
+            return is_integer_parameter(&parameter).then_some(parameter);
         }
         let key = self
             .references
@@ -145,6 +160,62 @@ impl<'a> TypeChecker<'a> {
                 source = value;
             }
         }
+        self.check_conversion(name, &source, &target, range);
+        result
+    }
+
+    /// The type of `target.name` named as a value, one of `CONVERSIONS`
+    /// (03 §09.01 rule 7): `Fn(S) -> target`, its source `S` from the
+    /// expected `Fn` type and checked as a call's argument would be.
+    pub(crate) fn infer_conversion_value(
+        &mut self,
+        module_index: usize,
+        expression: &Expression,
+        name: &str,
+        target: Type,
+        expected: Option<&Type>,
+    ) -> Type {
+        let range = self.project.modules[module_index]
+            .source
+            .range(expression.span);
+        let result = if name == "tryFrom" {
+            super::infer::prelude_type("Option", vec![target.clone()])
+        } else {
+            target.clone()
+        };
+        let source = self
+            .expected_function(expected)
+            .and_then(|(parameters, _)| match parameters.as_slice() {
+                [parameter] => Some(self.resolve_type(parameter)),
+                _ => None,
+            })
+            .filter(|source| !matches!(source, Type::Variable(_)));
+        let Some(source) = source else {
+            self.error(
+                "T0003",
+                format!(
+                    "nothing fixes the type `{}.{name}` converts from; pass it where an `Fn` bound gives it, or call it",
+                    display_type(&target)
+                ),
+                range,
+            );
+            return Type::Error;
+        };
+        // A view of a number converts the number it views, as a call's
+        // argument does.
+        let number = match &source {
+            Type::Reference { .. } => self
+                .read_chain(&source)
+                .map_or_else(|| source.clone(), |(value, _)| value),
+            _ => source.clone(),
+        };
+        self.check_conversion(name, &number, &target, range);
+        Type::Function(vec![source], Box::new(result))
+    }
+
+    /// The errors of converting a `source` into `target` with `name`.
+    fn check_conversion(&mut self, name: &str, source: &Type, target: &Type, range: SourceRange) {
+        let (source, target) = (source.clone(), target.clone());
         // A `char` is a Unicode scalar value, below 2^21: `from` takes it
         // into an integer type of at least 32 bits.
         if name == "from" && source == Type::Char {
@@ -158,13 +229,15 @@ impl<'a> TypeChecker<'a> {
                     range,
                 );
             }
-            return result;
+            return;
         }
         if target == HALF || source == HALF {
             self.check_half_conversion(name, &source, &target, range);
-            return result;
+            return;
         }
-        let numeric = is_numeric(&source) || self.pending_literal(&source).is_some();
+        let numeric = is_numeric(&source)
+            || is_integer_parameter(&source)
+            || self.pending_literal(&source).is_some();
         let target_text = display_type(&target);
         let problem = if source == Type::Error {
             None
@@ -173,9 +246,16 @@ impl<'a> TypeChecker<'a> {
                 "`{target_text}.{name}` converts a number, not `{}`",
                 display_type(&source)
             ))
-        } else if name == "tryFrom" && !is_integer(&target) {
+        } else if name == "tryFrom" && !is_integer(&target) && !is_integer_parameter(&target) {
             Some(format!(
                 "`tryFrom` converts to an integer type; use `{target_text}.from` or `{target_text}.fromLossy` for `{target_text}`"
+            ))
+        } else if name == "from" && (is_integer_parameter(&source) || is_integer_parameter(&target))
+        {
+            // Whether it loses nothing depends on the instance (01 §05.04.09).
+            Some(format!(
+                "`{target_text}.from` converts only without loss, and a `{}` may not fit in `{target_text}` in every instance; use `{target_text}.fromLossy` or `{target_text}.tryFrom`",
+                display_type(&source)
             ))
         } else if name == "from" && is_numeric(&source) && !widens(&source, &target) {
             Some(format!(
@@ -194,7 +274,6 @@ impl<'a> TypeChecker<'a> {
             }
             self.output.diagnostics.push(diagnostic);
         }
-        result
     }
 
     /// A conversion into or out of `f16`, a float for storage (06 §15.09.06):
@@ -387,7 +466,7 @@ impl<'a> TypeChecker<'a> {
 
 /// Whether every value of the number type `source` is exactly a value of
 /// `target`. `isize` and `usize` are at least 16 bits and at most 64.
-fn widens(source: &Type, target: &Type) -> bool {
+pub(crate) fn widens(source: &Type, target: &Type) -> bool {
     if source == target {
         return true;
     }

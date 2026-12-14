@@ -2125,7 +2125,7 @@ impl<'a> FnLowerer<'_, 'a> {
         result: IrType,
         loc: Loc,
     ) -> Operand {
-        let args = self.loaded_copy_reads(&callee, args);
+        let (args, lent) = self.loaded_copy_reads(&callee, args, loc);
         let destination = match result {
             IrType::Unit => None,
             ty => Some(self.local(ty, None)),
@@ -2141,6 +2141,9 @@ impl<'a> FnLowerer<'_, 'a> {
             loc,
         );
         self.switch_to(next);
+        for place in lent {
+            self.statement_kind(ir::StatementKind::Drop(place), loc);
+        }
         match destination {
             Some(local) => {
                 let ty = self.locals[local as usize].ty.clone();

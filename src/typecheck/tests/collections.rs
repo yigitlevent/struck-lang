@@ -336,3 +336,20 @@ fn parse_diagnostics(source: &str) -> Vec<crate::diagnostic::Diagnostic> {
     let loaded = crate::project::load_project(project.path()).unwrap();
     crate::resolver::resolve_project(&loaded).diagnostics
 }
+
+// 02 §06.01.07: a view of a view is a view, so a `str` element of a
+// slice, through a loop or an index, is a `str`.
+#[test]
+fn accepts_a_str_element_of_a_slice_as_a_str() {
+    let codes = crate::driver::test_helpers::check_codes(
+        "",
+        "let joined(parts: Slice<str>): String {\
+           let mut text = String.new();\
+           for (let part in parts) { let s: str = part; String.push(mut text, part); String.push(mut text, s); }\
+           String.push(mut text, parts[1]);\
+           return text;\
+         }\
+         let main(): usize { return String.len(joined([\"a\", \"bc\"])); }",
+    );
+    assert!(codes.is_empty(), "`View<str>` is `str` {codes:?}");
+}

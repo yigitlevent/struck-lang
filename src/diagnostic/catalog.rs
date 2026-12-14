@@ -278,6 +278,12 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         cause: "`x |> match ($) { … }` matches the piped value (06 §15.08 \"Pipelines\"): the subject is `$` alone, with no mark, and the stage is a pipeline's. A `$` in the subject beside other code, in an arm or in a guard, or a `match ($)` outside a pipeline has no value to fill it. Match the piped value with `match ($)`, and bind it in the arm's pattern.",
     },
     DiagnosticCode {
+        code: "P0033",
+        summary: "A function's result left without `return`",
+        rule: "syntax.missing_return",
+        cause: "A function gives its result only with `return` (06 §15.03 rule 6): a value written last in a body that has a result, with no `;`, is not returned. The repair writes `return` before it and `;` after it.",
+    },
+    DiagnosticCode {
         code: "R0001",
         summary: "Duplicate declaration",
         rule: "resolution.duplicate_declaration",
@@ -413,13 +419,13 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         code: "R0022",
         summary: "Impl of a sealed trait",
         rule: "resolution.sealed_trait",
-        cause: "Three prelude traits are sealed. `Allocator`: only the toolchain's `Global` and `Arena` implement it (02 §06.03). `Number`: only the numeric types satisfy it (03 §09.04). `Float`: only `f32` and `f64` satisfy it (01 §05.04.02).",
+        cause: "Five prelude traits are sealed. `Allocator`: only the toolchain's `Global` and `Arena` implement it (02 §06.03). `Number`: only the numeric types satisfy it (03 §09.04). `Float`: only `f32` and `f64` satisfy it, and `Integer`: only the integer types (01 §05.04.09). `Rotate`: only the integer types satisfy it (01 §05.04.08).",
     },
     DiagnosticCode {
         code: "R0023",
         summary: "A type only the standard library may name, named outside it",
         rule: "resolution.raw_buffer",
-        cause: "`RawBuffer`, `RawTable`, `RawHandles`, `RawShared`, `RawCell`, `RawThread` and `ThreadJob` are how the standard library's own modules reach memory and threads (04 §11.02.16). A project uses the types written over them (`Vec`, `String`, `Table`, `Box`, `Rc`, `Cell`, `Thread`) instead.",
+        cause: "`RawBuffer`, `RawTable`, `RawHandles`, `RawShared`, `RawCell`, `RawThread`, `ThreadJob` and `RawProcess` are how the standard library's own modules reach memory, threads and the process (04 §11.02.16). A project uses the types written over them (`Vec`, `String`, `Table`, `Box`, `Rc`, `Cell`, `Thread`, `Process`, `Env`) instead.",
     },
     DiagnosticCode {
         code: "R0024",
@@ -1019,7 +1025,7 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         code: "T0098",
         summary: "An asset name that isn't a string literal the manifest lists",
         rule: "type.asset_name",
-        cause: "`Asset.bytes` takes the name of an asset in `struck.json`'s `assets` (02 §08.02.03), written as a string literal, so the checker knows the file and a missing asset is never a run-time error.",
+        cause: "`Asset.bytes` takes the name of an asset in `struck.json`'s `assets` (02 §08.02.03), written as a string literal, so the checker knows the file and a missing asset is never a run-time error. Named as a value, it has no name to read.",
     },
     DiagnosticCode {
         code: "T0099",
@@ -1032,6 +1038,12 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         summary: "A union adopts a type that isn't a schema",
         rule: "type.adopt_non_schema",
         cause: "`| Rectangle` adopts the fields of a type declared `type schema Rectangle` (06 §15.05.01 \"Adopted schema variants\"). An ordinary record keeps its own identity: wrap it as a payload, `| Rect { r: Rectangle }`.",
+    },
+    DiagnosticCode {
+        code: "T0101",
+        summary: "`Pointer.of` named as a value",
+        rule: "type.pointer_of_value",
+        cause: "`Pointer.of(x)` and `PointerMut.of(mut x)` take the address of the place `x` names (02 §06.06). A function value is called with a copy of its argument, so its address would be the copy's: call `of` on the place itself (03 §09.01).",
     },
     DiagnosticCode {
         code: "O0001",
@@ -1235,7 +1247,7 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         code: "M0007",
         summary: "Standard-library layer not enabled",
         rule: "manifest.layer_disabled",
-        cause: "The code uses a standard-library name from a layer that `struck.json`'s `stl` list leaves out: `Box`, `Arena`, `Allocator`, `Global` and `AllocError` are `alloc`; `Vec`, `String`, `Array`, `Table`, `Row`, `RowMut`, `Handle`, the encodings (`Hex`, `Base64`, `Base32`, `DecodeError`) and the raw collection types are `collections`; `print` is `io` (02 §08.02). Add the layer to `stl`, or use `\"default\"` for every layer.",
+        cause: "The code uses a standard-library name from a layer that `struck.json`'s `stl` list leaves out: `Box`, `Arena`, `Allocator`, `Global` and `AllocError` are `alloc`; `Vec`, `String`, `Array`, `Table`, `Row`, `RowMut`, `Handle`, the encodings (`Hex`, `Base64`, `Base32`, `DecodeError`) and the raw collection types are `collections`; `print` is `io` (02 §08.02). A method a later layer declares on an earlier layer's type is that later layer's: `Random.fromEntropy` is `io`, and `u16.write` is `collections`. Add the layer to `stl`, or use `\"default\"` for every layer.",
     },
     DiagnosticCode {
         code: "M0008",

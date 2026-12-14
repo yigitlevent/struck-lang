@@ -216,6 +216,7 @@ impl<'a> FnLowerer<'_, 'a> {
             lambda: None,
             captured: HashMap::new(),
             piped: None,
+            preset: None,
             plans: HashMap::new(),
             chains: Vec::new(),
             bind_log: None,

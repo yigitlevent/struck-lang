@@ -1,151 +1,79 @@
-// The lexer: a line → tokens, as a `fold` over the line's bytes and their
-// offsets. Each step may push a token, so it allocates: a step's function
-// may have effects.
-
-import list(pushed);
-
-
-let SPACE: u8 = 32;
-let PERCENT: u8 = 37;
-let LEFT_PAREN: u8 = 40;
-let RIGHT_PAREN: u8 = 41;
-let STAR: u8 = 42;
-let PLUS: u8 = 43;
-let COMMA: u8 = 44;
-let MINUS: u8 = 45;
-let SLASH: u8 = 47;
-let ZERO: u8 = 48;
-let NINE: u8 = 57;
-let EQUALS: u8 = 61;
-let LOWER_A: u8 = 97;
-let LOWER_Z: u8 = 122;
+// The lexer: a line → tokens, one byte at a time.
 
 // The value of an ASCII digit, or `None`.
-let digitOf(b: u8): Option<u8> { return b >= ZERO && b <= NINE ? .Some(b - ZERO) : .None; }
+let digitOf(b: u8): Option<u8> { return b >= b'0' && b <= b'9' ? .Some(b - b'0') : .None; }
 
-let isLetter(b: u8): bool { return b >= LOWER_A && b <= LOWER_Z; }
-
-// The symbol of a one-byte operator or delimiter, or `None`.
-let symbolOf(b: u8): Option<Symbol> {
-  return
-    b == PLUS
-    ? .Some(.Plus)
-    : b == MINUS
-    ? .Some(.Minus)
-    : b == STAR
-    ? .Some(.Star)
-    : b == SLASH
-    ? .Some(.Slash)
-    : b == PERCENT
-    ? .Some(.Percent)
-    : b == LEFT_PAREN
-    ? .Some(.LeftParen)
-    : b == RIGHT_PAREN
-    ? .Some(.RightParen)
-    : b == COMMA
-    ? .Some(.Comma)
-    : b == EQUALS
-    ? .Some(.Equals)
-    : .None;
-}
+let isLetter(b: u8): bool { return b >= b'a' && b <= b'z'; }
 
 // `number * 10 + digit`, or an overflow error at `at`.
 let appendDigit(number: i64, digit: u8, at: usize): Result<i64, CalcError> {
   let overflow: CalcError = .Overflow { at: at };
-
   return number.checkedMul(10) |> andThen(.checkedAdd(i64.from(digit))) |> okOr(overflow);
 }
 
-let tokenAt(kind: TokenKind, at: usize): Token { return Token { kind: kind; at: at }; }
-
-let state(move tokens: Vec<Token>, pending: Pending): Lexing {
-  return Lexing { tokens: tokens; pending: pending; error: .None };
-}
-
-let failed(move tokens: Vec<Token>, error: CalcError): Lexing {
-  return Lexing { tokens: tokens; pending: .Nothing; error: .Some(error) };
-}
-
-// `tokens` with the pending token, which ends at `end`, added.
-let flushed(move tokens: Vec<Token>, pending: Pending, end: usize): Vec<Token> {
-  return match (pending) {
-    .Nothing                 => { tokens }
-    .Number { value, start } => { tokens |> pushed($, tokenAt(.Number(value), start)) }
-    .Name { start }          => { tokens |> pushed($, tokenAt(.Name(end - start), start)) }
+// Adds the pending token, which ends at `end`.
+let flush(mut tokens: Vec<Token>, pending: Pending, end: usize) {
+  match (pending) {
+    | .Nothing => {}
+    | .Number { value, start } => {
+        Vec.push(mut tokens, Token { kind: .Number(value); at: start });
+      }
+    | .Name { start } => {
+        Vec.push(mut tokens, Token { kind: .Name(end - start); at: start });
+      }
   };
 }
 
 // The byte `b` at `at` with no token pending: it starts one, or is one.
-let started(move tokens: Vec<Token>, at: usize, b: u8): Lexing {
-  if (b == SPACE) {
-    return state(move tokens, .Nothing);
+let begin(mut tokens: Vec<Token>, at: usize, b: u8): Result<Pending, CalcError> {
+  if (b == b' ') {
+    return .Ok(.Nothing);
   }
 
   if (isLetter(b)) {
-    return state(move tokens, .Name { start: at });
+    return .Ok(.Name { start: at });
   }
 
-  return match (digitOf(b)) {
-    .Some(value) => {
-      state(move tokens, .Number { value: i64.from(value); start: at })
-    }
-    .None => {
-      match (symbolOf(b)) {
-        .Some(value) => { state(tokens |> pushed($, tokenAt(.Symbol(value), at)), .Nothing) }
-        .None        => { failed(move tokens, .UnexpectedByte { at: at }) }
-      }
-    }
-  };
+  if (digitOf(b) is .Some(value)) {
+    return .Ok(.Number { value: i64.from(value); start: at });
+  }
+
+  let unexpected: CalcError = .UnexpectedByte { at: at };
+  let symbol = Symbol.tryFromRepr(b) |> okOr(unexpected) |> try;
+  Vec.push(mut tokens, Token { kind: .Symbol(symbol); at: at });
+  return .Ok(.Nothing);
 }
 
 // The byte `b` at `at`: it continues the pending token, or ends it.
-let continued(move tokens: Vec<Token>, pending: Pending, at: usize, b: u8): Lexing {
+let step(mut tokens: Vec<Token>, pending: Pending, at: usize, b: u8): Result<Pending, CalcError> {
   match (pending) {
-    .Number { value, start } => {
-      match (digitOf(b)) {
-        .Some(digit) => {
-          return match (appendDigit(value, digit, at)) {
-            .Ok(number) => { state(move tokens, .Number { value: number; start: start }) }
-            .Err(error) => { failed(move tokens, error) }
-          };
+    | .Number { value, start } => {
+        if (digitOf(b) is .Some(digit)) {
+          return .Ok(.Number { value: appendDigit(value, digit, at) |> try; start: start });
         }
-        .None => {}
-      };
-    }
-    .Name { start } => {
-      if (isLetter(b)) {
-        return state(move tokens, pending);
       }
-    }
-    .Nothing => {}
+    | .Name => {
+        if (isLetter(b)) {
+          return .Ok(pending);
+        }
+      }
+    | .Nothing => {}
   };
 
-  return started(flushed(move tokens, pending, at), at, b);
-}
-
-let step(move lexing: Lexing, move item: (usize, u8)): Lexing {
-  let (at, b) = item;
-
-  return match (lexing.error) {
-    .Some(value) => { lexing }
-    .None        => { continued(move lexing.tokens, lexing.pending, at, b) }
-  };
+  flush(mut tokens, pending, at);
+  return begin(mut tokens, at, b);
 }
 
 export let lex(text: str): Result<Vec<Token>, CalcError> {
   let end = String.len(text);
+  let mut tokens: Vec<Token> = Vec.new();
+  let mut pending: Pending = .Nothing;
 
-  let bytes: Vec<u8> = String.bytes(text) |> collect();
-  let lexing = bytes |> enumerate() |> fold(state(Vec.new(), .Nothing), step);
+  for (let (at, b) in String.bytes(text) |> enumerate()) {
+    pending = step(mut tokens, pending, at, b) |> try;
+  }
 
-  return match (lexing.error) {
-    .Some(value) => {
-      .Err(value)
-    }
-    .None => {
-      let tokens = flushed(move lexing.tokens, lexing.pending, end);
-
-      Result.Ok { value: tokens |> pushed($, tokenAt(.Symbol(.End), end)) }
-    }
-  };
+  flush(mut tokens, pending, end);
+  Vec.push(mut tokens, Token { kind: .End; at: end });
+  return .Ok(tokens);
 }

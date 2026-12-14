@@ -350,7 +350,7 @@ fn accepts_an_out_of_memory_abort_in_a_prelude_body_naming_the_call_natively() {
         ),
         (
             1,
-            "@effects(alloc) let main(): i32 { let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1); let w: Vec<i32> = Vec.map(v, (x: i32) => { return x * 2; }); return w[0]; }",
+            "@effects(alloc) let main(): i32 { let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1); let w: Vec<i32> = Vec.map(move v, (x: i32) => { return x * 2; }); return w[0]; }",
             "out of memory at src/main.sr:1:106",
         ),
         (
@@ -466,4 +466,40 @@ fn accepts_a_vec_from_an_array_literal_natively() {
         }"#,
         "14",
     );
+}
+
+// Past 16 elements `Array.filled` and `Vec.from` lower to a loop over the
+// indices (04 §11.02.15): each element still moves in once, in order.
+#[test]
+fn accepts_a_long_array_filled_and_vec_from_natively() {
+    returns(
+        r#"let main(): usize {
+            let a: Array<u8, 4096> = Array.filled(7u8);
+            let v = Vec.from(a);
+            let names = Vec.from([String.from("a"), String.from("b"), String.from("c"), String.from("d"),
+              String.from("e"), String.from("f"), String.from("g"), String.from("h"),
+              String.from("i"), String.from("j"), String.from("k"), String.from("l"),
+              String.from("m"), String.from("n"), String.from("o"), String.from("p"),
+              String.from("qr")]);
+            return Vec.len(v) + usize.from(v[4095]) + String.len(names[16]) + Vec.len(names);
+        }"#,
+        "4122",
+    );
+    if let Some((did, destroyed)) = drops(
+        "",
+        "let main(): usize {
+  let guards = Vec.from([Guard { id: 1; }, Guard { id: 2; }, Guard { id: 3; }, Guard { id: 4; },
+    Guard { id: 5; }, Guard { id: 6; }, Guard { id: 7; }, Guard { id: 8; }, Guard { id: 9; },
+    Guard { id: 10; }, Guard { id: 11; }, Guard { id: 12; }, Guard { id: 13; }, Guard { id: 14; },
+    Guard { id: 15; }, Guard { id: 16; }, Guard { id: 17; }]);
+  return Vec.len(guards);
+}",
+    ) {
+        assert_eq!(did, Did::Returned("17".to_owned()), "{did:?}");
+        assert_eq!(
+            destroyed.len(),
+            17,
+            "each guard is destroyed once {destroyed:?}"
+        );
+    }
 }

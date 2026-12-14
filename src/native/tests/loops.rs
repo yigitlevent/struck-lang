@@ -176,3 +176,19 @@ fn accepts_a_loop_index_and_an_offset_lent_together_natively() {
         "123",
     );
 }
+
+// 02 §06.01.07: a loop over a slice of `str` binds each element as a
+// `str`, which a native build passes on as it is.
+#[test]
+fn accepts_a_loop_over_strs_natively() {
+    returns(
+        "let joined(parts: Slice<str>): String {\
+           let mut text = String.new();\
+           for (let part in parts) { let s: str = part; String.push(mut text, \"{part}{s}\"); String.push(mut text, part); }\
+           String.push(mut text, parts[1]);\
+           return text;\
+         }\
+         let main(): i32 { return i32.fromLossy(String.len(joined([\"a\", \"bc\"]))); }",
+        "11",
+    );
+}

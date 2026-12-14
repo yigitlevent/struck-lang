@@ -28,6 +28,8 @@ pub(super) fn is_collection(ty: &SymbolKey) -> bool {
         "RawShared",
         "RawCell",
         "RawThread",
+        "RawProcess",
+        "Math",
         "Pointer",
         "PointerMut",
     ]
@@ -706,6 +708,8 @@ impl<'a> Interpreter<'a> {
                 Primitive::Cell(op) => self.raw_cell(op, values),
                 Primitive::Thread(op) => self.raw_thread(op, values, range),
                 Primitive::Pointer(op) => self.raw_pointer(op, values),
+                Primitive::Process(op) => self.raw_process(op, values, range),
+                Primitive::Math(op) => self.math(call, op, values, range),
             };
         }
         if super::sequence::is_sequence_operation(ty, name) {
@@ -716,7 +720,7 @@ impl<'a> Interpreter<'a> {
                 return self.union_table(call, name, variants, values, range);
             }
         }
-        if matches!(ty, "Vec" | "String" | "Table" | "Slice") {
+        if matches!(ty, "Vec" | "String" | "Table" | "Slice" | "Math") {
             if let Some(method) = self.prelude_body(ty, name) {
                 return self.run_prelude_body((method.module, method.body), ty, values, range);
             }
@@ -769,6 +773,26 @@ impl<'a> Interpreter<'a> {
                     ("1".to_owned(), half(start + mid, end)),
                 ]))
             }
+            // The elements at `i` and `j` trade places; either index at
+            // or past the length aborts (02 §07.06.04 "Swapping").
+            ("Slice", "swap") => {
+                let (container, start, end) = self.extent(&self.target(&next()?)?)?;
+                let first = index_of(&next()?)?;
+                let second = index_of(&next()?)?;
+                self.check_bounds(first, end - start, &range)?;
+                self.check_bounds(second, end - start, &range)?;
+                let swapped = with_place(&container, |value| match value {
+                    Value::Seq { items, .. } => {
+                        items.swap(start + first, start + second);
+                        true
+                    }
+                    _ => false,
+                })?;
+                if !swapped {
+                    return fault("`Slice.swap` of a value that is not a sequence");
+                }
+                Ok(Value::Unit)
+            }
             // `Vec.from(a)`: the elements of the array `a`, moved into
             // one new buffer (02 §07.06.03).
             ("Vec", "from") => match next()? {
@@ -777,22 +801,8 @@ impl<'a> Interpreter<'a> {
             },
             ("Array", "filled") => {
                 let value = next()?;
-                let length = match self.index.types.get(&self.key(call.id)) {
-                    Some(Type::Named(_, arguments)) => match arguments.get(1) {
-                        Some(Type::Length(length)) => *length as usize,
-                        _ => return unsupported("an `Array` whose length is a parameter"),
-                    },
-                    _ => return fault("`Array.filled` without its type"),
-                };
-                // The interpreter holds every element: a longer array is out
-                // of memory, not a failure of the host.
-                if length > MAX_ARRAY_LENGTH {
-                    return Err(Flow::Abort(Abort::OutOfMemory { range }));
-                }
-                Ok(Value::Seq {
-                    items: vec![value; length],
-                    buffer: Buffer::default(),
-                })
+                let result = self.index.types.get(&self.key(call.id)).cloned();
+                filled(value, result, range)
             }
             ("String", "len") => {
                 let text = self.text_of(&next()?)?;
@@ -1449,6 +1459,17 @@ impl<'a> Interpreter<'a> {
                 let Value::Record { ty, .. } = peek(&self.target(&row)?)? else {
                     return fault("`Row.toOwned` of another value");
                 };
+                // A record with no `clone` of its own has the derived one
+                // (01 §05.04.07).
+                if !self
+                    .index
+                    .methods
+                    .contains_key(&(ty.clone(), "clone".to_owned()))
+                {
+                    if let Some(owned) = self.derived_call("clone", vec![row.clone()], range)? {
+                        return Ok(owned);
+                    }
+                }
                 let method = self.method(&ty, "clone")?;
                 self.call_function(method.module, method.body, vec![row])
             }
@@ -1610,4 +1631,29 @@ fn ordering_name(order: std::cmp::Ordering) -> &'static str {
         std::cmp::Ordering::Equal => "Equal",
         std::cmp::Ordering::Greater => "Greater",
     }
+}
+
+/// `Array.filled(value)`: `value` copied to each element of the array type
+/// `result` (02 §07.06.03).
+pub(super) fn filled<'a>(
+    value: Value<'a>,
+    result: Option<&Type>,
+    range: SourceRange,
+) -> Eval<'a, Value<'a>> {
+    let length = match result {
+        Some(Type::Named(_, arguments)) => match arguments.get(1) {
+            Some(Type::Length(length)) => *length as usize,
+            _ => return unsupported("an `Array` whose length is a parameter"),
+        },
+        _ => return fault("`Array.filled` without its type"),
+    };
+    // The interpreter holds every element: a longer array is out of memory,
+    // not a failure of the host.
+    if length > MAX_ARRAY_LENGTH {
+        return Err(Flow::Abort(Abort::OutOfMemory { range }));
+    }
+    Ok(Value::Seq {
+        items: vec![value; length],
+        buffer: Buffer::default(),
+    })
 }

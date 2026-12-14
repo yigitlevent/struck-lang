@@ -71,6 +71,14 @@ pub(super) fn symbol_info(
         ownership: OwnershipInfo {
             parameters,
             result_mode,
+            receiver_fields: analysis.method_fields.get(&symbol.key).map(|uses| {
+                let (reads, writes) = crate::ownership::field_names(uses);
+                ReceiverFields {
+                    reads: reads.into_iter().collect(),
+                    writes: writes.into_iter().collect(),
+                    whole: uses.whole.clone(),
+                }
+            }),
         },
         // Known only where the effect analysis computed the set, so an
         // unknown set is never reported as "pure".
@@ -78,10 +86,22 @@ pub(super) fn symbol_info(
             Some(names) => EffectInfo {
                 status: EffectStatus::Known,
                 names: names.names(),
+                causes: analysis
+                    .effect_causes
+                    .get(&symbol.key)
+                    .into_iter()
+                    .flatten()
+                    .map(|cause| EffectCauseInfo {
+                        effect: cause.effect.to_string(),
+                        what: cause.what.clone(),
+                        range: cause.range.clone(),
+                    })
+                    .collect(),
             },
             None => EffectInfo {
                 status: EffectStatus::Unknown,
                 names: Vec::new(),
+                causes: Vec::new(),
             },
         },
         effects_computed: analysis.computed_effects.contains(&symbol.key),

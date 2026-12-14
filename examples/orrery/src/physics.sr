@@ -1,9 +1,6 @@
 // One tick of the simulation: gravity, the pilots' thrust, the integrator,
 // then crashes. Ships have no mass, so they are pulled and pull nothing.
 
-import host(root);
-
-
 let GRAVITY: f64 = 1.0;
 // Added to every squared distance, so two bodies at one point don't divide
 // by zero.
@@ -41,7 +38,7 @@ let gravity(bodies: Table<Body>, mut ax: Slice<f64>, mut ay: Slice<f64>) {
       };
 
       let squared = offset.lengthSquared() + SOFTENING;
-      let pull = GRAVITY / (squared * root(squared));
+      let pull = GRAVITY / (squared * Math.sqrt(squared));
       let onFirst = offset * (pull * bodies.mass[j]);
       let onSecond = offset * (pull * bodies.mass[i]);
       xHead[i] = xHead[i] + onFirst.x;
@@ -64,11 +61,11 @@ let stateOf(bodies: Table<Body>, handle: Handle<Body>): Option<(Vec2, Vec2)> {
 }
 
 // The name `handle` was registered under, or `fallback`. The result
-// borrows from either, so the signature names both.
+// borrows from `registry` or from `fallback`.
 export let nameOf(registry: Slice<Named>, handle: Handle<Body>, fallback: str): str {
-  for (let i in 0..Slice.len(registry)) {
-    if (registry[i].handle == handle) {
-      return registry[i].name;
+  for (let entry in registry) {
+    if (entry.handle == handle) {
+      return entry.name;
     }
   }
 
@@ -82,18 +79,13 @@ let fly(mut pilots: Vec<Pilot>, mut bodies: Table<Body>, registry: Slice<Named>,
     let own = stateOf(bodies, pilot.ship);
 
     let goal = match (pilot.target) {
-      .Some(value) => { stateOf(bodies, value) }
-      .None        => { .None }
+      | .Some(value) => { stateOf(bodies, value) }
+      | .None        => { .None }
     };
 
-    match ((own, goal)) {
-      (.Some(ship), .Some(target)) => {
-        steerTowards(pilot, bodies, registry, events, tick, dt, ship, target);
-      }
-      (.Some(ship), .None) => {}
-      (.None, .Some(target)) => {}
-      (.None, .None) => {}
-    };
+    if (own is .Some(ship) && goal is .Some(target)) {
+      steerTowards(pilot, bodies, registry, events, tick, dt, ship, target);
+    }
   }
 }
 
@@ -124,8 +116,8 @@ let steerTowards(mut pilot: Pilot, mut bodies: Table<Body>, registry: Slice<Name
     pilot.fuel = pilot.fuel - cost;
 
     match (Table.getMut(bodies, pilot.ship)) {
-      .Some(row) => { row.velocity = shipSpeed + thrust * dt; }
-      .None      => {}
+      | .Some(row) => { row.velocity = shipSpeed + thrust * dt; }
+      | .None      => {}
     };
 
     return;
@@ -145,15 +137,11 @@ let reach(mass: f64): f64 { return CRASH * CRASH * (1.0 + mass / 100.0); }
 
 // The name of the body with mass that the point `at` is inside, if any.
 let hitBy(bodies: Table<Body>, at: Vec2): Option<String> {
-  let hit =
+  return
     Table.rows(bodies)
     |> filter(.mass > 0.0)
-    |> find((row: Row<Body>) => (row.position - at).lengthSquared() < reach(row.mass));
-
-  return match (hit) {
-    .Some(value) => { .Some(String.from(value.name)) }
-    .None        => { .None }
-  };
+    |> find((row: Row<Body>) => (row.position - at).lengthSquared() < reach(row.mass))
+    |> map((row: Row<Body>) => String.from(row.name));
 }
 
 // Removes every ship that is inside a body with mass. `removeHandle` gives
@@ -163,34 +151,24 @@ let crash(mut pilots: Vec<Pilot>, mut bodies: Table<Body>, mut events: Table<Eve
   let mut doomed: Vec<(Handle<Body>, String)> = Vec.new();
 
   for (let pilot in pilots) {
-    match (stateOf(bodies, pilot.ship)) {
-      .Some(state) => {
-        let (at, speed) = state;
-
-        match (hitBy(bodies, at)) {
-          .Some(body) => { Vec.push(mut doomed, (pilot.ship, body)); }
-          .None       => {}
-        };
-      }
-      .None => {}
-    };
+    if (stateOf(bodies, pilot.ship) is .Some((at, speed))) {
+      match (hitBy(bodies, at)) {
+        | .Some(body) => { Vec.push(mut doomed, (pilot.ship, body)); }
+        | .None       => {}
+      };
+    }
   }
 
-  for (let entry in Vec.drain(mut doomed)) {
-    let (handle, body) = entry;
-
+  for (let (handle, body) in Vec.drain(mut doomed)) {
     match (Table.removeHandle(bodies, handle)) {
-      .Some(ship) => {
-        Table.push(events, Event.Crashed { tick: tick; name: ship.name; body: body });
-      }
-      .None => {}
+      | .Some(ship) => {
+          Table.push(events, Event.Crashed { tick: tick; name: ship.name; body: body });
+        }
+      | .None => {}
     };
   }
 
-  Vec.retain(pilots, (pilot: Pilot) => {
-    let state = stateOf(bodies, pilot.ship);
-    return Option.isSome(state);
-  });
+  Vec.retain(pilots, (pilot: Pilot) => Option.isSome(stateOf(bodies, pilot.ship)));
 }
 
 let zeros(size: usize): Vec<f64> {
