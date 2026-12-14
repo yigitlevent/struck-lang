@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.5.1](https://github.com/yigitlevent/struck-lang/compare/struck-v0.5.0...struck-v0.5.1) (2026-12-14)
+
+
+### Bug fixes
+
+* build the compiler on Windows ([453539c](https://github.com/yigitlevent/struck-lang/commit/453539cbfd8c48b0f0655cc78350dca751bae45f))
+* build the compiler on Windows ([8d4d272](https://github.com/yigitlevent/struck-lang/commit/8d4d272a6bf94f9c421c797c7095277e88aa86bd))
+
 ## [0.5.0](https://github.com/yigitlevent/struck-lang/compare/struck-v0.4.0...struck-v0.5.0) (2026-12-14)
 
 
