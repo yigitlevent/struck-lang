@@ -1014,6 +1014,738 @@ impl View<str> = {
   }
 }
 
+impl str = {
+  let trim(this) {
+    let start = textSpacesBefore(this);
+    let end = Math.max(start, textEndBeforeSpaces(this));
+    let rest: str = this[start..end];
+    return rest;
+  }
+
+  let trimStart(this) {
+    let rest: str = this[textSpacesBefore(this)..String.len(this)];
+    return rest;
+  }
+
+  let trimEnd(this) {
+    let rest: str = this[0..textEndBeforeSpaces(this)];
+    return rest;
+  }
+
+  let slice(this, start, end) {
+    if (start > end || end > String.len(this) || !textBoundary(this, start) || !textBoundary(this, end)) {
+      return Option.None;
+    }
+
+    let part: str = this[start..end];
+    return Option.Some(part);
+  }
+
+  let find(this, needle) {
+    let n = String.len(this);
+    let m = String.len(needle);
+
+    if (m == 0) {
+      return Option.Some(0usize);
+    }
+
+    for (let pair in String.bytes(this) |> Sequence.enumerate()) {
+      let (i, b) = pair;
+
+      if (i + m > n) {
+        return Option.None;
+      }
+
+      if (textStartsCharacter(b)) {
+        let rest: str = this[i..n];
+
+        if (rest.startsWith(needle)) {
+          return Option.Some(i);
+        }
+      }
+    }
+
+    return Option.None;
+  }
+
+  let split(this, separator) {
+    return String.split(this, separator);
+  }
+
+  let lines(this) {
+    return String.lines(this);
+  }
+
+  let contains(this, needle) {
+    return Option.isSome(this.find(needle));
+  }
+
+  let startsWith(this, prefix) {
+    if (String.len(this) < String.len(prefix)) {
+      return false;
+    }
+
+    for (let pair in String.bytes(this) |> Sequence.zip($, String.bytes(prefix))) {
+      let (a, b) = pair;
+
+      if (a != b) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  // A tail that starts inside a character can't match: a suffix starts
+  // with a character's first byte.
+  let endsWith(this, suffix) {
+    let n = String.len(this);
+    let m = String.len(suffix);
+
+    if (n < m || !textBoundary(this, n - m)) {
+      return false;
+    }
+
+    let tail: str = this[n - m..n];
+    return tail.startsWith(suffix);
+  }
+}
+
+// Space, tab, line feed, vertical tab, form feed and carriage return
+// (02 §07.06.15).
+let textIsSpace(b: u8): bool {
+  return b == 32u8 || (b >= 9u8 && b <= 13u8);
+}
+
+// The number of white-space bytes at the start of `s`.
+let textSpacesBefore(s: str): usize {
+  let mut count: usize = 0;
+
+  for (let b in String.bytes(s)) {
+    if (!textIsSpace(b)) {
+      return count;
+    }
+
+    count = count + 1;
+  }
+
+  return count;
+}
+
+// The offset just past the last byte of `s` that is not white space, or 0.
+let textEndBeforeSpaces(s: str): usize {
+  let mut end: usize = 0;
+
+  for (let pair in String.bytes(s) |> Sequence.enumerate()) {
+    let (i, b) = pair;
+
+    if (!textIsSpace(b)) {
+      end = i + 1;
+    }
+  }
+
+  return end;
+}
+
+// A byte that is not a UTF-8 continuation byte.
+let textStartsCharacter(b: u8): bool {
+  return b < 128u8 || b >= 192u8;
+}
+
+// Whether byte offset `at` of `s` is a character boundary; the end is one.
+let textBoundary(s: str, at: usize): bool {
+  for (let pair in String.bytes(s) |> Sequence.enumerate()) {
+    let (i, b) = pair;
+
+    if (i == at) {
+      return textStartsCharacter(b);
+    }
+  }
+
+  return true;
+}
+
+// The sign and magnitude of an integer's text (02 §07.06.15). A `-` is read
+// only first and only when `signed`. A wrong byte is `Invalid` even after the
+// digits have passed `u128`'s range, which is `OutOfRange`.
+let textParseInteger(text: str, signed: bool): Result<(bool, u128), ParseError> {
+  if (String.len(text) == 0) {
+    return Result.Err { error: ParseError.Empty };
+  }
+
+  let mut negative = false;
+  let mut digits: usize = 0;
+  let mut value: u128 = 0;
+  let mut over = false;
+
+  for (let pair in String.bytes(text) |> Sequence.enumerate()) {
+    let (i, b) = pair;
+
+    if (i == 0 && signed && b == 45u8) {
+      negative = true;
+    }
+    else if (b >= 48u8 && b <= 57u8) {
+      let d = u128.fromLossy(b - 48u8);
+      digits = digits + 1;
+
+      if (value > 34028236692093846346337460743176821145u128 || (value == 34028236692093846346337460743176821145u128 && d > 5u128)) {
+        over = true;
+      }
+      else {
+        value = value * 10u128 + d;
+      }
+    }
+    else {
+      return Result.Err { error: ParseError.Invalid };
+    }
+  }
+
+  if (digits == 0) {
+    return Result.Err { error: ParseError.Invalid };
+  }
+
+  if (over) {
+    return Result.Err { error: ParseError.OutOfRange };
+  }
+
+  return Result.Ok { value: (negative, value) };
+}
+
+let textParseUnsigned(text: str): Result<u128, ParseError> {
+  let (negative, value) = textParseInteger(text, false) |> try;
+  return Result.Ok { value: value };
+}
+
+// A negative magnitude `m` is `-(m - 1) - 1`, which reaches `i128`'s minimum.
+let textParseSigned(text: str): Result<i128, ParseError> {
+  let (negative, m) = textParseInteger(text, true) |> try;
+
+  if (!negative || m == 0u128) {
+    return textFits(i128.tryFrom(m));
+  }
+
+  let below = textFits(i128.tryFrom(m - 1u128)) |> try;
+  return Result.Ok { value: -below - 1i128 };
+}
+
+// A value its type holds, or `OutOfRange`.
+let textFits<T: Integer>(value: Option<T>): Result<T, ParseError> {
+  return match (value) {
+    | Option.Some some => { Result.Ok { value: some.value } }
+    | Option.None      => { Result.Err { error: ParseError.OutOfRange } }
+  };
+}
+
+impl u8 = {
+  let parse(text) { return textFits(u8.tryFrom(textParseUnsigned(text) |> try)); }
+}
+
+impl u16 = {
+  let parse(text) { return textFits(u16.tryFrom(textParseUnsigned(text) |> try)); }
+}
+
+impl u32 = {
+  let parse(text) { return textFits(u32.tryFrom(textParseUnsigned(text) |> try)); }
+}
+
+impl u64 = {
+  let parse(text) { return textFits(u64.tryFrom(textParseUnsigned(text) |> try)); }
+}
+
+impl u128 = {
+  let parse(text) { return textFits(u128.tryFrom(textParseUnsigned(text) |> try)); }
+}
+
+impl usize = {
+  let parse(text) { return textFits(usize.tryFrom(textParseUnsigned(text) |> try)); }
+}
+
+impl i8 = {
+  let parse(text) { return textFits(i8.tryFrom(textParseSigned(text) |> try)); }
+}
+
+impl i16 = {
+  let parse(text) { return textFits(i16.tryFrom(textParseSigned(text) |> try)); }
+}
+
+impl i32 = {
+  let parse(text) { return textFits(i32.tryFrom(textParseSigned(text) |> try)); }
+}
+
+impl i64 = {
+  let parse(text) { return textFits(i64.tryFrom(textParseSigned(text) |> try)); }
+}
+
+impl i128 = {
+  let parse(text) { return textFits(i128.tryFrom(textParseSigned(text) |> try)); }
+}
+
+impl isize = {
+  let parse(text) { return textFits(isize.tryFrom(textParseSigned(text) |> try)); }
+}
+
+// A float's text read as `(negative, mantissa, power)`: the mantissa's
+// explicit bits and the biased power of two, as the type stores them; the
+// power `infinite` with mantissa 0 is an infinity and with 1 `nan`
+// (02 §07.06.15). The digits are shifted by powers of two until the value
+// lies in [1/2, 1), then rounded once, ties to even: correct for every
+// text, with no allocation.
+let textParseFloat(text: str, explicit: u32, minimum: i32, infinite: i32): Result<(bool, u64, i32), ParseError> {
+  if (String.len(text) == 0) {
+    return Result.Err { error: ParseError.Empty };
+  }
+
+  if (text == "nan") {
+    return Result.Ok { value: (false, 1u64, infinite) };
+  }
+
+  if (text == "inf") {
+    return Result.Ok { value: (false, 0u64, infinite) };
+  }
+
+  if (text == "-inf") {
+    return Result.Ok { value: (true, 0u64, infinite) };
+  }
+
+  // The first 768 significant digits; `truncated` when a later one is not
+  // zero. `point` digits stand before the decimal point.
+  let mut d: Array<u8, 800> = Array.filled(0u8);
+  let mut count: usize = 0;
+  let mut point: i32 = 0;
+  let mut truncated = false;
+  let mut zeros: usize = 0;
+  let mut started = false;
+  let mut negative = false;
+  let mut exponent: i32 = 0;
+  let mut exponentNegative = false;
+  // 0 start, 1 integer digits, 2 point, 3 fraction digits, 4 `e`, 5 the
+  // exponent's sign, 6 exponent digits.
+  let mut state: u8 = 0;
+
+  for (let b in String.bytes(text)) {
+    let digit = b >= 48u8 && b <= 57u8;
+
+    if (state == 0u8 && b == 45u8 && !negative) {
+      negative = true;
+    }
+    else if (digit && state <= 3u8) {
+      let value = b - 48u8;
+      let fraction = state >= 2u8;
+      state = 1u8;
+
+      if (fraction) {
+        state = 3u8;
+      }
+
+      let leading = value == 0u8 && !started;
+
+      if (leading && fraction) {
+        point = point - 1;
+      }
+
+      if (!leading && !fraction) {
+        point = point + 1;
+      }
+
+      if (!leading) {
+        started = true;
+        floatPushDigit(mut d, mut count, mut zeros, mut truncated, value);
+      }
+    }
+    else if (b == 46u8 && state == 1u8) {
+      state = 2u8;
+    }
+    else if ((b == 101u8 || b == 69u8) && (state == 1u8 || state == 3u8)) {
+      state = 4u8;
+    }
+    else if ((b == 45u8 || b == 43u8) && state == 4u8) {
+      exponentNegative = b == 45u8;
+      state = 5u8;
+    }
+    else if (digit && state >= 4u8) {
+      state = 6u8;
+
+      if (exponent < 100000) {
+        exponent = exponent * 10 + i32.fromLossy(b - 48u8);
+      }
+    }
+    else {
+      return Result.Err { error: ParseError.Invalid };
+    }
+  }
+
+  if (state != 1u8 && state != 3u8 && state != 6u8) {
+    return Result.Err { error: ParseError.Invalid };
+  }
+
+  if (exponentNegative) {
+    point = point - exponent;
+  }
+  else {
+    point = point + exponent;
+  }
+
+  if (count == 0 || point < -324) {
+    return Result.Ok { value: (negative, 0u64, 0) };
+  }
+
+  if (point >= 310) {
+    return Result.Err { error: ParseError.OutOfRange };
+  }
+
+  let mut exp2: i32 = 0;
+
+  while (point > 0) {
+    let shift = floatShiftFor(point);
+    floatShiftRight(mut d, mut count, mut point, mut truncated, shift);
+    exp2 = exp2 + i32.fromLossy(shift);
+  }
+
+  let mut done = count == 0;
+
+  while (!done && point <= 0) {
+    let mut shift: u32 = 0;
+
+    if (point < 0) {
+      shift = floatShiftFor(-point);
+    }
+    else if (d[0] >= 5u8) {
+      done = true;
+    }
+    else if (d[0] < 2u8) {
+      shift = 2;
+    }
+    else {
+      shift = 1;
+    }
+
+    if (!done) {
+      floatShiftLeft(mut d, mut count, mut point, mut truncated, shift);
+
+      if (point > 2047) {
+        return Result.Err { error: ParseError.OutOfRange };
+      }
+
+      exp2 = exp2 - i32.fromLossy(shift);
+    }
+  }
+
+  exp2 = exp2 - 1;
+
+  while (minimum + 1 > exp2) {
+    let shift = Math.min(minimum + 1 - exp2, 60);
+    floatShiftRight(mut d, mut count, mut point, mut truncated, u32.fromLossy(shift));
+    exp2 = exp2 + shift;
+  }
+
+  if (exp2 - minimum >= infinite) {
+    return Result.Err { error: ParseError.OutOfRange };
+  }
+
+  floatShiftLeft(mut d, mut count, mut point, mut truncated, explicit + 1u32);
+  let mut mantissa = floatRound(d, count, point, truncated);
+
+  if (mantissa >= (1u64 << (explicit + 1u32))) {
+    floatShiftRight(mut d, mut count, mut point, mut truncated, 1u32);
+    exp2 = exp2 + 1;
+    mantissa = floatRound(d, count, point, truncated);
+
+    if (exp2 - minimum >= infinite) {
+      return Result.Err { error: ParseError.OutOfRange };
+    }
+  }
+
+  let mut power = exp2 - minimum;
+
+  if (mantissa < (1u64 << explicit)) {
+    power = power - 1;
+  }
+
+  return Result.Ok { value: (negative, mantissa & ((1u64 << explicit) - 1u64), power) };
+}
+
+// A significant digit: a zero waits until a later digit is not zero, so
+// the digits never end in zeros.
+let floatPushDigit(mut d: Array<u8, 800>, mut count: usize, mut zeros: usize, mut truncated: bool, value: u8): unit {
+  if (value == 0u8) {
+    zeros = zeros + 1;
+    return;
+  }
+
+  for (let mut i: usize = 0; i < zeros; i = i + 1) {
+    if (count < 768) {
+      d[count] = 0u8;
+      count = count + 1;
+    }
+  }
+
+  zeros = 0;
+
+  if (count < 768) {
+    d[count] = value;
+    count = count + 1;
+  }
+  else {
+    truncated = true;
+  }
+}
+
+// The shift that moves a decimal point `n` places at most: 2^shift < 10^n.
+let floatShiftFor(n: i32): u32 {
+  let powers: Array<u32, 19> = [0, 3, 6, 9, 13, 16, 19, 23, 26, 29, 33, 36, 39, 43, 46, 49, 53, 56, 59];
+
+  if (n < 19) {
+    return powers[usize.fromLossy(n)];
+  }
+
+  return 60;
+}
+
+// The digits divided by 2^shift, shift at most 60.
+let floatShiftRight(mut d: Array<u8, 800>, mut count: usize, mut point: i32, mut truncated: bool, shift: u32): unit {
+  let mut read: usize = 0;
+  let mut write: usize = 0;
+  let mut n: u64 = 0;
+
+  while ((n >> shift) == 0u64) {
+    if (read < count) {
+      n = 10u64 * n + u64.fromLossy(d[read]);
+      read = read + 1;
+    }
+    else if (n == 0u64) {
+      return;
+    }
+    else {
+      while ((n >> shift) == 0u64) {
+        n = n * 10u64;
+        read = read + 1;
+      }
+    }
+  }
+
+  point = point - (i32.fromLossy(read) - 1);
+  let mask = (1u64 << shift) - 1u64;
+
+  while (read < count) {
+    let digit = u8.fromLossy(n >> shift);
+    n = 10u64 * (n & mask) + u64.fromLossy(d[read]);
+    read = read + 1;
+    d[write] = digit;
+    write = write + 1;
+  }
+
+  while (n > 0u64) {
+    let digit = u8.fromLossy(n >> shift);
+    n = 10u64 * (n & mask);
+
+    if (write < 768) {
+      d[write] = digit;
+      write = write + 1;
+    }
+    else if (digit > 0u8) {
+      truncated = true;
+    }
+  }
+
+  count = write;
+
+  while (count > 0 && d[count - 1] == 0u8) {
+    count = count - 1;
+  }
+}
+
+// The digits times 2^shift, shift at most 60, which adds at most 19
+// digits: they move up 19 places, and the product is written back from the
+// last digit.
+let floatShiftLeft(mut d: Array<u8, 800>, mut count: usize, mut point: i32, mut truncated: bool, shift: u32): unit {
+  if (count == 0) {
+    return;
+  }
+
+  for (let mut i: usize = count; i > 0; i = i - 1) {
+    d[i + 18] = d[i - 1];
+  }
+
+  let mut at = count + 19;
+  let mut n: u64 = 0;
+
+  while (at > 19) {
+    at = at - 1;
+    n = n + (u64.fromLossy(d[at]) << shift);
+    d[at] = u8.fromLossy(n % 10u64);
+    n = n / 10u64;
+  }
+
+  while (n > 0u64) {
+    at = at - 1;
+    d[at] = u8.fromLossy(n % 10u64);
+    n = n / 10u64;
+  }
+
+  let made = count + 19 - at;
+  point = point + i32.fromLossy(made - count);
+
+  for (let mut i: usize = 0; i < made; i = i + 1) {
+    let digit = d[at + i];
+
+    if (i < 768) {
+      d[i] = digit;
+    }
+    else if (digit > 0u8) {
+      truncated = true;
+    }
+  }
+
+  count = Math.min(made, 768);
+
+  while (count > 0 && d[count - 1] == 0u8) {
+    count = count - 1;
+  }
+}
+
+// The digits' integer part, rounded to the nearest, ties to even.
+let floatRound(d: Array<u8, 800>, count: usize, point: i32, truncated: bool): u64 {
+  if (count == 0 || point < 0) {
+    return 0;
+  }
+
+  if (point > 18) {
+    return 18446744073709551615u64;
+  }
+
+  let at = usize.fromLossy(point);
+  let mut n: u64 = 0;
+
+  for (let mut i: usize = 0; i < at; i = i + 1) {
+    n = n * 10u64;
+
+    if (i < count) {
+      n = n + u64.fromLossy(d[i]);
+    }
+  }
+
+  let mut up = false;
+
+  if (at < count) {
+    up = d[at] >= 5u8;
+
+    if (d[at] == 5u8 && at + 1 == count) {
+      up = truncated || (at != 0 && (d[at - 1] & 1u8) != 0u8);
+    }
+  }
+
+  if (up) {
+    n = n + 1u64;
+  }
+
+  return n;
+}
+
+// 2^k, exact for every k from -1074 to 1023.
+let floatPower64(k: i32): f64 {
+  let mut value: f64 = 1.0;
+  let mut rest = k;
+
+  while (rest >= 64) {
+    value = value * 18446744073709551616.0;
+    rest = rest - 64;
+  }
+
+  while (rest <= -64) {
+    value = value / 18446744073709551616.0;
+    rest = rest + 64;
+  }
+
+  while (rest > 0) {
+    value = value * 2.0;
+    rest = rest - 1;
+  }
+
+  while (rest < 0) {
+    value = value / 2.0;
+    rest = rest + 1;
+  }
+
+  return value;
+}
+
+// 2^k, exact for every k from -149 to 127.
+let floatPower32(k: i32): f32 {
+  let mut value: f32 = 1.0;
+  let mut rest = k;
+
+  while (rest > 0) {
+    value = value * 2.0;
+    rest = rest - 1;
+  }
+
+  while (rest < 0) {
+    value = value / 2.0;
+    rest = rest + 1;
+  }
+
+  return value;
+}
+
+impl f64 = {
+  // The product of an exact mantissa and an exact power of two is exact.
+  let parse(text) {
+    let (negative, mantissa, power) = textParseFloat(text, 52u32, -1023, 2047) |> try;
+    let zero: f64 = 0.0;
+    let mut value: f64 = 0.0;
+
+    if (power == 2047) {
+      if (mantissa != 0u64) {
+        value = zero / zero;
+      }
+      else {
+        value = 1.0 / zero;
+      }
+    }
+    else if (power == 0) {
+      value = f64.fromLossy(mantissa) * floatPower64(-1074);
+    }
+    else {
+      value = f64.fromLossy(mantissa + (1u64 << 52u32)) * floatPower64(power - 1075);
+    }
+
+    if (negative) {
+      value = -value;
+    }
+
+    return Result.Ok { value: value };
+  }
+}
+
+impl f32 = {
+  let parse(text) {
+    let (negative, mantissa, power) = textParseFloat(text, 23u32, -127, 255) |> try;
+    let zero: f32 = 0.0;
+    let mut value: f32 = 0.0;
+
+    if (power == 255) {
+      if (mantissa != 0u64) {
+        value = zero / zero;
+      }
+      else {
+        value = 1.0 / zero;
+      }
+    }
+    else if (power == 0) {
+      value = f32.fromLossy(mantissa) * floatPower32(-149);
+    }
+    else {
+      value = f32.fromLossy(mantissa + (1u64 << 23u32)) * floatPower32(power - 150);
+    }
+
+    if (negative) {
+      value = -value;
+    }
+
+    return Result.Ok { value: value };
+  }
+}
+
 impl<T: Show> View<T> = {
   when Show {
     let show(this, out) {

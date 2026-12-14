@@ -359,6 +359,8 @@ pub const KNOWN: &[Known] = &[
     op("Asset", "bytes").asset(),
     op("String", "bytes").source(),
     op("String", "chars").source(),
+    op("String", "split").source(),
+    op("String", "lines").source(),
     op("Table", "new").whole_union(),
     op("Table", "len").whole_union(),
     op("Table", "clear").whole_union(),
@@ -1119,6 +1121,7 @@ pub const DERIVING_PRELUDE_TYPES: &[&str] = &[
     "IoError",
     "ByteOrder",
     "DecodeError",
+    "ParseError",
     "Base64Alphabet",
     "Base32Alphabet",
 ];

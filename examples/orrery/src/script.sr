@@ -32,42 +32,29 @@ let skipWhile<F: Fn(u8) -> bool>(bytes: Slice<u8>, start: usize, move check: F):
 }
 
 // The number at `start` (`-12`, `3.75`) and the offset just past it. The
-// caller has checked that a digit follows the optional sign.
-let scanNumber(bytes: Slice<u8>, start: usize): (f64, usize) {
-  let negative = bytes[start] == b'-';
-  let mut at = if (negative) { start + 1 } else { start };
-  let mut whole: f64 = 0.0;
+// caller has checked that a digit follows the optional sign; one too large
+// for an `f64` is not a number.
+let scanNumber(text: str, bytes: Slice<u8>, start: usize): Result<(f64, usize), ScriptError> {
+  let mut end = skipWhile(bytes, start + 1, isDigit);
 
-  while (digitAt(bytes, at)) {
-    whole = whole * 10.0 + f64.from(bytes[at] - b'0');
-    at = at + 1;
+  if (end < Slice.len(bytes) && bytes[end] == b'.' && digitAt(bytes, end + 1)) {
+    end = skipWhile(bytes, end + 1, isDigit);
   }
 
-  let mut part: f64 = 0.0;
-  let mut scale: f64 = 1.0;
-
-  if (at < Slice.len(bytes) && bytes[at] == b'.') {
-    at = at + 1;
-
-    while (digitAt(bytes, at)) {
-      part = part * 10.0 + f64.from(bytes[at] - b'0');
-      scale = scale * 10.0;
-      at = at + 1;
-    }
-  }
-
-  let value = whole + part / scale;
-  return (if (negative) { -value } else { value }, at);
+  return match (f64.parse(text[start..end])) {
+    | .Ok(value) => { .Ok((value, end)) }
+    | .Err       => { .Err(.Expected { what: .Number; at: start }) }
+  };
 }
 
 // Fills `tokens`, which the caller made in its arena, and returns how many
 // there are. The list always ends with `End`.
-export let lex(bytes: Slice<u8>, mut tokens: Vec<Token, Arena>): Result<usize, ScriptError> {
+export let lex(text: str, bytes: Slice<u8>, mut tokens: Vec<Token, Arena>): Result<usize, ScriptError> {
   let size = Slice.len(bytes);
   let mut at: usize = 0;
 
   while (at < size) {
-    at = lexAt(bytes, at, tokens) |> try;
+    at = lexAt(text, bytes, at, tokens) |> try;
   }
 
   Vec.push(tokens, Token { kind: .End; at: size });
@@ -76,7 +63,7 @@ export let lex(bytes: Slice<u8>, mut tokens: Vec<Token, Arena>): Result<usize, S
 
 // Reads the space, comment or token at `at`, pushes a token if it is one,
 // and returns the offset just past it.
-let lexAt(bytes: Slice<u8>, at: usize, mut tokens: Vec<Token, Arena>): Result<usize, ScriptError> {
+let lexAt(text: str, bytes: Slice<u8>, at: usize, mut tokens: Vec<Token, Arena>): Result<usize, ScriptError> {
   let b = bytes[at];
 
   if (b == b' ' || b == b'\n') {
@@ -94,7 +81,7 @@ let lexAt(bytes: Slice<u8>, at: usize, mut tokens: Vec<Token, Arena>): Result<us
   }
 
   if (isDigit(b) || (b == b'-' && digitAt(bytes, at + 1))) {
-    let (value, end) = scanNumber(bytes, at);
+    let (value, end) = scanNumber(text, bytes, at) |> try;
     Vec.push(tokens, Token { kind: .Number { value: value }; at: at });
     return .Ok(end);
   }

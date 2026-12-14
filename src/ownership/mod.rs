@@ -284,6 +284,17 @@ pub(crate) fn named_type_key(ty: Option<&Type>) -> Option<&SymbolKey> {
     }
 }
 
+/// The type whose impl holds a method called on a value of `ty`, through
+/// one reference: a record type, or a primitive such as `str`, whose
+/// methods the prelude declares (02 §07.06.15).
+pub(crate) fn method_type_key(ty: Option<&Type>) -> Option<SymbolKey> {
+    let ty = match ty? {
+        Type::Reference { target, .. } => &**target,
+        ty => ty,
+    };
+    crate::typecheck::method_owner(ty)
+}
+
 /// Narrows each candidate's result sources to the parameters its returns
 /// use (02 §06.01.01 rule 1). A caller lends only those. Each round checks
 /// every candidate against the last round's sources, so a callee's narrower

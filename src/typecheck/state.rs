@@ -239,6 +239,7 @@ pub(super) struct Output {
     pub(super) type_arguments: BTreeMap<NodeKey, Vec<(NodeKey, Type)>>,
     pub(super) bound_receivers: BTreeMap<NodeKey, ReceiverMode>,
     pub(super) method_calls: BTreeMap<NodeKey, MethodCall>,
+    pub(super) text_receivers: BTreeSet<NodeKey>,
     /// Each operator on a type that takes operator traits: the trait
     /// arguments of the impl or bound it calls.
     pub(super) operator_impls: BTreeMap<NodeKey, Vec<Type>>,

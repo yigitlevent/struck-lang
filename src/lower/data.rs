@@ -1318,6 +1318,28 @@ impl<'a> FnLowerer<'_, 'a> {
         if via == MethodVia::Dynamic {
             return self.dynamic_method_call(call, receiver, name, arguments, loc);
         }
+        // A `String` read as its text for a `this` method of `str`
+        // (02 §07.06.15).
+        if self
+            .cx
+            .checked
+            .analysis
+            .types
+            .text_receivers
+            .contains(&self.key(receiver.id))
+        {
+            let Some(text) = crate::typecheck::method_owner(&Type::Str) else {
+                return Err(self.error(receiver.span, "no `str` impl"));
+            };
+            let symbol = self
+                .cx
+                .impl_method_symbol(&text, name, &[], None)
+                .map_err(|error| self.at(call.span, error))?;
+            let Some(this) = self.string_as_str(receiver)? else {
+                return Ok(None);
+            };
+            return self.call_with(call, symbol, vec![this], arguments, loc);
+        }
         // A method is found through references, boxes and `Rc`s, unless
         // the `Rc` has it itself (02 §06.04, 02 §07.06).
         let checked_receiver = self.checked_type(self.key(receiver.id));

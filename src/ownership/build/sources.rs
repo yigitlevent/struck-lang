@@ -620,11 +620,9 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
         let (receiver, mode, sources) = match &callee.kind {
             ExpressionKind::Field { value, name } => {
                 let mode = self.receiver_mode(value, name);
-                let sources = named_type_key(self.ty(value)).and_then(|key| {
-                    self.context
-                        .method_sources
-                        .get(&(key.clone(), name.clone()))
-                });
+                let sources = self
+                    .method_owner_of(value)
+                    .and_then(|key| self.context.method_sources.get(&(key, name.clone())));
                 (Some(&**value), mode, sources)
             }
             _ => (None, None, self.function_sources(callee)),

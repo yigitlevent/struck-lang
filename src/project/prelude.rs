@@ -102,6 +102,7 @@ pub const PRELUDE_NAMES: &[&str] = &[
     "Crc32",
     "Hash64",
     "Random",
+    "ParseError",
     "Sha256",
     "RawProcess",
     "RawBuffer",

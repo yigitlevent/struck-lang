@@ -81,6 +81,46 @@ fn rejects_conflicting_borrows_in_call_arguments_and_escaping_references() {
 }
 
 #[test]
+fn accepts_a_returned_view_from_a_str_method_of_a_parameter() {
+    // `trim` gives a view of its receiver (02 §07.06.15), so the result
+    // views the parameter.
+    let allowed = check_source("", "let f(s: str): str { return s.trim(); }");
+    assert!(allowed.is_empty(), "{allowed:?}");
+
+    let local = temp_project(
+        "",
+        "let g(): str { let o = String.from(\" a \"); let t: str = o; return t.trim(); }",
+    );
+    assert!(
+        local.diagnostics().iter().any(|d| d.code == "O0005"),
+        "a view of a local escapes {:?}",
+        local.diagnostics()
+    );
+}
+
+// The parts `split` and `lines` give view their text, so the `String`
+// can't be pushed to while their sequence lives (02 §07.06.15).
+#[test]
+fn rejects_a_push_while_a_split_of_the_string_lives() {
+    for parts in [
+        "String.split(s, \",\")",
+        "String.lines(s)",
+        "s.split(\",\")",
+        "s.lines()",
+    ] {
+        let source = format!(
+            "let main(): usize {{ let mut s = String.from(\"a,b\"); let parts = {parts};\
+             String.push(mut s, \"x\"); return Sequence.count(move parts); }}"
+        );
+        let diagnostics = check_source("", &source);
+        assert!(
+            diagnostics.iter().any(|d| d.code == "O0004"),
+            "{parts}: {diagnostics:?}"
+        );
+    }
+}
+
+#[test]
 fn rejects_direct_return_of_the_sole_borrowed_parameter() {
     let allowed = check_source("", "let first(value: i32): View<i32> { return value; }");
     assert!(allowed.is_empty(), "{:?}", allowed);

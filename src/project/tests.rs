@@ -506,6 +506,8 @@ fn accepts_the_same_sequence_sources_as_before() {
         "Slice.groupBy",
         "String.bytes",
         "String.chars",
+        "String.split",
+        "String.lines",
         "Table.rows",
         "Table.rowsMut",
         "Vec.drain",

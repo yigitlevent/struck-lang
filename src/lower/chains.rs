@@ -157,6 +157,12 @@ enum Source {
     },
     /// The bytes or characters of a `&str`.
     Text { text: u32, chars: bool },
+    /// The parts of a `&str` between each `separator`, or its lines with
+    /// no separator, each a `&str` of it (02 §07.06.15). The runtime finds
+    /// each part and moves the index past it; for `split` the length is
+    /// one more than the text's, so the part after the last separator
+    /// comes out, empty or not.
+    Parts { text: u32, separator: Option<u32> },
     /// Row views of the table behind `table`; `view` is the view's record
     /// type, not a local.
     Rows { table: u32, view: u32 },
@@ -221,6 +227,10 @@ impl Plan {
             Source::Owned { vec } => out.push(*vec),
             Source::Drained { vec, count } => out.extend([*vec, *count]),
             Source::Text { text, .. } => out.push(*text),
+            Source::Parts { text, separator } => {
+                out.push(*text);
+                out.extend(*separator);
+            }
             Source::Rows { table, .. } => out.push(*table),
             Source::Dynamic { seq } => out.push(*seq),
             Source::Count { first, last } => out.extend([*first, *last]),
@@ -282,6 +292,12 @@ impl Plan {
                 at(count);
             }
             Source::Text { text, .. } => at(text),
+            Source::Parts { text, separator } => {
+                at(text);
+                if let Some(separator) = separator {
+                    at(separator);
+                }
+            }
             Source::Rows { table, .. } => at(table),
             Source::Dynamic { seq } => at(seq),
             Source::Count { first, last } => {
@@ -848,6 +864,54 @@ impl<'a> FnLowerer<'_, 'a> {
                     element,
                 )
             }
+            ("String", "split") => {
+                let Some(argument) = stage.arguments.first() else {
+                    return Err(self.error(span, "a split without a separator"));
+                };
+                let Some(separator) = self.expression(argument)? else {
+                    return Ok(None);
+                };
+                let text_type = IrType::ptr(false, IrType::Str);
+                let local = self.local(text_type.clone(), None);
+                self.assign(Place::local(local), Rvalue::Use(separator), loc);
+                // An empty separator aborts where the parts are made
+                // (02 §07.06.15).
+                let length = self.temp(
+                    USIZE,
+                    Rvalue::Length(Operand::Copy(Place::local(local))),
+                    loc,
+                );
+                let empty = self.temp(
+                    IrType::Bool,
+                    Rvalue::Compare(
+                        CmpOp::Eq,
+                        length,
+                        Operand::Const(Constant::Int(0, IntKind::Usize)),
+                    ),
+                    loc,
+                );
+                self.abort_if(
+                    empty,
+                    AbortKind::Panic(Operand::Const(Constant::Str(
+                        "an empty separator".to_owned(),
+                    ))),
+                    loc,
+                );
+                (
+                    Source::Parts {
+                        text: holder,
+                        separator: Some(local),
+                    },
+                    text_type,
+                )
+            }
+            ("String", "lines") => (
+                Source::Parts {
+                    text: holder,
+                    separator: None,
+                },
+                IrType::ptr(false, IrType::Str),
+            ),
             ("Table", "rows" | "rowsMut") => {
                 let view = match self.checked_type(self.key(stage.expression.id)) {
                     Some(Type::Named(_, arguments)) => match arguments.first() {
@@ -1004,7 +1068,26 @@ impl<'a> FnLowerer<'_, 'a> {
             Source::Refs { view, .. }
             | Source::Chunks { view, .. }
             | Source::Groups { view, .. } => Rvalue::Length(Operand::Copy(Place::local(*view))),
-            Source::Text { text, .. } => Rvalue::Length(Operand::Copy(Place::local(*text))),
+            Source::Text { text, .. }
+            | Source::Parts {
+                text,
+                separator: None,
+            } => Rvalue::Length(Operand::Copy(Place::local(*text))),
+            Source::Parts {
+                text,
+                separator: Some(_),
+            } => {
+                let bytes = self.temp(
+                    USIZE,
+                    Rvalue::Length(Operand::Copy(Place::local(*text))),
+                    loc,
+                );
+                Rvalue::Binary(
+                    BinOp::Add,
+                    bytes,
+                    Operand::Const(Constant::Int(1, IntKind::Usize)),
+                )
+            }
             Source::Owned { vec } => Rvalue::Use(Operand::Copy(field(*vec, 1))),
             Source::Drained { count, .. } => Rvalue::Use(Operand::Copy(Place::local(*count))),
             Source::Rows { table, .. } => Rvalue::Use(Operand::Copy(deref_field(*table, 1))),
@@ -1138,8 +1221,11 @@ impl<'a> FnLowerer<'_, 'a> {
         let value = self.local(ty.clone(), None);
         let item = self.source_item(source, index, length, ty, loc);
         self.assign(Place::local(value), item, loc);
-        // The runtime moves the index past a character itself.
-        if !matches!(source, Source::Text { chars: true, .. }) {
+        // The runtime moves the index past a character or a part itself.
+        if !matches!(
+            source,
+            Source::Text { chars: true, .. } | Source::Parts { .. }
+        ) {
             self.increment(index, loc);
         }
         value
@@ -1528,6 +1614,43 @@ impl<'a> FnLowerer<'_, 'a> {
                     loc,
                 );
                 Rvalue::Use(char)
+            }
+            Source::Parts { text, separator } => {
+                // The runtime gives the part's length from the byte `index`
+                // and moves the index past the part and its separator.
+                let low = self.local(USIZE, None);
+                self.assign(
+                    Place::local(low),
+                    Rvalue::Use(Operand::Copy(Place::local(index))),
+                    loc,
+                );
+                let at = self.temp(
+                    IrType::ptr(true, USIZE),
+                    Rvalue::Ref {
+                        mutable: true,
+                        place: Place::local(index),
+                    },
+                    loc,
+                );
+                let text_type = IrType::ptr(false, IrType::Str);
+                let mut args = vec![(Operand::Copy(Place::local(*text)), text_type.clone())];
+                let symbol = match separator {
+                    Some(separator) => {
+                        args.push((Operand::Copy(Place::local(*separator)), text_type));
+                        "struck_text_part"
+                    }
+                    None => "struck_text_line",
+                };
+                args.push((at, IrType::ptr(true, USIZE)));
+                let length = self.runtime_call(symbol, args, USIZE, loc);
+                let mut start = Place::local(*text);
+                start.projections.push(Projection::Deref);
+                start.projections.push(Projection::Index(low));
+                Rvalue::MakeSlice {
+                    kind: SliceKind::Text,
+                    start,
+                    length,
+                }
             }
             Source::Chunks {
                 view,

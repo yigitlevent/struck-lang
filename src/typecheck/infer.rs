@@ -1817,6 +1817,13 @@ impl<'a> TypeChecker<'a> {
             let resolved = unwrap_pointer_type(self.resolve_type(&receiver), &|key| {
                 self.has_method(key, name)
             });
+            let (receiver, resolved) =
+                if !type_qualifier && self.reaches_text_method(&resolved, name) {
+                    self.output.text_receivers.insert(module.key(value.id));
+                    (Type::Str, Type::Str)
+                } else {
+                    (receiver, resolved)
+                };
             // Through a type parameter's bounds.
             if let Type::Parameter {
                 node,

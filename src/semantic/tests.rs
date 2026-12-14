@@ -319,6 +319,11 @@ fn accepts_the_same_canonical_types_in_diagnostics_and_the_semantic_model() {
     assert!(model.diagnostics.is_empty(), "{:?}", model.diagnostics);
     let mut lambdas = Vec::new();
     for expression in analysis.types.written_expressions() {
+        // A range inside an index has no type of its own (02 §07.03.02),
+        // and the model gives an untyped expression none.
+        if expression.ty == crate::typecheck::Type::Error {
+            continue;
+        }
         let text = crate::typecheck::display_type(&expression.ty);
         let semantic = model
             .expressions

@@ -842,6 +842,20 @@ fn rejects_a_user_type_named_wrapping() {
     );
 }
 
+// `ParseError` is the error of every number's `parse` (02 §07.06.15).
+#[test]
+fn rejects_a_user_type_named_parse_error() {
+    let project = TempProject::new("resolver");
+    project.write("types/main.srd", "type ParseError = | Bad;");
+    project.write("src/main.sr", "let main() { }");
+    let resolved = resolve_project(&load_project(&project.0).unwrap());
+    assert!(
+        resolved.diagnostics.iter().any(|d| d.code == "R0017"),
+        "{:?}",
+        resolved.diagnostics
+    );
+}
+
 // Every collection type name is reserved (02 §07.03), for
 // both types and traits.
 #[test]

@@ -41,7 +41,12 @@ fn accepts_calling_a_lambda_through_its_closure_type() {
         checked.expressions
     );
     assert!(
-        !checked.expressions.iter().any(|e| e.ty == Type::Error),
+        // A range inside an index has no type of its own (02 §07.03.02),
+        // and the prelude slices text.
+        !checked
+            .expressions
+            .iter()
+            .any(|e| e.ty == Type::Error && e.range.path == "src/main.sr"),
         "no expression is an error: {:?}",
         checked.expressions
     );

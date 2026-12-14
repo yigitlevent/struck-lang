@@ -432,6 +432,10 @@ pub struct TypeCheckOutput {
     pub bound_receivers: BTreeMap<NodeKey, ReceiverMode>,
     /// Each method call, keyed by its callee expression.
     pub method_calls: BTreeMap<NodeKey, MethodCall>,
+    /// Each method call on a `String` receiver that runs a `this` method of
+    /// `str`, the `String` read as its text, keyed by the receiver
+    /// expression (02 §07.06.15).
+    pub text_receivers: BTreeSet<NodeKey>,
     /// Each operator on a type that takes operator traits (01 §05.04.02),
     /// by the operator's node (a compound assignment's by its target):
     /// the trait arguments of the impl or bound it calls, in the caller's
@@ -800,6 +804,7 @@ impl<'a> TypeChecker<'a> {
             implementations: self.declarations.implementations,
             bound_receivers: self.output.bound_receivers,
             method_calls: self.output.method_calls,
+            text_receivers: self.output.text_receivers,
             operator_impls,
             pipeline_names: self.output.pipeline_names,
             impl_patterns: self.declarations.impl_patterns,

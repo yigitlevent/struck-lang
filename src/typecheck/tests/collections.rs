@@ -122,6 +122,20 @@ fn accepts_vectors_and_arrays_as_slices_and_strings_as_str() {
     }
 }
 
+// A `String` receiver reaches the `this` methods of `str` (02 §07.06.15),
+// and a function without `this` is never one of them.
+#[test]
+fn accepts_str_methods_on_a_string_receiver() {
+    let diagnostics = check_source(
+        "",
+        "let f(s: String): usize {\
+           let t: str = s.trim();\
+           let n = s.split(\",\") |> Sequence.count();\
+           return String.len(t) + n + (if (s.startsWith(\"a\")) { 1usize } else { 0usize }); }",
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
 // `Vec`, `Array` and `Slice` are indexed by `usize`
 // through `Index`/`IndexMut`, sliced by `a..b` into an unsized
 // `Slice<T>`, and iterated by `for` as the 02 §07.04 table says.

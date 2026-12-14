@@ -17,7 +17,7 @@ The work still to do, in order. The design documents in [`docs/design/`](../desi
 | Language | [Compiler gaps](01-language.md#compiler-gaps) | Places where the compiler does less than the design says, or the two disagree. | 1 |
 | Standard library | [Numbers and math](02-standard-library.md#numbers-and-math) | Arithmetic traits and types, `Math`, conversions and statistics. | 4 |
 | Standard library | [Vectors and geometry](02-standard-library.md#vectors-and-geometry) | Small vectors, matrices, quaternions and shapes. | 3 |
-| Standard library | [Text and data formats](02-standard-library.md#text-and-data-formats) | Text operations, Unicode, regular expressions, CSV and JSON. | 5 |
+| Standard library | [Text and data formats](02-standard-library.md#text-and-data-formats) | Unicode, regular expressions, CSV and JSON. | 4 |
 | Standard library | [Collections](02-standard-library.md#collections) | Maps, sets and queues. | 2 |
 | Standard library | [Hashing, random numbers and cryptography](02-standard-library.md#hashing-random-numbers-and-cryptography) | Checksums, generators, identifiers and the cryptographic primitives. | 2 |
 | Standard library | [Files, console and processes](02-standard-library.md#files-console-and-processes) | Readers and writers, files, paths, the console, the process and its children. | 7 |

@@ -42,6 +42,7 @@ mod sequences;
 mod shared;
 mod show;
 mod tables;
+mod text;
 mod threads;
 mod traits;
 mod try_operator;

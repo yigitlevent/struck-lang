@@ -34,6 +34,14 @@ fn sequence<'a>(items: Vec<Value<'a>>, owned: bool) -> Value<'a> {
     Value::Sequence(Rc::new(Lazy(RefCell::new(Some(chain)))))
 }
 
+/// A part of a text, held in a place of its own as `s[a..b]` is.
+fn text_part<'a>(part: &str) -> Value<'a> {
+    Value::Ref(Place {
+        slot: slot(Value::Str(part.into())),
+        path: Vec::new(),
+    })
+}
+
 impl<'a> Interpreter<'a> {
     /// `(a..b)` as a value: the `usize` values from `a` up to `b`
     /// (02 §07.06.04 "Sequences").
@@ -150,6 +158,28 @@ impl<'a> Interpreter<'a> {
             ("String", "chars") => {
                 let text = self.text_of(&first)?;
                 Ok(sequence(text.chars().map(Value::Char).collect(), false))
+            }
+            // Each part is a `str` of its own, as `s[a..b]` is; empty parts
+            // are kept, and an empty separator aborts (02 §07.06.15).
+            ("String", "split") => {
+                let text = self.text_of(&first)?;
+                let separator = self.text_of(&next()?)?;
+                if separator.is_empty() {
+                    return Err(Flow::Abort(Abort::Panic {
+                        message: "an empty separator".to_owned(),
+                        range,
+                    }));
+                }
+                Ok(sequence(
+                    text.split(separator.as_str()).map(text_part).collect(),
+                    false,
+                ))
+            }
+            // Lines end at a line feed, a carriage return before it dropped;
+            // a line feed at the end starts no line (02 §07.06.15).
+            ("String", "lines") => {
+                let text = self.text_of(&first)?;
+                Ok(sequence(text.lines().map(text_part).collect(), false))
             }
             ("Table", "rows" | "rowsMut") => {
                 let place = self.target(&first)?;

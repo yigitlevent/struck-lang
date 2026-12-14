@@ -228,6 +228,49 @@ uint32_t struck_char_next(const uint8_t *text, int64_t length, uint64_t *index)
          (text[at + 3] & 0x3F);
 }
 
+/* The length of the part of `text` from byte `*index` up to the next
+ * `separator`, moving the index past that separator; with none left, the
+ * part runs to the end and the index moves one past it (02 §07.06.15). The
+ * separator is not empty. */
+uint64_t struck_text_part(const uint8_t *text, int64_t length, const uint8_t *separator,
+                          int64_t separator_length, uint64_t *index)
+{
+  uint64_t start = *index;
+  uint64_t end = (uint64_t)length;
+  uint64_t n = (uint64_t)separator_length;
+  for (uint64_t at = start; at + n <= end; at++)
+  {
+    if (memcmp(text + at, separator, n) == 0)
+    {
+      *index = at + n;
+      return at - start;
+    }
+  }
+  *index = end + 1;
+  return end - start;
+}
+
+/* The length of the line of `text` from byte `*index`, without its line
+ * feed or a carriage return before it, moving the index past the line
+ * feed or to the end (02 §07.06.15). */
+uint64_t struck_text_line(const uint8_t *text, int64_t length, uint64_t *index)
+{
+  uint64_t start = *index;
+  uint64_t end = (uint64_t)length;
+  for (uint64_t at = start; at < end; at++)
+  {
+    if (text[at] == '\n')
+    {
+      *index = at + 1;
+      if (at > start && text[at - 1] == '\r')
+        return at - 1 - start;
+      return at - start;
+    }
+  }
+  *index = end;
+  return end - start;
+}
+
 /* UTF-8 decoding as Rust's `String::from_utf8_lossy` does it, which the
  * interpreter uses: each maximal invalid prefix of a sequence becomes one
  * U+FFFD. Writes into `out` when it isn't NULL; gives the length and

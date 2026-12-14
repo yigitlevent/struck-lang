@@ -1549,6 +1549,21 @@ impl<'a> Interpreter<'a> {
             Ok(place) => place,
             Err(flow) => return self.abandon(first.into_iter().collect(), flow),
         };
+        // A `String` read as its text for a `this` method of `str`
+        // (02 §07.06.15).
+        if self
+            .checked
+            .analysis
+            .types
+            .text_receivers
+            .contains(&self.key(receiver.id))
+        {
+            let text = self.text_of(&Value::Ref(place))?;
+            place = Place {
+                slot: slot(Value::Str(text.into())),
+                path: Vec::new(),
+            };
+        }
         // Auto-dereference to the value the method runs on.
         let mut value = receiver_head(&place)?;
         while let Some(target) = pointee(&value).or_else(|| {

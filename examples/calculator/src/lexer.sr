@@ -1,27 +1,30 @@
 // The lexer: a line → tokens, one byte at a time.
 
-// The value of an ASCII digit, or `None`.
-let digitOf(b: u8): Option<u8> { return if (b >= b'0' && b <= b'9') { .Some(b - b'0') } else { .None }; }
+let isDigit(b: u8): bool { return b >= b'0' && b <= b'9'; }
 
 let isLetter(b: u8): bool { return b >= b'a' && b <= b'z'; }
 
-// `number * 10 + digit`, or an overflow error at `at`.
-let appendDigit(number: i64, digit: u8, at: usize): Result<i64, CalcError> {
-  let overflow: CalcError = .Overflow { at: at };
-  return number.checkedMul(10) |> andThen(.checkedAdd(i64.from(digit))) |> okOr(overflow);
+// The number from `start` to `end`, or an overflow error at its start.
+let numberAt(text: str, start: usize, end: usize): Result<i64, CalcError> {
+  return match (i64.parse(text[start..end])) {
+    | .Ok(value) => { .Ok(value) }
+    | .Err       => { .Err(.Overflow { at: start }) }
+  };
 }
 
 // Adds the pending token, which ends at `end`.
-let flush(mut tokens: Vec<Token>, pending: Pending, end: usize) {
+let flush(text: str, mut tokens: Vec<Token>, pending: Pending, end: usize): Result<unit, CalcError> {
   match (pending) {
     | .Nothing => {}
-    | .Number { value, start } => {
-        Vec.push(mut tokens, Token { kind: .Number(value); at: start });
+    | .Number { start } => {
+        Vec.push(mut tokens, Token { kind: .Number(numberAt(text, start, end) |> try); at: start });
       }
     | .Name { start } => {
         Vec.push(mut tokens, Token { kind: .Name(end - start); at: start });
       }
   };
+
+  return .Ok(());
 }
 
 // The byte `b` at `at` with no token pending: it starts one, or is one.
@@ -34,8 +37,8 @@ let begin(mut tokens: Vec<Token>, at: usize, b: u8): Result<Pending, CalcError> 
     return .Ok(.Name { start: at });
   }
 
-  if (digitOf(b) is .Some(value)) {
-    return .Ok(.Number { value: i64.from(value); start: at });
+  if (isDigit(b)) {
+    return .Ok(.Number { start: at });
   }
 
   let unexpected: CalcError = .UnexpectedByte { at: at };
@@ -45,11 +48,11 @@ let begin(mut tokens: Vec<Token>, at: usize, b: u8): Result<Pending, CalcError> 
 }
 
 // The byte `b` at `at`: it continues the pending token, or ends it.
-let step(mut tokens: Vec<Token>, pending: Pending, at: usize, b: u8): Result<Pending, CalcError> {
+let step(text: str, mut tokens: Vec<Token>, pending: Pending, at: usize, b: u8): Result<Pending, CalcError> {
   match (pending) {
-    | .Number { value, start } => {
-        if (digitOf(b) is .Some(digit)) {
-          return .Ok(.Number { value: appendDigit(value, digit, at) |> try; start: start });
+    | .Number => {
+        if (isDigit(b)) {
+          return .Ok(pending);
         }
       }
     | .Name => {
@@ -60,7 +63,7 @@ let step(mut tokens: Vec<Token>, pending: Pending, at: usize, b: u8): Result<Pen
     | .Nothing => {}
   };
 
-  flush(mut tokens, pending, at);
+  flush(text, mut tokens, pending, at) |> try;
   return begin(mut tokens, at, b);
 }
 
@@ -70,10 +73,10 @@ export let lex(text: str): Result<Vec<Token>, CalcError> {
   let mut pending: Pending = .Nothing;
 
   for (let (at, b) in String.bytes(text) |> enumerate()) {
-    pending = step(mut tokens, pending, at, b) |> try;
+    pending = step(text, mut tokens, pending, at, b) |> try;
   }
 
-  flush(mut tokens, pending, end);
+  flush(text, mut tokens, pending, end) |> try;
   Vec.push(mut tokens, Token { kind: .End; at: end });
   return .Ok(tokens);
 }

@@ -91,6 +91,15 @@ impl<'a> TypeChecker<'a> {
             .copied()
     }
 
+    /// Whether `receiver.name(…)` on a `String` runs the `this` method
+    /// `name` of `str`: `String` has no `this` method of that name, and
+    /// the `String` is read as its text (02 §07.06.15).
+    pub(crate) fn reaches_text_method(&self, receiver: &Type, name: &str) -> bool {
+        matches!(receiver, Type::Named(key, _) if is_prelude_type(key, "String"))
+            && self.impl_receiver_mode(receiver, name).is_none()
+            && self.impl_receiver_mode(&Type::Str, name).is_some()
+    }
+
     /// Reports `r.unit()` where `unit` takes no `this` (T0099, 06 §15.06
     /// "The declaration decides the call form"); the repair writes the type in place of the
     /// receiver, proven when dropping the receiver drops nothing it runs.
