@@ -195,6 +195,26 @@ pub(super) fn float_text(x: f64, bits: u8) -> String {
     format!("{sign}{}", lay_out(&digits, exponent))
 }
 
+/// The most decimals a float's exact value has: an `f64` below 1 is a
+/// multiple of 2^-1074. Past them every digit is 0.
+pub(crate) const FIXED_DIGITS: usize = 1074;
+
+/// `x` with `decimals` digits after the point, rounded half to even from
+/// its exact binary value (02 §07.06.14). `nan`, `inf` and `-inf` as
+/// `Show` writes them.
+pub(super) fn fixed_text(x: f64, decimals: usize) -> String {
+    if x.is_nan() {
+        return "nan".to_owned();
+    }
+    if x.is_infinite() {
+        return if x < 0.0 { "-inf" } else { "inf" }.to_owned();
+    }
+    let exact = decimals.min(FIXED_DIGITS);
+    let mut text = format!("{x:.exact$}");
+    text.extend(std::iter::repeat_n('0', decimals - exact));
+    text
+}
+
 /// `d1.d2…dn × 10^e` as 02 §07.06 writes it.
 fn lay_out(digits: &str, exponent: i32) -> String {
     if !(-5..17).contains(&exponent) {

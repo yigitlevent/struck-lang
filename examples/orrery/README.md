@@ -48,8 +48,7 @@ examples/orrery/
     ├── main.sr         the scripts, command execution, reports
     ├── script.sr       text → tokens → commands
     ├── physics.sr      one tick: gravity, thrust, integration, crashes
-    ├── host.sr         the `extern "C"` block and its safe wrappers
-    └── format.sr       fixed-point numbers → text, padding
+    └── host.sr         the `extern "C"` block and its safe wrappers
 ```
 
 ## What it exercises
@@ -68,7 +67,7 @@ examples/orrery/
 | `script.sr` | Unions with payloads, a word read as a union of string literals (`CommandWord.tryFromText`), exhaustive `match`, tuples as results, `try`, `let rec` for nested `repeat` blocks, a function passed as a value (`skipWhile(bytes, at, isLetter)`) |
 | `read` in `main.sr` | An `Arena`: the bytes and tokens of a script are freed together |
 | `nameOf` | A returned borrow with two sources, `registry` and `fallback` |
-| `report` | A partial application, `cell($, 9)`; string literals with parts (`"tick {world.tick}: {stars}, …"`) |
+| `report` | A partial application, `cell($, 9)`; string literals with parts (`"tick {world.tick}: {stars}, …"`); fixed decimals (`x.toFixed(2)`) and columns (`String.padLeft`, `String.padRight`) |
 | `describe`, `Census`, `hitBy` | `Sequence` pipelines: `filter`, `find`, `map`, `count` |
 | `fly`, `crash` | `is` tests that bind (`own is .Some(ship) && goal is .Some(target)`) |
 | `Journal` | A private field, `mut this` methods, a destructor that prints (`io`) |
@@ -140,8 +139,8 @@ Each of these checks, or should; the list is what the example avoided.
 - **A flattened field read whole.** `bodies.position[i]` checks, but the
   native backend has no lowering for it. `gravity` reads
   `bodies.position.x[i]` and `bodies.position.y[i]`.
-- **A view parameter behind `$`.** `padLeft($, 9)`, whose first parameter
-  is a `str`, is O0022: a lambda borrows it instead. `cell($, 9)` takes its
+- **A view parameter behind `$`.** `String.padLeft($, 9)`, whose first
+  parameter is a `str`, is O0022: a lambda borrows it instead. `cell($, 9)` takes its
   number by value.
 - **A loop over a `Slice<str>`.** `for (let part in parts) { String.push(mut text, part); }`
   is T0002 ("expected `str`, found `str`"), and with `"{part}\n"` it checks
@@ -150,6 +149,4 @@ Each of these checks, or should; the list is what the example avoided.
 - **No `break`, `continue` or `else if`.** Blocks may nest at most 4
   levels (P0027), so the lexer reads one token per call (`lexAt`) and
   returns early, and `fly` hands a pilot's turn to `steerTowards`.
-- **No fixed decimals.** `Show` for a float writes its shortest digits, so `format.sr` writes two
-  decimals by hand (`formatFixed`) and pads columns itself (roadmap row 94).
 - **No file input.** The scripts are built in `main.sr`.

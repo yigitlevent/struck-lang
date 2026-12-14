@@ -491,6 +491,35 @@ impl<'a> FnLowerer<'_, 'a> {
                 );
                 return Ok(Some(length));
             }
+            // `writeFixed(b, at, x, decimals)`, as `writeFloat`.
+            BufferOp::WriteFixed => {
+                let (Some(x), Some(decimals)) = (values.next(), values.next()) else {
+                    return Err(
+                        self.error(call.span, "`RawBuffer.writeFixed` without its arguments")
+                    );
+                };
+                let slot = self.slot(&buffer, second, loc);
+                let pointer_type = IrType::ptr(true, element.clone());
+                let at = self.temp(
+                    pointer_type.clone(),
+                    Rvalue::Ref {
+                        mutable: true,
+                        place: slot,
+                    },
+                    loc,
+                );
+                let length = self.runtime_call(
+                    crate::runtime::FIXED_TEXT,
+                    vec![
+                        (at, pointer_type),
+                        (x, IrType::Float(crate::ir::FloatKind::F64)),
+                        (decimals, usize.clone()),
+                    ],
+                    usize.clone(),
+                    loc,
+                );
+                return Ok(Some(length));
+            }
             BufferOp::Empty
             | BufferOp::EmptyIn
             | BufferOp::EmptyLike
@@ -562,7 +591,8 @@ impl<'a> FnLowerer<'_, 'a> {
             | BufferOp::Free
             | BufferOp::Shift
             | BufferOp::WriteText
-            | BufferOp::WriteFloat => {
+            | BufferOp::WriteFloat
+            | BufferOp::WriteFixed => {
                 return Err(self.error(call.span, "a `RawBuffer` operation lowered twice"))
             }
         }))

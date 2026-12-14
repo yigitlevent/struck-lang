@@ -1198,6 +1198,21 @@ impl<'a> Interpreter<'a> {
                 }
                 Ok(super::transform::usize_value(text.len()))
             }
+            BufferOp::WriteFixed => {
+                let place = self.target(&next()?)?;
+                let at = index_of(&next()?)?;
+                let Value::Float(x, _) = next()? else {
+                    return fault("`RawBuffer.writeFixed` of a value that is no float");
+                };
+                let decimals = index_of(&next()?)?;
+                let text = super::convert::fixed_text(x, decimals);
+                for (offset, byte) in text.bytes().enumerate() {
+                    if !self.write_text_byte(&place, at + offset, i128::from(byte))? {
+                        return fault("`RawBuffer.writeFixed` into a buffer that is no `String`'s");
+                    }
+                }
+                Ok(super::transform::usize_value(text.len()))
+            }
             BufferOp::Shift => {
                 let place = self.target(&next()?)?;
                 let source = index_of(&next()?)?;

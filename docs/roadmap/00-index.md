@@ -18,7 +18,7 @@ The work still to do, in order. The design documents in [`docs/design/`](../desi
 | Language | [Compiler gaps](01-language.md#compiler-gaps) | Places where the compiler does less than the design says, or the two disagree. | 1 |
 | Standard library | [Numbers and math](02-standard-library.md#numbers-and-math) | Arithmetic traits and types, `Math`, conversions and statistics. | 4 |
 | Standard library | [Vectors and geometry](02-standard-library.md#vectors-and-geometry) | Small vectors, matrices, quaternions and shapes. | 3 |
-| Standard library | [Text and data formats](02-standard-library.md#text-and-data-formats) | Text operations, formatting, Unicode, regular expressions, CSV and JSON. | 6 |
+| Standard library | [Text and data formats](02-standard-library.md#text-and-data-formats) | Text operations, Unicode, regular expressions, CSV and JSON. | 5 |
 | Standard library | [Collections](02-standard-library.md#collections) | Maps, sets, queues and more sequence operations. | 3 |
 | Standard library | [Hashing, random numbers and cryptography](02-standard-library.md#hashing-random-numbers-and-cryptography) | Checksums, generators, identifiers and the cryptographic primitives. | 2 |
 | Standard library | [Files, console and processes](02-standard-library.md#files-console-and-processes) | Readers and writers, files, paths, the console, the process and its children. | 7 |
@@ -41,7 +41,7 @@ The work still to do, in order. The design documents in [`docs/design/`](../desi
 | Tooling | [Editor and formatting](07-tooling.md#editor-and-formatting) | Editor features served over the semantic model, other editors, and formatter rules. | 2 |
 | Bugs | [Bugs](08-bugs.md) | Defects with no feature to fix them in. | 0 |
 | Self-hosting | [Self-hosting](12-self-hosting.md) | Parts of the runtime and the compiler written in Struck. | 9 |
-| **Total** | | | **142** |
+| **Total** | | | **141** |
 
 ## Columns and rules
 
@@ -51,7 +51,7 @@ The work still to do, in order. The design documents in [`docs/design/`](../desi
 
 1. A row's number is its ID: it never changes, and a new row takes the next unused number, wherever it is placed. Design documents cite rows by number. A row sits in one table of its area. Prerequisites cross tables: the order of rows is set over all of them, first the rows that need nothing, then the rows that need only those, and so on, and each table keeps that order, so no row needs a row placed after it in its own table. Any row whose prerequisites are done may start; when several in one area can, take the first.
 2. When a row is done, what it decided moves into the design documents, and the row is deleted. A row that links a section of the [drafts](11-drafts.md) also deletes that section and its line in that page's index. An idea with no row is a line of [Maybe](09-maybe.md); when it gets a row, its design is written as a section of the drafts and the row links it. An idea that is turned down becomes a line of [Not planned](10-not-planned.md).
-   A row that adds surface syntax (rows 44, 94, 228 and 238) starts with one decision: can the parser turn the form into syntax-tree forms that exist already? If yes, the row desugars there, keeps the written span, and pins a diagnostic inside the form with a fixture. If no, the work has one step per stage the form reaches (typecheck, ownership, interpreter, lowering, LLVM, SAI). Each stage costs days, so the answer sets the estimate.
+   A row that adds surface syntax (rows 44, 228 and 238) starts with one decision: can the parser turn the form into syntax-tree forms that exist already? If yes, the row desugars there, keeps the written span, and pins a diagnostic inside the form with a fixture. If no, the work has one step per stage the form reaches (typecheck, ownership, interpreter, lowering, LLVM, SAI). Each stage costs days, so the answer sets the estimate.
 3. Work found along the way that a row won't do becomes a new row, in the table it fits, placed by the same sort.
 
 ## Validation and future work

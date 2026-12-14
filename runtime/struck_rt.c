@@ -336,20 +336,53 @@ static int float_text_reads_back(const char *scientific, double x, uint8_t bits)
 static int float_text_step(char *scientific, int step)
 {
   char *end = strchr(scientific, 'e');
-  for (char *c = end - 1; c >= scientific; c--) {
+  for (char *c = end - 1; c >= scientific; c--)
+  {
     if (*c == '.')
       continue;
-    if (step > 0 && *c < '9') {
+    if (step > 0 && *c < '9')
+    {
       (*c)++;
       return 1;
     }
-    if (step < 0 && *c > '0') {
+    if (step < 0 && *c > '0')
+    {
       (*c)--;
       return c != scientific || *c != '0';
     }
     *c = step > 0 ? '0' : '9';
   }
   return 0;
+}
+
+/* `x` with `decimals` digits after the point (02 §07.06.14), rounded half
+ * to even from its exact binary value: `%.*f` rounds so in the default
+ * rounding mode. Past 1074 decimals, where an `f64`'s exact value ends,
+ * the digits are zeros. `nan`, `inf` and `-inf` as `struck_float_text`
+ * writes them. The caller reserves 330 bytes and `decimals`; gives the
+ * length. */
+uint64_t struck_fixed_text(uint8_t *out, double x, uint64_t decimals)
+{
+  char *text = (char *)out;
+  if (isnan(x))
+  {
+    memcpy(text, "nan", 3);
+    return 3;
+  }
+  if (isinf(x))
+  {
+    if (x < 0)
+    {
+      memcpy(text, "-inf", 4);
+      return 4;
+    }
+    memcpy(text, "inf", 3);
+    return 3;
+  }
+  uint64_t exact = decimals < 1074 ? decimals : 1074;
+  int n = snprintf(text, 330 + exact + 1, "%.*f", (int)exact, x);
+  memset(text + n, '0', decimals - exact);
+  return (uint64_t)n + (decimals - exact);
 }
 
 /* A float's text (02 §07.06): the shortest digits that read back as the
@@ -360,20 +393,24 @@ uint64_t struck_float_text(uint8_t *out, double x, uint8_t bits)
 {
   char *text = (char *)out;
   uint64_t n = 0;
-  if (isnan(x)) {
+  if (isnan(x))
+  {
     memcpy(text, "nan", 3);
     return 3;
   }
-  if (signbit(x)) {
+  if (signbit(x))
+  {
     text[n++] = '-';
     x = -x;
   }
-  if (isinf(x)) {
+  if (isinf(x))
+  {
     memcpy(text + n, "inf", 3);
     return n + 3;
   }
   char scientific[40];
-  for (int precision = 0; precision < 17; precision++) {
+  for (int precision = 0; precision < 17; precision++)
+  {
     snprintf(scientific, sizeof scientific, "%.*e", precision, x);
     if (float_text_reads_back(scientific, x, bits))
       break;
@@ -382,11 +419,13 @@ uint64_t struck_float_text(uint8_t *out, double x, uint8_t bits)
      * other side may still read back. */
     char other[40];
     int found = 0;
-    for (int step = -1; step <= 1 && !found; step += 2) {
+    for (int step = -1; step <= 1 && !found; step += 2)
+    {
       memcpy(other, scientific, sizeof other);
       found = float_text_step(other, step) && float_text_reads_back(other, x, bits);
     }
-    if (found) {
+    if (found)
+    {
       memcpy(scientific, other, sizeof other);
       break;
     }
@@ -400,7 +439,8 @@ uint64_t struck_float_text(uint8_t *out, double x, uint8_t bits)
   int exponent = atoi(c + 1);
   while (count > 1 && digits[count - 1] == '0')
     count--;
-  if (exponent < -5 || exponent >= 17) {
+  if (exponent < -5 || exponent >= 17)
+  {
     text[n++] = digits[0];
     text[n++] = '.';
     if (count == 1)
@@ -410,7 +450,8 @@ uint64_t struck_float_text(uint8_t *out, double x, uint8_t bits)
     n += (uint64_t)snprintf(text + n, 8, "e%d", exponent);
     return n;
   }
-  if (exponent < 0) {
+  if (exponent < 0)
+  {
     text[n++] = '0';
     text[n++] = '.';
     for (int i = 0; i < -exponent - 1; i++)
@@ -1029,7 +1070,8 @@ uint64_t struck_entropy(void)
 {
 #ifdef STRUCK_STANDALONE
   uint64_t bits = 0;
-  if (getentropy(&bits, sizeof bits) != 0) {
+  if (getentropy(&bits, sizeof bits) != 0)
+  {
     fputs("no entropy from the system\n", stderr);
     abort();
   }

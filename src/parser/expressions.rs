@@ -1262,7 +1262,7 @@ impl<'a> Parser<'a> {
                         span: literal,
                     },
                 ),
-                StringPiece::Part(part) => ("with", self.interpolated_part(*part)),
+                StringPiece::Part(part) => self.formatted_part(*part),
             };
             let callee = match piece {
                 StringPiece::Part(part) => Span {
@@ -1276,16 +1276,77 @@ impl<'a> Parser<'a> {
         chain
     }
 
-    /// The argument for the part whose inner text is at `part` (06
-    /// "String literals"): the expression parsed from the part's own
-    /// tokens, so each node has the range of its text. `with`'s read
-    /// parameter reads a place through a borrow and takes a temporary as it
-    /// is (02 §06.01.06). An empty part is P0001.
-    fn interpolated_part(&mut self, part: Span) -> Expression {
+    /// The call that adds the part whose inner text is at `part`, and its
+    /// argument: `with` and the part's value, or, for a part with a format
+    /// (06 §15.09.05), `withText` and the value's text written with the
+    /// format's calls (02 §07.06.14). Each call has the part's range with
+    /// its braces, so an error about the value's type is at the part; a
+    /// format that isn't one is P0035 at its text.
+    fn formatted_part(&mut self, part: Span) -> (&'static str, Expression) {
         let braces = Span {
             start: part.start - 1,
             end: part.end + 1,
         };
+        let Some(split) = crate::lexer::part_format(self.source, part) else {
+            return ("with", self.interpolated_part(part, braces));
+        };
+        let value = self.interpolated_part(split.expression, braces);
+        let Some(spec) = split.spec else {
+            self.error(
+                "P0035",
+                "a part's format is an optional `<` or `>`, a width and `.` with decimals, as in `{value:>9.2}`",
+                self.source.range(split.format),
+            );
+            return ("with", value);
+        };
+        let text = match spec.decimals {
+            Some(decimals) => {
+                let decimals = self.integer_literal(decimals, split.format);
+                let callee = Expression {
+                    id: self.node_id(),
+                    kind: ExpressionKind::Field {
+                        value: Box::new(value),
+                        name: "toFixed".to_owned(),
+                    },
+                    span: braces,
+                };
+                Expression {
+                    id: self.node_id(),
+                    kind: ExpressionKind::Call {
+                        callee: Box::new(callee),
+                        arguments: vec![decimals],
+                    },
+                    span: braces,
+                }
+            }
+            None => self.string_call("of", vec![value], braces, braces),
+        };
+        let text = match spec.width {
+            Some(width) => {
+                let width = self.integer_literal(width, split.format);
+                let method = if spec.left { "padRight" } else { "padLeft" };
+                self.string_call(method, vec![text, width], braces, braces)
+            }
+            None => text,
+        };
+        ("withText", text)
+    }
+
+    /// An integer literal of a part's format, with the format's range.
+    fn integer_literal(&mut self, digits: String, span: Span) -> Expression {
+        Expression {
+            id: self.node_id(),
+            kind: ExpressionKind::Literal(Literal::Integer(digits)),
+            span,
+        }
+    }
+
+    /// The value of the part whose expression's text is at `part` (06
+    /// "String literals"): the expression parsed from the part's own
+    /// tokens, so each node has the range of its text. `with`'s read
+    /// parameter reads a place through a borrow and takes a temporary as it
+    /// is (02 §06.01.06). An empty part is P0001.
+    fn interpolated_part(&mut self, part: Span, braces: Span) -> Expression {
         self.part_expression(part, braces)
             .unwrap_or_else(|| Expression {
                 id: self.node_id(),

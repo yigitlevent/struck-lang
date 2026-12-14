@@ -3,6 +3,23 @@ use crate::source::Span;
 
 use super::*;
 
+/// The message for a part's decimals on a value that is not a float (06
+/// §15.09.05): the parser writes them as `toFixed` with the part's range,
+/// braces included, so the range's text starts with `{`.
+fn part_decimals_message(
+    module: &ResolvedModule,
+    ty: &Type,
+    name: &str,
+    span: Span,
+) -> Option<String> {
+    (name == "toFixed" && module.source.slice(span)?.starts_with('{')).then(|| {
+        format!(
+            "decimals in a part apply only to a float, and this part is `{}`",
+            display_type(ty)
+        )
+    })
+}
+
 impl<'a> TypeChecker<'a> {
     pub(crate) fn field_type(
         &mut self,
@@ -93,11 +110,11 @@ impl<'a> TypeChecker<'a> {
         }
         let Some(fields) = self.fields_for_type(&resolved) else {
             if !matches!(resolved, Type::Variable(_) | Type::Error) {
-                self.error(
-                    "T0006",
-                    format!("type `{}` has no field `{name}`", display_type(&resolved)),
-                    module.source.range(span),
-                );
+                let message =
+                    part_decimals_message(module, &resolved, name, span).unwrap_or_else(|| {
+                        format!("type `{}` has no field `{name}`", display_type(&resolved))
+                    });
+                self.error("T0006", message, module.source.range(span));
             }
             return Type::Error;
         };
@@ -108,14 +125,14 @@ impl<'a> TypeChecker<'a> {
                 return Type::Error;
             }
             let note = self.derived_method_note(&resolved, name);
-            self.error(
-                "T0006",
-                format!(
-                    "type `{}` has no field `{name}`{note}",
-                    display_type(&resolved)
-                ),
-                module.source.range(span),
-            );
+            let message =
+                part_decimals_message(module, &resolved, name, span).unwrap_or_else(|| {
+                    format!(
+                        "type `{}` has no field `{name}`{note}",
+                        display_type(&resolved)
+                    )
+                });
+            self.error("T0006", message, module.source.range(span));
             Type::Error
         }
     }

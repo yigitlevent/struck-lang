@@ -30,6 +30,9 @@ pub const EXIT: &str = "struck_exit";
 pub const ENTROPY: &str = "struck_entropy";
 /// Writes a float's text (02 §07.06) and gives its length in bytes.
 pub const FLOAT_TEXT: &str = "struck_float_text";
+/// Writes a float's text with a set number of decimals (02 §07.06.14) and
+/// gives its length in bytes.
+pub const FIXED_TEXT: &str = "struck_fixed_text";
 /// Wait while the `u32` at an address is the expected value (it may
 /// return early), and wake up to `count` threads waiting on an address.
 pub const WAIT: &str = "struck_wait";
