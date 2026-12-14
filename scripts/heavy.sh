@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Runs a command that uses every core (the full suite, conformance, a bless,
+# the fuzzer) under one machine-wide lock, so runs from different worktrees
+# or agents take turns instead of slowing each other down.
+#
+#   scripts/heavy.sh cargo test --all-targets
+#   scripts/heavy.sh timeout 900 cargo test --test conformance
+#   scripts/heavy.sh --status      # who holds the lock, if anyone
+#
+# A second run waits, printing who holds the lock, then starts. Put a
+# `timeout` after heavy.sh, not before it, so the wait doesn't count.
+# bless.sh and fuzz.sh take the lock themselves; inside a locked run, a
+# nested heavy.sh runs its command at once.
+set -euo pipefail
+
+lock=${XDG_RUNTIME_DIR:-/tmp}/struck-heavy.lock
+holder=$lock.holder
+
+if [[ ${1:-} == --status ]]; then
+  if flock -n "$lock" true 2>/dev/null; then
+    echo "free"
+  else
+    echo "held by: $(cat "$holder" 2>/dev/null || echo unknown)"
+  fi
+  exit 0
+fi
+
+if [[ $# -eq 0 ]]; then
+  echo "usage: scripts/heavy.sh <command…> | --status" >&2
+  exit 2
+fi
+
+if [[ -n ${STRUCK_HEAVY_LOCKED:-} ]]; then
+  exec "$@"
+fi
+
+exec 9>>"$lock"
+if ! flock -n 9; then
+  echo "waiting for the heavy-run lock, held by: $(cat "$holder" 2>/dev/null || echo unknown)" >&2
+  start=$SECONDS
+  flock 9
+  echo "got the lock after $((SECONDS - start))s" >&2
+fi
+echo "$(date +%H:%M:%S) pid $$ in $PWD: $*" >"$holder"
+export STRUCK_HEAVY_LOCKED=1
+"$@"

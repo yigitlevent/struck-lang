@@ -13,6 +13,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# Takes the machine-wide heavy-run lock (scripts/heavy.sh) for the whole run.
+[[ -n ${STRUCK_HEAVY_LOCKED:-} ]] || exec scripts/heavy.sh "$0" "$@"
+
 total=${1:-5000}
 shards=${SHARDS:-$(nproc)}
 seed=${SEED:-1}
