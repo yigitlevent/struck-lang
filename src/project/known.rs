@@ -306,6 +306,8 @@ pub const KNOWN: &[Known] = &[
     op("Slice", "sequenceMut").source().parallel(),
     op("Slice", "chunks").source().parallel(),
     op("Slice", "chunksMut").source().parallel(),
+    op("Slice", "windows").source(),
+    op("Slice", "groupBy").source(),
     op("Vec", "withCapacity").alloc(),
     op("Vec", "from").alloc(),
     op("Vec", "push").alloc(),
@@ -377,6 +379,7 @@ pub const KNOWN: &[Known] = &[
     op("Sequence", "filter").drops().step(),
     op("Sequence", "zip").drops().step(),
     op("Sequence", "enumerate").step(),
+    op("Sequence", "takeWhile").drops().step(),
     op("Sequence", "fold").consumer(),
     op("Sequence", "tryFold").drops().consumer().stops(),
     op("Sequence", "tryForEach").drops().consumer().stops(),
@@ -387,6 +390,11 @@ pub const KNOWN: &[Known] = &[
     op("Sequence", "count").drops().consumer(),
     op("Sequence", "sum").consumer(),
     op("Sequence", "collect").consumer(),
+    op("Sequence", "first").drops().consumer().stops(),
+    op("Sequence", "last").drops().consumer(),
+    op("Sequence", "contains").drops().consumer().stops(),
+    op("Sequence", "min").drops().consumer(),
+    op("Sequence", "max").drops().consumer(),
 ];
 
 /// Whether `Table.name` acts on a whole table of a union (02 §07.01).

@@ -1162,7 +1162,13 @@ impl<'a> Interpreter<'a> {
                 let arguments = self.arguments(Vec::new(), first, arguments)?;
                 // A collection operation runs here; a partial application
                 // calls the prelude body, which comes back here.
-                if collections::is_collection(&ty) && arguments.iter().all(Option::is_some) {
+                // A `Sequence` consumer written in Struck runs its body.
+                let written =
+                    ty.name == "Sequence" && !crate::project::is_placeholder_body(method.body);
+                if collections::is_collection(&ty)
+                    && !written
+                    && arguments.iter().all(Option::is_some)
+                {
                     let values = arguments.into_iter().flatten().collect();
                     return self.collection(call, &ty.name, name, values, range);
                 }

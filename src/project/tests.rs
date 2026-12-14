@@ -476,6 +476,12 @@ fn accepts_the_same_element_dropping_operations_as_before() {
         "Vec.tryForEach",
         "Sequence.tryFold",
         "Sequence.tryForEach",
+        "Sequence.takeWhile",
+        "Sequence.first",
+        "Sequence.last",
+        "Sequence.contains",
+        "Sequence.min",
+        "Sequence.max",
     ];
     assert_same_set(&before, |known| known.drops_elements);
 }
@@ -487,6 +493,8 @@ fn accepts_the_same_sequence_sources_as_before() {
         "Slice.sequenceMut",
         "Slice.chunks",
         "Slice.chunksMut",
+        "Slice.windows",
+        "Slice.groupBy",
         "String.bytes",
         "String.chars",
         "Table.rows",

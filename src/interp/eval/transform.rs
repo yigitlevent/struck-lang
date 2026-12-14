@@ -49,6 +49,7 @@ impl<'a> Interpreter<'a> {
                     owned: false,
                     buffer: None,
                     steps: Vec::new(),
+                    groups: None,
                 };
                 let rest = vec![next()?];
                 self.consume(chain, name, rest, call, range)

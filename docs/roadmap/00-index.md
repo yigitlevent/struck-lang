@@ -19,7 +19,7 @@ The work still to do, in order. The design documents in [`docs/design/`](../desi
 | Standard library | [Numbers and math](02-standard-library.md#numbers-and-math) | Arithmetic traits and types, `Math`, conversions and statistics. | 4 |
 | Standard library | [Vectors and geometry](02-standard-library.md#vectors-and-geometry) | Small vectors, matrices, quaternions and shapes. | 3 |
 | Standard library | [Text and data formats](02-standard-library.md#text-and-data-formats) | Text operations, Unicode, regular expressions, CSV and JSON. | 5 |
-| Standard library | [Collections](02-standard-library.md#collections) | Maps, sets, queues and more sequence operations. | 3 |
+| Standard library | [Collections](02-standard-library.md#collections) | Maps, sets and queues. | 2 |
 | Standard library | [Hashing, random numbers and cryptography](02-standard-library.md#hashing-random-numbers-and-cryptography) | Checksums, generators, identifiers and the cryptographic primitives. | 2 |
 | Standard library | [Files, console and processes](02-standard-library.md#files-console-and-processes) | Readers and writers, files, paths, the console, the process and its children. | 7 |
 | Standard library | [Time](02-standard-library.md#time) | Instants, durations, dates and time zones. | 2 |
@@ -31,17 +31,17 @@ The work still to do, in order. The design documents in [`docs/design/`](../desi
 | Official packages | [Graphics and interface packages](03-official-packages.md#graphics-and-interface-packages) | Color, images, the GPU, text, 2D drawing, web views and browser components. | 7 |
 | Official packages | [Game and simulation packages](03-official-packages.md#game-and-simulation-packages) | Grids, noise, spatial structures and Steam. | 4 |
 | Concurrency | [Concurrency](04-concurrency.md) | Message passing, tasks, signals, atomics and thread tools. | 6 |
-| Performance | [Performance](05-performance.md) | Optimizations the compiler guarantees or reports, and the benchmark thresholds that check them. | 9 |
+| Performance | [Performance](05-performance.md) | Optimizations the compiler guarantees or reports, and the benchmark thresholds that check them. | 10 |
 | Targets | [Targets](06-targets.md) | More native targets, WebAssembly, JavaScript interop and the platform layer. | 8 |
 | Tooling | [Semantic model and agents](07-tooling.md#semantic-model-and-agents) | SAI operations, what the model holds, and the adapters agents use. | 5 |
 | Tooling | [Testing](07-tooling.md#testing) | What `struck test` runs, generates, reports and measures. | 8 |
-| Tooling | [Commands and distribution](07-tooling.md#commands-and-distribution) | The package manager, the remaining commands, the debugger and installers. | 8 |
+| Tooling | [Commands and distribution](07-tooling.md#commands-and-distribution) | The package manager, the remaining commands, the debugger and installers. | 9 |
 | Tooling | [Interop](07-tooling.md#interop) | Declarations written from or for C, Rust and TypeScript. | 3 |
 | Tooling | [Compiler internals](07-tooling.md#compiler-internals) | Check time, the interpreter and what lowering covers: no change to the language. | 4 |
 | Tooling | [Editor and formatting](07-tooling.md#editor-and-formatting) | Editor features served over the semantic model, other editors, and formatter rules. | 2 |
-| Bugs | [Bugs](08-bugs.md) | Defects with no feature to fix them in. | 0 |
+| Bugs | [Bugs](08-bugs.md) | Defects with no feature to fix them in. | 1 |
 | Self-hosting | [Self-hosting](12-self-hosting.md) | Parts of the runtime and the compiler written in Struck. | 9 |
-| **Total** | | | **141** |
+| **Total** | | | **142** |
 
 ## Columns and rules
 

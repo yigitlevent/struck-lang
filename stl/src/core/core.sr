@@ -108,6 +108,32 @@ impl<T> Slice<T> = {
   let splitAtMut(s, mid) { return Slice.splitAtMut(s, mid); }
   let swap(s, i, j) { return Slice.swap(s, i, j); }
 
+  let reverse(s) {
+    let n = Slice.len(s);
+
+    for (let mut i: usize = 0; i < n / 2; i = i + 1) {
+      Slice.swap(mut s, i, n - 1 - i);
+    }
+  }
+
+  let first(s) {
+    if (Slice.len(s) == 0) {
+      return Option.None;
+    }
+
+    return Option.Some { value: s[0] };
+  }
+
+  let last(s) {
+    let n = Slice.len(s);
+
+    if (n == 0) {
+      return Option.None;
+    }
+
+    return Option.Some { value: s[n - 1] };
+  }
+
   // A step's `Vec` is in `Global`: one allocation, none when it is empty.
   let map<U, F>(s, f) {
     let n = Slice.len(s);
@@ -238,6 +264,8 @@ impl<T> Slice<T> = {
   let sequenceMut(s) { return Slice.sequenceMut(s); }
   let chunks(s, size) { return Slice.chunks(s, size); }
   let chunksMut(s, size) { return Slice.chunksMut(s, size); }
+  let windows(s, size) { return Slice.windows(s, size); }
+  let groupBy<K, F>(s, key) { return Slice.groupBy(s, move key); }
 
   when Index<usize> {
     let index(this, at) { return this[at]; }
@@ -246,6 +274,100 @@ impl<T> Slice<T> = {
   when IndexMut<usize> {
     let indexMut(this, at) { return this[at]; }
   }
+}
+
+// An insertion sort that moves an element down only past a greater one,
+// so equal elements keep their order (02 §07.06.04).
+impl<T: Ord> Slice<T> = {
+  let sort(s) {
+    let n = Slice.len(s);
+
+    for (let mut i: usize = 1; i < n; i = i + 1) {
+      for (let mut j = i; j > 0 && orderOf(s[j], s[j - 1]) < 0; j = j - 1) {
+        Slice.swap(mut s, j, j - 1);
+      }
+    }
+  }
+
+  let binarySearch(s, value) {
+    let mut low: usize = 0;
+    let mut high = Slice.len(s);
+
+    while (low < high) {
+      let middle = low + (high - low) / 2;
+      let order = orderOf(s[middle], value);
+
+      if (order == 0) {
+        return Result.Ok { value: middle };
+      }
+
+      if (order < 0) {
+        low = middle + 1;
+      }
+      else {
+        high = middle;
+      }
+    }
+
+    return Result.Err { error: low };
+  }
+
+  let min(s) {
+    let n = Slice.len(s);
+
+    if (n == 0) {
+      return Option.None;
+    }
+
+    let mut best: usize = 0;
+
+    for (let mut i: usize = 1; i < n; i = i + 1) {
+      if (orderOf(s[i], s[best]) < 0) {
+        best = i;
+      }
+    }
+
+    return Option.Some { value: s[best] };
+  }
+
+  let max(s) {
+    let n = Slice.len(s);
+
+    if (n == 0) {
+      return Option.None;
+    }
+
+    let mut best: usize = 0;
+
+    for (let mut i: usize = 1; i < n; i = i + 1) {
+      if (orderOf(s[i], s[best]) > 0) {
+        best = i;
+      }
+    }
+
+    return Option.Some { value: s[best] };
+  }
+}
+
+impl<T: Eq> Slice<T> = {
+  let contains(s, value) {
+    for (let mut i: usize = 0; i < Slice.len(s); i = i + 1) {
+      if (s[i].eq(value)) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+}
+
+// `a.cmp(b)` as -1, 0 or 1.
+let orderOf<T: Ord>(a: T, b: T): i32 {
+  return match (a.cmp(b)) {
+    | Less    => { -1 }
+    | Equal   => { 0 }
+    | Greater => { 1 }
+  };
 }
 
 impl<T: Sum> Slice<T> = {
@@ -905,6 +1027,7 @@ impl<T> Sequence<T> = {
   let filter<F>(q, keep) { return Sequence.filter(move q, move keep); }
   let zip<U>(q, other) { return Sequence.zip(move q, move other); }
   let enumerate(q) { return Sequence.enumerate(move q); }
+  let takeWhile<F>(q, keep) { return Sequence.takeWhile(move q, move keep); }
   let fold<Acc, F>(q, init, f) { return Sequence.fold(move q, move init, move f); }
   let tryFold<Acc, E, F>(q, init, f) { return Sequence.tryFold(move q, move init, move f); }
   let tryForEach<E, F>(q, f) { return Sequence.tryForEach(move q, move f); }
@@ -914,10 +1037,60 @@ impl<T> Sequence<T> = {
   let all<F>(q, keep) { return Sequence.all(move q, move keep); }
   let count(q) { return Sequence.count(move q); }
   let collect(q) { return Sequence.collect(move q); }
+  let first(q) {
+    for (let x in q) {
+      return Option.Some { value: x };
+    }
+    return Option.None;
+  }
+  let last(q) {
+    let mut kept: Option<T> = Option.None;
+    for (let x in q) {
+      kept = Option.Some { value: x };
+    }
+    return kept;
+  }
 }
 
 impl<T: Number> Sequence<T> = {
   let sum(q) { return Sequence.sum(move q); }
+}
+
+impl<T: Eq> Sequence<T> = {
+  let contains(q, value) {
+    for (let x in q) {
+      if (x.eq(value)) {
+        return true;
+      }
+    }
+    return false;
+  }
+}
+
+impl<T: Ord> Sequence<T> = {
+  let min(q) { return bestOf(move q, -1); }
+  let max(q) { return bestOf(move q, 1); }
+}
+
+// The first of the least elements for a `side` of -1, or of the greatest
+// for 1: a later element replaces the kept one only when it orders `side`.
+let bestOf<T: Ord>(move q: Sequence<T>, side: i32): Option<T> {
+  let mut kept: Option<T> = Option.None;
+  for (let x in q) {
+    kept = match (kept) {
+      .Some(b) => { Option.Some { value: either(orderOf(x, b) == side, move x, move b) } }
+      .None => { Option.Some { value: x } }
+    };
+  }
+  return kept;
+}
+
+// `a` when `first` holds, else `b`; the other one is destroyed.
+let either<T>(first: bool, move a: T, move b: T): T {
+  if (first) {
+    return a;
+  }
+  return b;
 }
 
 impl<T> Option<T> = {

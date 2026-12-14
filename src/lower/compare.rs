@@ -46,7 +46,7 @@ impl<'a> FnLowerer<'_, 'a> {
         let (a, ty) = self.deref_all(a, a_ty);
         let (b, _) = self.deref_all(b, b_ty);
         let checked = self.checked_type(self.key(left.id));
-        self.compare_places(operator, (a, b, ty), checked, expression, loc)
+        self.compare_places(operator, (a, b, ty), checked, expression.span, loc)
     }
 
     /// Whether `left == right` compares a `String` with a `&str` (02
@@ -112,7 +112,7 @@ impl<'a> FnLowerer<'_, 'a> {
         operator: BinaryOperator,
         (a, b, ty): (Place, Place, IrType),
         mut checked: Option<Type>,
-        expression: &'a Expression,
+        span: Span,
         loc: Loc,
     ) -> Lowered<Value> {
         let equality = matches!(operator, BinaryOperator::Equal | BinaryOperator::NotEqual);
@@ -129,37 +129,26 @@ impl<'a> FnLowerer<'_, 'a> {
                 .contains_key(&(key.clone(), name.to_owned()))
             {
                 let owner = Type::Named(key, arguments.clone());
-                return self.compare_by_method(operator, owner, name, (a, b, ty), expression, loc);
+                return self.compare_by_method(operator, owner, name, (a, b, ty), span, loc);
             }
         }
         // A record's, a union's or a tuple's derived `eq` or `cmp` (01
         // §05.04.07).
         if let Some(checked) = checked.filter(|checked| self.cx.derives(checked, name)) {
-            let symbol = self
-                .cx
-                .derived_symbol(&checked, name, self.module, expression.span)?;
+            let symbol = self.cx.derived_symbol(&checked, name, self.module, span)?;
             return self.compare_with(
                 operator,
                 symbol,
                 ReceiverMode::Shared,
                 (a, b, ty),
                 name,
-                expression,
+                span,
                 loc,
             );
         }
         let order = self.local(IrType::Int(IntKind::U8), None);
         let done = self.new_block();
-        self.order_fields(
-            a,
-            b,
-            ty,
-            order,
-            done,
-            (DEPTH, equality),
-            expression.span,
-            loc,
-        )?;
+        self.order_fields(a, b, ty, order, done, (DEPTH, equality), span, loc)?;
         self.set_order(order, EQUAL, loc);
         self.terminate(TerminatorKind::Goto(done), loc);
         self.switch_to(done);
@@ -197,7 +186,7 @@ impl<'a> FnLowerer<'_, 'a> {
         owner: Type,
         name: &str,
         (a, b, ty): (Place, Place, IrType),
-        expression: &'a Expression,
+        span: Span,
         loc: Loc,
     ) -> Lowered<Value> {
         let Type::Named(key, arguments) = &owner else {
@@ -214,8 +203,8 @@ impl<'a> FnLowerer<'_, 'a> {
         let symbol = self
             .cx
             .method_symbol(key, name, arguments)
-            .map_err(|error| self.at(expression.span, error))?;
-        self.compare_with(operator, symbol, mode, (a, b, ty), name, expression, loc)
+            .map_err(|error| self.at(span, error))?;
+        self.compare_with(operator, symbol, mode, (a, b, ty), name, span, loc)
     }
 
     /// `a op b` by calling `symbol`, an `eq` or a `cmp` that takes `this`
@@ -228,7 +217,7 @@ impl<'a> FnLowerer<'_, 'a> {
         mode: ReceiverMode,
         (a, b, ty): (Place, Place, IrType),
         name: &str,
-        expression: &'a Expression,
+        span: Span,
         loc: Loc,
     ) -> Lowered<Value> {
         let this = match mode {
@@ -263,7 +252,7 @@ impl<'a> FnLowerer<'_, 'a> {
             );
             self.cx
                 .ir_type(&ordering)
-                .map_err(|message| self.error(expression.span, message))?
+                .map_err(|message| self.error(span, message))?
         };
         let destination = self.local(result.clone(), None);
         let next = self.new_block();

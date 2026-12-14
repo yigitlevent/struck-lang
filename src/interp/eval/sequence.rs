@@ -29,6 +29,7 @@ fn sequence<'a>(items: Vec<Value<'a>>, owned: bool) -> Value<'a> {
         owned,
         buffer: None,
         steps: Vec::new(),
+        groups: None,
     };
     Value::Sequence(Rc::new(Lazy(RefCell::new(Some(chain)))))
 }
@@ -93,6 +94,45 @@ impl<'a> Interpreter<'a> {
                     .collect();
                 Ok(sequence(chunks, false))
             }
+            // Each window is a sub-slice of `size` neighbours, one at
+            // each index; a size of 0 aborts (02 §07.06.04).
+            ("Slice", "windows") => {
+                let (container, start, end) = self.extent(&self.target(&first)?)?;
+                let size = match next()? {
+                    Value::Int(size, _) => usize::try_from(size).unwrap_or(0),
+                    other => return fault(format!("a window size `{other}`")),
+                };
+                if size == 0 {
+                    return Err(Flow::Abort(Abort::Panic {
+                        message: "a window size of 0".to_owned(),
+                        range,
+                    }));
+                }
+                let windows = (start..end)
+                    .take_while(|low| low + size <= end)
+                    .map(|low| Value::Ref(container.step(Step::Slice(low, low + size))))
+                    .collect();
+                Ok(sequence(windows, false))
+            }
+            // Each run of neighbours whose keys are equal is a sub-slice,
+            // found as the sequence is pulled (02 §07.06.04).
+            ("Slice", "groupBy") => {
+                let (container, start, end) = self.extent(&self.target(&first)?)?;
+                let key = next()?;
+                let chain = Chain {
+                    items: Vec::new().into_iter(),
+                    owned: false,
+                    buffer: None,
+                    steps: Vec::new(),
+                    groups: Some(Box::new(super::fused::Groups {
+                        container,
+                        at: start,
+                        end,
+                        key,
+                    })),
+                };
+                Ok(Value::Sequence(Rc::new(Lazy(RefCell::new(Some(chain))))))
+            }
             ("String", "bytes") => {
                 let byte = IntType::of(&Type::Integer {
                     signed: false,
@@ -128,13 +168,14 @@ impl<'a> Interpreter<'a> {
                 let items = self.with_items(&place, |items, _| std::mem::take(items))?;
                 Ok(sequence(items, true))
             }
-            ("Sequence", "map" | "filter" | "zip" | "enumerate") => {
+            ("Sequence", "map" | "filter" | "zip" | "enumerate" | "takeWhile") => {
                 let mut chain = self.take_sequence(first)?;
                 let pull = match name {
                     "map" => Pull::Map(next()?),
                     // A predicate gets `&T` (03 §09.04).
                     "filter" => Pull::Filter(next()?, false),
                     "zip" => Pull::ZipSequence(Box::new(self.take_sequence(next()?)?)),
+                    "takeWhile" => Pull::TakeWhile(next()?, false),
                     _ => Pull::Enumerate,
                 };
                 chain.steps.push((pull, 0));

@@ -25,13 +25,16 @@ pub(super) enum Pull<'a> {
     /// `Sequence.zip`: the other sequence, pulled as they pair.
     ZipSequence(Box<Chain<'a>>),
     Enumerate,
+    /// `Sequence.takeWhile`: the predicate, and whether an element has
+    /// failed it, after which the step passes nothing on (03 §09.04.03).
+    TakeWhile(Value<'a>, bool),
 }
 
 impl<'a> Pull<'a> {
     /// The function the step holds, if any.
     fn function(self) -> Option<Value<'a>> {
         match self {
-            Pull::Map(f) | Pull::Filter(f, _) => Some(f),
+            Pull::Map(f) | Pull::Filter(f, _) | Pull::TakeWhile(f, _) => Some(f),
             _ => None,
         }
     }
@@ -50,6 +53,18 @@ pub(crate) struct Chain<'a> {
     pub(super) buffer: Option<Buffer>,
     /// Each step, with how many elements have reached it.
     pub(super) steps: Vec<(Pull<'a>, usize)>,
+    /// `Slice.groupBy`'s runs, found one at a time in place of `items`.
+    pub(super) groups: Option<Box<Groups<'a>>>,
+}
+
+/// `Slice.groupBy` as it runs: each run is the neighbours from `at` on
+/// whose key equals the first one's (02 §07.06.04).
+pub(super) struct Groups<'a> {
+    /// The slice's elements, from `at` up to `end`.
+    pub(super) container: Place<'a>,
+    pub(super) at: usize,
+    pub(super) end: usize,
+    pub(super) key: Value<'a>,
 }
 
 /// What a step did with an element.
@@ -283,6 +298,7 @@ impl<'a> Interpreter<'a> {
                 owned: false,
                 buffer: None,
                 steps: Vec::new(),
+                groups: None,
             }
         } else {
             match super::collections::into_elements(source) {
@@ -291,6 +307,7 @@ impl<'a> Interpreter<'a> {
                     owned: true,
                     buffer: Some(buffer),
                     steps: Vec::new(),
+                    groups: None,
                 },
                 Err(other) => return fault(format!("a chain over `{other}`")),
             }
@@ -342,6 +359,7 @@ impl<'a> Interpreter<'a> {
                 owned: false,
                 buffer: None,
                 steps: Vec::new(),
+                groups: None,
             },
         ));
         match pulled {
@@ -375,8 +393,14 @@ impl<'a> Interpreter<'a> {
         chain: &mut Chain<'a>,
         range: &SourceRange,
     ) -> Eval<'a, Option<Value<'a>>> {
-        'elements: for item in chain.items.by_ref() {
-            let mut value = item;
+        'elements: loop {
+            let next = match &mut chain.groups {
+                Some(groups) => self.next_group(groups, range)?,
+                None => chain.items.next(),
+            };
+            let Some(mut value) = next else {
+                break;
+            };
             for (step, reached) in &mut chain.steps {
                 let index = *reached;
                 *reached += 1;
@@ -389,6 +413,50 @@ impl<'a> Interpreter<'a> {
             return Ok(Some(value));
         }
         Ok(None)
+    }
+
+    /// The next run of `groups`, as a sub-slice.
+    fn next_group(
+        &mut self,
+        groups: &mut Groups<'a>,
+        range: &SourceRange,
+    ) -> Eval<'a, Option<Value<'a>>> {
+        if groups.at >= groups.end {
+            return Ok(None);
+        }
+        let low = groups.at;
+        let first = self.key_at(groups, low, range)?;
+        let mut high = low + 1;
+        while high < groups.end {
+            let key = self.key_at(groups, high, range)?;
+            let same = self.comparison(
+                BinaryOperator::Equal,
+                first.clone(),
+                key.clone(),
+                range.clone(),
+            )?;
+            self.release(key)?;
+            if !same {
+                break;
+            }
+            high += 1;
+        }
+        self.release(first)?;
+        groups.at = high;
+        Ok(Some(Value::Ref(
+            groups.container.step(Step::Slice(low, high)),
+        )))
+    }
+
+    /// The key of the element at `index`.
+    fn key_at(
+        &mut self,
+        groups: &Groups<'a>,
+        index: usize,
+        range: &SourceRange,
+    ) -> Eval<'a, Value<'a>> {
+        let element = Value::Ref(groups.container.step(Step::Index(index)));
+        self.call_callee(groups.key.clone(), vec![element], range.clone(), false)
     }
 
     /// Takes `value`, the `index`th element to reach `step`, through it.
@@ -438,6 +506,20 @@ impl<'a> Interpreter<'a> {
                 }
             },
             Pull::Enumerate => Through::Value(pair(usize_value(index), value)),
+            Pull::TakeWhile(test, ended) => {
+                if *ended {
+                    self.release(value)?;
+                    return Ok(Through::End);
+                }
+                let (holds, value) = self.lend_to(test, value, range)?;
+                if holds {
+                    Through::Value(value)
+                } else {
+                    *ended = true;
+                    self.release(value)?;
+                    Through::End
+                }
+            }
         })
     }
 
@@ -476,6 +558,9 @@ impl<'a> Interpreter<'a> {
             self.free(&buffer);
         }
         let mut functions = Vec::new();
+        if let Some(groups) = chain.groups {
+            functions.push(groups.key);
+        }
         for (step, _) in chain.steps {
             match step {
                 Pull::ZipOwned(other, buffer) => {

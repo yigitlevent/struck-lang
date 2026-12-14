@@ -279,6 +279,32 @@ fn accepts_a_fused_chain_that_stops_at_an_err() {
     }
 }
 
+/// A chain with `takeWhile` lowers to one loop (03 §09.04.03): `small`
+/// calls no `Sequence` operation and boxes no sequence.
+#[test]
+fn accepts_a_take_while_chain_as_one_loop() {
+    let program = lower_source(
+        "let small(mut v: Vec<i32>): usize {\
+           return Vec.drain(mut v) |> Sequence.takeWhile((x: i32) => { return x < 3; }) |> Sequence.count();\
+         }\
+         let main(): i32 {\
+           let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1); Vec.push(mut v, 5); Vec.push(mut v, 2);\
+           if (small(mut v) == 1) { return 1; } return 0;\
+         }",
+        "main",
+    )
+    .unwrap();
+    let text = crate::ir::print_module(&program.module);
+    let start = text.find("fn @_S.main.small(").expect("`small` is lowered");
+    let body = &text[start..start + text[start..].find("\n}\n").unwrap()];
+    for call in ["Sequence.", "box dyn", "struck_alloc"] {
+        assert!(
+            !body.contains(call),
+            "the takeWhile chain calls `{call}`: {body}"
+        );
+    }
+}
+
 /// A fused chain lowers to one loop with no intermediate allocation: its
 /// function calls no `Vec` operation and resizes no buffer.
 #[test]
@@ -445,6 +471,8 @@ const PLACEHOLDER_SAMPLES: &[(&str, &str, &str)] = &[
     ("Slice", "sequence", "let m = Slice.sequence(v) |> Sequence.count();"),
     ("Slice", "sequenceMut", "for (let x in Slice.sequenceMut(mut v)) { x = x + 1; }"),
     ("Slice", "chunks", "for (let c in Slice.chunks(v, 2)) { let m = c[0]; }"),
+    ("Slice", "windows", "for (let c in Slice.windows(v, 2)) { let m = c[0]; }"),
+    ("Slice", "groupBy", "let m = Slice.groupBy(v, (x: i64) => { return x / 2; }) |> Sequence.count();"),
     ("Slice", "chunksMut", "for (let c in Slice.chunksMut(mut v, 2)) { c[0] = 0; }"),
     ("String", "len", "let m = String.len(\"abc\");"),
     ("String", "fromUtf8Lossy", "let m = String.fromUtf8Lossy(b);"),
@@ -460,6 +488,7 @@ const PLACEHOLDER_SAMPLES: &[(&str, &str, &str)] = &[
     ("Sequence", "filter", "let m = Vec.drain(mut v) |> Sequence.filter((x: i64) => { return x > 1; }) |> Sequence.count();"),
     ("Sequence", "zip", "let m = Vec.drain(mut v) |> Sequence.zip(Vec.drain(mut w)) |> Sequence.count();"),
     ("Sequence", "enumerate", "let m = Vec.drain(mut v) |> Sequence.enumerate() |> Sequence.count();"),
+    ("Sequence", "takeWhile", "let m = Vec.drain(mut v) |> Sequence.takeWhile((x: i64) => { return x < 3; }) |> Sequence.count();"),
     ("Sequence", "fold", "let m = Vec.drain(mut v) |> Sequence.fold(0i64, (a: i64, x: i64) => { return a + x; });"),
     ("Slice", "tryForEach", "let m: Result<unit, i64> = Slice.tryForEach(v, (x: i64) => { if (x > 2) { return .Err(x); } return .Ok(print(\"x\")); });"),
     ("Sequence", "tryFold", "let m: Result<i64, i64> = Vec.drain(mut v) |> Sequence.tryFold(0i64, (a: i64, x: i64) => { if (x > 2) { return .Err(x); } return .Ok(a + x); });"),

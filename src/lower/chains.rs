@@ -120,6 +120,15 @@ pub(super) struct Callable {
     pub(super) ty: Type,
 }
 
+/// `Slice.groupBy`'s key function, with its result's checked type, for
+/// its `eq`, and IR type.
+#[derive(Clone)]
+struct GroupKey {
+    function: Callable,
+    ty: Type,
+    ir: IrType,
+}
+
 /// Where a chain's elements come from.
 #[derive(Clone)]
 enum Source {
@@ -131,8 +140,21 @@ enum Source {
     /// The elements a `Vec.drain` moved out of the `Vec` behind `vec`,
     /// whose count is now 0 and which keeps its buffer.
     Drained { vec: u32, count: u32 },
-    /// Sub-slices of `size` elements of a slice, the last one shorter.
-    Chunks { view: u32, size: u32, mutable: bool },
+    /// Sub-slices of `size` elements of a slice, the last one shorter; or,
+    /// for `windows`, one of `size` neighbours at each index (02 §07.06.04).
+    Chunks {
+        view: u32,
+        size: u32,
+        mutable: bool,
+        windows: bool,
+    },
+    /// `Slice.groupBy`: each run of neighbours of the slice in `view`
+    /// whose keys equal the run's first one, as a sub-slice (02 §07.06.04).
+    Groups {
+        view: u32,
+        key: Box<GroupKey>,
+        span: Span,
+    },
     /// The bytes or characters of a `&str`.
     Text { text: u32, chars: bool },
     /// Row views of the table behind `table`; `view` is the view's record
@@ -165,6 +187,9 @@ enum Step {
     ZipChain(Box<Plan>),
     /// The count of elements that reached it.
     Enumerate,
+    /// `Sequence.takeWhile`: the predicate, which gets a reference to the
+    /// element; the first element it rejects ends the chain (03 §09.04.03).
+    TakeWhile(Callable),
 }
 
 /// A chain with its source and step arguments evaluated: a sequence, or a
@@ -192,6 +217,7 @@ impl Plan {
                     out.push(*size);
                 }
             }
+            Source::Groups { view, key, .. } => out.extend([*view, key.function.local]),
             Source::Owned { vec } => out.push(*vec),
             Source::Drained { vec, count } => out.extend([*vec, *count]),
             Source::Text { text, .. } => out.push(*text),
@@ -201,7 +227,7 @@ impl Plan {
         }
         for (step, count) in &self.steps {
             match step {
-                Step::Map(f, _) | Step::Filter(f, _) => out.push(f.local),
+                Step::Map(f, _) | Step::Filter(f, _) | Step::TakeWhile(f) => out.push(f.local),
                 Step::ZipRefs { view } => out.push(*view),
                 Step::ZipOwned { vec, at } => out.extend([*vec, *at]),
                 Step::ZipChain(other) => other.locals(out),
@@ -223,7 +249,11 @@ impl Plan {
         }
         match &self.source {
             Source::Refs { .. } | Source::Rows { .. } => Some(None),
-            Source::Chunks { size, .. } => Some(Some(*size)),
+            Source::Chunks {
+                size,
+                windows: false,
+                ..
+            } => Some(Some(*size)),
             _ => None,
         }
     }
@@ -242,6 +272,10 @@ impl Plan {
                 at(view);
                 at(size);
             }
+            Source::Groups { view, key, .. } => {
+                at(view);
+                at(&mut key.function.local);
+            }
             Source::Owned { vec } => at(vec),
             Source::Drained { vec, count } => {
                 at(vec);
@@ -257,7 +291,7 @@ impl Plan {
         }
         for (step, count) in &mut self.steps {
             match step {
-                Step::Map(f, _) | Step::Filter(f, _) => at(&mut f.local),
+                Step::Map(f, _) | Step::Filter(f, _) | Step::TakeWhile(f) => at(&mut f.local),
                 Step::ZipRefs { view } => at(view),
                 Step::ZipOwned { vec, at: index } => {
                     at(vec);
@@ -363,6 +397,11 @@ impl<'a> FnLowerer<'_, 'a> {
             return Ok(None);
         };
         if stage.namespace == "Sequence" && stage.is_consumer() {
+            // A consumer written in Struck is an ordinary call: its
+            // sequence is a value (04 §11.02).
+            if self.has_prelude_body(&stage) {
+                return Ok(None);
+            }
             let Some(plan) = self.plan_of(stage.source, true)? else {
                 return Ok(Some(None));
             };
@@ -728,7 +767,8 @@ impl<'a> FnLowerer<'_, 'a> {
                     IrType::ptr(mutable, *element),
                 )
             }
-            ("Slice", "chunks" | "chunksMut") => {
+            ("Slice", "chunks" | "chunksMut" | "windows") => {
+                let windows = stage.operation == "windows";
                 let IrType::Slice(element) = target else {
                     return Err(self.error(span, "chunks of a value that isn't a slice"));
                 };
@@ -749,11 +789,14 @@ impl<'a> FnLowerer<'_, 'a> {
                     ),
                     loc,
                 );
+                let message = if windows {
+                    "a window size of 0"
+                } else {
+                    "a chunk size of 0"
+                };
                 self.abort_if(
                     zero,
-                    AbortKind::Panic(Operand::Const(Constant::Str(
-                        "a chunk size of 0".to_owned(),
-                    ))),
+                    AbortKind::Panic(Operand::Const(Constant::Str(message.to_owned()))),
                     loc,
                 );
                 (
@@ -761,8 +804,33 @@ impl<'a> FnLowerer<'_, 'a> {
                         view: holder,
                         size,
                         mutable,
+                        windows,
                     },
                     IrType::ptr(mutable, IrType::Slice(element)),
+                )
+            }
+            ("Slice", "groupBy") => {
+                let IrType::Slice(element) = target else {
+                    return Err(self.error(span, "runs of a value that isn't a slice"));
+                };
+                let Some(key) = self.callable(stage.arguments.first().copied(), span)? else {
+                    return Ok(None);
+                };
+                let Some(key_type) = callable_result(&key.ty) else {
+                    return Err(self.error(span, "a key function with no result type"));
+                };
+                let key_ir = self.ir_type(&key_type, span)?;
+                (
+                    Source::Groups {
+                        view: holder,
+                        key: Box::new(GroupKey {
+                            function: key,
+                            ty: key_type,
+                            ir: key_ir,
+                        }),
+                        span,
+                    },
+                    IrType::ptr(false, IrType::Slice(element)),
                 )
             }
             ("String", "bytes" | "chars") => {
@@ -831,15 +899,17 @@ impl<'a> FnLowerer<'_, 'a> {
         let span = stage.expression.span;
         let loc = self.loc(span);
         let step = match stage.operation {
-            "map" | "filter" => {
+            "map" | "filter" | "takeWhile" => {
                 let Some(callable) = self.callable(stage.arguments.first().copied(), span)? else {
                     return Ok(false);
                 };
-                if stage.operation == "map" {
-                    let out = self.element_of(stage.expression)?;
-                    Step::Map(callable, out)
-                } else {
-                    Step::Filter(callable, stage.namespace == "Slice")
+                match stage.operation {
+                    "map" => {
+                        let out = self.element_of(stage.expression)?;
+                        Step::Map(callable, out)
+                    }
+                    "filter" => Step::Filter(callable, stage.namespace == "Slice"),
+                    _ => Step::TakeWhile(callable),
                 }
             }
             "zip" | "zipMut" => {
@@ -931,9 +1001,9 @@ impl<'a> FnLowerer<'_, 'a> {
         self.assign(Place::local(index), Rvalue::Use(from), loc);
         let length = self.local(USIZE, None);
         let len = match &plan.source {
-            Source::Refs { view, .. } | Source::Chunks { view, .. } => {
-                Rvalue::Length(Operand::Copy(Place::local(*view)))
-            }
+            Source::Refs { view, .. }
+            | Source::Chunks { view, .. }
+            | Source::Groups { view, .. } => Rvalue::Length(Operand::Copy(Place::local(*view))),
             Source::Text { text, .. } => Rvalue::Length(Operand::Copy(Place::local(*text))),
             Source::Owned { vec } => Rvalue::Use(Operand::Copy(field(*vec, 1))),
             Source::Drained { count, .. } => Rvalue::Use(Operand::Copy(Place::local(*count))),
@@ -942,6 +1012,14 @@ impl<'a> FnLowerer<'_, 'a> {
             Source::Count { last, .. } => Rvalue::Use(Operand::Copy(Place::local(*last))),
         };
         self.assign(Place::local(length), len, loc);
+        if let Source::Chunks {
+            size,
+            windows: true,
+            ..
+        } = plan.source
+        {
+            self.window_count(length, size, loc);
+        }
         plan.cursor = Some((index, length));
         for (step, count) in &mut plan.steps {
             if let Step::ZipChain(other) = step {
@@ -951,6 +1029,57 @@ impl<'a> FnLowerer<'_, 'a> {
             self.assign(Place::local(local), Rvalue::Use(zero.clone()), loc);
             *count = Some(local);
         }
+    }
+
+    /// `windows`' count of windows into `length`, which holds the slice's
+    /// length: `length - size + 1`, or 0 when the slice is shorter.
+    fn window_count(&mut self, length: u32, size: u32, loc: Loc) {
+        let short = self.temp(
+            IrType::Bool,
+            Rvalue::Compare(
+                CmpOp::Lt,
+                Operand::Copy(Place::local(length)),
+                Operand::Copy(Place::local(size)),
+            ),
+            loc,
+        );
+        let (none, some, join) = (self.new_block(), self.new_block(), self.new_block());
+        self.terminate(
+            TerminatorKind::Branch {
+                condition: short,
+                then: none,
+                otherwise: some,
+            },
+            loc,
+        );
+        self.switch_to(none);
+        self.assign(
+            Place::local(length),
+            Rvalue::Use(Operand::Const(Constant::Int(0, IntKind::Usize))),
+            loc,
+        );
+        self.goto(join, loc);
+        self.switch_to(some);
+        let rest = self.temp(
+            USIZE,
+            Rvalue::Binary(
+                BinOp::Sub,
+                Operand::Copy(Place::local(length)),
+                Operand::Copy(Place::local(size)),
+            ),
+            loc,
+        );
+        self.assign(
+            Place::local(length),
+            Rvalue::Binary(
+                BinOp::Add,
+                rest,
+                Operand::Const(Constant::Int(1, IntKind::Usize)),
+            ),
+            loc,
+        );
+        self.goto(join, loc);
+        self.switch_to(join);
     }
 
     /// Emits the code that takes the plan's next element through its
@@ -969,6 +1098,8 @@ impl<'a> FnLowerer<'_, 'a> {
         let ty = plan.element.clone();
         let value = if let Source::Dynamic { seq } = plan.source {
             self.dynamic_next(seq, &ty, end, loc)?
+        } else if let Source::Groups { .. } = plan.source {
+            self.group_next(&plan.source, index, length, end, loc)?
         } else {
             self.indexed_next(&plan.source, index, length, &ty, end, loc)
         };
@@ -1049,6 +1180,23 @@ impl<'a> FnLowerer<'_, 'a> {
                     self.switch_to(skip);
                     self.destroy(value, &ty, loc);
                     self.goto(head, loc);
+                    self.switch_to(keep);
+                }
+                Step::TakeWhile(test) => {
+                    let holds = self.predicate(test, value, &ty, true, loc);
+                    let keep = self.new_block();
+                    let stop = self.new_block();
+                    self.terminate(
+                        TerminatorKind::Branch {
+                            condition: holds,
+                            then: keep,
+                            otherwise: stop,
+                        },
+                        loc,
+                    );
+                    self.switch_to(stop);
+                    self.destroy(value, &ty, loc);
+                    self.goto(end, loc);
                     self.switch_to(keep);
                 }
                 Step::ZipRefs { view } => {
@@ -1144,6 +1292,156 @@ impl<'a> FnLowerer<'_, 'a> {
         Ok((value, ty))
     }
 
+    /// The next run of a `Slice.groupBy`, or a jump to `end`: the cursor
+    /// moves past each neighbour whose key equals the run's first one.
+    fn group_next(
+        &mut self,
+        source: &Source,
+        index: u32,
+        length: u32,
+        end: u32,
+        loc: Loc,
+    ) -> Lowered<u32> {
+        let Source::Groups { view, key, span } = source.clone() else {
+            unreachable!("a plan over runs");
+        };
+        let GroupKey {
+            function: key,
+            ty: key_type,
+            ir: key_ir,
+        } = *key;
+        let more = self.below(index, length, loc);
+        let inside = self.new_block();
+        self.terminate(
+            TerminatorKind::Branch {
+                condition: more,
+                then: inside,
+                otherwise: end,
+            },
+            loc,
+        );
+        self.switch_to(inside);
+        let low = self.usize_local(Operand::Copy(Place::local(index)), span);
+        let first = self.local(key_ir.clone(), None);
+        let computed = self.key_at(&key, view, index, &key_ir, loc);
+        self.assign(Place::local(first), Rvalue::Use(computed), loc);
+        self.increment(index, loc);
+        let (scan, body, done) = (self.new_block(), self.new_block(), self.new_block());
+        self.goto(scan, loc);
+        self.switch_to(scan);
+        let more = self.below(index, length, loc);
+        self.terminate(
+            TerminatorKind::Branch {
+                condition: more,
+                then: body,
+                otherwise: done,
+            },
+            loc,
+        );
+        self.switch_to(body);
+        let next = self.local(key_ir.clone(), None);
+        let computed = self.key_at(&key, view, index, &key_ir, loc);
+        self.assign(Place::local(next), Rvalue::Use(computed), loc);
+        let same = if matches!(key_ir, IrType::Int(_) | IrType::Bool | IrType::Char) {
+            self.temp(
+                IrType::Bool,
+                Rvalue::Compare(
+                    CmpOp::Eq,
+                    Operand::Copy(Place::local(first)),
+                    Operand::Copy(Place::local(next)),
+                ),
+                loc,
+            )
+        } else {
+            let (a, ty) = self.deref_all(Place::local(first), key_ir.clone());
+            let (b, _) = self.deref_all(Place::local(next), key_ir.clone());
+            let Some(same) =
+                self.compare_places(BinaryOperator::Equal, (a, b, ty), Some(key_type), span, loc)?
+            else {
+                return Err(self.error_at(loc, "a key comparison that diverges"));
+            };
+            same
+        };
+        let (equal, differ) = (self.new_block(), self.new_block());
+        self.terminate(
+            TerminatorKind::Branch {
+                condition: same,
+                then: equal,
+                otherwise: differ,
+            },
+            loc,
+        );
+        self.switch_to(differ);
+        self.destroy(next, &key_ir, loc);
+        self.goto(done, loc);
+        self.switch_to(equal);
+        self.destroy(next, &key_ir, loc);
+        self.increment(index, loc);
+        self.goto(scan, loc);
+        self.switch_to(done);
+        self.destroy(first, &key_ir, loc);
+        let count = self.temp(
+            USIZE,
+            Rvalue::Binary(
+                BinOp::Sub,
+                Operand::Copy(Place::local(index)),
+                Operand::Copy(Place::local(low)),
+            ),
+            loc,
+        );
+        let mut start = Place::local(view);
+        start.projections.push(Projection::Deref);
+        start.projections.push(Projection::Index(low));
+        let element = self.locals[view as usize].ty.clone();
+        let value = self.local(element, None);
+        self.assign(
+            Place::local(value),
+            Rvalue::MakeSlice {
+                kind: SliceKind::Shared,
+                start,
+                length: count,
+            },
+            loc,
+        );
+        Ok(value)
+    }
+
+    /// `index < length`, for two `usize` locals.
+    fn below(&mut self, index: u32, length: u32, loc: Loc) -> Operand {
+        self.temp(
+            IrType::Bool,
+            Rvalue::Compare(
+                CmpOp::Lt,
+                Operand::Copy(Place::local(index)),
+                Operand::Copy(Place::local(length)),
+            ),
+            loc,
+        )
+    }
+
+    /// The key function's result for a reference to the slice element at
+    /// `index`.
+    fn key_at(&mut self, key: &Callable, view: u32, index: u32, ty: &IrType, loc: Loc) -> Operand {
+        let IrType::Ptr { target, .. } = self.locals[view as usize].ty.clone() else {
+            unreachable!("runs of a slice view");
+        };
+        let IrType::Slice(element) = *target else {
+            unreachable!("runs of a slice view");
+        };
+        let mut at = Place::local(view);
+        at.projections.push(Projection::Deref);
+        at.projections.push(Projection::Index(index));
+        let argument = self.temp(
+            IrType::ptr(false, *element),
+            Rvalue::Ref {
+                mutable: false,
+                place: at,
+            },
+            loc,
+        );
+        self.call_value(key, vec![argument], ty.clone(), loc)
+    }
+
     /// Ends the chain at `end` when `at` has reached `length`, destroying
     /// the element in hand.
     fn until(&mut self, at: u32, length: Operand, value: u32, ty: &IrType, end: u32, loc: Loc) {
@@ -1179,6 +1477,7 @@ impl<'a> FnLowerer<'_, 'a> {
     ) -> Rvalue {
         match source {
             Source::Dynamic { .. } => unreachable!("a sequence made elsewhere isn't indexed"),
+            Source::Groups { .. } => unreachable!("runs are found as they are pulled"),
             Source::Count { .. } => Rvalue::Use(Operand::Copy(Place::local(index))),
             Source::Refs { view, mutable } => {
                 let mut at = Place::local(*view);
@@ -1234,6 +1533,26 @@ impl<'a> FnLowerer<'_, 'a> {
                 view,
                 size,
                 mutable,
+                windows: true,
+            } => {
+                let mut start = Place::local(*view);
+                start.projections.push(Projection::Deref);
+                start.projections.push(Projection::Index(index));
+                Rvalue::MakeSlice {
+                    kind: if *mutable {
+                        SliceKind::Mutable
+                    } else {
+                        SliceKind::Shared
+                    },
+                    start,
+                    length: Operand::Copy(Place::local(*size)),
+                }
+            }
+            Source::Chunks {
+                view,
+                size,
+                mutable,
+                windows: false,
             } => {
                 let rest = self.temp(
                     USIZE,
@@ -1350,6 +1669,9 @@ impl<'a> FnLowerer<'_, 'a> {
             _ => {}
         }
         let mut functions = Vec::new();
+        if let Source::Groups { key, .. } = &plan.source {
+            functions.push(key.function.local);
+        }
         for (step, _) in plan.steps {
             match step {
                 Step::ZipOwned { vec, at } => {
@@ -1365,7 +1687,9 @@ impl<'a> FnLowerer<'_, 'a> {
                     self.drop_local(vec, loc);
                 }
                 Step::ZipChain(other) => self.close(*other, loc),
-                Step::Map(f, _) | Step::Filter(f, _) => functions.push(f.local),
+                Step::Map(f, _) | Step::Filter(f, _) | Step::TakeWhile(f) => {
+                    functions.push(f.local)
+                }
                 _ => {}
             }
         }
@@ -2180,5 +2504,20 @@ fn float_zero(ty: &IrType) -> Operand {
     match ty {
         IrType::Float(kind) => Operand::Const(Constant::Float(0.0, *kind)),
         _ => Operand::Const(Constant::Float(0.0, FloatKind::F64)),
+    }
+}
+
+/// The result type of a function value's checked type, through any
+/// references or box.
+fn callable_result(ty: &Type) -> Option<Type> {
+    match ty {
+        Type::Reference { target, .. } => callable_result(target),
+        Type::Named(key, arguments) if crate::typecheck::is_box(key) => {
+            callable_result(arguments.first()?)
+        }
+        Type::Function(_, result)
+        | Type::Closure { result, .. }
+        | Type::DynamicFunction { result, .. } => Some((**result).clone()),
+        _ => None,
     }
 }
