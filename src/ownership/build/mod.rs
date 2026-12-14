@@ -482,11 +482,6 @@ fn box_arguments(ty: &Type) -> Option<&[Type]> {
 /// The values a conditional, `if` or `match` may give: its branches' tails.
 fn branch_values(value: &Expression) -> Option<Vec<&Expression>> {
     match &value.kind {
-        ExpressionKind::Conditional {
-            then_value,
-            else_value,
-            ..
-        } => Some(vec![then_value, else_value]),
         ExpressionKind::If {
             then_block,
             else_block,

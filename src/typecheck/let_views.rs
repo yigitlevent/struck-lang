@@ -472,15 +472,6 @@ impl UseWalker<'_> {
                 self.expression(left, Context::Read);
                 self.expression(right, Context::Read);
             }
-            ExpressionKind::Conditional {
-                condition,
-                then_value,
-                else_value,
-            } => {
-                self.expression(condition, Context::Read);
-                self.expression(then_value, Context::Read);
-                self.expression(else_value, Context::Read);
-            }
             ExpressionKind::Tuple(elements) | ExpressionKind::ArrayLiteral(elements) => {
                 for element in elements {
                     self.expression(element, Context::Read);

@@ -19,7 +19,7 @@ fn accepts_loops_conditions_and_compound_assignment_natively() {
            let mut n = 3;\
            while (n > 0) { n -= 1; total = total + 10; }\
            if (total == 340) { total = total * 2; } else { total = 0; }\
-           let parity = total % 2 == 0 ? 1 : 0;\
+           let parity = if (total % 2 == 0) { 1 } else { 0 };\
            return total + parity;\
          }",
         "681",
@@ -42,7 +42,7 @@ fn accepts_a_for_loop_over_a_range_natively() {
 #[test]
 fn accepts_recursion_and_nested_functions_natively() {
     returns(
-        "let fact(n: i64): i64 { return n <= 1 ? 1 : n * fact(n - 1); }\
+        "let fact(n: i64): i64 { return if (n <= 1) { 1 } else { n * fact(n - 1) }; }\
          let main(): i64 {\
            let thrice(x: i64): i64 { let twice = x * 2; return twice + x; }\
            return fact(20) / 1000000 + thrice(7);\
@@ -124,7 +124,7 @@ fn accepts_short_circuiting_natively() {
            let a = false && boom();\
            let b = true || boom();\
            let c = true && !false;\
-           return (a ? 1 : 0) + (b ? 10 : 0) + (c ? 100 : 0);\
+           return (if (a) { 1 } else { 0 }) + (if (b) { 10 } else { 0 }) + (if (c) { 100 } else { 0 });\
          }",
         "110",
     );
@@ -179,7 +179,7 @@ fn accepts_float_arithmetic_and_comparisons_natively() {
     );
     returns(
         "let main(): i32 { let nan = 0.0 / 0.0;\
-           return (nan == nan ? 1 : 0) + (nan != nan ? 10 : 0) + (nan < 1.0 ? 100 : 0) + (nan >= 1.0 ? 1000 : 0); }",
+           return (if (nan == nan) { 1 } else { 0 }) + (if (nan != nan) { 10 } else { 0 }) + (if (nan < 1.0) { 100 } else { 0 }) + (if (nan >= 1.0) { 1000 } else { 0 }); }",
         "10",
     );
 }
@@ -279,8 +279,8 @@ fn accepts_methods_of_numbers_and_wrapping_and_saturating_natively() {
              let mut s = Saturating { value: y };\
              s -= Saturating { value: 100i8 };\
              let s2 = s + Saturating { value: 1i8 };\
-             let flags = (w == Wrapping { value: 4u8 } ? 1i64 : 0i64) * 10 + (w < w2 ? 1i64 : 0i64);\
-             return ((order * 10 + (same ? 1i64 : 0i64)) * 1000000 + wraps * 1000 + sats) * 1000000 + (checks + 100) * 10000 + i64.from(w2.value) * 10 + i64.from(s2.value) * 0 + flags + i64.from(biggest(3, 9));\
+             let flags = (if (w == Wrapping { value: 4u8 }) { 1i64 } else { 0i64 }) * 10 + (if (w < w2) { 1i64 } else { 0i64 });\
+             return ((order * 10 + (if (same) { 1i64 } else { 0i64 })) * 1000000 + wraps * 1000 + sats) * 1000000 + (checks + 100) * 10000 + i64.from(w2.value) * 10 + i64.from(s2.value) * 0 + flags + i64.from(biggest(3, 9));\
          }",
         "21231398127281450",
     );
@@ -327,7 +327,7 @@ fn accepts_u128_arithmetic_across_2_pow_127() {
            let product = big / 2 * 2;\
            let wrapped = big.wrappingAdd(1);\
            let more = big > half() && product == big - 1 && wrapped == 0 && big % 2 == 1;\
-           return more ? back : 0;\
+           return if (more) { back } else { 0 };\
          }",
         "170141183460469231731687303715884105728",
     );
@@ -489,7 +489,7 @@ fn accepts_f16_rounding_natively() {
     returns_project(
         "type Pair = { a: f16; b: f16; }",
         "let r(x: f64): f64 { return f64.from(f16.fromLossy(x)); }\
-         let bit(c: bool): i64 { return c ? 1 : 0; }\
+         let bit(c: bool): i64 { return if (c) { 1 } else { 0 }; }\
          let main(): i64 {\
            let zero: f64 = 0.0;\
            let nan = zero / zero;\

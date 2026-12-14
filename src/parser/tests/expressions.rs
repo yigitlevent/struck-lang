@@ -480,83 +480,22 @@ fn rejects_parts_where_only_a_plain_literal_is_allowed() {
     assert!(codes == ["P0026"], "a literal variant, got {codes:?}");
 }
 
-/// The value bound by the first declaration, a `let`.
-fn bound_value(source: &str) -> Expression {
-    let output = parse_code(source);
-    assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
-    let DeclarationKind::Binding(binding) = &output.module.declarations[0].kind else {
-        panic!("expected a binding");
-    };
-    binding.value.clone()
-}
-
-// `|>` binds tighter than `? :` (06 §15.11).
+// Struck has no `?:`: a written one is P0034 at the `?`, once (06 §15.11).
 #[test]
-fn accepts_a_pipeline_in_the_else_branch_of_a_conditional() {
-    let value = bound_value("let v = c ? a : b |> f;");
-    let ExpressionKind::Conditional { else_value, .. } = &value.kind else {
-        panic!("expected a conditional at the root: {value:?}");
-    };
-    assert!(
-        matches!(
-            else_value.kind,
-            ExpressionKind::Binary {
-                operator: BinaryOperator::Pipeline,
-                ..
-            }
-        ),
-        "the pipeline is the else branch: {value:?}"
-    );
-}
-
-#[test]
-fn accepts_a_pipeline_as_the_condition() {
-    let value = bound_value("let v = x |> f ? a : b;");
-    let ExpressionKind::Conditional { condition, .. } = &value.kind else {
-        panic!("expected a conditional at the root: {value:?}");
-    };
-    assert!(
-        matches!(
-            condition.kind,
-            ExpressionKind::Binary {
-                operator: BinaryOperator::Pipeline,
-                ..
-            }
-        ),
-        "the pipeline is the condition: {value:?}"
-    );
-}
-
-#[test]
-fn accepts_a_pipeline_in_the_then_branch_of_a_conditional() {
-    let value = bound_value("let v = c ? a |> f : b;");
-    let ExpressionKind::Conditional { then_value, .. } = &value.kind else {
-        panic!("expected a conditional at the root: {value:?}");
-    };
-    assert!(
-        matches!(
-            then_value.kind,
-            ExpressionKind::Binary {
-                operator: BinaryOperator::Pipeline,
-                ..
-            }
-        ),
-        "{value:?}"
-    );
-}
-
-// The FP draft's case: the pipeline is the else branch, so each branch is
-// a `Result`.
-#[test]
-fn accepts_a_conditional_with_a_piped_else_branch() {
-    let diagnostics = crate::driver::test_helpers::check_source(
-        "",
-        "let over(a: i64, b: i64): Option<i64> { return b == 0 ? Option.None : Option.Some { value: a / b }; }\n\
-         let divide(a: i64, b: i64): Result<i64, bool> {\n\
-           return b < 0 ? Result.Err { error: true } : over(a, b) |> Option.okOr($, false);\n\
-         }",
-    );
-    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+fn rejects_a_ternary() {
+    for (text, at) in [
+        ("let v = c ? a : b;", 10),
+        ("let v = c ? a : d ? e : f;", 10),
+        ("let v = x |> f ? a : b |> g;", 15),
+    ] {
+        let output = parse_code(text);
+        let found: Vec<(&str, u32)> = output
+            .diagnostics
+            .iter()
+            .map(|d| (d.code.as_str(), d.primary.start_byte))
+            .collect();
+        assert_eq!(found, [("P0034", at)], "{text}: {:?}", output.diagnostics);
+    }
 }
 
 // `()` is the `unit` value, with or without white space inside (06 §15.16).

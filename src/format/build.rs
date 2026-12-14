@@ -521,7 +521,7 @@ impl<'a> Builder<'a> {
             return false;
         }
         if next_symbol == Some(Colon) {
-            return self.roles.role[next] == Role::Ternary;
+            return false;
         }
         if previous_symbol == Some(Colon) {
             return self.roles.role[previous] != Role::PathColon && next_symbol != Some(Colon);

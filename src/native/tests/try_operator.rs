@@ -125,9 +125,9 @@ fn accepts_methods_of_option_and_result_natively() {
         let check(n: i32): Result<i32, Guard> { if (n > 5) { return Result.Err { error: Guard { id: n; }; }; } return Result.Ok { value: n; }; }
         let main(): i32 {
             let four = half(8); let none = half(3);
-            let a = (Option.isSome(four) ? 1 : 0) + (Option.isNone(none) ? 2 : 0) + Option.unwrapOr(half(3), 4) * 10 + Option.unwrap(half(6)) * 100;
+            let a = (if (Option.isSome(four)) { 1 } else { 0 }) + (if (Option.isNone(none)) { 2 } else { 0 }) + Option.unwrapOr(half(3), 4) * 10 + Option.unwrap(half(6)) * 100;
             let b = Option.unwrapOr(Option.map(half(10), (n: i32) => { return n + 1; }), 0) + Option.unwrapOr(Option.andThen(half(12), half), 0) * 10;
-            let two = check(2); let c = Result.isOk(two) ? 1000 : 0;
+            let two = check(2); let c = if (Result.isOk(two)) { 1000 } else { 0 };
             let d = Result.unwrapOr(check(9), 7) + Option.unwrapOr(Result.ok(check(3)), 0) * 10;
             let e = Option.unwrapOr(Result.err(Result.mapErr(check(8), (move g: Guard) => { return g.id * 2; })), 0);
             let f = match (Option.okOr(half(5), Guard { id: 11; })) { Result.Ok { value } => { value } Result.Err { error } => { error.id } };

@@ -665,7 +665,7 @@ fn accepts_returning_a_conditional_choice_between_two_sources() {
     let diagnostics = check_source(
         "type Player = { health: i32; }",
         "let pick(a: Player, b: Player): View<Player> {\
-             return a.health > b.health ? a : b; }",
+             return if (a.health > b.health) { a } else { b }; }",
     );
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
@@ -1398,7 +1398,7 @@ fn accepts_a_view_of_a_value_made_for_the_call_used_in_its_statement() {
 fn accepts_a_temporary_given_to_a_function_returning_static_text() {
     let diagnostics = check_source(
         "",
-        "let describe(n: Vec<i32>): str { return Vec.len(n) > 2 ? \"many\" : \"few\"; }\
+        "let describe(n: Vec<i32>): str { return if (Vec.len(n) > 2) { \"many\" } else { \"few\" }; }\
          let pair(a: Vec<i32>, b: Vec<i32>): str { return \"x\"; }\
          let wrap(a: Vec<i32>, b: Vec<i32>): str { return pair(a, b); }\
          let main() {\
@@ -1414,7 +1414,7 @@ fn accepts_a_temporary_given_to_a_function_returning_static_text() {
 fn rejects_a_temporary_kept_through_a_function_that_may_return_it() {
     let diagnostics = check_source(
         "",
-        "let pick(s: str, short: bool): str { return short ? \"x\" : s; }\
+        "let pick(s: str, short: bool): str { return if (short) { \"x\" } else { s }; }\
          let main() {\
            let n = 3;\
            let word = pick(\"n{n}\", false);\

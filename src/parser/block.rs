@@ -275,6 +275,10 @@ impl<'a> Parser<'a> {
                     },
                 }))
             }
+            // A block's value may be an `if` chain (06 §15.10).
+            TokenKind::Keyword(Keyword::If) if allow_tail && self.if_gives_value() => {
+                self.parse_expression_statement(allow_tail)
+            }
             TokenKind::Keyword(Keyword::If) => {
                 self.parse_if_statement().map(ParsedStatement::Statement)
             }
@@ -375,16 +379,101 @@ impl<'a> Parser<'a> {
         None
     }
 
+    /// Whether the `if` chain here ends in `else` and a branch of it ends
+    /// in a value with no `;`, read ahead without consuming: then it is the
+    /// block's value, not a statement (06 §15.10).
+    fn if_gives_value(&self) -> bool {
+        let mut at = 0;
+        let mut value = false;
+        loop {
+            // `if`, then its condition.
+            at = self.after_group(at + 1);
+            let Some(close) = self.block_close(at) else {
+                return false;
+            };
+            value |= self.ends_in_value(close);
+            at = close + 1;
+            if !matches!(self.peek_n(at).kind, TokenKind::Keyword(Keyword::Else)) {
+                return false;
+            }
+            at += 1;
+            if matches!(self.peek_n(at).kind, TokenKind::Keyword(Keyword::If)) {
+                continue;
+            }
+            let Some(close) = self.block_close(at) else {
+                return false;
+            };
+            return value || self.ends_in_value(close);
+        }
+    }
+
+    /// The offset after the bracketed group that starts at offset `at`.
+    fn after_group(&self, at: usize) -> usize {
+        let mut depth = 0usize;
+        let mut offset = at;
+        loop {
+            match self.peek_n(offset).kind {
+                TokenKind::Symbol(Symbol::LeftParen | Symbol::LeftBracket | Symbol::LeftBrace) => {
+                    depth += 1
+                }
+                TokenKind::Symbol(
+                    Symbol::RightParen | Symbol::RightBracket | Symbol::RightBrace,
+                ) => depth = depth.saturating_sub(1),
+                TokenKind::Eof => return offset,
+                _ => {}
+            }
+            offset += 1;
+            if depth == 0 {
+                return offset;
+            }
+        }
+    }
+
+    /// The offset of the `}` that closes the block starting at offset `at`.
+    fn block_close(&self, at: usize) -> Option<usize> {
+        matches!(self.peek_n(at).kind, TokenKind::Symbol(Symbol::LeftBrace))
+            .then(|| self.after_group(at) - 1)
+            .filter(|&close| {
+                matches!(
+                    self.peek_n(close).kind,
+                    TokenKind::Symbol(Symbol::RightBrace)
+                )
+            })
+    }
+
+    /// Whether the block that closes at offset `close` ends in a value: its
+    /// last token is no `;`, `}` or its own `{`.
+    fn ends_in_value(&self, close: usize) -> bool {
+        !matches!(
+            self.peek_n(close - 1).kind,
+            TokenKind::Symbol(Symbol::Semicolon | Symbol::RightBrace | Symbol::LeftBrace)
+        )
+    }
+
     pub(crate) fn parse_if_statement(&mut self) -> Option<Statement> {
         let start = self.bump().span.start;
         self.expect_symbol(Symbol::LeftParen, "expected `(` after `if`");
         let condition = self.parse_expression()?;
         self.expect_symbol(Symbol::RightParen, "expected `)` after condition");
         let then_block = self.parse_block(false)?;
-        let else_block = if self.take_keyword(Keyword::Else) {
-            Some(self.parse_block(false)?)
-        } else {
+        let else_block = if !self.take_keyword(Keyword::Else) {
             None
+        } else if self.at_keyword(Keyword::If) {
+            // `else if`: an `else` block that holds only the next `if`,
+            // with its range (06 §15.10).
+            let start = self.current().span.start;
+            let inner = self.parse_if_statement()?;
+            let span = Span {
+                start,
+                end: self.previous().span.end,
+            };
+            Some(Block {
+                statements: vec![inner],
+                tail: None,
+                span,
+            })
+        } else {
+            Some(self.parse_block(false)?)
         };
         Some(Statement::If {
             condition: Box::new(condition),

@@ -61,7 +61,7 @@ fn accepts_string_literals_as_static_references() {
     let diagnostics = check_source(
         "",
         "let first(a: str): str { return a; }\
-         let label(c: bool): str { return c ? \"yes\" : \"no\"; }\
+         let label(c: bool): str { return if (c) { \"yes\" } else { \"no\" }; }\
          let main(): str { let r = first(\"x\"); let s = \"y\"; let t = label(true); return s; }",
     );
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -75,7 +75,7 @@ fn accepts_a_let_bound_to_a_choice_between_string_literals() {
         "",
         "let main(): str {\
            let n = 7;\
-           let a = n > 5 ? \"big\" : \"small\";\
+           let a = if (n > 5) { \"big\" } else { \"small\" };\
            let b = if (n > 5) { \"big\" } else { \"small\" };\
            let c = match (n > 5) { true => { \"big\" } false => { \"small\" } };\
            print(a); print(b); print(c);\
@@ -89,7 +89,7 @@ fn accepts_a_let_bound_to_a_choice_between_string_literals() {
          let main() {\
            let n = 7;\
            let owned = String.from(\"big\");\
-           let a = n > 5 ? view(owned) : \"small\";\
+           let a = if (n > 5) { view(owned) } else { \"small\" };\
            print(a);\
          }",
     );

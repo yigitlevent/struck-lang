@@ -77,7 +77,7 @@ fn rejects_an_arena_box_outliving_its_arena() {
         ),
         (
             "let main(): i32 { let arena = Arena.new(); \
-             let b = true ? Box.newIn(Bin { value: 1; }, arena) : Box.newIn(Bin { value: 2; }, arena); \
+             let b = if (true) { Box.newIn(Bin { value: 1; }, arena) } else { Box.newIn(Bin { value: 2; }, arena) }; \
              consume(move arena); return b.value; }",
             "O0004",
         ),

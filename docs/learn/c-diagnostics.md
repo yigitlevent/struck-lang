@@ -66,7 +66,7 @@ The parser checks that the code has the shape the language gives it.
 
 | Code | Meaning | Usual repair |
 | --- | --- | --- |
-| P0001 | A token that doesn't fit where it is: a missing `;`, `)` or `}`, or `else if`. | Read the message: it says what was expected. |
+| P0001 | A token that doesn't fit where it is: a missing `;`, `)` or `}`, or a value `if` with no `else`. | Read the message: it says what was expected. |
 | P0013 | A reserved word, such as `type` or `test`, used as a name. | Choose another name. |
 | P0024 | A `;` after the `}` of a declaration or a `match` arm. | Delete the `;`. |
 | P0031 | `try value` in front of the value. | Write `value \|> try`. `struck fix` does it. |
@@ -85,7 +85,7 @@ let main() {
 src/main.sr:3:3: error[P0001]: expected `;` after binding declaration
 ```
 
-Struck has no `else if`: `else` takes a block, and the `if` after it is a P0001. Return early instead, as chapter 3 shows. A `match` arm or a declaration that ends in `}` takes no `;`.
+A value `if` ends in `else`: `if (a) { 1 } else if (b) { 2 }` as a value is a P0001 at the last `if`. A `match` arm or a declaration that ends in `}` takes no `;`.
 
 A function gives its result only with `return`:
 

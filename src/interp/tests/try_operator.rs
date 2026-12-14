@@ -5,7 +5,7 @@ fn accepts_option_and_result_through_the_prelude() {
     let got = returns(
         "",
         "let half(n: i32): Result<i32, i32> {\
-           return n % 2 == 0 ? Result.Ok { value: n / 2; } : Result.Err { error: n; };\
+           return if (n % 2 == 0) { Result.Ok { value: n / 2; } } else { Result.Err { error: n; } };\
          }\
          let twice(n: i32): Result<i32, i32> { let h = half(n) |> try; return half(h); }\
          let main(): i32 {\
@@ -50,7 +50,7 @@ fn accepts_an_abort_that_ends_the_program_from_a_nested_call() {
 fn accepts_a_try_early_return_that_destroys_only_what_was_initialized() {
     let (_, log) = drops(
         "",
-        "let check(ok: bool): Result<i32, i32> { return ok ? Result.Ok { value: 1; } : Result.Err { error: 0; }; }\
+        "let check(ok: bool): Result<i32, i32> { return if (ok) { Result.Ok { value: 1; } } else { Result.Err { error: 0; } }; }\
          let work(ok: bool): Result<i32, i32> {\
            let first = Guard { id: 1; };\
            let n = check(ok) |> try;\

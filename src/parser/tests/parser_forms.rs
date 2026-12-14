@@ -298,3 +298,98 @@ fn rejects_a_placeholder_in_a_match_stage_that_is_not_its_subject() {
         "{starts:?}"
     );
 }
+
+/// A statement's `else if` is an `else` block that holds only the next
+/// `if` (06 §15.10): the tree matches the braced form but for its ranges.
+#[test]
+fn accepts_else_if_as_the_braced_else_block() {
+    let written = parse_code(
+        "let f(n: i32): i32 { if (n < 0) { return 1; } else if (n == 0) { return 2; } else { return 3; } }",
+    );
+    let braced = parse_code(
+        "let f(n: i32): i32 { if (n < 0) { return 1; } else { if (n == 0) { return 2; } else { return 3; } } }",
+    );
+    assert!(written.diagnostics.is_empty(), "{:?}", written.diagnostics);
+    assert_eq!(
+        super::braces::without_spans(&written),
+        super::braces::without_spans(&braced),
+        "`else if` and `else {{ if … }}` differ"
+    );
+}
+
+/// A value's `else if` is an `else` block whose value is the next `if`.
+#[test]
+fn accepts_else_if_as_a_value() {
+    let output = parse_code(
+        "let f(n: i32): i32 { return if (n < 0) { 1 } else if (n == 0) { 2 } else { 3 }; }",
+    );
+    assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    let DeclarationKind::Function(function) = &output.module.declarations[0].kind else {
+        panic!("expected a function");
+    };
+    let Statement::Return {
+        value: Some(value), ..
+    } = &function.body.as_ref().unwrap().statements[0]
+    else {
+        panic!("expected a `return`");
+    };
+    let ExpressionKind::If { else_block, .. } = &value.kind else {
+        panic!("expected an `if` value");
+    };
+    assert!(else_block.statements.is_empty(), "{else_block:?}");
+    assert!(
+        matches!(
+            else_block.tail.as_deref().map(|tail| &tail.kind),
+            Some(ExpressionKind::If { .. })
+        ),
+        "{else_block:?}"
+    );
+}
+
+/// The inner `if` and its `else` block start at the inner `if` keyword
+/// and end with the chain.
+#[test]
+fn accepts_else_if_with_the_written_range() {
+    let text =
+        "let f(n: i32): i32 { if (n < 0) { return 1; } else if (n == 0) { return 2; } return 3; }";
+    let output = parse_code(text);
+    let DeclarationKind::Function(function) = &output.module.declarations[0].kind else {
+        panic!("expected a function");
+    };
+    let Statement::If {
+        else_block: Some(else_block),
+        ..
+    } = &function.body.as_ref().unwrap().statements[0]
+    else {
+        panic!("expected an `if` with an `else`");
+    };
+    let start = text.find("if (n == 0)").unwrap() as u32;
+    let end = (text.find("return 2; }").unwrap() + "return 2; }".len()) as u32;
+    assert_eq!((else_block.span.start, else_block.span.end), (start, end));
+    let Statement::If { span, .. } = &else_block.statements[0] else {
+        panic!("expected the inner `if`");
+    };
+    assert_eq!((span.start, span.end), (start, end));
+}
+
+/// A block's last `if` chain whose branches end in a value is the block's
+/// value; one whose branches end in statements stays a statement (06
+/// §15.10).
+#[test]
+fn accepts_an_if_value_as_the_value_of_a_block() {
+    let found = crate::driver::test_helpers::check_source(
+        "",
+        "let pick(o: Option<i32>, big: bool): i32 {\
+           return match (o) {\
+             | .Some(n) => { if (big) { n * 10 } else if (n > 0) { n } else { 0 } }\
+             | .None    => { -1 }\
+           };\
+         }\
+         let main(): i32 {\
+           let mut n = 0;\
+           if (n == 0) { n = 1; } else { n = 2; }\
+           return pick(Option.Some { value: 4 }, true) + n;\
+         }",
+    );
+    assert!(found.is_empty(), "{found:?}");
+}

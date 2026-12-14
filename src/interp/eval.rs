@@ -2237,17 +2237,6 @@ impl<'a> Interpreter<'a> {
                 left,
                 right,
             } => self.binary(*operator, left, right, expression),
-            ExpressionKind::Conditional {
-                condition,
-                then_value,
-                else_value,
-            } => {
-                if self.condition(condition)? {
-                    self.expression(then_value)
-                } else {
-                    self.expression(else_value)
-                }
-            }
             ExpressionKind::Call { callee, arguments } => {
                 self.call(expression, callee, arguments, None)
             }

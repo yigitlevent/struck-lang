@@ -371,7 +371,7 @@ fn rejects_a_returned_box_keeping_a_borrow_through_a_call_branch_or_capture() {
         (
             "let f(c: bool, a: Bin): Box<dyn Fn() -> i32> { let l = Bin { value: 1; };\
                  let x: Box<dyn Fn() -> i32> = Box.new(() => { return a.value; });\
-                 let y: Box<dyn Fn() -> i32> = Box.new(() => { return l.value; }); return c ? x : y; }",
+                 let y: Box<dyn Fn() -> i32> = Box.new(() => { return l.value; }); return if (c) { x } else { y }; }",
             "O0005",
         ),
         (
@@ -400,7 +400,7 @@ fn rejects_a_returned_box_keeping_a_borrow_through_a_call_branch_or_capture() {
         "let f(a: Bin): Box<dyn Fn() -> i32> { return mk(a); }",
         "let f(c: bool, a: Bin, b: Bin): Box<dyn Fn() -> i32> {\
              let x: Box<dyn Fn() -> i32> = Box.new(() => { return a.value; });\
-             let y: Box<dyn Fn() -> i32> = Box.new(() => { return b.value; }); return c ? x : y; }",
+             let y: Box<dyn Fn() -> i32> = Box.new(() => { return b.value; }); return if (c) { x } else { y }; }",
         "let f(a: Bin): Box<dyn Fn() -> i32> {\
              let x = Box.new(() => { return a.value; }); return Box.new(move () => { return x(); }); }",
     ] {

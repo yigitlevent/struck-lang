@@ -828,15 +828,6 @@ impl<'a> ModuleResolver<'a> {
                 self.resolve_expression(left);
                 self.resolve_expression(right);
             }
-            ExpressionKind::Conditional {
-                condition,
-                then_value,
-                else_value,
-            } => {
-                self.resolve_expression(condition);
-                self.resolve_expression(then_value);
-                self.resolve_expression(else_value);
-            }
             ExpressionKind::Call { callee, arguments } => {
                 self.resolve_expression(callee);
                 for argument in arguments {

@@ -13,7 +13,7 @@ let main(): i32 {
   let mut text = String.from("ab");
   String.push(mut text, "c");
   let past = Vec.get(v, 5);
-  return Option.isSome(past) ? 0 : doubled[1];
+  return if (Option.isSome(past)) { 0 } else { doubled[1] };
 }
 ```
 

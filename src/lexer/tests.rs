@@ -639,8 +639,8 @@ fn accepts_a_part_format_after_the_last_colon_outside_brackets() {
             spec(false, Some("4"), None),
         ),
         (
-            "\"{(a ? b : c):4}\"",
-            "(a ? b : c)",
+            "\"{(if (a) { b } else { c }):4}\"",
+            "(if (a) { b } else { c })",
             "4",
             spec(false, Some("4"), None),
         ),
@@ -676,13 +676,8 @@ fn rejects_a_part_format_that_is_not_one() {
 }
 
 #[test]
-fn accepts_a_conditional_part_as_having_no_format() {
-    for text in [
-        "\"{a ? 1 : 2}\"",
-        "\"{x}\"",
-        "\"{p { x: 1 }.x}\"",
-        "\"{Math.e::<f64>()}\"",
-    ] {
+fn accepts_a_part_with_no_colon_of_its_own_as_having_no_format() {
+    for text in ["\"{x}\"", "\"{p { x: 1 }.x}\"", "\"{Math.e::<f64>()}\""] {
         let got = format_of(text);
         assert!(got.is_none(), "why {text}: {got:?}");
     }

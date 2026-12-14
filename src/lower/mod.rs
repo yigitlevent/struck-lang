@@ -2338,28 +2338,11 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
                 left,
                 right,
             } => self.binary(*operator, left, right, expression, loc),
-            ExpressionKind::Conditional {
-                condition,
-                then_value,
-                else_value,
-            } => self.choice(
-                expression,
-                condition,
-                Arm::Expression(then_value),
-                Arm::Expression(else_value),
-                loc,
-            ),
             ExpressionKind::If {
                 condition,
                 then_block,
                 else_block,
-            } => self.choice(
-                expression,
-                condition,
-                Arm::Block(then_block),
-                Arm::Block(else_block),
-                loc,
-            ),
+            } => self.choice(expression, condition, then_block, else_block, loc),
             ExpressionKind::Call { callee, arguments } => {
                 self.call(expression, callee, arguments, loc)
             }
@@ -2771,13 +2754,13 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
         Operand::Copy(field(0))
     }
 
-    /// `c ? a : b` and `if (c) { a } else { b }`: one arm runs.
+    /// `if (c) { a } else { b }`: one arm runs.
     fn choice(
         &mut self,
         expression: &'a Expression,
         condition: &'a Expression,
-        then_arm: Arm<'a>,
-        else_arm: Arm<'a>,
+        then_arm: &'a Block,
+        else_arm: &'a Block,
         loc: Loc,
     ) -> Lowered<Value> {
         let ty = self.type_of(expression)?;
@@ -2791,10 +2774,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
         let mut join = None;
         for (block, arm) in [(then, then_arm), (otherwise, else_arm)] {
             self.switch_to(block);
-            let value = match arm {
-                Arm::Expression(expression) => self.expression(expression)?,
-                Arm::Block(block) => self.block(block)?,
-            };
+            let value = self.block(arm)?;
             if let Some(value) = value {
                 if let Some(result) = result {
                     self.assign(Place::local(result), Rvalue::Use(value), loc);
@@ -3462,13 +3442,6 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             _ => return Err(self.unsupported(span, "a conversion of a value that isn't a number")),
         }))
     }
-}
-
-/// One arm of a two-way choice.
-#[derive(Clone, Copy)]
-enum Arm<'a> {
-    Expression(&'a Expression),
-    Block(&'a Block),
 }
 
 /// The type of a scalar constant: a number, a `bool` or a `char`.

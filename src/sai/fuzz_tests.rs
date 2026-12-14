@@ -108,7 +108,7 @@ const SEEDS: &[(&str, &str)] = &[
          let main(): i32 { let mut t: Table<Player> = Table.new(); \
          let h = Table.pushHandle(mut t, Player { id: 1; position: Vec2 { x: 1; y: 2; }; health: 10; }); \
          for (let r in Table.rowsMut(mut t)) { r.health = r.health + r.position.x; } \
-         let (lo, hi) = Slice.splitAtMut(mut t.health, 1); lo[0] = Slice.len(hi) == 0 ? 1 : hi[0]; \
+         let (lo, hi) = Slice.splitAtMut(mut t.health, 1); lo[0] = if (Slice.len(hi) == 0) { 1 } else { hi[0] }; \
          for (let chunk in Slice.chunksMut(mut t.health, 2)) { chunk[0] = 0; } \
          let mut p: Table<Particle> = Table.new(); Table.push(mut p, Particle { position: Vec2 { x: 1; y: 2; }; mass: 3; }); \
          let (a, b) = Slice.splitAtMut(mut p.position.x, 1); \

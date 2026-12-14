@@ -10,7 +10,6 @@ The work still to do, in order. The design documents in [`docs/design/`](../desi
 
 | Area | Table | What it holds | Rows |
 | --- | --- | --- | --- |
-| Language | [Syntax](01-language.md#syntax) | New surface forms and literals. | 1 |
 | Language | [Types and inference](01-language.md#types-and-inference) | Type rules, what inference decides, traits and new kinds of type. | 5 |
 | Language | [Tables and layout](01-language.md#tables-and-layout) | Table types, the bytes of a record, and types keyed by a union. | 5 |
 | Language | [Compile time and reflection](01-language.md#compile-time-and-reflection) | What the compiler computes before the program runs, and code that reads a type's fields. | 2 |
@@ -41,7 +40,7 @@ The work still to do, in order. The design documents in [`docs/design/`](../desi
 | Tooling | [Editor and formatting](07-tooling.md#editor-and-formatting) | Editor features served over the semantic model, other editors, and formatter rules. | 2 |
 | Bugs | [Bugs](08-bugs.md) | Defects with no feature to fix them in. | 1 |
 | Self-hosting | [Self-hosting](12-self-hosting.md) | Parts of the runtime and the compiler written in Struck. | 9 |
-| **Total** | | | **142** |
+| **Total** | | | **141** |
 
 ## Columns and rules
 

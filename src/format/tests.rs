@@ -319,7 +319,7 @@ fn accepts_two_spaces_of_indent() {
     );
 }
 
-// 06 §15.15 "Pipelines and `?:`": a broken pipeline after `=` or `return`
+// 06 §15.15 "Pipelines": a broken pipeline after `=` or `return`
 // starts on its own line, its head level with each `|>`.
 #[test]
 fn accepts_a_broken_pipeline_with_its_head_level_with_the_pipes() {
@@ -338,17 +338,6 @@ fn accepts_a_pipeline_that_fits_on_one_line() {
     expect_formatted(
         "let g(values: Vec<i32>): i32 { return values |> Vec.sum; }\n",
         "let g(values: Vec<i32>): i32 { return values |> Vec.sum; }\n",
-    );
-}
-
-// 06 §15.15 "Pipelines and `?:`": a broken `?:` puts each `?` and `:` on
-// its own line, level with each other; after `return`, the first condition
-// too.
-#[test]
-fn accepts_a_broken_conditional_with_question_and_colon_level() {
-    expect_formatted(
-        "let h(name: str): Option<i32> { return name == \"maximum value\" ? Option.Some { value: 1000000000 } : name == \"minimum value\" ? Option.Some { value: 0 } : Option.None; }\n",
-        "let h(name: str): Option<i32> {\n  return\n    name == \"maximum value\"\n    ? Option.Some { value: 1000000000 }\n    : name == \"minimum value\"\n    ? Option.Some { value: 0 }\n    : Option.None;\n}\n",
     );
 }
 

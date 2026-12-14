@@ -78,7 +78,7 @@ impl<'a> TypeChecker<'a> {
         );
     }
 
-    /// The one type of the branches of an `if`, `match` or ternary used as
+    /// The one type of the branches of an `if` or `match` used as
     /// a value. Variants of one union meet at the union: `A.None` and
     /// `A.Some {…}` join as `A<T>`. Only here, so an
     /// assignment never turns a variant-typed place into its union.

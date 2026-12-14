@@ -93,7 +93,7 @@ fn accepts_boxes_of_dyn_destroyed_through_their_vtables_natively() {
         "impl Guard = { when Shape { let area(this) { return this.id; } } }
         impl Pair = { when Shape { let area(this) { return this.a.id * this.b.id; } } }
         let make(n: i32): Box<dyn Shape> {
-            return n > 5 ? Box.new(Pair { a: Guard { id: n; }; b: Guard { id: n + 1; }; }) : Box.new(Guard { id: n; });
+            return if (n > 5) { Box.new(Pair { a: Guard { id: n; }; b: Guard { id: n + 1; }; }) } else { Box.new(Guard { id: n; }) };
         }
         let total(s: dyn Shape): i32 { return s.area(); }
         let main(): i32 {
@@ -184,7 +184,7 @@ fn accepts_same_named_methods_of_two_partly_fixed_impls_natively() {
          impl<T> Tagged<T, i32> = { when Echo; } \
          impl<T> Tagged<T, bool> = { when Echo; }",
         "impl<T> Tagged<T, i32> = { when Echo { let echo(this) { return i64.from(this.tag) * 10; } } } \
-         impl<T> Tagged<T, bool> = { when Echo { let echo(this) { return this.tag ? 1 : 2; } } } \
+         impl<T> Tagged<T, bool> = { when Echo { let echo(this) { return if (this.tag) { 1 } else { 2 }; } } } \
          let through<S: Echo>(s: S): i64 { return s.echo(); } \
          let main(): i64 { \
              let a = Tagged { value: 5; tag: 7; }; \

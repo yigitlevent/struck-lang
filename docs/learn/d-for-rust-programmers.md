@@ -26,9 +26,9 @@ Struck takes Rust's central idea, ownership with borrowing and no garbage collec
 | `Vec<T>` and `&[T]`, `String` and `&str` | `Vec<T>` and `Slice<T>`, `String` and `str` | The same pairs. A view type is a type, so a `let` from a place says whether it views or moves. |
 | `Vec<Particle>` | `Table<Particle>`, from a `table Particle { … }` declaration, stores one column per field | Loops that read one field then touch the memory of that field only. Chapter 8. |
 | `fn`, `->`, a last expression is the value | `let f(x: T): U { return …; }` | Every function is a `let`. A function gives its result only with `return` (P0033). |
-| `if … else if` | `else` takes a block, and early `return` replaces a chain | One form to read. Chapter 3. |
+| `if … else if`, `if` as a value | The same, with parentheses around each condition; there is no `?:` | One way to choose a value. Chapter 2. |
 | `match` with `_` | No `_` arm: every variant is named | Adding a variant lists every `match` that needs an arm (T0025). |
-| `?` | `value \|> try` | `?` can't be told from the `? :` operator. `try` is a stage of a pipeline. |
+| `?` | `value \|> try` | `try` is a stage of a pipeline, read in the chain's direction. |
 | `x as i64` | `i64.from(x)`; `u8.tryFrom(x)` gives an `Option`. A typed value never converts by itself (T0002). | No hidden widening or truncation. |
 | `iter().map().sum()` | `v \|> Slice.map(f) \|> Vec.sum()` | The compiler fuses a pure chain into one loop (chapter 9), and warns (W0001) when it can't. |
 | `impl Trait for Type { }` | A `when Trait` section inside the type's one `impl` block | The `.srd` says which traits a type has; the `.sr` holds the bodies. `impl Trait for Type` is P0028. |

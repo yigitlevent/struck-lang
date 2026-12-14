@@ -145,7 +145,7 @@ pub(super) struct InferenceState {
     /// binding of a part that isn't `Copy` views it (02 §06.01.06 "`for`
     /// bindings and patterns").
     pub(super) matched_through: bool,
-    /// The value of a `match` arm or `?:` branch that no type outside
+    /// The value of a `match` arm or `if` branch that no type outside
     /// guides: a dot variant there is told to put a typed branch first
     /// (01 §05.03 "Cheap variants").
     pub(super) unguided_branch: Option<NodeKey>,

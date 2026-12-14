@@ -27,7 +27,7 @@ fn accepts_unions_and_match_natively() {
              Rect { w, h } => { w * h }\
            };\
          }\
-         let pick(n: i32): Option<i32> { return n > 0 ? Option.Some { value: n; } : Option.None; }\
+         let pick(n: i32): Option<i32> { return if (n > 0) { Option.Some { value: n; } } else { Option.None }; }\
          let main(): i64 {\
            let total = area(Shape.Empty) + area(Shape.Circle { radius: 2; })\
              + area(Shape.Rect { w: 5; h: 1; }) * 100 + area(Shape.Rect { w: 2; h: 3; }) * 1000;\
@@ -66,7 +66,7 @@ fn accepts_unions_with_codes_and_a_niche_natively() {
 fn accepts_record_updates_match_bindings_and_destructuring_that_destroy_natively() {
     logs(
         "type Pair = { a: Guard; b: Guard; }",
-        "let pick(keep: bool): Option<Guard> { return keep ? Option.Some { value: Guard { id: 7; }; } : Option.None; }\
+        "let pick(keep: bool): Option<Guard> { return if (keep) { Option.Some { value: Guard { id: 7; }; } } else { Option.None }; }\
          let main(): i32 {\
            let p = Pair { a: Guard { id: 1; }; b: Guard { id: 2; }; };\
            let q = Pair { a: Guard { id: 3; }; ...p };\
@@ -111,7 +111,7 @@ fn accepts_equality_and_ordering_of_records_and_unions_natively() {
         "impl P = { when Eq { let eq(this, other) { return this.x == other.x; } } }
         impl P = { when Ord { let cmp(this, other) { if (this.x < other.x) { return Ordering.Less; } if (this.x > other.x) { return Ordering.Greater; } return Ordering.Equal; } } }
         impl S = { when Eq { let eq(this, other) { return match (this) { Dot => { match (other) { Dot => { true } Line { length } => { false } } } Line { length: a } => { match (other) { Dot => { false } Line { length: b } => { a == b } } } }; } } }
-        let bit(b: bool, n: i32): i32 { return b ? n : 0; }
+        let bit(b: bool, n: i32): i32 { return if (b) { n } else { 0 }; }
         let main(): i32 {
             let p = P { x: 1; y: 2.0; }; let q = P { x: 1; y: 3.0; }; let r = P { x: 2; y: 0.0; };
             let d: S = S.Dot; let e: S = S.Dot; let l: S = S.Line { length: 2; }; let k: S = S.Line { length: 2; };
@@ -173,7 +173,7 @@ fn accepts_text_comparison_and_match_on_text_natively() {
                 ("GET", n) => { 1 } ("POST", n) => { 2 } ("", n) => { 3 } (other, n) => { 0 }
             };
         }
-        let flag(b: bool, at: i32): i32 { return b ? at : 0; }
+        let flag(b: bool, at: i32): i32 { return if (b) { at } else { 0 }; }
         let main(): i32 {
             let codes = code("GET") + code("POST") * 10 + code("") * 100 + code("PUT") * 1000 + code("GE") * 10000;
             let a = "ab";

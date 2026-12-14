@@ -834,7 +834,7 @@ fn accepts_match_and_if_values_typed_by_the_expected_type() {
              let a(move c: Color): u64 {{ let v: u64 = match (c) {{ Red => {{ 1 }} Green => {{ 2 }} }}; return v; }}\
              let b(move c: Color): u64 {{ return match (c) {{ Red => {{ 1 }} Green => {{ 2 }} }}; }}\
              let d(x: bool): u64 {{ let v: u64 = if (x) {{ 1 }} else {{ 2 }}; return v; }}\
-             let e(x: bool): u8 {{ return x ? 1 : 2; }}\
+             let e(x: bool): u8 {{ return if (x) {{ 1 }} else {{ 2 }}; }}\
              let h(move c: Color): i32 {{\
                 let g: Box<dyn Fn(i32) -> i32> = match (c) {{\
                     Red => {{ Box.new((x) => {{ return x; }}) }}\
@@ -865,7 +865,7 @@ fn accepts_variants_of_one_union_joined_across_branches() {
              let a(move c: Color): i32 {{ let v = match (c) {{ Red => {{ Maybe.None }} Green => {{ Maybe.Some {{ value: 1; }} }} }}; return takeM(move v); }}\
              let b(move c: Color): i32 {{ let v: Maybe<i32> = match (c) {{ Red => {{ Maybe.None }} Green => {{ Maybe.Some {{ value: 1; }} }} }}; return takeM(move v); }}\
              let d(x: bool): i32 {{ let v = if (x) {{ Maybe.None }} else {{ Maybe.Some {{ value: 1; }} }}; return takeM(move v); }}\
-             let e(x: bool): i32 {{ return takeM(x ? Maybe.None : Maybe.Some {{ value: 1; }}); }}"
+             let e(x: bool): i32 {{ return takeM(if (x) {{ Maybe.None }} else {{ Maybe.Some {{ value: 1; }} }}); }}"
         ),
     );
     assert!(diagnostics.is_empty(), "{diagnostics:?}");

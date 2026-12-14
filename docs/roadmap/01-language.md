@@ -2,12 +2,6 @@
 
 [Roadmap](00-index.md)
 
-## Syntax
-
-| # | Item | Preq. | Work | Estimate | Complexity | Impact | Why it matters |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| <a id="row-254"></a>254 | `else if` in place of `?:` | — | `if (a) { … } else if (b) { … } else { … }`, as a statement and as a value, which needs the last `else`. The parser desugars it to the forms that exist: an `else` block that holds only the next `if` (its tail in the value form), with the written `if`'s range on the new nodes. An `else` that holds only an `if` adds no nesting level (06 §15.17), so a long chain gets no W0003, and the formatter prints the braced form `else { if … }` as `else if`. W0008 is unchanged. The value form does every job of the ternary, so `?:` goes: its syntax-tree node and every stage's arm for it are deleted, a written `?:` is P0034 at the `?` with the `if` form as its repair, and every use in `stl/`, the fixtures, the benchmarks and the docs is rewritten as an `if` value. A `?:` whose branches are literals, given to a generic read parameter, is T0002 ("expected `View<_>`, found `i32`") at each branch: `String.of(n > 9 ? 1 : 0)` and `"{n > 9 ? 1 : 0}"`; the branches take the parameter's `View<T>` where a lone literal takes `T` (06 §15.09). The `if` value form must give a literal branch the number hint a lone literal gets, with a fixture. A part's format is no longer kept from a part with a `?` before its colon (06 §15.09.05 rule 2). Docs 06 §15.10, §15.11, §15.16 (`if_statement`, `if_expression`, `conditional_expression`), §15.15, §15.17 rules 1 and 7, 01 §05.03 rule 4, and the tutorial's chapters 2 and 3, which teach around it. | 3–4 days | Low | Medium | A chain of tests is the most common shape of branching code, and without `else if` it becomes an early-returning function, a `?:` chain or nested blocks that hit the nesting limit. With it, `?:` is a second way to write one choice. |
-
 ## Types and inference
 
 | # | Item | Preq. | Work | Estimate | Complexity | Impact | Why it matters |

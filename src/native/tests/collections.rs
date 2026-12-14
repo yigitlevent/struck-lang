@@ -237,7 +237,7 @@ fn accepts_vec_transformations_alone_in_the_interpreters_order_natively() {
 fn accepts_vec_sort_by_and_retain_natively() {
     logs(
         "impl Guard = { when Ord; }",
-        "impl Guard = { when Ord { let cmp(this, other) { return this.id < other.id ? Ordering.Less : (this.id == other.id ? Ordering.Equal : Ordering.Greater); } } }\
+        "impl Guard = { when Ord { let cmp(this, other) { return if (this.id < other.id) { Ordering.Less } else if (this.id == other.id) { Ordering.Equal } else { Ordering.Greater }; } } }\
          let main(): i32 {\
            let mut v: Vec<Guard> = Vec.new();\
            Vec.push(mut v, Guard { id: 3; }); Vec.push(mut v, Guard { id: 1; });\
@@ -296,7 +296,7 @@ fn accepts_vec_map_and_sort_by_within_the_interpreters_budget_natively() {
 #[test]
 fn accepts_string_equality_natively() {
     returns(
-        r#"let flag(b: bool, at: i32): i32 { return b ? at : 0; }
+        r#"let flag(b: bool, at: i32): i32 { return if (b) { at } else { 0 }; }
         let main(): i32 {
             let a = String.from("ab");
             let b = String.from("ab");
@@ -397,7 +397,7 @@ fn accepts_str_equal_to_string() {
            if (\"blue\" == s) { n = n + 10; }\
            if (\"blue\" != s) { n = n + 100; }\
            if (word != s) { n = n + 1000; }\
-           return s == \"red\" ? n : 0;\
+           return if (s == \"red\") { n } else { 0 };\
          }",
         "101",
     );

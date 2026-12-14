@@ -284,10 +284,16 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         cause: "A function gives its result only with `return` (06 §15.03 rule 6): a value written last in a body that has a result, with no `;`, is not returned. The repair writes `return` before it and `;` after it.",
     },
     DiagnosticCode {
+        code: "P0034",
+        summary: "A written `?:`",
+        rule: "syntax.no_ternary",
+        cause: "Struck has no `?:` (06 §15.11): a value chosen by a condition is an `if` with an `else` (06 §15.10), `if (n > 5) { \"big\" } else { \"small\" }`, and a chain of tests adds `else if` arms. The diagnostic is at the `?`.",
+    },
+    DiagnosticCode {
         code: "P0035",
         summary: "A part's format that isn't one",
         rule: "syntax.part_format",
-        cause: "After the last colon of a string literal's part, outside brackets and not half of a `::`, comes its format (06 §15.09.05): an optional `<` or `>`, then a width, then `.` and the number of decimals, with a width or decimals present and a width after an alignment. Any other text there is not a format. A `?:` in a part keeps its colon, so a part that holds one takes a format only in parentheses.",
+        cause: "After the last colon of a string literal's part, outside brackets and not half of a `::`, comes its format (06 §15.09.05): an optional `<` or `>`, then a width, then `.` and the number of decimals, with a width or decimals present and a width after an alignment. Any other text there is not a format.",
     },
     DiagnosticCode {
         code: "R0001",

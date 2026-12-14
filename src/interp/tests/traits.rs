@@ -31,10 +31,10 @@ fn accepts_indexing_a_user_type_through_its_impls() {
          impl Grid = { when Index<usize> { type Output = i32; let index(this, at: usize): View<i32>; } }\
          impl Grid = { when IndexMut<usize> { type Output = i32; let indexMut(mut this, at: usize): ViewMut<i32>; } }",
         "impl Grid = { when Index<usize> { let index(this, at) {\
-           return at == 0 ? this.a : (at == 1 ? this.b : this.c);\
+           return if (at == 0) { this.a } else if (at == 1) { this.b } else { this.c };\
          } } }\
          impl Grid = { when IndexMut<usize> { let indexMut(this, at) {\
-           return at == 0 ? this.a : (at == 1 ? this.b : this.c);\
+           return if (at == 0) { this.a } else if (at == 1) { this.b } else { this.c };\
          } } }\
          let main(): i32 {\
            let mut g = Grid { a: 10; b: 20; c: 30; };\
@@ -148,7 +148,7 @@ fn accepts_same_named_methods_of_two_partly_fixed_impls() {
          impl<T> Tagged<T, i32> = { when Echo; } \
          impl<T> Tagged<T, bool> = { when Echo; }",
         "impl<T> Tagged<T, i32> = { when Echo { let echo(this) { return i64.from(this.tag) * 10; } } } \
-         impl<T> Tagged<T, bool> = { when Echo { let echo(this) { return this.tag ? 1 : 2; } } } \
+         impl<T> Tagged<T, bool> = { when Echo { let echo(this) { return if (this.tag) { 1 } else { 2 }; } } } \
          let through<S: Echo>(s: S): i64 { return s.echo(); } \
          let main(): i64 { \
              let a = Tagged { value: 5; tag: 7; }; \

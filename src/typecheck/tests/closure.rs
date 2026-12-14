@@ -398,7 +398,7 @@ fn accepts_functions_and_closures_for_fn_bounds() {
                 let b = apply((x) => {{ return x + k; }}, 1);\
                 let c = twice((x: i32) => {{ return x * 2; }}, 3);\
                 let d: bool = map(1, (x: i32) => {{ return x > 0; }});\
-                let e = map(true, (x) => {{ return x ? 1 : 0; }});\
+                let e = map(true, (x) => {{ return if (x) {{ 1 }} else {{ 0 }}; }});\
                 return a + b + c + e + forward(inc) + piped(inc);\
              }}"
         ),

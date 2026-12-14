@@ -808,3 +808,21 @@ fn rejects_an_integer_for_a_float_bound_with_a_hint() {
         "{diagnostics:?}"
     );
 }
+
+// An `if` value whose branches are number literals takes a generic read
+// parameter as a lone literal does (06 §15.09), in a call and in a part.
+#[test]
+fn accepts_literal_if_branches_for_a_generic_read_parameter() {
+    let found = check_source(
+        "",
+        "let main(): i32 {\
+           let n = 12;\
+           let a = String.of(if (n > 9) { 1 } else if (n > 5) { 2 } else { 0 });\
+           let b = \"{if (n > 9) { 1.5 } else { 0.25 }}\";\
+           print(a);\
+           print(b);\
+           return 0;\
+         }",
+    );
+    assert!(found.is_empty(), "{found:?}");
+}

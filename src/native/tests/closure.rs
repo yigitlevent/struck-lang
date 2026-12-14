@@ -462,7 +462,7 @@ fn accepts_conversions_box_new_and_array_len_as_values_natively() {
            let xs: Vec<f64> = Vec.from([1.5, 2.5]);\
            let narrow = Slice.map(xs, f32.fromLossy);\
            let small = Slice.map(Vec.from([7i64, 300i64]), u8.tryFrom);\
-           let kept: i64 = Option.isSome(small[1]) ? 1000 : 100;\
+           let kept: i64 = if (Option.isSome(small[1])) { 1000 } else { 100 };\
            return ap(i64.from, 3) + i64.from(boxed + 0) + i64.fromLossy(al(Array.len, [1, 2])) + i64.fromLossy(narrow[1]) + kept;\
          }",
         "147",

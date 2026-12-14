@@ -2,11 +2,34 @@ use super::*;
 
 impl<'a> Parser<'a> {
     pub(crate) fn parse_expression(&mut self) -> Option<Expression> {
-        self.nested(Self::parse_conditional)
+        let value = self.nested(Self::parse_pipeline)?;
+        self.no_ternary();
+        Some(value)
     }
 
-    /// `|>` binds tighter than `? :` and looser than `||` (06 §15.11), so
-    /// `c ? a : b |> f` pipes `b` alone.
+    /// Struck has no `?:` (06 §15.11): a written one is P0034 at the `?`,
+    /// and its branches are read and dropped.
+    fn no_ternary(&mut self) {
+        let Some(question) = self.take_symbol(Symbol::Question) else {
+            return;
+        };
+        self.error(
+            "P0034",
+            "Struck has no `?:`; write `if (condition) { a } else { b }`",
+            self.source.range(question.span),
+        );
+        // A chain `a ? b : c ? d : e` gives one diagnostic.
+        loop {
+            let branches = self.nested(Self::parse_pipeline).is_some()
+                && self.take_symbol(Symbol::Colon).is_some()
+                && self.nested(Self::parse_pipeline).is_some();
+            if !branches || self.take_symbol(Symbol::Question).is_none() {
+                return;
+            }
+        }
+    }
+
+    /// `|>` is the loosest operator, below `||` (06 §15.11).
     pub(crate) fn parse_pipeline(&mut self) -> Option<Expression> {
         let mut expression = self.parse_logical_or()?;
         let mut levels = 0;
@@ -152,29 +175,6 @@ impl<'a> Parser<'a> {
         }
         self.leave(levels);
         Some(expression)
-    }
-
-    pub(crate) fn parse_conditional(&mut self) -> Option<Expression> {
-        let condition = self.parse_pipeline()?;
-        if self.take_symbol(Symbol::Question).is_none() {
-            return Some(condition);
-        }
-        let then_value = self.parse_expression()?;
-        self.expect_symbol(Symbol::Colon, "expected `:` in conditional expression");
-        let else_value = self.nested(Self::parse_conditional)?;
-        let span = Span {
-            start: condition.span.start,
-            end: else_value.span.end,
-        };
-        Some(Expression {
-            id: self.node_id(),
-            kind: ExpressionKind::Conditional {
-                condition: Box::new(condition),
-                then_value: Box::new(then_value),
-                else_value: Box::new(else_value),
-            },
-            span,
-        })
     }
 
     pub(crate) fn parse_logical_or(&mut self) -> Option<Expression> {
@@ -1107,16 +1107,36 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn parse_if_expression(&mut self) -> Option<Expression> {
-        let start = self.bump().span.start;
+        let keyword = self.bump().span;
+        let start = keyword.start;
         self.expect_symbol(Symbol::LeftParen, "expected `(` after `if`");
         let condition = self.parse_expression()?;
         self.expect_symbol(Symbol::RightParen, "expected `)` after condition");
         let then_block = self.parse_block(true)?;
         if !self.take_keyword(Keyword::Else) {
-            self.unexpected("value-producing `if` expressions require `else`");
+            // At the `if` whose `else` is missing: in a chain, the last
+            // `else if` (06 §15.10).
+            let range = self.source.range(keyword);
+            self.error(
+                "P0001",
+                "value-producing `if` expressions require `else`",
+                range,
+            );
             return None;
         }
-        let else_block = self.parse_block(true)?;
+        let else_block = if self.at_keyword(Keyword::If) {
+            // `else if`: an `else` block whose value is the next `if`,
+            // with its range (06 §15.10).
+            let inner = self.parse_if_expression()?;
+            let span = inner.span;
+            Block {
+                statements: Vec::new(),
+                tail: Some(Box::new(inner)),
+                span,
+            }
+        } else {
+            self.parse_block(true)?
+        };
         Some(Expression {
             id: self.node_id(),
             kind: ExpressionKind::If {

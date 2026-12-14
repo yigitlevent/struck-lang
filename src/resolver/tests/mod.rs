@@ -1555,10 +1555,10 @@ fn rejects_a_project_method_named_like_a_prelude_method() {
 fn accepts_module_level_recursion_without_rec() {
     let diagnostics = project_diagnostics(&[(
         "src/main.sr",
-        "let isEven(n: i32): bool { return n == 0 ? true : isOdd(n - 1); }\n\
-         let isOdd(n: i32): bool { return n == 0 ? false : isEven(n - 1); }\n\
-         let count(n: i32): i32 { return n == 0 ? 0 : count(n - 1); }\n\
-         let main(): i32 { return isEven(4) ? count(3) : 0; }",
+        "let isEven(n: i32): bool { return if (n == 0) { true } else { isOdd(n - 1) }; }\n\
+         let isOdd(n: i32): bool { return if (n == 0) { false } else { isEven(n - 1) }; }\n\
+         let count(n: i32): i32 { return if (n == 0) { 0 } else { count(n - 1) }; }\n\
+         let main(): i32 { return if (isEven(4)) { count(3) } else { 0 }; }",
     )]);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
@@ -1568,7 +1568,7 @@ fn rejects_nested_self_call_without_rec() {
     let diagnostics = project_diagnostics(&[(
         "src/main.sr",
         "let main(): i32 {\n\
-           let count(n: i32): i32 { return n == 0 ? 0 : count(n - 1); }\n\
+           let count(n: i32): i32 { return if (n == 0) { 0 } else { count(n - 1) }; }\n\
            return count(3);\n\
          }",
     )]);
@@ -1580,7 +1580,7 @@ fn accepts_nested_recursion_with_rec() {
     let diagnostics = project_diagnostics(&[(
         "src/main.sr",
         "let main(): i32 {\n\
-           let rec count(n: i32): i32 { return n == 0 ? 0 : count(n - 1); }\n\
+           let rec count(n: i32): i32 { return if (n == 0) { 0 } else { count(n - 1) }; }\n\
            return count(3);\n\
          }",
     )]);

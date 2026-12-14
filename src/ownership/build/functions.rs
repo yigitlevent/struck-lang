@@ -215,7 +215,7 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
     /// borrow of something reached through it, such as `&t.health`
     /// (02 §06.01, rules 1, 2 and 4).
     pub(super) fn returned_reference(&mut self, value: &Expression) {
-        // `c ? a : b`, an `if` or a `match` returns one of its branches:
+        // An `if` or a `match` returns one of its branches:
         // each must qualify, but one that never ends (`panic`) gives none.
         if let Some(branches) = branch_values(value) {
             for branch in branches {

@@ -86,7 +86,7 @@ fn accepts_mutable_sequences_and_a_sum_overflow_natively() {
            for (let mut k = 0; k < 5; k = k + 1) { Vec.push(mut v, k); }\
            for (let x in Slice.sequenceMut(mut v)) { x = x * 3; }\
            let big = Slice.sequence(v) |> Sequence.filter((x: i32) => { return x > 4; }) |> Sequence.count();\
-           return Slice.sum(v) + (big == 3 ? 100 : 0);\
+           return Slice.sum(v) + (if (big == 3) { 100 } else { 0 });\
          }",
         "130",
     );

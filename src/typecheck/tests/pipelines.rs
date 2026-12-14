@@ -8,7 +8,7 @@ fn accepts_conditional_pipeline_and_loop_expression_constraints() {
         "let add(left: i32, right: i32): i32 { return left + right; }\
          let increment(value: i32): i32 { return value + 1; }\
          let main(flag: bool): i32 {\
-            let selected = flag ? 1 : 2;\
+            let selected = if (flag) { 1 } else { 2 };\
             let piped = selected |> add(3);\
             let branch = if (flag) { piped } else { increment(0) };\
             let mut counter: i32 = +0;\

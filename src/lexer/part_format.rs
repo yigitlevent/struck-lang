@@ -1,6 +1,5 @@
 //! A part's format, `{value:>9.2}` (06 §15.09.05): the text after the part's
-//! last colon outside brackets, when no `?` outside brackets comes before
-//! it, so a `?:` keeps its colon. A colon of a `::`, as in `Math.e::<f64>()`,
+//! last colon outside brackets. A colon of a `::`, as in `Math.e::<f64>()`,
 //! is no format's.
 
 use super::{lex_span, Symbol, TokenKind};
@@ -41,7 +40,6 @@ pub fn part_format(source: &SourceFile, part: Span) -> Option<PartFormat> {
             Symbol::RightParen | Symbol::RightBracket | Symbol::RightBrace => {
                 depth = depth.saturating_sub(1);
             }
-            Symbol::Question if depth == 0 => return None,
             Symbol::Colon if depth == 0 => colon = Some(token.span),
             _ => {}
         }

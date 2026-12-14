@@ -213,7 +213,7 @@ impl Ticket = {
 ```struck
 impl Ticket = {
   let drop(mut this) {
-    print(this.id == 1 ? "ticket 1 closed" : "ticket 2 closed");
+    print(if (this.id == 1) { "ticket 1 closed" } else { "ticket 2 closed" });
   }
 }
 

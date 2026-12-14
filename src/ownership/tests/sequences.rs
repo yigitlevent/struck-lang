@@ -41,7 +41,7 @@ fn accepts_sequences_consumed_by_for_loops_and_consumers() {
            let pairs = Vec.drain(v) |> Sequence.enumerate() |> Sequence.zip(String.bytes(s)) |> Sequence.count();\
            Vec.push(v, 1);\
            let all: Vec<i32> = Slice.sequence(v) |> Sequence.map((x: i32) => { return x * 2; }) |> Sequence.collect();\
-           return total + (found ? 1 : 0) + Slice.sum(all); }";
+           return total + (if (found) { 1 } else { 0 }) + Slice.sum(all); }";
     let diagnostics = check_source(TABLES, source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }

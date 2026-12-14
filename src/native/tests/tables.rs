@@ -63,7 +63,7 @@ fn accepts_table_mutation_keeping_rows_and_handles_together_natively() {
                for (let row in t) {{ if (row.health != row.id * 10 || row.position.x != row.id) {{ return 0; }} }}\
                let ids = t.id[0] * 1000 + t.id[1] * 100 + t.id[2] * 10 + t.id[3];\
                let handles = id(Table.get(t, a)) * 100 + id(Table.get(t, b)) * 10 + id(Table.get(t, c));\
-               let same = a == a && a != b ? 1 : 0;\
+               let same = if (a == a && a != b) {{ 1 }} else {{ 0 }};\
                match (Table.getMut(mut t, c)) {{ Some {{ value: r }} => {{ r.health = 7; }} None => {{ }} }};\
                let removed = match (Table.removeHandle(mut t, b)) {{ Some {{ value: p }} => {{ p.id }} None => {{ 0 }} }};\
                let again = match (Table.removeHandle(mut t, b)) {{ Some {{ value: p }} => {{ p.id }} None => {{ 9 }} }};\
@@ -122,7 +122,7 @@ fn accepts_table_rows_destroyed_in_the_interpreters_order_natively() {
            let mut whole: Table<Pack> = Table.new();\
            Table.push(mut whole, Pack { first: g(11); last: g(12); });\
            Table.push(mut whole, Pack { first: g(13); last: g(14); });\
-           return Table.len(t) == 0 ? 0 : 1; }",
+           return if (Table.len(t) == 0) { 0 } else { 1 }; }",
         "0",
         &[
             "Guard { id: 2 }",
@@ -181,7 +181,7 @@ fn accepts_tables_in_an_arena_and_try_forms_past_the_budget_natively() {
                let mut o: Table<Player> = Table.new();\
                let f = match (Table.tryExtend(mut t, move o)) {{ Result.Ok ok => {{ 6 }} Result.Err err => {{ 0 }} }};\
                let n: usize = Table.len(t);\
-               return n == 0 ? a * 100000 + b * 10000 + c * 1000 + d * 100 + e * 10 + f : 0;\
+               return if (n == 0) {{ a * 100000 + b * 10000 + c * 1000 + d * 100 + e * 10 + f }} else {{ 0 }};\
              }}"
         ),
     );

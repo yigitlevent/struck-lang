@@ -751,11 +751,6 @@ pub enum ExpressionKind {
         left: Box<Expression>,
         right: Box<Expression>,
     },
-    Conditional {
-        condition: Box<Expression>,
-        then_value: Box<Expression>,
-        else_value: Box<Expression>,
-    },
     Call {
         callee: Box<Expression>,
         arguments: Vec<Expression>,
@@ -1140,15 +1135,6 @@ pub fn walk_expression<'ast, V: Visitor<'ast> + ?Sized>(
         ExpressionKind::Binary { left, right, .. } => {
             visitor.visit_expression(left);
             visitor.visit_expression(right);
-        }
-        ExpressionKind::Conditional {
-            condition,
-            then_value,
-            else_value,
-        } => {
-            visitor.visit_expression(condition);
-            visitor.visit_expression(then_value);
-            visitor.visit_expression(else_value);
         }
         ExpressionKind::Tuple(elements) | ExpressionKind::ArrayLiteral(elements) => {
             for element in elements {

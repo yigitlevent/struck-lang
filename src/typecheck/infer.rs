@@ -86,16 +86,6 @@ impl<'a> TypeChecker<'a> {
                 (left, right),
                 expected.as_ref(),
             ),
-            ExpressionKind::Conditional {
-                condition,
-                then_value,
-                else_value,
-            } => self.infer_conditional(
-                module_index,
-                expression,
-                (condition, then_value, else_value),
-                expected.clone(),
-            ),
             ExpressionKind::Call { callee, arguments } => self.infer_call(
                 module_index,
                 expression,
@@ -591,39 +581,6 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// `condition ? then_value : else_value`.
-    fn infer_conditional(
-        &mut self,
-        module_index: usize,
-        expression: &Expression,
-        (condition, then_value, else_value): (&Expression, &Expression, &Expression),
-        expected: Option<Type>,
-    ) -> Type {
-        let module = &self.project.modules[module_index];
-        self.infer_expression(module_index, condition, Some(Type::Bool));
-        let outer = std::mem::replace(
-            &mut self.state.unguided_branch,
-            expected.is_none().then(|| module.key(then_value.id)),
-        );
-        let then_type = self.infer_expression(module_index, then_value, expected.clone());
-        let else_expected = expected
-            .clone()
-            .or_else(|| self.earlier_branch_type(std::slice::from_ref(&then_type)));
-        self.state.unguided_branch = else_expected.is_none().then(|| module.key(else_value.id));
-        let else_type = self.infer_expression(module_index, else_value, else_expected);
-        self.state.unguided_branch = outer;
-        let types = self.read_view_branches(
-            module_index,
-            vec![then_type, else_type],
-            &[Some(then_value), Some(else_value)],
-        );
-        self.join_branches(
-            types,
-            module.source.range(expression.span),
-            "conditional branches",
-        )
-    }
-
     /// The type of `value.name`: `Ok` to go on checking the expression,
     /// `Err` with its type when the field's check settled it.
     fn infer_field(
@@ -821,6 +778,14 @@ impl<'a> TypeChecker<'a> {
     ) -> Type {
         let module = &self.project.modules[module_index];
         self.infer_expression(module_index, condition, Some(Type::Bool));
+        // Number literals lent to a read are read as a lone literal is: the
+        // `if` gives the number, and the read borrows it (06 §15.09).
+        let expected = expected.filter(|ty| {
+            !(matches!(
+                self.written_type(ty),
+                Type::Reference { mutable: false, .. }
+            ) && literal_branches(then_block, else_block))
+        });
         let then_tail = then_block.tail.as_ref().filter(|_| expected.is_none());
         let outer = std::mem::replace(
             &mut self.state.unguided_branch,
@@ -2546,6 +2511,22 @@ fn has_dynamic(ty: &Type) -> bool {
         Type::Named(_, arguments) | Type::Tuple(arguments) => arguments.iter().any(has_dynamic),
         _ => false,
     }
+}
+
+/// Whether every branch of an `if` value, through its `else if` arms, ends
+/// in a number made of literals.
+fn literal_branches(then_block: &Block, else_block: &Block) -> bool {
+    let ends_in_literal = |block: &Block| block.tail.as_deref().is_some_and(is_number_literal);
+    let inner = else_block.tail.as_deref().map(|tail| &tail.kind);
+    let else_ends = match inner {
+        Some(ExpressionKind::If {
+            then_block: inner_then,
+            else_block: inner_else,
+            ..
+        }) if else_block.statements.is_empty() => literal_branches(inner_then, inner_else),
+        _ => ends_in_literal(else_block),
+    };
+    ends_in_literal(then_block) && else_ends
 }
 
 pub(super) fn is_number_literal(expression: &Expression) -> bool {

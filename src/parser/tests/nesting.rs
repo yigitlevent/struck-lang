@@ -88,23 +88,12 @@ fn accepts_an_else_block_as_one_level() {
     // `if` › `else` › `if` › `if`: four levels.
     let found = nesting(
         "let main(c: bool): i32 { let mut n: i32 = 0;\
-           if (c) { n = 1; } else { if (c) { if (c) { if (c) { n = 2; } } } }\
+           if (c) { n = 1; } else { n = 3; if (c) { if (c) { if (c) { n = 2; } } } }\
            return n;\
          }",
     );
     let codes: Vec<&str> = found.iter().map(|d| d.code.as_str()).collect();
     assert_eq!(codes, ["W0003"], "{found:?}");
-}
-
-#[test]
-fn accepts_a_conditional_expression_as_no_level() {
-    let found = nesting(
-        "let main(c: bool): i32 { let mut n: i32 = 0;\
-           if (c) { if (c) { if (c) { n = c ? (c ? 1 : 2) : 3; } } }\
-           return n;\
-         }",
-    );
-    assert!(found.is_empty(), "{found:?}");
 }
 
 #[test]
@@ -143,5 +132,19 @@ fn accepts_a_value_only_block_as_no_level() {
            return total;\
          }",
     );
+    assert!(found.is_empty(), "{found:?}");
+}
+
+/// A chain of `else if`s adds no level per test (06 §15.17 rule 2).
+#[test]
+fn accepts_a_long_else_if_chain_in_a_loop() {
+    let mut chain = "if (n == 0) { n = 1; }".to_owned();
+    for k in 1..9 {
+        chain.push_str(&format!(" else if (n == {k}) {{ n = {}; }}", k + 1));
+    }
+    let source = format!(
+        "let main(c: bool): i32 {{ let mut n: i32 = 0; while (c) {{ {chain} }} return n; }}"
+    );
+    let found = nesting(&source);
     assert!(found.is_empty(), "{found:?}");
 }

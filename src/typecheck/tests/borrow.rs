@@ -178,7 +178,7 @@ fn accepts_branches_that_mix_a_view_with_its_value() {
          let found = match (Vec.get(scores, 5)) { Option.Some { value } => { value } Option.None => { -1 } }; \
          let other = match (Vec.get(scores, 0)) { Option.None => { -1 } Option.Some { value } => { value } }; \
          let mut t = found + other; \
-         for (let s in scores) { let b = if (t > 0) { s } else { 3 }; let c = t > 0 ? s : 4; t = t + b + c; } \
+         for (let s in scores) { let b = if (t > 0) { s } else { 3 }; let c = if (t > 0) { s } else { 4 }; t = t + b + c; } \
          return t; }",
     );
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -191,7 +191,7 @@ fn rejects_branches_that_mix_a_view_of_a_string_with_a_string() {
         "",
         "let main(): usize { let mut names: Vec<String> = Vec.new(); Vec.push(mut names, String.from(\"a\")); \
          let mut n = 0usize; \
-         for (let s in names) { let pick = n > 0 ? s : String.from(\"b\"); n = n + String.len(pick); } \
+         for (let s in names) { let pick = if (n > 0) { s } else { String.from(\"b\") }; n = n + String.len(pick); } \
          return n; }",
     );
     assert!(

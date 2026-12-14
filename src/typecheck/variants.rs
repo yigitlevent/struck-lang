@@ -394,7 +394,7 @@ impl TypeChecker<'_> {
 }
 
 impl TypeChecker<'_> {
-    /// The type a later `match` arm or `?:` branch expects when no type
+    /// The type a later `match` arm or `if` branch expects when no type
     /// outside guides it: the first earlier branch's whose type is known,
     /// as its union when it is a variant (01 §05.03 "Cheap variants").
     /// `None` when every earlier branch is an error or never ends. A view

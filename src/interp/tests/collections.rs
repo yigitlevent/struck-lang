@@ -23,8 +23,8 @@ fn accepts_collection_operations_indexing_and_loops() {
            Vec.retain(mut ps, (p: P) => { return p.x != 2; });\
            let mut s = String.from(\"ab\");\
            String.push(mut s, \"cd\");\
-           return (Vec.len(v) == 4 ? 4000 : 0) + total(v) + middle * 100 + gone + last\
-             + total(a) + ps[0].x * 10000 + ps[1].x * 100000 + (String.len(s) == 4 ? 4000000 : 0);\
+           return (if (Vec.len(v) == 4) { 4000 } else { 0 }) + total(v) + middle * 100 + gone + last\
+             + total(a) + ps[0].x * 10000 + ps[1].x * 100000 + (if (String.len(s) == 4) { 4000000 } else { 0 });\
          }",
     );
     // v: [0,10,20,30,40] → insert 7 → remove(1)=0 → swapRemove(0)=7 →
@@ -129,7 +129,7 @@ fn accepts_tuples_and_destroys_their_elements_in_reverse() {
         "let pair(a: i32): (i32, bool) { return (a, a > 1); } \
          let main(): i32 { let (x, big) = pair(2); let (y, (z, _)) = (x, (3, true)); \
          let t = pair(0); let u = t; let (w, _) = t; \
-         return match (u) { (n, flag) => { big ? n + x + y + z + w : 0 } }; }",
+         return match (u) { (n, flag) => { if (big) { n + x + y + z + w } else { 0 } } }; }",
     );
     assert_eq!(got, "7", "0 + 2 + 2 + 3 + 0 {got}");
     let (_, log) = drops(
@@ -178,7 +178,7 @@ fn accepts_the_slice_transformations() {
            let k: i32 = Slice.fold(v, 0, (acc: i32, x: i32) => { return acc * 10 + x; });\
            let found: i32 = match (Slice.find(v, big)) { Some { value: r } => { r } None => { 0 } };\
            let none: i32 = match (Slice.find(v, (x: i32) => { return x > 9; })) { Some { value: r } => { r } None => { 7 } };\
-           let flags = (Slice.any(v, big) ? 10 : 0) + (Slice.all(v, big) ? 1 : 0);\
+           let flags = (if (Slice.any(v, big)) { 10 } else { 0 }) + (if (Slice.all(v, big)) { 1 } else { 0 });\
            let n: usize = Slice.count(v) + Vec.len(f) * 10 + Vec.len(z) * 100;\
            if (n != 324 || i != 3 || last != 4 || p != 3 || q != 6 || flags != 10 || f[0] != 3) { return -1; }\
            return k * 10000 + s * 100 + found * 10 + none;\
@@ -204,7 +204,7 @@ fn accepts_the_vec_transformations() {
            let (i, w) = e[2];\
            let k: i32 = Vec.fold(make(), 0, (acc: i32, x: i32) => { return acc * 10 + x; });\
            let found = match (Vec.find(make(), (x: i32) => { return x > 2; })) { Some { value: r } => { r } None => { 0 } };\
-           let flags = (Vec.any(make(), (x: i32) => { return x > 3; }) ? 10 : 0) + (Vec.all(make(), (x: i32) => { return x > 0; }) ? 1 : 0);\
+           let flags = (if (Vec.any(make(), (x: i32) => { return x > 3; })) { 10 } else { 0 }) + (if (Vec.all(make(), (x: i32) => { return x > 0; })) { 1 } else { 0 });\
            let all: Vec<i32> = Vec.collect(make());\
            let c: usize = Vec.count(make()) + Vec.len(z) * 10 + Vec.len(all) * 100;\
            if (c != 424 || a != 2 || b != 4 || i != 2 || w != 3 || flags != 11) { return -1; }\
@@ -339,7 +339,7 @@ fn accepts_every_benchmark_program_with_its_checksum() {
 fn accepts_equality_of_tuples() {
     let got = returns(
         "",
-        "let bit(b: bool, n: i32): i32 { return b ? n : 0; }\
+        "let bit(b: bool, n: i32): i32 { return if (b) { n } else { 0 }; }\
          let main(): i32 {\
            return bit((1, 2.0) == (1, 2.0), 1) + bit((1, 2.0) != (1, 3.0), 2)\
              + bit((1, 2) == (1, 3), 4);\

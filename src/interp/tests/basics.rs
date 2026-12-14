@@ -32,7 +32,7 @@ fn accepts_partial_application() {
 fn accepts_recursion_and_references() {
     let got = returns(
         "",
-        "let fact(n: i64): i64 { return n <= 1 ? 1 : n * fact(n - 1); }\
+        "let fact(n: i64): i64 { return if (n <= 1) { 1 } else { n * fact(n - 1) }; }\
          let bump(mut slot: i64) { slot = slot + 1; }\
          let main(): i64 { let mut n = fact(10); bump(mut n); let r: View<i64> = n; return r; }",
     );
