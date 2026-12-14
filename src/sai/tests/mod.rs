@@ -26,6 +26,7 @@ mod layout;
 mod let_else;
 mod modes;
 mod nominal;
+mod packages;
 mod performance;
 mod pipeline_names;
 mod protocol;

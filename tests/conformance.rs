@@ -235,6 +235,12 @@ impl Workspace {
             std::fs::write(path.join("struck.json"), manifest).unwrap();
         }
         copy_tests_tree(&dir_path.join("assets"), &path.join("assets"));
+        // A fixture with dependencies (05 §14.01.09) holds them in
+        // `packages/`, named by path, with its lock.
+        if let Ok(lock) = std::fs::read(dir_path.join("struck-lock.json")) {
+            std::fs::write(path.join("struck-lock.json"), lock).unwrap();
+        }
+        copy_tests_tree(&dir_path.join("packages"), &path.join("packages"));
         Self(path)
     }
 
@@ -243,7 +249,8 @@ impl Workspace {
     }
 }
 
-/// Copies a fixture's `tests/` tree (05 §13.08) or `assets/` folder, if it has one.
+/// Copies a fixture's `tests/` tree (05 §13.08), `assets/` or `packages/`
+/// folder, if it has one.
 fn copy_tests_tree(from: &Path, to: &Path) {
     let Ok(entries) = std::fs::read_dir(from) else {
         return;

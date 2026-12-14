@@ -11,6 +11,14 @@ use crate::source::SourceFile;
 /// their content, including syntax errors, duplicate types and missing mirror
 /// modules, are diagnostics reported by the resolver.
 pub fn load_project(root: impl AsRef<Path>) -> Result<Project, ProjectError> {
+    load_project_with_cache(root, &super::packages::default_cache())
+}
+
+/// [`load_project`], with the packages of its graph read from `cache`.
+pub fn load_project_with_cache(
+    root: impl AsRef<Path>,
+    cache: &Path,
+) -> Result<Project, ProjectError> {
     let requested_root = root.as_ref();
     let root = requested_root
         .canonicalize()
@@ -89,10 +97,36 @@ pub fn load_project(root: impl AsRef<Path>) -> Result<Project, ProjectError> {
         None
     };
 
-    Ok(Project {
+    let mut project = Project {
         root,
         modules,
         manifest,
         prelude: super::PreludeOverride::default(),
-    })
+        packages: super::packages::Packages::default(),
+    };
+    project.packages = read_packages(&project, cache);
+    Ok(project)
+}
+
+/// The packages a project's manifest names, read from folders and from
+/// `cache` as its lock file records them (05 §14.01.09). A project whose
+/// manifest doesn't parse has none: the manifest's errors are reported.
+pub fn read_packages(project: &Project, cache: &Path) -> super::packages::Packages {
+    let Some(file) = &project.manifest else {
+        return super::packages::Packages::default();
+    };
+    let Ok(manifest) = super::manifest::parse_manifest(file.text()) else {
+        return super::packages::Packages::default();
+    };
+    if manifest.dependencies.is_empty() && manifest.dev_dependencies.is_empty() {
+        return super::packages::Packages::default();
+    }
+    let lock = std::fs::read_to_string(project.root.join(super::packages::LOCK_FILE)).ok();
+    super::packages::read_graph(
+        &project.root,
+        &manifest,
+        lock.as_deref(),
+        &super::packages::top_level_modules(&project.modules),
+        cache,
+    )
 }

@@ -32,6 +32,7 @@ $ echo $?
 | `struck fix [--root <dir>]` | Applies each proven repair, round after round until none is left, and prints the files it changed (SAI `code.fix`) ([§11.03.10](../../04-compiler/11.03-semantic-analysis-and-the-agent-interface/11.03.10-schemas-code-fix-code-format-refactor-rename.md)) |
 | `struck test [--root <dir>] [path] [--json]` | Checks the project and runs its tests ([page](./14.01.03-struck-test.md)) |
 | `struck explain <code> [--json]`, `struck explain symbol <name> [--examples] [--root] [--json]` | Explains a diagnostic code (SAI `code.explain`), or a symbol with a checked usage example (SAI `symbol.inspect`) ([page](./14.01.04-struck-explain-and-struck-run.md)) |
+| `struck package add\|remove\|update\|install` | Adds, removes, updates and fetches the project's packages, and rewrites the lock file ([page](./14.01.10-struck-package-and-the-lock-file.md)) |
 | `struck run <script> [args…]` | Runs a script of the manifest ([page](./14.01.04-struck-explain-and-struck-run.md)) |
 | `struck build` | Checks the project and compiles it ([page](./14.01.05-struck-build.md)) |
 | `struck inspect performance` | Prints the performance report ([§13.05](../13.05-performance-inspection.md)) |
@@ -50,6 +51,8 @@ $ echo $?
 - [`struck explain` and `struck run`](./14.01.04-struck-explain-and-struck-run.md): a code's explanation and the manifest's scripts.
 - [`struck build`](./14.01.05-struck-build.md): options, artifacts and the stamp, `--json`, exit statuses.
 - [The project manifest](./14.01.08-the-project-manifest.md): the fields of `struck.json` and the M codes.
+- [Packages](./14.01.09-packages.md): what a package is, requirements, versions and what a project sees of a dependency.
+- [`struck package` and the lock file](./14.01.10-struck-package-and-the-lock-file.md): the commands, `struck-lock.json`, the cache and the network.
 - [The language server](./14.01.06-the-language-server.md): what each editor request maps to, projects, the VS Code client.
 
 ## See also

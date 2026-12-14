@@ -12,13 +12,19 @@ use crate::project::{ModuleKind, PRELUDE_NAMES, PRELUDE_PATH};
 /// prelude name is R0017's.
 pub(super) fn check_unique_type_names(
     modules: &[ResolvedModule],
+    scope: &super::packages::PackageScope,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    let mut first_declarations: BTreeMap<&str, SourceRange> = BTreeMap::new();
+    use super::packages::Owner;
+    // Names are unique within a package; the toolchain's clash with every
+    // package's (06 §15.12 rule 1).
+    let mut by_owner: BTreeMap<Option<&str>, BTreeMap<&str, SourceRange>> = BTreeMap::new();
+    let mut toolchain: BTreeMap<&str, SourceRange> = BTreeMap::new();
     for module in modules {
         if module.kind != ModuleKind::Schema {
             continue;
         }
+        let owner = scope.owner(&module.module_path);
         for declaration in &module.ast.declarations {
             let Some((name, span)) = declared_type_name(&declaration.kind) else {
                 continue;
@@ -28,7 +34,20 @@ pub(super) fn check_unique_type_names(
             if module.source_path == PRELUDE_PATH && PRELUDE_NAMES.contains(&name) {
                 continue;
             }
-            match first_declarations.get(name) {
+            let first = match owner {
+                Owner::Toolchain => toolchain
+                    .get(name)
+                    .or_else(|| by_owner.values().find_map(|names| names.get(name))),
+                Owner::Project => by_owner
+                    .get(&None)
+                    .and_then(|names| names.get(name))
+                    .or_else(|| toolchain.get(name)),
+                Owner::Package(package) => by_owner
+                    .get(&Some(package))
+                    .and_then(|names| names.get(name))
+                    .or_else(|| toolchain.get(name)),
+            };
+            match first {
                 Some(first) if first.path != module.source_path => {
                     let mut diagnostic = Diagnostic::error(
                         "R0001",
@@ -43,7 +62,15 @@ pub(super) fn check_unique_type_names(
                 }
                 Some(_) => {}
                 None => {
-                    first_declarations.insert(name, module.source.range(span));
+                    let range = module.source.range(span);
+                    match owner {
+                        Owner::Toolchain => toolchain.insert(name, range),
+                        Owner::Project => by_owner.entry(None).or_default().insert(name, range),
+                        Owner::Package(package) => by_owner
+                            .entry(Some(package))
+                            .or_default()
+                            .insert(name, range),
+                    };
                 }
             }
         }
@@ -574,6 +601,7 @@ pub(super) fn anchored(ty: &TypeExpression, anchor: Span, copies: &mut Copies) -
     copies.from.push((id, ty.span));
     TypeExpression {
         id,
+        package: ty.package.clone(),
         path: ty.path.clone(),
         arguments: ty
             .arguments
@@ -617,6 +645,7 @@ pub(super) fn anchored(ty: &TypeExpression, anchor: Span, copies: &mut Copies) -
 pub(super) fn parameter_type(parameter: &Parameter) -> Option<TypeExpression> {
     parameter.ty.clone().or_else(|| {
         (parameter.name == "this").then(|| TypeExpression {
+            package: None,
             id: parameter.id,
             path: vec!["Self".to_owned()],
             arguments: Vec::new(),

@@ -1,3 +1,4 @@
+use super::packages::{ModuleTarget, Owner, PackageScope};
 use super::*;
 
 pub(super) fn collect_module_symbols(
@@ -151,6 +152,7 @@ pub(super) fn collect_imports(
     modules: &[ResolvedModule],
     module_paths: &BTreeSet<String>,
     symbols: &SymbolIndex,
+    scope: &PackageScope,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> ImportIndex {
     let mut imports = ImportIndex::new();
@@ -160,23 +162,55 @@ pub(super) fn collect_imports(
             let DeclarationKind::Import(import) = &declaration.kind else {
                 continue;
             };
-            let target_module = module_id(&import.module);
-            if !module_paths.contains(&target_module) {
+            // A path is read in the importer's package first, then as a
+            // dependency's (06 §15.12 "Names from other packages").
+            let (written, own) = match scope.module_of_import(&module.module_path, &import.module) {
+                ModuleTarget::Module(written, own) => (written, own),
+                ModuleTarget::Unseen(package) => {
+                    diagnostics.push(Diagnostic::error(
+                        "R0002",
+                        format!(
+                            "`{package}` isn't a dependency here; add it with `struck package add`"
+                        ),
+                        module.source.range(import.span),
+                    ));
+                    continue;
+                }
+            };
+            let own = own.map(|own| module_id(&own));
+            // `import physics2d(Body);` names a dependency's type.
+            let package_root = matches!(written.as_slice(), [name] if scope.is_package(name))
+                && own.as_ref().is_none_or(|own| !module_paths.contains(own));
+            let target_module = match own {
+                Some(own) if module_paths.contains(&own) => own,
+                _ => module_id(&written),
+            };
+            if !package_root && !module_paths.contains(&target_module) {
+                let shown = module_id(&import.module);
                 diagnostics.push(Diagnostic::error(
                     "R0002",
-                    format!("module `{target_module}` does not exist"),
+                    format!("module `{shown}` does not exist"),
                     module.source.range(import.span),
                 ));
                 continue;
             }
 
             for item in &import.items {
-                let candidates = [Namespace::Type, Namespace::Value]
-                    .into_iter()
-                    .filter_map(|namespace| {
-                        symbols.get(&(target_module.clone(), namespace, item.name.clone()))
-                    })
-                    .collect::<Vec<_>>();
+                let candidates = if package_root {
+                    schema_type(&item.name, symbols, Owner::Package(&written[0]), scope)
+                        .and_then(|key| {
+                            symbols.get(&(module_id(&key.module), Namespace::Type, key.name))
+                        })
+                        .into_iter()
+                        .collect::<Vec<_>>()
+                } else {
+                    [Namespace::Type, Namespace::Value]
+                        .into_iter()
+                        .filter_map(|namespace| {
+                            symbols.get(&(target_module.clone(), namespace, item.name.clone()))
+                        })
+                        .collect::<Vec<_>>()
+                };
                 if candidates.is_empty() {
                     diagnostics.push(Diagnostic::error(
                         "R0003",
@@ -277,6 +311,7 @@ pub(super) fn collect_methods(
     defaults: &DefaultMethods,
     index: &mut SymbolIndex,
     method_traits: &mut MethodTraits,
+    scope: &PackageScope,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     let module_imports = imports_for_module(imports, &module.module_path);
@@ -306,7 +341,13 @@ pub(super) fn collect_methods(
         }
         if blanket && module.kind == ModuleKind::Schema {
             let trait_key = implementation.trait_ref.as_ref().and_then(|trait_ref| {
-                resolve_type_key(&module.module_path, &trait_ref.path, index, &module_imports)
+                resolve_named_key(
+                    &module.module_path,
+                    trait_ref,
+                    index,
+                    &module_imports,
+                    scope,
+                )
             });
             if let (Some(trait_key), Some(trait_ref)) = (trait_key, &implementation.trait_ref) {
                 if is_toolchain_module(&trait_key.module)
@@ -325,29 +366,45 @@ pub(super) fn collect_methods(
             }
             continue;
         }
-        let Some(target) = resolve_type_key(
+        let Some(target) = resolve_named_key(
             &module.module_path,
-            &implementation.target.path,
+            &implementation.target,
             index,
             &module_imports,
+            scope,
         ) else {
             continue;
         };
         let trait_key = implementation.trait_ref.as_ref().and_then(|trait_ref| {
-            resolve_type_key(&module.module_path, &trait_ref.path, index, &module_imports)
+            resolve_named_key(
+                &module.module_path,
+                trait_ref,
+                index,
+                &module_imports,
+                scope,
+            )
         });
         // The orphan rule, checked once, at the schema's impl.
         let orphan_check = module.kind == ModuleKind::Schema
             && !is_toolchain_module(&module.module_path)
-            && is_toolchain_module(&target.module);
+            && scope.foreign(&target.module, &module.module_path);
         if orphan_check && implementation.trait_ref.is_none() && !implementation.only_sections {
             diagnostics.push(Diagnostic::error(
                 "R0021",
-                format!(
-                    "`impl {}` adds methods to a toolchain type; the project adds them through a trait of its own (`impl {} = {{ when MyTrait {{ … }} }}`)",
-                    implementation.target.written(),
-                    implementation.target.written(),
-                ),
+                if is_toolchain_module(&target.module) {
+                    format!(
+                        "`impl {}` adds methods to a toolchain type; the project adds them through a trait of its own (`impl {} = {{ when MyTrait {{ … }} }}`)",
+                        implementation.target.written(),
+                        implementation.target.written(),
+                    )
+                } else {
+                    format!(
+                        "`impl {}` adds methods to a type of the package `{}`; add them through a trait of this package's own (`impl {} = {{ when MyTrait {{ … }} }}`)",
+                        implementation.target.written(),
+                        target.module.first().map_or("", String::as_str),
+                        implementation.target.written(),
+                    )
+                },
                 module.source.range(implementation.target.span),
             ));
         }
@@ -366,16 +423,28 @@ pub(super) fn collect_methods(
                     module.source.range(trait_ref.span),
                 ));
             }
-            if orphan_check && is_toolchain_module(&trait_key.module) {
+            if orphan_check && scope.foreign(&trait_key.module, &module.module_path) {
                 diagnostics.push(Diagnostic::error(
                     "R0021",
-                    format!(
-                        "`when {}` in `{}`'s block implements a toolchain trait for a toolchain type; the project must own the trait or the type, so wrap the type in one of its own (`type My{} = {{ value: {}; }};`)",
-                        trait_ref.written(),
-                        implementation.target.written(),
-                        target.name,
-                        implementation.target.written(),
-                    ),
+                    if is_toolchain_module(&target.module)
+                        && is_toolchain_module(&trait_key.module)
+                    {
+                        format!(
+                            "`when {}` in `{}`'s block implements a toolchain trait for a toolchain type; the project must own the trait or the type, so wrap the type in one of its own (`type My{} = {{ value: {}; }};`)",
+                            trait_ref.written(),
+                            implementation.target.written(),
+                            target.name,
+                            implementation.target.written(),
+                        )
+                    } else {
+                        format!(
+                            "`when {}` in `{}`'s block implements another package's trait for another package's type; this package must own the trait or the type, so wrap the type in one of its own (`type My{} = {{ value: {}; }};`)",
+                            trait_ref.written(),
+                            implementation.target.written(),
+                            target.name,
+                            implementation.target.written(),
+                        )
+                    },
                     module.source.range(trait_ref.span),
                 ));
             }
@@ -480,6 +549,7 @@ pub(super) fn collect_associated_bindings(
     modules: &[ResolvedModule],
     index: &SymbolIndex,
     imports: &ImportIndex,
+    scope: &PackageScope,
 ) -> AssociatedBindings {
     let mut bindings = AssociatedBindings::new();
     for module in modules {
@@ -491,13 +561,12 @@ pub(super) fn collect_associated_bindings(
             let Some(trait_ref) = &implementation.trait_ref else {
                 continue;
             };
-            let resolve = |path: &[String]| {
-                resolve_type_key(&module.module_path, path, index, &module_imports)
+            let resolve = |named: &TypeExpression| {
+                resolve_named_key(&module.module_path, named, index, &module_imports, scope)
             };
-            let (Some(trait_key), Some(target)) = (
-                resolve(&trait_ref.path),
-                resolve(&implementation.target.path),
-            ) else {
+            let (Some(trait_key), Some(target)) =
+                (resolve(trait_ref), resolve(&implementation.target))
+            else {
                 continue;
             };
             for binding in &implementation.associated_types {
@@ -532,6 +601,7 @@ pub(super) fn resolve_type_key(
     path: &[String],
     index: &SymbolIndex,
     imports: &BTreeMap<(Namespace, String), SymbolKey>,
+    scope: &PackageScope,
 ) -> Option<SymbolKey> {
     if path.len() == 1 {
         let name = &path[0];
@@ -543,7 +613,7 @@ pub(super) fn resolve_type_key(
             // The prelude sees only its own types and the builtins.
             .or_else(|| {
                 (module_id(module) != crate::project::PRELUDE_MODULE)
-                    .then(|| schema_type(name, index))
+                    .then(|| schema_type(name, index, scope.owner(module), scope))
                     .flatten()
             })
             .or_else(|| {
@@ -562,7 +632,7 @@ pub(super) fn resolve_type_key(
             });
     }
     if path.len() == 2 {
-        let base = resolve_type_key(module, &path[..1], index, imports)?;
+        let base = resolve_type_key(module, &path[..1], index, imports, scope)?;
         return index
             .get(&(
                 module_id(&base.module),
@@ -574,19 +644,59 @@ pub(super) fn resolve_type_key(
     None
 }
 
-/// A type, trait or table any schema module of the project declares: they
+/// The type or trait `named` names, written qualified (`physics2d:Body`,
+/// 06 §15.12 "Names from other packages") or by its path.
+pub(super) fn resolve_named_key(
+    module: &[String],
+    named: &TypeExpression,
+    index: &SymbolIndex,
+    imports: &BTreeMap<(Namespace, String), SymbolKey>,
+    scope: &PackageScope,
+) -> Option<SymbolKey> {
+    match (&named.package, named.path.as_slice()) {
+        (Some(package), [name]) => qualified_type(module, package, name, index, scope).ok(),
+        (Some(_), _) => None,
+        (None, path) => resolve_type_key(module, path, index, imports, scope),
+    }
+}
+
+/// A type, trait or table any schema module of one package declares: they
 /// are global within the package (06 §15.12), and their names are unique
-/// (R0001 otherwise), so the first one found is the only one.
-fn schema_type(name: &str, index: &SymbolIndex) -> Option<SymbolKey> {
+/// there (R0001 otherwise), so the first one found is the only one.
+pub(super) fn schema_type(
+    name: &str,
+    index: &SymbolIndex,
+    owner: Owner<'_>,
+    scope: &PackageScope,
+) -> Option<SymbolKey> {
     index
         .iter()
-        .find(|((module, namespace, symbol), _)| {
+        .find(|((module, namespace, symbol), found)| {
             *namespace == Namespace::Type
                 && symbol == name
                 && module != crate::project::PRELUDE_MODULE
                 && module != "builtin"
+                && scope.owner(&found.key.module) == owner
         })
         .map(|(_, symbol)| symbol.key.clone())
+}
+
+/// A dependency's type written qualified, `physics2d:Body`, seen from
+/// `module` (06 §15.12 "Names from other packages").
+pub(super) fn qualified_type(
+    module: &[String],
+    package: &str,
+    name: &str,
+    index: &SymbolIndex,
+    scope: &PackageScope,
+) -> Result<SymbolKey, String> {
+    if !scope.is_package(package) || !scope.sees(module, package) {
+        return Err(format!(
+            "`{package}` isn't a dependency here; add it with `struck package add`"
+        ));
+    }
+    schema_type(name, index, Owner::Package(package), scope)
+        .ok_or_else(|| format!("the package `{package}` has no type `{name}`"))
 }
 
 pub(super) fn builtin_symbols() -> SymbolIndex {
@@ -617,8 +727,8 @@ pub(super) fn module_id(path: &[String]) -> String {
     path.join(":")
 }
 
-/// The prelude and the builtin types belong to the toolchain; until packages
-/// exist, every other module belongs to the project (the orphan rule).
+/// The prelude and the builtin types belong to the toolchain (the orphan
+/// rule, 01 §05.04.03).
 fn is_toolchain_module(module: &[String]) -> bool {
     matches!(module, [name] if name == crate::project::PRELUDE_MODULE || name == "builtin")
 }

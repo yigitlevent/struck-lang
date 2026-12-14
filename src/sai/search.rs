@@ -1,5 +1,5 @@
 //! `symbol.search`: the declarations whose name matches a query, across
-//! every module of the project and then the prelude, for an editor's
+//! every module of the project, then its dependencies and the prelude, for an editor's
 //! workspace symbols (04 §11.03.15). Files are only parsed, as for
 //! `symbol.outline`, and nothing is kept between requests.
 
@@ -66,17 +66,18 @@ pub(crate) fn symbol_search(
             .modules
             .iter()
             .map(|module| (false, module))
+            .chain(project.packages.modules().map(|module| (true, module)))
             .chain(prelude.iter().map(|module| (true, module)));
-        for (in_prelude, module) in modules {
+        for (outside, module) in modules {
             for symbol in declarations(&module.source_path, &module.source) {
                 if let Some(rank) = rank(&query, &symbol.name) {
-                    matched.push((rank, in_prelude, symbol));
+                    matched.push((rank, outside, symbol));
                 }
             }
         }
     }
     // Ranked, then by name and path, so two runs give the same bytes; the
-    // project's own before the prelude's of the same name.
+    // project's own before a dependency's or the prelude's of the same name.
     matched.sort_by(|(rank, prelude, a), (other, other_prelude, b)| {
         (rank, &a.name, prelude, &a.range.path, a.range.start_byte).cmp(&(
             other,

@@ -30,6 +30,7 @@ mod literals;
 mod loops;
 mod math;
 mod nominal;
+mod packages;
 mod parallel;
 mod pattern;
 mod performance;

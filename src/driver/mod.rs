@@ -189,6 +189,11 @@ pub fn analyze_for(
     crate::diagnostic::drop_follow_on_errors(&mut diagnostics);
     // After: a nesting error leaves a whole tree, so it buries nothing.
     diagnostics.extend(nesting);
+    // 05 §14.01.09: a dependency's warnings are not shown.
+    diagnostics.retain(|diagnostic| {
+        diagnostic.severity == crate::diagnostic::Severity::Error
+            || !crate::project::packages::is_package_path(&diagnostic.primary.path)
+    });
     sort_diagnostics(&mut diagnostics);
     Analysis {
         types,

@@ -51,6 +51,8 @@ pub(super) struct Outcome {
     pub errors: Vec<String>,
     pub artifact: Option<PathBuf>,
     pub rebuilt: bool,
+    /// Why a build that succeeded wrote nothing.
+    pub note: Option<String>,
 }
 
 impl Outcome {
@@ -60,6 +62,7 @@ impl Outcome {
             errors,
             artifact: None,
             rebuilt: false,
+            note: None,
         }
     }
 }
@@ -89,6 +92,7 @@ pub(super) fn run(request: Request) -> ExitCode {
             "errors": outcome.errors,
             "artifact": outcome.artifact,
             "rebuilt": outcome.rebuilt,
+            "note": outcome.note,
         });
         outln!("{result}");
     } else {
@@ -108,6 +112,9 @@ pub(super) fn run(request: Request) -> ExitCode {
                 "up to date"
             };
             outln!("{verb} {}", artifact.display());
+        }
+        if let Some(note) = &outcome.note {
+            outln!("{note}");
         }
     }
     ExitCode::from(u8::from(failed))
@@ -179,9 +186,21 @@ fn build(root: &Path, project: crate::project::Project, request: Request) -> Out
         let library = manifest.is_some_and(|manifest| {
             manifest.kind == crate::project::manifest::ProjectKind::Library
         });
-        let emit = request
-            .emit
-            .unwrap_or(if library { Emit::Obj } else { Emit::Exe });
+        // 05 §14.01.05: a library ships as source.
+        if library && request.emit.is_none() {
+            return Outcome {
+                diagnostics,
+                errors: Vec::new(),
+                artifact: None,
+                rebuilt: false,
+                note: Some(
+                    "a library ships as source, so there is nothing to build; \
+                     `--emit obj` writes an object file for a C program"
+                        .to_owned(),
+                ),
+            };
+        }
+        let emit = request.emit.unwrap_or(Emit::Exe);
         let options = BuildOptions {
             target,
             output: match emit {
@@ -221,6 +240,7 @@ fn build(root: &Path, project: crate::project::Project, request: Request) -> Out
                 errors: Vec::new(),
                 artifact: Some(artifact),
                 rebuilt: false,
+                note: None,
             };
         }
         if let Some(folder) = artifact
@@ -260,6 +280,7 @@ fn build(root: &Path, project: crate::project::Project, request: Request) -> Out
             errors: Vec::new(),
             artifact: Some(artifact),
             rebuilt: true,
+            note: None,
         }
     })
 }

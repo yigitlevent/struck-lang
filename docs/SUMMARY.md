@@ -259,6 +259,8 @@
       - [§14.01.06 The language server](design/05-tooling/14.01-command-line-interface/14.01.06-the-language-server.md)
       - [§14.01.07 The guide `struck init` writes](design/05-tooling/14.01-command-line-interface/14.01.07-the-guide-struck-init-writes.md)
       - [§14.01.08 The project manifest](design/05-tooling/14.01-command-line-interface/14.01.08-the-project-manifest.md)
+      - [§14.01.09 Packages](design/05-tooling/14.01-command-line-interface/14.01.09-packages.md)
+      - [§14.01.10 `struck package` and the lock file](design/05-tooling/14.01-command-line-interface/14.01.10-struck-package-and-the-lock-file.md)
     - [§14.02 Ecosystem](design/05-tooling/14.02-ecosystem.md)
   - [06 Syntax](design/06-syntax/index.md)
     - [§15.01 Design principles](design/06-syntax/15.01-design-principles.md)

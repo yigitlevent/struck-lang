@@ -34,6 +34,7 @@ fn accepts_handling_empty_resolved_projects() {
     let output = check_types(&ResolvedProject::default());
     assert!(output.diagnostics.is_empty());
     let empty = Project {
+        packages: Default::default(),
         prelude: Default::default(),
         manifest: None,
         root: PathBuf::new(),

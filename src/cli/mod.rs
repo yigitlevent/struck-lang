@@ -30,6 +30,7 @@ mod fmt;
 mod graph;
 mod init;
 mod inspect;
+mod package;
 mod run;
 mod test;
 
@@ -106,6 +107,13 @@ enum Command {
     Init {
         /// The project's name, which is also its directory
         name: String,
+        /// `binary`, a program with `main`, or `library`, a package
+        #[arg(short, long, value_enum, default_value_t = init::Kind::Binary)]
+        kind: init::Kind,
+        /// Also write `.github/workflows/release.yml`, which tags and
+        /// releases each new `version` of a library
+        #[arg(short = 'g', long)]
+        github_workflow: bool,
     },
     /// Check the project and compile it into `.out/<target>/<mode>/`
     Build {
@@ -152,6 +160,11 @@ enum Command {
     Inspect {
         #[command(subcommand)]
         what: inspect::What,
+    },
+    /// Add, remove, update and fetch the project's packages
+    Package {
+        #[command(subcommand)]
+        what: package::What,
     },
     /// Run a script from the nearest `struck.json`, with any extra arguments
     Run {
@@ -245,10 +258,15 @@ pub fn main() -> ExitCode {
             }
             (code, None) => explain::run(code, json),
         },
-        Some(Command::Init { name }) => init::run(&name),
+        Some(Command::Init {
+            name,
+            kind,
+            github_workflow,
+        }) => init::run(&name, kind, github_workflow),
         Some(Command::Api { what }) => api::run(what),
         Some(Command::Context(arguments)) => context::run(arguments),
         Some(Command::Inspect { what }) => inspect::run(what),
+        Some(Command::Package { what }) => package::run(what),
         Some(Command::Run { script, arguments }) => run::run(&script, &arguments),
         Some(Command::Test { root, path, json }) => test::run(root, path.as_deref(), json),
         None => ExitCode::SUCCESS,

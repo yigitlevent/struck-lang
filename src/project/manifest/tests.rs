@@ -8,7 +8,12 @@ const FULL: &str = r#"{
   "author": { "name": "A. Person", "email": "a@example.com" },
   "git_repo": "https://example.com/demo.git",
   "stl": ["alloc", "collections"],
-  "dependencies": { "geometry": "1.0" },
+  "struck": "0.5",
+  "dependencies": {
+    "geometry": { "url": "https://github.com/someone/geometry", "version": "1.0.0" },
+    "shapes": { "url": "https://github.com/someone/kit", "folder": "/shapes/", "commit": "0123456789abcdef0123456789abcdef01234567" },
+    "local": { "path": "../local" }
+  },
   "dev_dependencies": {},
   "scripts": { "test": "struck check", "greet": "echo \"hi\\n\" é" }
 }"#;
@@ -52,9 +57,37 @@ fn accepts_a_full_manifest() {
         vec![StlLayer::Alloc, StlLayer::Collections],
         "{manifest:?}"
     );
+    let dependencies: Vec<(&str, &Source)> = manifest
+        .dependencies
+        .iter()
+        .map(|dependency| (dependency.name.as_str(), &dependency.source))
+        .collect();
     assert_eq!(
-        manifest.dependencies,
-        vec![("geometry".to_owned(), "1.0".to_owned())],
+        dependencies,
+        vec![
+            (
+                "geometry",
+                &Source::Git {
+                    url: "https://github.com/someone/geometry".to_owned(),
+                    folder: None,
+                    pin: Pin::Version("1.0.0".to_owned()),
+                }
+            ),
+            (
+                "shapes",
+                &Source::Git {
+                    url: "https://github.com/someone/kit".to_owned(),
+                    folder: Some("shapes".to_owned()),
+                    pin: Pin::Commit("0123456789abcdef0123456789abcdef01234567".to_owned()),
+                }
+            ),
+            ("local", &Source::Path("../local".to_owned())),
+        ],
+        "in order, the folder trimmed of slashes {manifest:?}"
+    );
+    assert_eq!(
+        manifest.struck.as_ref().map(|(line, _)| line.as_str()),
+        Some("0.5"),
         "{manifest:?}"
     );
     assert_eq!(
@@ -172,8 +205,8 @@ fn rejects_bad_values() {
             "1",
         ),
         (
-            r#"{ "name": "a", "version": "0.1.0", "dependencies": { "g": "" } }"#,
-            "\"\"",
+            r#"{ "name": "a", "version": "0.1.0", "struck": "0.5.1" }"#,
+            "\"0.5.1\"",
         ),
         ("[]", "[]"),
     ];
@@ -184,6 +217,75 @@ fn rejects_bad_values() {
             vec![("M0004".to_owned(), at.to_owned())],
             "{text}: {found:?}"
         );
+    }
+}
+
+// 05 §14.01.08: a requirement is an object with `url` and a version or a
+// commit, or `path` alone.
+#[test]
+fn rejects_each_malformed_requirement() {
+    const URL: &str = r#""url": "https://github.com/a/b""#;
+    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+    let cases = [
+        (r#""1.0""#.to_owned(), r#""1.0""#.to_owned()),
+        ("{}".to_owned(), "{}".to_owned()),
+        (format!("{{ {URL} }}"), format!("{{ {URL} }}")),
+        (
+            r#"{ "version": "1.0.0" }"#.to_owned(),
+            r#"{ "version": "1.0.0" }"#.to_owned(),
+        ),
+        (
+            format!(r#"{{ {URL}, "version": "1.0.0", "commit": "{COMMIT}" }}"#),
+            format!(r#"{{ {URL}, "version": "1.0.0", "commit": "{COMMIT}" }}"#),
+        ),
+        (
+            format!(r#"{{ {URL}, "version": "1.0" }}"#),
+            r#""1.0""#.to_owned(),
+        ),
+        (
+            format!(r#"{{ {URL}, "commit": "abc123" }}"#),
+            r#""abc123""#.to_owned(),
+        ),
+        (
+            r#"{ "url": "ftp://x/y", "version": "1.0.0" }"#.to_owned(),
+            r#""ftp://x/y""#.to_owned(),
+        ),
+        (
+            format!(r#"{{ {URL}, "version": "1.0.0", "folder": "../x" }}"#),
+            r#""../x""#.to_owned(),
+        ),
+        (
+            format!(r#"{{ {URL}, "version": "1.0.0", "branch": "main" }}"#),
+            r#""branch""#.to_owned(),
+        ),
+        (
+            r#"{ "path": "../x", "version": "1.0.0" }"#.to_owned(),
+            r#"{ "path": "../x", "version": "1.0.0" }"#.to_owned(),
+        ),
+        (r#"{ "path": "" }"#.to_owned(), r#""""#.to_owned()),
+        (r#"{ "path": 3 }"#.to_owned(), "3".to_owned()),
+    ];
+    for (requirement, at) in cases {
+        let text = format!(
+            r#"{{ "name": "a", "version": "0.1.0", "dependencies": {{ "g": {requirement} }} }}"#
+        );
+        let found = errors(&text);
+        assert_eq!(found, vec![("M0010".to_owned(), at)], "{text}: {found:?}");
+    }
+}
+
+#[test]
+fn accepts_each_repository_url_form() {
+    for url in [
+        "https://github.com/a/b",
+        "ssh://git@example.com/a/b.git",
+        "git@github.com:a/b.git",
+        "file:///tmp/repo",
+    ] {
+        let text = format!(
+            r#"{{ "name": "a", "version": "0.1.0", "dependencies": {{ "g": {{ "url": "{url}", "version": "0.1.0" }} }} }}"#
+        );
+        assert!(parse_manifest(&text).is_ok(), "{url}");
     }
 }
 
@@ -232,7 +334,10 @@ fn rejects_deep_nesting_without_overflowing() {
 
 #[test]
 fn accepts_every_manifest_code_in_the_catalog() {
-    for code in ["M0001", "M0002", "M0003", "M0004", "M0005"] {
+    for code in [
+        "M0001", "M0002", "M0003", "M0004", "M0005", "M0009", "M0010", "M0011", "M0012", "M0013",
+        "M0014", "M0015", "M0016", "M0017", "M0018", "M0019", "M0020", "M0021",
+    ] {
         assert!(
             crate::diagnostic::explain_diagnostic_code(code).is_some(),
             "{code} is catalogued"

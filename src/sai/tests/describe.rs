@@ -10,8 +10,8 @@ fn project() -> TempProject {
   "version": "0.2.0",
   "kind": "library",
   "stl": ["alloc"],
-  "dependencies": { "units": "1.0" },
-  "dev_dependencies": { "checks": "0.3" }
+  "dependencies": { "units": { "url": "https://github.com/a/units", "version": "1.0.0" } },
+  "dev_dependencies": { "checks": { "path": "../checks" } }
 }"#,
     );
     project.write(
@@ -52,7 +52,19 @@ fn module<'a>(result: &'a Value, name: &str) -> &'a Value {
 #[test]
 fn accepts_the_package_facts_of_the_manifest() {
     let project = project();
-    let result = describe(&sai(&project), json!({}));
+    let older = describe(&sai(&project), json!({}));
+    assert_eq!(
+        older["package"]["dependencies"],
+        json!([ { "name": "units", "requirement": "1.0.0" } ]),
+        "before 1.47.0 a dependency is its name and requirement {older:?}"
+    );
+    let current = sai(&project);
+    call(
+        &current,
+        "sai.initialize",
+        json!({ "supported_schema_versions": ["1.47.0"] }),
+    );
+    let result = describe(&current, json!({}));
     assert_eq!(
         result["package"],
         json!({
@@ -61,8 +73,13 @@ fn accepts_the_package_facts_of_the_manifest() {
             "kind": "library",
             "target": crate::layout::default_target().triple,
             "stl": ["core", "alloc"],
-            "dependencies": [ { "name": "units", "requirement": "1.0" } ],
-            "dev_dependencies": [ { "name": "checks", "requirement": "0.3" } ]
+            "dependencies": [ {
+                "name": "units",
+                "requirement": "1.0.0",
+                "url": "https://github.com/a/units",
+                "version": "1.0.0"
+            } ],
+            "dev_dependencies": [ { "name": "checks", "requirement": "../checks", "path": "../checks" } ]
         }),
         "{result:?}"
     );
@@ -170,4 +187,38 @@ fn rejects_an_unknown_parameter() {
         .dispatch("project.describe", json!({ "verbose": true }))
         .unwrap_err();
     assert!(matches!(error, SaiCallError::InvalidParams(_)), "{error:?}");
+}
+
+// A dependency's modules are not the project's (05 §14.01.09).
+#[test]
+fn accepts_a_project_with_a_dependency_and_lists_only_its_own_modules() {
+    let folder = TempProject::new("sai-package");
+    folder.write(
+        "shapes/struck.json",
+        r#"{ "name": "shapes", "version": "0.1.0", "kind": "library" }"#,
+    );
+    folder.write(
+        "shapes/src/area.sr",
+        "export let area(): i32 { return 1; }\n",
+    );
+    folder.write(
+        "app/struck.json",
+        r#"{ "name": "app", "version": "0.1.0", "kind": "library", "dependencies": { "shapes": { "path": "../shapes" } } }"#,
+    );
+    folder.write(
+        "app/src/lib.sr",
+        "import shapes:area(area);\nexport let twice(): i32 { return area() * 2; }\n",
+    );
+    let app = folder.path().join("app");
+    let installed = crate::project::packages::commands::install(&app, &folder.path().join("cache"));
+    assert!(installed.is_ok(), "{installed:?}");
+    let result = describe(&Sai::new(&app), json!({}));
+    let modules: Vec<&Value> = result["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| &m["module"])
+        .collect();
+    assert_eq!(modules, vec!["lib"], "{result:?}");
+    assert_eq!(result["diagnostics"], json!([]), "{result:?}");
 }

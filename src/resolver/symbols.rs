@@ -1,3 +1,4 @@
+use super::packages::PackageScope;
 use super::*;
 
 /// The bounds the checker knows before traits exist.
@@ -53,6 +54,8 @@ pub(super) struct ModuleResolver<'a> {
     symbols: &'a SymbolIndex,
     imports: &'a BTreeMap<(Namespace, String), SymbolKey>,
     bindings: &'a AssociatedBindings,
+    /// Which package each module belongs to (06 §15.12).
+    package_scope: &'a PackageScope,
     scopes: Vec<BTreeMap<String, LocalSymbol>>,
     /// The impl target key while resolving impl methods, so `Self` types resolve.
     self_type: Option<SymbolKey>,
@@ -104,12 +107,14 @@ impl<'a> ModuleResolver<'a> {
         symbols: &'a SymbolIndex,
         imports: &'a BTreeMap<(Namespace, String), SymbolKey>,
         bindings: &'a AssociatedBindings,
+        package_scope: &'a PackageScope,
     ) -> Self {
         Self {
             module,
             symbols,
             imports,
             bindings,
+            package_scope,
             scopes: Vec::new(),
             self_type: None,
             generic_target: None,
@@ -192,11 +197,12 @@ impl<'a> ModuleResolver<'a> {
                     if !implementation.type_parameters.is_empty() {
                         self.generic_target = Some(implementation.target.id);
                     }
-                    self.self_type = resolve_type_key(
+                    self.self_type = helpers::resolve_named_key(
                         &self.module.module_path,
-                        &implementation.target.path,
+                        &implementation.target,
                         self.symbols,
                         self.imports,
+                        self.package_scope,
                     );
                     if let Some(trait_ref) = &implementation.trait_ref {
                         self.impl_trait = self
@@ -380,18 +386,37 @@ impl<'a> ModuleResolver<'a> {
         for argument in &trait_ref.arguments {
             self.resolve_type(argument);
         }
-        let Some(key) = resolve_type_key(
-            &self.module.module_path,
-            &trait_ref.path,
-            self.symbols,
-            self.imports,
-        ) else {
-            self.error(
-                "R0007",
-                format!("trait `{}` is not declared", trait_ref.path.join(".")),
-                self.module.source.range(trait_ref.path_span),
-            );
-            return None;
+        let found = match (&trait_ref.package, trait_ref.path.as_slice()) {
+            (Some(package), [name]) => helpers::qualified_type(
+                &self.module.module_path,
+                package,
+                name,
+                self.symbols,
+                self.package_scope,
+            )
+            .map_err(Some),
+            _ => resolve_type_key(
+                &self.module.module_path,
+                &trait_ref.path,
+                self.symbols,
+                self.imports,
+                self.package_scope,
+            )
+            .ok_or(None),
+        };
+        let key = match found {
+            Ok(key) => key,
+            Err(message) => {
+                let message = message.unwrap_or_else(|| {
+                    format!("trait `{}` is not declared", trait_ref.path.join("."))
+                });
+                self.error(
+                    "R0007",
+                    message,
+                    self.module.source.range(trait_ref.path_span),
+                );
+                return None;
+            }
         };
         if key.kind != SymbolKind::Trait {
             self.error(
@@ -405,7 +430,10 @@ impl<'a> ModuleResolver<'a> {
             return None;
         }
         self.references.push(ResolvedReference {
-            name: trait_ref.path.join("."),
+            name: match &trait_ref.package {
+                Some(package) => format!("{package}:{}", trait_ref.path.join(".")),
+                None => trait_ref.path.join("."),
+            },
             range: self.module.source.range(trait_ref.path_span),
             node: self.module.key(trait_ref.id),
             target: ReferenceTarget::Global(key.clone()),
@@ -436,6 +464,7 @@ impl<'a> ModuleResolver<'a> {
                         std::slice::from_ref(&parameter.name),
                         self.symbols,
                         self.imports,
+                        self.package_scope,
                     )
                     .map(|key| {
                         let declaration = self
@@ -522,11 +551,12 @@ impl<'a> ModuleResolver<'a> {
         }
         let key = plain
             .then(|| {
-                resolve_type_key(
+                helpers::resolve_named_key(
                     &self.module.module_path,
-                    &bound.path,
+                    bound,
                     self.symbols,
                     self.imports,
+                    self.package_scope,
                 )
             })
             .flatten();
@@ -994,7 +1024,9 @@ impl<'a> ModuleResolver<'a> {
             return;
         }
         // A tuple type names only its elements.
-        if !ty.tuple {
+        if let (Some(package), [name]) = (&ty.package, ty.path.as_slice()) {
+            self.resolve_qualified_type(package, name, ty.path_span, ty.id);
+        } else if !ty.tuple {
             self.resolve_type_path(&ty.path, ty.path_span, ty.id);
         }
         for argument in &ty.arguments {
@@ -1041,6 +1073,27 @@ impl<'a> ModuleResolver<'a> {
                 format!("`{}` is not a variant of `{}`", path.join("."), target.name),
                 range,
             ),
+        }
+    }
+
+    /// `physics2d:Body`: a type of a package the module may name (06
+    /// §15.12 "Names from other packages").
+    fn resolve_qualified_type(&mut self, package: &str, name: &str, span: Span, node: NodeId) {
+        let range = self.module.source.range(span);
+        match helpers::qualified_type(
+            &self.module.module_path,
+            package,
+            name,
+            self.symbols,
+            self.package_scope,
+        ) {
+            Ok(key) => self.references.push(ResolvedReference {
+                name: format!("{package}:{name}"),
+                range,
+                node: self.module.key(node),
+                target: ReferenceTarget::Global(key),
+            }),
+            Err(message) => self.error("R0007", message, range),
         }
     }
 
@@ -1189,9 +1242,13 @@ impl<'a> ModuleResolver<'a> {
             }
             return;
         }
-        if let Some(symbol) =
-            resolve_type_key(&self.module.module_path, path, self.symbols, self.imports)
-        {
+        if let Some(symbol) = resolve_type_key(
+            &self.module.module_path,
+            path,
+            self.symbols,
+            self.imports,
+            self.package_scope,
+        ) {
             self.references.push(ResolvedReference {
                 name: path.join("."),
                 range: self.module.source.range(span),
@@ -1199,11 +1256,30 @@ impl<'a> ModuleResolver<'a> {
                 target: ReferenceTarget::Global(symbol),
             });
         } else {
-            self.error(
-                "R0007",
-                format!("type `{}` is not declared", path.join(".")),
-                self.module.source.range(span),
-            );
+            let mut message = format!("type `{}` is not declared", path.join("."));
+            // A dependency's type is written qualified (06 §15.12).
+            if let [name] = path {
+                let owner = self
+                    .package_scope
+                    .visible(&self.module.module_path)
+                    .into_iter()
+                    .find(|package| {
+                        helpers::qualified_type(
+                            &self.module.module_path,
+                            package,
+                            name,
+                            self.symbols,
+                            self.package_scope,
+                        )
+                        .is_ok()
+                    });
+                if let Some(package) = owner {
+                    message = format!(
+                        "{message}; the dependency `{package}` has one: write `{package}:{name}`, or import it with `import {package}({name});`"
+                    );
+                }
+            }
+            self.error("R0007", message, self.module.source.range(span));
         }
     }
 
@@ -1247,6 +1323,7 @@ impl<'a> ModuleResolver<'a> {
             std::slice::from_ref(name),
             self.symbols,
             self.imports,
+            self.package_scope,
         );
         if has_value && type_key.is_some() {
             self.error(

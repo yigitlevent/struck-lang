@@ -202,6 +202,7 @@ fn accepts_a_backend_error_at_its_line_and_column_counted_as_an_error() {
         errors: vec![line],
         artifact: None,
         rebuilt: false,
+        note: None,
     };
     assert_eq!(super::build::summary(&outcome), "1 error");
 }
@@ -421,6 +422,76 @@ fn accepts_a_new_project_with_an_assets_folder() {
         checked.analysis.diagnostics.is_empty(),
         "{:?}",
         checked.analysis.diagnostics
+    );
+}
+
+// 05 §14.01.01: `--kind library` writes a library with no `main` and no
+// `start` script, which checks and tests clean.
+#[test]
+fn accepts_a_library_init_that_checks_and_tests_clean() {
+    use super::init::Kind;
+    let project = TempProject::new("init-library");
+    let root = project.path().join("shapes");
+    let files = super::init::files_of("shapes", Kind::Library, false);
+    super::init::write(&root, &files).expect("written");
+    let manifest = std::fs::read_to_string(root.join("struck.json")).expect("a manifest");
+    let parsed = crate::project::manifest::parse_manifest(&manifest).expect("it validates");
+    assert!(
+        parsed.kind == crate::project::manifest::ProjectKind::Library
+            && !parsed.scripts.iter().any(|(name, _)| name == "start"),
+        "a library with no `start` script {parsed:?}"
+    );
+    assert!(
+        !root.join("src/main.sr").exists() && !root.join(".github").exists(),
+        "no `main` module and no workflow without `-g`"
+    );
+    let loaded = crate::project::load_project(&root).expect("loads");
+    let checked = crate::driver::check_project(loaded);
+    assert!(
+        checked.analysis.diagnostics.is_empty(),
+        "{:?}",
+        checked.analysis.diagnostics
+    );
+    let report = super::test::collect(&root, None).expect("the project checks");
+    let shown = super::test::human(&report);
+    assert!(
+        report.exit_code() == 0 && shown.ends_with("ran 1 · failed 0 · not run 0\n"),
+        "the example test passes {shown}"
+    );
+}
+
+// 05 §14.01.01: both kinds state the running compiler's line in `struck`.
+#[test]
+fn accepts_the_running_compiler_line_in_each_kind() {
+    use super::init::Kind;
+    for kind in [Kind::Binary, Kind::Library] {
+        let files = super::init::files_of("demo", kind, false);
+        let manifest = std::str::from_utf8(&files[0].1).expect("text");
+        let parsed = crate::project::manifest::parse_manifest(manifest).expect("it validates");
+        assert_eq!(
+            parsed.struck.as_ref().map(|(line, _)| line.as_str()),
+            Some(crate::project::packages::compiler_line().as_str()),
+            "{kind:?} states the compiler's line {manifest}"
+        );
+    }
+}
+
+// 05 §14.01.01: `-g` writes the release workflow, which installs the
+// version of `struck` that ran `init`.
+#[test]
+fn accepts_a_release_workflow_with_the_running_version() {
+    use super::init::Kind;
+    let files = super::init::files_of("shapes", Kind::Library, true);
+    let (_, workflow) = files
+        .iter()
+        .find(|(path, _)| *path == ".github/workflows/release.yml")
+        .expect("a workflow");
+    let workflow = std::str::from_utf8(workflow).expect("text");
+    assert!(
+        workflow.contains(&format!("STRUCK_VERSION: {}\n", crate::VERSION))
+            && workflow.contains("run: struck package install")
+            && workflow.contains("gh release create"),
+        "{workflow}"
     );
 }
 

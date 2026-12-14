@@ -69,14 +69,21 @@ impl TempProject {
     }
 
     /// Copies a conformance fixture's files from `fixture`: its modules,
-    /// its manifest and its `assets/` folder, each one it has.
+    /// its manifest and lock, and its `assets/` and `packages/` folders,
+    /// each one it has.
     pub fn copy_fixture(&self, fixture: &Path) {
-        for file in ["src/main.sr", "types/main.srd", "struck.json"] {
+        for file in [
+            "src/main.sr",
+            "types/main.srd",
+            "struck.json",
+            "struck-lock.json",
+        ] {
             if let Ok(bytes) = fs::read(fixture.join(file)) {
                 self.write_bytes(file, &bytes);
             }
         }
         copy_tree(&fixture.join("assets"), &self.0.join("assets"));
+        copy_tree(&fixture.join("packages"), &self.0.join("packages"));
     }
 }
 

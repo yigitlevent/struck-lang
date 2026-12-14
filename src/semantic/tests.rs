@@ -223,6 +223,7 @@ fn rejects_unknown_fields_in_a_semantic_model() {
 #[test]
 fn accepts_method_signatures_from_imported_type_impls() {
     let project = Project {
+        packages: Default::default(),
         prelude: Default::default(),
         manifest: None,
         root: PathBuf::new(),
@@ -306,6 +307,7 @@ fn accepts_the_same_canonical_types_in_diagnostics_and_the_semantic_model() {
         ModuleSource::new("src/main.sr", code.to_owned()).unwrap(),
     ];
     let project = Project {
+        packages: Default::default(),
         prelude: Default::default(),
         manifest: None,
         root: PathBuf::new(),

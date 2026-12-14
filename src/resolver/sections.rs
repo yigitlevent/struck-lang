@@ -3,6 +3,7 @@
 //! signatures come from the trait, and the `.srd` and `.sr` must list the
 //! same sections.
 
+use super::packages::PackageScope;
 use super::schema::{anchored, Copies};
 use super::*;
 use crate::diagnostic::{Repair, RepairCertainty, TextEdit};
@@ -189,6 +190,45 @@ pub(super) fn derive_section_signatures(
         module.ast.node_count = copies.next;
     }
     one_sided
+}
+
+/// Writes an impl's type or trait imported from a dependency's root
+/// qualified: after `import shapes(Square);`, `impl Square` is
+/// `impl shapes:Square`, so a `.srd` and a `.sr` may name it either way
+/// and still pair (06 §15.12 "Names from other packages").
+pub(super) fn qualify_imported_impls(modules: &mut [ResolvedModule], scope: &PackageScope) {
+    for module in modules {
+        let imports = imports_of(module);
+        let path = module.module_path.clone();
+        let qualify = |named: &mut TypeExpression| {
+            let (None, [written]) = (&named.package, named.path.as_slice()) else {
+                return;
+            };
+            let imported = imports.iter().find_map(|import| {
+                let [package] = import.module.as_slice() else {
+                    return None;
+                };
+                let item = import
+                    .items
+                    .iter()
+                    .find(|item| item.alias.as_deref().unwrap_or(&item.name) == written)?;
+                (scope.is_package(package) && scope.sees(&path, package))
+                    .then(|| (package.clone(), item.name.clone()))
+            });
+            if let Some((package, name)) = imported {
+                named.package = Some(package);
+                named.path = vec![name];
+            }
+        };
+        for declaration in &mut module.ast.declarations {
+            if let DeclarationKind::Impl(implementation) = &mut declaration.kind {
+                qualify(&mut implementation.target);
+                if let Some(trait_ref) = &mut implementation.trait_ref {
+                    qualify(trait_ref);
+                }
+            }
+        }
+    }
 }
 
 fn imports_of(module: &ResolvedModule) -> Vec<ImportDeclaration> {

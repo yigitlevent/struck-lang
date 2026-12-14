@@ -122,7 +122,7 @@ fn accepts_an_sai_initialize_over_stdio() {
 
 mod common;
 
-use common::{deep_sources, TempProject};
+use common::{copy_tree, deep_sources, TempProject};
 
 const CONFLICT: &str = "tests/fixtures/conformance/borrow/invalid/branch-borrow-conflict";
 
@@ -404,6 +404,31 @@ fn accepts_init_then_check_with_zero_diagnostics() {
 }
 
 #[test]
+fn rejects_a_release_workflow_for_a_binary() {
+    let parent = TempProject::new("cli-init-workflow");
+    let output = struck_in(&parent.0, &["init", "demo", "-g"]);
+    assert_eq!(output.status.code(), Some(2), "a usage error {output:?}");
+    assert!(
+        text(&output.stderr).contains("--kind library"),
+        "the message names the fix {output:?}"
+    );
+    assert!(!parent.0.join("demo").exists(), "nothing is written");
+    let output = struck_in(&parent.0, &["init", "shapes", "-k", "library", "-g"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "a library takes it {output:?}"
+    );
+    assert!(
+        parent
+            .0
+            .join("shapes/.github/workflows/release.yml")
+            .is_file(),
+        "the workflow is written"
+    );
+}
+
+#[test]
 fn rejects_init_on_an_existing_directory_without_touching_it() {
     let parent = TempProject::new("cli-init-existing");
     parent.write("demo/notes.txt", "keep me");
@@ -446,6 +471,73 @@ fn accepts_the_calculator_example_with_no_diagnostics() {
     let output = struck(&["check", "--root", &root]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert_eq!(text(&output.stdout), "no errors\n", "{output:?}");
+}
+
+/// The example that depends on `cli` and `color` by path checks clean and
+/// passes its tests (05 §14.01.09).
+#[test]
+fn accepts_the_swatch_example_with_its_tests_passing() {
+    let root = fixture_root("examples/swatch");
+    let checked = struck(&["check", "--root", &root]);
+    assert_eq!(text(&checked.stdout), "no errors\n", "{checked:?}");
+    let tested = struck(&["test", "--root", &root]);
+    assert_eq!(tested.status.code(), Some(0), "{tested:?}");
+    assert!(
+        text(&tested.stdout).ends_with("ran 3 · failed 0 · not run 0\n"),
+        "every test passes {tested:?}"
+    );
+}
+
+/// The example builds and runs natively with its path dependencies.
+#[test]
+fn accepts_building_and_running_the_swatch_example() {
+    if !clang_runs() {
+        return;
+    }
+    let root = fixture_root("examples/swatch");
+    let out = TempProject::new("cli-build-swatch");
+    let exe = out.0.join("swatch");
+    let output = struck(&["build", "--root", &root, "--out", &exe.to_string_lossy()]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let ran = Command::new(&exe)
+        .arg("red")
+        .output()
+        .expect("the swatch program runs");
+    assert_eq!(
+        text(&ran.stdout),
+        "red \u{1b}[38;2;220;50;47m#dc322f\u{1b}[0m\n",
+        "a red swatch {ran:?}"
+    );
+}
+
+/// `cli` depends on `color`, but a project that uses `color` itself names
+/// it in its own manifest (05 §14.01.09 "What a project sees").
+#[test]
+fn rejects_the_swatch_example_without_its_color_dependency() {
+    let project = TempProject::new("cli-swatch-no-color");
+    for folder in ["examples/swatch", "packages/cli", "packages/color"] {
+        copy_tree(
+            std::path::Path::new(&fixture_root(folder)),
+            &project.0.join(folder),
+        );
+    }
+    let swatch = project.0.join("examples/swatch");
+    let manifest = std::fs::read_to_string(swatch.join("struck.json")).expect("a manifest");
+    let without = manifest.replace(
+        ",\n    \"color\": { \"path\": \"../../packages/color\" }",
+        "",
+    );
+    assert_ne!(without, manifest, "the manifest named `color`");
+    std::fs::write(swatch.join("struck.json"), without).expect("written");
+    let installed = struck_in(&swatch, &["package", "install"]);
+    assert_eq!(installed.status.code(), Some(0), "{installed:?}");
+    let checked = struck_in(&swatch, &["check"]);
+    assert_eq!(checked.status.code(), Some(1), "{checked:?}");
+    assert!(
+        text(&checked.stdout)
+            .contains("src/main.sr:3:1: error[R0002]: `color` isn't a dependency here"),
+        "the error is at the import of `color` {checked:?}"
+    );
 }
 
 // `struck run`.
@@ -792,6 +884,38 @@ fn accepts_an_object_file_that_a_c_program_links() {
     assert!(linked.status.success(), "{linked:?}");
     let ran = Command::new(&program).output().unwrap();
     assert_eq!(text(&ran.stdout), "42\n");
+}
+
+// 05 §14.01.05: a library ships as source; `struck build` checks it and
+// writes nothing unless `--emit obj` asks for an object file.
+#[test]
+fn accepts_a_library_build_that_checks_and_writes_nothing() {
+    let project = buildable(
+        "cli-build-library",
+        "library",
+        "export let twice(n: i32): i32 { return n * 2; }",
+    );
+    let output = struck_in(&project.0, &["build"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(
+        text(&output.stdout).contains("ships as source"),
+        "it says why nothing was built {output:?}"
+    );
+    assert!(
+        !project.0.join(".out").exists(),
+        "nothing written {output:?}"
+    );
+    let broken = buildable(
+        "cli-build-library-error",
+        "library",
+        "export let twice(n: i32): i32 { return true; }",
+    );
+    let output = struck_in(&broken.0, &["build"]);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "a library is still checked {output:?}"
+    );
 }
 
 #[test]

@@ -45,11 +45,13 @@ pub(crate) fn symbol_outline(
         super::handlers::apply_overlays(&mut project, overlays)?;
     }
     let path = normalize_source_path(&params.path).unwrap_or(params.path.clone());
-    // The prelude's two texts are modules of every project, outside its own.
+    // The dependencies' files and the prelude's two texts are modules of
+    // the build, outside the project's own.
     let prelude = crate::project::prelude_modules(&project);
     let Some(module) = project
         .modules
         .iter()
+        .chain(project.packages.modules())
         .chain(&prelude)
         .find(|module| module.source_path == path)
     else {

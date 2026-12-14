@@ -309,8 +309,9 @@ fn locator(checked: &CheckedProject, files: &[String]) -> impl Fn(Loc) -> String
     located(checked.project.source_map().ok(), files)
 }
 
-/// [`locator`], with lines and columns in the prelude's files too, from
-/// which inlined and instantiated code comes (04 §11.04).
+/// [`locator`], with lines and columns in the dependencies' and the
+/// prelude's files too, from which inlined and instantiated code comes
+/// (04 §11.04).
 fn prelude_locator(checked: &CheckedProject, files: &[String]) -> impl Fn(Loc) -> String {
     let prelude = crate::project::prelude_modules(&checked.project);
     let map = crate::source::SourceMap::from_sources(
@@ -318,6 +319,7 @@ fn prelude_locator(checked: &CheckedProject, files: &[String]) -> impl Fn(Loc) -
             .project
             .modules
             .iter()
+            .chain(checked.project.packages.modules())
             .chain(&prelude)
             .map(|module| module.source.clone()),
     )

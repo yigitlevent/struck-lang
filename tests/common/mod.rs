@@ -5,4 +5,5 @@
 #[path = "../../src/test_support.rs"]
 mod test_support;
 
-pub use test_support::{deep_sources, TempProject};
+#[allow(unused_imports)]
+pub use test_support::{copy_tree, deep_sources, TempProject};
