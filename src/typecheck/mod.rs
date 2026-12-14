@@ -15,7 +15,7 @@ pub use broken::Broken;
 pub(crate) mod chains;
 mod closures;
 pub(crate) mod codes;
-pub(crate) use closures::is_copy_type;
+pub(crate) use closures::{is_copy_type, NUMBER_BOUNDS};
 pub use closures::{CopyRule, CopyTypes};
 mod constants;
 mod constraints;

@@ -177,7 +177,7 @@ pub(crate) fn satisfies_bound(ty: &Type, bound: &str, copy_types: &CopyTypes) ->
         Type::Error | Type::Variable(_) => true,
         Type::Parameter { bounds, .. } => bounds.iter().any(|declared| {
             declared == bound
-                || declared == super::closures::INTEGER_BOUND
+                || super::closures::NUMBER_BOUNDS.contains(&declared.as_str())
                     && matches!(bound, "Copy" | "Send" | "Sync")
         }),
         _ => match bound {

@@ -433,7 +433,6 @@ fn accepts_two_nested_functions_of_one_name_under_distinct_symbols() {
 /// (`Vec<u8>`) and `t` (`Table<Item>`, one row).
 const PLACEHOLDER_SAMPLES: &[(&str, &str, &str)] = &[
     ("Vec", "drain", "let m = Vec.drain(mut v) |> Sequence.count();"),
-    ("Vec", "sum", "let m = Vec.sum(move v);"),
     ("Array", "filled", "let a: Array<i64, 3> = Array.filled(2);"),
     ("Array", "len", "let a: Array<i64, 3> = Array.filled(2); let m = Array.len(a);"),
     ("Slice", "len", "let m = Slice.len(v);"),
@@ -447,7 +446,6 @@ const PLACEHOLDER_SAMPLES: &[(&str, &str, &str)] = &[
     ("Slice", "sequenceMut", "for (let x in Slice.sequenceMut(mut v)) { x = x + 1; }"),
     ("Slice", "chunks", "for (let c in Slice.chunks(v, 2)) { let m = c[0]; }"),
     ("Slice", "chunksMut", "for (let c in Slice.chunksMut(mut v, 2)) { c[0] = 0; }"),
-    ("Slice", "sum", "let m = Slice.sum(v);"),
     ("String", "len", "let m = String.len(\"abc\");"),
     ("String", "fromUtf8Lossy", "let m = String.fromUtf8Lossy(b);"),
     ("String", "bytes", "let m = String.bytes(\"ab\") |> Sequence.count();"),

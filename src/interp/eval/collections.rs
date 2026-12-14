@@ -468,11 +468,16 @@ impl<'a> Interpreter<'a> {
         {
             let low = index_of(&self.expression(low)?)?;
             let high = index_of(&self.expression(high)?)?;
-            let text = with_place(&base, |value| match value {
-                Value::Str(text) => Some(text.to_string()),
-                Value::Text { bytes, .. } => String::from_utf8(bytes.clone()).ok(),
-                other => string_text(other).map(str::to_owned),
-            })?;
+            // A sub-slice is never text, and a place can't reach into one.
+            let text = if matches!(base.path.last(), Some(Step::Slice(..))) {
+                None
+            } else {
+                with_place(&base, |value| match value {
+                    Value::Str(text) => Some(text.to_string()),
+                    Value::Text { bytes, .. } => String::from_utf8(bytes.clone()).ok(),
+                    other => string_text(other).map(str::to_owned),
+                })?
+            };
             if let Some(text) = text {
                 return self.text_slice(&text, low, high, &range);
             }
@@ -655,6 +660,7 @@ impl<'a> Interpreter<'a> {
         (module, function): (ModuleId, &'a crate::ast::Function),
         ty: &str,
         values: Vec<Value<'a>>,
+        bindings: HashMap<NodeKey, Type>,
         range: SourceRange,
     ) -> Eval<'a, Value<'a>> {
         // How far past the last element the index may be.
@@ -675,11 +681,14 @@ impl<'a> Interpreter<'a> {
         if outermost {
             self.caller = Some(range.clone());
         }
+        // The impl's parameters, for a body that names one: `T.sum(s)`.
+        self.bindings = (!bindings.is_empty()).then_some(bindings);
         let result = self.apply(
             Value::Function(module, function),
             values.into_iter().map(Some).collect(),
             range,
         );
+        self.bindings = None;
         if outermost {
             self.caller = None;
         }
@@ -722,7 +731,17 @@ impl<'a> Interpreter<'a> {
         }
         if matches!(ty, "Vec" | "String" | "Table" | "Slice" | "Math") {
             if let Some(method) = self.prelude_body(ty, name) {
-                return self.run_prelude_body((method.module, method.body), ty, values, range);
+                let bindings = match &call.kind {
+                    ExpressionKind::Call { callee, .. } => self.call_bindings(callee),
+                    _ => HashMap::new(),
+                };
+                return self.run_prelude_body(
+                    (method.module, method.body),
+                    ty,
+                    values,
+                    bindings,
+                    range,
+                );
             }
         }
         if matches!(ty, "Table" | "Row" | "Handle") {
@@ -961,6 +980,7 @@ impl<'a> Interpreter<'a> {
                     (method.module, method.body),
                     "Table",
                     Vec::new(),
+                    HashMap::new(),
                     range.clone(),
                 )?;
                 fields.push((variant, table));

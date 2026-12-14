@@ -58,16 +58,51 @@ pub(crate) enum ArgumentShape {
     Typed(Type),
 }
 
+/// The bounds `T: Number` gives `T`, each as every number type has it built
+/// in (01 §05.04.09): `+ - * / %` on two `T`s give a `T`, with their
+/// assignment forms, and `T` compares, shows, clones and sums. `T: Float`
+/// gives the same.
+fn number_bounds(ty: Type) -> Vec<Bound> {
+    let prelude = super::operators::prelude_trait;
+    let mut bounds = Vec::new();
+    for name in ["Add", "Sub", "Mul", "Div", "Rem"] {
+        bounds.push(Bound {
+            trait_key: prelude(name),
+            arguments: vec![ty.clone()],
+            associated: vec![("Output".to_owned(), ty.clone())],
+        });
+    }
+    for name in [
+        "AddAssign",
+        "SubAssign",
+        "MulAssign",
+        "DivAssign",
+        "RemAssign",
+    ] {
+        bounds.push(Bound {
+            trait_key: prelude(name),
+            arguments: vec![ty.clone()],
+            associated: Vec::new(),
+        });
+    }
+    for name in ["Eq", "Ord", "Clone", "Show", "Sum", "Number"] {
+        bounds.push(Bound {
+            trait_key: prelude(name),
+            arguments: Vec::new(),
+            associated: Vec::new(),
+        });
+    }
+    bounds
+}
+
 /// The bounds `T: Integer` gives `T`, each as an integer has it built in
-/// (01 §05.04.09): the operators on two `T`s give a `T`, a shift takes a
-/// `u32`, and `T` compares, shows and has the integer arithmetic traits.
+/// (01 §05.04.09): what `T: Number` gives, the bit operators on two `T`s,
+/// a shift by a `u32`, and the integer arithmetic traits.
 fn integer_bounds(ty: Type) -> Vec<Bound> {
     let prelude = super::operators::prelude_trait;
     let output = || vec![("Output".to_owned(), ty.clone())];
-    let mut bounds = Vec::new();
-    for name in [
-        "Add", "Sub", "Mul", "Div", "Rem", "BitAnd", "BitOr", "BitXor",
-    ] {
+    let mut bounds = number_bounds(ty.clone());
+    for name in ["BitAnd", "BitOr", "BitXor"] {
         bounds.push(Bound {
             trait_key: prelude(name),
             arguments: vec![ty.clone()],
@@ -86,16 +121,7 @@ fn integer_bounds(ty: Type) -> Vec<Bound> {
         arguments: Vec::new(),
         associated: output(),
     });
-    for name in [
-        "AddAssign",
-        "SubAssign",
-        "MulAssign",
-        "DivAssign",
-        "RemAssign",
-        "BitAndAssign",
-        "BitOrAssign",
-        "BitXorAssign",
-    ] {
+    for name in ["BitAndAssign", "BitOrAssign", "BitXorAssign"] {
         bounds.push(Bound {
             trait_key: prelude(name),
             arguments: vec![ty.clone()],
@@ -110,11 +136,6 @@ fn integer_bounds(ty: Type) -> Vec<Bound> {
         });
     }
     for name in [
-        "Eq",
-        "Ord",
-        "Clone",
-        "Show",
-        "Number",
         "WrappingArithmetic",
         "SaturatingArithmetic",
         "CheckedArithmetic",
@@ -167,11 +188,21 @@ impl<'a> TypeChecker<'a> {
                     }
                 }
             }
-            if bounds
-                .iter()
-                .any(|bound| bound.trait_key == super::operators::prelude_trait("Integer"))
-            {
-                let implied = integer_bounds(self.parameter_type(*node));
+            let holds = |name: &str| {
+                bounds
+                    .iter()
+                    .any(|bound| bound.trait_key == super::operators::prelude_trait(name))
+            };
+            let implied = if holds("Integer") {
+                Some(integer_bounds(self.parameter_type(*node)))
+            } else if holds("Float") || holds("Number") {
+                Some(number_bounds(self.parameter_type(*node)))
+            } else {
+                None
+            };
+            if let Some(mut implied) = implied {
+                // A bound declared too is held once.
+                implied.retain(|bound| !holds(&bound.trait_key.name));
                 self.declarations.implied_bounds.insert(*node, implied);
             }
             self.declarations.parameter_bounds.insert(*node, bounds);

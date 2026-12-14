@@ -26,7 +26,8 @@ impl FnEmitter<'_, '_> {
 
     /// The place a failed allocation or an abort names: `loc`, or in a
     /// prelude function the call in the program that ran it. Code of the
-    /// program inlined into a prelude function keeps its own place.
+    /// program inlined into a prelude function keeps its own place, and
+    /// prelude code inlined into the program names the call it replaces.
     pub(super) fn allocation_site(&mut self, loc: Option<Loc>) -> String {
         let in_program = loc.is_some_and(|loc| {
             self.emitter
@@ -43,6 +44,9 @@ impl FnEmitter<'_, '_> {
                 let own = self.location(loc);
                 let none = self.value(format!("icmp eq ptr {site}, null"));
                 self.value(format!("select i1 {none}, ptr {own}, ptr {site}"))
+            }
+            None if loc.is_some() && !in_program && self.inlined_at.is_some() => {
+                self.location(self.inlined_at)
             }
             _ => self.location(loc),
         }

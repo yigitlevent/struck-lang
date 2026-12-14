@@ -794,7 +794,7 @@ impl<'a> Interpreter<'a> {
                 function,
                 ty,
                 range,
-            } => self.run_prelude_body((module, function), &ty, arguments, range),
+            } => self.run_prelude_body((module, function), &ty, arguments, HashMap::new(), range),
             Value::Partial(inner, holes) => {
                 let mut given = arguments.into_iter();
                 let mut full = Vec::new();
@@ -1225,7 +1225,7 @@ impl<'a> Interpreter<'a> {
 
     /// The type arguments a use of a generic function gives its type
     /// parameters, in terms of this call's.
-    fn call_bindings(&self, callee: &Expression) -> HashMap<NodeKey, Type> {
+    pub(super) fn call_bindings(&self, callee: &Expression) -> HashMap<NodeKey, Type> {
         let Some(arguments) = self
             .checked
             .analysis

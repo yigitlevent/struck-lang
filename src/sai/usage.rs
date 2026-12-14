@@ -368,7 +368,7 @@ fn substitutions(info: &SymbolInfo) -> BTreeMap<String, TypeExpr> {
             TypeExpr::Primitive {
                 name: "f64".to_owned(),
             }
-        } else if bound == "Integer" {
+        } else if bound == "Integer" || bound == "Number" {
             TypeExpr::Primitive {
                 name: "i64".to_owned(),
             }

@@ -458,6 +458,7 @@ impl<'m> Emitter<'m> {
             function,
             body: Body::default(),
             site: None,
+            inlined_at: None,
         };
         if f.emitter.library.contains(function.symbol.as_str()) {
             f.site = Some("%site".to_owned());
@@ -567,6 +568,7 @@ impl<'m> Emitter<'m> {
             }
         }
         for (index, block) in function.blocks.iter().enumerate() {
+            f.inlined_at = block.inlined_at;
             f.body.label(&format!("bb{index}"));
             for statement in &block.statements {
                 f.body.dbg = Some(at(f.emitter, statement.loc));
@@ -733,4 +735,7 @@ struct FnEmitter<'e, 'm> {
     /// In a prelude function, the value holding the place of the call in
     /// the program that ran it, read from `struck_alloc_site` on entry.
     site: Option<String>,
+    /// The call in this function that the block being emitted was inlined
+    /// from, if it was (04 §11.04).
+    inlined_at: Option<Loc>,
 }

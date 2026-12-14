@@ -1334,10 +1334,9 @@ fn accepts_this_as_the_written_reference_in_a_reference_impl() {
     assert!(found.is_empty(), "`this` is the written target: {found:?}");
 }
 
-// `Float` is a bound only `f32` and `f64` meet, and it gives no
-// arithmetic: an operator needs its own bound (01 §05.04.02).
-const HALF: &str =
-    "let half<T: Float + Div<Output = T> + Copy>(x: T, two: T): T { return x / two; }";
+// `Float` is a bound only `f32` and `f64` meet, and it gives what `Number`
+// gives (01 §05.04.09).
+const HALF: &str = "let half<T: Float>(x: T, two: T): T { return x / two; }";
 
 #[test]
 fn accepts_f32_and_f64_for_a_float_bound() {
@@ -1357,11 +1356,21 @@ fn rejects_an_integer_for_a_float_bound() {
 }
 
 #[test]
-fn rejects_arithmetic_from_a_float_bound_alone() {
+fn accepts_arithmetic_from_a_float_bound_alone() {
     let codes = crate::driver::test_helpers::check_codes(
         "",
-        "let double<T: Float + Copy>(x: T): T { return x + x; }\
-         let main(): i32 { return 0; }",
+        "let double<T: Float>(x: T): T { return x + x; }\
+         let main(): f64 { return double(1.5); }",
+    );
+    assert!(codes.is_empty(), "{codes:?}");
+}
+
+#[test]
+fn rejects_negation_from_a_float_bound_alone() {
+    let codes = crate::driver::test_helpers::check_codes(
+        "",
+        "let flip<T: Float>(x: T): T { return -x; }\
+         let main(): f64 { return flip(1.5); }",
     );
     assert!(codes == ["T0036"], "{codes:?}");
 }

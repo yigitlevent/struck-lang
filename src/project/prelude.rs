@@ -83,6 +83,7 @@ pub const PRELUDE_NAMES: &[&str] = &[
     "Saturating",
     "Checked",
     "Number",
+    "Sum",
     "Pointer",
     "PointerMut",
     "Asset",
