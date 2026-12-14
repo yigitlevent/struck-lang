@@ -307,7 +307,7 @@ fn stamp_file(artifact: &Path) -> PathBuf {
 /// The stamp of a build: one `key value` line each, the inputs `clang`
 /// reads folded into one hash.
 fn stamp(ir: &str, options: &BuildOptions, mode: Mode, emit: Emit, root: &Path) -> String {
-    let mut hash = Fnv::default();
+    let mut hash = crate::native::Fnv::default();
     hash.add(ir.as_bytes());
     hash.add(crate::native::RUNTIME.as_bytes());
     for file in &options.link.files {
@@ -322,17 +322,7 @@ fn stamp(ir: &str, options: &BuildOptions, mode: Mode, emit: Emit, root: &Path) 
         Emit::Obj => "obj",
     };
     // `clang`'s own version line: a new `clang` rebuilds too.
-    let clang = std::process::Command::new("clang")
-        .arg("--version")
-        .output()
-        .ok()
-        .and_then(|output| {
-            String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .next()
-                .map(str::to_owned)
-        })
-        .unwrap_or_default();
+    let clang = crate::native::clang_version();
     format!(
         "compiler {}\nclang {clang}\ntarget {}\nmode {}\noptimize {}\nemit {emit}\ninputs {:016x}\n",
         crate::VERSION,
@@ -341,25 +331,6 @@ fn stamp(ir: &str, options: &BuildOptions, mode: Mode, emit: Emit, root: &Path) 
         options.optimize,
         hash.0
     )
-}
-
-/// 64-bit FNV-1a: stable across Rust releases, unlike `DefaultHasher`.
-/// Each input is length-prefixed so neighbors can't run together.
-struct Fnv(u64);
-
-impl Default for Fnv {
-    fn default() -> Self {
-        Self(0xcbf2_9ce4_8422_2325)
-    }
-}
-
-impl Fnv {
-    fn add(&mut self, bytes: &[u8]) {
-        for byte in (bytes.len() as u64).to_le_bytes().iter().chain(bytes) {
-            self.0 ^= u64::from(*byte);
-            self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
-        }
-    }
 }
 
 /// A failed link as diagnostics: F0001 for each undefined symbol, at the

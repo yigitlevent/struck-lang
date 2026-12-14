@@ -106,7 +106,7 @@ impl<'a> TypeChecker<'a> {
                 self.declarations
                     .generic_nodes
                     .insert(Generic::Method(node), node);
-                self.declarations.functions.push(FunctionEntry {
+                std::rc::Rc::make_mut(&mut self.declarations.functions).push(FunctionEntry {
                     module_index: trait_module,
                     function: method.clone(),
                     key: trait_key.member(&method.name, SymbolKind::Method),

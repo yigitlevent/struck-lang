@@ -88,29 +88,33 @@ impl Packages {
 }
 
 /// The folder of the per-user package cache (05 §14.01.10): the
-/// `STRUCK_PACKAGE_CACHE` environment variable when it is set, else
-/// `$XDG_CACHE_HOME/struck/packages` or `~/.cache/struck/packages` on Linux,
-/// `~/Library/Caches/struck/packages` on macOS and
-/// `%LOCALAPPDATA%\struck\packages` on Windows.
+/// `STRUCK_PACKAGE_CACHE` environment variable when it is set, else the
+/// `packages` folder of [`user_cache`].
 pub fn default_cache() -> PathBuf {
-    let variable = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
-    if let Some(folder) = variable("STRUCK_PACKAGE_CACHE") {
-        return PathBuf::from(folder);
+    match std::env::var_os("STRUCK_PACKAGE_CACHE").filter(|value| !value.is_empty()) {
+        Some(folder) => PathBuf::from(folder),
+        None => user_cache().join("packages"),
     }
+}
+
+/// The per-user cache folder of the compiler: `$XDG_CACHE_HOME/struck` or
+/// `~/.cache/struck` on Linux, `~/Library/Caches/struck` on macOS and
+/// `%LOCALAPPDATA%\struck` on Windows.
+pub fn user_cache() -> PathBuf {
+    let variable = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
     if cfg!(windows) {
         if let Some(folder) = variable("LOCALAPPDATA") {
-            return PathBuf::from(folder).join("struck").join("packages");
+            return PathBuf::from(folder).join("struck");
         }
     }
     let home = variable("HOME").map(PathBuf::from).unwrap_or_default();
     if cfg!(target_os = "macos") {
-        return home.join("Library/Caches/struck/packages");
+        return home.join("Library/Caches/struck");
     }
     variable("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".cache"))
         .join("struck")
-        .join("packages")
 }
 
 /// The cache folder of one package at one commit: keyed by repository,

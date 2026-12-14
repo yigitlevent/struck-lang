@@ -37,6 +37,7 @@ mod performance;
 mod pipelines;
 mod pointers;
 mod process;
+mod runtime_object;
 mod sequences;
 mod shared;
 mod show;
@@ -200,64 +201,70 @@ fn compare_given(
         return None;
     }
     let loaded = load_project(project.path()).unwrap();
-    on_large_stack(move || {
-        let checked = check_project(loaded);
-        let errors: Vec<_> = checked
-            .analysis
-            .diagnostics
-            .iter()
-            .filter(|diagnostic| diagnostic.severity == crate::diagnostic::Severity::Error)
-            .collect();
-        assert!(errors.is_empty(), "the program must check: {errors:?}");
-        // The two move analyses agree on every local both drop.
-        if let Ok(program) = crate::lower::lower(&checked, "main") {
-            let differences = crate::lower::crosscheck::drop_disagreements(&checked, &program);
-            assert!(
-                differences.is_empty(),
-                "the ownership pass and drop elaboration disagree: {differences:#?}"
-            );
-        }
-        let run = run_with_inputs(
-            &checked,
-            "main",
-            Limits {
-                budget,
-                ..Limits::default()
-            },
-            &inputs,
+    on_large_stack(move || compare_checked(&check_project(loaded), budget, &inputs))
+}
+
+/// [`compare_given`] for a project checked already, on a large stack.
+fn compare_checked(
+    checked: &CheckedProject,
+    budget: Option<usize>,
+    inputs: &RunInputs,
+) -> Option<(Did, Vec<String>, Vec<String>)> {
+    let errors: Vec<_> = checked
+        .analysis
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == crate::diagnostic::Severity::Error)
+        .collect();
+    assert!(errors.is_empty(), "the program must check: {errors:?}");
+    // The two move analyses agree on every local both drop.
+    if let Ok(program) = crate::lower::lower(checked, "main") {
+        let differences = crate::lower::crosscheck::drop_disagreements(checked, &program);
+        assert!(
+            differences.is_empty(),
+            "the ownership pass and drop elaboration disagree: {differences:#?}"
         );
-        let expected = Did::of_run(&run);
-        let mut given = process_inputs(&inputs);
-        given.program = Some(checked.program_name());
-        for level in ["-O0", "-O2"] {
-            let native = build_and_run_given(&checked, "main", level, budget, &given)
-                .unwrap_or_else(|error| panic!("{level}: {error}"));
-            let got = Did::of_native(&native).unwrap_or_else(|| {
-                panic!("{level}: the program neither returned, aborted nor exited: {native:?}")
-            });
-            let short = run
-                .short_of_memory
-                .filter(|_| crate::opt::Passes::for_level(level).elide);
-            let (printed, destroyed) = (native.printed(), native.destroyed());
-            let checked = same_within_memory(
-                &Seen {
-                    did: &expected,
-                    printed: &run.printed,
-                    destroyed: &run.destroyed,
-                },
-                &Seen {
-                    did: &got,
-                    printed: &printed,
-                    destroyed: &destroyed,
-                },
-                short,
-            );
-            if let Err(why) = checked {
-                panic!("{level}: native and interpreted runs differ: {why}; {native:?}");
-            }
+    }
+    let run = run_with_inputs(
+        checked,
+        "main",
+        Limits {
+            budget,
+            ..Limits::default()
+        },
+        inputs,
+    );
+    let expected = Did::of_run(&run);
+    let mut given = process_inputs(inputs);
+    given.program = Some(checked.program_name());
+    for level in ["-O0", "-O2"] {
+        let native = build_and_run_given(checked, "main", level, budget, &given)
+            .unwrap_or_else(|error| panic!("{level}: {error}"));
+        let got = Did::of_native(&native).unwrap_or_else(|| {
+            panic!("{level}: the program neither returned, aborted nor exited: {native:?}")
+        });
+        let short = run
+            .short_of_memory
+            .filter(|_| crate::opt::Passes::for_level(level).elide);
+        let (printed, destroyed) = (native.printed(), native.destroyed());
+        let checked = same_within_memory(
+            &Seen {
+                did: &expected,
+                printed: &run.printed,
+                destroyed: &run.destroyed,
+            },
+            &Seen {
+                did: &got,
+                printed: &printed,
+                destroyed: &destroyed,
+            },
+            short,
+        );
+        if let Err(why) = checked {
+            panic!("{level}: native and interpreted runs differ: {why}; {native:?}");
         }
-        Some((expected, run.destroyed, run.printed))
-    })
+    }
+    Some((expected, run.destroyed, run.printed))
 }
 
 fn compare(source: &str) -> Option<Ran> {

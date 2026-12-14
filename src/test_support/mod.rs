@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(test)]
+mod tests;
+
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 /// A project directory under the system temp directory, removed on drop.
@@ -250,10 +253,101 @@ impl Rng {
     }
 }
 
+/// The time budget from `STRUCK_FUZZ_SECONDS`, if it is set: a fuzz test
+/// runs cases until it is spent instead of a count.
+pub fn fuzz_seconds() -> Option<std::time::Duration> {
+    std::env::var("STRUCK_FUZZ_SECONDS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .map(std::time::Duration::from_secs)
+}
+
 /// The case count from `STRUCK_FUZZ_CASES`, or `default`.
 pub fn fuzz_cases(default: usize) -> usize {
     std::env::var("STRUCK_FUZZ_CASES")
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(default)
+}
+
+/// The stack of each [`for_each_fixture`] worker: the analysis stack
+/// (`driver::ANALYSIS_STACK_BYTES`), with room for a test's own frames.
+const FIXTURE_WORKER_STACK_BYTES: usize = 256 * 1024 * 1024;
+
+/// Runs `check` on every item, spread over one worker thread per core, each
+/// on a stack large enough for the analysis. A panic is caught and kept with
+/// the item's `name` (unless its message starts with it already); when every item has run, the call fails once, listing
+/// each failure in the items' order, so a run names the same first failure
+/// every time. On success it gives each item's result, in the items' order.
+///
+/// A test that loops over fixtures, samples or cases runs them through this,
+/// never through a `for` loop: one long sweep on one core makes the whole
+/// suite wait for it.
+pub fn for_each_fixture<T: Sync, R: Send>(
+    items: &[T],
+    name: impl Fn(&T) -> String + Sync,
+    check: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    // `STRUCK_TEST_WORKERS` caps the workers: `scripts/fuzz.sh` runs one
+    // process per core, each with one worker.
+    let workers = std::env::var("STRUCK_TEST_WORKERS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|&count| count > 0)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|count| count.get())
+                .unwrap_or(4)
+        })
+        .min(items.len().max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let outcomes = std::sync::Mutex::new(Vec::with_capacity(items.len()));
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            std::thread::Builder::new()
+                .stack_size(FIXTURE_WORKER_STACK_BYTES)
+                .spawn_scoped(scope, || loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(item) = items.get(index) else {
+                        break;
+                    };
+                    let outcome =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(item)))
+                            .map_err(|payload| {
+                                let message = payload
+                                    .downcast_ref::<String>()
+                                    .cloned()
+                                    .or_else(|| {
+                                        payload.downcast_ref::<&str>().map(|text| text.to_string())
+                                    })
+                                    .unwrap_or_else(|| "a panic without a message".to_owned());
+                                let name = name(item);
+                                if message.starts_with(&format!("{name}:")) {
+                                    message
+                                } else {
+                                    format!("{name}: {message}")
+                                }
+                            });
+                    outcomes.lock().unwrap().push((index, outcome));
+                })
+                .expect("start a fixture worker");
+        }
+    });
+    let mut outcomes = outcomes.into_inner().unwrap();
+    outcomes.sort_by_key(|(index, _)| *index);
+    let failures: Vec<String> = outcomes
+        .iter()
+        .filter_map(|(_, outcome)| outcome.as_ref().err().cloned())
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "{} of {} failed:\n\n{}",
+        failures.len(),
+        items.len(),
+        failures.join("\n\n")
+    );
+    outcomes
+        .into_iter()
+        .map(|(_, outcome)| outcome.unwrap_or_else(|_| unreachable!()))
+        .collect()
 }

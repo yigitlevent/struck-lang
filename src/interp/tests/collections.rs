@@ -275,66 +275,6 @@ const COLLECTIONS: [&str; 7] = [
     "Vec", "Array", "Slice", "String", "Table", "Row", "Sequence",
 ];
 
-// The benchmark programs the timing harness runs. Each
-// checks cleanly and returns its checksum here, so they stay ready; the
-// numbers come from 07's suite workloads 1–4.
-#[test]
-fn accepts_every_benchmark_program_with_its_checksum() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/benchmarks");
-    let expected = [
-        ("numeric-kernels", "89302"),
-        ("table-iteration", "4976"),
-        ("pipelines-and-allocation", "29799"),
-        ("dispatch", "601"),
-        ("layout-and-memory", "17920"),
-        ("simd-vectorization", "3266022"),
-        ("mixed-shapes", "369840"),
-        ("grouped-shapes", "369840"),
-        ("table-shapes", "369840"),
-        ("sorted-lookup", "6736"),
-    ];
-    // Programs that call C: the interpreter can't run them, so they are
-    // only checked here and run natively
-    // (`native::tests::accepts_every_rust_twin_with_the_struck_checksum`).
-    let native_only = ["ffi-overhead"];
-    let mut found: Vec<String> = std::fs::read_dir(&root)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    found.sort();
-    let mut listed: Vec<String> = expected
-        .iter()
-        .map(|(name, _)| *name)
-        .chain(native_only)
-        .map(str::to_owned)
-        .collect();
-    listed.sort();
-    assert_eq!(
-        found, listed,
-        "every benchmark folder needs a checksum here"
-    );
-    for name in native_only {
-        let project = TempProject::new("benchmark");
-        let text = std::fs::read_to_string(root.join(name).join("src/main.sr")).unwrap();
-        project.write("src/main.sr", &text);
-        let loaded = crate::project::load_project(project.path()).unwrap();
-        let diagnostics = crate::driver::check_project(loaded).analysis.diagnostics;
-        assert!(diagnostics.is_empty(), "{name}: {diagnostics:?}");
-    }
-    for (name, checksum) in expected {
-        let project = TempProject::new("benchmark");
-        project.copy_fixture(&root.join(name));
-        let loaded = crate::project::load_project(project.path()).unwrap();
-        let diagnostics = crate::driver::check_project(loaded).analysis.diagnostics;
-        assert!(diagnostics.is_empty(), "{name}: {diagnostics:?}");
-        let run = run_project_with(&project, Limits::default());
-        assert!(
-            matches!(&run.outcome, Outcome::Returned(value) if value == checksum),
-            "{name}: expected {checksum}, got {run:?}"
-        );
-    }
-}
-
 #[test]
 fn accepts_equality_of_tuples() {
     let got = returns(
@@ -346,4 +286,75 @@ fn accepts_equality_of_tuples() {
          }",
     );
     assert_eq!(got, "3", "tuples compare element by element {got:?}");
+}
+
+/// The tests that sweep every fixture, sample or case, on the parallel
+/// runner: `scripts/quick.sh` skips them with `--skip sweep::`.
+mod sweep {
+    use super::*;
+
+    // The benchmark programs the timing harness runs. Each
+    // checks cleanly and returns its checksum here, so they stay ready; the
+    // numbers come from 07's suite workloads 1–4.
+    #[test]
+    fn accepts_every_benchmark_program_with_its_checksum() {
+        let root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/benchmarks");
+        let expected = [
+            ("numeric-kernels", "89302"),
+            ("table-iteration", "4976"),
+            ("pipelines-and-allocation", "29799"),
+            ("dispatch", "601"),
+            ("layout-and-memory", "17920"),
+            ("simd-vectorization", "3266022"),
+            ("mixed-shapes", "369840"),
+            ("grouped-shapes", "369840"),
+            ("table-shapes", "369840"),
+            ("sorted-lookup", "6736"),
+        ];
+        // Programs that call C: the interpreter can't run them, so they are
+        // only checked here and run natively
+        // (`native::tests::accepts_every_rust_twin_with_the_struck_checksum`).
+        let native_only = ["ffi-overhead"];
+        let mut found: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        found.sort();
+        let mut listed: Vec<String> = expected
+            .iter()
+            .map(|(name, _)| *name)
+            .chain(native_only)
+            .map(str::to_owned)
+            .collect();
+        listed.sort();
+        assert_eq!(
+            found, listed,
+            "every benchmark folder needs a checksum here"
+        );
+        for name in native_only {
+            let project = TempProject::new("benchmark");
+            let text = std::fs::read_to_string(root.join(name).join("src/main.sr")).unwrap();
+            project.write("src/main.sr", &text);
+            let loaded = crate::project::load_project(project.path()).unwrap();
+            let diagnostics = crate::driver::check_project(loaded).analysis.diagnostics;
+            assert!(diagnostics.is_empty(), "{name}: {diagnostics:?}");
+        }
+        crate::test_support::for_each_fixture(
+            &expected,
+            |(name, _)| (*name).to_owned(),
+            |(name, checksum)| {
+                let project = TempProject::new("benchmark");
+                project.copy_fixture(&root.join(name));
+                let loaded = crate::project::load_project(project.path()).unwrap();
+                let diagnostics = crate::driver::check_project(loaded).analysis.diagnostics;
+                assert!(diagnostics.is_empty(), "{diagnostics:?}");
+                let run = run_project_with(&project, Limits::default());
+                assert!(
+                    matches!(&run.outcome, Outcome::Returned(value) if value == checksum),
+                    "expected {checksum}, got {run:?}"
+                );
+            },
+        );
+    }
 }

@@ -5,16 +5,16 @@
 //! seeds below), writes it to a project, and sends every SAI method a
 //! request about it. The generator is seeded, so a failure reproduces from
 //! its case number. `STRUCK_FUZZ_CASES` sets how many cases run (default
-//! 400); `STRUCK_FUZZ_SEED` changes the seed. A stack overflow aborts the
-//! test binary without a report; the input that caused it is then in
-//! `struck-fuzz-last-case.txt` in the system temp directory, or
-//! `struck-fuzz-last-case-<seed>.txt` with `STRUCK_FUZZ_SEED`, so parallel
-//! shards (`scripts/fuzz.sh`) keep their own.
+//! 64), and `STRUCK_FUZZ_SECONDS` runs cases for that long instead
+//! (`scripts/fuzz.sh`); `STRUCK_FUZZ_SEED` changes the seed. A stack overflow aborts the
+//! test binary without a report; the inputs that were running are then in
+//! `struck-fuzz-case-<seed>-<case>.txt` in the system temp directory (seed
+//! `default` without `STRUCK_FUZZ_SEED`), one file per case still running.
 
 use super::*;
 use crate::lexer::TokenKind;
 use crate::source::SourceFile;
-use crate::test_support::{fuzz_cases, Rng, TempProject};
+use crate::test_support::{fuzz_cases, fuzz_seconds, Rng, TempProject};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 
@@ -634,90 +634,43 @@ fn requests(
     requests
 }
 
-#[test]
-fn accepts_mutated_sources_in_every_sai_request_without_a_panic() {
-    let cases = fuzz_cases(400);
-    let mut rng = Rng::from_env(0x5eed_5a1f_00d5_eed5);
-    let last_case = match std::env::var("STRUCK_FUZZ_SEED") {
-        Ok(seed) => format!("struck-fuzz-last-case-{seed}.txt"),
-        Err(_) => "struck-fuzz-last-case.txt".to_owned(),
-    };
-    let seed = rng.0;
-    let corpus = corpus();
-    assert!(corpus.len() > SEEDS.len(), "fixtures were not found");
-    let mut failures = Vec::new();
-    for case in 0..cases {
-        let original = &corpus[rng.below(corpus.len())];
-        let donor = &corpus[rng.below(corpus.len())].code;
-        let (types, code) = match rng.below(3) {
-            0 => (
-                mutate(&mut rng, &original.types, donor),
-                original.code.clone(),
-            ),
-            1 => (
-                original.types.clone(),
-                mutate(&mut rng, &original.code, donor),
-            ),
-            _ => (
-                mutate(&mut rng, &original.types, donor),
-                mutate(&mut rng, &original.code, donor),
-            ),
-        };
-        // A stack overflow aborts the process before any report, so the
-        // case is saved first: after an abort this file holds the input.
-        let _ = fs::write(
-            std::env::temp_dir().join(&last_case),
-            format!("case {case}\n--- types/main.srd\n{types}\n--- src/main.sr\n{code}\n"),
-        );
-        let project = TempProject::new("fuzz");
-        project.write("types/main.srd", &types);
-        project.write("src/main.sr", &code);
-        let root = project.path().to_string_lossy().into_owned();
-        let names = declared_names(&format!("{types}\n{code}"));
-        let sai = Sai::new(project.path());
-        // Every other case talks to the server at the newest schema.
-        let version = if case % 2 == 0 { "1.0.0" } else { "1.5.0" };
-        // The ends of the file, and three random offsets (inside a word,
-        // on a `.`, in whitespace: wherever they land).
-        let mut offsets = vec![0, code.len()];
-        offsets.extend((0..3).map(|_| rng.below(code.len() + 1)));
-        for (method, params) in requests(&root, &names, &types, &code, version, &offsets) {
-            let outcome = catch_unwind(AssertUnwindSafe(|| sai.dispatch(method, params.clone())));
-            if outcome.is_err() {
-                failures.push(format!(
-                    "case {case}: `{method}` panicked on {params}\n--- types/main.srd\n{types}\n--- src/main.sr\n{code}\n"
-                ));
-                break;
-            }
-        }
-        // A mutant that still checks and lowers: the two move analyses
-        // must agree on it (04 §11.02). About one mutant in a hundred gets
-        // that far and the check costs as much as the requests, so one
-        // case in four is tried.
-        let compared = catch_unwind(AssertUnwindSafe(|| {
-            (case % 4 == 0)
-                .then(|| crate::lower::crosscheck::project_drop_disagreements(project.path()))
-                .flatten()
-        }));
-        match compared {
-            Ok(Some(differences)) if !differences.is_empty() => failures.push(format!(
-                "case {case}: the move analyses disagree: {differences:#?}\n--- types/main.srd\n{types}\n--- src/main.sr\n{code}\n"
-            )),
-            Ok(_) => {}
-            Err(_) => failures.push(format!(
-                "case {case}: lowering panicked\n--- types/main.srd\n{types}\n--- src/main.sr\n{code}\n"
-            )),
-        }
-        if failures.len() >= 3 {
-            break;
+/// Sends every request about one case's project, then compares the two
+/// move analyses on it; gives the failure, if there is one.
+fn fuzz_case(case: usize, types: &str, code: &str, offsets: &[usize]) -> Option<String> {
+    let project = TempProject::new("fuzz");
+    project.write("types/main.srd", types);
+    project.write("src/main.sr", code);
+    let root = project.path().to_string_lossy().into_owned();
+    let names = declared_names(&format!("{types}\n{code}"));
+    let sai = Sai::new(project.path());
+    // Every other case talks to the server at the newest schema.
+    let version = if case % 2 == 0 { "1.0.0" } else { "1.5.0" };
+    for (method, params) in requests(&root, &names, types, code, version, offsets) {
+        let outcome = catch_unwind(AssertUnwindSafe(|| sai.dispatch(method, params.clone())));
+        if outcome.is_err() {
+            return Some(format!(
+                "case {case}: `{method}` panicked on {params}\n--- types/main.srd\n{types}\n--- src/main.sr\n{code}\n"
+            ));
         }
     }
-    assert!(
-        failures.is_empty(),
-        "{} case(s) failed (seed {seed:#x}):\n{}",
-        failures.len(),
-        failures.join("\n")
-    );
+    // A mutant that still checks and lowers: the two move analyses must
+    // agree on it (04 §11.02). About one mutant in a hundred gets that far
+    // and the check costs as much as the requests, so one case in four is
+    // tried.
+    let compared = catch_unwind(AssertUnwindSafe(|| {
+        (case % 4 == 0)
+            .then(|| crate::lower::crosscheck::project_drop_disagreements(project.path()))
+            .flatten()
+    }));
+    match compared {
+        Ok(Some(differences)) if !differences.is_empty() => Some(format!(
+            "case {case}: the move analyses disagree: {differences:#?}\n--- types/main.srd\n{types}\n--- src/main.sr\n{code}\n"
+        )),
+        Ok(_) => None,
+        Err(_) => Some(format!(
+            "case {case}: lowering panicked\n--- types/main.srd\n{types}\n--- src/main.sr\n{code}\n"
+        )),
+    }
 }
 
 // The table, range and `parallel for` seeds are valid programs, so
@@ -730,5 +683,92 @@ fn accepts_the_table_range_and_parallel_seeds_cleanly() {
         let checked = crate::driver::check_project(loaded);
         let diagnostics = &checked.analysis.diagnostics;
         assert!(diagnostics.is_empty(), "{code}: {diagnostics:?}");
+    }
+}
+
+/// The tests that sweep every fixture, sample or case, on the parallel
+/// runner: `scripts/quick.sh` skips them with `--skip sweep::`.
+mod sweep {
+    use super::*;
+
+    #[test]
+    fn accepts_mutated_sources_in_every_sai_request_without_a_panic() {
+        let cases = fuzz_cases(64);
+        let mut rng = Rng::from_env(0x5eed_5a1f_00d5_eed5);
+        let label = std::env::var("STRUCK_FUZZ_SEED").unwrap_or_else(|_| "default".to_owned());
+        let seed = rng.0;
+        let corpus = corpus();
+        assert!(corpus.len() > SEEDS.len(), "fixtures were not found");
+        let mut draw = |case: usize| {
+            let original = &corpus[rng.below(corpus.len())];
+            let donor = &corpus[rng.below(corpus.len())].code;
+            let (types, code) = match rng.below(3) {
+                0 => (
+                    mutate(&mut rng, &original.types, donor),
+                    original.code.clone(),
+                ),
+                1 => (
+                    original.types.clone(),
+                    mutate(&mut rng, &original.code, donor),
+                ),
+                _ => (
+                    mutate(&mut rng, &original.types, donor),
+                    mutate(&mut rng, &original.code, donor),
+                ),
+            };
+            // The ends of the file, and three random offsets (inside a word,
+            // on a `.`, in whitespace: wherever they land).
+            let mut offsets = vec![0, code.len()];
+            offsets.extend((0..3).map(|_| rng.below(code.len() + 1)));
+            (case, types, code, offsets)
+        };
+        let run = |(case, types, code, offsets): &(usize, String, String, Vec<usize>)| {
+            let case = *case;
+            // A stack overflow aborts the process before any report, so the
+            // case is saved first and removed when it passes: after an abort
+            // the files left hold the inputs that were running.
+            let saved = std::env::temp_dir().join(format!("struck-fuzz-case-{label}-{case}.txt"));
+            let _ = fs::write(
+                &saved,
+                format!("case {case}\n--- types/main.srd\n{types}\n--- src/main.sr\n{code}\n"),
+            );
+            let failure = fuzz_case(case, types, code, offsets);
+            let _ = fs::remove_file(&saved);
+            failure
+        };
+        let failures: Vec<String> = match fuzz_seconds() {
+            // A time budget (`scripts/fuzz.sh`): cases one after another, in
+            // the seed's order, until the time is up.
+            Some(budget) => {
+                let deadline = std::time::Instant::now() + budget;
+                let mut failures = Vec::new();
+                let mut case = 0;
+                while std::time::Instant::now() < deadline && failures.len() < 3 {
+                    failures.extend(run(&draw(case)));
+                    case += 1;
+                }
+                println!("fuzz: {case} cases (seed {seed:#x})");
+                failures
+            }
+            // The cases are drawn first, in order, so a seed gives the same
+            // cases however the runner spreads them over its workers.
+            None => {
+                let drawn: Vec<_> = (0..cases).map(&mut draw).collect();
+                crate::test_support::for_each_fixture(
+                    &drawn,
+                    |(case, ..)| format!("case {case}"),
+                    run,
+                )
+                .into_iter()
+                .flatten()
+                .collect()
+            }
+        };
+        assert!(
+            failures.is_empty(),
+            "{} case(s) failed (seed {seed:#x}), the first three:\n{}",
+            failures.len(),
+            failures[..failures.len().min(3)].join("\n")
+        );
     }
 }

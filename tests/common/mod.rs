@@ -2,8 +2,8 @@
 //! included by path so both use one copy.
 
 #[allow(dead_code)]
-#[path = "../../src/test_support.rs"]
+#[path = "../../src/test_support/mod.rs"]
 mod test_support;
 
 #[allow(unused_imports)]
-pub use test_support::{copy_tree, deep_sources, TempProject};
+pub use test_support::{copy_tree, deep_sources, for_each_fixture, TempProject};

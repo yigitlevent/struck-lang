@@ -4,12 +4,14 @@
 //! and in the reference interpreter and compares what they did.
 
 mod performance;
+mod runtime_object;
 #[cfg(test)]
 mod test_helpers;
 #[cfg(test)]
 mod tests;
 
 pub use performance::{performance, Fact, PerformanceReport};
+pub use runtime_object::{clang_version, runtime_object, Fnv};
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -561,6 +563,31 @@ fn unreached_sections_flag(triple: &str) -> &'static str {
     }
 }
 
+/// The flags the runtime is compiled with for `options`: the program's
+/// level, target and sections, and the defines and sanitizer of its kind.
+fn runtime_flags(options: &BuildOptions) -> Vec<String> {
+    let mut flags: Vec<String> = [
+        options.optimize.as_str(),
+        "-w",
+        "-pthread",
+        "-ffunction-sections",
+        "-fdata-sections",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    flags.push(format!("--target={}", options.target.triple));
+    if options.output == Output::Object {
+        flags.push("-DSTRUCK_NO_MAIN".to_owned());
+    }
+    if options.standalone {
+        flags.push("-DSTRUCK_STANDALONE".to_owned());
+    }
+    if options.thread_sanitizer {
+        flags.extend(["-fsanitize=thread", "-g"].map(str::to_owned));
+    }
+    flags
+}
+
 /// Compiles the LLVM IR `ir` with the runtime and the options' link files
 /// into `out`, with `clang` at the options' level for their target.
 /// `imports` names the `extern` item of each imported symbol, for link
@@ -580,7 +607,7 @@ pub fn compile(
     let exe = out;
     let dir = Scratch::new()?;
     write(&dir.path().join("program.ll"), ir)?;
-    write(&dir.path().join("struck_rt.c"), RUNTIME)?;
+    let (runtime, _) = runtime_object(RUNTIME, &runtime_flags(options))?;
     let here = std::env::current_dir()
         .map_err(|error| NativeError::Tool(format!("couldn't read the current folder: {error}")))?;
     let mut command = Command::new("clang");
@@ -596,13 +623,11 @@ pub fn compile(
         .args(["-ffunction-sections", "-fdata-sections"]);
     if output == Output::Object {
         // A relocatable link: one object with the program and the runtime,
-        // without the runtime's `main`. Its user's link drops the rest.
-        command.args(["-r", "-DSTRUCK_NO_MAIN"]);
+        // without the runtime's `main` (`runtime_flags`). Its user's link
+        // drops the rest.
+        command.arg("-r");
     } else {
         command.arg(unreached_sections_flag(options.target.triple));
-    }
-    if options.standalone {
-        command.arg("-DSTRUCK_STANDALONE");
     }
     if options.thread_sanitizer {
         command.args(["-fsanitize=thread", "-g"]);
@@ -614,7 +639,7 @@ pub fn compile(
         .arg("-o")
         .arg(here.join(exe))
         .arg("program.ll")
-        .arg("struck_rt.c")
+        .arg(&runtime)
         .args(link.files.iter().map(|file| here.join(file)));
     if output == Output::Executable {
         command

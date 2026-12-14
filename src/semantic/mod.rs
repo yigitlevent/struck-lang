@@ -527,10 +527,11 @@ pub fn build_semantic_model(resolved: &ResolvedProject, analysis: Checked<'_>) -
         (&left.module, &left.source_path).cmp(&(&right.module, &right.source_path))
     });
 
+    let functions = info::FunctionIndex::new(resolved);
     let mut symbols = resolved
         .symbols
         .iter()
-        .map(|symbol| symbol_info(resolved, analysis, symbol))
+        .map(|symbol| symbol_info(&functions, analysis, symbol))
         .collect::<Vec<_>>();
     symbols.sort_by(|left, right| {
         (&left.symbol.module, &left.symbol.name, left.symbol.kind).cmp(&(

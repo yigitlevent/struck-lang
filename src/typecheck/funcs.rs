@@ -75,9 +75,9 @@ impl<'a> TypeChecker<'a> {
     }
 
     pub(crate) fn check_functions(&mut self) {
-        let functions = self.declarations.functions.clone();
-        for entry in functions {
-            self.check_function_entry(&entry);
+        let functions = std::rc::Rc::clone(&self.declarations.functions);
+        for entry in functions.iter() {
+            self.check_function_entry(entry);
         }
     }
 

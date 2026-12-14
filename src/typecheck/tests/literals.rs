@@ -59,57 +59,6 @@ fn accepts_a_view_on_the_right_of_a_compound_assignment() {
     }
 }
 
-// Integer literals must fit their type.
-#[test]
-fn rejects_integer_literals_outside_their_type_range() {
-    for literal in [
-        "300i8",
-        "-129i8",
-        "128i8",
-        "256u8",
-        "0x1FFu8",
-        "0b1_0000_0000u8",
-        "-1u32",
-        "99999999999",
-        "2147483648",
-        "65536u16",
-        "18446744073709551616u64",
-        "340282366920938463463374607431768211456u128",
-        "9223372036854775808isize",
-    ] {
-        let diagnostics = check_source("", &format!("let main() {{ let value = {literal}; }}"));
-        assert_eq!(codes(&diagnostics), ["T0029"], "{literal}: {diagnostics:?}");
-    }
-}
-
-#[test]
-fn accepts_integer_literals_at_their_type_limits() {
-    for literal in [
-        "127i8",
-        "-128i8",
-        "255u8",
-        "0xFFu8",
-        "0b1111_1111u8",
-        "0o377u8",
-        "-0u32",
-        "2147483647",
-        "-2147483648",
-        "65535u16",
-        "-32768i16",
-        "4294967295u32",
-        "18446744073709551615u64",
-        "-9223372036854775808i64",
-        "340282366920938463463374607431768211455u128",
-        "-170141183460469231731687303715884105728i128",
-        "170141183460469231731687303715884105727i128",
-        "18446744073709551615usize",
-        "-9223372036854775808isize",
-    ] {
-        let diagnostics = check_source("", &format!("let main() {{ let value = {literal}; }}"));
-        assert!(diagnostics.is_empty(), "{literal}: {diagnostics:?}");
-    }
-}
-
 #[test]
 fn accepts_naming_the_type_range_in_literal_range_errors() {
     let diagnostics = check_source("", "let main() { let value = 300i8; }");
@@ -117,51 +66,6 @@ fn accepts_naming_the_type_range_in_literal_range_errors() {
         diagnostics[0].message,
         "integer literal `300i8` is out of range for `i8` (-128 to 127)"
     );
-}
-
-#[test]
-fn rejects_the_limits_of_every_integer_type() {
-    let types: [(&str, bool, u32); 12] = [
-        ("i8", true, 8),
-        ("i16", true, 16),
-        ("i32", true, 32),
-        ("i64", true, 64),
-        ("i128", true, 128),
-        ("isize", true, 64),
-        ("u8", false, 8),
-        ("u16", false, 16),
-        ("u32", false, 32),
-        ("u64", false, 64),
-        ("u128", false, 128),
-        ("usize", false, 64),
-    ];
-    for (name, signed, bits) in types {
-        let max: u128 = if signed {
-            (1u128 << (bits - 1)) - 1
-        } else if bits == 128 {
-            u128::MAX
-        } else {
-            (1u128 << bits) - 1
-        };
-        let min_magnitude: u128 = if signed { 1u128 << (bits - 1) } else { 0 };
-        let mut accepted = vec![format!("{max}{name}"), format!("-{min_magnitude}{name}")];
-        let mut rejected = vec![format!("-{}{name}", min_magnitude + 1)];
-        if max < u128::MAX {
-            rejected.push(format!("{}{name}", max + 1));
-        } else {
-            // One past u128::MAX does not fit in 128 bits at all.
-            rejected.push(format!("340282366920938463463374607431768211456{name}"));
-        }
-        accepted.dedup();
-        for literal in accepted {
-            let diagnostics = check_source("", &format!("let main() {{ let value = {literal}; }}"));
-            assert!(diagnostics.is_empty(), "{literal}: {diagnostics:?}");
-        }
-        for literal in rejected {
-            let diagnostics = check_source("", &format!("let main() {{ let value = {literal}; }}"));
-            assert_eq!(codes(&diagnostics), ["T0029"], "{literal}: {diagnostics:?}");
-        }
-    }
 }
 
 // A record that contains itself by value has no finite size.
@@ -825,4 +729,126 @@ fn accepts_literal_if_branches_for_a_generic_read_parameter() {
          }",
     );
     assert!(found.is_empty(), "{found:?}");
+}
+
+/// The tests that sweep every fixture, sample or case, on the parallel
+/// runner: `scripts/quick.sh` skips them with `--skip sweep::`.
+mod sweep {
+    use super::*;
+
+    // Integer literals must fit their type.
+    #[test]
+    fn rejects_integer_literals_outside_their_type_range() {
+        let literals = [
+            "300i8",
+            "-129i8",
+            "128i8",
+            "256u8",
+            "0x1FFu8",
+            "0b1_0000_0000u8",
+            "-1u32",
+            "99999999999",
+            "2147483648",
+            "65536u16",
+            "18446744073709551616u64",
+            "340282366920938463463374607431768211456u128",
+            "9223372036854775808isize",
+        ];
+        crate::test_support::for_each_fixture(
+            &literals,
+            |literal| literal.to_string(),
+            |literal| {
+                let diagnostics =
+                    check_source("", &format!("let main() {{ let value = {literal}; }}"));
+                assert_eq!(codes(&diagnostics), ["T0029"], "{diagnostics:?}");
+            },
+        );
+    }
+
+    #[test]
+    fn accepts_integer_literals_at_their_type_limits() {
+        let literals = [
+            "127i8",
+            "-128i8",
+            "255u8",
+            "0xFFu8",
+            "0b1111_1111u8",
+            "0o377u8",
+            "-0u32",
+            "2147483647",
+            "-2147483648",
+            "65535u16",
+            "-32768i16",
+            "4294967295u32",
+            "18446744073709551615u64",
+            "-9223372036854775808i64",
+            "340282366920938463463374607431768211455u128",
+            "-170141183460469231731687303715884105728i128",
+            "170141183460469231731687303715884105727i128",
+            "18446744073709551615usize",
+            "-9223372036854775808isize",
+        ];
+        crate::test_support::for_each_fixture(
+            &literals,
+            |literal| literal.to_string(),
+            |literal| {
+                let diagnostics =
+                    check_source("", &format!("let main() {{ let value = {literal}; }}"));
+                assert!(diagnostics.is_empty(), "{diagnostics:?}");
+            },
+        );
+    }
+
+    #[test]
+    fn rejects_the_limits_of_every_integer_type() {
+        let types: [(&str, bool, u32); 12] = [
+            ("i8", true, 8),
+            ("i16", true, 16),
+            ("i32", true, 32),
+            ("i64", true, 64),
+            ("i128", true, 128),
+            ("isize", true, 64),
+            ("u8", false, 8),
+            ("u16", false, 16),
+            ("u32", false, 32),
+            ("u64", false, 64),
+            ("u128", false, 128),
+            ("usize", false, 64),
+        ];
+        let mut cases: Vec<(String, bool)> = Vec::new();
+        for (name, signed, bits) in types {
+            let max: u128 = if signed {
+                (1u128 << (bits - 1)) - 1
+            } else if bits == 128 {
+                u128::MAX
+            } else {
+                (1u128 << bits) - 1
+            };
+            let min_magnitude: u128 = if signed { 1u128 << (bits - 1) } else { 0 };
+            let mut accepted = vec![format!("{max}{name}"), format!("-{min_magnitude}{name}")];
+            let mut rejected = vec![format!("-{}{name}", min_magnitude + 1)];
+            if max < u128::MAX {
+                rejected.push(format!("{}{name}", max + 1));
+            } else {
+                // One past u128::MAX does not fit in 128 bits at all.
+                rejected.push(format!("340282366920938463463374607431768211456{name}"));
+            }
+            accepted.dedup();
+            cases.extend(accepted.into_iter().map(|literal| (literal, true)));
+            cases.extend(rejected.into_iter().map(|literal| (literal, false)));
+        }
+        crate::test_support::for_each_fixture(
+            &cases,
+            |(literal, _)| literal.clone(),
+            |(literal, fits)| {
+                let diagnostics =
+                    check_source("", &format!("let main() {{ let value = {literal}; }}"));
+                if *fits {
+                    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+                } else {
+                    assert_eq!(codes(&diagnostics), ["T0029"], "{diagnostics:?}");
+                }
+            },
+        );
+    }
 }

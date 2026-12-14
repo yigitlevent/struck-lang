@@ -173,27 +173,6 @@ fn accepts_a_changed_file_is_checked_again() {
     assert_eq!(overlaid, 4);
 }
 
-// Found by fuzzing SAI: every pass recurses over the syntax tree, so code
-// nested up to the parser's limit must check without overflowing the stack,
-// even on a test thread's 2 MB stack in a debug build.
-#[test]
-fn accepts_code_nested_up_to_the_limit_without_overflowing() {
-    let near_limit = crate::test_support::deep_sources(250);
-    let past_limit = crate::test_support::deep_sources(10_000);
-    for (shape, source) in near_limit.into_iter().chain(past_limit) {
-        let project = temp_project(
-            "type Bin = { v: i32; } type W = | W { inner: W; }",
-            &source.to_string(),
-        );
-        let checked = call(
-            &sai(&project),
-            "code.check",
-            json!({ "project_root": project.path().to_string_lossy() }),
-        );
-        assert!(checked["diagnostics"].is_array(), "{shape}: {checked}");
-    }
-}
-
 fn sai_error(sai: &Sai, method: &str, params: Value) -> SaiError {
     match sai.dispatch(method, params) {
         Err(SaiCallError::Operation(error)) => error,
@@ -397,6 +376,38 @@ fn rejects_unknown_fields_and_missing_parameters_of_the_project_operations() {
         assert!(
             matches!(error, Err(SaiCallError::InvalidParams(_))),
             "{method} needs its required parameters {error:?}"
+        );
+    }
+}
+
+/// The tests that sweep every fixture, sample or case, on the parallel
+/// runner: `scripts/quick.sh` skips them with `--skip sweep::`.
+mod sweep {
+    use super::*;
+
+    // Found by fuzzing SAI: every pass recurses over the syntax tree, so code
+    // nested up to the parser's limit must check without overflowing the stack,
+    // even on a test thread's 2 MB stack in a debug build.
+    #[test]
+    fn accepts_code_nested_up_to_the_limit_without_overflowing() {
+        let near_limit = crate::test_support::deep_sources(250);
+        let past_limit = crate::test_support::deep_sources(10_000);
+        let sources: Vec<_> = near_limit.into_iter().chain(past_limit).collect();
+        crate::test_support::for_each_fixture(
+            &sources,
+            |(shape, _)| shape.to_string(),
+            |(_, source)| {
+                let project = temp_project(
+                    "type Bin = { v: i32; } type W = | W { inner: W; }",
+                    &source.to_string(),
+                );
+                let checked = call(
+                    &sai(&project),
+                    "code.check",
+                    json!({ "project_root": project.path().to_string_lossy() }),
+                );
+                assert!(checked["diagnostics"].is_array(), "{checked}");
+            },
         );
     }
 }

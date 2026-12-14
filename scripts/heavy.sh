@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Runs a command that uses every core (the full suite, conformance, a bless,
-# the fuzzer) under one machine-wide lock, so runs from different worktrees
-# or agents take turns instead of slowing each other down.
+# the fuzzer) under one machine-wide lock, so runs from different sessions
+# or agents take turns instead of slowing each other down. A run takes a
+# few minutes at most, so a second one waits about that long.
 #
-#   scripts/heavy.sh cargo test --all-targets
-#   scripts/heavy.sh timeout 900 cargo test --test conformance
+#   scripts/heavy.sh scripts/test-all.sh
+#   scripts/heavy.sh timeout 300 cargo test --test conformance
 #   scripts/heavy.sh --status      # who holds the lock, if anyone
 #
 # A second run waits, printing who holds the lock, then starts. Put a

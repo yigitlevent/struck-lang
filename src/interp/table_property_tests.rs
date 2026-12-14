@@ -231,42 +231,6 @@ fn case(rng: &mut Rng, k: usize) -> (String, Vec<String>) {
     (function, ops)
 }
 
-#[test]
-fn accepts_random_table_operations_keeping_rows_and_handles_together() {
-    let cases = fuzz_cases(200);
-    let mut rng = Rng::from_env(0x7ab1_e5ee_d5a1_f00d);
-    let seed = rng.0;
-    let mut done = 0;
-    while done < cases {
-        let count = BATCH.min(cases - done);
-        let mut source = HELPERS.to_string();
-        let mut main = String::from("let main(): i32 {");
-        let mut traces = Vec::new();
-        for k in 0..count {
-            let (function, ops) = case(&mut rng, k);
-            source += &function;
-            traces.push(ops);
-            main += &format!(
-                " let f{k} = case{k}(); if (f{k} != 0) {{ return {} + f{k}; }}",
-                (k + 1) * 1000
-            );
-        }
-        source += &main;
-        source += " return 0; }";
-        let got = returns(TYPES, &source);
-        if got != "0" {
-            let code: usize = got.parse().unwrap_or(0);
-            let (k, step) = (code / 1000 - 1, code % 1000);
-            panic!(
-                "case {} (seed {seed:#x}) disagrees with the model at step {step}:\n{}",
-                done + k,
-                traces[k][..step.min(traces[k].len())].join("\n")
-            );
-        }
-        done += count;
-    }
-}
-
 /// A table of a union (02 §07.01): one sub-table per variant.
 const UNION_TYPES: &str =
     "table Item | Big { id: i32; weight: i32; } | Small { id: i32; } | Empty;";
@@ -380,38 +344,100 @@ fn union_case(rng: &mut Rng, k: usize) -> (String, Vec<String>) {
     (function, ops)
 }
 
-#[test]
-fn accepts_random_union_table_operations_keeping_each_variant_together() {
-    let cases = fuzz_cases(200);
-    let mut rng = Rng::from_env(0x0a1e_7ab1_e5ee_d5a1);
-    let seed = rng.0;
-    let mut done = 0;
-    while done < cases {
-        let count = BATCH.min(cases - done);
-        let mut source = UNION_HELPERS.to_string();
-        let mut main = String::from("let main(): i32 {");
-        let mut traces = Vec::new();
-        for k in 0..count {
-            let (function, ops) = union_case(&mut rng, k);
-            source += &function;
-            traces.push(ops);
-            main += &format!(
-                " let f{k} = case{k}(); if (f{k} != 0) {{ return {} + f{k}; }}",
-                (k + 1) * 1000
-            );
+/// The tests that sweep every fixture, sample or case, on the parallel
+/// runner: `scripts/quick.sh` skips them with `--skip sweep::`.
+mod sweep {
+    use super::*;
+
+    #[test]
+    fn accepts_random_table_operations_keeping_rows_and_handles_together() {
+        let cases = fuzz_cases(200);
+        let mut rng = Rng::from_env(0x7ab1_e5ee_d5a1_f00d);
+        let seed = rng.0;
+        // The batches are drawn first, in order, so a seed gives the same cases
+        // however the runner spreads them.
+        let mut batches = Vec::new();
+        let mut done = 0;
+        while done < cases {
+            let count = BATCH.min(cases - done);
+            let mut source = HELPERS.to_string();
+            let mut main = String::from("let main(): i32 {");
+            let mut traces = Vec::new();
+            for k in 0..count {
+                let (function, ops) = case(&mut rng, k);
+                source += &function;
+                traces.push(ops);
+                main += &format!(
+                    " let f{k} = case{k}(); if (f{k} != 0) {{ return {} + f{k}; }}",
+                    (k + 1) * 1000
+                );
+            }
+            source += &main;
+            source += " return 0; }";
+            batches.push((done, source, traces));
+            done += count;
         }
-        source += &main;
-        source += " return 0; }";
-        let got = returns(UNION_TYPES, &source);
-        if got != "0" {
-            let code: usize = got.parse().unwrap_or(0);
-            let (k, step) = (code / 1000 - 1, code % 1000);
-            panic!(
-                "case {} (seed {seed:#x}) disagrees with the model at step {step}:\n{}",
-                done + k,
-                traces[k][..step.min(traces[k].len())].join("\n")
-            );
+        crate::test_support::for_each_fixture(
+            &batches,
+            |(first, ..)| format!("the batch from case {first}"),
+            |(first, source, traces)| {
+                let got = returns(TYPES, source);
+                if got != "0" {
+                    let code: usize = got.parse().unwrap_or(0);
+                    let (k, step) = (code / 1000 - 1, code % 1000);
+                    panic!(
+                        "case {} (seed {seed:#x}) disagrees with the model at step {step}:\n{}",
+                        first + k,
+                        traces[k][..step.min(traces[k].len())].join("\n")
+                    );
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn accepts_random_union_table_operations_keeping_each_variant_together() {
+        let cases = fuzz_cases(200);
+        let mut rng = Rng::from_env(0x0a1e_7ab1_e5ee_d5a1);
+        let seed = rng.0;
+        // The batches are drawn first, in order, so a seed gives the same cases
+        // however the runner spreads them.
+        let mut batches = Vec::new();
+        let mut done = 0;
+        while done < cases {
+            let count = BATCH.min(cases - done);
+            let mut source = UNION_HELPERS.to_string();
+            let mut main = String::from("let main(): i32 {");
+            let mut traces = Vec::new();
+            for k in 0..count {
+                let (function, ops) = union_case(&mut rng, k);
+                source += &function;
+                traces.push(ops);
+                main += &format!(
+                    " let f{k} = case{k}(); if (f{k} != 0) {{ return {} + f{k}; }}",
+                    (k + 1) * 1000
+                );
+            }
+            source += &main;
+            source += " return 0; }";
+            batches.push((done, source, traces));
+            done += count;
         }
-        done += count;
+        crate::test_support::for_each_fixture(
+            &batches,
+            |(first, ..)| format!("the batch from case {first}"),
+            |(first, source, traces)| {
+                let got = returns(UNION_TYPES, source);
+                if got != "0" {
+                    let code: usize = got.parse().unwrap_or(0);
+                    let (k, step) = (code / 1000 - 1, code % 1000);
+                    panic!(
+                        "case {} (seed {seed:#x}) disagrees with the model at step {step}:\n{}",
+                        first + k,
+                        traces[k][..step.min(traces[k].len())].join("\n")
+                    );
+                }
+            },
+        );
     }
 }

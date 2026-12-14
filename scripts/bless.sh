@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Re-pins goldens after an intended change, lists the files that changed,
-# then runs the same tests without bless to confirm they pass.
+# then runs the tests of the changed goldens again without bless to confirm
+# they pass.
 #
 #   scripts/bless.sh               # the lowering goldens (tests/fixtures/ir/source/*.ir)
 #   scripts/bless.sh conformance   # the conformance pins (diagnostics, facts, effects, runs)
@@ -33,48 +34,69 @@ sums() {
   find "${dirs[@]}" -type f -print0 | sort -z | xargs -0 sha256sum
 }
 
-# Runs the tests of the chosen goldens; the caller sets STRUCK_BLESS.
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+# Runs the lib tests named by $lib (none when empty) and, when $conformance
+# is set, the conformance binary, both at once, each into its own log; the
+# caller sets STRUCK_BLESS. On a failure, prints why (each panic and the
+# lines after it, cut to 400 characters) and the failing tests, then stops.
 run_tests() {
-  if [[ $what != conformance ]]; then
-    cargo test --quiet --lib "$ir_test" || return
+  local lib=("$@") pids=() logs=()
+  if ((${#lib[@]})); then
+    cargo test --quiet --lib -- "${lib[@]}" >"$work/lib.log" 2>&1 &
+    pids+=($!) logs+=("$work/lib.log")
   fi
-  if [[ $what != ir ]]; then
-    cargo test --quiet --test conformance || return
-    cargo test --quiet --lib "$run_test" || return
+  if [[ -n $conformance ]]; then
+    cargo test --quiet --test conformance >"$work/conformance.log" 2>&1 &
+    pids+=($!) logs+=("$work/conformance.log")
   fi
+  local failed=0 n
+  for n in "${!pids[@]}"; do
+    if ! wait "${pids[$n]}"; then
+      failed=1
+      echo "failed:" >&2
+      grep -E -A6 "panicked at" "${logs[$n]}" | grep -v RUST_BACKTRACE | cut -c1-400 >&2 || true
+      grep -E "^test .* FAILED$" "${logs[$n]}" | sort -u >&2 || true
+      grep -E "^error(\[|:)" "${logs[$n]}" | head -5 >&2 || true
+    fi
+  done
+  ((failed == 0)) || exit 1
 }
 
-before=$(mktemp)
-after=$(mktemp)
-log=$(mktemp)
-trap 'rm -f "$before" "$after" "$log"' EXIT
-
-# Runs the tests quietly; on a failure, prints why (each panic and the lines
-# after it, cut to 400 characters) and the failing tests, then stops.
-run_quietly() {
-  if "$@" >"$log" 2>&1; then
-    return 0
-  fi
-  echo "failed:" >&2
-  grep -E -A6 "panicked at" "$log" | grep -v RUST_BACKTRACE | cut -c1-400 >&2 || true
-  grep -E "^test .* FAILED$" "$log" | sort -u >&2 || true
-  grep -E "^error(\[|:)" "$log" | head -5 >&2 || true
+# One build first, so the two runs don't wait on each other's build.
+cargo test --quiet --no-run --lib --test conformance >"$work/build.log" 2>&1 || {
+  grep -E "^error" -A8 "$work/build.log" | head -40 >&2
   exit 1
 }
 
-sums >"$before"
-echo "blessing ($what)..."
-STRUCK_BLESS=1 run_quietly run_tests
-sums >"$after"
+lib=()
+[[ $what != conformance ]] && lib+=("$ir_test")
+[[ $what != ir ]] && lib+=("$run_test")
+conformance=
+[[ $what != ir ]] && conformance=1
 
-changed=$(diff "$before" "$after" | awk '/^[<>]/ { print $3 }' | sort -u || true)
+sums >"$work/before"
+echo "blessing ($what)..."
+STRUCK_BLESS=1 run_tests "${lib[@]}"
+sums >"$work/after"
+
+changed=$(diff "$work/before" "$work/after" | awk '/^[<>]/ { print $3 }' | sort -u || true)
 if [[ -z "$changed" ]]; then
   echo "no golden changed"
-else
-  echo "changed, review each:"
-  echo "$changed" | sed 's/^/  /'
+  exit 0
 fi
+echo "changed, review each:"
+echo "$changed" | sed 's/^/  /'
 
+# Checks again only what the changed files pin.
+lib=()
+conformance=
+grep -q "^tests/fixtures/ir/source/" <<<"$changed" && lib+=("$ir_test")
+if grep -q "^tests/fixtures/conformance/" <<<"$changed"; then
+  lib+=("$run_test")
+  conformance=1
+fi
 echo "checking without bless..."
-run_quietly run_tests
+run_tests "${lib[@]}"
 echo "ok"

@@ -12,15 +12,7 @@ pub(crate) fn declared_receiver_modes(
             let DeclarationKind::Impl(implementation) = &declaration.kind else {
                 continue;
             };
-            let target = project
-                .references
-                .iter()
-                .find(|reference| reference.node == module.key(implementation.target.id))
-                .and_then(|reference| match &reference.target {
-                    ReferenceTarget::Global(key) => Some(key.clone()),
-                    _ => None,
-                });
-            let Some(target) = target else {
+            let Some(target) = impl_target(project, module, implementation) else {
                 continue;
             };
             for method in &implementation.methods {
@@ -361,14 +353,13 @@ pub(crate) fn impl_target(
     module: &crate::resolver::ResolvedModule,
     implementation: &crate::ast::ImplDeclaration,
 ) -> Option<SymbolKey> {
-    project
-        .references
-        .iter()
-        .find(|reference| reference.node == module.key(implementation.target.id))
-        .and_then(|reference| match &reference.target {
-            ReferenceTarget::Global(key) => Some(key.clone()),
-            _ => None,
-        })
+    match project
+        .reference_index
+        .get(&module.key(implementation.target.id))
+    {
+        Some(ReferenceTarget::Global(key)) => Some(key.clone()),
+        _ => None,
+    }
 }
 
 /// Where a function's result sources are kept: by module path and name,

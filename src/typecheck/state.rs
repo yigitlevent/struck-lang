@@ -17,7 +17,8 @@ pub(super) struct Declarations {
     pub(super) aliases: BTreeMap<SymbolKey, (usize, TypeDeclaration)>,
     pub(super) global_types: BTreeMap<SymbolKey, Type>,
     pub(super) global_mutability: BTreeMap<SymbolKey, bool>,
-    pub(super) functions: Vec<FunctionEntry>,
+    /// Shared so a pass can walk it while the checker changes.
+    pub(super) functions: std::rc::Rc<Vec<FunctionEntry>>,
     pub(super) destructor_targets: BTreeSet<SymbolKey>,
     /// Each generic function's type parameters and declaring module.
     pub(super) generic_functions: BTreeMap<Generic, (usize, Vec<TypeParameter>)>,

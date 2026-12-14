@@ -2,22 +2,18 @@
 
 ## Commands
 
-- All tests: `scripts/heavy.sh cargo test --all-targets` (must pass after every plan step; see "Parallel work")
+- All tests: `scripts/heavy.sh timeout 750 scripts/test-all.sh` (about 3 minutes): `cargo test --all-targets` and the check that no test takes more than 20 s alone. Run it once, when a plan item is implemented; see "Heavy runs".
+- Between steps: `scripts/quick.sh [<conformance id prefix>,…]` (about 60 s): the lib tests without the sweeps, and the conformance fixtures the change touches.
 - Lib only: `cargo test --lib` · Conformance: `cargo test --test conformance`
 - Format: `cargo fmt --all -- --check` · Lints: `cargo clippy --all-targets --locked -- -D warnings` (the pre-commit hook runs both on the staged files, and the VS Code extension's JSON and type check when `editors/vscode/` is staged)
 - Check time of each pass: `cargo test --release --lib prints_check_time -- --ignored --nocapture` (04 §11.01 "Check time" has the numbers to compare with). Run it after a change to a pass.
-- Re-pin the lowering goldens (`tests/fixtures/ir/source/*.ir`): `scripts/bless.sh` (`conformance` or `all` for the conformance pins too). It lists the files that changed and re-runs the tests without bless; on a failure it prints each panic and the failing tests.
+- Re-pin the lowering goldens (`tests/fixtures/ir/source/*.ir`): `scripts/bless.sh` (`conformance` or `all` for the conformance pins too; `all` takes about 100 s). It lists the files that changed and re-runs the tests of those files without bless; on a failure it prints each panic and the failing tests.
 - Re-pin conformance after an intended change: `STRUCK_BLESS=1 cargo test --test conformance` (diagnostics, facts, effects) and `STRUCK_BLESS=1 cargo test --lib accepts_conformance_fixtures_that_pin_a_run` (runs). Review every changed pin. To check or re-pin only some fixtures, add `STRUCK_CONFORMANCE_ONLY=<id prefix>,…` (`pipelines-valid-try,views-`): seconds instead of minutes, and the other pins stay as they are.
 
-## Parallel work
+## Heavy runs
 
-Several agents can work at once, each in its own git worktree (its own folder, branch, staging area and `target/`).
-
-- **Make and remove worktrees with `scripts/worktree.sh`:** `new <name> [base]` makes `../struck-<name>` on a new branch `<name>` (from `dev` by default), `list` shows them, `rm <name>` removes one and deletes its branch once merged. `rm` refuses while the worktree has uncommitted changes or a plan in `docs/plan/`.
-
-- **Heavy runs take turns.** A run that uses every core goes through `scripts/heavy.sh`: the full suite, `cargo test --test conformance`, the run pins, the docs examples. `scripts/bless.sh` and `scripts/fuzz.sh` take the lock themselves. A second run waits for the first, then starts. Put `timeout` after `heavy.sh` (`scripts/heavy.sh timeout 900 cargo test --all-targets`) so the wait doesn't count, and start a run that may wait in the background. `scripts/heavy.sh --status` says who holds the lock. Filtered runs (one module, `STRUCK_CONFORMANCE_ONLY`) skip the lock.
-- **One area per worktree.** Pick rows that touch different stages. These files clash on merge: `tests/fixtures/conformance/manifest.json`, `docs/roadmap/*.md`, `src/diagnostic/catalog.rs`, and every `tests/fixtures/ir/source/*.ir` after a change to `stl/`. After a merge, re-pin with `scripts/bless.sh all` instead of resolving pin conflicts by hand.
-- **Plans stay in their worktree.** `docs/plan/` is in `.gitignore`, so a plan lives only in the worktree that wrote it. Choose plan numbers that no other worktree uses.
+- **Heavy runs take turns.** A run that uses every core goes through `scripts/heavy.sh`: the full suite, `cargo test --test conformance`, the run pins, the docs examples. `scripts/bless.sh` and `scripts/fuzz.sh` take the lock themselves. A second run waits for the first (up to 3 minutes for the suite), then starts. Put `timeout` after `heavy.sh` (`scripts/heavy.sh timeout 750 scripts/test-all.sh`) so the wait doesn't count. `scripts/heavy.sh --status` says who holds the lock. `scripts/quick.sh` and filtered runs (one module, `STRUCK_CONFORMANCE_ONLY`) skip the lock.
+- **Sweeps run in parallel.** A test that loops over fixtures, samples or cases runs them through `test_support::for_each_fixture` (one worker per core, every failure reported in order), never a `for` loop, and sits in a `sweep` module so `scripts/quick.sh` can skip it.
 
 ## Status
 
@@ -97,4 +93,4 @@ Several agents can work at once, each in its own git worktree (its own folder, b
 
 ## Fuzzing
 
-`src/sai/fuzz_tests.rs` (400 cases by default in `cargo test`). Long run: `scripts/fuzz.sh` (5000 cases, one release shard per core, about 2 minutes; `scripts/fuzz.sh 20000` for more, `SEED=<n>` for other cases). It prints each failing shard's seed and case. After a stack overflow, the input is in `struck-fuzz-last-case-<seed>.txt` in the system temp directory.
+`src/sai/fuzz_tests.rs` (64 cases by default in `cargo test`, spread over every core). Long run: `scripts/fuzz.sh` (60 s: one release process per core, each running cases until the time is up; `scripts/fuzz.sh 600` for ten minutes, `SEED=<n>` for other cases). It prints how many cases ran, and for a failure the seed and the first failing cases. After a stack overflow, the inputs that were running are in `struck-fuzz-case-<seed>-<case>.txt` in the system temp directory.

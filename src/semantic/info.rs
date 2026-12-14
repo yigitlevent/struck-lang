@@ -1,21 +1,93 @@
 use super::*;
 use crate::ast::ParameterMode;
+use crate::resolver::{InheritedMethod, ResolvedModule};
+
+/// The function each symbol names: the one it declares, else the trait
+/// default an impl inherits. Built once, so each symbol's info is a lookup.
+pub(super) struct FunctionIndex<'a> {
+    resolved: &'a ResolvedProject,
+    written: BTreeMap<SymbolKey, &'a Function>,
+    inherited: BTreeMap<SymbolKey, InheritedMethod<'a>>,
+    /// [`signature_from`] for each method it names.
+    signature_from: BTreeMap<SymbolKey, SymbolKey>,
+    generics: BTreeMap<SymbolKey, Generics<'a>>,
+}
+
+impl<'a> FunctionIndex<'a> {
+    pub(super) fn new(resolved: &'a ResolvedProject) -> Self {
+        let mut written = BTreeMap::new();
+        let mut signature_from = BTreeMap::new();
+        for module in &resolved.modules {
+            for declaration in &module.ast.declarations {
+                match &declaration.kind {
+                    DeclarationKind::Function(function) => {
+                        let key = SymbolKey {
+                            module: module.module_path.clone(),
+                            name: function.name.clone(),
+                            kind: SymbolKind::Function,
+                        };
+                        written.entry(key).or_insert(function);
+                    }
+                    DeclarationKind::Impl(implementation) => {
+                        let target = resolved
+                            .reference_index
+                            .get(&module.key(implementation.target.id));
+                        let Some(ReferenceTarget::Global(target)) = target else {
+                            continue;
+                        };
+                        let derived_from = implementation
+                            .trait_ref
+                            .as_ref()
+                            .filter(|_| implementation.section)
+                            .and_then(|trait_ref| {
+                                resolved.reference_index.get(&module.key(trait_ref.id))
+                            });
+                        for method in &implementation.methods {
+                            let key = target.member(&method.name, SymbolKind::Method);
+                            if let Some(ReferenceTarget::Global(trait_key)) = derived_from {
+                                if method.signature.as_ref().is_some_and(|site| site.derived) {
+                                    signature_from
+                                        .entry(key.clone())
+                                        .or_insert_with(|| trait_key.clone());
+                                }
+                            }
+                            written.entry(key).or_insert(method);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut inherited = BTreeMap::new();
+        for method in resolved.inherited_methods() {
+            inherited.entry(method.key(resolved)).or_insert(method);
+        }
+        FunctionIndex {
+            resolved,
+            written,
+            inherited,
+            signature_from,
+            generics: generics_by_symbol(resolved),
+        }
+    }
+}
 
 pub(super) fn symbol_info(
-    resolved: &ResolvedProject,
+    functions: &FunctionIndex<'_>,
     analysis: Checked<'_>,
     symbol: &Symbol,
 ) -> SymbolInfo {
     let checked = analysis.types;
     let effects = analysis.effects;
     let symbol_type = checked.symbol_types.get(&symbol.key);
+    let resolved = functions.resolved;
     // A method an impl inherits has the trait's default as its function.
-    let written = function_for_symbol(resolved, &symbol.key);
+    let written = functions.written.get(&symbol.key).copied();
     let inherited = written
         .is_none()
-        .then(|| resolved.inherited_method(&symbol.key))
+        .then(|| functions.inherited.get(&symbol.key))
         .flatten();
-    let function = written.or(inherited.as_ref().map(|inherited| inherited.method));
+    let function = written.or(inherited.map(|inherited| inherited.method));
     let mut signature =
         function.and_then(|function| signature_for_function(checked, function, symbol_type?));
     if let (Some(signature), Some(function), Some(sources)) = (
@@ -105,18 +177,21 @@ pub(super) fn symbol_info(
             },
         },
         effects_computed: analysis.computed_effects.contains(&symbol.key),
-        constraints: constraints_for(resolved, &symbol.key),
+        constraints: constraints_for(resolved, &functions.generics, &symbol.key),
         declaration: symbol.declaration.clone(),
         inherited_from: inherited.map(|inherited| SymbolRef {
             module: inherited.trait_key.module.join(":"),
             name: inherited.trait_key.name.clone(),
             kind: symbol_kind(inherited.trait_key.kind),
         }),
-        signature_from: signature_from(resolved, &symbol.key).map(|trait_key| SymbolRef {
-            module: trait_key.module.join(":"),
-            name: trait_key.name.clone(),
-            kind: symbol_kind(trait_key.kind),
-        }),
+        signature_from: functions
+            .signature_from
+            .get(&symbol.key)
+            .map(|trait_key| SymbolRef {
+                module: trait_key.module.join(":"),
+                name: trait_key.name.clone(),
+                kind: symbol_kind(trait_key.kind),
+            }),
     }
 }
 
@@ -124,77 +199,104 @@ pub(super) fn symbol_info(
 /// order: `S: Sequence<Item = E>`, `E: Copy`. A
 /// function's, a type's and a trait's, and a method's: its impl's, then
 /// its own.
-fn constraints_for(resolved: &ResolvedProject, key: &SymbolKey) -> Vec<String> {
-    let method = key.split_member();
-    // A method's impl may be in another module than its type.
+fn constraints_for(
+    resolved: &ResolvedProject,
+    generics: &BTreeMap<SymbolKey, Generics<'_>>,
+    key: &SymbolKey,
+) -> Vec<String> {
+    let Some(generics) = generics.get(key) else {
+        return Vec::new();
+    };
+    let mut constraints = generics
+        .implementation
+        .map(|parameters| bounds_text(resolved, generics.module, parameters, &[]))
+        .unwrap_or_default();
+    constraints.extend(bounds_text(
+        resolved,
+        generics.module,
+        generics.parameters,
+        generics.where_clause,
+    ));
+    constraints
+}
+
+/// Where a symbol's bounds are written: its own parameters and `where`,
+/// and for a method its impl's parameters.
+pub(super) struct Generics<'a> {
+    module: &'a ResolvedModule,
+    implementation: Option<&'a [crate::ast::TypeParameter]>,
+    parameters: &'a [crate::ast::TypeParameter],
+    where_clause: &'a [crate::ast::WherePredicate],
+}
+
+/// The declaration whose bounds each symbol shows, the first in module
+/// order. A method's impl may be in another module than its type.
+fn generics_by_symbol(resolved: &ResolvedProject) -> BTreeMap<SymbolKey, Generics<'_>> {
+    let mut generics = BTreeMap::new();
     for module in &resolved.modules {
-        if module.module_path != key.module && key.kind != SymbolKind::Method {
-            continue;
-        }
+        let own = |name: &str, kind| SymbolKey {
+            module: module.module_path.clone(),
+            name: name.to_owned(),
+            kind,
+        };
         for declaration in &module.ast.declarations {
-            match (&declaration.kind, key.kind) {
-                (DeclarationKind::Function(function), SymbolKind::Function)
-                    if function.name == key.name =>
-                {
-                    return bounds_text(
-                        resolved,
+            let (key, found) = match &declaration.kind {
+                DeclarationKind::Function(function) => (
+                    own(&function.name, SymbolKind::Function),
+                    Generics {
                         module,
-                        &function.type_parameters,
-                        &function.where_clause,
-                    );
-                }
-                (DeclarationKind::Type(declaration), SymbolKind::Type)
-                    if declaration.name == key.name =>
-                {
-                    return bounds_text(resolved, module, &declaration.type_parameters, &[]);
-                }
-                (DeclarationKind::Trait(declaration), SymbolKind::Trait)
-                    if declaration.name == key.name =>
-                {
-                    return bounds_text(resolved, module, &declaration.type_parameters, &[]);
-                }
-                (DeclarationKind::Impl(implementation), SymbolKind::Method) => {
-                    let Some((owner, name)) = method else {
-                        continue;
-                    };
+                        implementation: None,
+                        parameters: &function.type_parameters,
+                        where_clause: &function.where_clause,
+                    },
+                ),
+                DeclarationKind::Type(declaration) => (
+                    own(&declaration.name, SymbolKind::Type),
+                    Generics {
+                        module,
+                        implementation: None,
+                        parameters: &declaration.type_parameters,
+                        where_clause: &[],
+                    },
+                ),
+                DeclarationKind::Trait(declaration) => (
+                    own(&declaration.name, SymbolKind::Trait),
+                    Generics {
+                        module,
+                        implementation: None,
+                        parameters: &declaration.type_parameters,
+                        where_clause: &[],
+                    },
+                ),
+                DeclarationKind::Impl(implementation) => {
                     // The impl's target as resolved; a builtin type, which
                     // resolves to nothing, by its written name.
-                    let resolved_target = resolved
+                    let owner = match resolved
                         .reference_index
-                        .get(&module.key(implementation.target.id));
-                    let target = match resolved_target {
-                        Some(ReferenceTarget::Global(target)) => {
-                            target.module == key.module && target.name == owner
-                        }
-                        Some(_) => false,
-                        None => {
-                            module.module_path == key.module
-                                && implementation.target.written() == owner
-                        }
+                        .get(&module.key(implementation.target.id))
+                    {
+                        Some(ReferenceTarget::Global(target)) => target.clone(),
+                        Some(_) => continue,
+                        None => own(&implementation.target.written(), SymbolKind::Type),
                     };
-                    let Some(function) = implementation
-                        .methods
-                        .iter()
-                        .find(|function| function.name == name)
-                        .filter(|_| target)
-                    else {
-                        continue;
-                    };
-                    let mut constraints =
-                        bounds_text(resolved, module, &implementation.type_parameters, &[]);
-                    constraints.extend(bounds_text(
-                        resolved,
-                        module,
-                        &function.type_parameters,
-                        &function.where_clause,
-                    ));
-                    return constraints;
+                    for function in &implementation.methods {
+                        generics
+                            .entry(owner.member(&function.name, SymbolKind::Method))
+                            .or_insert(Generics {
+                                module,
+                                implementation: Some(&implementation.type_parameters),
+                                parameters: &function.type_parameters,
+                                where_clause: &function.where_clause,
+                            });
+                    }
+                    continue;
                 }
-                _ => {}
-            }
+                _ => continue,
+            };
+            generics.entry(key).or_insert(found);
         }
     }
-    Vec::new()
+    generics
 }
 
 /// The bounds of `parameters` and the `where` predicates, as written.

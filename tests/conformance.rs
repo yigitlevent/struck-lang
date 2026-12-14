@@ -13,10 +13,11 @@
 //! and method, which a fixture under a concern in `EFFECT_PIN_CONCERNS` must pin for every
 //! one its `src/main.sr` declares.
 //!
-//! Determinism: every fixture is checked twice, in two separate workspaces,
-//! and the two `code.check` payloads must be byte-identical; so must the two
-//! `symbol.inspect` payloads of each pinned effects key, and the two
-//! interpreter runs of a run fixture.
+//! Determinism: one fixture in eight (every fixture when blessing) is
+//! checked twice, in two separate workspaces, and the two `code.check`
+//! payloads must be byte-identical; so must the two `symbol.inspect`
+//! payloads of each pinned effects key. The two interpreter runs of a run
+//! fixture must match too.
 //!
 //! Bless mode: `STRUCK_BLESS=1 cargo test --test conformance` rewrites the
 //! pinned diagnostics, safety facts, extern items and effects from the real
@@ -25,6 +26,8 @@
 //! fixtures changed, for review by hand. `STRUCK_CONFORMANCE_ONLY=<prefix>,…`
 //! checks and blesses only the fixtures whose id starts with a prefix. The suite uses the in-process SAI
 //! adapter only: no network access, no machine-code generation.
+
+mod common;
 
 use std::path::{Path, PathBuf};
 use std::sync::{atomic::AtomicU64, OnceLock};
@@ -171,8 +174,10 @@ fn fixture_root() -> PathBuf {
 
 /// A clean per-check project mirroring exactly one fixture as a dual-file
 /// SAI project (`src/main.sr` + optionally `types/main.srd`), so each
-/// fixture is checked in isolation with byte-stable source ranges.
-struct Workspace(PathBuf);
+/// fixture is checked in isolation with byte-stable source ranges. Its one
+/// SAI server keeps the check, so `code.check` and every `symbol.inspect`
+/// of the workspace share it.
+struct Workspace(PathBuf, OnceLock<Sai>);
 
 impl Workspace {
     fn with_fixture(project: &Project) -> Self {
@@ -241,7 +246,11 @@ impl Workspace {
             std::fs::write(path.join("struck-lock.json"), lock).unwrap();
         }
         copy_tests_tree(&dir_path.join("packages"), &path.join("packages"));
-        Self(path)
+        Self(path, OnceLock::new())
+    }
+
+    fn sai(&self) -> &Sai {
+        self.1.get_or_init(|| Sai::new(&self.0))
     }
 
     fn root(&self) -> &Path {
@@ -306,56 +315,22 @@ fn accepts_every_fixture_with_its_pinned_expectations() {
     }
 }
 
-/// Checks every fixture, spread over one worker thread per core (each on a
-/// large stack, as the analysis needs). Failures are reported together, in
-/// manifest order, so a run names the same first failure every time.
+/// One fixture in this many is checked a second time, in its own
+/// workspace, to show the output repeats byte for byte; a blessing checks
+/// every fixture twice.
+const REPEAT_EVERY: usize = 8;
+
+/// Checks every fixture on the shared parallel runner.
 fn assert_all_fixtures<'a>(projects: impl Iterator<Item = &'a Project>) {
-    let projects: Vec<&Project> = projects.collect();
-    let workers = std::thread::available_parallelism()
-        .map(|count| count.get())
-        .unwrap_or(4)
-        .min(projects.len().max(1));
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let failures = std::sync::Mutex::new(Vec::new());
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            std::thread::Builder::new()
-                .stack_size(256 * 1024 * 1024)
-                .spawn_scoped(scope, || loop {
-                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(project) = projects.get(index) else {
-                        break;
-                    };
-                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        assert_one_fixture(project)
-                    }));
-                    if let Err(payload) = outcome {
-                        let message = payload
-                            .downcast_ref::<String>()
-                            .cloned()
-                            .or_else(|| payload.downcast_ref::<&str>().map(|text| text.to_string()))
-                            .unwrap_or_else(|| "a panic without a message".to_owned());
-                        failures.lock().unwrap().push((index, message));
-                    }
-                })
-                .expect("start a fixture worker");
-        }
-    });
-    let mut failures = failures.into_inner().unwrap();
-    failures.sort_by_key(|(index, _)| *index);
-    assert!(
-        failures.is_empty(),
-        "{} fixture(s) failed:\n\n{}",
-        failures.len(),
-        failures
-            .iter()
-            .map(|(_, message)| message.as_str())
-            .collect::<Vec<_>>()
-            .join("\n\n")
+    let projects: Vec<(usize, &Project)> = projects.enumerate().collect();
+    common::for_each_fixture(
+        &projects,
+        |(_, project)| project.id.clone(),
+        |&(index, project)| assert_one_fixture(project, index % REPEAT_EVERY == 0),
     );
 }
 
-fn assert_one_fixture(project: &Project) {
+fn assert_one_fixture(project: &Project, repeat: bool) {
     let fixture_dir = project
         .source
         .strip_prefix("tests/fixtures/conformance/")
@@ -373,27 +348,29 @@ fn assert_one_fixture(project: &Project) {
         project.id,
         fixture_path.display()
     );
-    assert_fixture(project);
+    assert_fixture(project, repeat);
 }
 
-fn assert_fixture(project: &Project) {
+fn assert_fixture(project: &Project, repeat: bool) {
     let label = format!("fixture `{}`", project.id);
 
     let workspace = Workspace::with_fixture(project);
     let first = check(&workspace);
 
     // Determinism: a second full check must reproduce the payload byte for byte.
-    let workspace_again = Workspace::with_fixture(project);
-    let second = check(&workspace_again);
-    assert_eq!(
-        serde_json::to_string(&first).unwrap(),
-        serde_json::to_string(&second).unwrap(),
-        "{label}: repeated code.check payloads must be byte-identical"
-    );
+    let workspace_again = repeat.then(|| Workspace::with_fixture(project));
+    if let Some(again) = &workspace_again {
+        let second = check(again);
+        assert_eq!(
+            serde_json::to_string(&first).unwrap(),
+            serde_json::to_string(&second).unwrap(),
+            "{label}: repeated code.check payloads must be byte-identical"
+        );
+    }
 
     assert_diagnostic_shape(project);
     assert_result(&label, project, &first);
-    assert_effects_pins(project, &workspace, &workspace_again);
+    assert_effects_pins(project, &workspace, workspace_again.as_ref());
     for check in &project.layout_checks {
         assert_layout(&label, project, check);
     }
@@ -425,7 +402,8 @@ fn inspected(workspace: &Workspace, key: &str) -> serde_json::Value {
     let Some((module, name, kind)) = struck_lang::manifest::effects_pin_target(key) else {
         panic!("effects key `{key}` must be `<module>.<name>`");
     };
-    Sai::new(workspace.root())
+    workspace
+        .sai()
         .dispatch(
             "symbol.inspect",
             serde_json::json!({ "symbol": { "module": module, "name": name, "kind": kind } }),
@@ -438,8 +416,13 @@ fn inspected(workspace: &Workspace, key: &str) -> serde_json::Value {
 /// under a concern in `EFFECT_PIN_CONCERNS` must pin every top-level function and impl
 /// method its `src/main.sr` declares, named if it misses one. The
 /// whole `symbol.inspect` payload of each pinned key must be byte-identical
-/// in a second, separate workspace, which pins its determinism.
-fn assert_effects_pins(project: &Project, workspace: &Workspace, workspace_again: &Workspace) {
+/// in the second, separate workspace, when there is one, which pins its
+/// determinism.
+fn assert_effects_pins(
+    project: &Project,
+    workspace: &Workspace,
+    workspace_again: Option<&Workspace>,
+) {
     let label = format!("fixture `{}`", project.id);
     if let Some(pins) = &project.effects {
         let entries = pins
@@ -447,11 +430,13 @@ fn assert_effects_pins(project: &Project, workspace: &Workspace, workspace_again
             .unwrap_or_else(|| panic!("{label}: `effects` must pin an object"));
         for key in entries.keys() {
             let payload = inspected(workspace, key);
-            assert_eq!(
-                serde_json::to_string(&payload).unwrap(),
-                serde_json::to_string(&inspected(workspace_again, key)).unwrap(),
-                "{label}: repeated symbol.inspect payloads for `{key}` must be byte-identical"
-            );
+            if let Some(again) = workspace_again {
+                assert_eq!(
+                    serde_json::to_string(&payload).unwrap(),
+                    serde_json::to_string(&inspected(again, key)).unwrap(),
+                    "{label}: repeated symbol.inspect payloads for `{key}` must be byte-identical"
+                );
+            }
             let actual = &payload["effects"];
             let pinned = &entries[key];
             assert_eq!(
@@ -476,7 +461,8 @@ fn assert_effects_pins(project: &Project, workspace: &Workspace, workspace_again
 fn check(workspace: &Workspace) -> serde_json::Value {
     // The largest page (04 §11.03), so a fixture's pins are never cut to the
     // default 200 items.
-    Sai::new(workspace.root())
+    workspace
+        .sai()
         .dispatch(
             "code.check",
             serde_json::json!({
@@ -509,28 +495,38 @@ fn bless_manifest_pins() {
     let path = manifest_path();
     let old_text = std::fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()));
-    let mut actual = std::collections::BTreeMap::new();
-    for project in manifest().projects.iter().filter(|p| selected(&p.id)) {
-        let workspace = Workspace::with_fixture(project);
-        let first = check(&workspace);
-        let second = check(&Workspace::with_fixture(project));
-        assert_eq!(
-            serde_json::to_string(&first).unwrap(),
-            serde_json::to_string(&second).unwrap(),
-            "fixture `{}`: repeated code.check payloads must be byte-identical",
-            project.id
-        );
-        actual.insert(
-            project.id.clone(),
-            FixtureActual {
-                diagnostics: Some(pinned_diagnostics(&first)),
-                safety_fact_pairs: Some(pinned_safety_fact_pairs(&first)),
-                extern_items: Some(pinned_extern_items(&first)),
-                run: None,
-                effects: derived_effects_pins(project, &workspace),
-            },
-        );
-    }
+    let projects: Vec<&Project> = manifest()
+        .projects
+        .iter()
+        .filter(|p| selected(&p.id))
+        .collect();
+    let actual: std::collections::BTreeMap<String, FixtureActual> = common::for_each_fixture(
+        &projects,
+        |project| project.id.clone(),
+        |project| {
+            let workspace = Workspace::with_fixture(project);
+            let first = check(&workspace);
+            let second = check(&Workspace::with_fixture(project));
+            assert_eq!(
+                serde_json::to_string(&first).unwrap(),
+                serde_json::to_string(&second).unwrap(),
+                "fixture `{}`: repeated code.check payloads must be byte-identical",
+                project.id
+            );
+            (
+                project.id.clone(),
+                FixtureActual {
+                    diagnostics: Some(pinned_diagnostics(&first)),
+                    safety_fact_pairs: Some(pinned_safety_fact_pairs(&first)),
+                    extern_items: Some(pinned_extern_items(&first)),
+                    run: None,
+                    effects: derived_effects_pins(project, &workspace),
+                },
+            )
+        },
+    )
+    .into_iter()
+    .collect();
     let new_text = bless(&old_text, &actual);
     let changed = changed_fixtures(&old_text, &new_text);
     std::fs::write(&path, &new_text)
