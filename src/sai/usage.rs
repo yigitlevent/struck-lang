@@ -682,13 +682,22 @@ impl Values<'_> {
                 let qualified = module == home || module == crate::project::PRELUDE_MODULE;
                 match info.kind {
                     TypeDefinitionKind::Record if qualified && !info.fields.is_empty() => {
+                        // A field of type `T` takes the type's argument for `T`.
+                        let given: BTreeMap<String, TypeExpr> = info
+                            .type_parameters
+                            .iter()
+                            .zip(arguments)
+                            .filter_map(|(parameter, argument)| match argument {
+                                TypeArgument::Type(ty) => Some((parameter.clone(), ty.clone())),
+                                _ => None,
+                            })
+                            .collect();
                         let mut fields = Vec::new();
                         for field in &info.fields {
                             let Some(ty) = &field.r#type else {
                                 return none();
                             };
-                            let value =
-                                self.value(&stand_in(ty, &BTreeMap::new()), home, depth + 1)?;
+                            let value = self.value(&stand_in(ty, &given), home, depth + 1)?;
                             fields.push(format!("{}: {value};", field.name));
                         }
                         Ok(format!("{name} {{ {} }}", fields.join(" ")))

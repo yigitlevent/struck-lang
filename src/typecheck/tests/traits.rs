@@ -1365,14 +1365,15 @@ fn accepts_arithmetic_from_a_float_bound_alone() {
     assert!(codes.is_empty(), "{codes:?}");
 }
 
+// 01 §05.04.09: every float type is signed, so `Float` gives `Neg`.
 #[test]
-fn rejects_negation_from_a_float_bound_alone() {
+fn accepts_negation_from_a_float_bound_alone() {
     let codes = crate::driver::test_helpers::check_codes(
         "",
         "let flip<T: Float>(x: T): T { return -x; }\
          let main(): f64 { return flip(1.5); }",
     );
-    assert!(codes == ["T0036"], "{codes:?}");
+    assert!(codes.is_empty(), "{codes:?}");
 }
 
 // 01 §05.04.02 "How an operator is resolved": an unsuffixed literal on the

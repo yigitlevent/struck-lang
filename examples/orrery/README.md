@@ -38,7 +38,6 @@ examples/orrery/
 ├── struck.json         the manifest; `start` builds with the link flags
 ├── c/host.c            the C function that reads the bodies' columns for its digest
 ├── types/              every type lives here (.srd)
-│   ├── vec2.srd        Vec2 and its operators                 ↔ src/vec2.sr
 │   ├── world.srd       BodyKind, table Body, table Event, World, Summary
 │   ├── pilot.srd       trait Autopilot, its three impls, Pilot ↔ src/pilot.sr
 │   ├── gauge.srd       trait Gauge, Joules, their impls       ↔ src/gauge.sr
@@ -61,7 +60,7 @@ examples/orrery/
 | `gravity` | `Slice.splitAtMut`, so one loop writes both bodies of a pair |
 | `Autopilot` | A `@dyn` trait, `Box<dyn Autopilot>` in a `Vec`, a box replaced when a ship runs out of fuel |
 | `Gauge` and `measured` | An associated type, a bound that pins it (`G: Gauge<Reading = R>, R: Show`), the prelude's `Show`, built in for `usize` and implemented by the project for `Joules` |
-| `Vec2` | `Copy`, operator traits, `Mul<f64>` |
+| `Vector2D<f64>` | The prelude's small vector (02 §07.06.18): operators, `Copy`, `Mul` by a scalar |
 | Stale handles | A crashed ship's row is removed; its pilot's handle then finds nothing and `Vec.retain` drops the pilot |
 | `Event.Crashed` | The removed row's `name` moves into the event: no copy |
 | `script.sr` | Unions with payloads, a word read as a union of string literals (`CommandWord.tryFromText`), exhaustive `match`, tuples as results, `try`, `let rec` for nested `repeat` blocks, a function passed as a value (`skipWhile(bytes, at, isLetter)`) |

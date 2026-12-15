@@ -60,8 +60,7 @@ pub(crate) enum ArgumentShape {
 
 /// The bounds `T: Number` gives `T`, each as every number type has it built
 /// in (01 §05.04.09): `+ - * / %` on two `T`s give a `T`, with their
-/// assignment forms, and `T` compares, shows, clones and sums. `T: Float`
-/// gives the same.
+/// assignment forms, and `T` compares, shows, clones and sums.
 fn number_bounds(ty: Type) -> Vec<Bound> {
     let prelude = super::operators::prelude_trait;
     let mut bounds = Vec::new();
@@ -92,6 +91,18 @@ fn number_bounds(ty: Type) -> Vec<Bound> {
             associated: Vec::new(),
         });
     }
+    bounds
+}
+
+/// The bounds `T: Float` gives `T`, each as a float has it built in
+/// (01 §05.04.09): what `T: Number` gives, and `-x` giving a `T`.
+fn float_bounds(ty: Type) -> Vec<Bound> {
+    let mut bounds = number_bounds(ty.clone());
+    bounds.push(Bound {
+        trait_key: super::operators::prelude_trait("Neg"),
+        arguments: Vec::new(),
+        associated: vec![("Output".to_owned(), ty)],
+    });
     bounds
 }
 
@@ -195,7 +206,9 @@ impl<'a> TypeChecker<'a> {
             };
             let implied = if holds("Integer") {
                 Some(integer_bounds(self.parameter_type(*node)))
-            } else if holds("Float") || holds("Number") {
+            } else if holds("Float") {
+                Some(float_bounds(self.parameter_type(*node)))
+            } else if holds("Number") {
                 Some(number_bounds(self.parameter_type(*node)))
             } else {
                 None

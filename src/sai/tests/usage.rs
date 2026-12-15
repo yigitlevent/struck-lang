@@ -90,6 +90,29 @@ fn accepts_a_checked_example_for_a_generic_function() {
     assert!(example.contains("largest(a, b)"), "{example}");
 }
 
+// 04 §11.03.08: a field of a generic record gets a value of the type's
+// argument, here `f64` for `T: Float`, not the stand-in.
+#[test]
+fn accepts_a_checked_example_for_a_method_of_a_generic_record() {
+    let project = TempProject::new("sai");
+    project.write(
+        "types/main.srd",
+        "type Pair<T> = { left: T; right: T; }\n\nimpl<T: Float> Pair<T> = {\n  let total(this): T;\n}\n",
+    );
+    project.write(
+        "src/main.sr",
+        "impl<T: Float> Pair<T> = {\n  let total(this) { return this.left + this.right; }\n}\n\nlet main(): i32 { return 0; }\n",
+    );
+    let usage = usage(&sai(&project), "Pair.total", "method");
+    let example = usage["example"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{usage:?}"));
+    assert!(
+        example.contains("Pair { left: 0.0; right: 0.0; }"),
+        "{example}"
+    );
+}
+
 #[test]
 fn accepts_call_marks_in_an_example() {
     let project = project();
