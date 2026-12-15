@@ -39,11 +39,12 @@ let main(): i32 {
 9. [Readers and writers](./07.06.09-readers-and-writers.md): the `Reader` and `Writer` traits, `ByteReader` and the buffered adapters.
 10. [Process and environment](./07.06.10-process-and-environment.md): the arguments, the environment variables and the exit code.
 11. [Math](./07.06.11-math.md): square roots, powers, logarithms, trigonometry, `abs`, `min`, `max` and `clamp`.
-12. [Hashing and checksums](./07.06.12-hashing-and-checksums.md): `Crc32`, `Hash64` and `Sha256`, at once or in pieces.
+12. [Hashing and checksums](./07.06.12-hashing-and-checksums.md): `Crc32`, `Hash64` and `Sha256`, at once or in pieces, and the `Hash` trait.
 13. [Random numbers](./07.06.13-random-numbers.md): `Random`, a seeded generator with the same numbers on every target.
 14. [Fixed decimals and padding](./07.06.14-fixed-decimals-and-padding.md): `toFixed`, and `String.padLeft` and `padRight` for columns.
 15. [Text operations](./07.06.15-text-operations.md): trimming, splitting, searching, slicing by bytes, replacing, ASCII case and number parsing.
 16. [`Deque`, `PriorityQueue` and `BitSet`](./07.06.16-deque-priority-queue-and-bit-set.md): the ring buffer, the binary heap, the bit set and `Reverse`.
+17. [Maps and sets](./07.06.17-maps-and-sets.md): `UnorderedMap`, `OrderedMap`, `UnorderedSet` and `OrderedSet`.
 
 ## See also
 

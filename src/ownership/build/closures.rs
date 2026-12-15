@@ -162,11 +162,14 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
     pub(super) fn lambda_parameters(&mut self, parameters: &[Parameter], callback: bool) {
         let borrowed: Vec<&Parameter> = parameters
             .iter()
-            .filter(|parameter| {
-                parameter
-                    .ty
-                    .as_ref()
-                    .is_some_and(|ty| !ty.references.is_empty())
+            .filter(|parameter| match &parameter.ty {
+                Some(ty) => !ty.references.is_empty(),
+                // With no type written, the bound it meets says whether it
+                // reads (02 §06.01.06 "Modes").
+                None => matches!(
+                    self.context.types.local_types.get(&self.key(parameter.id)),
+                    Some(Type::Reference { .. })
+                ),
             })
             .collect();
         for parameter in &borrowed {
@@ -181,7 +184,21 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
                 },
             );
         }
-        if let ([parameter], false) = (&borrowed[..], callback) {
+        // A view the body returns views its one read parameter; a `mut`
+        // one beside it (a state the caller lends) does not compete
+        // (03 §09.04.03).
+        let read: Vec<&Parameter> = borrowed
+            .iter()
+            .copied()
+            .filter(|parameter| {
+                !matches!(
+                    self.context.types.local_types.get(&self.key(parameter.id)),
+                    Some(Type::Reference { mutable: true, .. })
+                )
+            })
+            .collect();
+        let candidates = if read.len() == 1 { read } else { borrowed };
+        if let ([parameter], false) = (&candidates[..], callback) {
             let index = parameters
                 .iter()
                 .position(|candidate| candidate.id == parameter.id)

@@ -49,6 +49,38 @@ impl<'a> FnLowerer<'_, 'a> {
         self.compare_places(operator, (a, b, ty), checked, expression.span, loc)
     }
 
+    /// `left op right` on scalars that one side or both reach through a
+    /// reference, as a generic value read by reference does.
+    pub(super) fn compare_scalars_behind_references(
+        &mut self,
+        operator: BinaryOperator,
+        left: &'a Expression,
+        right: &'a Expression,
+        loc: Loc,
+    ) -> Lowered<Value> {
+        let Some((a, a_ty)) = self.place_or_temporary(left, loc)? else {
+            return Ok(None);
+        };
+        let Some((b, b_ty)) = self.place_or_temporary(right, loc)? else {
+            return Ok(None);
+        };
+        let (a, _) = self.deref_all(a, a_ty);
+        let (b, _) = self.deref_all(b, b_ty);
+        let op = match operator {
+            BinaryOperator::Equal => CmpOp::Eq,
+            BinaryOperator::NotEqual => CmpOp::Ne,
+            BinaryOperator::Less => CmpOp::Lt,
+            BinaryOperator::LessEqual => CmpOp::Le,
+            BinaryOperator::Greater => CmpOp::Gt,
+            _ => CmpOp::Ge,
+        };
+        Ok(Some(self.temp(
+            IrType::Bool,
+            Rvalue::Compare(op, Operand::Copy(a), Operand::Copy(b)),
+            loc,
+        )))
+    }
+
     /// Whether `left == right` compares a `String` with a `&str` (02
     /// §07.06.05): `Some(true)` when the `String` is on the left.
     pub(super) fn string_against_str(&self, left: &Expression, right: &Expression) -> Option<bool> {

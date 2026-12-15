@@ -609,6 +609,16 @@ impl<T: Copy, N> Array<T, N> = {
   let filled(x) { return Array.filled(x); }
 }
 
+impl<T: Hash, N> Array<T, N> = {
+  when Hash {
+    let hash(this, state) {
+      for (let x in this) {
+        x.hash(mut state);
+      }
+    }
+  }
+}
+
 impl<T, N> Array<T, N> = {
   let len(a) { return Array.len(a); }
 
@@ -757,6 +767,32 @@ let pushEscaped(mut out: String, b: u8): unit {
 }
 
 impl<A: Allocator> String<A> = {
+  // As its `str` (02 §07.06.12).
+  when Hash {
+    let hash(this, state) {
+      for (let b in String.bytes(this)) {
+        hashByte(mut state, b);
+      }
+      hashByte(mut state, 255);
+    }
+  }
+
+  // Byte by byte, then the shorter first: the order of the code points
+  // (02 §07.06.05).
+  when Ord {
+    let cmp(this, other) {
+      for (let pair in Sequence.zip(String.bytes(this), String.bytes(other))) {
+        let (mine, theirs) = pair;
+
+        if (mine != theirs) {
+          return mine.cmp(theirs);
+        }
+      }
+
+      return String.len(this).cmp(String.len(other));
+    }
+  }
+
   let newIn(a) { return String { bytes: RawBuffer.emptyIn(a); count: 0; capacity: 0 }; }
 
   let push(s, text) {
@@ -2300,4 +2336,1200 @@ let textAsciiCase(s: str, upper: bool): String {
   }
 
   return out;
+}
+
+// Maps and sets (02 §07.03.05, §07.06.17). A slot word holds the top 32
+// bits of its key's hash above the entry's index plus one, so a probe
+// compares hashes before keys, and growing re-places every word from its
+// hash bits alone. A key's home slot is those bits modulo the slot count.
+// Removing a slot shifts the run after it back, so no slot is ever a
+// tombstone.
+
+// The hash of `key` from `seed` (02 §07.06.12).
+let keyHash<K: Hash>(seed: u64, key: K): u64 {
+  let mut state = Hash64.seeded(seed);
+  key.hash(mut state);
+  return state.finish();
+}
+
+// The bits a slot word keeps of a hash.
+let hashBits(hash: u64): u64 {
+  return hash >> 32 << 32;
+}
+
+// The slot `bits` start probing at, in a table of `count` slots.
+let homeSlot(bits: u64, count: usize): usize {
+  return usize.fromLossy(bits >> 32) & (count - 1);
+}
+
+// The entry index a used slot word holds.
+let slotEntry(word: u64): usize {
+  return usize.fromLossy(word & 0xFFFF_FFFF) - 1;
+}
+
+// The slot that holds `key`, or `slotCount` when none does.
+let findSlot<K: Hash + Eq, V, A: Allocator>(m: UnorderedMap<K, V, A>, key: K, hash: u64): usize {
+  if (m.slotCount == 0) {
+    return 0;
+  }
+
+  let bits = hashBits(hash);
+  let mut at = homeSlot(bits, m.slotCount);
+  let mut word = RawBuffer.at(m.slots, at);
+
+  while (word != 0) {
+    if (hashBits(word) == bits && m.entries[slotEntry(word)].key == key) {
+      return at;
+    }
+
+    at = (at + 1) & (m.slotCount - 1);
+    word = RawBuffer.at(m.slots, at);
+  }
+
+  return m.slotCount;
+}
+
+// The slot that holds entry `index`.
+let slotOf<K: Hash + Eq, V, A: Allocator>(m: UnorderedMap<K, V, A>, index: usize): usize {
+  let bits = hashBits(keyHash(m.seed, m.entries[index].key));
+  let mut at = homeSlot(bits, m.slotCount);
+
+  while (slotEntry(RawBuffer.at(m.slots, at)) != index) {
+    at = (at + 1) & (m.slotCount - 1);
+  }
+
+  return at;
+}
+
+// Writes the word of entry `count - 1` into the first free slot from its
+// home.
+let placeSlot<A: Allocator>(mut slots: RawBuffer<u64, A>, slotCount: usize, bits: u64, count: usize): unit {
+  let mut at = homeSlot(bits, slotCount);
+
+  while (RawBuffer.at(slots, at) != 0) {
+    at = (at + 1) & (slotCount - 1);
+  }
+
+  RawBuffer.write(mut slots, at, bits | u64.fromLossy(count));
+}
+
+// Frees slot `at` and shifts back each word after it that may move
+// nearer its home, up to the next free slot.
+let unplaceSlot<A: Allocator>(mut slots: RawBuffer<u64, A>, slotCount: usize, at: usize): unit {
+  let mask = slotCount - 1;
+  let mut hole = at;
+  let mut next = (at + 1) & mask;
+  let mut word = RawBuffer.at(slots, next);
+
+  while (word != 0) {
+    let home = homeSlot(hashBits(word), slotCount);
+
+    // The word may fill the hole when its home is not within the run
+    // from just after the hole up to it.
+    if ((next.wrappingSub(home) & mask) >= (next.wrappingSub(hole) & mask)) {
+      RawBuffer.write(mut slots, hole, word);
+      hole = next;
+    }
+
+    next = (next + 1) & mask;
+    word = RawBuffer.at(slots, next);
+  }
+
+  RawBuffer.write(mut slots, hole, 0);
+}
+
+// The slot count for `needed` entries: a power of two, at least 8,
+// with at most seven in eight used.
+let slotsFor(needed: usize): usize {
+  let mut count: usize = 8;
+
+  while (needed * 8 > count * 7) {
+    count = count * 2;
+  }
+
+  return count;
+}
+
+// Puts every used word of `m`'s slots into `grown`, which has `count`
+// slots holding nothing, and frees the old ones.
+let moveSlots<K: Hash + Eq, V, A: Allocator>(mut m: UnorderedMap<K, V, A>, move grown: RawBuffer<u64, A>, count: usize): unit {
+  let mut fresh = grown;
+
+  for (let mut at: usize = 0; at < count; at = at + 1) {
+    RawBuffer.write(mut fresh, at, 0);
+  }
+
+  let old = m.slotCount;
+
+  for (let mut at: usize = 0; at < old; at = at + 1) {
+    let word = RawBuffer.at(m.slots, at);
+
+    if (word != 0) {
+      placeSlot(mut fresh, count, hashBits(word), slotEntry(word) + 1);
+    }
+  }
+
+  RawBuffer.free(mut m.slots, old);
+  m.slots = fresh;
+  m.slotCount = count;
+}
+
+let resizeSlots<K: Hash + Eq, V, A: Allocator>(mut m: UnorderedMap<K, V, A>, count: usize): unit {
+  let mut grown: RawBuffer<u64, A> = RawBuffer.emptyLike(m.slots);
+  RawBuffer.resize(mut grown, 0, count);
+  moveSlots(mut m, move grown, count);
+}
+
+impl<K: Hash + Eq, V> UnorderedMap<K, V> = {
+  let new() {
+    return UnorderedMap { entries: Vec.new(); slots: RawBuffer.empty(); slotCount: 0; seed: 0 };
+  }
+
+  let withSeed(seed) {
+    return UnorderedMap { entries: Vec.new(); slots: RawBuffer.empty(); slotCount: 0; seed: seed };
+  }
+
+  let withCapacity(n) {
+    let mut m: UnorderedMap<K, V> = UnorderedMap.new();
+    UnorderedMap.reserve(mut m, n);
+    return m;
+  }
+}
+
+impl<K: Hash + Eq, V, A: Allocator> UnorderedMap<K, V, A> = {
+  let newIn(a) {
+    return UnorderedMap { entries: Vec.newIn(a); slots: RawBuffer.emptyIn(a); slotCount: 0; seed: 0 };
+  }
+
+  let len(m) { return Vec.len(m.entries); }
+
+  let get(m, key) {
+    let at = findSlot(m, key, keyHash(m.seed, key));
+
+    if (at == m.slotCount) {
+      return Option.None;
+    }
+
+    let index = slotEntry(RawBuffer.at(m.slots, at));
+    return Option.Some { value: m.entries[index].value };
+  }
+
+  let getMut(m, key) {
+    let at = findSlot(m, key, keyHash(m.seed, key));
+
+    if (at == m.slotCount) {
+      return Option.None;
+    }
+
+    let index = slotEntry(RawBuffer.at(m.slots, at));
+    return Option.Some { value: m.entries[index].value };
+  }
+
+  let contains(m, key) {
+    return findSlot(m, key, keyHash(m.seed, key)) != m.slotCount;
+  }
+
+  // An equal key keeps its entry and its place: the value is traded and
+  // the given key destroyed.
+  let insert(m, key, value) {
+    let hash = keyHash(m.seed, key);
+    let at = findSlot(m, key, hash);
+
+    if (at != m.slotCount) {
+      let index = slotEntry(RawBuffer.at(m.slots, at));
+      let held = RawBuffer.read(m.entries.items, index);
+      RawBuffer.write(mut m.entries.items, index, MapEntry { key: held.key; value: value });
+      return Option.Some { value: held.value };
+    }
+
+    UnorderedMap.reserve(m, 1);
+    Vec.push(mut m.entries, MapEntry { key: key; value: value });
+    placeSlot(mut m.slots, m.slotCount, hashBits(hash), Vec.len(m.entries));
+    return Option.None;
+  }
+
+  let tryInsert(m, key, value) {
+    if (!UnorderedMap.contains(m, key)) {
+      match (UnorderedMap.tryReserve(m, 1)) {
+        | Ok ok   => { }
+        | Err err => { return Result.Err { error: AllocError { value: MapEntry { key: key; value: value } } }; }
+      };
+    }
+
+    return Result.Ok { value: UnorderedMap.insert(m, move key, move value) };
+  }
+
+  // The last entry moves into the removed one's place, and its slot word
+  // follows it.
+  let remove(m, key) {
+    let at = findSlot(m, key, keyHash(m.seed, key));
+
+    if (at == m.slotCount) {
+      return Option.None;
+    }
+
+    let index = slotEntry(RawBuffer.at(m.slots, at));
+    unplaceSlot(mut m.slots, m.slotCount, at);
+    let last = Vec.len(m.entries) - 1;
+
+    if (index != last) {
+      let moved = slotOf(m, last);
+      let word = RawBuffer.at(m.slots, moved);
+      RawBuffer.write(mut m.slots, moved, hashBits(word) | u64.fromLossy(index + 1));
+    }
+
+    let removed = Vec.swapRemove(mut m.entries, index);
+    return Option.Some { value: removed.value };
+  }
+
+  // Room for `n` more entries: at most seven slots in eight are used.
+  let reserve(m, n) {
+    let needed = Vec.len(m.entries) + n;
+    Vec.reserve(mut m.entries, n);
+
+    if (needed * 8 > m.slotCount * 7) {
+      resizeSlots(m, slotsFor(needed));
+    }
+  }
+
+  let tryReserve(m, n) {
+    let needed = Vec.len(m.entries) + n;
+
+    match (Vec.tryReserve(mut m.entries, n)) {
+      | Ok ok   => { }
+      | Err err => { return Result.Err { error: AllocError { value: () } }; }
+    };
+
+    if (needed * 8 > m.slotCount * 7) {
+      let count = slotsFor(needed);
+      let mut grown: RawBuffer<u64, A> = RawBuffer.emptyLike(m.slots);
+
+      if (!RawBuffer.tryResize(mut grown, 0, count)) {
+        return Result.Err { error: AllocError { value: () } };
+      }
+
+      moveSlots(m, move grown, count);
+    }
+
+    return Result.Ok { value: () };
+  }
+
+  let clear(m) {
+    for (let mut at: usize = 0; at < m.slotCount; at = at + 1) {
+      RawBuffer.write(mut m.slots, at, 0);
+    }
+
+    Vec.clear(mut m.entries);
+  }
+
+  let entries(m) { return Slice.sequence(m.entries); }
+
+  let keys(m) {
+    return Slice.sequence(m.entries) |> Sequence.map((e: MapEntry<K, V>) => e.key);
+  }
+
+  let values(m) {
+    return Slice.sequence(m.entries) |> Sequence.map((e: MapEntry<K, V>) => e.value);
+  }
+}
+
+impl<K, V, A: Allocator> UnorderedMap<K, V, A> = {
+  let drop(this) {
+    RawBuffer.free(mut this.slots, this.slotCount);
+  }
+}
+
+// A set is a map whose values are `unit` (02 §07.06.17). A new set from
+// two is in the first's allocator and keeps its seed.
+let emptySetLike<T: Hash + Eq, A: Allocator>(s: UnorderedSet<T, A>): UnorderedSet<T, A> {
+  let entries: Vec<MapEntry<T, unit>, A> = Vec { items: RawBuffer.emptyLike(s.map.entries.items); count: 0; capacity: 0 };
+  let map = UnorderedMap { entries: entries; slots: RawBuffer.emptyLike(s.map.slots); slotCount: 0; seed: s.map.seed };
+  return UnorderedSet { map: map };
+}
+
+impl<T: Hash + Eq> UnorderedSet<T> = {
+  let new() { return UnorderedSet { map: UnorderedMap.new() }; }
+  let withSeed(seed) { return UnorderedSet { map: UnorderedMap.withSeed(seed) }; }
+  let withCapacity(n) { return UnorderedSet { map: UnorderedMap.withCapacity(n) }; }
+}
+
+impl<T: Hash + Eq, A: Allocator> UnorderedSet<T, A> = {
+  let newIn(a) { return UnorderedSet { map: UnorderedMap.newIn(a) }; }
+  let len(s) { return UnorderedMap.len(s.map); }
+  let contains(s, x) { return UnorderedMap.contains(s.map, x); }
+
+  let insert(s, x) {
+    return Option.isNone(UnorderedMap.insert(mut s.map, move x, ()));
+  }
+
+  let remove(s, x) {
+    return Option.isSome(UnorderedMap.remove(mut s.map, x));
+  }
+
+  let clear(s) { UnorderedMap.clear(mut s.map); }
+  let items(s) { return UnorderedMap.keys(s.map); }
+
+  let isSubset(s, other) {
+    for (let entry in s.map.entries) {
+      if (!UnorderedMap.contains(other.map, entry.key)) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+}
+
+impl<T: Hash + Eq + Clone, A: Allocator> UnorderedSet<T, A> = {
+  let union(s, other) {
+    let mut out = emptySetLike(s);
+
+    for (let entry in s.map.entries) {
+      UnorderedSet.insert(mut out, entry.key.clone());
+    }
+
+    for (let entry in other.map.entries) {
+      UnorderedSet.insert(mut out, entry.key.clone());
+    }
+
+    return out;
+  }
+
+  let intersection(s, other) {
+    let mut out = emptySetLike(s);
+
+    for (let entry in s.map.entries) {
+      if (UnorderedMap.contains(other.map, entry.key)) {
+        UnorderedSet.insert(mut out, entry.key.clone());
+      }
+    }
+
+    return out;
+  }
+
+  let difference(s, other) {
+    let mut out = emptySetLike(s);
+
+    for (let entry in s.map.entries) {
+      if (!UnorderedMap.contains(other.map, entry.key)) {
+        UnorderedSet.insert(mut out, entry.key.clone());
+      }
+    }
+
+    return out;
+  }
+}
+
+// `OrderedMap` (02 §07.03.05, §07.06.17): a B-tree with at most 11
+// entries a node, at least 5 but at the root. Its nodes are laid out as
+// the type says; a place in the tree is a `MapEntry` of a node and a slot,
+// and node 0 is past the last entry.
+let countOf<K, V, A: Allocator>(m: OrderedMap<K, V, A>, n: usize): usize {
+  return m.nodes[n * 25];
+}
+
+let parentOf<K, V, A: Allocator>(m: OrderedMap<K, V, A>, n: usize): usize {
+  return m.nodes[n * 25 + 1];
+}
+
+let entryAt<K, V, A: Allocator>(m: OrderedMap<K, V, A>, n: usize, i: usize): usize {
+  return m.nodes[n * 25 + 2 + i];
+}
+
+let childAt<K, V, A: Allocator>(m: OrderedMap<K, V, A>, n: usize, i: usize): usize {
+  return m.nodes[n * 25 + 13 + i];
+}
+
+let isLeaf<K, V, A: Allocator>(m: OrderedMap<K, V, A>, n: usize): bool {
+  return m.nodes[n * 25 + 13] == 0;
+}
+
+let setCount<K, V, A: Allocator>(mut m: OrderedMap<K, V, A>, n: usize, count: usize): unit {
+  m.nodes[n * 25] = count;
+}
+
+let setParent<K, V, A: Allocator>(mut m: OrderedMap<K, V, A>, n: usize, parent: usize): unit {
+  m.nodes[n * 25 + 1] = parent;
+}
+
+let setEntry<K, V, A: Allocator>(mut m: OrderedMap<K, V, A>, n: usize, i: usize, entry: usize): unit {
+  m.nodes[n * 25 + 2 + i] = entry;
+}
+
+// A child's parent word follows it.
+let setChild<K, V, A: Allocator>(mut m: OrderedMap<K, V, A>, n: usize, i: usize, child: usize): unit {
+  m.nodes[n * 25 + 13 + i] = child;
+
+  if (child != 0) {
+    m.nodes[child * 25 + 1] = n;
+  }
+}
+
+// A node of zeros: from the free chain, or new at the end. The first one
+// made also makes node 0.
+let newNode<K, V, A: Allocator>(mut m: OrderedMap<K, V, A>): usize {
+  if (m.free != 0) {
+    let n = m.free;
+    m.free = parentOf(m, n);
+
+    for (let mut at: usize = n * 25; at < n * 25 + 25; at = at + 1) {
+      m.nodes[at] = 0;
+    }
+
+    return n;
+  }
+
+  if (Vec.len(m.nodes) == 0) {
+    for (let mut at: usize = 0; at < 25; at = at + 1) {
+      Vec.push(mut m.nodes, 0);
+    }
+  }
+
+  let n = Vec.len(m.nodes) / 25;
+
+  for (let mut at: usize = 0; at < 25; at = at + 1) {
+    Vec.push(mut m.nodes, 0);
+  }
+
+  return n;
+}
+
+let freeNode<K, V, A: Allocator>(mut m: OrderedMap<K, V, A>, n: usize): unit {
+  setCount(m, n, 0);
+  m.nodes[n * 25 + 1] = m.free;
+  m.free = n;
+}
+
+// The order of `key` against entry `index`'s key.
+let orderAt<K: Ord, V, A: Allocator>(m: OrderedMap<K, V, A>, key: K, index: usize): i32 {
+  return orderOf(key, m.entries[index].key);
+}
+
+// The slot of `n` whose entry is the first not below `key`, and whether
+// that entry's key equals it.
+let slotIn<K: Ord, V, A: Allocator>(m: OrderedMap<K, V, A>, n: usize, key: K): MapEntry<usize, bool> {
+  let count = countOf(m, n);
+  let mut i: usize = 0;
+
+  while (i < count) {
+    let order = orderAt(m, key, entryAt(m, n, i));
+
+    if (order <= 0) {
+      return MapEntry { key: i; value: order == 0 };
+    }
+
+    i = i + 1;
+  }
+
+  return MapEntry { key: count; value: false };
+}
+
+// The entry index whose key equals `key`, or the entry count.
+let findEntry<K: Ord, V, A: Allocator>(m: OrderedMap<K, V, A>, key: K): usize {
+  let mut n = m.root;
+
+  while (n != 0) {
+    let slot = slotIn(m, n, key);
+
+    if (slot.value) {
+      return entryAt(m, n, slot.key);
+    }
+
+    n = if (isLeaf(m, n)) { 0 } else { childAt(m, n, slot.key) };
+  }
+
+  return Vec.len(m.entries);
+}
+
+// Splits `x`'s full child `i`: its upper 5 entries and 6 children go to a
+// new node after it, and its middle entry up into `x`.
+let splitChild<K, V, A: Allocator>(mut m: OrderedMap<K, V, A>, x: usize, i: usize): unit {
+  let y = childAt(m, x, i);
+  let z = newNode(m);
+
+  for (let mut j: usize = 0; j < 5; j = j + 1) {
+    setEntry(m, z, j, entryAt(m, y, j + 6));
+  }
+
+  if (!isLeaf(m, y)) {
+    for (let mut j: usize = 0; j < 6; j = j + 1) {
+      setChild(m, z, j, childAt(m, y, j + 6));
+    }
+  }
+
+  setCount(m, z, 5);
+  setCount(m, y, 5);
+  let count = countOf(m, x);
+
+  for (let mut j = count; j > i; j = j - 1) {
+    setEntry(m, x, j, entryAt(m, x, j - 1));
+    setChild(m, x, j + 1, childAt(m, x, j));
+  }
+
+  setEntry(m, x, i, entryAt(m, y, 5));
+  setChild(m, x, i + 1, z);
+  setCount(m, x, count + 1);
+}
+
+// Puts entry `index`, whose key the tree doesn't hold, in its place,
+// splitting each full node on the way down.
+let placeEntry<K: Ord, V, A: Allocator>(mut m: OrderedMap<K, V, A>, index: usize): unit {
+  if (m.root == 0) {
+    m.root = newNode(m);
+  }
+
+  if (countOf(m, m.root) == 11) {
+    let top = newNode(m);
+    setChild(m, top, 0, m.root);
+    setParent(m, top, 0);
+    m.root = top;
+    splitChild(m, top, 0);
+  }
+
+  let mut x = m.root;
+
+  while (true) {
+    let count = countOf(m, x);
+    let mut i: usize = 0;
+
+    while (i < count && orderOf(m.entries[index].key, m.entries[entryAt(m, x, i)].key) > 0) {
+      i = i + 1;
+    }
+
+    if (isLeaf(m, x)) {
+      for (let mut j = count; j > i; j = j - 1) {
+        setEntry(m, x, j, entryAt(m, x, j - 1));
+      }
+
+      setEntry(m, x, i, index);
+      setCount(m, x, count + 1);
+      return;
+    }
+
+    if (countOf(m, childAt(m, x, i)) == 11) {
+      splitChild(m, x, i);
+
+      if (orderOf(m.entries[index].key, m.entries[entryAt(m, x, i)].key) > 0) {
+        i = i + 1;
+      }
+    }
+
+    x = childAt(m, x, i);
+  }
+}
+
+// Joins `x`'s children `i` and `i + 1`, 5 entries each, with entry `i`
+// between them, into child `i`.
+let mergeChildren<K, V, A: Allocator>(mut m: OrderedMap<K, V, A>, x: usize, i: usize): unit {
+  let y = childAt(m, x, i);
+  let z = childAt(m, x, i + 1);
+  setEntry(m, y, 5, entryAt(m, x, i));
+
+  for (let mut j: usize = 0; j < 5; j = j + 1) {
+    setEntry(m, y, j + 6, entryAt(m, z, j));
+  }
+
+  if (!isLeaf(m, y)) {
+    for (let mut j: usize = 0; j < 6; j = j + 1) {
+      setChild(m, y, j + 6, childAt(m, z, j));
+    }
+  }
+
+  setCount(m, y, 11);
+  let count = countOf(m, x);
+
+  for (let mut j = i; j + 1 < count; j = j + 1) {
+    setEntry(m, x, j, entryAt(m, x, j + 1));
+    setChild(m, x, j + 1, childAt(m, x, j + 2));
+  }
+
+  m.nodes[x * 25 + 13 + count] = 0;
+  setCount(m, x, count - 1);
+  freeNode(m, z);
+
+  if (x == m.root && count == 1) {
+    m.root = y;
+    setParent(m, y, 0);
+    freeNode(m, x);
+  }
+}
+
+// Makes `x`'s child `i` hold at least 6 entries, from a neighbour with
+// one to spare or by merging with one, and gives the node that now holds
+// that child's entries.
+let fillChild<K, V, A: Allocator>(mut m: OrderedMap<K, V, A>, x: usize, i: usize): usize {
+  let c = childAt(m, x, i);
+  let count = countOf(m, c);
+
+  if (count >= 6) {
+    return c;
+  }
+
+  if (i > 0 && countOf(m, childAt(m, x, i - 1)) >= 6) {
+    let left = childAt(m, x, i - 1);
+    let spare = countOf(m, left) - 1;
+
+    for (let mut j = count; j > 0; j = j - 1) {
+      setEntry(m, c, j, entryAt(m, c, j - 1));
+    }
+
+    if (!isLeaf(m, c)) {
+      for (let mut j = count + 1; j > 0; j = j - 1) {
+        setChild(m, c, j, childAt(m, c, j - 1));
+      }
+
+      setChild(m, c, 0, childAt(m, left, spare + 1));
+      m.nodes[left * 25 + 13 + spare + 1] = 0;
+    }
+
+    setEntry(m, c, 0, entryAt(m, x, i - 1));
+    setEntry(m, x, i - 1, entryAt(m, left, spare));
+    setCount(m, left, spare);
+    setCount(m, c, count + 1);
+    return c;
+  }
+
+  if (i < countOf(m, x) && countOf(m, childAt(m, x, i + 1)) >= 6) {
+    let right = childAt(m, x, i + 1);
+    let held = countOf(m, right);
+    setEntry(m, c, count, entryAt(m, x, i));
+    setEntry(m, x, i, entryAt(m, right, 0));
+
+    if (!isLeaf(m, c)) {
+      setChild(m, c, count + 1, childAt(m, right, 0));
+
+      for (let mut j: usize = 0; j < held; j = j + 1) {
+        setChild(m, right, j, childAt(m, right, j + 1));
+      }
+
+      m.nodes[right * 25 + 13 + held] = 0;
+    }
+
+    for (let mut j: usize = 0; j + 1 < held; j = j + 1) {
+      setEntry(m, right, j, entryAt(m, right, j + 1));
+    }
+
+    setCount(m, right, held - 1);
+    setCount(m, c, count + 1);
+    return c;
+  }
+
+  if (i < countOf(m, x)) {
+    mergeChildren(m, x, i);
+    return c;
+  }
+
+  let left = childAt(m, x, i - 1);
+  mergeChildren(m, x, i - 1);
+  return left;
+}
+
+// Takes the last entry out of the tree under `n`, which holds at least
+// 6 entries, and gives its index; `first` takes the first instead.
+let takeEnd<K, V, A: Allocator>(mut m: OrderedMap<K, V, A>, n: usize, first: bool): usize {
+  let mut x = n;
+
+  while (!isLeaf(m, x)) {
+    x = fillChild(m, x, if (first) { 0 } else { countOf(m, x) });
+  }
+
+  let count = countOf(m, x);
+
+  if (!first) {
+    setCount(m, x, count - 1);
+    return entryAt(m, x, count - 1);
+  }
+
+  let taken = entryAt(m, x, 0);
+
+  for (let mut j: usize = 0; j + 1 < count; j = j + 1) {
+    setEntry(m, x, j, entryAt(m, x, j + 1));
+  }
+
+  setCount(m, x, count - 1);
+  return taken;
+}
+
+// Takes slot `i` out of leaf `x`; a root left empty goes.
+let dropSlot<K, V, A: Allocator>(mut m: OrderedMap<K, V, A>, x: usize, i: usize): unit {
+  let count = countOf(m, x);
+
+  for (let mut j = i; j + 1 < count; j = j + 1) {
+    setEntry(m, x, j, entryAt(m, x, j + 1));
+  }
+
+  setCount(m, x, count - 1);
+
+  if (count == 1 && x == m.root) {
+    freeNode(m, x);
+    m.root = 0;
+  }
+}
+
+// Takes the entry whose key equals `key` out of the tree, filling each
+// node on the way down first, and gives its index, or the entry count.
+let unplaceEntry<K: Ord, V, A: Allocator>(mut m: OrderedMap<K, V, A>, key: K): usize {
+  let mut x = m.root;
+
+  while (x != 0) {
+    let slot = slotIn(m, x, key);
+    let i = slot.key;
+
+    if (slot.value) {
+      let found = entryAt(m, x, i);
+
+      if (isLeaf(m, x)) {
+        dropSlot(m, x, i);
+        return found;
+      }
+
+      if (countOf(m, childAt(m, x, i)) >= 6) {
+        let taken = takeEnd(m, childAt(m, x, i), false);
+        setEntry(m, x, i, taken);
+        return found;
+      }
+
+      if (countOf(m, childAt(m, x, i + 1)) >= 6) {
+        let taken = takeEnd(m, childAt(m, x, i + 1), true);
+        setEntry(m, x, i, taken);
+        return found;
+      }
+
+      let below = childAt(m, x, i);
+      mergeChildren(m, x, i);
+      x = below;
+    }
+    else if (isLeaf(m, x)) {
+      return Vec.len(m.entries);
+    }
+    else {
+      x = fillChild(m, x, i);
+    }
+  }
+
+  return Vec.len(m.entries);
+}
+
+// The slot that names entry `was` names `now` instead.
+let renumberEntry<K: Ord, V, A: Allocator>(mut m: OrderedMap<K, V, A>, was: usize, now: usize): unit {
+  let mut n = m.root;
+
+  while (n != 0) {
+    let slot = slotIn(m, n, m.entries[was].key);
+
+    if (slot.value) {
+      setEntry(m, n, slot.key, now);
+      return;
+    }
+
+    n = if (isLeaf(m, n)) { 0 } else { childAt(m, n, slot.key) };
+  }
+}
+
+// The place of the first entry, or of the last when `first` is `false`.
+let endPlace<K, V, A: Allocator>(m: OrderedMap<K, V, A>, first: bool): MapEntry<usize, usize> {
+  let mut n = m.root;
+
+  if (n == 0) {
+    return MapEntry { key: 0; value: 0 };
+  }
+
+  while (!isLeaf(m, n)) {
+    n = childAt(m, n, if (first) { 0 } else { countOf(m, n) });
+  }
+
+  return MapEntry { key: n; value: if (first) { 0 } else { countOf(m, n) - 1 } };
+}
+
+// The place of the first entry whose key is not below `key`.
+let lowerPlace<K: Ord, V, A: Allocator>(m: OrderedMap<K, V, A>, key: K): MapEntry<usize, usize> {
+  let mut found = MapEntry { key: 0; value: 0 };
+  let mut n = m.root;
+
+  while (n != 0) {
+    let slot = slotIn(m, n, key);
+
+    if (slot.key < countOf(m, n)) {
+      found = MapEntry { key: n; value: slot.key };
+    }
+
+    if (slot.value || isLeaf(m, n)) {
+      return found;
+    }
+
+    n = childAt(m, n, slot.key);
+  }
+
+  return found;
+}
+
+// The slot of `n` among its parent's children.
+let childSlot<K, V, A: Allocator>(m: OrderedMap<K, V, A>, parent: usize, n: usize): usize {
+  let mut i: usize = 0;
+
+  while (childAt(m, parent, i) != n) {
+    i = i + 1;
+  }
+
+  return i;
+}
+
+// Moves `at` to the next place in key order.
+let nextPlace<K, V, A: Allocator>(m: OrderedMap<K, V, A>, mut at: MapEntry<usize, usize>): unit {
+  if (!isLeaf(m, at.key)) {
+    let mut n = childAt(m, at.key, at.value + 1);
+
+    while (!isLeaf(m, n)) {
+      n = childAt(m, n, 0);
+    }
+
+    at.key = n;
+    at.value = 0;
+    return;
+  }
+
+  at.value = at.value + 1;
+
+  while (at.value >= countOf(m, at.key)) {
+    let parent = parentOf(m, at.key);
+
+    if (parent == 0) {
+      at.key = 0;
+      at.value = 0;
+      return;
+    }
+
+    at.value = childSlot(m, parent, at.key);
+    at.key = parent;
+  }
+}
+
+// Moves `at` to the place before it in key order.
+let previousPlace<K, V, A: Allocator>(m: OrderedMap<K, V, A>, mut at: MapEntry<usize, usize>): unit {
+  if (!isLeaf(m, at.key)) {
+    let mut n = childAt(m, at.key, at.value);
+
+    while (!isLeaf(m, n)) {
+      n = childAt(m, n, countOf(m, n));
+    }
+
+    at.key = n;
+    at.value = countOf(m, n) - 1;
+    return;
+  }
+
+  if (at.value > 0) {
+    at.value = at.value - 1;
+    return;
+  }
+
+  while (true) {
+    let parent = parentOf(m, at.key);
+
+    if (parent == 0) {
+      at.key = 0;
+      at.value = 0;
+      return;
+    }
+
+    let slot = childSlot(m, parent, at.key);
+    at.key = parent;
+
+    if (slot > 0) {
+      at.value = slot - 1;
+      return;
+    }
+  }
+}
+
+// The entries from place `start` up to place `end`, in key order. The
+// state is the place reached and the place to stop at.
+let placesBetween<K, V, A: Allocator>(m: OrderedMap<K, V, A>, start: MapEntry<usize, usize>, end: MapEntry<usize, usize>): Sequence<View<MapEntry<K, V>>> {
+  let state = MapEntry { key: MapEntry { key: start.key; value: start.value }; value: MapEntry { key: end.key; value: end.value } };
+  return Sequence.unfold(m, move state, (w, at) => {
+    if (at.key.key == 0 || (at.key.key == at.value.key && at.key.value == at.value.value)) {
+      return Option.None;
+    }
+
+    let index: usize = entryAt(w, at.key.key, at.key.value);
+    nextPlace(w, mut at.key);
+    return Option.Some { value: w.entries[index] };
+  });
+}
+
+// Destroys every entry, the highest key first, and empties the tree.
+let destroyEntries<K, V, A: Allocator>(mut m: OrderedMap<K, V, A>): unit {
+  let mut at = endPlace(m, false);
+  m.entries.count = 0;
+
+  while (at.key != 0) {
+    let gone = RawBuffer.read(m.entries.items, entryAt(m, at.key, at.value));
+    previousPlace(m, mut at);
+  }
+
+  Vec.clear(mut m.nodes);
+  m.root = 0;
+  m.free = 0;
+}
+
+impl<K: Ord, V> OrderedMap<K, V> = {
+  let new() {
+    return OrderedMap { entries: Vec.new(); nodes: Vec.new(); root: 0; free: 0 };
+  }
+}
+
+impl<K: Ord, V, A: Allocator> OrderedMap<K, V, A> = {
+  let newIn(a) {
+    let nodes: Vec<usize, A> = Vec.newIn(a);
+    let entries: Vec<MapEntry<K, V>, A> = Vec { items: RawBuffer.emptyLike(nodes.items); count: 0; capacity: 0 };
+    return OrderedMap { entries: entries; nodes: nodes; root: 0; free: 0 };
+  }
+
+  let len(m) { return Vec.len(m.entries); }
+
+  let get(m, key) {
+    let index = findEntry(m, key);
+
+    if (index == Vec.len(m.entries)) {
+      return Option.None;
+    }
+
+    return Option.Some { value: m.entries[index].value };
+  }
+
+  let getMut(m, key) {
+    let index = findEntry(m, key);
+
+    if (index == Vec.len(m.entries)) {
+      return Option.None;
+    }
+
+    return Option.Some { value: m.entries[index].value };
+  }
+
+  let contains(m, key) {
+    return findEntry(m, key) != Vec.len(m.entries);
+  }
+
+  // An equal key keeps its entry: the value is traded and the given key
+  // destroyed.
+  let insert(m, key, value) {
+    let index = findEntry(m, key);
+
+    if (index != Vec.len(m.entries)) {
+      let held = RawBuffer.read(m.entries.items, index);
+      RawBuffer.write(mut m.entries.items, index, MapEntry { key: held.key; value: value });
+      return Option.Some { value: held.value };
+    }
+
+    Vec.push(mut m.entries, MapEntry { key: key; value: value });
+    placeEntry(m, Vec.len(m.entries) - 1);
+    return Option.None;
+  }
+
+  let tryInsert(m, key, value) {
+    if (!OrderedMap.contains(m, key)) {
+      match (OrderedMap.tryReserve(m, 1)) {
+        | Ok ok   => { }
+        | Err err => { return Result.Err { error: AllocError { value: MapEntry { key: key; value: value } } }; }
+      };
+    }
+
+    return Result.Ok { value: OrderedMap.insert(m, move key, move value) };
+  }
+
+  // The last entry moves into the removed one's place, and the slot that
+  // named it follows it.
+  let remove(m, key) {
+    let index = unplaceEntry(m, key);
+    let last = Vec.len(m.entries);
+
+    if (index == last) {
+      return Option.None;
+    }
+
+    if (index != last - 1) {
+      renumberEntry(m, last - 1, index);
+    }
+
+    let removed = Vec.swapRemove(mut m.entries, index);
+    return Option.Some { value: removed.value };
+  }
+
+  // Room for `n` more entries: one node for each 5 entries, and a path of
+  // splits from the root.
+  let reserve(m, n) {
+    Vec.reserve(mut m.entries, n);
+    Vec.reserve(mut m.nodes, (n / 5 + treeHeight(m) + 3) * 25);
+  }
+
+  let tryReserve(m, n) {
+    match (Vec.tryReserve(mut m.entries, n)) {
+      | Ok ok   => { }
+      | Err err => { return Result.Err { error: AllocError { value: () } }; }
+    };
+
+    match (Vec.tryReserve(mut m.nodes, (n / 5 + treeHeight(m) + 3) * 25)) {
+      | Ok ok   => { }
+      | Err err => { return Result.Err { error: AllocError { value: () } }; }
+    };
+
+    return Result.Ok { value: () };
+  }
+
+  let clear(m) { destroyEntries(m); }
+
+  let entries(m) {
+    return placesBetween(m, endPlace(m, true), MapEntry { key: 0; value: 0 });
+  }
+
+  let keys(m) {
+    return OrderedMap.entries(m) |> Sequence.map((e: MapEntry<K, V>) => e.key);
+  }
+
+  let values(m) {
+    return OrderedMap.entries(m) |> Sequence.map((e: MapEntry<K, V>) => e.value);
+  }
+
+  let first(m) {
+    let at = endPlace(m, true);
+
+    if (at.key == 0) {
+      return Option.None;
+    }
+
+    return Option.Some { value: m.entries[entryAt(m, at.key, at.value)] };
+  }
+
+  let last(m) {
+    let at = endPlace(m, false);
+
+    if (at.key == 0) {
+      return Option.None;
+    }
+
+    return Option.Some { value: m.entries[entryAt(m, at.key, at.value)] };
+  }
+
+  // Nothing when `low` is not below `high`.
+  let range(m, low, high) {
+    let end = lowerPlace(m, high);
+    let start = if (orderOf(low, high) < 0) { lowerPlace(m, low) } else { MapEntry { key: end.key; value: end.value } };
+    return placesBetween(m, start, end);
+  }
+}
+
+// The number of nodes from the root to a leaf.
+let treeHeight<K, V, A: Allocator>(m: OrderedMap<K, V, A>): usize {
+  let mut height: usize = 0;
+  let mut n = m.root;
+
+  while (n != 0) {
+    height = height + 1;
+    n = childAt(m, n, 0);
+  }
+
+  return height;
+}
+
+impl<K, V, A: Allocator> OrderedMap<K, V, A> = {
+  let drop(this) {
+    destroyEntries(mut this);
+  }
+}
+
+// A new set from two is in the first's allocator.
+let emptyOrderedLike<T: Ord, A: Allocator>(s: OrderedSet<T, A>): OrderedSet<T, A> {
+  let entries: Vec<MapEntry<T, unit>, A> = Vec { items: RawBuffer.emptyLike(s.map.entries.items); count: 0; capacity: 0 };
+  let nodes: Vec<usize, A> = Vec { items: RawBuffer.emptyLike(s.map.nodes.items); count: 0; capacity: 0 };
+  return OrderedSet { map: OrderedMap { entries: entries; nodes: nodes; root: 0; free: 0 } };
+}
+
+impl<T: Ord> OrderedSet<T> = {
+  let new() { return OrderedSet { map: OrderedMap.new() }; }
+}
+
+impl<T: Ord, A: Allocator> OrderedSet<T, A> = {
+  let newIn(a) { return OrderedSet { map: OrderedMap.newIn(a) }; }
+  let len(s) { return OrderedMap.len(s.map); }
+  let contains(s, x) { return OrderedMap.contains(s.map, x); }
+
+  let insert(s, x) {
+    return Option.isNone(OrderedMap.insert(mut s.map, move x, ()));
+  }
+
+  let remove(s, x) {
+    return Option.isSome(OrderedMap.remove(mut s.map, x));
+  }
+
+  let clear(s) { OrderedMap.clear(mut s.map); }
+  let items(s) { return OrderedMap.keys(s.map); }
+
+  let first(s) {
+    return match (OrderedMap.first(s.map)) {
+      | Some { value } => { Option.Some { value: value.key } }
+      | None           => { Option.None }
+    };
+  }
+
+  let last(s) {
+    return match (OrderedMap.last(s.map)) {
+      | Some { value } => { Option.Some { value: value.key } }
+      | None           => { Option.None }
+    };
+  }
+
+  let range(s, low, high) {
+    return OrderedMap.range(s.map, low, high) |> Sequence.map((e: MapEntry<T, unit>) => e.key);
+  }
+
+  let isSubset(s, other) {
+    for (let entry in s.map.entries) {
+      if (!OrderedMap.contains(other.map, entry.key)) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+}
+
+impl<T: Ord + Clone, A: Allocator> OrderedSet<T, A> = {
+  let union(s, other) {
+    let mut out = emptyOrderedLike(s);
+
+    for (let entry in s.map.entries) {
+      OrderedSet.insert(mut out, entry.key.clone());
+    }
+
+    for (let entry in other.map.entries) {
+      OrderedSet.insert(mut out, entry.key.clone());
+    }
+
+    return out;
+  }
+
+  let intersection(s, other) {
+    let mut out = emptyOrderedLike(s);
+
+    for (let entry in s.map.entries) {
+      if (OrderedMap.contains(other.map, entry.key)) {
+        OrderedSet.insert(mut out, entry.key.clone());
+      }
+    }
+
+    return out;
+  }
+
+  let difference(s, other) {
+    let mut out = emptyOrderedLike(s);
+
+    for (let entry in s.map.entries) {
+      if (!OrderedMap.contains(other.map, entry.key)) {
+        OrderedSet.insert(mut out, entry.key.clone());
+      }
+    }
+
+    return out;
+  }
 }

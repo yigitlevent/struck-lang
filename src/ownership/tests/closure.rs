@@ -665,3 +665,42 @@ fn accepts_a_piped_value_into_a_reference_parameter() {
     let diagnostics = check_source("", &source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
+
+// A lambda parameter that takes `mut` from the bound it meets lends what
+// it views to a call, as a written `mut` parameter does (02 §06.01.06
+// "Modes").
+#[test]
+fn accepts_a_lambda_parameter_made_mut_by_its_bound() {
+    let diagnostics = check_source(
+        "",
+        "let walk<S, F: Fn(mut S) -> usize>(move state: S, move step: F): usize {\
+           let mut s = state;\
+           return step(mut s);\
+         }\
+         let main(): usize {\
+           let v: Vec<i32> = Vec.from([1, 2, 3]);\
+           return walk(v, (held) => { Vec.push(mut held, 4); return Vec.len(held); });\
+         }",
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+// A lambda parameter that reads, by the bound it meets, is its borrowed
+// parameter: a returned view of it is a view of the argument (02 §06.01,
+// rule 1).
+#[test]
+fn accepts_a_lambda_returning_a_view_of_a_parameter_its_bound_reads() {
+    let diagnostics = check_source(
+        "",
+        "let call<C, T, F: Fn(C) -> Option<T>>(source: C, move step: F): Option<T> {\
+           return step(source);\
+         }\
+         let main(): i32 {\
+           let mut names: Vec<String> = Vec.new();\
+           Vec.push(mut names, String.from(\"ada\"));\
+           let first: Option<View<String>> = call(names, (w) => { return Option.Some { value: w[0] }; });\
+           return 0;\
+         }",
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}

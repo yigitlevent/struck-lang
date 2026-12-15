@@ -1,5 +1,5 @@
 //! Derived impls (01 §05.04.07): a record, a union or a tuple has `Clone`,
-//! `Eq`, `Ord` and `Show` when it has no impl of the trait and every part
+//! `Eq`, `Hash`, `Ord` and `Show` when it has no impl of the trait and every part
 //! has it. The rule is answered where built-in impls are, on demand; a type
 //! being answered is assumed to have the trait, so a recursive type
 //! qualifies. `@derive(…)` is not an attribute, and is reported where it is
@@ -13,7 +13,7 @@ use crate::resolver::SymbolKind;
 use crate::source::Span;
 
 /// The traits a type has from its parts.
-pub(crate) const DERIVED_TRAITS: [&str; 4] = ["Clone", "Eq", "Ord", "Show"];
+pub(crate) const DERIVED_TRAITS: [&str; 5] = ["Clone", "Eq", "Hash", "Ord", "Show"];
 
 /// One part of a type that a derived impl reaches: a field of a record, a
 /// field of a variant, or an element of a tuple. Its type is written in the
@@ -158,7 +158,7 @@ impl<'a> TypeChecker<'a> {
                         self.error(
                             "T0095",
                             format!(
-                                "`@derive` is not an attribute, and `{shown}` is not a derived trait; `{}` has `Clone`, `Eq`, `Ord` and `Show` from its parts, with nothing written (01 §05.04.07)",
+                                "`@derive` is not an attribute, and `{shown}` is not a derived trait; `{}` has `Clone`, `Eq`, `Hash`, `Ord` and `Show` from its parts, with nothing written (01 §05.04.07)",
                                 ty.name
                             ),
                             range,
@@ -289,7 +289,7 @@ pub struct DerivedTrait {
 }
 
 impl<'a> TypeChecker<'a> {
-    /// Each type's derived traits: the four the rule gives, except those
+    /// Each type's derived traits: the five the rule gives, except those
     /// an impl writes. A generic type is asked with every argument `i32`,
     /// so it has a trait where its arguments do.
     pub(super) fn derived_traits_of_types(&self) -> BTreeMap<SymbolKey, Vec<DerivedTrait>> {
@@ -363,6 +363,7 @@ impl<'a> TypeChecker<'a> {
         let trait_name = match name {
             "clone" => "Clone",
             "eq" => "Eq",
+            "hash" => "Hash",
             "cmp" => "Ord",
             "show" => "Show",
             _ => return String::new(),

@@ -335,7 +335,10 @@ fn accepts_the_same_canonical_types_in_diagnostics_and_the_semantic_model() {
             semantic.map(type_expr_text).as_ref(),
             "{expression:?}"
         );
-        if let Some(TypeExpr::Closure { lambda, .. }) = semantic {
+        // The prelude's own lambdas are in its text, not in `code`.
+        if let Some(TypeExpr::Closure { lambda, .. }) =
+            semantic.filter(|_| expression.range.path == "src/main.sr")
+        {
             lambdas.push(&code[lambda.start_byte as usize..lambda.end_byte as usize]);
         }
     }

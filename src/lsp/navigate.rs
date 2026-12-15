@@ -34,8 +34,8 @@ fn parameter_text(target: &SymbolAt) -> String {
     }
 }
 
-/// A type's derived traits (01 §05.04.07): "derived: `Clone`, `Eq`,
-/// `Show`; no `Ord`: its field `owner` (`String`) has none".
+/// A type's derived traits (01 §05.04.07): "derived: `Clone`, `Eq`; no
+/// `Ord`: its field `tags` (`Vec<u8>`) has none".
 fn derived_text(traits: &[crate::semantic::DerivedTraitInfo]) -> Option<String> {
     let has: Vec<String> = traits
         .iter()

@@ -240,7 +240,7 @@ fn rejects_a_lost_derived_impl() {
     let result = analyze(
         "type Point = { x: i32; }\n",
         MAIN,
-        "type Point = { x: i32; name: String; }\n",
+        "type Point = { x: i32; items: Vec<i32>; }\n",
         MAIN,
     );
     assert_rule(&result, "Point", "derived_impls", "derived_impl_lost", true);
@@ -249,7 +249,7 @@ fn rejects_a_lost_derived_impl() {
 #[test]
 fn accepts_a_gained_derived_impl() {
     let result = analyze(
-        "type Point = { x: i32; name: String; }\n",
+        "type Point = { x: i32; items: Vec<i32>; }\n",
         MAIN,
         "type Point = { x: i32; }\n",
         MAIN,

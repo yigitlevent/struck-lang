@@ -157,3 +157,43 @@ fn accepts_a_lambda_reading_a_copy_value_through_two_references_natively() {
         "2",
     );
 }
+
+#[test]
+fn accepts_comparing_generic_values_that_are_scalars_natively() {
+    returns_project(
+        "type Pair<K> = { key: K; n: i32; }",
+        "let same<K: Eq>(a: K, b: K): bool { return a == b; }\
+         let first<K: Eq>(v: Vec<Pair<K>>, b: K): bool { return v[0].key == b && b == v[0].key; }\
+         let below<K: Ord>(a: K, b: K): bool { return a < b; }\
+         let main(): i32 {\
+           let mut v: Vec<Pair<u64>> = Vec.new();\
+           Vec.push(mut v, Pair { key: 3; n: 1; });\
+           let s = if (same(3u64, 3u64) && !same(4i32, 5i32)) { 1 } else { 0 };\
+           let f = if (first(v, 3u64)) { 2 } else { 0 };\
+           let b = if (below(1i8, 2i8) && !below(5u32, 2u32)) { 4 } else { 0 };\
+           return s + f + b;\
+         }",
+        "7",
+    );
+}
+
+// A field of type `unit` has no debug type, so the record's debug
+// information leaves it out, and a reference to one points at no value
+// (04 §11.02.04).
+#[test]
+fn accepts_a_generic_record_with_a_unit_field_natively() {
+    returns_project(
+        "type Pair<K, V> = { key: K; value: V; }",
+        "let nothing<T>(v: Vec<T>): unit { let first = v[0]; return (); }\
+         let main(): i32 {\
+           let p: Pair<i32, unit> = Pair { key: 5; value: (); };\
+           let mut v: Vec<Pair<i32, unit>> = Vec.new();\
+           Vec.push(mut v, move p);\
+           let mut units: Vec<unit> = Vec.new();\
+           Vec.push(mut units, ());\
+           nothing(units);\
+           return v[0].key;\
+         }",
+        "5",
+    );
+}

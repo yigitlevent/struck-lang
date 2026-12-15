@@ -300,19 +300,50 @@ impl Drop for Workspace {
     }
 }
 
+/// The fixtures are checked in this many parts, each its own test, so each
+/// stays under the suite's limit for one test alone. Part `k` takes the
+/// fixtures whose place in the manifest is `k` modulo this, so each fixture
+/// is in exactly one part.
+const PARTS: usize = 3;
+
 #[test]
-fn accepts_every_fixture_with_its_pinned_expectations() {
-    // Bless rewrites the pins from the real output first; the
-    // assertions then run against the freshly written manifest.
+fn accepts_the_first_part_of_the_fixtures_with_their_pins() {
+    // Bless rewrites the whole manifest from the real output, so the
+    // first part alone blesses, then checks every fixture against the
+    // freshly written pins; the other parts check nothing then.
     if bless_mode() {
         bless_manifest_pins();
-        // Re-read from disk: the pass after a blessing verifies the freshly
-        // written pins, not the ones loaded before it.
         let manifest = load_manifest();
         assert_all_fixtures(manifest.projects.iter().filter(|p| selected(&p.id)));
-    } else {
-        assert_all_fixtures(manifest().projects.iter().filter(|p| selected(&p.id)));
+        return;
     }
+    assert_fixture_part(0);
+}
+
+#[test]
+fn accepts_the_second_part_of_the_fixtures_with_their_pins() {
+    if !bless_mode() {
+        assert_fixture_part(1);
+    }
+}
+
+#[test]
+fn accepts_the_third_part_of_the_fixtures_with_their_pins() {
+    if !bless_mode() {
+        assert_fixture_part(2);
+    }
+}
+
+/// Checks the fixtures of `part` (see [`PARTS`]).
+fn assert_fixture_part(part: usize) {
+    assert_all_fixtures(
+        manifest()
+            .projects
+            .iter()
+            .enumerate()
+            .filter(|(at, p)| at % PARTS == part && selected(&p.id))
+            .map(|(_, p)| p),
+    );
 }
 
 /// One fixture in this many is checked a second time, in its own

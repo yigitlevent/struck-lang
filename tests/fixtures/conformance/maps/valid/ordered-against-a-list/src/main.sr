@@ -1,0 +1,136 @@
+// Random inserts and removes agree with a list searched from the front
+// (02 §07.06.17): the same values found, the same length, entries in
+// strictly rising key order, the same `range`, then every key removed
+// and some put back.
+let indexIn(list: Vec<u64>, key: u64): usize {
+  for (let mut i: usize = 0; i < Vec.len(list); i = i + 1) {
+    if (list[i] == key) {
+      return i;
+    }
+  }
+
+  return Vec.len(list);
+}
+
+let disagreements(m: OrderedMap<u64, i64>, keys: Vec<u64>, values: Vec<i64>): i64 {
+  let mut wrong: i64 = 0;
+
+  for (let mut i: usize = 0; i < Vec.len(keys); i = i + 1) {
+    match (OrderedMap.get(m, keys[i])) {
+      | Some { value } => { if (value != values[i]) { wrong = wrong + 1; } }
+      | None           => { wrong = wrong + 1; }
+    };
+  }
+
+  let mut seen: usize = 0;
+  let mut previous: u64 = 0;
+
+  for (let entry in OrderedMap.entries(m)) {
+    if (seen > 0 && entry.key <= previous) {
+      wrong = wrong + 1;
+    }
+
+    previous = entry.key;
+    seen = seen + 1;
+  }
+
+  if (seen != Vec.len(keys) || OrderedMap.len(m) != Vec.len(keys)) {
+    wrong = wrong + 1;
+  }
+
+  let mut inRange: usize = 0;
+  let mut rangeSum: i64 = 0;
+
+  for (let mut i: usize = 0; i < Vec.len(keys); i = i + 1) {
+    if (keys[i] >= 100 && keys[i] < 300) {
+      inRange = inRange + 1;
+      rangeSum = rangeSum + values[i];
+    }
+  }
+
+  let mut walked: usize = 0;
+  let mut walkedSum: i64 = 0;
+
+  for (let entry in OrderedMap.range(m, 100, 300)) {
+    walked = walked + 1;
+    walkedSum = walkedSum + entry.value;
+  }
+
+  if (walked != inRange || walkedSum != rangeSum) {
+    wrong = wrong + 1;
+  }
+
+  return wrong;
+}
+
+let main(): i64 {
+  let mut m: OrderedMap<u64, i64> = OrderedMap.new();
+  let mut keys: Vec<u64> = Vec.new();
+  let mut values: Vec<i64> = Vec.new();
+  let mut seed: u64 = 12345;
+  let mut wrong: i64 = 0;
+
+  for (let mut step: i64 = 0; step < 4000; step = step + 1) {
+    seed = seed.wrappingMul(6364136223846793005).wrappingAdd(1442695040888963407);
+    let key = (seed >> 33) % 500;
+    let at = indexIn(keys, key);
+
+    if ((seed >> 20) % 3 == 0) {
+      let gone = OrderedMap.remove(mut m, key);
+      let expected: i64 = if (at < Vec.len(keys)) { values[at] } else { -1 };
+      let got = match (gone) {
+        | Some { value } => { value }
+        | None           => { -1 }
+      };
+
+      if (got != expected) {
+        wrong = wrong + 1;
+      }
+
+      if (at < Vec.len(keys)) {
+        Vec.swapRemove(mut keys, at);
+        Vec.swapRemove(mut values, at);
+      }
+    }
+    else {
+      OrderedMap.insert(mut m, key, step);
+
+      if (at < Vec.len(keys)) {
+        values[at] = step;
+      }
+      else {
+        Vec.push(mut keys, key);
+        Vec.push(mut values, step);
+      }
+    }
+  }
+
+  wrong = wrong + disagreements(m, keys, values);
+  let left = Vec.len(keys);
+
+  while (Vec.len(keys) > 0) {
+    seed = seed.wrappingMul(6364136223846793005).wrappingAdd(1442695040888963407);
+    let at = usize.fromLossy((seed >> 33) % u64.fromLossy(Vec.len(keys)));
+    let key = keys[at];
+
+    match (OrderedMap.remove(mut m, key)) {
+      | Some { value } => { if (value != values[at]) { wrong = wrong + 1; } }
+      | None           => { wrong = wrong + 1; }
+    };
+
+    Vec.swapRemove(mut keys, at);
+    Vec.swapRemove(mut values, at);
+  }
+
+  wrong = wrong + disagreements(m, keys, values);
+
+  for (let mut key: u64 = 0; key < 200; key = key + 1) {
+    OrderedMap.insert(mut m, key * 3, i64.fromLossy(key));
+    Vec.push(mut keys, key * 3);
+    Vec.push(mut values, i64.fromLossy(key));
+  }
+
+  wrong = wrong + disagreements(m, keys, values);
+  // The entries left after the random steps, then no disagreement.
+  return i64.fromLossy(left) * 1000 + wrong;
+}

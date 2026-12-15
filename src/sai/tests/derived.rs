@@ -1,7 +1,7 @@
 use super::*;
 
 const DERIVED_TYPES: &str = "type Offer = { market: u32; tonnes: f64; }\
-     type Ledger = { owner: String; first: Offer; }\
+     type Ledger = { owner: Vec<u8>; first: Offer; }\
      type Tagged = { name: String; } impl Tagged = { when Eq; }\
      type Pair<T> = { left: T; right: T; }\
      @dyn trait Area = { let area(this): f32; }\
@@ -38,11 +38,26 @@ fn accepts_inspecting_derived_traits_and_their_blockers() {
     let all = json!([
         { "trait": "Clone", "derived": true },
         { "trait": "Eq", "derived": true },
+        { "trait": "Hash", "derived": true },
         { "trait": "Ord", "derived": true },
         { "trait": "Show", "derived": true }
     ]);
     let offer = derived_traits(&sai, "Offer");
-    assert_eq!(offer, all, "{offer}");
+    assert_eq!(
+        offer,
+        json!([
+            { "trait": "Clone", "derived": true },
+            { "trait": "Eq", "derived": true },
+            {
+                "trait": "Hash",
+                "derived": false,
+                "blocked_by": "its field `tonnes` (`f64`) has none"
+            },
+            { "trait": "Ord", "derived": true },
+            { "trait": "Show", "derived": true }
+        ]),
+        "a float has no `Hash` {offer}"
+    );
     let pair = derived_traits(&sai, "Pair");
     assert_eq!(
         pair, all,
@@ -55,11 +70,20 @@ fn accepts_inspecting_derived_traits_and_their_blockers() {
             { "trait": "Clone", "derived": true },
             { "trait": "Eq", "derived": true },
             {
+                "trait": "Hash",
+                "derived": false,
+                "blocked_by": "its field `owner` (`core:Vec<u8, core:Global>`) has none"
+            },
+            {
                 "trait": "Ord",
                 "derived": false,
-                "blocked_by": "its field `owner` (`core:String<core:Global>`) has none"
+                "blocked_by": "its field `owner` (`core:Vec<u8, core:Global>`) has none"
             },
-            { "trait": "Show", "derived": true }
+            {
+                "trait": "Show",
+                "derived": false,
+                "blocked_by": "its field `owner` (`core:Vec<u8, core:Global>`) has none"
+            }
         ]),
         "{ledger}"
     );

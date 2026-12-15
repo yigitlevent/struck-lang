@@ -504,6 +504,7 @@ fn accepts_the_same_sequence_sources_as_before() {
         "Slice.chunksMut",
         "Slice.windows",
         "Slice.groupBy",
+        "Sequence.unfold",
         "String.bytes",
         "String.chars",
         "String.split",

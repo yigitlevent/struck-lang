@@ -14,9 +14,11 @@ fn accepts_calling_a_lambda_through_its_closure_type() {
     );
     let checked = project.check();
     assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    // The program's own lambdas, not the prelude's.
     let closures: Vec<_> = checked
         .expressions
         .iter()
+        .filter(|expression| expression.range.path == "src/main.sr")
         .filter_map(|expression| match &expression.ty {
             Type::Closure {
                 lambda,
@@ -280,13 +282,20 @@ fn accepts_every_lambda_with_its_own_closure_type() {
     );
     let checked = project.check();
     assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
-    assert_eq!(checked.captures.len(), 4, "{:?}", checked.captures);
-    for lambda in checked.captures.keys() {
-        let typed = checked
-            .expressions
-            .iter()
-            .find(|expression| expression.node == *lambda)
-            .expect("each lambda is typed");
+    // The program's own lambdas, not the prelude's.
+    let own: Vec<_> = checked
+        .captures
+        .keys()
+        .filter_map(|lambda| {
+            checked
+                .expressions
+                .iter()
+                .find(|expression| expression.node == *lambda)
+        })
+        .filter(|typed| typed.range.path == "src/main.sr")
+        .collect();
+    assert_eq!(own.len(), 4, "{:?}", checked.captures);
+    for typed in own {
         assert!(
             matches!(typed.ty, Type::Closure { .. }),
             "lambda at {:?} is typed {:?}",

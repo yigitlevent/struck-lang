@@ -53,7 +53,7 @@ pub(crate) fn rounding(name: &str) -> Option<(&'static str, bool)> {
 
 /// The prelude traits a builtin type may have built in, whose methods it
 /// takes by name: `a.cmp(&b)`, `n.clone()`, `a.wrappingAdd(b)`.
-const BUILTIN_TRAITS: [&str; 20] = [
+const BUILTIN_TRAITS: [&str; 21] = [
     "Add",
     "Sub",
     "Mul",
@@ -70,6 +70,7 @@ const BUILTIN_TRAITS: [&str; 20] = [
     "Ord",
     "Clone",
     "Show",
+    "Hash",
     "WrappingArithmetic",
     "SaturatingArithmetic",
     "CheckedArithmetic",

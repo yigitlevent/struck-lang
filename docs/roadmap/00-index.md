@@ -10,7 +10,7 @@ The work still to do, in order. The design documents in [`docs/design/`](../desi
 
 | Area | Table | What it holds | Rows |
 | --- | --- | --- | --- |
-| Language | [Types and inference](01-language.md#types-and-inference) | Type rules, what inference decides, traits and new kinds of type. | 5 |
+| Language | [Types and inference](01-language.md#types-and-inference) | Type rules, what inference decides, traits and new kinds of type. | 4 |
 | Language | [Tables and layout](01-language.md#tables-and-layout) | Table types, the bytes of a record, and types keyed by a union. | 5 |
 | Language | [Compile time and reflection](01-language.md#compile-time-and-reflection) | What the compiler computes before the program runs, and code that reads a type's fields. | 2 |
 | Language | [Errors and panics](01-language.md#errors-and-panics) | What a program reports and cleans up when it fails, and how far a failure reaches. | 3 |
@@ -18,7 +18,7 @@ The work still to do, in order. The design documents in [`docs/design/`](../desi
 | Standard library | [Numbers and math](02-standard-library.md#numbers-and-math) | Arithmetic traits and types, `Math`, conversions and statistics. | 4 |
 | Standard library | [Vectors and geometry](02-standard-library.md#vectors-and-geometry) | Small vectors, matrices, quaternions and shapes. | 3 |
 | Standard library | [Text and data formats](02-standard-library.md#text-and-data-formats) | Unicode, regular expressions, CSV and JSON. | 4 |
-| Standard library | [Collections](02-standard-library.md#collections) | Maps, sets and queues. | 2 |
+| Standard library | [Collections](02-standard-library.md#collections) | Looping over a deque, a heap and a bit set, and looking up a map by a borrowed key. | 2 |
 | Standard library | [Hashing, random numbers and cryptography](02-standard-library.md#hashing-random-numbers-and-cryptography) | Checksums, generators, identifiers and the cryptographic primitives. | 2 |
 | Standard library | [Files, console and processes](02-standard-library.md#files-console-and-processes) | Readers and writers, files, paths, the console, the process and its children. | 7 |
 | Standard library | [Time](02-standard-library.md#time) | Instants, durations, dates and time zones. | 2 |

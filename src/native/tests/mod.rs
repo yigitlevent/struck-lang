@@ -28,6 +28,7 @@ mod generic;
 mod io;
 mod literals;
 mod loops;
+mod maps;
 mod math;
 mod nominal;
 mod packages;
@@ -139,6 +140,20 @@ fn same_within_memory(
 /// level and returns the interpreter's result and destruction log, after
 /// checking that every native run did the same. `None` when `clang` is
 /// missing.
+/// Runs the conformance fixture at `fixture` (`maps/valid/<name>`) both
+/// ways and checks what `main` returns.
+fn returns_fixture(fixture: &str, value: &str) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/conformance")
+        .join(fixture);
+    let types = std::fs::read_to_string(root.join("types/main.srd")).unwrap_or_default();
+    let source = std::fs::read_to_string(root.join("src/main.sr")).unwrap();
+    let project = TempProject::with_files("native", &types, &source);
+    if let Some((did, _)) = compare_project(&project) {
+        assert_eq!(did, Did::Returned(value.to_owned()), "{fixture}: {did:?}");
+    }
+}
+
 fn compare_project(project: &TempProject) -> Option<Ran> {
     compare_within(project, None)
 }

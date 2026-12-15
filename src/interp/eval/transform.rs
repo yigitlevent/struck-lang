@@ -50,6 +50,7 @@ impl<'a> Interpreter<'a> {
                     buffer: None,
                     steps: Vec::new(),
                     groups: None,
+                    unfold: None,
                 };
                 let rest = vec![next()?];
                 self.consume(chain, name, rest, call, range)

@@ -221,6 +221,7 @@ impl<'a> Analysis<'_, 'a> {
         let trait_name = match method {
             "clone" => "Clone",
             "eq" => "Eq",
+            "hash" => "Hash",
             "cmp" => "Ord",
             "show" => "Show",
             _ => return None,

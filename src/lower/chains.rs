@@ -172,6 +172,18 @@ enum Source {
     /// `(a..b)`: the `usize` values from `first` up to `last`, the cursor
     /// itself being each element.
     Count { first: u32, last: u32 },
+    /// `Sequence.unfold`: `step` called with the source behind the
+    /// pointer in `source` and the state in `state`, lent mutably, until
+    /// it gives `None` (02 §07.06.04).
+    Unfold {
+        source: u32,
+        state: u32,
+        step: Box<Callable>,
+        /// The step's `Option` result.
+        option: Box<IrType>,
+        /// Whether the step takes the source's value, not the pointer.
+        by_value: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -234,6 +246,12 @@ impl Plan {
             Source::Rows { table, .. } => out.push(*table),
             Source::Dynamic { seq } => out.push(*seq),
             Source::Count { first, last } => out.extend([*first, *last]),
+            Source::Unfold {
+                source,
+                state,
+                step,
+                ..
+            } => out.extend([*source, *state, step.local]),
         }
         for (step, count) in &self.steps {
             match step {
@@ -304,6 +322,16 @@ impl Plan {
                 at(first);
                 at(last);
             }
+            Source::Unfold {
+                source,
+                state,
+                step,
+                ..
+            } => {
+                at(source);
+                at(state);
+                at(&mut step.local);
+            }
         }
         for (step, count) in &mut self.steps {
             match step {
@@ -340,7 +368,10 @@ impl Plan {
     fn owns(&self) -> bool {
         matches!(
             self.source,
-            Source::Owned { .. } | Source::Drained { .. } | Source::Dynamic { .. }
+            Source::Owned { .. }
+                | Source::Drained { .. }
+                | Source::Dynamic { .. }
+                | Source::Unfold { .. }
         ) || self.steps.iter().any(|(step, _)| match step {
             Step::ZipOwned { .. } => true,
             Step::ZipChain(other) => other.owns(),
@@ -759,6 +790,9 @@ impl<'a> FnLowerer<'_, 'a> {
     fn source_plan(&mut self, stage: &Link<'a>) -> Lowered<Option<Plan>> {
         let span = stage.expression.span;
         let loc = self.loc(span);
+        if (stage.namespace, stage.operation) == ("Sequence", "unfold") {
+            return self.unfold_plan(stage);
+        }
         let Some(value) = self.expression(stage.source)? else {
             return Ok(None);
         };
@@ -957,6 +991,143 @@ impl<'a> FnLowerer<'_, 'a> {
         }))
     }
 
+    /// `Sequence.unfold(source, state, step)`: a pointer to the source,
+    /// the state moved in, and the step (02 §07.06.04).
+    fn unfold_plan(&mut self, stage: &Link<'a>) -> Lowered<Option<Plan>> {
+        let span = stage.expression.span;
+        let loc = self.loc(span);
+        let element = self.element_of(stage.expression)?;
+        let Some((place, ty)) = self.place_or_temporary(stage.source, loc)? else {
+            return Ok(None);
+        };
+        let pointer = if let IrType::Ptr { .. } = ty {
+            Rvalue::Use(Operand::Copy(place))
+        } else {
+            Rvalue::Ref {
+                mutable: false,
+                place,
+            }
+        };
+        let pointer_type = match &ty {
+            IrType::Ptr { .. } => ty.clone(),
+            _ => IrType::ptr(false, ty.clone()),
+        };
+        let source = self.local(pointer_type, None);
+        self.assign(Place::local(source), pointer, loc);
+        let Some(argument) = stage.arguments.first() else {
+            return Err(self.error(span, "an unfold without its state"));
+        };
+        let Some(value) = self.expression(argument)? else {
+            return Ok(None);
+        };
+        let state_type = self.type_of(argument)?;
+        let state = self.local(state_type, None);
+        self.assign(Place::local(state), Rvalue::Use(value), loc);
+        let Some(step) = self.callable(stage.arguments.get(1).copied(), span)? else {
+            return Ok(None);
+        };
+        let Some(result) = callable_result(&step.ty) else {
+            return Err(self.error(span, "a step with no result type"));
+        };
+        let option = self.ir_type(&result, span)?;
+        // The source goes as the step's parameter takes it: the pointer,
+        // or the value it points at.
+        let wanted = match callable_parameters(&step.ty).and_then(|ps| ps.first().cloned()) {
+            Some(ty) => Some(self.ir_type(&ty, span)?),
+            None => None,
+        };
+        let pointer = self.locals[source as usize].ty.clone();
+        let by_value = matches!(
+            (&wanted, &pointer),
+            (Some(wanted), IrType::Ptr { target, .. }) if wanted == &**target && wanted != &pointer
+        );
+        Ok(Some(Plan {
+            source: Source::Unfold {
+                source,
+                state,
+                step: Box::new(step),
+                option: Box::new(option),
+                by_value,
+            },
+            element,
+            steps: Vec::new(),
+            cursor: None,
+        }))
+    }
+
+    /// The step's next element, or a jump to `end` when it gives `None`.
+    fn unfold_next(
+        &mut self,
+        source: &Source,
+        element: &IrType,
+        end: u32,
+        loc: Loc,
+    ) -> Lowered<u32> {
+        let Source::Unfold {
+            source,
+            state,
+            step,
+            option,
+            by_value,
+        } = source.clone()
+        else {
+            unreachable!("a plan over an unfold");
+        };
+        let (step, option) = (*step, *option);
+        let mut at = Place::local(source);
+        if by_value {
+            at.projections.push(Projection::Deref);
+        }
+        let first = Operand::Copy(at);
+        let state_type = self.locals[state as usize].ty.clone();
+        let lent = self.temp(
+            IrType::ptr(true, state_type),
+            Rvalue::Ref {
+                mutable: true,
+                place: Place::local(state),
+            },
+            loc,
+        );
+        let got = self.call_value(&step, vec![first, lent], option.clone(), loc);
+        let got = self.operand_place(got, option.clone(), loc);
+        let some = self.cx.variant(&option, "Some").unwrap_or(1);
+        let tag = self.temp(
+            IrType::Int(IntKind::U32),
+            Rvalue::Discriminant(got.clone()),
+            loc,
+        );
+        let is_some = self.temp(
+            IrType::Bool,
+            Rvalue::Compare(
+                CmpOp::Eq,
+                tag,
+                Operand::Const(Constant::Int(i128::from(some), IntKind::U32)),
+            ),
+            loc,
+        );
+        let inside = self.new_block();
+        self.terminate(
+            TerminatorKind::Branch {
+                condition: is_some,
+                then: inside,
+                otherwise: end,
+            },
+            loc,
+        );
+        self.switch_to(inside);
+        let value = self.local(element.clone(), None);
+        let mut payload = got;
+        payload.projections.push(Projection::Variant(some));
+        payload.projections.push(Projection::Field(0));
+        let read = if self.cx.is_copy(element) {
+            Operand::Copy(payload)
+        } else {
+            Operand::Move(payload)
+        };
+        self.assign(Place::local(value), Rvalue::Use(read), loc);
+        Ok(value)
+    }
+
     /// Evaluates `stage`'s arguments and adds it to `plan`. `false` when
     /// the code diverged.
     fn push_step(&mut self, plan: &mut Plan, stage: &Link<'a>) -> Lowered<bool> {
@@ -1091,7 +1262,7 @@ impl<'a> FnLowerer<'_, 'a> {
             Source::Owned { vec } => Rvalue::Use(Operand::Copy(field(*vec, 1))),
             Source::Drained { count, .. } => Rvalue::Use(Operand::Copy(Place::local(*count))),
             Source::Rows { table, .. } => Rvalue::Use(Operand::Copy(deref_field(*table, 1))),
-            Source::Dynamic { .. } => Rvalue::Use(zero.clone()),
+            Source::Dynamic { .. } | Source::Unfold { .. } => Rvalue::Use(zero.clone()),
             Source::Count { last, .. } => Rvalue::Use(Operand::Copy(Place::local(*last))),
         };
         self.assign(Place::local(length), len, loc);
@@ -1181,6 +1352,8 @@ impl<'a> FnLowerer<'_, 'a> {
         let ty = plan.element.clone();
         let value = if let Source::Dynamic { seq } = plan.source {
             self.dynamic_next(seq, &ty, end, loc)?
+        } else if let Source::Unfold { .. } = plan.source {
+            self.unfold_next(&plan.source, &ty, end, loc)?
         } else if let Source::Groups { .. } = plan.source {
             self.group_next(&plan.source, index, length, end, loc)?
         } else {
@@ -1564,6 +1737,7 @@ impl<'a> FnLowerer<'_, 'a> {
         match source {
             Source::Dynamic { .. } => unreachable!("a sequence made elsewhere isn't indexed"),
             Source::Groups { .. } => unreachable!("runs are found as they are pulled"),
+            Source::Unfold { .. } => unreachable!("an unfolded sequence isn't indexed"),
             Source::Count { .. } => Rvalue::Use(Operand::Copy(Place::local(index))),
             Source::Refs { view, mutable } => {
                 let mut at = Place::local(*view);
@@ -1789,11 +1963,14 @@ impl<'a> FnLowerer<'_, 'a> {
                 );
             }
             Source::Dynamic { seq } => self.drop_local(seq, loc),
+            Source::Unfold { state, .. } => self.drop_local(state, loc),
             _ => {}
         }
         let mut functions = Vec::new();
-        if let Source::Groups { key, .. } = &plan.source {
-            functions.push(key.function.local);
+        match &plan.source {
+            Source::Groups { key, .. } => functions.push(key.function.local),
+            Source::Unfold { step, .. } => functions.push(step.local),
+            _ => {}
         }
         for (step, _) in plan.steps {
             match step {
@@ -2641,6 +2818,20 @@ fn callable_result(ty: &Type) -> Option<Type> {
         Type::Function(_, result)
         | Type::Closure { result, .. }
         | Type::DynamicFunction { result, .. } => Some((**result).clone()),
+        _ => None,
+    }
+}
+
+/// The parameter types of a function value's checked type.
+fn callable_parameters(ty: &Type) -> Option<Vec<Type>> {
+    match ty {
+        Type::Reference { target, .. } => callable_parameters(target),
+        Type::Named(key, arguments) if crate::typecheck::is_box(key) => {
+            callable_parameters(arguments.first()?)
+        }
+        Type::Function(parameters, _)
+        | Type::Closure { parameters, .. }
+        | Type::DynamicFunction { parameters, .. } => Some(parameters.clone()),
         _ => None,
     }
 }

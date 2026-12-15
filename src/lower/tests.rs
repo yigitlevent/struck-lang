@@ -443,6 +443,7 @@ const PLACEHOLDER_SAMPLES: &[(&str, &str, &str)] = &[
     ("Table", "rows", "let m = Table.rows(t) |> Sequence.count();"),
     ("Table", "rowsMut", "let m = Table.rowsMut(mut t) |> Sequence.count();"),
     ("Row", "toOwned", "let m: Item = Row.toOwned(Table.row(t, 0));"),
+    ("Sequence", "unfold", "let m = Sequence.unfold(v, 0usize, (s, at) => { if (at >= Vec.len(s)) { return Option.None; } let here: usize = at; at = at + 1; return Option.Some { value: s[here] }; }) |> Sequence.count();"),
     ("Sequence", "map", "let m = Vec.drain(mut v) |> Sequence.map((x: i64) => { return x + 1; }) |> Sequence.sum();"),
     ("Sequence", "filter", "let m = Vec.drain(mut v) |> Sequence.filter((x: i64) => { return x > 1; }) |> Sequence.count();"),
     ("Sequence", "zip", "let m = Vec.drain(mut v) |> Sequence.zip(Vec.drain(mut w)) |> Sequence.count();"),

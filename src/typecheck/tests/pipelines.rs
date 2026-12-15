@@ -40,9 +40,11 @@ fn accepts_partial_application_in_first_middle_and_repeated_positions() {
     );
     let checked = project.check();
     assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    // The program's own closures, not the prelude's.
     let mut closures: Vec<Vec<Type>> = checked
         .expressions
         .iter()
+        .filter(|expression| expression.range.path == "src/main.sr")
         .filter_map(|expression| match &expression.ty {
             Type::Closure {
                 lambda, parameters, ..

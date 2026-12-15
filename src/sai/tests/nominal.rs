@@ -2,7 +2,7 @@ use super::*;
 
 const NOMINAL_TYPES: &str = "type Length = nominal f32;\
      type Stack<T> = nominal Vec<T>;\
-     type Tag = nominal String;";
+     type Tag = nominal Vec<u8>;";
 
 const NOMINAL_SOURCE: &str = "let main(): i32 { let side = Length.from(2.0); return 0; }";
 
@@ -37,9 +37,14 @@ fn accepts_inspecting_a_nominal_type_and_its_base() {
             { "trait": "Clone", "derived": true },
             { "trait": "Eq", "derived": true },
             {
+                "trait": "Hash",
+                "derived": false,
+                "blocked_by": "its base type `core:Vec<u8, core:Global>` has none"
+            },
+            {
                 "trait": "Ord",
                 "derived": false,
-                "blocked_by": "its base type `core:String<core:Global>` has none"
+                "blocked_by": "its base type `core:Vec<u8, core:Global>` has none"
             }
         ]),
         "{tag}"

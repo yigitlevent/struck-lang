@@ -949,7 +949,7 @@ fn is_prelude(key: &SymbolKey) -> bool {
 /// or call methods of numbers.
 /// Their bodies are lowered, except the ones that only call themselves:
 /// those operations are compiler-known and wait for a later slice.
-const LOWERED_PRELUDE_TYPES: [&str; 57] = [
+const LOWERED_PRELUDE_TYPES: [&str; 61] = [
     "Sequence",
     "Math",
     "Crc32",
@@ -1007,6 +1007,10 @@ const LOWERED_PRELUDE_TYPES: [&str; 57] = [
     "Hex",
     "Base64",
     "Base32",
+    "UnorderedMap",
+    "UnorderedSet",
+    "OrderedMap",
+    "OrderedSet",
 ];
 
 /// A prelude type whose methods are not lowered yet.
@@ -2610,6 +2614,23 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
                         || matches!(ty, IrType::Box(_) | IrType::ArenaBox(_)))
                 {
                     return self.compare_values(operator, left, right, expression, loc);
+                }
+                // A generic value read by reference compares the scalar it
+                // points at (01 §05.04 "Operators").
+                let scalar = |ty: &IrType| {
+                    matches!(
+                        ty,
+                        IrType::Int(_) | IrType::Float(_) | IrType::Bool | IrType::Char
+                    )
+                };
+                let right_ty = self.type_of(right)?;
+                let (_, right_looked) = self.deref_all(Place::local(0), right_ty.clone());
+                if !addresses
+                    && scalar(&looked)
+                    && scalar(&right_looked)
+                    && (looked != ty || right_looked != right_ty)
+                {
+                    return self.compare_scalars_behind_references(operator, left, right, loc);
                 }
                 let text = ty == IrType::ptr(false, IrType::Str)
                     && matches!(operator, BinaryOperator::Equal | BinaryOperator::NotEqual);

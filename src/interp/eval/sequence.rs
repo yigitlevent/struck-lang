@@ -30,6 +30,7 @@ fn sequence<'a>(items: Vec<Value<'a>>, owned: bool) -> Value<'a> {
         buffer: None,
         steps: Vec::new(),
         groups: None,
+        unfold: None,
     };
     Value::Sequence(Rc::new(Lazy(RefCell::new(Some(chain)))))
 }
@@ -137,6 +138,27 @@ impl<'a> Interpreter<'a> {
                         at: start,
                         end,
                         key,
+                    })),
+                    unfold: None,
+                };
+                Ok(Value::Sequence(Rc::new(Lazy(RefCell::new(Some(chain))))))
+            }
+            // Each element is `step(source, mut state)`, found as the
+            // sequence is pulled (02 §07.06.04).
+            ("Sequence", "unfold") => {
+                let state = slot(next()?);
+                let step = next()?;
+                let chain = Chain {
+                    items: Vec::new().into_iter(),
+                    owned: false,
+                    buffer: None,
+                    steps: Vec::new(),
+                    groups: None,
+                    unfold: Some(Box::new(super::fused::Unfold {
+                        source: first,
+                        state,
+                        step,
+                        done: false,
                     })),
                 };
                 Ok(Value::Sequence(Rc::new(Lazy(RefCell::new(Some(chain))))))

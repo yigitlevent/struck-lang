@@ -70,15 +70,24 @@ cargo test --quiet --no-run --lib --test conformance >"$work/build.log" 2>&1 || 
   exit 1
 }
 
-lib=()
-[[ $what != conformance ]] && lib+=("$ir_test")
-[[ $what != ir ]] && lib+=("$run_test")
 conformance=
 [[ $what != ir ]] && conformance=1
 
 sums >"$work/before"
 echo "blessing ($what)..."
-STRUCK_BLESS=1 run_tests "${lib[@]}"
+# The conformance test and the run pins each rewrite manifest.json from the
+# text they read, so blessed at once, the last to write drops the other's
+# pins. The IR goldens bless beside the conformance pins; the run pins
+# after them, from the manifest they wrote.
+first=()
+[[ $what != conformance ]] && first+=("$ir_test")
+STRUCK_BLESS=1 run_tests "${first[@]}"
+if [[ $what != ir ]]; then
+  saved=$conformance
+  conformance=
+  STRUCK_BLESS=1 run_tests "$run_test"
+  conformance=$saved
+fi
 sums >"$work/after"
 
 changed=$(diff "$work/before" "$work/after" | awk '/^[<>]/ { print $3 }' | sort -u || true)

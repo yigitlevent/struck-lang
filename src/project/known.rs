@@ -303,6 +303,7 @@ pub const KNOWN: &[Known] = &[
     op("Slice", "count").consumer(),
     op("Slice", "sum").consumer(),
     op("Slice", "sequence").source().parallel(),
+    op("Sequence", "unfold").source(),
     op("Slice", "sequenceMut").source().parallel(),
     op("Slice", "chunks").source().parallel(),
     op("Slice", "chunksMut").source().parallel(),
@@ -1129,7 +1130,7 @@ pub const DERIVING_PRELUDE_TYPES: &[&str] = &[
 /// The names a `@derive(…)` written from habit may give that a type has
 /// with nothing written (01 §05.04.07): such an attribute is W0005, and
 /// `struck format` removes it.
-pub const DERIVED_ATTRIBUTE_NAMES: &[&str] = &["clone", "eq", "ord", "show"];
+pub const DERIVED_ATTRIBUTE_NAMES: &[&str] = &["clone", "eq", "hash", "ord", "show"];
 
 /// Whether `attribute` is a `@derive` naming only traits a type has from
 /// its parts (W0005).
@@ -1195,6 +1196,11 @@ pub const LAYERS: &[(&str, crate::project::manifest::StlLayer)] = {
         ("Deque", Collections),
         ("PriorityQueue", Collections),
         ("BitSet", Collections),
+        ("MapEntry", Collections),
+        ("UnorderedMap", Collections),
+        ("UnorderedSet", Collections),
+        ("OrderedMap", Collections),
+        ("OrderedSet", Collections),
         ("print", Io),
         ("IoError", Io),
         ("Reader", Io),

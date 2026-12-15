@@ -135,6 +135,7 @@
       - [§07.06.14 Fixed decimals and padding](design/02-memory/07.06-standard-collection-api/07.06.14-fixed-decimals-and-padding.md)
       - [§07.06.15 Text operations](design/02-memory/07.06-standard-collection-api/07.06.15-text-operations.md)
       - [§07.06.16 `Deque`, `PriorityQueue` and `BitSet`](design/02-memory/07.06-standard-collection-api/07.06.16-deque-priority-queue-and-bit-set.md)
+      - [§07.06.17 Maps and sets](design/02-memory/07.06-standard-collection-api/07.06.17-maps-and-sets.md)
     - [§08.01 No mandatory runtime](design/02-memory/08.01-no-mandatory-runtime.md)
     - [§08.02 Standard library layers](design/02-memory/08.02-standard-library-layers/index.md)
       - [§08.02.01 Layers](design/02-memory/08.02-standard-library-layers/08.02.01-layers.md)

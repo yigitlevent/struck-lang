@@ -158,6 +158,11 @@ impl<T: Copy, N> Array<T, N> = {
   when Copy;
 }
 
+// Each element in index order (02 §07.06.12).
+impl<T: Hash, N> Array<T, N> = {
+  when Hash;
+}
+
 impl<T, N> Array<T, N> = {
   let len(a: Self): usize;
 
@@ -203,6 +208,8 @@ impl<A: Allocator> String<A> = {
   let tryPush(mut s: Self, text: str): Result<unit, AllocError<unit>>;
   let fromUtf8(move b: Vec<u8, A>): Result<String<A>, Vec<u8, A>>;
   when Show;
+  when Hash;
+  when Ord;
 }
 
 // Tables (02 §07.01, §07.02). `table Player { … };` declares the row record;
@@ -541,4 +548,143 @@ impl str = {
   let repeat(this, count: usize): String;
   let toAsciiUpper(this): String;
   let toAsciiLower(this): String;
+}
+
+// Maps and sets (02 §07.03.05, §07.06.17). Written in Struck: an
+// `UnorderedMap` holds its entries in one `Vec`, in the map's order, and
+// finds them through `slots`, a table of `slotCount` words with open
+// addressing and linear probing. A word is `0` when free, else the top 32
+// bits of the key's hash above the entry's index plus one.
+type MapEntry<K, V> = {
+  pub key: K;
+  pub value: V;
+}
+
+type UnorderedMap<K, V, A: Allocator = Global> = {
+  entries: Vec<MapEntry<K, V>, A>;
+  slots: RawBuffer<u64, A>;
+  slotCount: usize;
+  seed: u64;
+}
+
+impl<K: Hash + Eq, V> UnorderedMap<K, V> = {
+  let new(): UnorderedMap<K, V>;
+  let withSeed(move seed: u64): UnorderedMap<K, V>;
+  let withCapacity(n: usize): UnorderedMap<K, V>;
+}
+
+impl<K: Hash + Eq, V, A: Allocator> UnorderedMap<K, V, A> = {
+  let newIn(a: A): UnorderedMap<K, V, A>;
+  let len(m: Self): usize;
+  let get(m: Self, key: K): Option<View<V>>;
+  let getMut(mut m: Self, key: K): Option<ViewMut<V>>;
+  let contains(m: Self, key: K): bool;
+  let insert(mut m: Self, move key: K, move value: V): Option<V>;
+  let tryInsert(mut m: Self, move key: K, move value: V): Result<Option<V>, AllocError<MapEntry<K, V>>>;
+  let remove(mut m: Self, key: K): Option<V>;
+  let reserve(mut m: Self, n: usize): unit;
+  let tryReserve(mut m: Self, n: usize): Result<unit, AllocError<unit>>;
+  let clear(mut m: Self): unit;
+  let entries(m: Self): Sequence<View<MapEntry<K, V>>>;
+  let keys(m: Self): Sequence<View<K>>;
+  let values(m: Self): Sequence<View<V>>;
+}
+
+impl<K, V, A: Allocator> UnorderedMap<K, V, A> = {
+  let drop(mut this): unit;
+}
+
+type UnorderedSet<T, A: Allocator = Global> = {
+  map: UnorderedMap<T, unit, A>;
+}
+
+impl<T: Hash + Eq> UnorderedSet<T> = {
+  let new(): UnorderedSet<T>;
+  let withSeed(move seed: u64): UnorderedSet<T>;
+  let withCapacity(n: usize): UnorderedSet<T>;
+}
+
+impl<T: Hash + Eq, A: Allocator> UnorderedSet<T, A> = {
+  let newIn(a: A): UnorderedSet<T, A>;
+  let len(s: Self): usize;
+  let contains(s: Self, x: T): bool;
+  let insert(mut s: Self, move x: T): bool;
+  let remove(mut s: Self, x: T): bool;
+  let clear(mut s: Self): unit;
+  let items(s: Self): Sequence<View<T>>;
+  let isSubset(s: Self, other: Self): bool;
+}
+
+impl<T: Hash + Eq + Clone, A: Allocator> UnorderedSet<T, A> = {
+  let union(s: Self, other: Self): Self;
+  let intersection(s: Self, other: Self): Self;
+  let difference(s: Self, other: Self): Self;
+}
+
+// An `OrderedMap` is a B-tree of entry indexes over `entries`, which holds
+// the pairs in no order. Node `n` is the 25 words of `nodes` from `n * 25`:
+// its count, its parent, 11 entry indexes in key order and 12 children.
+// Node 0 is never used, so 0 is no node, and a leaf's first child is 0;
+// `free` chains the nodes freed by merges through their parent word.
+type OrderedMap<K, V, A: Allocator = Global> = {
+  entries: Vec<MapEntry<K, V>, A>;
+  nodes: Vec<usize, A>;
+  root: usize;
+  free: usize;
+}
+
+impl<K: Ord, V> OrderedMap<K, V> = {
+  let new(): OrderedMap<K, V>;
+}
+
+impl<K: Ord, V, A: Allocator> OrderedMap<K, V, A> = {
+  let newIn(a: A): OrderedMap<K, V, A>;
+  let len(m: Self): usize;
+  let get(m: Self, key: K): Option<View<V>>;
+  let getMut(mut m: Self, key: K): Option<ViewMut<V>>;
+  let contains(m: Self, key: K): bool;
+  let insert(mut m: Self, move key: K, move value: V): Option<V>;
+  let tryInsert(mut m: Self, move key: K, move value: V): Result<Option<V>, AllocError<MapEntry<K, V>>>;
+  let remove(mut m: Self, key: K): Option<V>;
+  let reserve(mut m: Self, n: usize): unit;
+  let tryReserve(mut m: Self, n: usize): Result<unit, AllocError<unit>>;
+  let clear(mut m: Self): unit;
+  let entries(m: Self): Sequence<View<MapEntry<K, V>>>;
+  let keys(m: Self): Sequence<View<K>>;
+  let values(m: Self): Sequence<View<V>>;
+  let first(m: Self): Option<View<MapEntry<K, V>>>;
+  let last(m: Self): Option<View<MapEntry<K, V>>>;
+  let range(m: Self, low: K, high: K): Sequence<View<MapEntry<K, V>>>;
+}
+
+impl<K, V, A: Allocator> OrderedMap<K, V, A> = {
+  let drop(mut this): unit;
+}
+
+type OrderedSet<T, A: Allocator = Global> = {
+  map: OrderedMap<T, unit, A>;
+}
+
+impl<T: Ord> OrderedSet<T> = {
+  let new(): OrderedSet<T>;
+}
+
+impl<T: Ord, A: Allocator> OrderedSet<T, A> = {
+  let newIn(a: A): OrderedSet<T, A>;
+  let len(s: Self): usize;
+  let contains(s: Self, x: T): bool;
+  let insert(mut s: Self, move x: T): bool;
+  let remove(mut s: Self, x: T): bool;
+  let clear(mut s: Self): unit;
+  let items(s: Self): Sequence<View<T>>;
+  let first(s: Self): Option<View<T>>;
+  let last(s: Self): Option<View<T>>;
+  let range(s: Self, low: T, high: T): Sequence<View<T>>;
+  let isSubset(s: Self, other: Self): bool;
+}
+
+impl<T: Ord + Clone, A: Allocator> OrderedSet<T, A> = {
+  let union(s: Self, other: Self): Self;
+  let intersection(s: Self, other: Self): Self;
+  let difference(s: Self, other: Self): Self;
 }

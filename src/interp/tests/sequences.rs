@@ -211,3 +211,35 @@ fn accepts_a_fused_chain_destroying_its_step_functions() {
     assert_eq!(outcome, Outcome::Returned("8".into()), "{outcome:?}");
     assert_eq!(log, ["Guard { id: 7 }"], "{log:?}");
 }
+
+/// What `main` of the `sequences/valid/<name>` fixture returns.
+fn fixture_returns(name: &str) -> String {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/conformance/sequences/valid")
+        .join(name);
+    let types = std::fs::read_to_string(root.join("types/main.srd")).unwrap_or_default();
+    let source = std::fs::read_to_string(root.join("src/main.sr")).unwrap();
+    returns(&types, &source)
+}
+
+// `Sequence.unfold` calls its step until the first `None`, one element
+// at a time (02 §07.06.04).
+#[test]
+fn accepts_an_unfolded_counter() {
+    assert_eq!(fixture_returns("unfold-counter"), "12755");
+}
+
+#[test]
+fn accepts_an_unfolded_walk_over_a_vec() {
+    assert_eq!(fixture_returns("unfold-walks-a-vec"), "6458");
+}
+
+#[test]
+fn accepts_an_unfolded_sequence_that_stops_early() {
+    assert_eq!(fixture_returns("unfold-stops-early"), "72");
+}
+
+#[test]
+fn accepts_an_unfolded_sequence_returned_from_its_function() {
+    assert_eq!(fixture_returns("unfold-returned"), "20");
+}

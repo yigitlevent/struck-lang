@@ -311,6 +311,7 @@ mod sweep {
             ("grouped-shapes", "369840"),
             ("table-shapes", "369840"),
             ("sorted-lookup", "6736"),
+            ("maps", "43395"),
         ];
         // Programs that call C: the interpreter can't run them, so they are
         // only checked here and run natively
