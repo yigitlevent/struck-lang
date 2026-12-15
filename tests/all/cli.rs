@@ -524,7 +524,7 @@ fn rejects_the_swatch_example_without_its_color_dependency() {
     let swatch = project.0.join("examples/swatch");
     let manifest = std::fs::read_to_string(swatch.join("struck.json")).expect("a manifest");
     let without = manifest.replace(
-        ",\n    \"color\": { \"path\": \"../../packages/color\" }",
+        ",\n    \"color\": {\n      \"path\": \"../../packages/color\"\n    }",
         "",
     );
     assert_ne!(without, manifest, "the manifest named `color`");

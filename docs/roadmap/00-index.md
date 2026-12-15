@@ -17,7 +17,7 @@ The work still to do, in order. The design documents in [`docs/design/`](../desi
 | Language | [Compiler gaps](01-language.md#compiler-gaps) | Places where the compiler does less than the design says, or the two disagree. | 1 |
 | Standard library | [Numbers and math](02-standard-library.md#numbers-and-math) | Arithmetic traits and types, `Math`, conversions and statistics. | 4 |
 | Standard library | [Vectors and geometry](02-standard-library.md#vectors-and-geometry) | Matrices, quaternions and shapes. | 2 |
-| Standard library | [Text and data formats](02-standard-library.md#text-and-data-formats) | Unicode, regular expressions, CSV and JSON. | 4 |
+| Standard library | [Text and data formats](02-standard-library.md#text-and-data-formats) | Unicode, regular expressions and CSV. | 3 |
 | Standard library | [Collections](02-standard-library.md#collections) | Looping over a deque, a heap and a bit set, and looking up a map by a borrowed key. | 2 |
 | Standard library | [Hashing, random numbers and cryptography](02-standard-library.md#hashing-random-numbers-and-cryptography) | Checksums, generators, identifiers and the cryptographic primitives. | 2 |
 | Standard library | [Files, console and processes](02-standard-library.md#files-console-and-processes) | Readers and writers, files, paths, the console, the process and its children. | 5 |
@@ -40,7 +40,7 @@ The work still to do, in order. The design documents in [`docs/design/`](../desi
 | Tooling | [Editor and formatting](07-tooling.md#editor-and-formatting) | Editor features served over the semantic model, other editors, and formatter rules. | 2 |
 | Bugs | [Bugs](08-bugs.md) | Defects with no feature to fix them in. | 0 |
 | Self-hosting | [Self-hosting](12-self-hosting.md) | Parts of the runtime and the compiler written in Struck. | 21 |
-| **Total** | | | **150** |
+| **Total** | | | **149** |
 
 ## Columns and rules
 

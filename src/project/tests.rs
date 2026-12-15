@@ -603,6 +603,45 @@ fn rejects_addresses_without_the_net_layer() {
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
+// 02 §08.02.01: the JSON types are the `json` layer's, so a project that
+// leaves it out sees none of them.
+#[test]
+fn rejects_json_without_the_json_layer() {
+    let project = TempProject::with_source(
+        "layers-json",
+        "let main(): i32 {\n\
+           let doc = Json.parse(\"[1]\");\n\
+           let field = JsonField { key: String.from(\"k\"); value: Json.Null; };\n\
+           let kind: JsonErrorKind = JsonErrorKind.TooDeep;\n\
+           return 0;\n\
+         }",
+    );
+    project.write(
+        "struck.json",
+        r#"{ "name": "demo", "version": "0.1.0", "stl": ["alloc", "collections", "io"] }"#,
+    );
+    let diagnostics = diagnostics_of(&project);
+    let layered: Vec<&str> = diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == "M0007")
+        .map(|diagnostic| diagnostic.message.as_str())
+        .collect();
+    for name in ["Json", "JsonField", "JsonErrorKind"] {
+        assert!(
+            layered
+                .iter()
+                .any(|message| message.contains(&format!("`{name}`")) && message.contains("`json`")),
+            "{name}: {layered:?}"
+        );
+    }
+    project.write(
+        "struck.json",
+        r#"{ "name": "demo", "version": "0.1.0", "stl": ["collections", "json"] }"#,
+    );
+    let diagnostics = diagnostics_of(&project);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
 #[test]
 fn rejects_parallel_for_without_the_concurrent_layer() {
     let source = "let fill(mut out: Vec<i64>, n: usize) {\n\

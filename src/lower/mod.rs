@@ -303,6 +303,12 @@ struct Lowerer<'a> {
     type_ids: BTreeMap<Type, u32>,
     /// The IR types whose values are copied, not moved.
     copy_types: HashSet<u32>,
+    /// How many named types are being lowered, one inside another.
+    types_in_progress: usize,
+    /// The layouts to compare with their facts when the outermost type is
+    /// lowered: a type lowered inside another may hold it, so its layout
+    /// is known only then.
+    pending_layouts: Vec<(u32, String, crate::layout::LayoutFacts)>,
     layout_table: crate::layout::TypeTable,
     /// How each queued method takes `this`, by symbol: its signature's
     /// declared receiver, else its body's.
@@ -367,6 +373,8 @@ impl<'a> Lowerer<'a> {
             files: HashMap::new(),
             type_ids: BTreeMap::new(),
             copy_types: HashSet::new(),
+            types_in_progress: 0,
+            pending_layouts: Vec::new(),
             layout_table: crate::layout::type_table(resolved, typed),
             receivers: HashMap::new(),
             closures: BTreeMap::new(),
@@ -968,8 +976,9 @@ fn is_prelude(key: &SymbolKey) -> bool {
 /// or call methods of numbers.
 /// Their bodies are lowered, except the ones that only call themselves:
 /// those operations are compiler-known and wait for a later slice.
-const LOWERED_PRELUDE_TYPES: [&str; 81] = [
+const LOWERED_PRELUDE_TYPES: [&str; 82] = [
     "Sequence",
+    "Json",
     "File",
     "RawFile",
     "Console",

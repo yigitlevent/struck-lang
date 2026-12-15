@@ -155,6 +155,27 @@ impl<'a> Lowerer<'a> {
     /// The IR type index of a named type with its arguments, added the
     /// first time.
     pub(super) fn named(&mut self, key: &SymbolKey, arguments: &[Type]) -> Result<u32, String> {
+        self.types_in_progress += 1;
+        let named = self.named_type(key, arguments);
+        self.types_in_progress -= 1;
+        let index = named?;
+        if self.types_in_progress == 0 {
+            for (pending, name, facts) in std::mem::take(&mut self.pending_layouts) {
+                let ours = crate::ir::layout::layout(&self.module, &IrType::Named(pending))?;
+                if ours.size != facts.size || ours.align != facts.alignment {
+                    return Err(format!(
+                        "`{name}`: a layout the backend doesn't make yet ({} bytes aligned to {}, not {} aligned to {}; not in the native backend yet)",
+                        facts.size, facts.alignment, ours.size, ours.align
+                    ));
+                }
+            }
+        }
+        Ok(index)
+    }
+
+    /// [`Self::named`] without the layout checks it leaves to the
+    /// outermost type.
+    fn named_type(&mut self, key: &SymbolKey, arguments: &[Type]) -> Result<u32, String> {
         let key = Self::union_of(key);
         let arguments = &super::tables::variants_as_unions(&key, arguments);
         if let Some(handles) = self.raw_handles_type(&key, arguments) {
@@ -297,7 +318,7 @@ impl<'a> Lowerer<'a> {
             drop,
             collection,
         };
-        let mut ours = crate::ir::layout::layout(&self.module, &IrType::Named(index))?;
+        let ours = crate::ir::layout::layout(&self.module, &IrType::Named(index))?;
         let Some(facts) = facts else {
             return Ok(index);
         };
@@ -309,14 +330,8 @@ impl<'a> Lowerer<'a> {
         );
         if record && facts.alignment > ours.align {
             self.module.types[index as usize].align = Some(facts.alignment);
-            ours = crate::ir::layout::layout(&self.module, &IrType::Named(index))?;
         }
-        if ours.size != facts.size || ours.align != facts.alignment {
-            return Err(format!(
-                "`{name}`: a layout the backend doesn't make yet ({} bytes aligned to {}, not {} aligned to {}; not in the native backend yet)",
-                facts.size, facts.alignment, ours.size, ours.align
-            ));
-        }
+        self.pending_layouts.push((index, name, facts));
         Ok(index)
     }
 

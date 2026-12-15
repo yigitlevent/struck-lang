@@ -1227,6 +1227,8 @@ pub const DERIVING_PRELUDE_TYPES: &[&str] = &[
     "IpAddress",
     "SocketAddress",
     "NetError",
+    "JsonErrorKind",
+    "JsonError",
     "Duration",
     "Date",
     "Time",
@@ -1273,7 +1275,7 @@ pub const PRIVATE_TYPES: &[&str] = &[
 /// The standard-library layer of each prelude name outside `core`
 /// (02 §08.02).
 pub const LAYERS: &[(&str, crate::project::manifest::StlLayer)] = {
-    use crate::project::manifest::StlLayer::{Alloc, Collections, Concurrent, Io, Net};
+    use crate::project::manifest::StlLayer::{Alloc, Collections, Concurrent, Io, Json, Net};
     &[
         ("Box", Alloc),
         ("Arena", Alloc),
@@ -1350,6 +1352,10 @@ pub const LAYERS: &[(&str, crate::project::manifest::StlLayer)] = {
         ("NetError", Net),
         ("Net", Net),
         ("RawNet", Net),
+        ("Json", Json),
+        ("JsonField", Json),
+        ("JsonErrorKind", Json),
+        ("JsonError", Json),
     ]
 };
 

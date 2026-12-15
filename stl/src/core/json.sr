@@ -1,0 +1,790 @@
+// The `json` layer of the standard library (02 §08.02): the bodies of the
+// methods `types/core/json.srd` declares (02 §07.06.22).
+
+impl Json = {
+  let parse(text) { return jsonRead(text, false); }
+  let parseUnique(text) { return jsonRead(text, true); }
+
+  let get(this, key) {
+    if (this is .Object { fields }) {
+      let mut i: usize = 0;
+
+      while (i < Vec.len(fields)) {
+        if (fields[i].key == key) {
+          return Option.Some { value: fields[i].value };
+        }
+
+        i = i + 1;
+      }
+    }
+
+    return Option.None;
+  }
+
+  let at(this, index) {
+    if (this is .Array { items } && index < Vec.len(items)) {
+      return Option.Some { value: items[index] };
+    }
+
+    return Option.None;
+  }
+
+  let isNull(this) { return this is .Null; }
+
+  let asBool(this) {
+    if (this is .Bool { value }) {
+      return .Some(value);
+    }
+
+    return .None;
+  }
+
+  let asI64(this) {
+    if (this is .Int { value }) {
+      return .Some(value);
+    }
+
+    if (this is .UInt { value } && value <= 9223372036854775807) {
+      return .Some(i64.fromLossy(value));
+    }
+
+    return .None;
+  }
+
+  let asU64(this) {
+    if (this is .UInt { value }) {
+      return .Some(value);
+    }
+
+    if (this is .Int { value } && value >= 0) {
+      return .Some(u64.fromLossy(value));
+    }
+
+    return .None;
+  }
+
+  let asF64(this) {
+    if (this is .Float { value }) {
+      return .Some(value);
+    }
+
+    if (this is .Int { value }) {
+      return .Some(f64.fromLossy(value));
+    }
+
+    if (this is .UInt { value }) {
+      return .Some(f64.fromLossy(value));
+    }
+
+    return .None;
+  }
+
+  let asText(this) {
+    if (this is .Text { value }) {
+      let text: str = value;
+      return .Some(text);
+    }
+
+    return .None;
+  }
+
+  let write(this) {
+    let mut out = String.new();
+    jsonWrite(this, mut out, 0, 0, false) |> try;
+    return .Ok(out);
+  }
+
+  let writeIndented(this, width) {
+    let mut out = String.new();
+    jsonWrite(this, mut out, width, 0, false) |> try;
+    return .Ok(out);
+  }
+
+  let writeCanonical(this) {
+    let mut out = String.new();
+    jsonWrite(this, mut out, 0, 0, true) |> try;
+    return .Ok(out);
+  }
+}
+
+// How deep arrays and objects may nest: a deeper text is `TooDeep`, so
+// reading never runs out of stack.
+let JSON_DEPTH: u32 = 128;
+
+// `Json.parse`, refusing a repeated key when `unique`.
+let jsonRead(text: str, unique: bool): Result<Json, JsonError> {
+  let bytes: Vec<u8> = String.bytes(text) |> Sequence.collect();
+  let mut at: usize = 0;
+  let value = jsonValue(text, bytes, mut at, 0, unique) |> try;
+  jsonSpace(bytes, mut at);
+
+  if (at < Vec.len(bytes)) {
+    return .Err(jsonFail(bytes, at, JsonErrorKind.UnexpectedCharacter));
+  }
+
+  return .Ok(value);
+}
+
+// The error `kind` at byte `at`, with its line and column.
+let jsonFail(bytes: Slice<u8>, at: usize, move kind: JsonErrorKind): JsonError {
+  let mut line: u32 = 1;
+  let mut column: u32 = 1;
+  let mut i: usize = 0;
+
+  while (i < at && i < Slice.len(bytes)) {
+    let b = bytes[i];
+
+    if (b == b'\n') {
+      line = line + 1;
+      column = 1;
+    }
+    else if (b < 0x80 || b >= 0xC0) {
+      column = column + 1;
+    }
+
+    i = i + 1;
+  }
+
+  return JsonError { kind: kind; line: line; column: column; };
+}
+
+// Moves `at` past spaces, tabs and line breaks.
+let jsonSpace(bytes: Slice<u8>, mut at: usize): unit {
+  while (at < Slice.len(bytes)) {
+    let b = bytes[at];
+
+    if (b != b' ' && b != b'\t' && b != b'\n' && b != b'\r') {
+      return;
+    }
+
+    at = at + 1;
+  }
+}
+
+// The value that starts at `at`, after white space, moving `at` past it.
+let jsonValue(text: str, bytes: Slice<u8>, mut at: usize, depth: u32, unique: bool): Result<Json, JsonError> {
+  jsonSpace(bytes, mut at);
+
+  if (at == Slice.len(bytes)) {
+    return .Err(jsonFail(bytes, at, JsonErrorKind.UnexpectedEnd));
+  }
+
+  let b = bytes[at];
+
+  if (b == b'{' || b == b'[') {
+    if (depth == JSON_DEPTH) {
+      return .Err(jsonFail(bytes, at, JsonErrorKind.TooDeep));
+    }
+
+    if (b == b'{') {
+      return jsonObject(text, bytes, mut at, depth + 1, unique);
+    }
+
+    return jsonArray(text, bytes, mut at, depth + 1, unique);
+  }
+
+  if (b == b'"') {
+    return .Ok(Json.Text { value: jsonString(bytes, mut at) |> try });
+  }
+
+  if (b == b'-' || (b >= b'0' && b <= b'9')) {
+    return jsonNumber(text, bytes, mut at);
+  }
+
+  if (jsonWord(bytes, at, "true")) {
+    at = at + 4;
+    return .Ok(Json.Bool { value: true });
+  }
+
+  if (jsonWord(bytes, at, "false")) {
+    at = at + 5;
+    return .Ok(Json.Bool { value: false });
+  }
+
+  if (jsonWord(bytes, at, "null")) {
+    at = at + 4;
+    return .Ok(Json.Null);
+  }
+
+  return .Err(jsonFail(bytes, at, jsonUnexpected(bytes, at)));
+}
+
+// `UnexpectedEnd` when the text stops inside a token, else
+// `UnexpectedCharacter`.
+let jsonUnexpected(bytes: Slice<u8>, at: usize): JsonErrorKind {
+  let mut i = at;
+
+  while (i < Slice.len(bytes)) {
+    let b = bytes[i];
+
+    if (b < b'a' || b > b'z') {
+      return JsonErrorKind.UnexpectedCharacter;
+    }
+
+    i = i + 1;
+  }
+
+  if (jsonPrefix(bytes, at, "true") || jsonPrefix(bytes, at, "false") || jsonPrefix(bytes, at, "null")) {
+    return JsonErrorKind.UnexpectedEnd;
+  }
+
+  return JsonErrorKind.UnexpectedCharacter;
+}
+
+// Whether the bytes from `at` are `word`.
+let jsonWord(bytes: Slice<u8>, at: usize, word: str): bool {
+  let mut i = at;
+
+  for (let b in String.bytes(word)) {
+    if (i >= Slice.len(bytes) || bytes[i] != b) {
+      return false;
+    }
+
+    i = i + 1;
+  }
+
+  return true;
+}
+
+// Whether the bytes from `at` to the end start `word`.
+let jsonPrefix(bytes: Slice<u8>, at: usize, word: str): bool {
+  let mut i = at;
+
+  for (let b in String.bytes(word)) {
+    if (i == Slice.len(bytes)) {
+      return true;
+    }
+
+    if (bytes[i] != b) {
+      return false;
+    }
+
+    i = i + 1;
+  }
+
+  return true;
+}
+
+let jsonArray(text: str, bytes: Slice<u8>, mut at: usize, depth: u32, unique: bool): Result<Json, JsonError> {
+  let mut items: Vec<Json> = Vec.new();
+  at = at + 1;
+  jsonSpace(bytes, mut at);
+
+  if (at < Slice.len(bytes) && bytes[at] == b']') {
+    at = at + 1;
+    return .Ok(Json.Array { items: items });
+  }
+
+  while (true) {
+    Vec.push(mut items, jsonValue(text, bytes, mut at, depth, unique) |> try);
+    jsonSpace(bytes, mut at);
+
+    if (at == Slice.len(bytes)) {
+      return .Err(jsonFail(bytes, at, JsonErrorKind.UnexpectedEnd));
+    }
+
+    let b = bytes[at];
+    at = at + 1;
+
+    if (b == b']') {
+      return .Ok(Json.Array { items: items });
+    }
+
+    if (b != b',') {
+      return .Err(jsonFail(bytes, at - 1, JsonErrorKind.UnexpectedCharacter));
+    }
+  }
+
+  return .Ok(Json.Array { items: items });
+}
+
+let jsonObject(text: str, bytes: Slice<u8>, mut at: usize, depth: u32, unique: bool): Result<Json, JsonError> {
+  let mut fields: Vec<JsonField> = Vec.new();
+  at = at + 1;
+  jsonSpace(bytes, mut at);
+
+  if (at < Slice.len(bytes) && bytes[at] == b'}') {
+    at = at + 1;
+    return .Ok(Json.Object { fields: fields });
+  }
+
+  while (true) {
+    jsonSpace(bytes, mut at);
+
+    if (at == Slice.len(bytes)) {
+      return .Err(jsonFail(bytes, at, JsonErrorKind.UnexpectedEnd));
+    }
+
+    if (bytes[at] != b'"') {
+      return .Err(jsonFail(bytes, at, JsonErrorKind.UnexpectedCharacter));
+    }
+
+    let start = at;
+    let key = jsonString(bytes, mut at) |> try;
+
+    if (unique && jsonHasKey(fields, key)) {
+      return .Err(jsonFail(bytes, start, JsonErrorKind.RepeatedKey));
+    }
+
+    jsonSpace(bytes, mut at);
+
+    if (at == Slice.len(bytes)) {
+      return .Err(jsonFail(bytes, at, JsonErrorKind.UnexpectedEnd));
+    }
+
+    if (bytes[at] != b':') {
+      return .Err(jsonFail(bytes, at, JsonErrorKind.UnexpectedCharacter));
+    }
+
+    at = at + 1;
+    let value = jsonValue(text, bytes, mut at, depth, unique) |> try;
+    Vec.push(mut fields, JsonField { key: key; value: value; });
+    jsonSpace(bytes, mut at);
+
+    if (at == Slice.len(bytes)) {
+      return .Err(jsonFail(bytes, at, JsonErrorKind.UnexpectedEnd));
+    }
+
+    let b = bytes[at];
+    at = at + 1;
+
+    if (b == b'}') {
+      return .Ok(Json.Object { fields: fields });
+    }
+
+    if (b != b',') {
+      return .Err(jsonFail(bytes, at - 1, JsonErrorKind.UnexpectedCharacter));
+    }
+  }
+
+  return .Ok(Json.Object { fields: fields });
+}
+
+let jsonHasKey(fields: Slice<JsonField>, key: str): bool {
+  for (let field in fields) {
+    if (field.key == key) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// The string that starts at the quote at `at`, its escapes read, moving
+// `at` past its closing quote.
+let jsonString(bytes: Slice<u8>, mut at: usize): Result<String, JsonError> {
+  let mut out: Vec<u8> = Vec.new();
+  at = at + 1;
+
+  while (true) {
+    if (at == Slice.len(bytes)) {
+      return .Err(jsonFail(bytes, at, JsonErrorKind.UnexpectedEnd));
+    }
+
+    let b = bytes[at];
+
+    if (b == b'"') {
+      at = at + 1;
+      return match (String.fromUtf8(move out)) {
+        | .Ok(text) => { .Ok(text) }
+        | .Err(rest) => { .Err(jsonFail(bytes, at, JsonErrorKind.InvalidEscape)) }
+      };
+    }
+
+    if (b < 0x20) {
+      return .Err(jsonFail(bytes, at, JsonErrorKind.ControlCharacter));
+    }
+
+    if (b != b'\\') {
+      Vec.push(mut out, b);
+      at = at + 1;
+    }
+    else {
+      jsonEscape(bytes, mut at, mut out) |> try;
+    }
+  }
+
+  return .Ok(String.new());
+}
+
+// The escape at the backslash at `at`, its bytes pushed to `out`, moving
+// `at` past it.
+let jsonEscape(bytes: Slice<u8>, mut at: usize, mut out: Vec<u8>): Result<unit, JsonError> {
+  let start = at;
+
+  if (at + 1 == Slice.len(bytes)) {
+    return .Err(jsonFail(bytes, at + 1, JsonErrorKind.UnexpectedEnd));
+  }
+
+  let e = bytes[at + 1];
+  at = at + 2;
+  let plain = jsonPlainEscape(e);
+
+  if (plain != 0) {
+    Vec.push(mut out, plain);
+    return .Ok(());
+  }
+
+  if (e != b'u') {
+    return .Err(jsonFail(bytes, start, JsonErrorKind.InvalidEscape));
+  }
+
+  let mut code = jsonHex4(bytes, mut at, start) |> try;
+
+  if (code >= 0xDC00 && code <= 0xDFFF) {
+    return .Err(jsonFail(bytes, start, JsonErrorKind.InvalidEscape));
+  }
+
+  if (code >= 0xD800 && code <= 0xDBFF) {
+    if (!jsonWord(bytes, at, "\\u")) {
+      return .Err(jsonFail(bytes, start, JsonErrorKind.InvalidEscape));
+    }
+
+    let second = at;
+    at = at + 2;
+    let low = jsonHex4(bytes, mut at, second) |> try;
+
+    if (low < 0xDC00 || low > 0xDFFF) {
+      return .Err(jsonFail(bytes, second, JsonErrorKind.InvalidEscape));
+    }
+
+    code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+  }
+
+  jsonPushCode(mut out, code);
+  return .Ok(());
+}
+
+// The byte a one-letter escape stands for, or 0 for another letter.
+let jsonPlainEscape(e: u8): u8 {
+  if (e == b'"' || e == b'\\' || e == b'/') {
+    return e;
+  }
+
+  if (e == b'b') {
+    return 0x08;
+  }
+
+  if (e == b'f') {
+    return 0x0C;
+  }
+
+  if (e == b'n') {
+    return b'\n';
+  }
+
+  if (e == b'r') {
+    return b'\r';
+  }
+
+  if (e == b't') {
+    return b'\t';
+  }
+
+  return 0;
+}
+
+// Four hex digits from `at`, moving `at` past them; the escape is at
+// `start`.
+let jsonHex4(bytes: Slice<u8>, mut at: usize, start: usize): Result<u32, JsonError> {
+  let mut code: u32 = 0;
+  let mut n: usize = 0;
+
+  while (n < 4) {
+    if (at == Slice.len(bytes)) {
+      return .Err(jsonFail(bytes, at, JsonErrorKind.UnexpectedEnd));
+    }
+
+    let b = bytes[at];
+    let digit: u32 = if (b >= b'0' && b <= b'9') {
+      u32.from(b - b'0')
+    }
+    else if (b >= b'a' && b <= b'f') {
+      u32.from(b - b'a') + 10
+    }
+    else if (b >= b'A' && b <= b'F') {
+      u32.from(b - b'A') + 10
+    }
+    else {
+      16
+    };
+
+    if (digit == 16) {
+      return .Err(jsonFail(bytes, start, JsonErrorKind.InvalidEscape));
+    }
+
+    code = code * 16 + digit;
+    at = at + 1;
+    n = n + 1;
+  }
+
+  return .Ok(code);
+}
+
+// The UTF-8 bytes of the character `code`.
+let jsonPushCode(mut out: Vec<u8>, code: u32): unit {
+  if (code < 0x80) {
+    Vec.push(mut out, u8.fromLossy(code));
+  }
+  else if (code < 0x800) {
+    Vec.push(mut out, u8.fromLossy(0xC0 | (code >> 6)));
+    Vec.push(mut out, u8.fromLossy(0x80 | (code & 0x3F)));
+  }
+  else if (code < 0x10000) {
+    Vec.push(mut out, u8.fromLossy(0xE0 | (code >> 12)));
+    Vec.push(mut out, u8.fromLossy(0x80 | ((code >> 6) & 0x3F)));
+    Vec.push(mut out, u8.fromLossy(0x80 | (code & 0x3F)));
+  }
+  else {
+    Vec.push(mut out, u8.fromLossy(0xF0 | (code >> 18)));
+    Vec.push(mut out, u8.fromLossy(0x80 | ((code >> 12) & 0x3F)));
+    Vec.push(mut out, u8.fromLossy(0x80 | ((code >> 6) & 0x3F)));
+    Vec.push(mut out, u8.fromLossy(0x80 | (code & 0x3F)));
+  }
+}
+
+let jsonDigit(bytes: Slice<u8>, at: usize): bool {
+  return at < Slice.len(bytes) && bytes[at] >= b'0' && bytes[at] <= b'9';
+}
+
+// The number that starts at `at`: `-`, then `0` or digits that don't
+// start with `0`, then a point and digits, then `e` or `E`, a sign and
+// digits, the last two each optional.
+let jsonNumber(text: str, bytes: Slice<u8>, mut at: usize): Result<Json, JsonError> {
+  let start = at;
+
+  if (bytes[at] == b'-') {
+    at = at + 1;
+  }
+
+  if (!jsonDigit(bytes, at)) {
+    return .Err(jsonFail(bytes, start, JsonErrorKind.InvalidNumber));
+  }
+
+  if (bytes[at] == b'0') {
+    at = at + 1;
+
+    if (jsonDigit(bytes, at)) {
+      return .Err(jsonFail(bytes, start, JsonErrorKind.InvalidNumber));
+    }
+  }
+  else {
+    while (jsonDigit(bytes, at)) {
+      at = at + 1;
+    }
+  }
+
+  let mut whole = true;
+
+  if (at < Slice.len(bytes) && bytes[at] == b'.') {
+    whole = false;
+    at = at + 1;
+
+    if (!jsonDigit(bytes, at)) {
+      return .Err(jsonFail(bytes, start, JsonErrorKind.InvalidNumber));
+    }
+
+    while (jsonDigit(bytes, at)) {
+      at = at + 1;
+    }
+  }
+
+  if (at < Slice.len(bytes) && (bytes[at] == b'e' || bytes[at] == b'E')) {
+    whole = false;
+    at = at + 1;
+
+    if (at < Slice.len(bytes) && (bytes[at] == b'+' || bytes[at] == b'-')) {
+      at = at + 1;
+    }
+
+    if (!jsonDigit(bytes, at)) {
+      return .Err(jsonFail(bytes, start, JsonErrorKind.InvalidNumber));
+    }
+
+    while (jsonDigit(bytes, at)) {
+      at = at + 1;
+    }
+  }
+
+  let digits = text.slice(start, at) |> Option.unwrap();
+
+  if (whole) {
+    match (i64.parse(digits)) {
+      | .Ok(value) => { return .Ok(Json.Int { value: value }); }
+      | .Err(error) => {}
+    };
+    match (u64.parse(digits)) {
+      | .Ok(value) => { return .Ok(Json.UInt { value: value }); }
+      | .Err(error) => {}
+    };
+  }
+
+  return match (f64.parse(digits)) {
+    | .Ok(value) => { .Ok(Json.Float { value: value }) }
+    | .Err(error) => { .Err(jsonFail(bytes, start, JsonErrorKind.NumberOutOfRange)) }
+  };
+}
+
+// Writes `value` to `out`: on one line when `width` is 0, else each item
+// and field on its own line `width` spaces deeper than `level`; with the
+// fields sorted by key when `sorted`.
+let jsonWrite(value: Json, mut out: String, width: usize, level: usize, sorted: bool): Result<unit, JsonError> {
+  match (value) {
+    | .Null => { String.push(mut out, "null"); }
+    | .Bool { value: flag } => { String.push(mut out, if (flag) { "true" } else { "false" }); }
+    | .Int { value: number } => { String.push(mut out, "{number}"); }
+    | .UInt { value: number } => { String.push(mut out, "{number}"); }
+    | .Float { value: number } => {
+        if (number - number != 0.0) {
+          return .Err(JsonError { kind: JsonErrorKind.NotFinite; line: 0; column: 0; });
+        }
+
+        String.push(mut out, "{number}");
+      }
+    | .Text { value: text } => { jsonQuote(mut out, text); }
+    | .Array { items } => {
+        if (Vec.len(items) == 0) {
+          String.push(mut out, "[]");
+          return .Ok(());
+        }
+
+        String.push(mut out, "[");
+        let mut i: usize = 0;
+
+        while (i < Vec.len(items)) {
+          if (i > 0) {
+            String.push(mut out, ",");
+          }
+
+          jsonBreak(mut out, width, level + 1);
+          jsonWrite(items[i], mut out, width, level + 1, sorted) |> try;
+          i = i + 1;
+        }
+
+        jsonBreak(mut out, width, level);
+        String.push(mut out, "]");
+      }
+    | .Object { fields } => {
+        if (Vec.len(fields) == 0) {
+          String.push(mut out, "\{}");
+          return .Ok(());
+        }
+
+        let order = jsonFieldOrder(fields, sorted);
+        String.push(mut out, "\{");
+        let mut i: usize = 0;
+
+        while (i < Vec.len(order)) {
+          if (i > 0) {
+            String.push(mut out, ",");
+          }
+
+          let field = fields[order[i]];
+          jsonBreak(mut out, width, level + 1);
+          jsonQuote(mut out, field.key);
+          String.push(mut out, if (width == 0) { ":" } else { ": " });
+          jsonWrite(field.value, mut out, width, level + 1, sorted) |> try;
+          i = i + 1;
+        }
+
+        jsonBreak(mut out, width, level);
+        String.push(mut out, "}");
+      }
+  };
+  return .Ok(());
+}
+
+// A line break and `width * level` spaces, or nothing when `width` is 0.
+let jsonBreak(mut out: String, width: usize, level: usize): unit {
+  if (width == 0) {
+    return;
+  }
+
+  String.push(mut out, "\n");
+  let mut n: usize = 0;
+
+  while (n < width * level) {
+    String.push(mut out, " ");
+    n = n + 1;
+  }
+}
+
+// The indexes of `fields` in written order, or sorted by key, equal keys
+// in written order.
+let jsonFieldOrder(fields: Slice<JsonField>, sorted: bool): Vec<usize> {
+  let mut order: Vec<usize> = Vec.new();
+  let mut i: usize = 0;
+
+  while (i < Slice.len(fields)) {
+    let mut at = i;
+
+    while (sorted && at > 0 && fields[order[at - 1]].key > fields[i].key) {
+      at = at - 1;
+    }
+
+    Vec.insert(mut order, at, i);
+    i = i + 1;
+  }
+
+  return order;
+}
+
+// `text` in quotes: `"` and `\` escaped, a control character as `\n`,
+// `\r`, `\t`, `\b`, `\f` or `\u00XX`, every other character as it is.
+let jsonQuote(mut out: String, text: str): unit {
+  String.push(mut out, "\"");
+  let mut start: usize = 0;
+  let mut i: usize = 0;
+
+  for (let b in String.bytes(text)) {
+    if (b == b'"' || b == b'\\' || b < 0x20) {
+      String.push(mut out, text.slice(start, i) |> Option.unwrap());
+      String.push(mut out, jsonEscaped(b));
+      start = i + 1;
+    }
+
+    i = i + 1;
+  }
+
+  String.push(mut out, text.slice(start, i) |> Option.unwrap());
+  String.push(mut out, "\"");
+}
+
+// The escape that writes the byte `b`.
+let jsonEscaped(b: u8): String {
+  if (b == b'"') {
+    return String.from("\\\"");
+  }
+
+  if (b == b'\\') {
+    return String.from("\\\\");
+  }
+
+  if (b == b'\n') {
+    return String.from("\\n");
+  }
+
+  if (b == b'\r') {
+    return String.from("\\r");
+  }
+
+  if (b == b'\t') {
+    return String.from("\\t");
+  }
+
+  if (b == 0x08) {
+    return String.from("\\b");
+  }
+
+  if (b == 0x0C) {
+    return String.from("\\f");
+  }
+
+  let digits = "0123456789abcdef";
+  let high = usize.from(b >> 4);
+  let low = usize.from(b & 0x0F);
+  let mut text = String.from("\\u00");
+  String.push(mut text, digits.slice(high, high + 1) |> Option.unwrap());
+  String.push(mut text, digits.slice(low, low + 1) |> Option.unwrap());
+  return text;
+}

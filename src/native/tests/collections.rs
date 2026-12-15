@@ -528,3 +528,24 @@ fn accepts_indexing_a_user_type_natively() {
         "1527",
     );
 }
+
+// A union that holds itself through a `Vec` of records has the layout
+// its facts give (04 §11.03 "Layout rules"), though each type is lowered
+// while the other is.
+#[test]
+fn accepts_a_union_that_holds_itself_through_a_vec_of_records() {
+    returns_project(
+        "type Node = | Leaf { value: i64 } | Many { items: Vec<Entry> }\
+         type Entry = { name: String; node: Node; }",
+        "let main(): i32 {\
+           let mut items: Vec<Entry> = Vec.new();\
+           Vec.push(mut items, Entry { name: String.from(\"a\"); node: Node.Leaf { value: 3 }; });\
+           let tree = Node.Many { items: items };\
+           return match (tree) {\
+             | .Leaf { value } => { 1 }\
+             | .Many { items: held } => { i32.fromLossy(Vec.len(held)) }\
+           };\
+         }",
+        "1",
+    );
+}

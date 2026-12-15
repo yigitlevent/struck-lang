@@ -158,6 +158,10 @@ pub const PRELUDE_NAMES: &[&str] = &[
     "IpAddress",
     "SocketAddress",
     "NetError",
+    "Json",
+    "JsonField",
+    "JsonErrorKind",
+    "JsonError",
     "Net",
     "RawNet",
     "Console",
@@ -170,12 +174,19 @@ pub const PRELUDE_NAMES: &[&str] = &[
 ];
 
 /// How many layers [`PRELUDE_LAYERS`] names.
-pub const LAYER_COUNT: usize = 6;
+pub const LAYER_COUNT: usize = 7;
 
 /// The standard library's layers (02 §08.02), in the order their files join
 /// into the prelude's text.
-pub const PRELUDE_LAYERS: [&str; LAYER_COUNT] =
-    ["core", "alloc", "collections", "io", "concurrent", "net"];
+pub const PRELUDE_LAYERS: [&str; LAYER_COUNT] = [
+    "core",
+    "alloc",
+    "collections",
+    "io",
+    "concurrent",
+    "net",
+    "json",
+];
 
 /// The prelude's declarations: the layer files of `stl/types/core/`, joined
 /// in the order of [`PRELUDE_LAYERS`].
@@ -186,6 +197,7 @@ const PRELUDE_SOURCE: &str = concat!(
     include_str!("../../stl/types/core/io.srd"),
     include_str!("../../stl/types/core/concurrent.srd"),
     include_str!("../../stl/types/core/net.srd"),
+    include_str!("../../stl/types/core/json.srd"),
 );
 
 /// The prelude's method bodies: the layer files of `stl/src/core/`, joined
@@ -197,6 +209,7 @@ const PRELUDE_CODE: &str = concat!(
     include_str!("../../stl/src/core/io.sr"),
     include_str!("../../stl/src/core/concurrent.sr"),
     include_str!("../../stl/src/core/net.sr"),
+    include_str!("../../stl/src/core/json.sr"),
 );
 
 /// Each layer's declarations, in the order of [`PRELUDE_LAYERS`].
@@ -207,6 +220,7 @@ pub(super) const SCHEMA_LAYERS: [&str; LAYER_COUNT] = [
     include_str!("../../stl/types/core/io.srd"),
     include_str!("../../stl/types/core/concurrent.srd"),
     include_str!("../../stl/types/core/net.srd"),
+    include_str!("../../stl/types/core/json.srd"),
 ];
 
 /// Each layer's method bodies, in the order of [`PRELUDE_LAYERS`].
@@ -217,6 +231,7 @@ const CODE_LAYERS: [&str; LAYER_COUNT] = [
     include_str!("../../stl/src/core/io.sr"),
     include_str!("../../stl/src/core/concurrent.sr"),
     include_str!("../../stl/src/core/net.sr"),
+    include_str!("../../stl/src/core/json.sr"),
 ];
 
 /// The layers each layer's text names, so that loading it loads them too
@@ -228,6 +243,7 @@ pub const LAYER_NEEDS: [(&str, &[&str]); LAYER_COUNT] = [
     ("io", &["core", "alloc", "collections"]),
     ("concurrent", &["core", "alloc", "collections"]),
     ("net", &["core", "alloc", "collections", "io"]),
+    ("json", &["core", "alloc", "collections"]),
 ];
 
 /// Which of [`PRELUDE_LAYERS`] a project that lists `listed` loads: `core`,
