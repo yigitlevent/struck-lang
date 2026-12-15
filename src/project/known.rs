@@ -590,6 +590,23 @@ pub enum ConsoleOp {
     Error,
 }
 
+/// `RawFile`'s operations (02 §07.06.21): files by handle, a byte at a
+/// time, and the kind of the last failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FileOp {
+    Open,
+    ReadByte,
+    WriteByte,
+    Seek,
+    Position,
+    Flush,
+    Sync,
+    Close,
+    Rename,
+    Remove,
+    LastError,
+}
+
 /// `RawClock`'s operations (02 §07.06.20): the monotonic and the system
 /// clock in nanoseconds, and a sleep.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -702,6 +719,7 @@ pub enum Primitive {
     Pointer(PointerOp),
     Process(ProcessOp),
     Console(ConsoleOp),
+    File(FileOp),
     Net(NetOp),
     Clock(ClockOp),
     Math(MathOp),
@@ -897,6 +915,17 @@ pub const PRIMITIVES: &[(&str, &str, Primitive)] = &[
     ),
     ("RawConsole", "flush", Primitive::Console(ConsoleOp::Flush)),
     ("RawConsole", "error", Primitive::Console(ConsoleOp::Error)),
+    ("RawFile", "open", Primitive::File(FileOp::Open)),
+    ("RawFile", "readByte", Primitive::File(FileOp::ReadByte)),
+    ("RawFile", "writeByte", Primitive::File(FileOp::WriteByte)),
+    ("RawFile", "seek", Primitive::File(FileOp::Seek)),
+    ("RawFile", "position", Primitive::File(FileOp::Position)),
+    ("RawFile", "flush", Primitive::File(FileOp::Flush)),
+    ("RawFile", "sync", Primitive::File(FileOp::Sync)),
+    ("RawFile", "close", Primitive::File(FileOp::Close)),
+    ("RawFile", "rename", Primitive::File(FileOp::Rename)),
+    ("RawFile", "remove", Primitive::File(FileOp::Remove)),
+    ("RawFile", "lastError", Primitive::File(FileOp::LastError)),
     (
         "RawClock",
         "monotonic",
@@ -1236,6 +1265,7 @@ pub const PRIVATE_TYPES: &[&str] = &[
     "ThreadJob",
     "RawProcess",
     "RawConsole",
+    "RawFile",
     "RawNet",
     "RawClock",
 ];
@@ -1297,6 +1327,9 @@ pub const LAYERS: &[(&str, crate::project::manifest::StlLayer)] = {
         ("StandardInput", Io),
         ("StandardOutput", Io),
         ("RawConsole", Io),
+        ("FileMode", Io),
+        ("File", Io),
+        ("RawFile", Io),
         ("AtomicBool", Concurrent),
         ("AtomicI32", Concurrent),
         ("AtomicU32", Concurrent),

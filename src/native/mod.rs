@@ -42,6 +42,9 @@ pub struct NativeRun {
     pub status: Option<i32>,
     pub stdout: String,
     pub stderr: String,
+    /// Each file of the folder it ran in that it made or changed, with its
+    /// text, by path (04 §11.01.06 "Run inputs").
+    pub changed_files: Vec<(String, String)>,
 }
 
 impl NativeRun {
@@ -884,11 +887,42 @@ fn run_given(
     let stdout = out.join().unwrap_or_default();
     let stderr = err.join().unwrap_or_default();
     let _ = feed.join();
+    let mut changed_files = Vec::new();
+    folder_files(folder.path(), "", &mut changed_files);
+    changed_files.retain(|(path, text)| {
+        !inputs
+            .files
+            .iter()
+            .any(|(given, was)| given == path && was == text)
+    });
+    changed_files.sort();
     Ok(NativeRun {
         status: status.code(),
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
         stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        changed_files,
     })
+}
+
+/// Every file below `dir`, by its path from the run's folder (`prefix`
+/// names `dir`), with its text.
+fn folder_files(dir: &Path, prefix: &str, files: &mut Vec<(String, String)>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if entry.path().is_dir() {
+            folder_files(&entry.path(), &path, files);
+        } else if let Ok(bytes) = std::fs::read(entry.path()) {
+            files.push((path, String::from_utf8_lossy(&bytes).into_owned()));
+        }
+    }
 }
 
 fn write(path: &Path, text: &str) -> Result<(), NativeError> {

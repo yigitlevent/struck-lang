@@ -3,7 +3,7 @@
 //! operations read in the reference interpreter, so an interpreted and a
 //! native run of a program that reads give the same result.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
@@ -52,6 +52,21 @@ pub(crate) enum InputError {
     NotFound,
 }
 
+/// `RawFile.lastError`'s kinds (02 §07.06.21): not found, a folder, and
+/// a handle that isn't open, which is the system's `EBADF` (9).
+const FILE_NOT_FOUND: i32 = 1;
+const FILE_IS_FOLDER: i32 = 4;
+const FILE_BAD_HANDLE: i32 = 1009;
+
+/// A file open in the run: its path, its position and whether it writes
+/// at the end.
+#[derive(Debug)]
+struct OpenFile {
+    path: String,
+    at: usize,
+    append: bool,
+}
+
 /// A run's inputs as the run reads and writes them.
 #[derive(Debug, Default)]
 pub(crate) struct Inputs {
@@ -61,7 +76,13 @@ pub(crate) struct Inputs {
     stdin_at: usize,
     clock_reads: u64,
     entropy_reads: u64,
-    changed: BTreeSet<String>,
+    /// Every file as the run has it now, by path (02 §07.06.21).
+    files: BTreeMap<String, Vec<u8>>,
+    /// The files open now, by handle.
+    open: Vec<Option<OpenFile>>,
+    /// The kind of the last failed file operation, as `RawFile.lastError`
+    /// gives it.
+    last_error: i32,
     /// The addresses of the last lookup, read a byte at a time.
     found: Vec<Vec<u8>>,
 }
@@ -76,9 +97,15 @@ impl Inputs {
             .iter()
             .flat_map(|line| line.bytes().chain(*b"\n"))
             .collect();
+        let files = given
+            .files
+            .iter()
+            .map(|(path, text)| (path.clone(), text.clone().into_bytes()))
+            .collect();
         Inputs {
             given,
             stdin,
+            files,
             ..Inputs::default()
         }
     }
@@ -96,30 +123,167 @@ impl Inputs {
         self.stdin.len() - self.stdin_at
     }
 
-    /// The file at `path`; `NotFound` when there is none.
-    pub(crate) fn read_file(&self, path: &str) -> Result<String, InputError> {
-        self.given
-            .files
-            .get(path)
-            .cloned()
-            .ok_or(InputError::NotFound)
-    }
-
-    /// Writes the file at `path`, which a later read sees.
-    pub(crate) fn write_file(&mut self, path: &str, text: &str) {
-        self.given.files.insert(path.to_owned(), text.to_owned());
-        self.changed.insert(path.to_owned());
-    }
-
-    /// Each file written during the run, with its text, by path.
+    /// Each file whose bytes differ from what the run was given, or that
+    /// it made, with its text, by path.
     pub(crate) fn changed_files(&self) -> Vec<(String, String)> {
-        self.changed
+        self.files
             .iter()
-            .filter_map(|path| {
-                let text = self.given.files.get(path)?;
-                Some((path.clone(), text.clone()))
+            .filter(|(path, bytes)| {
+                self.given.files.get(*path).map(String::as_bytes) != Some(bytes.as_slice())
             })
+            .map(|(path, bytes)| (path.clone(), String::from_utf8_lossy(bytes).into_owned()))
             .collect()
+    }
+
+    /// Whether `path` names a folder: a file is below it.
+    fn is_folder(&self, path: &str) -> bool {
+        let prefix = format!("{}/", path.trim_end_matches('/'));
+        path.is_empty() || self.files.keys().any(|file| file.starts_with(&prefix))
+    }
+
+    /// Fails with `kind` (`RawFile.lastError`'s numbers).
+    fn fail(&mut self, kind: i32) -> i32 {
+        self.last_error = kind;
+        -1
+    }
+
+    /// Opens `path`: 0 read, 1 write (made or emptied), 2 append, 3 read
+    /// and write. A handle, or -1.
+    pub(crate) fn open_file(&mut self, path: &str, mode: u32) -> i64 {
+        if self.is_folder(path) {
+            return i64::from(self.fail(FILE_IS_FOLDER));
+        }
+        let exists = self.files.contains_key(path);
+        if !exists && matches!(mode, 0 | 3) {
+            return i64::from(self.fail(FILE_NOT_FOUND));
+        }
+        if !exists {
+            let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+            if !parent.is_empty() && !self.is_folder(parent) {
+                return i64::from(self.fail(FILE_NOT_FOUND));
+            }
+        }
+        let file = self.files.entry(path.to_owned()).or_default();
+        if mode == 1 {
+            file.clear();
+        }
+        let at = if mode == 2 { file.len() } else { 0 };
+        self.open.push(Some(OpenFile {
+            path: path.to_owned(),
+            at,
+            append: mode == 2,
+        }));
+        i64::try_from(self.open.len() - 1).unwrap_or(-1)
+    }
+
+    fn handle(&mut self, handle: i64) -> Option<&mut OpenFile> {
+        usize::try_from(handle)
+            .ok()
+            .and_then(|index| self.open.get_mut(index))
+            .and_then(Option::as_mut)
+    }
+
+    /// The next byte of the file `handle`: -1 at its end, -2 when it
+    /// isn't open.
+    pub(crate) fn read_file_byte(&mut self, handle: i64) -> i32 {
+        let Some(file) = self.handle(handle) else {
+            self.fail(FILE_BAD_HANDLE);
+            return -2;
+        };
+        let (path, at) = (file.path.clone(), file.at);
+        match self.files.get(&path).and_then(|bytes| bytes.get(at)) {
+            Some(byte) => {
+                let byte = i32::from(*byte);
+                if let Some(file) = self.handle(handle) {
+                    file.at += 1;
+                }
+                byte
+            }
+            None => -1,
+        }
+    }
+
+    /// Writes `byte` at the position of the file `handle`, or at its end
+    /// when it appends.
+    pub(crate) fn write_file_byte(&mut self, handle: i64, byte: u8) -> i32 {
+        let Some(file) = self.handle(handle) else {
+            return self.fail(FILE_BAD_HANDLE);
+        };
+        let (path, at, append) = (file.path.clone(), file.at, file.append);
+        let bytes = self.files.entry(path).or_default();
+        let at = if append { bytes.len() } else { at };
+        if at < bytes.len() {
+            bytes[at] = byte;
+        } else {
+            bytes.resize(at, 0);
+            bytes.push(byte);
+        }
+        if let Some(file) = self.handle(handle) {
+            file.at = at + 1;
+        }
+        0
+    }
+
+    pub(crate) fn seek_file(&mut self, handle: i64, position: u64) -> i32 {
+        match self.handle(handle) {
+            Some(file) => {
+                file.at = usize::try_from(position).unwrap_or(usize::MAX);
+                0
+            }
+            None => self.fail(FILE_BAD_HANDLE),
+        }
+    }
+
+    pub(crate) fn file_position(&mut self, handle: i64) -> i64 {
+        match self.handle(handle) {
+            Some(file) => i64::try_from(file.at).unwrap_or(i64::MAX),
+            None => i64::from(self.fail(FILE_BAD_HANDLE)),
+        }
+    }
+
+    /// A flush or a sync: the run's files have nothing to pass on.
+    pub(crate) fn sync_file(&mut self, handle: i64) -> i32 {
+        match self.handle(handle) {
+            Some(_) => 0,
+            None => self.fail(FILE_BAD_HANDLE),
+        }
+    }
+
+    pub(crate) fn close_file(&mut self, handle: i64) -> i32 {
+        match usize::try_from(handle)
+            .ok()
+            .and_then(|index| self.open.get_mut(index))
+        {
+            Some(slot @ Some(_)) => {
+                *slot = None;
+                0
+            }
+            _ => self.fail(FILE_BAD_HANDLE),
+        }
+    }
+
+    pub(crate) fn rename_file(&mut self, source: &str, target: &str) -> i32 {
+        if self.is_folder(target) {
+            return self.fail(FILE_IS_FOLDER);
+        }
+        match self.files.remove(source) {
+            Some(bytes) => {
+                self.files.insert(target.to_owned(), bytes);
+                0
+            }
+            None => self.fail(FILE_NOT_FOUND),
+        }
+    }
+
+    pub(crate) fn remove_file(&mut self, path: &str) -> i32 {
+        match self.files.remove(path) {
+            Some(_) => 0,
+            None => self.fail(FILE_NOT_FOUND),
+        }
+    }
+
+    pub(crate) fn last_file_error(&self) -> i32 {
+        self.last_error
     }
 
     pub(crate) fn arguments(&self) -> &[String] {

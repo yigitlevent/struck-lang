@@ -164,6 +164,9 @@ pub const PRELUDE_NAMES: &[&str] = &[
     "StandardInput",
     "StandardOutput",
     "RawConsole",
+    "FileMode",
+    "File",
+    "RawFile",
 ];
 
 /// How many layers [`PRELUDE_LAYERS`] names.

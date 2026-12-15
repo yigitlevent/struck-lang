@@ -53,6 +53,20 @@ pub const CONSOLE_BUFFERED: &str = "struck_console_buffered";
 pub const CONSOLE_WRITE_BYTE: &str = "struck_console_write_byte";
 pub const CONSOLE_FLUSH: &str = "struck_console_flush";
 pub const CONSOLE_ERROR: &str = "struck_console_error";
+/// Files (02 §07.06.21): by handle, a byte at a time through the C
+/// library's buffer; each gives a negative status when it fails, and
+/// `struck_file_last_error` the kind of that failure.
+pub const FILE_OPEN: &str = "struck_file_open";
+pub const FILE_READ_BYTE: &str = "struck_file_read_byte";
+pub const FILE_WRITE_BYTE: &str = "struck_file_write_byte";
+pub const FILE_SEEK: &str = "struck_file_seek";
+pub const FILE_POSITION: &str = "struck_file_position";
+pub const FILE_FLUSH: &str = "struck_file_flush";
+pub const FILE_SYNC: &str = "struck_file_sync";
+pub const FILE_CLOSE: &str = "struck_file_close";
+pub const FILE_RENAME: &str = "struck_file_rename";
+pub const FILE_REMOVE: &str = "struck_file_remove";
+pub const FILE_LAST_ERROR: &str = "struck_file_last_error";
 /// Writes a float's text (02 §07.06) and gives its length in bytes.
 pub const FLOAT_TEXT: &str = "struck_float_text";
 /// Writes a float's text with a set number of decimals (02 §07.06.14) and

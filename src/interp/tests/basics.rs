@@ -111,6 +111,10 @@ struct ExpectedRun {
     /// Each line written to standard error, in order.
     #[serde(default)]
     errors: Vec<String>,
+    /// Each file the run made or changed, with its text, by path
+    /// (04 §11.01.06 "Run inputs").
+    #[serde(default)]
+    changed_files: std::collections::BTreeMap<String, String>,
     /// The run reads the fixture's `inputs.json` (04 §11.01.06 "Run
     /// inputs"), so the pin depends on that file.
     #[serde(default)]
@@ -214,6 +218,14 @@ fn check_pinned_run(id: &str, expected: &ExpectedRun, run: &Run) -> Result<(), S
             expected.errors, run.errors
         ));
     }
+    let changed: std::collections::BTreeMap<String, String> =
+        run.changed_files.iter().cloned().collect();
+    if changed != expected.changed_files {
+        return Err(format!(
+            "{id}: changed files: expected {:?}, got {changed:?}",
+            expected.changed_files
+        ));
+    }
     Ok(())
 }
 
@@ -249,6 +261,14 @@ fn run_pinned_by_bless(
     }
     if !run.errors.is_empty() {
         pin["errors"] = run.errors.clone().into();
+    }
+    if !run.changed_files.is_empty() {
+        let files: serde_json::Map<String, serde_json::Value> = run
+            .changed_files
+            .iter()
+            .map(|(path, text)| (path.clone(), text.clone().into()))
+            .collect();
+        pin["changed_files"] = files.into();
     }
     if let Some(budget) = budget {
         pin["budget"] = budget.into();
@@ -358,6 +378,35 @@ fn rejects_a_run_pin_with_the_wrong_standard_output_or_error() {
         errors.is_err_and(|why| why.contains("standard error")),
         "a wrong `errors` must fail"
     );
+}
+
+// A fixture whose `changed_files` pin differs from the files the run made
+// or changed fails (04 §11.01.06 "Run inputs").
+#[test]
+fn rejects_a_run_pin_with_the_wrong_changed_files() {
+    let run = Run {
+        outcome: Outcome::Returned("0".to_owned()),
+        report: None,
+        destroyed: Vec::new(),
+        printed: Vec::new(),
+        output: String::new(),
+        errors: Vec::new(),
+        short_of_memory: None,
+        steps_left: None,
+        changed_files: vec![("out.txt".to_owned(), "done".to_owned())],
+    };
+    let pin = |files: serde_json::Value| -> ExpectedRun {
+        serde_json::from_value(serde_json::json!({ "returns": "0", "changed_files": files }))
+            .unwrap()
+    };
+    assert!(check_pinned_run("ok", &pin(serde_json::json!({ "out.txt": "done" })), &run).is_ok());
+    let wrong = check_pinned_run("bad", &pin(serde_json::json!({ "out.txt": "half" })), &run);
+    assert!(
+        wrong.is_err_and(|why| why.contains("changed files")),
+        "a wrong `changed_files` must fail"
+    );
+    let none = check_pinned_run("bad", &pin(serde_json::json!({})), &run);
+    assert!(none.is_err(), "a file the pin leaves out must fail");
 }
 
 // A raw pointer is a place the interpreter made (02 §06.06): an address

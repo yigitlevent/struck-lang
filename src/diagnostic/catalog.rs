@@ -437,7 +437,7 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         code: "R0023",
         summary: "A type only the standard library may name, named outside it",
         rule: "resolution.raw_buffer",
-        cause: "`RawBuffer`, `RawTable`, `RawHandles`, `HandleBook`, `HandleSlot`, `RawShared`, `RawCell`, `RawThread`, `ThreadJob`, `RawProcess`, `RawConsole`, `RawNet` and `RawClock` are how the standard library's own modules reach memory, handles, threads, the process, the console, the resolver and the clocks (04 §11.02.16). A project uses the types written over them (`Vec`, `String`, `Table`, `Box`, `Rc`, `Cell`, `Thread`, `Process`, `Env`, `Console`, `Net`, `Instant`) instead.",
+        cause: "`RawBuffer`, `RawTable`, `RawHandles`, `HandleBook`, `HandleSlot`, `RawShared`, `RawCell`, `RawThread`, `ThreadJob`, `RawProcess`, `RawConsole`, `RawFile`, `RawNet` and `RawClock` are how the standard library's own modules reach memory, handles, threads, the process, the console, files, the resolver and the clocks (04 §11.02.16). A project uses the types written over them (`Vec`, `String`, `Table`, `Box`, `Rc`, `Cell`, `Thread`, `Process`, `Env`, `Console`, `File`, `Net`, `Instant`) instead.",
     },
     DiagnosticCode {
         code: "R0024",

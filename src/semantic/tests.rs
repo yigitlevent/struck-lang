@@ -325,11 +325,20 @@ fn accepts_the_same_canonical_types_in_diagnostics_and_the_semantic_model() {
             continue;
         }
         let text = crate::typecheck::display_type(&expression.ty);
-        let semantic = model
+        // A text piece of a literal with parts has the literal's range, as
+        // the `String` it builds does (06 §15.09), so the model holds both
+        // at one range.
+        let at_range: Vec<&TypeExpr> = model
             .expressions
             .iter()
-            .find(|info| info.range == expression.range)
-            .and_then(|info| info.r#type.as_ref());
+            .filter(|info| info.range == expression.range)
+            .filter_map(|info| info.r#type.as_ref())
+            .collect();
+        let semantic = at_range
+            .iter()
+            .copied()
+            .find(|ty| type_expr_text(ty) == text)
+            .or(at_range.first().copied());
         assert_eq!(
             Some(&text),
             semantic.map(type_expr_text).as_ref(),
@@ -358,9 +367,9 @@ fn accepts_the_same_canonical_types_in_diagnostics_and_the_semantic_model() {
 #[test]
 fn accepts_known_effects_in_symbol_inspect_and_never_a_false_pure() {
     let model = checked_model(
-        "type File = { fd: i32; } impl File = { let drop(mut this): unit; }",
+        "type Journal = { fd: i32; } impl Journal = { let drop(mut this): unit; }",
         "let log(n: i32): i32 { print(\"log\"); return n; }\
-         impl File = { let drop(mut this) { let n = log(this.fd); } }\
+         impl Journal = { let drop(mut this) { let n = log(this.fd); } }\
          let pure(n: i32): i32 { return n; }\
          let twice<T>(n: i32): i32 { return log(n); }\
          let consume<T>(move x: T): unit { }",
@@ -376,7 +385,7 @@ fn accepts_known_effects_in_symbol_inspect_and_never_a_false_pure() {
     assert_eq!(effects("log"), (EffectStatus::Known, vec!["io".to_owned()]));
     assert_eq!(effects("pure"), (EffectStatus::Known, Vec::new()));
     assert_eq!(
-        effects("File.drop"),
+        effects("Journal.drop"),
         (EffectStatus::Known, vec!["io".to_owned()])
     );
     // A generic's set is computed from its body.

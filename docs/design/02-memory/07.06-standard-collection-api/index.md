@@ -48,6 +48,7 @@ let main(): i32 {
 18. [Small vectors](./07.06.18-small-vectors.md): `Vector2D`, `Vector3D` and `Vector4D` over a float.
 19. [Network addresses](./07.06.19-network-addresses.md): `IpAddress`, `SocketAddress`, their text, and `NetError`.
 20. [Time](./07.06.20-time.md): `Duration`, `Instant`, `Thread.sleep`, and the UTC calendar: `Date`, `Time` and `DateTime`.
+21. [Files](./07.06.21-files.md): `File`, whole-file reads and writes, `writeAtomic`, and an open file with a position.
 
 ## See also
 

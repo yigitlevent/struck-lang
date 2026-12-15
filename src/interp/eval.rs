@@ -16,6 +16,7 @@ pub(super) mod collections;
 mod console;
 mod convert;
 mod derived;
+mod files;
 mod fused;
 mod math;
 mod net;

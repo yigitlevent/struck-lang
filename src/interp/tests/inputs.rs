@@ -12,8 +12,21 @@ fn accepts_no_lines_by_default_as_end_of_input() {
 
 #[test]
 fn accepts_no_files_by_default_as_not_found() {
-    let inputs = Inputs::new(RunInputs::default());
-    assert_eq!(inputs.read_file("data.txt"), Err(InputError::NotFound));
+    let mut inputs = Inputs::new(RunInputs::default());
+    assert_eq!(inputs.open_file("data.txt", 0), -1);
+    assert_eq!(inputs.last_file_error(), 1, "not found");
+}
+
+/// Reads the whole file `path` through a handle.
+fn read_whole(inputs: &mut Inputs, path: &str) -> Option<String> {
+    let handle = inputs.open_file(path, 0);
+    if handle < 0 {
+        return None;
+    }
+    let bytes: Vec<u8> =
+        std::iter::from_fn(|| u8::try_from(inputs.read_file_byte(handle)).ok()).collect();
+    inputs.close_file(handle);
+    String::from_utf8(bytes).ok()
 }
 
 #[test]
@@ -65,9 +78,11 @@ fn accepts_given_inputs_read_in_order() {
     let stdin: Vec<u8> = std::iter::from_fn(|| inputs.read_byte()).collect();
     assert_eq!(stdin, b"4\nquit\n");
     assert_eq!(
-        inputs.read_file("data/orbits.txt"),
-        Ok("mercury 0.39\n".to_owned())
+        read_whole(&mut inputs, "data/orbits.txt").as_deref(),
+        Some("mercury 0.39\n")
     );
+    assert_eq!(inputs.open_file("data", 0), -1, "a folder");
+    assert_eq!(inputs.last_file_error(), 4);
     assert_eq!(inputs.arguments(), ["--fast"]);
     assert_eq!(inputs.variable("HOME"), Some("/home/test"));
     assert_eq!([inputs.clock(), inputs.clock()], [5, 15]);
@@ -78,12 +93,21 @@ fn accepts_given_inputs_read_in_order() {
 // it, and the run lists it as changed.
 #[test]
 fn accepts_a_written_file_read_back_and_listed_as_changed() {
-    let mut inputs = Inputs::new(RunInputs::default());
-    inputs.write_file("out.txt", "done");
-    assert_eq!(inputs.read_file("out.txt"), Ok("done".to_owned()));
+    let given: RunInputs =
+        serde_json::from_value(serde_json::json!({ "files": { "kept.txt": "same" } })).unwrap();
+    let mut inputs = Inputs::new(given);
+    let handle = inputs.open_file("out.txt", 1);
+    for byte in b"done" {
+        assert_eq!(inputs.write_file_byte(handle, *byte), 0);
+    }
+    assert_eq!(inputs.close_file(handle), 0);
+    let kept = inputs.open_file("kept.txt", 2);
+    inputs.close_file(kept);
+    assert_eq!(read_whole(&mut inputs, "out.txt").as_deref(), Some("done"));
     assert_eq!(
         inputs.changed_files(),
-        [("out.txt".to_owned(), "done".to_owned())]
+        [("out.txt".to_owned(), "done".to_owned())],
+        "a file opened but left as it was is not changed"
     );
 }
 

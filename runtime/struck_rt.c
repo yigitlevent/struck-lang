@@ -913,6 +913,193 @@ void struck_console_error(const char *text, int64_t length)
   putchar(3);
 }
 
+/* Files (02 §07.06.21). A handle is the address of a record holding the C
+ * library's `FILE`, which buffers reads and writes, and the direction of
+ * the last transfer: the library needs a seek between a write and a read.
+ * A failure keeps its kind for `struck_file_last_error`. */
+#include <sys/stat.h>
+
+struct struck_file
+{
+  FILE *stream;
+  int writing;
+};
+
+static _Thread_local int32_t file_last_error;
+
+static int32_t file_fail(void)
+{
+  switch (errno)
+  {
+  case ENOENT:
+  case ENOTDIR:
+    file_last_error = 1;
+    break;
+  case EACCES:
+  case EPERM:
+    file_last_error = 2;
+    break;
+  case EEXIST:
+    file_last_error = 3;
+    break;
+  case EISDIR:
+    file_last_error = 4;
+    break;
+  case EINTR:
+    file_last_error = 5;
+    break;
+  default:
+    file_last_error = 1000 + errno;
+  }
+  return -1;
+}
+
+/* A copy of `length` bytes of `text`, ended by a zero; NULL, with `errno`
+ * set, when there is no memory for it. */
+static char *file_path(const char *text, int64_t length)
+{
+  char *path = malloc((size_t)length + 1);
+  if (path == NULL)
+  {
+    return NULL;
+  }
+  memcpy(path, text, (size_t)length);
+  path[length] = '\0';
+  return path;
+}
+
+int64_t struck_file_open(const char *text, int64_t length, uint32_t mode)
+{
+  static const char *const modes[] = {"rb", "wb", "ab", "r+b"};
+  if (mode > 3)
+  {
+    errno = EINVAL;
+    return file_fail();
+  }
+  char *path = file_path(text, length);
+  if (path == NULL)
+  {
+    return file_fail();
+  }
+  FILE *stream = fopen(path, modes[mode]);
+  free(path);
+  if (stream == NULL)
+  {
+    return file_fail();
+  }
+  struct stat facts;
+  if (fstat(fileno(stream), &facts) == 0 && S_ISDIR(facts.st_mode))
+  {
+    fclose(stream);
+    errno = EISDIR;
+    return file_fail();
+  }
+  struct struck_file *file = malloc(sizeof *file);
+  if (file == NULL)
+  {
+    fclose(stream);
+    errno = ENOMEM;
+    return file_fail();
+  }
+  file->stream = stream;
+  file->writing = mode == 1 || mode == 2;
+  return (int64_t)(intptr_t)file;
+}
+
+static struct struck_file *file_of(int64_t handle) { return (struct struck_file *)(intptr_t)handle; }
+
+/* Turns the stream to reading or to writing. */
+static void file_turn(struct struck_file *file, int writing)
+{
+  if (file->writing != writing)
+  {
+    fseek(file->stream, 0, SEEK_CUR);
+    file->writing = writing;
+  }
+}
+
+int32_t struck_file_read_byte(int64_t handle)
+{
+  struct struck_file *file = file_of(handle);
+  file_turn(file, 0);
+  int byte = getc(file->stream);
+  if (byte != EOF)
+  {
+    return byte;
+  }
+  if (ferror(file->stream))
+  {
+    clearerr(file->stream);
+    file_fail();
+    return -2;
+  }
+  return -1;
+}
+
+int32_t struck_file_write_byte(int64_t handle, uint8_t byte)
+{
+  struct struck_file *file = file_of(handle);
+  file_turn(file, 1);
+  return putc(byte, file->stream) == EOF ? file_fail() : 0;
+}
+
+int32_t struck_file_seek(int64_t handle, uint64_t position)
+{
+  struct struck_file *file = file_of(handle);
+  if (position > (uint64_t)INT64_MAX || fseeko(file->stream, (off_t)position, SEEK_SET) != 0)
+  {
+    return file_fail();
+  }
+  return 0;
+}
+
+int64_t struck_file_position(int64_t handle)
+{
+  off_t at = ftello(file_of(handle)->stream);
+  return at < 0 ? file_fail() : (int64_t)at;
+}
+
+int32_t struck_file_flush(int64_t handle) { return fflush(file_of(handle)->stream) == 0 ? 0 : file_fail(); }
+
+int32_t struck_file_sync(int64_t handle)
+{
+  FILE *stream = file_of(handle)->stream;
+  if (fflush(stream) != 0 || fsync(fileno(stream)) != 0)
+  {
+    return file_fail();
+  }
+  return 0;
+}
+
+int32_t struck_file_close(int64_t handle)
+{
+  struct struck_file *file = file_of(handle);
+  int closed = fclose(file->stream);
+  free(file);
+  return closed == 0 ? 0 : file_fail();
+}
+
+int32_t struck_file_rename(const char *source, int64_t source_length, const char *target,
+                           int64_t target_length)
+{
+  char *from = file_path(source, source_length);
+  char *to = file_path(target, target_length);
+  int renamed = from != NULL && to != NULL ? rename(from, to) : -1;
+  free(from);
+  free(to);
+  return renamed == 0 ? 0 : file_fail();
+}
+
+int32_t struck_file_remove(const char *text, int64_t length)
+{
+  char *path = file_path(text, length);
+  int removed = path != NULL ? remove(path) : -1;
+  free(path);
+  return removed == 0 ? 0 : file_fail();
+}
+
+int32_t struck_file_last_error(void) { return file_last_error; }
+
 /* The process (02 §07.06.10). The arguments are kept by a constructor,
  * which the C library calls with `main`'s, so a Struck object linked into a
  * C program has them too. */

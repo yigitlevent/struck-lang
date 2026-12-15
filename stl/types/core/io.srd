@@ -2,7 +2,8 @@
 
 // The one error of the `io` layer's operations. `InvalidData` is input
 // not in the form the reader expects, such as a line that isn't UTF-8;
-// `Other` holds the system's error number. It has `Eq` and `Show` from its
+// `AlreadyExists` and `IsADirectory` are a path's; `Other` holds the
+// system's error number. It has `Eq` and `Show` from its
 // parts (01 §05.04.07).
 type IoError =
   | NotFound
@@ -10,6 +11,8 @@ type IoError =
   | EndOfInput
   | Interrupted
   | InvalidData
+  | AlreadyExists
+  | IsADirectory
   | Other { code: i32 }
 
 // A source of bytes (02 §07.06.09). `read` writes from 1 to `len(into)`
@@ -242,6 +245,76 @@ impl RawConsole = {
   let flush(): unit;
   @effects(io)
   let error(message: str): unit;
+}
+
+// How `File.open` opens a file (02 §07.06.21): `Read` one that is there,
+// `Write` a new or emptied one, `Append` at the end of a new or kept one,
+// `ReadWrite` one that is there, from its start.
+type FileMode =
+  | Read
+  | Write
+  | Append
+  | ReadWrite;
+
+// An open file (02 §07.06.21): a `Reader` and a `Writer` with a position.
+// It is closed when it is destroyed; `close` reports a failed close.
+type File = {
+  handle: i64;
+}
+
+impl File = {
+  let open(path: str, mode: FileMode): Result<File, IoError>;
+  // The whole file as text; `InvalidData` when it isn't UTF-8.
+  let readText(path: str): Result<String, IoError>;
+  let readBytes(path: str): Result<Vec<u8>, IoError>;
+  // Makes or empties the file at `path` and writes it.
+  let writeText(path: str, text: str): Result<unit, IoError>;
+  let writeBytes(path: str, bytes: Slice<u8>): Result<unit, IoError>;
+  // Writes at the end of the file at `path`, made when there is none.
+  let append(path: str, bytes: Slice<u8>): Result<unit, IoError>;
+  // Writes a file beside `path`, flushes it to the disk and renames it
+  // over `path`: a crash leaves the old file or the new one, whole.
+  let writeAtomic(path: str, bytes: Slice<u8>): Result<unit, IoError>;
+  // Moves the position to `position` bytes from the start.
+  let seek(mut this, position: u64): Result<unit, IoError>;
+  let position(this): Result<u64, IoError>;
+  let close(move this): Result<unit, IoError>;
+  let drop(mut this): unit;
+  when Reader;
+  when Writer;
+}
+
+// The runtime's files (04 §11.02). `open` gives a handle, or -1; `readByte`
+// gives -1 at the end of the file and -2 when the read failed; the others
+// give 0, or -1 when they failed. `lastError` is the kind of the last
+// failure: 1 not found, 2 permission denied, 3 already exists, 4 a
+// directory, 5 interrupted, and 1,000 more than the system's error number
+// otherwise. `io` only.
+type RawFile = {}
+
+impl RawFile = {
+  @effects(io, block)
+  let open(path: str, mode: u32): i64;
+  @effects(io, block)
+  let readByte(handle: i64): i32;
+  @effects(io, block)
+  let writeByte(handle: i64, b: u8): i32;
+  @effects(io, block)
+  let seek(handle: i64, position: u64): i32;
+  @effects(io)
+  let position(handle: i64): i64;
+  @effects(io, block)
+  let flush(handle: i64): i32;
+  @effects(io, block)
+  let sync(handle: i64): i32;
+  @effects(io)
+  let close(handle: i64): i32;
+  @effects(io, block)
+  let rename(source: str, target: str): i32;
+  @effects(io, block)
+  let remove(path: str): i32;
+  @effects(io)
+  let lastError(): i32;
 }
 
 // The process the program runs as (02 §07.06.10): its arguments, its

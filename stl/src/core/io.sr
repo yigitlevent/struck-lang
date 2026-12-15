@@ -302,6 +302,197 @@ impl RawConsole = {
   let error(message) { return RawConsole.error(message); }
 }
 
+// The `IoError` of the last `RawFile` operation that failed.
+let fileError(): IoError {
+  let kind = RawFile.lastError();
+
+  if (kind == 1) {
+    return IoError.NotFound;
+  }
+
+  if (kind == 2) {
+    return IoError.PermissionDenied;
+  }
+
+  if (kind == 3) {
+    return IoError.AlreadyExists;
+  }
+
+  if (kind == 4) {
+    return IoError.IsADirectory;
+  }
+
+  if (kind == 5) {
+    return IoError.Interrupted;
+  }
+
+  return IoError.Other { code: kind - 1000 };
+}
+
+// `Ok`, or the last failure when `status` is negative.
+let fileStatus(status: i32): Result<unit, IoError> {
+  if (status < 0) {
+    return Result.Err { error: fileError() };
+  }
+
+  return Result.Ok { value: () };
+}
+
+// Opens `path` as `mode` asks, writes `bytes` and closes it.
+let writeWhole(path: str, mode: FileMode, bytes: Slice<u8>, sync: bool): Result<unit, IoError> {
+  let mut file = File.open(path, mode) |> try;
+  file.writeAll(bytes) |> try;
+
+  if (sync) {
+    fileStatus(RawFile.flush(file.handle)) |> try;
+    fileStatus(RawFile.sync(file.handle)) |> try;
+  }
+
+  return file.close();
+}
+
+impl File = {
+  let open(path, mode) {
+    let code: u32 = match (mode) {
+      | FileMode.Read => { 0u32 }
+      | FileMode.Write => { 1u32 }
+      | FileMode.Append => { 2u32 }
+      | FileMode.ReadWrite => { 3u32 }
+    };
+    let handle = RawFile.open(path, code);
+
+    if (handle < 0) {
+      return Result.Err { error: fileError() };
+    }
+
+    return Result.Ok { value: File { handle: handle } };
+  }
+
+  let readBytes(path) {
+    let mut file = File.open(path, FileMode.Read) |> try;
+    let mut bytes: Vec<u8> = Vec.new();
+    file.readAll(mut bytes) |> try;
+    file.close() |> try;
+    return Result.Ok { value: bytes };
+  }
+
+  let readText(path) {
+    let bytes = File.readBytes(path) |> try;
+
+    return match (String.fromUtf8(move bytes)) {
+      | Result.Ok ok => { Result.Ok { value: ok.value } }
+      | Result.Err err => { Result.Err { error: IoError.InvalidData } }
+    };
+  }
+
+  let writeText(path, text) {
+    let mut file = File.open(path, FileMode.Write) |> try;
+
+    for (let b in String.bytes(text)) {
+      fileStatus(RawFile.writeByte(file.handle, b)) |> try;
+    }
+
+    return file.close();
+  }
+
+  let writeBytes(path, bytes) { return writeWhole(path, FileMode.Write, bytes, false); }
+  let append(path, bytes) { return writeWhole(path, FileMode.Append, bytes, false); }
+
+  let writeAtomic(path, bytes) {
+    let temporary: String = "{path}.struck-new";
+
+    match (writeWhole(temporary, FileMode.Write, bytes, true)) {
+      | Result.Ok ok => {}
+      | Result.Err err => {
+          RawFile.remove(temporary);
+          return Result.Err { error: err.error };
+        }
+    };
+
+    if (RawFile.rename(temporary, path) < 0) {
+      let error = fileError();
+      RawFile.remove(temporary);
+      return Result.Err { error: error };
+    }
+
+    return Result.Ok { value: () };
+  }
+
+  let seek(this, position) { return fileStatus(RawFile.seek(this.handle, position)); }
+
+  let position(this) {
+    let at = RawFile.position(this.handle);
+
+    if (at < 0) {
+      return Result.Err { error: fileError() };
+    }
+
+    return Result.Ok { value: u64.fromLossy(at) };
+  }
+
+  let close(this) {
+    let mut file = this;
+    let handle = file.handle;
+    file.handle = -1;
+    return fileStatus(RawFile.close(handle));
+  }
+
+  let drop(this) {
+    if (this.handle >= 0) {
+      RawFile.close(this.handle);
+    }
+  }
+
+  when Reader {
+    let read(this, into) {
+      let mut n: usize = 0;
+
+      while (n < Slice.len(into)) {
+        let b = RawFile.readByte(this.handle);
+
+        if (b == -1) {
+          return Result.Ok { value: n };
+        }
+
+        if (b < -1) {
+          return Result.Err { error: fileError() };
+        }
+
+        into[n] = u8.fromLossy(b);
+        n = n + 1;
+      }
+
+      return Result.Ok { value: n };
+    }
+  }
+
+  when Writer {
+    let write(this, bytes) {
+      for (let b in bytes) {
+        fileStatus(RawFile.writeByte(this.handle, b)) |> try;
+      }
+
+      return Result.Ok { value: Slice.len(bytes) };
+    }
+
+    let flush(this) { return fileStatus(RawFile.flush(this.handle)); }
+  }
+}
+
+impl RawFile = {
+  let open(path, mode) { return RawFile.open(path, mode); }
+  let readByte(handle) { return RawFile.readByte(handle); }
+  let writeByte(handle, b) { return RawFile.writeByte(handle, b); }
+  let seek(handle, position) { return RawFile.seek(handle, position); }
+  let position(handle) { return RawFile.position(handle); }
+  let flush(handle) { return RawFile.flush(handle); }
+  let sync(handle) { return RawFile.sync(handle); }
+  let close(handle) { return RawFile.close(handle); }
+  let rename(source, target) { return RawFile.rename(source, target); }
+  let remove(path) { return RawFile.remove(path); }
+  let lastError() { return RawFile.lastError(); }
+}
+
 impl Process = {
   let args() {
     let mut all: Vec<String> = Vec.new();

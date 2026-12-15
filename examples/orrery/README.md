@@ -18,14 +18,16 @@ report
 repeat 3 { run 400 report }
 ```
 
-Struck has no file input, so this script is built in `src/main.sr`, next
-to a broken one that shows the error path.
+This script is `data/good.orbit`; `data/broken.orbit`, beside it, shows
+the error path. The program reads both from the working folder, so run it
+from `examples/orrery`.
 
 ## Run it
 
 ```sh
-struck build --root examples/orrery --link c/host.c
-examples/orrery/.out/x86_64-unknown-linux-gnu/debug/orrery
+cd examples/orrery
+struck build --link c/host.c
+.out/x86_64-unknown-linux-gnu/debug/orrery
 ```
 
 Inside the project, `struck run start` does both. The build needs `clang`.
@@ -37,6 +39,7 @@ Inside the project, `struck run start` does both. The build needs `clang`.
 examples/orrery/
 ├── struck.json         the manifest; `start` builds with the link flags
 ├── c/host.c            the C function that reads the bodies' columns for its digest
+├── data/               the scripts: good.orbit, and broken.orbit for the error path
 ├── types/              every type lives here (.srd)
 │   ├── world.srd       BodyKind, table Body, table Event, World, Summary
 │   ├── pilot.srd       trait Autopilot, its three impls, Pilot ↔ src/pilot.sr
@@ -44,7 +47,7 @@ examples/orrery/
 │   ├── journal.srd     Journal, with a destructor             ↔ src/journal.sr
 │   └── script.srd      Token, ScriptError, OrderWord, CommandWord, Order, Command
 └── src/                implementations (.sr), one module per file
-    ├── main.sr         the scripts, command execution, reports
+    ├── main.sr         loading the scripts, command execution, reports
     ├── script.sr       text → tokens → commands
     ├── physics.sr      one tick: gravity, thrust, integration, crashes
     └── host.sr         the `extern "C"` block and its safe wrappers
@@ -64,6 +67,7 @@ examples/orrery/
 | Stale handles | A crashed ship's row is removed; its pilot's handle then finds nothing and `Vec.retain` drops the pilot |
 | `Event.Crashed` | The removed row's `name` moves into the event: no copy |
 | `script.sr` | Unions with payloads, a word read as a union of string literals (`CommandWord.tryFromText`), exhaustive `match`, tuples as results, `try`, `let rec` for nested `repeat` blocks, a function passed as a value (`skipWhile(bytes, at, isLetter)`) |
+| `load` in `main.sr` | `File.readText` (02 §07.06.21): a missing file is an `IoError` written to the journal, and `main` returns 1 |
 | `read` in `main.sr` | An `Arena`: the bytes and tokens of a script are freed together |
 | `nameOf` | A returned borrow with two sources, `registry` and `fallback` |
 | `report` | A partial application, `cell($, 9)`; string literals with parts (`"tick {world.tick}: {stars}, …"`); fixed decimals (`x.toFixed(2)`) and columns (`String.padLeft`, `String.padRight`) |
@@ -143,9 +147,7 @@ Each of these checks, or should; the list is what the example avoided.
   number by value.
 - **A loop over a `Slice<str>`.** `for (let part in parts) { String.push(mut text, part); }`
   is T0002 ("expected `str`, found `str`"), and with `"{part}\n"` it checks
-  but the native build fails IR verification, so each script pushes its
-  lines one call at a time.
+  but the native build fails IR verification.
 - **No `break`, `continue` or `else if`.** Blocks may nest at most 4
   levels (P0027), so the lexer reads one token per call (`lexAt`) and
   returns early, and `fly` hands a pilot's turn to `steerTowards`.
-- **No file input.** The scripts are built in `main.sr`.

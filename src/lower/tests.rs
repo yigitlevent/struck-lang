@@ -564,9 +564,9 @@ const PLACEHOLDER_SAMPLES: &[(&str, &str, &str)] = &[
 /// The types whose placeholder bodies only the prelude's own bodies call:
 /// the memory under the collections, the shared types and threads. The
 /// samples reach them through `Vec`, `String`, `Table`, `Rc`, `Cell`,
-/// `Thread`, `Process`, `Env`, `Console`, `Net`, `Instant` and
+/// `Thread`, `Process`, `Env`, `Console`, `File`, `Net`, `Instant` and
 /// `Thread.sleep`.
-const INTERNAL_TYPES: [&str; 10] = [
+const INTERNAL_TYPES: [&str; 11] = [
     "RawBuffer",
     "RawTable",
     "RawHandles",
@@ -575,6 +575,7 @@ const INTERNAL_TYPES: [&str; 10] = [
     "RawThread",
     "RawProcess",
     "RawConsole",
+    "RawFile",
     "RawNet",
     "RawClock",
 ];

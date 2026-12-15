@@ -24,6 +24,7 @@ mod derived;
 mod destructor;
 mod encoding;
 mod ffi_tables;
+mod files;
 mod generic;
 mod io;
 mod literals;
@@ -294,6 +295,10 @@ fn compare_checked(
         }
         assert_eq!(native.output(), run.output, "{level}: standard output");
         assert_eq!(native.errors(), run.errors, "{level}: standard error");
+        assert_eq!(
+            native.changed_files, run.changed_files,
+            "{level}: the files the run made or changed"
+        );
     }
     Some((expected, run.destroyed, run.printed))
 }

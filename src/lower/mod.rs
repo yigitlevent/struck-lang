@@ -30,6 +30,7 @@ mod data;
 mod derived;
 mod drops;
 mod dynamic;
+mod files;
 mod flatten;
 mod foreign_nominals;
 mod foreign_tables;
@@ -967,8 +968,10 @@ fn is_prelude(key: &SymbolKey) -> bool {
 /// or call methods of numbers.
 /// Their bodies are lowered, except the ones that only call themselves:
 /// those operations are compiler-known and wait for a later slice.
-const LOWERED_PRELUDE_TYPES: [&str; 79] = [
+const LOWERED_PRELUDE_TYPES: [&str; 81] = [
     "Sequence",
+    "File",
+    "RawFile",
     "Console",
     "StandardInput",
     "StandardOutput",
@@ -2956,6 +2959,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
                         Primitive::Process(op) => self.raw_process(op, arguments, loc),
                         Primitive::Net(op) => self.raw_net(op, arguments, loc),
                         Primitive::Console(op) => self.raw_console(op, arguments, loc),
+                        Primitive::File(op) => self.raw_file(op, arguments, loc),
                         Primitive::Clock(op) => self.raw_clock(op, arguments, loc),
                         Primitive::Math(op) => self.math(call, op, arguments, loc),
                     };
