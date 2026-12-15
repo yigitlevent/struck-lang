@@ -2649,7 +2649,14 @@ impl<'a> FnLowerer<'_, 'a> {
         lend: bool,
         loc: Loc,
     ) -> Operand {
-        let argument = if lend {
+        // A view of a sub-slice or of text is the view itself (02
+        // §06.01.07 rule 2).
+        let unsized_view = matches!(
+            ty,
+            IrType::Ptr { mutable: false, target }
+                if matches!(**target, IrType::Slice(_) | IrType::Str)
+        );
+        let argument = if lend && !unsized_view {
             self.temp(
                 IrType::ptr(false, ty.clone()),
                 Rvalue::Ref {

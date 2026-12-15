@@ -669,6 +669,12 @@ pub(super) fn schema_type(
     owner: Owner<'_>,
     scope: &PackageScope,
 ) -> Option<SymbolKey> {
+    if let Some(types) = scope.types_named(name) {
+        return types
+            .iter()
+            .find(|key| scope.owner(&key.module) == owner)
+            .cloned();
+    }
     index
         .iter()
         .find(|((module, namespace, symbol), found)| {

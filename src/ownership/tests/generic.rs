@@ -77,6 +77,41 @@ fn rejects_using_a_mutable_reference_while_a_generic_result_holds_it() {
     assert_eq!(count_code(&diagnostics, "O0004"), 1, "{diagnostics:?}");
 }
 
+// 02 §06.01.01 "3. Generic results": a callback whose result is a view gives
+// a view of what it is given, so the generic result views that argument.
+#[test]
+fn rejects_writing_what_a_callback_result_views() {
+    let drive =
+        "let drive<C, T, F: Fn(C, mut usize) -> Option<T>>(source: C, move step: F): Option<T> {\
+                   let mut at: usize = 0; return step(source, mut at); }";
+    for lambda in [
+        "(w: Vec<i32>, mut i: usize) => { let got = Vec.get(w, i); return got; }",
+        "(w: Vec<i32>, mut i: usize) => { return Vec.get(w, i); }",
+    ] {
+        let first =
+            format!("let firstAt(v: Vec<i32>): Option<View<i32>> {{ return drive(v, {lambda}); }}");
+        let kept = check_source(
+            "",
+            &format!(
+                "{drive} {first} let main(): i32 {{ let mut v: Vec<i32> = Vec.from([1, 2]);\
+                   let x = firstAt(v); Vec.push(mut v, 8);\
+                   return match (x) {{ | Option.Some {{ value }} => {{ value }} | Option.None => {{ 0 }} }}; }}"
+            ),
+        );
+        assert_eq!(count_code(&kept, "O0004"), 1, "{lambda}: {kept:?}");
+        let done = check_source(
+            "",
+            &format!(
+                "{drive} {first} let main(): i32 {{ let mut v: Vec<i32> = Vec.from([1, 2]);\
+                   let x = firstAt(v);\
+                   let got = match (x) {{ | Option.Some {{ value }} => {{ value }} | Option.None => {{ 0 }} }};\
+                   Vec.push(mut v, 8); return got; }}"
+            ),
+        );
+        assert!(done.is_empty(), "{lambda}: {done:?}");
+    }
+}
+
 #[test]
 fn accepts_a_generic_result_after_its_last_use_or_without_references() {
     let generic = "let id<T>(move x: T): T { return x; }\

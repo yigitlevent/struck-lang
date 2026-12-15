@@ -1160,6 +1160,9 @@ struct FnLowerer<'l, 'a> {
     bind_log: Option<Vec<(NodeKey, u32, Option<Place>)>>,
     /// The derived method being lowered, if this is one.
     derived: Option<derived::DerivedBody>,
+    /// While the place an assignment writes is lowered: an index on its
+    /// path into a user type calls `indexMut`, not `index` (01 §05.04).
+    writing: bool,
 }
 
 /// `None` when the code diverged: the current block ended in a return,
@@ -1199,6 +1202,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             chains: Vec::new(),
             bind_log: None,
             derived: None,
+            writing: false,
         };
         let key = this.key(function.id);
         let typed = &this.cx.checked.analysis.types;
@@ -1307,6 +1311,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             chains: Vec::new(),
             bind_log: None,
             derived: None,
+            writing: false,
         }
     }
 
@@ -2307,7 +2312,10 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
 
     /// The place an assignment writes.
     fn target(&mut self, target: &'a Expression) -> Lowered<Place> {
-        match self.place(target)? {
+        let outer = std::mem::replace(&mut self.writing, true);
+        let place = self.place(target);
+        self.writing = outer;
+        match place? {
             Some((place, _)) => Ok(place),
             None => Err(self.unsupported(target.span, "an assignment to a temporary")),
         }

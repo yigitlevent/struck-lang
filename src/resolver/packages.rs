@@ -24,6 +24,11 @@ pub(crate) struct PackageScope {
     packages: BTreeMap<String, Vec<String>>,
     direct: Vec<String>,
     direct_dev: Vec<String>,
+    /// The types outside the prelude and the builtins, by name, in module
+    /// order, once the project's symbols are collected: a lookup by name
+    /// reads it instead of walking every symbol (04 §11.01.03 "What the
+    /// numbers say").
+    types: Option<BTreeMap<String, Vec<crate::resolver::SymbolKey>>>,
 }
 
 impl PackageScope {
@@ -36,7 +41,32 @@ impl PackageScope {
                 .collect(),
             direct: packages.direct.clone(),
             direct_dev: packages.direct_dev.clone(),
+            types: None,
         }
+    }
+
+    /// Keeps the type symbols of `index` by name, for [`Self::types_named`].
+    pub(super) fn index_types(&mut self, index: &super::SymbolIndex) {
+        let mut types: BTreeMap<String, Vec<crate::resolver::SymbolKey>> = BTreeMap::new();
+        for ((module, namespace, name), symbol) in index {
+            if *namespace == super::Namespace::Type
+                && module != crate::project::PRELUDE_MODULE
+                && module != "builtin"
+            {
+                types
+                    .entry(name.clone())
+                    .or_default()
+                    .push(symbol.key.clone());
+            }
+        }
+        self.types = Some(types);
+    }
+
+    /// The types named `name` outside the prelude and the builtins, in
+    /// module order; `None` before [`Self::index_types`].
+    pub(super) fn types_named(&self, name: &str) -> Option<&[crate::resolver::SymbolKey]> {
+        let types = self.types.as_ref()?;
+        Some(types.get(name).map_or(&[], Vec::as_slice))
     }
 
     /// The owner of a module, by its path.

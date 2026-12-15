@@ -503,3 +503,28 @@ fn accepts_a_long_array_filled_and_vec_from_natively() {
         );
     }
 }
+
+// 01 §05.04: `d[i]` on a type with its own `Index` and `IndexMut` impls
+// calls them, read and written, as the interpreter does.
+#[test]
+fn accepts_indexing_a_user_type_natively() {
+    returns_fixture("collections/valid/deque-index", "2390");
+    returns_project(
+        "type Grid = { a: i32; b: i32; c: i32; }\
+         impl Grid = { when Index<usize> { type Output = i32; let index(this, at: usize): View<i32>; } }\
+         impl Grid = { when IndexMut<usize> { type Output = i32; let indexMut(mut this, at: usize): ViewMut<i32>; } }",
+        "impl Grid = { when Index<usize> { let index(this, at) {\
+           return if (at == 0) { this.a } else if (at == 1) { this.b } else { this.c };\
+         } } }\
+         impl Grid = { when IndexMut<usize> { let indexMut(this, at) {\
+           return if (at == 0) { this.a } else if (at == 1) { this.b } else { this.c };\
+         } } }\
+         let main(): i32 {\
+           let mut g = Grid { a: 10; b: 20; c: 30; };\
+           g[2] = 7;\
+           g[0] += 5;\
+           return g[0] * 100 + g[1] + g[2];\
+         }",
+        "1527",
+    );
+}

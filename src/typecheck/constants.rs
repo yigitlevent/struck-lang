@@ -762,9 +762,26 @@ impl<'a> TypeChecker<'a> {
                 effects: *effects,
                 capabilities: *capabilities,
             },
-            Type::Reference { mutable, target } => Type::Reference {
-                mutable: *mutable,
-                target: Box::new(self.resolve_type(target)),
+            Type::Reference { mutable, target } => match self.resolve_type(target) {
+                // `View<T>` at `T = Slice<U>` or `str` is the view itself,
+                // as `substitute` gives it for a type parameter (02
+                // §06.01.07).
+                Type::Reference {
+                    mutable: false,
+                    target: inner,
+                } if !*mutable
+                    && matches!(**target, Type::Variable(_))
+                    && super::generics::is_unsized_view_target(&inner) =>
+                {
+                    Type::Reference {
+                        mutable: false,
+                        target: inner,
+                    }
+                }
+                resolved => Type::Reference {
+                    mutable: *mutable,
+                    target: Box::new(resolved),
+                },
             },
             Type::Named(key, arguments) => Type::Named(
                 key.clone(),

@@ -418,6 +418,10 @@ pub struct TypeCheckOutput {
     /// `local_types`, and its result (for lowering).
     pub method_types: BTreeMap<NodeKey, Type>,
     pub expressions: Vec<TypedExpression>,
+    /// Each node's first record in `expressions`, by position, built on
+    /// first use: the semantic model finds a closure's lambda by it
+    /// (04 §11.01.03 "What the numbers say").
+    pub expression_positions: std::sync::OnceLock<HashMap<NodeKey, usize>>,
     /// Each lambda's captures, with kinds from the captured types and uses.
     pub captures: BTreeMap<NodeKey, Vec<crate::resolver::Capture>>,
     /// Each generic declaration's uses with their type arguments.
@@ -798,6 +802,7 @@ impl<'a> TypeChecker<'a> {
             local_types,
             method_types,
             expressions: self.output.expressions,
+            expression_positions: std::sync::OnceLock::new(),
             captures: self.output.captures,
             instantiations: self.output.instantiations,
             type_arguments: self.output.type_arguments,
@@ -1496,6 +1501,20 @@ fn callable_parts(ty: &Type) -> Option<(Vec<Type>, Type)> {
 }
 
 impl TypeCheckOutput {
+    /// The first record of `node` in `expressions`.
+    pub fn expression_of(&self, node: NodeKey) -> Option<&TypedExpression> {
+        let positions = self.expression_positions.get_or_init(|| {
+            let mut positions = HashMap::new();
+            for (position, expression) in self.expressions.iter().enumerate() {
+                positions.entry(expression.node).or_insert(position);
+            }
+            positions
+        });
+        positions
+            .get(&node)
+            .and_then(|position| self.expressions.get(*position))
+    }
+
     /// The type of each expression the source writes, once, as the checker
     /// found it: without the nodes [`elaborate::elaborate`] adds, and
     /// without the type a view `let` gives a use after (02 §06.01.04).

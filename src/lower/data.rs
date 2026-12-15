@@ -147,7 +147,7 @@ impl<'a> FnLowerer<'_, 'a> {
                 if let Some(found) = self.flattened_read(expression)? {
                     return Ok(Some(found));
                 }
-                self.index_place(value, index, false, expression.span)
+                self.index_place(expression, value, index, false)
             }
             _ => Ok(None),
         }

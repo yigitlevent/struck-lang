@@ -657,7 +657,7 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
             .types
             .type_arguments
             .get(&self.key(callee.id))?;
-        let lending: BTreeSet<usize> = signature
+        let mut lending: BTreeSet<usize> = signature
             .result
             .iter()
             .copied()
@@ -667,6 +667,15 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
                     .is_some_and(|(_, ty)| crate::typecheck::holds_borrow(ty))
             })
             .collect();
+        // A callback whose result gives such a view can view what it is
+        // given: `step(source, …)` returns a view of `source`.
+        let given: Vec<usize> = signature
+            .callbacks
+            .iter()
+            .filter(|(result, _)| !result.is_disjoint(&lending))
+            .flat_map(|(_, given)| given.iter().copied())
+            .collect();
+        lending.extend(given);
         Some(
             signature
                 .parameters

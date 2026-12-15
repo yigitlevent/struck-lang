@@ -242,7 +242,7 @@ pub fn resolve_project(project: &Project) -> ResolvedProject {
     // The dependencies' modules and the prelude go last, so the project's
     // own modules keep their ids.
     let prelude = crate::project::prelude_modules(project);
-    let scope = packages::PackageScope::new(&project.packages);
+    let mut scope = packages::PackageScope::new(&project.packages);
     for source_module in project
         .modules
         .iter()
@@ -294,6 +294,7 @@ pub fn resolve_project(project: &Project) -> ResolvedProject {
     for module in &output.modules {
         collect_module_symbols(module, &mut index, &mut output.diagnostics);
     }
+    scope.index_types(&index);
 
     let imports = collect_imports(
         &output.modules,

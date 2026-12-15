@@ -175,6 +175,7 @@ impl<'a> FnLowerer<'_, 'a> {
                 chains: Vec::new(),
                 bind_log: None,
                 derived: None,
+                writing: false,
             };
             let at = body.loc(call.span);
             body.new_block();

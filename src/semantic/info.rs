@@ -562,12 +562,7 @@ pub(super) fn type_expr_from_type(checked: &TypeCheckOutput, ty: &Type) -> Optio
             result,
             ..
         } => TypeExpr::Closure {
-            lambda: checked
-                .expressions
-                .iter()
-                .find(|expression| expression.node == *lambda)?
-                .range
-                .clone(),
+            lambda: checked.expression_of(*lambda)?.range.clone(),
             parameters: parameters.iter().map(convert).collect::<Option<Vec<_>>>()?,
             result: Box::new(convert(result)?),
         },

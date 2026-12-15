@@ -132,6 +132,7 @@ impl<'a> FnLowerer<'_, 'a> {
             chains: Vec::new(),
             bind_log: None,
             derived: None,
+            writing: false,
         };
         // The function has the position of the value that named it.
         let at = body.loc(span);
