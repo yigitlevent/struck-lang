@@ -30,4 +30,4 @@ What Struck leaves out, in one table so nothing is proposed again without a new 
 | Layout-independent row access: one trait over `Vec<P>` and `Table<P>`, or a tool that rewrites accesses when a `Vec` becomes a `Table` | Dropped | Never decided. Layout is a design decision made up front, and no project was found that had to change it late. T0067 stays an error. |
 | Measuring each language change by rewriting `examples/calculator/` and counting its lines and tokens | Dropped | A process note, not work. Row 70 measures the same for tests. |
 | A guide tip: a token union with a nested payload-free union (`TokenKind = \| Number \| Name \| Symbol { symbol: Symbol }`) keeps each exhaustive `match` to three arms instead of twelve | Dropped | A writing tip, not work. |
-| The codebase review's verdict of 2026-12-08, a table of how far each design goal was met | Dropped | A snapshot of one day. Its findings are rows 20, 63, 72, 83 and 231. |
+| The codebase review's verdict of 2026-12-08, a table of how far each design goal was met | Dropped | A snapshot of one day. Its findings are rows 20, 72, 83, 231 and 341. |

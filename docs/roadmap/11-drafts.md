@@ -10,7 +10,7 @@
 - [Functional programming](#functional-programming): FP §5 and §13
 - [Testing](#testing): Testing §5 to §9
 - [Future extensions](#future-extensions)
-- [From the codebase review](#from-the-codebase-review-rows-20-63-72-231)
+- [From the codebase review](#from-the-codebase-review-rows-20-72-231-341)
 
 ## Index
 
@@ -29,7 +29,7 @@
 | [Allocation-failure sweeps in tests](#allocation-failure-sweeps-in-tests-row-234) | 234 |
 | [Abort cleanup](#abort-cleanup-row-236) | 236 |
 | [UI components for `wasm32-browser`](#ui-components-for-wasm32-browser-row-237) | 237 |
-| [From the codebase review](#from-the-codebase-review-rows-20-63-72-231) | 20, 63, 72, 231 |
+| [From the codebase review](#from-the-codebase-review-rows-20-72-231-341) | 20, 72, 231, 341 |
 
 ## Functional programming
 
@@ -358,13 +358,13 @@ C strings need a type that knows where they end. As Zig's `[:0]u8` does, a null-
 3. **SAI.** `type.inspect`'s `table: { handles }` (1.6.0) would move to the container type, and removing the field is a breaking SAI change.
 4. **What changes.** Parser (`TableOptions`), `src/typecheck/tables.rs`, the interpreter's `Handles`, T0068 in the catalog, the `tables/` fixtures, docs 01, 02 and 06, and the TextMate grammar. Estimate: half a day to a day.
 
-## From the codebase review (rows 20, 63, 72, 231)
+## From the codebase review (rows 20, 72, 231, 341)
 
 A review of the compiler on 2026-12-08 judged `src/` against the goals in [01 §02.01](../design/01-foundation/02.01-design-goals.md). These of its findings are roadmap rows, and each row holds the finding's detail.
 
 | Finding | Row |
 | --- | --- |
-| Any change re-checks the whole project, so check time becomes typing latency in an editor | 63 |
+| Any change re-checks the whole project, so check time becomes typing latency in an editor | 341 |
 | `SymbolKey` holds strings and is cloned about 1,600 times outside tests | 72 |
 | WebAssembly is called a first-class target and nothing builds for it | 20 |
 | A function nothing reaches is checked but never lowered, so a library's backend errors and IR-based facts depend on what it exports | 231 |
