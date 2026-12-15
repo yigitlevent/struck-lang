@@ -16,11 +16,13 @@
 #include <limits.h>
 #include <math.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/random.h>
+#include <sys/ucontext.h>
 #include <unistd.h>
 
 int32_t struck_entry(void);
@@ -97,6 +99,85 @@ _Noreturn void struck_abort(int32_t kind, const char *at, const char *message,
   write_backtrace();
   fflush(stderr);
   _Exit(101);
+}
+
+/* A stack overflow (03 §09.05). Each thread runs its signal handlers on a
+ * stack of its own, so a fault past the end of its stack still reaches
+ * `stack_fault`. A fault within `STACK_FAULT_REACH` of the stack pointer
+ * is an overflow: reported as an abort, status 101. Any other fault, or
+ * one on a platform whose stack pointer the handler can't read, ends the
+ * program as it would without the handler. */
+#define SIGNAL_STACK_SIZE 65536
+#define STACK_FAULT_REACH 65536
+
+static uintptr_t fault_stack_pointer(void *context)
+{
+  ucontext_t *state = context;
+#if defined(__linux__) && defined(__x86_64__)
+  return (uintptr_t)state->uc_mcontext.gregs[REG_RSP];
+#elif defined(__linux__) && defined(__aarch64__)
+  return (uintptr_t)state->uc_mcontext.sp;
+#elif defined(__APPLE__) && defined(__aarch64__)
+  return (uintptr_t)state->uc_mcontext->__ss.__sp;
+#elif defined(__APPLE__) && defined(__x86_64__)
+  return (uintptr_t)state->uc_mcontext->__ss.__rsp;
+#else
+  (void)state;
+  return 0;
+#endif
+}
+
+static void stack_fault(int signal_number, siginfo_t *info, void *context)
+{
+  uintptr_t pointer = fault_stack_pointer(context);
+  uintptr_t at = (uintptr_t)info->si_addr;
+  if (pointer != 0 && at + STACK_FAULT_REACH >= pointer && at <= pointer + STACK_FAULT_REACH)
+  {
+    if (__atomic_exchange_n(&aborting, 1, __ATOMIC_SEQ_CST))
+      for (;;)
+        pause();
+    fflush(stdout);
+    static const char report[] = "stack overflow\n";
+    ssize_t written = write(STDERR_FILENO, report, sizeof report - 1);
+    (void)written;
+    _Exit(101);
+  }
+  signal(signal_number, SIG_DFL);
+}
+
+/* Gives the running thread a stack for its signal handlers; the thread
+ * frees it with `signal_stack_end` before it ends. */
+static void *signal_stack_begin(void)
+{
+  stack_t given = {.ss_sp = malloc(SIGNAL_STACK_SIZE), .ss_size = SIGNAL_STACK_SIZE, .ss_flags = 0};
+  if (given.ss_sp != NULL && sigaltstack(&given, NULL) != 0)
+  {
+    free(given.ss_sp);
+    return NULL;
+  }
+  return given.ss_sp;
+}
+
+static void signal_stack_end(void *memory)
+{
+  if (memory == NULL)
+    return;
+  stack_t off = {.ss_sp = NULL, .ss_size = 0, .ss_flags = SS_DISABLE};
+  sigaltstack(&off, NULL);
+  free(memory);
+}
+
+/* Sends a fault on any thread to `stack_fault`, on that thread's signal
+ * stack. */
+static void stack_fault_catch(void)
+{
+  struct sigaction action;
+  memset(&action, 0, sizeof action);
+  action.sa_sigaction = stack_fault;
+  action.sa_flags = SA_SIGINFO | SA_ONSTACK;
+  sigemptyset(&action.sa_mask);
+  sigaction(SIGSEGV, &action, NULL);
+  sigaction(SIGBUS, &action, NULL);
 }
 
 /* Where the latest indirect call was made, set by a module that uses
@@ -1362,7 +1443,9 @@ static void *thread_main(void *argument)
 {
   struck_thread *thread = argument;
   void (*entry)(void *) = (void (*)(void *))(uintptr_t)thread->entry;
+  void *signal_stack = signal_stack_begin();
   entry((void *)(uintptr_t)thread->job);
+  signal_stack_end(signal_stack);
   return NULL;
 }
 
@@ -1520,6 +1603,7 @@ static void *parallel_worker(void *argument)
 {
   (void)argument;
   in_parallel = 1;
+  (void)signal_stack_begin();
   uint64_t seen = 0;
   pthread_mutex_lock(&parallel_lock);
   for (;;)
@@ -1597,6 +1681,8 @@ int main(void)
   const char *limit = getenv("STRUCK_BUDGET");
   if (limit != NULL)
     budget = strtoll(limit, NULL, 10);
+  (void)signal_stack_begin();
+  stack_fault_catch();
   int32_t status = struck_entry();
   fflush(stdout);
 #ifdef STRUCK_STANDALONE

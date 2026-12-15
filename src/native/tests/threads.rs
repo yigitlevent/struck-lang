@@ -377,3 +377,42 @@ fn accepts_a_scoped_thread_with_a_stack_size() {
         "41",
     );
 }
+
+/// Recursion past a stack's end is reported as an abort (03 §09.05), on
+/// the main thread and on a spawned one, at both optimization levels.
+#[test]
+fn rejects_recursion_past_the_stack_with_a_stack_overflow_report() {
+    if !crate::native::clang_available() {
+        return;
+    }
+    let deep = "let deep(n: usize): usize {\
+                  let mut a: Array<usize, 128> = Array.filled(0);\
+                  a[n % 128] = n;\
+                  if (n == 0) { return a[0]; }\
+                  return a[(n * 7) % 128] + deep(n - 1);\
+                }";
+    let mains = [
+        "let main(): usize { return deep(1_000_000_000); }",
+        "let main(): usize {\
+           let h = Thread.spawn(move () => { return deep(1_000_000_000); });\
+           return JoinHandle.join(move h);\
+         }",
+    ];
+    for main in mains {
+        let project = TempProject::with_source("native-stack-overflow", &format!("{deep}{main}"));
+        let loaded = load_project(project.path()).unwrap();
+        let runs = on_large_stack(move || {
+            let checked = check_project(loaded);
+            ["-O0", "-O2"]
+                .map(|level| crate::native::build_and_run(&checked, "main", level, None).unwrap())
+        });
+        for run in runs {
+            assert_eq!(
+                run.report()
+                    .map(|report| report.lines().next().unwrap_or("")),
+                Some("stack overflow"),
+                "{main}: {run:?}"
+            );
+        }
+    }
+}
