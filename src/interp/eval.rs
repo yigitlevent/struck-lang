@@ -2737,9 +2737,17 @@ impl<'a> Interpreter<'a> {
     ) -> Eval<'a, Value<'a>> {
         let range = self.range(expression.span);
         match operator {
-            UnaryOperator::BorrowShared | UnaryOperator::BorrowMutable => {
-                Ok(Value::Ref(self.place_or_temporary(operand)?))
+            // A shared view of text held by value is the text: it can't
+            // change, and the view outlives the place it was read from
+            // (02 §06.01).
+            UnaryOperator::BorrowShared => {
+                let place = self.place_or_temporary(operand)?;
+                match peek(&place)? {
+                    text @ Value::Str(_) => Ok(text),
+                    _ => Ok(Value::Ref(place)),
+                }
             }
+            UnaryOperator::BorrowMutable => Ok(Value::Ref(self.place_or_temporary(operand)?)),
             UnaryOperator::Dereference => {
                 if let Some(place) = self.place(expression)? {
                     return self.read(&place, key, Take::Value);

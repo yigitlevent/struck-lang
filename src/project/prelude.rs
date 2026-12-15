@@ -171,6 +171,10 @@ pub const PRELUDE_NAMES: &[&str] = &[
     "FileMode",
     "File",
     "RawFile",
+    "Path",
+    "EntryKind",
+    "DirectoryEntry",
+    "Directory",
 ];
 
 /// How many layers [`PRELUDE_LAYERS`] names.

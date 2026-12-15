@@ -141,6 +141,7 @@
       - [§07.06.20 Time](design/02-memory/07.06-standard-collection-api/07.06.20-time.md)
       - [§07.06.21 Files](design/02-memory/07.06-standard-collection-api/07.06.21-files.md)
       - [§07.06.22 JSON](design/02-memory/07.06-standard-collection-api/07.06.22-json.md)
+      - [§07.06.23 Paths and directories](design/02-memory/07.06-standard-collection-api/07.06.23-paths-and-directories.md)
     - [§08.01 No mandatory runtime](design/02-memory/08.01-no-mandatory-runtime.md)
     - [§08.02 Standard library layers](design/02-memory/08.02-standard-library-layers/index.md)
       - [§08.02.01 Layers](design/02-memory/08.02-standard-library-layers/08.02.01-layers.md)

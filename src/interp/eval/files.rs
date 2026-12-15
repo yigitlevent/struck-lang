@@ -1,6 +1,8 @@
-//! Files in the interpreter (02 §07.06.21): the run's in-memory files
-//! (04 §11.01.06 "Run inputs"), by handle.
+//! Files and folders in the interpreter (02 §07.06.21, 02 §07.06.23): the
+//! run's in-memory files and folders (04 §11.01.06 "Run inputs"), by handle
+//! or by path.
 
+use super::transform::usize_value;
 use super::*;
 use crate::project::FileOp;
 
@@ -62,6 +64,62 @@ impl<'a> Interpreter<'a> {
                 status(self.inputs.remove_file(&path))
             }
             FileOp::LastError => status(self.inputs.last_file_error()),
+            FileOp::Kind => {
+                let path = self.file_path(&values, 0)?;
+                let follow = matches!(values.get(1), Some(Value::Bool(true)));
+                status(self.inputs.path_kind(&path, follow))
+            }
+            FileOp::Size => {
+                let path = self.file_path(&values, 0)?;
+                Ok(int(self.inputs.file_size(&path), 64))
+            }
+            FileOp::Modified => {
+                let path = self.file_path(&values, 0)?;
+                Ok(int(self.inputs.file_modified(&path), 64))
+            }
+            FileOp::MakeFolder => {
+                let path = self.file_path(&values, 0)?;
+                status(self.inputs.make_folder(&path))
+            }
+            FileOp::RemoveFolder => {
+                let path = self.file_path(&values, 0)?;
+                status(self.inputs.remove_folder(&path))
+            }
+            FileOp::SetPermissions => {
+                let path = self.file_path(&values, 0)?;
+                status(self.inputs.set_permissions(&path))
+            }
+            FileOp::List => {
+                let path = self.file_path(&values, 0)?;
+                Ok(int(self.inputs.list_folder(&path), 64))
+            }
+            FileOp::Current => Ok(int(self.inputs.current_folder(), 64)),
+            FileOp::Canonical => {
+                let path = self.file_path(&values, 0)?;
+                Ok(int(self.inputs.canonical_path(&path), 64))
+            }
+            FileOp::NameLength => {
+                let index = collections::index_of(values.first().unwrap_or(&Value::Unit))?;
+                match self.inputs.names().get(index) {
+                    Some(name) => Ok(usize_value(name.len())),
+                    None => fault(format!("no name {index} listed")),
+                }
+            }
+            FileOp::NameByte => {
+                let index = collections::index_of(values.first().unwrap_or(&Value::Unit))?;
+                let at = collections::index_of(values.get(1).unwrap_or(&Value::Unit))?;
+                match self.inputs.names().get(index).and_then(|name| name.get(at)) {
+                    Some(byte) => Ok(Value::Int(
+                        i128::from(*byte),
+                        IntType::of(&Type::Integer {
+                            signed: false,
+                            bits: 8,
+                        })
+                        .expect("u8"),
+                    )),
+                    None => fault("a `RawFile` name byte past the name"),
+                }
+            }
         }
     }
 

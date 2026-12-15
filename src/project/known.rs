@@ -590,8 +590,9 @@ pub enum ConsoleOp {
     Error,
 }
 
-/// `RawFile`'s operations (02 §07.06.21): files by handle, a byte at a
-/// time, and the kind of the last failure.
+/// `RawFile`'s operations (02 §07.06.21, 02 §07.06.23): files by handle,
+/// a byte at a time, the kind of the last failure, and what a path is,
+/// its size and time, folders, and the names a listing keeps.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FileOp {
     Open,
@@ -605,6 +606,17 @@ pub enum FileOp {
     Rename,
     Remove,
     LastError,
+    Kind,
+    Size,
+    Modified,
+    MakeFolder,
+    RemoveFolder,
+    SetPermissions,
+    List,
+    Current,
+    Canonical,
+    NameLength,
+    NameByte,
 }
 
 /// `RawClock`'s operations (02 §07.06.20): the monotonic and the system
@@ -926,6 +938,25 @@ pub const PRIMITIVES: &[(&str, &str, Primitive)] = &[
     ("RawFile", "rename", Primitive::File(FileOp::Rename)),
     ("RawFile", "remove", Primitive::File(FileOp::Remove)),
     ("RawFile", "lastError", Primitive::File(FileOp::LastError)),
+    ("RawFile", "kind", Primitive::File(FileOp::Kind)),
+    ("RawFile", "size", Primitive::File(FileOp::Size)),
+    ("RawFile", "modified", Primitive::File(FileOp::Modified)),
+    ("RawFile", "makeFolder", Primitive::File(FileOp::MakeFolder)),
+    (
+        "RawFile",
+        "removeFolder",
+        Primitive::File(FileOp::RemoveFolder),
+    ),
+    (
+        "RawFile",
+        "setPermissions",
+        Primitive::File(FileOp::SetPermissions),
+    ),
+    ("RawFile", "list", Primitive::File(FileOp::List)),
+    ("RawFile", "current", Primitive::File(FileOp::Current)),
+    ("RawFile", "canonical", Primitive::File(FileOp::Canonical)),
+    ("RawFile", "nameLength", Primitive::File(FileOp::NameLength)),
+    ("RawFile", "nameByte", Primitive::File(FileOp::NameByte)),
     (
         "RawClock",
         "monotonic",
@@ -1233,6 +1264,9 @@ pub const DERIVING_PRELUDE_TYPES: &[&str] = &[
     "Date",
     "Time",
     "DateTime",
+    "Path",
+    "EntryKind",
+    "DirectoryEntry",
 ];
 
 /// The names a `@derive(…)` written from habit may give that a type has
@@ -1332,6 +1366,10 @@ pub const LAYERS: &[(&str, crate::project::manifest::StlLayer)] = {
         ("FileMode", Io),
         ("File", Io),
         ("RawFile", Io),
+        ("Path", Io),
+        ("EntryKind", Io),
+        ("DirectoryEntry", Io),
+        ("Directory", Io),
         ("AtomicBool", Concurrent),
         ("AtomicI32", Concurrent),
         ("AtomicU32", Concurrent),

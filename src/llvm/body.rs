@@ -397,17 +397,22 @@ impl FnEmitter<'_, '_> {
                 self.line(format!("store i32 {index}, ptr {address}"));
                 Ok(())
             }
-            // A borrow of a `dyn` value is the fat pointer that reaches it.
+            // A borrow of a `dyn` value, text or a slice is the fat pointer
+            // that reaches it, length or table included.
             Rvalue::Ref { place: target, .. }
                 if target.projections.last() == Some(&Projection::Deref)
-                    && matches!(self.address(target)?.1, IrType::Dyn(_)) =>
+                    && matches!(
+                        self.address(target)?.1,
+                        IrType::Dyn(_) | IrType::Str | IrType::Slice(_)
+                    ) =>
             {
                 let mut holder = target.clone();
                 holder.projections.pop();
-                let (from, _) = self.address(&holder)?;
-                let fat = self.value(format!("load {{ ptr, ptr }}, ptr {from}"));
+                let (from, ty) = self.address(&holder)?;
+                let fat_type = llvm_type(&ty)?;
+                let fat = self.value(format!("load {fat_type}, ptr {from}"));
                 let (address, _) = self.address(place)?;
-                self.line(format!("store {{ ptr, ptr }} {fat}, ptr {address}"));
+                self.line(format!("store {fat_type} {fat}, ptr {address}"));
                 Ok(())
             }
             Rvalue::Ref { place: target, .. } => {

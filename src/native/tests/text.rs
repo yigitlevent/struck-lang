@@ -2,7 +2,7 @@
 //! `text/valid/` fixture returns, natively, the text its manifest entry pins
 //! for the interpreter.
 
-use super::{aborts, returns_project};
+use super::{aborts, returns, returns_project};
 
 /// Runs the fixture natively and compares with its pinned run.
 fn returns_pinned(name: &str) {
@@ -137,4 +137,19 @@ fn accepts_a_float_round_trip_of_ten_thousand_patterns_natively() {
 #[test]
 fn accepts_utf8_decoding_of_valid_invalid_and_truncated_bytes_natively() {
     returns_pinned("utf8-decoding");
+}
+
+#[test]
+fn accepts_a_matched_optional_view_natively() {
+    returns(
+        "let make(text: str): Option<str> { return Option.Some { value: text }; }\
+         let cut(text: str): str {\
+           return match (make(text)) {\
+             | Option.Some some => { some.value }\
+             | Option.None => { \"\" }\
+           };\
+         }\
+         let main(): usize { return String.len(cut(\"bcd\")); }",
+        "3",
+    );
 }

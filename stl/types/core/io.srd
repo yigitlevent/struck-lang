@@ -280,8 +280,80 @@ impl File = {
   let position(this): Result<u64, IoError>;
   let close(move this): Result<unit, IoError>;
   let drop(mut this): unit;
+  // A file is there, not a folder; links are followed.
+  let exists(path: str): bool;
+  // Removes a file or a link; `IsADirectory` for a folder.
+  let remove(path: str): Result<unit, IoError>;
+  let rename(source: str, target: str): Result<unit, IoError>;
+  let size(path: str): Result<u64, IoError>;
+  let modified(path: str): Result<DateTime, IoError>;
+  // Sets the POSIX mode bits, such as `0o755`.
+  let setPermissions(path: str, mode: u32): Result<unit, IoError>;
   when Reader;
   when Writer;
+}
+
+// Text whose parts are split by `/` (02 §07.06.23). It has `Eq`, `Ord`,
+// `Hash` and `Show` from its text.
+type Path = {
+  pub text: String;
+}
+
+impl Path = {
+  let of(text: str): Path;
+  // `part` when it is absolute or `this` is empty, else `this` and `part`
+  // with one `/` between.
+  let join(this, part: str): Path;
+  // As Rust's `Path::parent`: `a/b` gives `a`, `a` gives the empty path,
+  // and `/` and the empty path give `None`.
+  let parent(this): Option<Path>;
+  // The last part; `None` for the empty path, `/` and a last part `..`.
+  let fileName(this): Option<String>;
+  // What follows the last `.` of the file name; `None` when the name has
+  // no `.` or only its first.
+  let extension(this): Option<String>;
+  let isAbsolute(this): bool;
+  let isRelative(this): bool;
+  // The real absolute path: links followed, `.` and `..` gone.
+  let canonical(this): Result<Path, IoError>;
+}
+
+// What a folder holds, as `Directory.list` tells it (02 §07.06.23).
+type EntryKind =
+  | Regular
+  | Folder
+  | Link
+  | Other;
+
+// An entry of a folder: its name, its path (the folder joined with the
+// name) and its kind, which does not follow a link.
+type DirectoryEntry = {
+  pub name: String;
+  pub path: Path;
+  pub kind: EntryKind;
+}
+
+// Folders (02 §07.06.23).
+type Directory = {}
+
+impl Directory = {
+  // The entries sorted by name, bytewise, without `.` and `..`.
+  let list(path: str): Result<Vec<DirectoryEntry>, IoError>;
+  // Makes the missing parents too; a folder already there is `Ok` and a
+  // file is `AlreadyExists`.
+  let create(path: str): Result<unit, IoError>;
+  // The folder and all it holds; a link inside is removed, never followed.
+  let remove(path: str): Result<unit, IoError>;
+  // A folder is there; links are followed.
+  let exists(path: str): bool;
+  let current(): Result<Path, IoError>;
+  // `$TMPDIR` when it is set and absolute, else `/tmp`.
+  let temporary(): Path;
+  // The folders of the user's data, configuration and cache for `app`;
+  // `NotFound` when neither the `XDG_` variable nor `HOME` gives a base.
+  let userData(app: str): Result<Path, IoError>;
+  let userConfig(app: str): Result<Path, IoError>;
+  let userCache(app: str): Result<Path, IoError>;
 }
 
 // The runtime's files (04 §11.02). `open` gives a handle, or -1; `readByte`
@@ -315,6 +387,38 @@ impl RawFile = {
   let remove(path: str): i32;
   @effects(io)
   let lastError(): i32;
+  // What `path` is, links followed when `follow`: 1 a file, 2 a folder,
+  // 3 a link, 4 another kind; -1 when it failed.
+  @effects(io, block)
+  let kind(path: str, follow: bool): i32;
+  // A file's size in bytes, -1 when it failed; `IsADirectory` for a folder.
+  @effects(io, block)
+  let size(path: str): i64;
+  // The modification time in nanoseconds since 1970; the least `i64` when
+  // it failed.
+  @effects(io, block)
+  let modified(path: str): i64;
+  @effects(io, block)
+  let makeFolder(path: str): i32;
+  // Removes an empty folder.
+  @effects(io, block)
+  let removeFolder(path: str): i32;
+  @effects(io, block)
+  let setPermissions(path: str, mode: u32): i32;
+  // Each of these three keeps a list of names for the thread, which
+  // `nameLength` and `nameByte` read: `list` the names in a folder, sorted
+  // bytewise, `current` the working folder and `canonical` the real path.
+  // They give the count (`canonical` 1), or -1 when they failed.
+  @effects(io, block)
+  let list(path: str): i64;
+  @effects(io, block)
+  let current(): i64;
+  @effects(io, block)
+  let canonical(path: str): i64;
+  @effects(io)
+  let nameLength(index: usize): usize;
+  @effects(io)
+  let nameByte(index: usize, at: usize): u8;
 }
 
 // The process the program runs as (02 §07.06.10): its arguments, its

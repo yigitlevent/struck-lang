@@ -1101,6 +1101,225 @@ int32_t struck_file_remove(const char *text, int64_t length)
 
 int32_t struck_file_last_error(void) { return file_last_error; }
 
+/* Paths and folders (02 §07.06.23). Each call gives -1 when it failed, with
+ * its kind kept for `struck_file_last_error`. `struck_file_list`,
+ * `struck_file_current` and `struck_file_canonical` keep a list of names
+ * for the thread, which `struck_file_name_length` and `struck_file_name_byte`
+ * read: a folder's names sorted bytewise, the working folder, or the real
+ * path. */
+#include <dirent.h>
+
+struct file_name
+{
+  char *bytes;
+  size_t length;
+};
+
+static _Thread_local struct file_name *file_names;
+static _Thread_local size_t file_name_count;
+
+static void file_names_clear(void)
+{
+  for (size_t at = 0; at < file_name_count; at++)
+  {
+    free(file_names[at].bytes);
+  }
+  free(file_names);
+  file_names = NULL;
+  file_name_count = 0;
+}
+
+/* Keeps `length` bytes of `bytes` as the next name; false when there is no
+ * memory for it. */
+static int file_names_add(const char *bytes, size_t length)
+{
+  struct file_name *grown = realloc(file_names, (file_name_count + 1) * sizeof *grown);
+  if (grown == NULL)
+  {
+    return 0;
+  }
+  file_names = grown;
+  char *copy = malloc(length + 1);
+  if (copy == NULL)
+  {
+    return 0;
+  }
+  memcpy(copy, bytes, length);
+  copy[length] = '\0';
+  file_names[file_name_count].bytes = copy;
+  file_names[file_name_count].length = length;
+  file_name_count++;
+  return 1;
+}
+
+static int file_names_compare(const void *left, const void *right)
+{
+  const struct file_name *a = left;
+  const struct file_name *b = right;
+  size_t shared = a->length < b->length ? a->length : b->length;
+  int order = memcmp(a->bytes, b->bytes, shared);
+  if (order != 0)
+  {
+    return order;
+  }
+  return a->length < b->length ? -1 : a->length > b->length;
+}
+
+int32_t struck_file_kind(const char *text, int64_t length, _Bool follow)
+{
+  char *path = file_path(text, length);
+  struct stat facts;
+  int found = path != NULL ? (follow ? stat(path, &facts) : lstat(path, &facts)) : -1;
+  free(path);
+  if (found != 0)
+  {
+    return file_fail();
+  }
+  if (S_ISREG(facts.st_mode))
+  {
+    return 1;
+  }
+  if (S_ISDIR(facts.st_mode))
+  {
+    return 2;
+  }
+  return S_ISLNK(facts.st_mode) ? 3 : 4;
+}
+
+int64_t struck_file_size(const char *text, int64_t length)
+{
+  char *path = file_path(text, length);
+  struct stat facts;
+  int found = path != NULL ? stat(path, &facts) : -1;
+  free(path);
+  if (found != 0)
+  {
+    return file_fail();
+  }
+  if (S_ISDIR(facts.st_mode))
+  {
+    errno = EISDIR;
+    return file_fail();
+  }
+  return (int64_t)facts.st_size;
+}
+
+int64_t struck_file_modified(const char *text, int64_t length)
+{
+  char *path = file_path(text, length);
+  struct stat facts;
+  int found = path != NULL ? stat(path, &facts) : -1;
+  free(path);
+  if (found != 0)
+  {
+    file_fail();
+    return INT64_MIN;
+  }
+  return (int64_t)facts.st_mtim.tv_sec * 1000000000 + (int64_t)facts.st_mtim.tv_nsec;
+}
+
+int32_t struck_file_make_folder(const char *text, int64_t length)
+{
+  char *path = file_path(text, length);
+  int made = path != NULL ? mkdir(path, 0777) : -1;
+  free(path);
+  return made == 0 ? 0 : file_fail();
+}
+
+int32_t struck_file_remove_folder(const char *text, int64_t length)
+{
+  char *path = file_path(text, length);
+  int removed = path != NULL ? rmdir(path) : -1;
+  free(path);
+  return removed == 0 ? 0 : file_fail();
+}
+
+int32_t struck_file_set_permissions(const char *text, int64_t length, uint32_t mode)
+{
+  char *path = file_path(text, length);
+  int changed = path != NULL ? chmod(path, (mode_t)mode) : -1;
+  free(path);
+  return changed == 0 ? 0 : file_fail();
+}
+
+int64_t struck_file_list(const char *text, int64_t length)
+{
+  char *path = file_path(text, length);
+  DIR *folder = path != NULL ? opendir(path) : NULL;
+  free(path);
+  if (folder == NULL)
+  {
+    return file_fail();
+  }
+  file_names_clear();
+  struct dirent *entry;
+  int kept = 1;
+  while (kept && (entry = readdir(folder)) != NULL)
+  {
+    if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0)
+    {
+      continue;
+    }
+    kept = file_names_add(entry->d_name, strlen(entry->d_name));
+  }
+  closedir(folder);
+  if (!kept)
+  {
+    file_names_clear();
+    errno = ENOMEM;
+    return file_fail();
+  }
+  qsort(file_names, file_name_count, sizeof *file_names, file_names_compare);
+  return (int64_t)file_name_count;
+}
+
+int64_t struck_file_current(void)
+{
+  char *folder = getcwd(NULL, 0);
+  if (folder == NULL)
+  {
+    return file_fail();
+  }
+  file_names_clear();
+  int kept = file_names_add(folder, strlen(folder));
+  free(folder);
+  if (!kept)
+  {
+    file_names_clear();
+    errno = ENOMEM;
+    return file_fail();
+  }
+  return 1;
+}
+
+int64_t struck_file_canonical(const char *text, int64_t length)
+{
+  char *path = file_path(text, length);
+  char *real = path != NULL ? realpath(path, NULL) : NULL;
+  free(path);
+  if (real == NULL)
+  {
+    return file_fail();
+  }
+  file_names_clear();
+  int kept = file_names_add(real, strlen(real));
+  free(real);
+  if (!kept)
+  {
+    file_names_clear();
+    errno = ENOMEM;
+    return file_fail();
+  }
+  return 1;
+}
+
+uint64_t struck_file_name_length(uint64_t index) { return file_names[index].length; }
+
+uint8_t struck_file_name_byte(uint64_t index, uint64_t at)
+{
+  return (uint8_t)file_names[index].bytes[at];
+}
+
 /* The process (02 §07.06.10). The arguments are kept by a constructor,
  * which the C library calls with `main`'s, so a Struck object linked into a
  * C program has them too. */

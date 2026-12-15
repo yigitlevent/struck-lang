@@ -67,6 +67,22 @@ pub const FILE_CLOSE: &str = "struck_file_close";
 pub const FILE_RENAME: &str = "struck_file_rename";
 pub const FILE_REMOVE: &str = "struck_file_remove";
 pub const FILE_LAST_ERROR: &str = "struck_file_last_error";
+/// Paths and folders (02 §07.06.23): what a path is, its size and time,
+/// folders made, removed and given modes, and the names of a folder, of
+/// the working folder or of a real path, kept for the thread and read a
+/// byte at a time. A harness build runs in a folder of its own holding
+/// the run's `files` (04 §11.01.06 "Run inputs").
+pub const FILE_KIND: &str = "struck_file_kind";
+pub const FILE_SIZE: &str = "struck_file_size";
+pub const FILE_MODIFIED: &str = "struck_file_modified";
+pub const FILE_MAKE_FOLDER: &str = "struck_file_make_folder";
+pub const FILE_REMOVE_FOLDER: &str = "struck_file_remove_folder";
+pub const FILE_SET_PERMISSIONS: &str = "struck_file_set_permissions";
+pub const FILE_LIST: &str = "struck_file_list";
+pub const FILE_CURRENT: &str = "struck_file_current";
+pub const FILE_CANONICAL: &str = "struck_file_canonical";
+pub const FILE_NAME_LENGTH: &str = "struck_file_name_length";
+pub const FILE_NAME_BYTE: &str = "struck_file_name_byte";
 /// Writes a float's text (02 §07.06) and gives its length in bytes.
 pub const FLOAT_TEXT: &str = "struck_float_text";
 /// Writes a float's text with a set number of decimals (02 §07.06.14) and
