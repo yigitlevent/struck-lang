@@ -867,6 +867,252 @@ impl<T> RawHandles<T> = {
   let clear(h, count) { return RawHandles.clear(h, count); }
 }
 
+// A `@handles` table's bookkeeping in native code (04 §11.02.18):
+// lowering calls these for `RawHandles`' operations, and the interpreter
+// keeps its own in Rust. `count` is the row count before the change. Its
+// memory is scratch memory, which no budget counts, as the interpreter
+// counts none for it.
+impl HandleBook = {
+  let drop(this) {
+    if (this.rowRoom > 0) {
+      RawBuffer.freeScratch(mut this.rows, this.rowRoom);
+    }
+
+    if (this.slotRoom > 0) {
+      RawBuffer.freeScratch(mut this.slots, this.slotRoom);
+    }
+  }
+}
+
+let handlesEmpty(): HandleBook {
+  return HandleBook {
+    rows: RawBuffer.empty();
+    slots: RawBuffer.empty();
+    rowRoom: 0;
+    slotRoom: 0;
+    used: 0;
+    free: 0
+  };
+}
+
+// A row or slot that isn't there.
+let handlesNone(): u32 {
+  return 4294967295;
+}
+
+// Room for `n` at least: double, and at least 4, as `Vec`.
+let handlesRoom(have: usize, n: usize): usize {
+  let mut room: usize = if (have < 4) { 4 } else { have * 2 };
+
+  while (room < n) {
+    room = room * 2;
+  }
+
+  return room;
+}
+
+// `b` with `room` slots in place of `have`, its first `kept` moved over.
+let handlesGrow<T>(mut b: RawBuffer<T>, kept: usize, have: usize, room: usize): unit {
+  let mut grown: RawBuffer<T> = RawBuffer.scratch(room);
+
+  for (let mut i: usize = 0; i < kept; i = i + 1) {
+    RawBuffer.write(mut grown, i, RawBuffer.read(b, i));
+  }
+
+  if (have > 0) {
+    RawBuffer.freeScratch(mut b, have);
+  }
+
+  b = grown;
+}
+
+// Room for `n` rows, of which the first `n - 1` are kept.
+let handlesRowRoom(mut h: HandleBook, n: usize): unit {
+  if (n > h.rowRoom) {
+    let room = handlesRoom(h.rowRoom, n);
+    handlesGrow(mut h.rows, n - 1, h.rowRoom, room);
+    h.rowRoom = room;
+  }
+}
+
+let handlesRow(h: HandleBook, at: usize): u32 {
+  return RawBuffer.read(h.rows, at);
+}
+
+let handlesSetRow(mut h: HandleBook, at: usize, slot: u32): unit {
+  RawBuffer.write(mut h.rows, at, slot);
+}
+
+let handlesSlot(h: HandleBook, slot: u32): HandleSlot {
+  return RawBuffer.read(h.slots, usize.fromLossy(slot));
+}
+
+let handlesSetSlot(mut h: HandleBook, slot: u32, entry: HandleSlot): unit {
+  RawBuffer.write(mut h.slots, usize.fromLossy(slot), entry);
+}
+
+// The slot's handle goes stale and the slot is freed, unless its
+// generation has reached the last, which retires it.
+let handlesEnd(mut h: HandleBook, slot: u32): unit {
+  let mut entry = handlesSlot(h, slot);
+  entry.row = handlesNone();
+
+  if (entry.generation != 4294967295) {
+    entry.generation = entry.generation + 1;
+    entry.next = h.free;
+    h.free = slot + 1;
+  }
+
+  handlesSetSlot(mut h, slot, entry);
+}
+
+// The slots of rows `start` up to `count` point at their rows again.
+let handlesRepoint(mut h: HandleBook, start: usize, count: usize): unit {
+  for (let mut at = start; at < count; at = at + 1) {
+    let slot = handlesRow(h, at);
+
+    if (slot != handlesNone()) {
+      let mut entry = handlesSlot(h, slot);
+      entry.row = u32.fromLossy(at);
+      handlesSetSlot(mut h, slot, entry);
+    }
+  }
+}
+
+let handlesPush(mut h: HandleBook, at: usize): unit {
+  handlesRowRoom(mut h, at + 1);
+  handlesSetRow(mut h, at, handlesNone());
+}
+
+// The handle, as `slot | generation << 32`.
+let handlesIssue(mut h: HandleBook, at: usize): u64 {
+  let mut slot: u32 = 0;
+
+  if (h.free != 0) {
+    slot = h.free - 1;
+    h.free = handlesSlot(h, slot).next;
+  }
+  else {
+    let n = usize.fromLossy(h.used) + 1;
+
+    if (n > h.slotRoom) {
+      let room = handlesRoom(h.slotRoom, n);
+      handlesGrow(mut h.slots, n - 1, h.slotRoom, room);
+      h.slotRoom = room;
+    }
+
+    slot = h.used;
+    h.used = h.used + 1;
+    handlesSetSlot(mut h, slot, HandleSlot { generation: 1; row: 0; next: 0 });
+  }
+
+  let mut entry = handlesSlot(h, slot);
+  entry.row = u32.fromLossy(at);
+  handlesSetSlot(mut h, slot, entry);
+  handlesRowRoom(mut h, at + 1);
+  handlesSetRow(mut h, at, slot);
+  return u64.from(slot) | u64.from(entry.generation) << 32;
+}
+
+// The row of the handle `slot`, `generation`, or the largest `usize` once
+// it is stale.
+let handlesFind(h: HandleBook, slot: u32, generation: u32): usize {
+  if (slot < h.used) {
+    let entry = handlesSlot(h, slot);
+
+    if (entry.generation == generation && entry.row != handlesNone()) {
+      return usize.fromLossy(entry.row);
+    }
+  }
+
+  return usize.fromLossy(18446744073709551615u64);
+}
+
+let handlesInsertAt(mut h: HandleBook, at: usize, count: usize): unit {
+  handlesRowRoom(mut h, count + 1);
+
+  for (let mut row = count; row > at; row = row - 1) {
+    handlesSetRow(mut h, row, handlesRow(h, row - 1));
+  }
+
+  handlesSetRow(mut h, at, handlesNone());
+  handlesRepoint(mut h, at, count + 1);
+}
+
+let handlesRemoveAt(mut h: HandleBook, at: usize, count: usize): unit {
+  let slot = handlesRow(h, at);
+
+  if (slot != handlesNone()) {
+    handlesEnd(mut h, slot);
+  }
+
+  for (let mut row = at; row + 1 < count; row = row + 1) {
+    handlesSetRow(mut h, row, handlesRow(h, row + 1));
+  }
+
+  handlesRepoint(mut h, at, count - 1);
+}
+
+let handlesSwapRemoveAt(mut h: HandleBook, at: usize, count: usize): unit {
+  let slot = handlesRow(h, at);
+
+  if (slot != handlesNone()) {
+    handlesEnd(mut h, slot);
+  }
+
+  let last = handlesRow(h, count - 1);
+  handlesSetRow(mut h, at, last);
+
+  if (at < count - 1 && last != handlesNone()) {
+    let mut entry = handlesSlot(h, last);
+    entry.row = u32.fromLossy(at);
+    handlesSetSlot(mut h, last, entry);
+  }
+}
+
+let handlesClear(mut h: HandleBook, count: usize): unit {
+  for (let mut row: usize = 0; row < count; row = row + 1) {
+    let slot = handlesRow(h, row);
+
+    if (slot != handlesNone()) {
+      handlesEnd(mut h, slot);
+    }
+  }
+}
+
+// `struck_handle_row` for C code that reads a table (04 §12.06): the row
+// of `handle`, packed as `slot | generation << 32`, or the largest `u64`
+// when the handle is stale or 0, or there are no handles (a row view's
+// record). Lowering exports it when a program has a `@handles` table.
+let handlesRowForC(handles: Option<View<HandleBook>>, handle: u64): u64 {
+  return match (handles) {
+    Some { value: h } => {
+      u64.from(handlesFind(h, u32.fromLossy(handle), u32.fromLossy(handle >> 32)))
+    }
+    None => { 18446744073709551615 }
+  };
+}
+
+// `sortBy`: row `i` is now the one that was at `order[i]`.
+let handlesPermute(mut h: HandleBook, order: RawBuffer<usize>, count: usize): unit {
+  if (count == 0) {
+    return;
+  }
+
+  let mut rows: RawBuffer<u32> = RawBuffer.scratch(count);
+
+  for (let mut row: usize = 0; row < count; row = row + 1) {
+    RawBuffer.write(mut rows, row, handlesRow(h, RawBuffer.read(order, row)));
+  }
+
+  for (let mut row: usize = 0; row < count; row = row + 1) {
+    handlesSetRow(mut h, row, RawBuffer.read(rows, row));
+  }
+
+  RawBuffer.freeScratch(mut rows, count);
+  handlesRepoint(mut h, 0, count);
+}
+
 // A table is Struck over its columns, as `Vec` is over its buffer (02
 // §07.04): every operation moves whole rows through `RawTable`, and keeps the
 // handles in step through `RawHandles`. `Table.row` and `Table.rowMut`

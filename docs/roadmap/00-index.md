@@ -39,8 +39,8 @@ The work still to do, in order. The design documents in [`docs/design/`](../desi
 | Tooling | [Compiler internals](07-tooling.md#compiler-internals) | Check time, the interpreter and what lowering covers: no change to the language. | 5 |
 | Tooling | [Editor and formatting](07-tooling.md#editor-and-formatting) | Editor features served over the semantic model, other editors, and formatter rules. | 2 |
 | Bugs | [Bugs](08-bugs.md) | Defects with no feature to fix them in. | 0 |
-| Self-hosting | [Self-hosting](12-self-hosting.md) | Parts of the runtime and the compiler written in Struck. | 22 |
-| **Total** | | | **152** |
+| Self-hosting | [Self-hosting](12-self-hosting.md) | Parts of the runtime and the compiler written in Struck. | 21 |
+| **Total** | | | **151** |
 
 ## Columns and rules
 

@@ -156,6 +156,7 @@ pub fn lower_from(checked: &CheckedProject, entry: Option<&str>) -> Lowered<Prog
             cx.global_symbol(&key)?;
         }
     }
+    let mut handle_row = false;
     loop {
         if let Some(queued) = cx.queue.pop_front() {
             let instance = match &queued.instance {
@@ -187,6 +188,16 @@ pub fn lower_from(checked: &CheckedProject, entry: Option<&str>) -> Lowered<Prog
             let lowered =
                 FnLowerer::initializer(&mut cx, symbol, module, binding, global, flag).lower()?;
             cx.module.functions.push(lowered);
+        } else if cx.handle_book.is_some() && !handle_row {
+            // C code that reads a `@handles` table finds a handle's row
+            // with `struck_handle_row` (04 §12.06).
+            handle_row = true;
+            let key = SymbolKey {
+                module: vec![crate::project::PRELUDE_MODULE.to_owned()],
+                name: "handlesRowForC".to_owned(),
+                kind: SymbolKind::Function,
+            };
+            cx.export_function(&key, "struck_handle_row")?;
         } else {
             break;
         }
@@ -320,6 +331,9 @@ struct Lowerer<'a> {
     variant_row_ids: BTreeMap<SymbolKey, u32>,
     /// Each such row record's union and variant index.
     variant_rows: HashMap<u32, (u32, u32)>,
+    /// The IR type of the prelude's `HandleBook`, once a `@handles`
+    /// table needs it (04 §11.02.18).
+    handle_book: Option<u32>,
 }
 
 /// A global's symbol, and the function that initializes it on first use
@@ -358,6 +372,7 @@ impl<'a> Lowerer<'a> {
             sequence_dyns: BTreeMap::new(),
             vtables: BTreeMap::new(),
             row_views: HashMap::new(),
+            handle_book: None,
             foreign_tables: HashMap::new(),
             foreign_nominals: HashMap::new(),
             variant_row_ids: BTreeMap::new(),
@@ -951,8 +966,9 @@ fn is_prelude(key: &SymbolKey) -> bool {
 /// or call methods of numbers.
 /// Their bodies are lowered, except the ones that only call themselves:
 /// those operations are compiler-known and wait for a later slice.
-const LOWERED_PRELUDE_TYPES: [&str; 74] = [
+const LOWERED_PRELUDE_TYPES: [&str; 75] = [
     "Sequence",
+    "HandleBook",
     "Math",
     "IpAddress",
     "SocketAddress",

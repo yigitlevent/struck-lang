@@ -453,3 +453,67 @@ fn accepts_sorted_table_fixtures_natively() {
         returns_project(&schema, &source, value);
     }
 }
+
+/// The tests that sweep every fixture, sample or case, on the parallel
+/// runner: `scripts/quick.sh` skips them with `--skip sweep::`.
+mod sweep {
+    use super::*;
+
+    /// Each table fixture with a pinned run gives its pin natively, under
+    /// its budget: the handle bookkeeping is the prelude's (04 §11.02.18).
+    #[test]
+    fn accepts_each_table_run_fixture_natively() {
+        if !clang_available() {
+            eprintln!("skipping native runs: clang is not on PATH");
+            return;
+        }
+        let root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/conformance");
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("manifest.json")).unwrap())
+                .unwrap();
+        let fixtures: Vec<&serde_json::Value> = manifest["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|fixture| {
+                fixture["run"].is_object()
+                    && ["tables", "sorted-tables", "ffi-tables"]
+                        .contains(&fixture["concern"].as_str().unwrap_or_default())
+            })
+            .collect();
+        assert!(
+            fixtures.len() >= 13,
+            "the table run fixtures: {}",
+            fixtures.len()
+        );
+        crate::test_support::for_each_fixture(
+            &fixtures,
+            |fixture| fixture["id"].as_str().unwrap_or("?").to_owned(),
+            |fixture| {
+                let run = &fixture["run"];
+                let pinned = match (run["returns"].as_str(), run["aborts"].as_str()) {
+                    (Some(value), _) => Did::Returned(value.to_owned()),
+                    (None, Some(report)) => Did::Aborted(report.to_owned()),
+                    (None, None) => panic!("{}: a run pin without its end", fixture["id"]),
+                };
+                let budget = run["budget"].as_u64().map(|budget| budget as usize);
+                let dir = root.join(
+                    fixture["source"]
+                        .as_str()
+                        .unwrap()
+                        .trim_start_matches("tests/fixtures/conformance/")
+                        .trim_end_matches("/src/main.sr"),
+                );
+                let project = TempProject::new("native-tables");
+                for file in ["src/main.sr", "types/main.srd"] {
+                    if let Ok(text) = std::fs::read_to_string(dir.join(file)) {
+                        project.write(file, &text);
+                    }
+                }
+                let (did, _) = compare_within(&project, budget).expect("clang is here");
+                assert_eq!(did, pinned, "{}", fixture["id"]);
+            },
+        );
+    }
+}

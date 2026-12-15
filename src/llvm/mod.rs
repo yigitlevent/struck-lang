@@ -238,7 +238,6 @@ pub fn emit_for(
     out.push_str("declare void @struck_arena_free(ptr)\n");
     out.push_str("declare void @struck_table_resize(ptr, ptr, i64, i64, i64, ptr, i64, ptr)\n");
     out.push_str("declare i8 @struck_table_try_resize(ptr, ptr, i64, i64, i64, ptr, i64)\n");
-    out.push_str("declare void @struck_handles_free(ptr)\n");
     for intrinsic in &emitter.intrinsics {
         let _ = writeln!(out, "{intrinsic}");
     }

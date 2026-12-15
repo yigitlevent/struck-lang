@@ -1,7 +1,8 @@
 file "src/main.sr"
 file "<core>/prelude.sr"
-type %"core.Table<Point, Global>" = record { columns: buffer u8, count: usize, capacity: usize, handles: %core.RawHandles } collection table %main.Point
-type %core.RawHandles = record { rows: usize, slots: usize, used: u32, free: u32 } collection handles
+type %"core.Table<Point, Global>" = record { columns: buffer u8, count: usize, capacity: usize, handles: %core.HandleBook } collection table %main.Point
+type %core.HandleBook = record { rows: buffer u32, slots: buffer %core.HandleSlot, rowRoom: usize, slotRoom: usize, used: u32, free: u32 } drop @_S.core.HandleBook.drop
+type %core.HandleSlot = record { generation: u32, row: u32, next: u32 }
 type %main.Point = record { x: i32, y: i64 }
 type %"core.Handle<Point>" = record { slot: u32, generation: u32 } collection handle
 type %"core.Row<Point>" = record { columns: buffer u8, capacity: usize, index: usize }
@@ -12,9 +13,8 @@ type %main.Span = record flatten(ends) { ends: %main.Pair, weight: i64 }
 type %main.Pair = record align(16) { a: i32, b: i32 }
 type %"core.Row<Span>" = record { columns: buffer u8, capacity: usize, index: usize }
 type %core.Global = record {  }
-extern c @struck_handles_issue(&mut %core.RawHandles, usize) -> u64
-extern c @struck_handles_push(&mut %core.RawHandles, usize) -> unit
-extern c @struck_handles_find(&%core.RawHandles, u32, u32) -> usize
+type %"core.Option<&HandleBook>" = union { Some { value: &%core.HandleBook }, None }
+extern c @struck_uncounted(i32) -> unit
 fn @_S.main.main() -> i64 at 0:0..592 {
   let _0: %"core.Table<Point, Global>"
   let _1: %"core.Table<Point, Global>" "t"
@@ -282,15 +282,66 @@ bb37:
 }
 fn @"_S.core.Table.new<Point>"() -> %"core.Table<Point, Global>" instance "core.Table.new" [%main.Point] {
   let _0: buffer u8
-  let _1: %core.RawHandles
+  let _1: %core.HandleBook
   let _2: %"core.Table<Point, Global>"
   let _3: %"core.Table<Point, Global>"
 bb0:
   _0 = empty u8
-  _1 = record %core.RawHandles(const usize 0, const usize 0, const u32 0, const u32 0)
-  _2 = record %"core.Table<Point, Global>"(copy _0, const usize 0, const usize 0, move _1)
+  call @_S.core.handlesEmpty() -> _1 then bb1
+bb1:
+  _2 = record %"core.Table<Point, Global>"(copy _0, const usize 0, const usize 0, copy _1)
   _3 = move _2
   return move _3
+}
+fn @_S.core.HandleBook.drop(_0: &mut %core.HandleBook "this") -> unit {
+  let _1: usize
+  let _2: bool
+  let _3: &mut buffer u32
+  let _4: usize
+  let _5: &mut buffer u32
+  let _6: unit
+  let _7: unit
+  let _8: usize
+  let _9: bool
+  let _10: &mut buffer %core.HandleSlot
+  let _11: usize
+  let _12: &mut buffer %core.HandleSlot
+  let _13: unit
+  let _14: unit
+bb0:
+  _1 = copy _0.*.2
+  _2 = gt copy _1, const usize 0
+  branch copy _2, bb1, bb2
+bb1:
+  _3 = ref mut _0.*.0
+  _4 = copy _0.*.2
+  _5 = copy _3
+  call @struck_uncounted(const i32 1) -> _6 then bb3
+bb2:
+  goto bb5
+bb3:
+  resize _5.*, copy _4, const usize 0
+  call @struck_uncounted(const i32 0) -> _7 then bb4
+bb4:
+  goto bb5
+bb5:
+  _8 = copy _0.*.3
+  _9 = gt copy _8, const usize 0
+  branch copy _9, bb6, bb7
+bb6:
+  _10 = ref mut _0.*.1
+  _11 = copy _0.*.3
+  _12 = copy _10
+  call @struck_uncounted(const i32 1) -> _13 then bb8
+bb7:
+  goto bb10
+bb8:
+  resize _12.*, copy _11, const usize 0
+  call @struck_uncounted(const i32 0) -> _14 then bb9
+bb9:
+  goto bb10
+bb10:
+  return const unit
 }
 fn @"_S.core.Table.pushHandle<Point, Global>"(_0: &mut %"core.Table<Point, Global>" "t", _1: %main.Point "row") -> %"core.Handle<Point>" instance "core.Table.pushHandle" [%main.Point, %core.Global] {
   let _2: &mut %"core.Table<Point, Global>"
@@ -303,7 +354,7 @@ fn @"_S.core.Table.pushHandle<Point, Global>"(_0: &mut %"core.Table<Point, Globa
   let _9: usize
   let _10: buffer i32
   let _11: buffer i64
-  let _12: &mut %core.RawHandles
+  let _12: &mut %core.HandleBook
   let _13: usize
   let _14: u64
   let _15: u32
@@ -331,7 +382,7 @@ bb1:
   _11[_9] = move _7.1
   _12 = ref mut _0.*.3
   _13 = copy _4
-  call @struck_handles_issue(copy _12, copy _13) -> _14 then bb2
+  call @_S.core.handlesIssue(copy _12, copy _13) -> _14 then bb2
 bb2:
   _15 = cast int_to_int copy _14 as u32
   _16 = shr copy _14, const u64 32
@@ -359,7 +410,7 @@ fn @"_S.core.Table.push<Point, Global>"(_0: &mut %"core.Table<Point, Global>" "t
   let _9: usize
   let _10: buffer i32
   let _11: buffer i64
-  let _12: &mut %core.RawHandles
+  let _12: &mut %core.HandleBook
   let _13: usize
   let _14: unit
   let _15: usize
@@ -381,7 +432,7 @@ bb1:
   _11[_9] = move _7.1
   _12 = ref mut _0.*.3
   _13 = copy _4
-  call @struck_handles_push(copy _12, copy _13) -> _14 then bb2
+  call @_S.core.handlesPush(copy _12, copy _13) -> _14 then bb2
 bb2:
   _15 = copy _4
   _16 = checked add copy _15, const usize 1
@@ -393,7 +444,7 @@ bb4:
   return const unit
 }
 fn @"_S.core.Table.get<Point, Global>"(_0: &%"core.Table<Point, Global>" "t", _1: %"core.Handle<Point>" "h") -> %"core.Option<Row<Point>>" instance "core.Table.get" [%main.Point, %core.Global] {
-  let _2: &%core.RawHandles
+  let _2: &%core.HandleBook
   let _3: %"core.Handle<Point>"
   let _4: usize
   let _5: usize "at"
@@ -411,7 +462,7 @@ fn @"_S.core.Table.get<Point, Global>"(_0: &%"core.Table<Point, Global>" "t", _1
 bb0:
   _2 = ref _0.*.3
   _3 = copy _1
-  call @struck_handles_find(copy _2, copy _3.0, copy _3.1) -> _4 then bb1
+  call @_S.core.handlesFind(copy _2, copy _3.0, copy _3.1) -> _4 then bb1
 bb1:
   _5 = copy _4
   _6 = copy _5
@@ -493,6 +544,18 @@ bb3:
   _0.*.1 = copy _16.0
   return const unit
 }
+fn @_S.core.handlesEmpty() -> %core.HandleBook {
+  let _0: buffer u32
+  let _1: buffer %core.HandleSlot
+  let _2: %core.HandleBook
+  let _3: %core.HandleBook
+bb0:
+  _0 = empty u32
+  _1 = empty %core.HandleSlot
+  _2 = record %core.HandleBook(copy _0, copy _1, const usize 0, const usize 0, const u32 0, const u32 0)
+  _3 = move _2
+  return move _3
+}
 fn @"_S.core.Table.reserve<Point, Global>"(_0: &mut %"core.Table<Point, Global>" "t", _1: usize "n") -> unit instance "core.Table.reserve" [%main.Point, %core.Global] {
   let _2: bool
   let _3: usize
@@ -554,6 +617,257 @@ bb9:
   goto bb10
 bb10:
   return const unit
+}
+fn @_S.core.handlesIssue(_0: &mut %core.HandleBook "h", _1: usize "at") -> u64 {
+  let _2: u32 "slot"
+  let _3: u32
+  let _4: bool
+  let _5: u32
+  let _6: (u32, bool)
+  let _7: &%core.HandleBook
+  let _8: u32
+  let _9: %core.HandleSlot
+  let _10: u32
+  let _11: u32
+  let _12: usize
+  let _13: (usize, bool)
+  let _14: usize "n"
+  let _15: usize
+  let _16: usize
+  let _17: bool
+  let _18: usize
+  let _19: usize
+  let _20: usize
+  let _21: usize "room"
+  let _22: &mut buffer %core.HandleSlot
+  let _23: usize
+  let _24: (usize, bool)
+  let _25: usize
+  let _26: usize
+  let _27: usize
+  let _28: u32
+  let _29: u32
+  let _30: (u32, bool)
+  let _31: &mut %core.HandleBook
+  let _32: u32
+  let _33: %core.HandleSlot
+  let _34: &%core.HandleBook
+  let _35: u32
+  let _36: %core.HandleSlot
+  let _37: %core.HandleSlot "entry"
+  let _38: usize
+  let _39: u32
+  let _40: &mut %core.HandleBook
+  let _41: u32
+  let _42: %core.HandleSlot
+  let _43: &mut %core.HandleBook
+  let _44: usize
+  let _45: (usize, bool)
+  let _46: &mut %core.HandleBook
+  let _47: usize
+  let _48: u32
+  let _49: u32
+  let _50: u64
+  let _51: u32
+  let _52: u64
+  let _53: bool
+  let _54: u64
+  let _55: u64
+  let _56: u64
+bb0:
+  _2 = const u32 0
+  _3 = copy _0.*.5
+  _4 = ne copy _3, const u32 0
+  branch copy _4, bb1, bb2
+bb1:
+  _5 = copy _0.*.5
+  _6 = checked sub copy _5, const u32 1
+  branch copy _6.1, bb3, bb4
+bb2:
+  _11 = copy _0.*.4
+  _12 = cast int_to_int copy _11 as usize
+  _13 = checked add copy _12, const usize 1
+  branch copy _13.1, bb7, bb8
+bb3:
+  abort overflow
+bb4:
+  _2 = copy _6.0
+  _7 = ref _0.*
+  _8 = copy _2
+  call @_S.core.handlesSlot(copy _7, copy _8) -> _9 then bb5
+bb5:
+  _10 = copy _9.2
+  _0.*.5 = copy _10
+  goto bb6
+bb6:
+  _34 = ref _0.*
+  _35 = copy _2
+  call @_S.core.handlesSlot(copy _34, copy _35) -> _36 then bb19
+bb7:
+  abort overflow
+bb8:
+  _14 = copy _13.0
+  _15 = copy _14
+  _16 = copy _0.*.3
+  _17 = gt copy _15, copy _16
+  branch copy _17, bb9, bb10
+bb9:
+  _18 = copy _0.*.3
+  _19 = copy _14
+  call @_S.core.handlesRoom(copy _18, copy _19) -> _20 then bb11
+bb10:
+  goto bb15
+bb11:
+  _21 = copy _20
+  _22 = ref mut _0.*.1
+  _23 = copy _14
+  _24 = checked sub copy _23, const usize 1
+  branch copy _24.1, bb12, bb13
+bb12:
+  abort overflow
+bb13:
+  _25 = copy _0.*.3
+  _26 = copy _21
+  call @"_S.core.handlesGrow<HandleSlot>"(copy _22, copy _24.0, copy _25, copy _26) then bb14
+bb14:
+  _27 = copy _21
+  _0.*.3 = copy _27
+  goto bb15
+bb15:
+  _28 = copy _0.*.4
+  _2 = copy _28
+  _29 = copy _0.*.4
+  _30 = checked add copy _29, const u32 1
+  branch copy _30.1, bb16, bb17
+bb16:
+  abort overflow
+bb17:
+  _0.*.4 = copy _30.0
+  _31 = ref mut _0.*
+  _32 = copy _2
+  _33 = record %core.HandleSlot(const u32 1, const u32 0, const u32 0)
+  call @_S.core.handlesSetSlot(copy _31, copy _32, copy _33) then bb18
+bb18:
+  goto bb6
+bb19:
+  _37 = copy _36
+  _38 = copy _1
+  _39 = cast int_to_int copy _38 as u32
+  _37.1 = copy _39
+  _40 = ref mut _0.*
+  _41 = copy _2
+  _42 = copy _37
+  call @_S.core.handlesSetSlot(copy _40, copy _41, copy _42) then bb20
+bb20:
+  _43 = ref mut _0.*
+  _44 = copy _1
+  _45 = checked add copy _44, const usize 1
+  branch copy _45.1, bb21, bb22
+bb21:
+  abort overflow
+bb22:
+  call @_S.core.handlesRowRoom(copy _43, copy _45.0) then bb23
+bb23:
+  _46 = ref mut _0.*
+  _47 = copy _1
+  _48 = copy _2
+  call @_S.core.handlesSetRow(copy _46, copy _47, copy _48) then bb24
+bb24:
+  _49 = copy _2
+  _50 = cast int_to_int copy _49 as u64
+  _51 = copy _37.0
+  _52 = cast int_to_int copy _51 as u64
+  _53 = ge const u32 32, const u32 64
+  branch copy _53, bb25, bb26
+bb25:
+  abort overflow
+bb26:
+  _54 = cast int_to_int const u32 32 as u64
+  _55 = shl copy _52, copy _54
+  _56 = or copy _50, copy _55
+  return copy _56
+}
+fn @_S.core.handlesPush(_0: &mut %core.HandleBook "h", _1: usize "at") -> unit {
+  let _2: &mut %core.HandleBook
+  let _3: usize
+  let _4: (usize, bool)
+  let _5: &mut %core.HandleBook
+  let _6: usize
+  let _7: u32
+bb0:
+  _2 = ref mut _0.*
+  _3 = copy _1
+  _4 = checked add copy _3, const usize 1
+  branch copy _4.1, bb1, bb2
+bb1:
+  abort overflow
+bb2:
+  call @_S.core.handlesRowRoom(copy _2, copy _4.0) then bb3
+bb3:
+  _5 = ref mut _0.*
+  _6 = copy _1
+  call @_S.core.handlesNone() -> _7 then bb4
+bb4:
+  call @_S.core.handlesSetRow(copy _5, copy _6, copy _7) then bb5
+bb5:
+  return const unit
+}
+fn @_S.core.handlesFind(_0: &%core.HandleBook "h", _1: u32 "slot", _2: u32 "generation") -> usize {
+  let _3: u32
+  let _4: u32
+  let _5: bool
+  let _6: &%core.HandleBook
+  let _7: u32
+  let _8: %core.HandleSlot
+  let _9: %core.HandleSlot "entry"
+  let _10: bool
+  let _11: u32
+  let _12: u32
+  let _13: bool
+  let _14: u32
+  let _15: u32
+  let _16: bool
+  let _17: u32
+  let _18: usize
+  let _19: usize
+bb0:
+  _3 = copy _1
+  _4 = copy _0.*.4
+  _5 = lt copy _3, copy _4
+  branch copy _5, bb1, bb2
+bb1:
+  _6 = copy _0
+  _7 = copy _1
+  call @_S.core.handlesSlot(copy _6, copy _7) -> _8 then bb3
+bb2:
+  goto bb10
+bb3:
+  _9 = copy _8
+  _11 = copy _9.0
+  _12 = copy _2
+  _13 = eq copy _11, copy _12
+  _10 = copy _13
+  branch copy _13, bb4, bb5
+bb4:
+  _14 = copy _9.1
+  call @_S.core.handlesNone() -> _15 then bb6
+bb5:
+  branch copy _10, bb7, bb8
+bb6:
+  _16 = ne copy _14, copy _15
+  _10 = copy _16
+  goto bb5
+bb7:
+  _17 = copy _9.1
+  _18 = cast int_to_int copy _17 as usize
+  return copy _18
+bb8:
+  goto bb9
+bb9:
+  goto bb10
+bb10:
+  _19 = cast int_to_int const u64 18446744073709551615 as usize
+  return copy _19
 }
 fn @"_S.core.Table.reserve<Span, Global>"(_0: &mut %"core.Table<Span, Global>" "t", _1: usize "n") -> unit instance "core.Table.reserve" [%main.Span, %core.Global] {
   let _2: bool
@@ -662,4 +976,379 @@ bb7:
 bb8:
   _14 = copy _5
   return copy _14
+}
+fn @_S.core.handlesSlot(_0: &%core.HandleBook "h", _1: u32 "slot") -> %core.HandleSlot {
+  let _2: &buffer %core.HandleSlot
+  let _3: u32
+  let _4: usize
+  let _5: &buffer %core.HandleSlot
+  let _6: usize
+  let _7: %core.HandleSlot
+bb0:
+  _2 = ref _0.*.1
+  _3 = copy _1
+  _4 = cast int_to_int copy _3 as usize
+  _5 = copy _2
+  _6 = copy _4
+  _7 = move _5.*[_6]
+  return copy _7
+}
+fn @_S.core.handlesRoom(_0: usize "have", _1: usize "n") -> usize {
+  let _2: usize
+  let _3: bool
+  let _4: usize
+  let _5: usize
+  let _6: (usize, bool)
+  let _7: usize "room"
+  let _8: usize
+  let _9: usize
+  let _10: bool
+  let _11: usize
+  let _12: (usize, bool)
+  let _13: usize
+bb0:
+  _2 = copy _0
+  _3 = lt copy _2, const usize 4
+  branch copy _3, bb1, bb2
+bb1:
+  _4 = const usize 4
+  goto bb3
+bb2:
+  _5 = copy _0
+  _6 = checked mul copy _5, const usize 2
+  branch copy _6.1, bb4, bb5
+bb3:
+  _7 = copy _4
+  goto bb6
+bb4:
+  abort overflow
+bb5:
+  _4 = copy _6.0
+  goto bb3
+bb6:
+  _8 = copy _7
+  _9 = copy _1
+  _10 = lt copy _8, copy _9
+  branch copy _10, bb7, bb8
+bb7:
+  _11 = copy _7
+  _12 = checked mul copy _11, const usize 2
+  branch copy _12.1, bb9, bb10
+bb8:
+  _13 = copy _7
+  return copy _13
+bb9:
+  abort overflow
+bb10:
+  _7 = copy _12.0
+  goto bb6
+}
+fn @"_S.core.handlesGrow<HandleSlot>"(_0: &mut buffer %core.HandleSlot "b", _1: usize "kept", _2: usize "have", _3: usize "room") -> unit instance "core.handlesGrow" [%core.HandleSlot] {
+  let _4: usize
+  let _5: buffer %core.HandleSlot
+  let _6: unit
+  let _7: unit
+  let _8: buffer %core.HandleSlot "grown"
+  let _9: usize "i"
+  let _10: usize
+  let _11: usize
+  let _12: bool
+  let _13: &mut buffer %core.HandleSlot
+  let _14: usize
+  let _15: &buffer %core.HandleSlot
+  let _16: usize
+  let _17: &buffer %core.HandleSlot
+  let _18: usize
+  let _19: %core.HandleSlot
+  let _20: &mut buffer %core.HandleSlot
+  let _21: usize
+  let _22: usize
+  let _23: (usize, bool)
+  let _24: usize
+  let _25: bool
+  let _26: &mut buffer %core.HandleSlot
+  let _27: usize
+  let _28: &mut buffer %core.HandleSlot
+  let _29: unit
+  let _30: unit
+  let _31: buffer %core.HandleSlot
+bb0:
+  _4 = copy _3
+  _5 = empty %core.HandleSlot
+  call @struck_uncounted(const i32 1) -> _6 then bb1
+bb1:
+  resize _5, const usize 0, copy _4
+  call @struck_uncounted(const i32 0) -> _7 then bb2
+bb2:
+  _8 = move _5
+  _9 = const usize 0
+  goto bb3
+bb3:
+  _10 = copy _9
+  _11 = copy _1
+  _12 = lt copy _10, copy _11
+  branch copy _12, bb4, bb5
+bb4:
+  _13 = ref mut _8
+  _14 = copy _9
+  _15 = ref _0.*
+  _16 = copy _9
+  _17 = copy _15
+  _18 = copy _16
+  _19 = move _17.*[_18]
+  _20 = copy _13
+  _21 = copy _14
+  _20.*[_21] = copy _19
+  _22 = copy _9
+  _23 = checked add copy _22, const usize 1
+  branch copy _23.1, bb6, bb7
+bb5:
+  _24 = copy _2
+  _25 = gt copy _24, const usize 0
+  branch copy _25, bb8, bb9
+bb6:
+  abort overflow
+bb7:
+  _9 = copy _23.0
+  goto bb3
+bb8:
+  _26 = ref mut _0.*
+  _27 = copy _2
+  _28 = copy _26
+  call @struck_uncounted(const i32 1) -> _29 then bb10
+bb9:
+  goto bb12
+bb10:
+  resize _28.*, copy _27, const usize 0
+  call @struck_uncounted(const i32 0) -> _30 then bb11
+bb11:
+  goto bb12
+bb12:
+  _31 = copy _8
+  _0.* = copy _31
+  return const unit
+}
+fn @_S.core.handlesSetSlot(_0: &mut %core.HandleBook "h", _1: u32 "slot", _2: %core.HandleSlot "entry") -> unit {
+  let _3: &mut buffer %core.HandleSlot
+  let _4: u32
+  let _5: usize
+  let _6: %core.HandleSlot
+  let _7: &mut buffer %core.HandleSlot
+  let _8: usize
+bb0:
+  _3 = ref mut _0.*.1
+  _4 = copy _1
+  _5 = cast int_to_int copy _4 as usize
+  _6 = copy _2
+  _7 = copy _3
+  _8 = copy _5
+  _7.*[_8] = copy _6
+  return const unit
+}
+fn @_S.core.handlesRowRoom(_0: &mut %core.HandleBook "h", _1: usize "n") -> unit {
+  let _2: usize
+  let _3: usize
+  let _4: bool
+  let _5: usize
+  let _6: usize
+  let _7: usize
+  let _8: usize "room"
+  let _9: &mut buffer u32
+  let _10: usize
+  let _11: (usize, bool)
+  let _12: usize
+  let _13: usize
+  let _14: usize
+bb0:
+  _2 = copy _1
+  _3 = copy _0.*.2
+  _4 = gt copy _2, copy _3
+  branch copy _4, bb1, bb2
+bb1:
+  _5 = copy _0.*.2
+  _6 = copy _1
+  call @_S.core.handlesRoom(copy _5, copy _6) -> _7 then bb3
+bb2:
+  goto bb7
+bb3:
+  _8 = copy _7
+  _9 = ref mut _0.*.0
+  _10 = copy _1
+  _11 = checked sub copy _10, const usize 1
+  branch copy _11.1, bb4, bb5
+bb4:
+  abort overflow
+bb5:
+  _12 = copy _0.*.2
+  _13 = copy _8
+  call @"_S.core.handlesGrow<u32>"(copy _9, copy _11.0, copy _12, copy _13) then bb6
+bb6:
+  _14 = copy _8
+  _0.*.2 = copy _14
+  goto bb7
+bb7:
+  return const unit
+}
+fn @_S.core.handlesSetRow(_0: &mut %core.HandleBook "h", _1: usize "at", _2: u32 "slot") -> unit {
+  let _3: &mut buffer u32
+  let _4: usize
+  let _5: u32
+  let _6: &mut buffer u32
+  let _7: usize
+bb0:
+  _3 = ref mut _0.*.0
+  _4 = copy _1
+  _5 = copy _2
+  _6 = copy _3
+  _7 = copy _4
+  _6.*[_7] = copy _5
+  return const unit
+}
+fn @_S.core.handlesNone() -> u32 {
+bb0:
+  return const u32 4294967295
+}
+fn @"_S.core.handlesGrow<u32>"(_0: &mut buffer u32 "b", _1: usize "kept", _2: usize "have", _3: usize "room") -> unit instance "core.handlesGrow" [u32] {
+  let _4: usize
+  let _5: buffer u32
+  let _6: unit
+  let _7: unit
+  let _8: buffer u32 "grown"
+  let _9: usize "i"
+  let _10: usize
+  let _11: usize
+  let _12: bool
+  let _13: &mut buffer u32
+  let _14: usize
+  let _15: &buffer u32
+  let _16: usize
+  let _17: &buffer u32
+  let _18: usize
+  let _19: u32
+  let _20: &mut buffer u32
+  let _21: usize
+  let _22: usize
+  let _23: (usize, bool)
+  let _24: usize
+  let _25: bool
+  let _26: &mut buffer u32
+  let _27: usize
+  let _28: &mut buffer u32
+  let _29: unit
+  let _30: unit
+  let _31: buffer u32
+bb0:
+  _4 = copy _3
+  _5 = empty u32
+  call @struck_uncounted(const i32 1) -> _6 then bb1
+bb1:
+  resize _5, const usize 0, copy _4
+  call @struck_uncounted(const i32 0) -> _7 then bb2
+bb2:
+  _8 = move _5
+  _9 = const usize 0
+  goto bb3
+bb3:
+  _10 = copy _9
+  _11 = copy _1
+  _12 = lt copy _10, copy _11
+  branch copy _12, bb4, bb5
+bb4:
+  _13 = ref mut _8
+  _14 = copy _9
+  _15 = ref _0.*
+  _16 = copy _9
+  _17 = copy _15
+  _18 = copy _16
+  _19 = move _17.*[_18]
+  _20 = copy _13
+  _21 = copy _14
+  _20.*[_21] = copy _19
+  _22 = copy _9
+  _23 = checked add copy _22, const usize 1
+  branch copy _23.1, bb6, bb7
+bb5:
+  _24 = copy _2
+  _25 = gt copy _24, const usize 0
+  branch copy _25, bb8, bb9
+bb6:
+  abort overflow
+bb7:
+  _9 = copy _23.0
+  goto bb3
+bb8:
+  _26 = ref mut _0.*
+  _27 = copy _2
+  _28 = copy _26
+  call @struck_uncounted(const i32 1) -> _29 then bb10
+bb9:
+  goto bb12
+bb10:
+  resize _28.*, copy _27, const usize 0
+  call @struck_uncounted(const i32 0) -> _30 then bb11
+bb11:
+  goto bb12
+bb12:
+  _31 = copy _8
+  _0.* = copy _31
+  return const unit
+}
+fn export c @struck_handle_row(_0: %"core.Option<&HandleBook>", _1: u64) -> u64 {
+  let _2: u64
+bb0:
+  call @_S.core.handlesRowForC(copy _0, copy _1) -> _2 then bb1
+bb1:
+  return move _2
+}
+fn @_S.core.handlesRowForC(_0: %"core.Option<&HandleBook>" "handles", _1: u64 "handle") -> u64 {
+  let _2: u64
+  let _3: u32
+  let _4: bool
+  let _5: &%core.HandleBook "h"
+  let _6: &%core.HandleBook
+  let _7: u64
+  let _8: u32
+  let _9: u64
+  let _10: bool
+  let _11: u64
+  let _12: u64
+  let _13: u32
+  let _14: usize
+  let _15: u64
+  let _16: u32
+  let _17: bool
+bb0:
+  _3 = discriminant _0
+  _4 = eq copy _3, const u32 0
+  branch copy _4, bb2, bb1
+bb1:
+  _16 = discriminant _0
+  _17 = eq copy _16, const u32 1
+  branch copy _17, bb8, bb7
+bb2:
+  _5 = copy _0:0.0
+  _6 = copy _5
+  _7 = copy _1
+  _8 = cast int_to_int copy _7 as u32
+  _9 = copy _1
+  _10 = ge const u32 32, const u32 64
+  branch copy _10, bb3, bb4
+bb3:
+  abort overflow
+bb4:
+  _11 = cast int_to_int const u32 32 as u64
+  _12 = shr copy _9, copy _11
+  _13 = cast int_to_int copy _12 as u32
+  call @_S.core.handlesFind(copy _6, copy _8, copy _13) -> _14 then bb5
+bb5:
+  _15 = cast int_to_int copy _14 as u64
+  _2 = copy _15
+  goto bb6
+bb6:
+  return copy _2
+bb7:
+  abort unreachable
+bb8:
+  _2 = const u64 18446744073709551615
+  goto bb6
 }

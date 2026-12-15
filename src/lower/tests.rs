@@ -336,18 +336,53 @@ fn accepts_goldens_that_cover_every_slice_4_5_construct() {
     }
 }
 
+/// A `@handles` table's bookkeeping is prelude bodies, not the C runtime
+/// (04 §11.02.18).
+#[test]
+fn accepts_handle_bookkeeping_lowered_to_prelude_bodies() {
+    let project = TempProject::with_files(
+        "handles",
+        "@handles table Point { x: i32; y: i64; }",
+        "let main(): i64 {\
+           let mut t: Table<Point> = Table.new();\
+           let h = Table.pushHandle(mut t, Point { x: 1; y: 2; });\
+           Table.insert(mut t, 0, Point { x: 3; y: 4; });\
+           Table.swapRemove(mut t, 1);\
+           Table.remove(mut t, 0);\
+           Table.sortBy(mut t, (p: Row<Point>) => { return p.y; });\
+           Table.clear(mut t);\
+           return match (Table.get(t, h)) { Some { value: p } => { p.y } None => { 0i64 } };\
+         }",
+    );
+    let program = lower_project(&project, "main").unwrap();
+    let text = crate::ir::print_module(&program.module);
+    assert!(
+        !text.contains("struck_handles_"),
+        "lowering calls the runtime's handle functions: {text}"
+    );
+    for body in [
+        "@_S.core.handlesIssue(",
+        "@_S.core.handlesFind(",
+        "fn export c @struck_handle_row(",
+    ] {
+        assert!(
+            text.contains(body),
+            "lowering doesn't call `{body}`: {text}"
+        );
+    }
+}
+
 /// The goldens between them lower every construct listed here.
 #[test]
 fn accepts_goldens_that_cover_every_slice_4_4_construct() {
     let text = std::fs::read_to_string(golden_dir().join("tables.ir")).unwrap();
     for construct in [
         "collection table %main.Point",
-        "collection handles",
         "collection handle",
         "table_resize %main.Point ",
         "= column %main.Point 1, ",
-        "@struck_handles_issue(",
-        "@struck_handles_find(",
+        "@_S.core.handlesIssue(",
+        "@_S.core.handlesFind(",
         "%\"core.Row<Point>\"",
     ] {
         assert!(

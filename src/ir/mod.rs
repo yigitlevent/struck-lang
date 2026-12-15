@@ -259,8 +259,6 @@ pub enum Collection {
     /// A `Table<T>` (02 §07.01): one allocation holding a column per field
     /// of the row record (the type index), each `capacity` slots long.
     Table(u32),
-    /// A `@handles` table's handle bookkeeping, which the runtime keeps.
-    Handles,
     /// A `Handle<T>`: its generation is never 0, so a union uses its
     /// eight bytes as a niche. It needs no drop.
     Handle,

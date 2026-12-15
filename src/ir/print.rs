@@ -66,7 +66,6 @@ pub fn print_module(module: &Module) -> String {
             Some(Collection::Table(row)) => {
                 let _ = write!(out, " collection table {}", printer.type_name(row));
             }
-            Some(Collection::Handles) => out.push_str(" collection handles"),
             Some(Collection::Handle) => out.push_str(" collection handle"),
             Some(Collection::Cell) => out.push_str(" collection cell"),
             None => {}

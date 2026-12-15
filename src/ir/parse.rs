@@ -228,7 +228,6 @@ impl Parser {
             "text" => Ok(Some(Collection::Text)),
             "arena" => Ok(Some(Collection::Arena)),
             "table" => Ok(Some(Collection::Table(self.type_ref()?))),
-            "handles" => Ok(Some(Collection::Handles)),
             "handle" => Ok(Some(Collection::Handle)),
             "cell" => Ok(Some(Collection::Cell)),
             _ => Err(self.error(format!("unknown collection `{word}`"))),

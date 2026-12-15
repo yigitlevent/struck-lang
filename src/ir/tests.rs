@@ -154,7 +154,6 @@ const CONSTRUCTS: &[&str] = &[
     "reserve",
     "try_resize",
     "collection_table",
-    "collection_handles",
     "collection_handle",
     "collection_cell",
     "table_resize",
@@ -198,7 +197,6 @@ fn constructs(module: &Module) -> BTreeSet<&'static str> {
             Some(crate::ir::Collection::Text) => add("collection_text"),
             Some(crate::ir::Collection::Arena) => add("collection_arena"),
             Some(crate::ir::Collection::Table(_)) => add("collection_table"),
-            Some(crate::ir::Collection::Handles) => add("collection_handles"),
             Some(crate::ir::Collection::Handle) => add("collection_handle"),
             Some(crate::ir::Collection::Cell) => add("collection_cell"),
             None => {}

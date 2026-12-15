@@ -1199,6 +1199,8 @@ pub const PRIVATE_TYPES: &[&str] = &[
     "RawBuffer",
     "RawTable",
     "RawHandles",
+    "HandleBook",
+    "HandleSlot",
     "RawShared",
     "RawCell",
     "RawThread",
