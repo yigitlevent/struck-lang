@@ -40,6 +40,22 @@ pub(super) fn check_manifest(
         ));
     }
     check_asset_files(project, &manifest, output);
+    if let Some((line, range)) = &manifest.struck {
+        let compiler = crate::project::packages::compiler_line();
+        if *line != compiler {
+            output.diagnostics.push(Diagnostic::error(
+                "M0009",
+                format!(
+                    "the project is written for the compiler release line {line}, and this compiler ({}) is of the line {compiler}; run a compiler of the line {line}",
+                    crate::VERSION
+                ),
+                range.clone(),
+            ));
+        }
+    }
+    output
+        .diagnostics
+        .extend(project.packages.diagnostics.iter().cloned());
     output.manifest = Some(manifest);
 }
 

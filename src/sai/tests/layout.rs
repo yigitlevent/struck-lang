@@ -1,5 +1,29 @@
 use super::*;
 
+// 04 §12.01: ARM64 Linux lays out a C record as x86-64 Linux does.
+#[test]
+fn accepts_inspecting_a_layout_for_arm64_linux() {
+    let project = temp_project(
+        "@repr(C) type Bin = { header: i8; payload: f64; tail: u32; wide: i128; }",
+        "let x: i32 = 0;",
+    );
+    let sai = sai(&project);
+    let bin = call(
+        &sai,
+        "layout.inspect",
+        json!({
+            "type": { "module": "main", "name": "Bin" },
+            "target": "aarch64-unknown-linux-gnu"
+        }),
+    );
+    assert_eq!(bin["target"], "aarch64-unknown-linux-gnu", "{bin}");
+    assert_eq!(
+        (&bin["size"], &bin["alignment"], &bin["fields"][3]["offset"]),
+        (&json!(48), &json!(16), &json!(32)),
+        "{bin}"
+    );
+}
+
 #[test]
 fn accepts_inspecting_deterministic_record_layout_with_guarantee_kinds() {
     let project = temp_project(

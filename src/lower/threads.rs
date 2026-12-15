@@ -40,6 +40,15 @@ impl<'a> FnLowerer<'_, 'a> {
             values.push(value);
         }
         let unit = Some(Operand::Const(Constant::Unit));
+        if op == ThreadOp::Cores {
+            let cores = self.runtime_call(
+                crate::runtime::THREAD_CORES,
+                Vec::new(),
+                IrType::Int(IntKind::Usize),
+                loc,
+            );
+            return Ok(Some(cores));
+        }
         if op == ThreadOp::New {
             let ty = self.type_of(call)?;
             let IrType::Buffer(slot_type) = &ty else {
@@ -90,8 +99,11 @@ impl<'a> FnLowerer<'_, 'a> {
         let header_pointer = IrType::ptr(true, header());
         match op {
             ThreadOp::Start => {
-                let Some(job) = values.next() else {
-                    return Err(self.error(call.span, "`RawThread.start` without its job"));
+                let (Some(job), Some(stack)) = (values.next(), values.next()) else {
+                    return Err(self.error(
+                        call.span,
+                        "`RawThread.start` without its job and stack size",
+                    ));
                 };
                 let entry = self.thread_entry(&arguments[1])?;
                 let at = self.temp(
@@ -110,6 +122,7 @@ impl<'a> FnLowerer<'_, 'a> {
                         (at, header_pointer),
                         (Operand::Const(Constant::Function(entry)), any.clone()),
                         (job, any),
+                        (stack, IrType::Int(IntKind::Usize)),
                     ],
                     IrType::Unit,
                     loc,
@@ -150,7 +163,9 @@ impl<'a> FnLowerer<'_, 'a> {
                 );
                 Ok(Some(result))
             }
-            ThreadOp::New => Err(self.error(call.span, "a `RawThread` operation lowered twice")),
+            ThreadOp::New | ThreadOp::Cores => {
+                Err(self.error(call.span, "a `RawThread` operation lowered twice"))
+            }
         }
     }
 

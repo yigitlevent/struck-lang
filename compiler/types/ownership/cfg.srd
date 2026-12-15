@@ -1,0 +1,105 @@
+// The control-flow graph the ownership pass checks: a function body lowers
+// to basic blocks of operations over places.
+type BlockId = usize;
+
+type BodyId = usize;
+
+type LoanId = usize;
+
+type Terminator =
+  | Goto { target: BlockId }
+  // Control continues in any one of the blocks.
+  | Branch { targets: Vec<BlockId> }
+  | Return;
+
+// One function: its body (`bodies[0]`), the bodies of the lambdas inside it,
+// and every loan any of them can issue.
+type Graph = {
+  pub bodies: Vec<CfgBody>;
+  pub loans: Vec<LoanData>;
+  // The names of one destructuring that share its loans, such as the halves
+  // of `let (a, b) = Slice.splitAtMut(v, 1);`, by group. Each holds a part of
+  // what the value lends, disjoint from the others', so reborrows through two
+  // of them don't conflict (02 §07.04).
+  pub parts: OrderedMap<NodeKey, usize>;
+}
+
+// A body's blocks; block 0 is the entry.
+type CfgBody = {
+  pub blocks: Vec<BasicBlock>;
+}
+
+type BasicBlock = {
+  pub ops: Vec<Op>;
+  pub next: Terminator;
+}
+
+// A borrow of a place.
+type LoanData = {
+  pub place: Place;
+  pub mutable: bool;
+  // The borrow expression.
+  pub range: SourceRange;
+  // The reference locals that hold this loan. The loan is live while any of
+  // them is used later. Empty for a call argument's loan, which lives until
+  // the call ends.
+  pub holders: OrderedSet<NodeKey>;
+  // A `&mut` call argument or receiver: it acts as a shared borrow while the
+  // arguments are evaluated and becomes mutable at the call.
+  pub twoPhase: bool;
+  // The reference local a reborrow goes through (`&mut *r`, or `r` lent to a
+  // call). Loans that reference holds don't conflict with this one.
+  pub through: Option<NodeKey>;
+  // For a field a method call lends (02 §06.01.08): the message of a
+  // conflict, naming the method and the field, and where the method uses the
+  // field.
+  pub note: Option<(String, RelatedLocation)>;
+}
+
+type Op =
+  // Reads a place, or moves it when `moving`: a use of a moved value is
+  // `O0001`.
+  | Use { place: Place; range: SourceRange; moving: bool }
+  // Reads which case a matched place holds, not its fields: a use only if the
+  // place or one it is part of was moved, so a match on a value whose payload
+  // field an earlier arm moved out is accepted.
+  | Inspect { place: Place; range: SourceRange }
+  // Checks an access against the live loans: a conflict is `O0004`. `through`
+  // is the reference local the place is reached through; its own loans don't
+  // conflict.
+  | Access { place: Place; range: SourceRange; access: BorrowAccess; through: Option<NodeKey> }
+  // Issues a loan unless the place is moved or the borrow conflicts.
+  | Borrow { loan: LoanId }
+  // Turns a call's two-phase loans into mutable borrows, in order, checking
+  // each again; a conflict between two of them is reported once.
+  | Activate { loans: Vec<LoanId> }
+  // Ends loans: at a call's end, or at the end of the scope that holds them
+  // (`scope`), with an `end_borrow` fact for each.
+  | EndLoans { loans: Vec<LoanId>; range: SourceRange; scope: bool }
+  // Assigns a whole place: clears its moves. Assigning a field of a moved
+  // value is `O0002`.
+  | Reinit { place: Place; range: SourceRange }
+  // Destroys an owned value at the end of its scope unless it was moved.
+  | Drop { place: Place; range: SourceRange; ty: Option<Type> }
+  // Drops a temporary that nothing takes: one only projected, indexed or
+  // borrowed as a receiver (`mk().fd`), or an expression statement's value.
+  // Only the effect analysis reads it.
+  | DropTemporary { range: SourceRange; ty: Type }
+  // An assignment drops the place's old value unless it was moved. Only the
+  // effect analysis reads it.
+  | DropOld { place: Place; range: SourceRange; ty: Type }
+  // A fact that holds whenever this point is reached.
+  | Fact { fact: SafetyFact }
+  // Declares a local: it is dead before this point, and its value here is a
+  // new one, not moved.
+  | Bind { local: NodeKey }
+  // Points the reference local elsewhere (`r = &b`): its value here is a new
+  // one, so it is dead before this point, and the loans it held end unless
+  // they are in `keep` (the ones its new value holds) or another reference
+  // live after this point holds them.
+  | Rebind { local: NodeKey; keep: Vec<LoanId> }
+  // Uses a local without touching any place, such as a reference passed to a
+  // call: it keeps the reference's loans live up to here.
+  | Touch { local: NodeKey; range: SourceRange }
+  // A lambda: its body is checked from the state at this point.
+  | Closure { body: BodyId }

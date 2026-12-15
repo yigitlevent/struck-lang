@@ -15,6 +15,7 @@ impl<'a> Parser<'a> {
             depth: 0,
             reported_too_deep: false,
             unsized_head: false,
+            bound_head: false,
             parameter_head: false,
             viewed_argument: false,
             sections: Vec::new(),
@@ -175,6 +176,7 @@ impl<'a> Parser<'a> {
                 break;
             }
             self.unsized_head = true;
+            self.bound_head = true;
             let Some(ty) = self.parse_type_expression() else {
                 break;
             };
@@ -1702,6 +1704,7 @@ impl<'a> Parser<'a> {
     pub(crate) fn parse_type_expression(&mut self) -> Option<TypeExpression> {
         let unsized_head = std::mem::take(&mut self.unsized_head);
         let parameter_head = std::mem::take(&mut self.parameter_head);
+        let bound_head = std::mem::take(&mut self.bound_head);
         let start = self.current().span.start;
         let mut references = Vec::new();
         loop {
@@ -1739,7 +1742,21 @@ impl<'a> Parser<'a> {
             return None;
         }
         let path_start = self.current().span.start;
-        let (first, _) = self.take_self_or_type_name()?;
+        let (mut first, _) = self.take_self_or_type_name()?;
+        // `physics2d:Body` names a dependency's type (06 §15.12 "Names from
+        // other packages"); the key is lowercase, so `T: Copy` stays a bound.
+        // The formatter writes it tight. A `where` predicate's subject is a
+        // type parameter, so `where i32: Copy` reads a bound there.
+        let mut package = None;
+        if !bound_head
+            && self.at_symbol(Symbol::Colon)
+            && first.starts_with(|c: char| c.is_ascii_lowercase())
+            && self.peek_n(1).kind == TokenKind::Identifier
+        {
+            self.take_symbol(Symbol::Colon);
+            let (name, _) = self.expect_identifier("expected a type name after the package")?;
+            package = Some(std::mem::replace(&mut first, name));
+        }
         let mut path = vec![first];
         while self.take_symbol(Symbol::Dot).is_some() {
             let (part, _) = self.expect_identifier("expected a type path segment")?;
@@ -1835,6 +1852,7 @@ impl<'a> Parser<'a> {
             references.push(ReferenceKind::Shared);
         }
         Some(TypeExpression {
+            package,
             id: self.node_id(),
             path,
             arguments,
@@ -1906,6 +1924,7 @@ impl<'a> Parser<'a> {
             );
         }
         Some(TypeExpression {
+            package: None,
             id: self.node_id(),
             path: Vec::new(),
             arguments: elements,
@@ -2011,6 +2030,7 @@ impl<'a> Parser<'a> {
         };
         self.bump();
         Some(TypeExpression {
+            package: None,
             id: self.node_id(),
             path: vec![value.to_string()],
             arguments: Vec::new(),
@@ -2051,6 +2071,7 @@ impl<'a> Parser<'a> {
         };
         let end = self.previous().span.end;
         Some(TypeExpression {
+            package: None,
             id: self.node_id(),
             path: Vec::new(),
             arguments: Vec::new(),

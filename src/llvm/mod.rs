@@ -45,8 +45,9 @@ use types::{
 pub use types::{is_memory, llvm_type};
 
 pub use crate::runtime::{
-    ABORT_BOUNDARY, ABORT_BOUNDS, ABORT_DIVIDE_BY_ZERO, ABORT_OUT_OF_MEMORY, ABORT_OVERFLOW,
-    ABORT_PANIC, ABORT_UNREACHABLE, ENTRY_DROP, ENTRY_PRINT, ENTRY_RESULT,
+    ABORT_ASSERT, ABORT_BOUNDARY, ABORT_BOUNDS, ABORT_DIVIDE_BY_ZERO, ABORT_OUT_OF_MEMORY,
+    ABORT_OVERFLOW, ABORT_PANIC, ABORT_UNREACHABLE, ENTRY_ASSERT_LEFT, ENTRY_ASSERT_RIGHT,
+    ENTRY_DROP, ENTRY_PRINT, ENTRY_RESULT,
 };
 
 /// The LLVM text of `module`, with a `struck_entry` that runs `entry` and
@@ -69,6 +70,28 @@ pub fn emit_for(
     locate: &dyn Fn(Loc) -> String,
     target: &crate::layout::Target,
 ) -> Result<String, String> {
+    emit_roots(module, entry, &[], locate, target)
+}
+
+/// [`emit_for`] of a test program (05 §13.08): its `struck_entry` runs
+/// the test whose index the environment variable `STRUCK_TEST` holds,
+/// and writes its result.
+pub fn emit_tests(
+    module: &Module,
+    tests: &[String],
+    locate: &dyn Fn(Loc) -> String,
+    target: &crate::layout::Target,
+) -> Result<String, String> {
+    emit_roots(module, None, tests, locate, target)
+}
+
+fn emit_roots(
+    module: &Module,
+    entry: Option<&str>,
+    tests: &[String],
+    locate: &dyn Fn(Loc) -> String,
+    target: &crate::layout::Target,
+) -> Result<String, String> {
     if target.pointer_size != 8 {
         return Err(format!(
             "`{}` has {}-byte pointers; the native backend emits 64-bit code only",
@@ -77,6 +100,7 @@ pub fn emit_for(
     }
     let mut emitter = Emitter {
         module,
+        extends_narrow: target.c_extends_narrow,
         locate,
         c_abi: module
             .externs
@@ -197,7 +221,10 @@ pub fn emit_for(
     }
     body.push('\n');
     if let Some(entry) = entry {
-        emitter.entry(entry, &mut body)?;
+        emitter.entry(entry, "struck_entry", &mut body)?;
+    }
+    if !tests.is_empty() {
+        emitter.tests(tests, &mut body)?;
     }
     while let Some((kind, ty, symbol)) = emitter.pending.pop_front() {
         body.push('\n');
@@ -238,7 +265,6 @@ pub fn emit_for(
     out.push_str("declare void @struck_arena_free(ptr)\n");
     out.push_str("declare void @struck_table_resize(ptr, ptr, i64, i64, i64, ptr, i64, ptr)\n");
     out.push_str("declare i8 @struck_table_try_resize(ptr, ptr, i64, i64, i64, ptr, i64)\n");
-    out.push_str("declare void @struck_handles_free(ptr)\n");
     for intrinsic in &emitter.intrinsics {
         let _ = writeln!(out, "{intrinsic}");
     }
@@ -247,14 +273,14 @@ pub fn emit_for(
             .signature
             .params
             .iter()
-            .map(|ty| c_params(ty, module))
+            .map(|ty| c_params(ty, module, target.c_extends_narrow))
             .collect::<Result<Vec<_>, _>>()?
             .concat()
             .join(", ");
         let _ = writeln!(
             out,
             "declare {} @{}({params})",
-            c_result(&item.signature.result, module)?,
+            c_result(&item.signature.result, module, target.c_extends_narrow)?,
             quote(&item.symbol)
         );
     }
@@ -267,10 +293,12 @@ pub fn emit_for(
     Ok(out)
 }
 
-/// The C attribute of a narrow integer or `bool` (04 §12.05): SysV extends
-/// it to 32 bits by its signedness, which the callee may rely on.
-fn c_extension(ty: &IrType) -> &'static str {
+/// The C attribute of a narrow integer or `bool` (04 §12.05): System V
+/// extends it to 32 bits by its signedness, which the side that receives it
+/// may rely on; AAPCS64 on Linux extends nothing (`extends` false).
+fn c_extension(ty: &IrType, extends: bool) -> &'static str {
     match ty {
+        _ if !extends => "",
         IrType::Bool => " zeroext",
         IrType::Int(kind) if kind.bits() < 32 && kind.signed() => " signext",
         IrType::Int(kind) if kind.bits() < 32 => " zeroext",
@@ -419,6 +447,8 @@ fn escape_metadata(text: &str) -> String {
 
 struct Emitter<'m> {
     module: &'m Module,
+    /// Whether the target's C ABI extends narrow integers (04 §12.05).
+    extends_narrow: bool,
     locate: &'m dyn Fn(Loc) -> String,
     signatures: HashMap<&'m str, Signature>,
     /// The functions called with the C ABI: the externs and the C-ABI
@@ -458,6 +488,7 @@ impl<'m> Emitter<'m> {
             function,
             body: Body::default(),
             site: None,
+            inlined_at: None,
         };
         if f.emitter.library.contains(function.symbol.as_str()) {
             f.site = Some("%site".to_owned());
@@ -475,7 +506,8 @@ impl<'m> Emitter<'m> {
                 // One word: a raw pointer's address or a handle (04 §12.06).
                 params.push(format!("{} %a{index}", c_word(ty, f.emitter.module)));
             } else if c {
-                params.push(format!("{}{} %a{index}", llvm_type(ty)?, c_extension(ty)));
+                let extension = c_extension(ty, f.emitter.extends_narrow);
+                params.push(format!("{}{extension} %a{index}", llvm_type(ty)?));
             } else {
                 params.push(format!("{} %a{index}", param_type(ty)?));
             }
@@ -567,6 +599,7 @@ impl<'m> Emitter<'m> {
             }
         }
         for (index, block) in function.blocks.iter().enumerate() {
+            f.inlined_at = block.inlined_at;
             f.body.label(&format!("bb{index}"));
             for statement in &block.statements {
                 f.body.dbg = Some(at(f.emitter, statement.loc));
@@ -648,7 +681,7 @@ impl<'m> Emitter<'m> {
             out,
             "define {linkage}{} @{}({}){attributes} !dbg !{scope} {{",
             if c {
-                c_result(&function.result, f.emitter.module)?
+                c_result(&function.result, f.emitter.module, f.emitter.extends_narrow)?
             } else {
                 return_type(&function.result)?
             },
@@ -671,7 +704,7 @@ impl<'m> Emitter<'m> {
 
     /// `struck_entry`: runs the entry, writes its result and returns its
     /// exit status.
-    fn entry(&mut self, entry: &str, out: &mut String) -> Result<(), String> {
+    fn entry(&mut self, entry: &str, name: &str, out: &mut String) -> Result<(), String> {
         let signature = self
             .signatures
             .get(entry)
@@ -716,11 +749,41 @@ impl<'m> Emitter<'m> {
             body.line("call void @struck_w_end()");
             body.line(format!("ret i32 {status}"));
         }
-        let _ = writeln!(out, "define i32 @struck_entry() {{\nstart:");
+        let _ = writeln!(out, "define i32 @{name}() {{\nstart:");
         for alloca in &body.allocas {
             let _ = writeln!(out, "  {alloca}");
         }
         out.push_str(&body.out);
+        out.push_str("}\n");
+        Ok(())
+    }
+}
+
+impl Emitter<'_> {
+    /// A test program's `struck_entry` (05 §13.08): a wrapper per test,
+    /// as [`Emitter::entry`] makes, and a switch on the index the runtime
+    /// reads from `STRUCK_TEST`. An index of no test returns at once,
+    /// with no result.
+    fn tests(&mut self, tests: &[String], out: &mut String) -> Result<(), String> {
+        for (index, test) in tests.iter().enumerate() {
+            self.entry(test, &quote(&format!("struck.test.{index}")), out)?;
+            out.push('\n');
+        }
+        out.push_str("declare i64 @struck_test_index()\n\n");
+        out.push_str("define i32 @struck_entry() {\nstart:\n");
+        out.push_str(
+            "  %index = call i64 @struck_test_index()\n  switch i64 %index, label %none [",
+        );
+        for index in 0..tests.len() {
+            let _ = write!(out, "\n    i64 {index}, label %test{index}");
+        }
+        out.push_str("\n  ]\nnone:\n  ret i32 0\n");
+        for index in 0..tests.len() {
+            let _ = writeln!(
+                out,
+                "test{index}:\n  %status{index} = call i32 @\"struck.test.{index}\"()\n  ret i32 %status{index}"
+            );
+        }
         out.push_str("}\n");
         Ok(())
     }
@@ -733,4 +796,7 @@ struct FnEmitter<'e, 'm> {
     /// In a prelude function, the value holding the place of the call in
     /// the program that ran it, read from `struck_alloc_site` on entry.
     site: Option<String>,
+    /// The call in this function that the block being emitted was inlined
+    /// from, if it was (04 §11.04).
+    inlined_at: Option<Loc>,
 }

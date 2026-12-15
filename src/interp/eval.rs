@@ -11,11 +11,15 @@ use crate::source::Span;
 
 mod assets;
 mod cell;
+mod clock;
 pub(super) mod collections;
+mod console;
 mod convert;
 mod derived;
+mod files;
 mod fused;
 mod math;
+mod net;
 mod pointer;
 mod process;
 pub(super) mod sequence;
@@ -794,7 +798,7 @@ impl<'a> Interpreter<'a> {
                 function,
                 ty,
                 range,
-            } => self.run_prelude_body((module, function), &ty, arguments, range),
+            } => self.run_prelude_body((module, function), &ty, arguments, HashMap::new(), range),
             Value::Partial(inner, holes) => {
                 let mut given = arguments.into_iter();
                 let mut full = Vec::new();
@@ -1162,7 +1166,13 @@ impl<'a> Interpreter<'a> {
                 let arguments = self.arguments(Vec::new(), first, arguments)?;
                 // A collection operation runs here; a partial application
                 // calls the prelude body, which comes back here.
-                if collections::is_collection(&ty) && arguments.iter().all(Option::is_some) {
+                // A `Sequence` consumer written in Struck runs its body.
+                let written =
+                    ty.name == "Sequence" && !crate::project::is_placeholder_body(method.body);
+                if collections::is_collection(&ty)
+                    && !written
+                    && arguments.iter().all(Option::is_some)
+                {
                     let values = arguments.into_iter().flatten().collect();
                     return self.collection(call, &ty.name, name, values, range);
                 }
@@ -1225,7 +1235,7 @@ impl<'a> Interpreter<'a> {
 
     /// The type arguments a use of a generic function gives its type
     /// parameters, in terms of this call's.
-    fn call_bindings(&self, callee: &Expression) -> HashMap<NodeKey, Type> {
+    pub(super) fn call_bindings(&self, callee: &Expression) -> HashMap<NodeKey, Type> {
         let Some(arguments) = self
             .checked
             .analysis
@@ -1543,6 +1553,21 @@ impl<'a> Interpreter<'a> {
             Ok(place) => place,
             Err(flow) => return self.abandon(first.into_iter().collect(), flow),
         };
+        // A `String` read as its text for a `this` method of `str`
+        // (02 §07.06.15).
+        if self
+            .checked
+            .analysis
+            .types
+            .text_receivers
+            .contains(&self.key(receiver.id))
+        {
+            let text = self.text_of(&Value::Ref(place))?;
+            place = Place {
+                slot: slot(Value::Str(text.into())),
+                path: Vec::new(),
+            };
+        }
         // Auto-dereference to the value the method runs on.
         let mut value = receiver_head(&place)?;
         while let Some(target) = pointee(&value).or_else(|| {
@@ -1553,6 +1578,19 @@ impl<'a> Interpreter<'a> {
         }) {
             value = receiver_head(&target)?;
             place = target;
+        }
+        // A `str` parameter given a `String` holds the `String`: a method
+        // `String` lacks is `str`'s, on its text (02 §07.06.15).
+        if matches!(&value, Value::Record { ty, .. } if crate::typecheck::is_prelude_type(ty, "String"))
+            && self.method_for(&value, name).is_none()
+            && self.method_for(&Value::Str("".into()), name).is_some()
+        {
+            let text = self.text_of(&Value::Ref(place))?;
+            value = Value::Str(text.clone().into());
+            place = Place {
+                slot: slot(Value::Str(text.into())),
+                path: Vec::new(),
+            };
         }
         // The receiver type's impl (a builtin type's too), else a blanket
         // impl's, else a scalar's built-in method.
@@ -2231,17 +2269,6 @@ impl<'a> Interpreter<'a> {
                 left,
                 right,
             } => self.binary(*operator, left, right, expression),
-            ExpressionKind::Conditional {
-                condition,
-                then_value,
-                else_value,
-            } => {
-                if self.condition(condition)? {
-                    self.expression(then_value)
-                } else {
-                    self.expression(else_value)
-                }
-            }
             ExpressionKind::Call { callee, arguments } => {
                 self.call(expression, callee, arguments, None)
             }
@@ -2710,9 +2737,17 @@ impl<'a> Interpreter<'a> {
     ) -> Eval<'a, Value<'a>> {
         let range = self.range(expression.span);
         match operator {
-            UnaryOperator::BorrowShared | UnaryOperator::BorrowMutable => {
-                Ok(Value::Ref(self.place_or_temporary(operand)?))
+            // A shared view of text held by value is the text: it can't
+            // change, and the view outlives the place it was read from
+            // (02 §06.01).
+            UnaryOperator::BorrowShared => {
+                let place = self.place_or_temporary(operand)?;
+                match peek(&place)? {
+                    text @ Value::Str(_) => Ok(text),
+                    _ => Ok(Value::Ref(place)),
+                }
             }
+            UnaryOperator::BorrowMutable => Ok(Value::Ref(self.place_or_temporary(operand)?)),
             UnaryOperator::Dereference => {
                 if let Some(place) = self.place(expression)? {
                     return self.read(&place, key, Take::Value);

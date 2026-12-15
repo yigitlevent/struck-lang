@@ -444,3 +444,32 @@ fn rejects_a_mutex_guard_sent_to_another_thread() {
     let diagnostics = check("", "let main() { needSync(RwLock.new(Cell.new(1))); }");
     assert_eq!(codes(&diagnostics), ["T0079"], "{diagnostics:?}");
 }
+
+#[test]
+fn accepts_send_for_types_that_share_their_parts_at_once() {
+    let started = std::time::Instant::now();
+    let diagnostics = check(
+        &doubling_types("i32"),
+        "let main(move t: T40) { needSend(move t); }",
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "each type is decided once {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn rejects_send_for_types_that_share_a_part_without_it() {
+    let diagnostics = check(
+        &doubling_types("Box<i32, Arena>"),
+        "let main(move t: T40) { needSend(move t); }",
+    );
+    assert_eq!(codes(&diagnostics), ["T0079"], "{diagnostics:?}");
+    assert!(
+        diagnostics[0].message.contains("its field `x`"),
+        "the path reaches the field {:?}",
+        diagnostics[0].message
+    );
+}

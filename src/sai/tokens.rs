@@ -160,8 +160,11 @@ pub(super) fn names(source: &crate::source::SourceFile) -> Vec<(usize, usize, bo
                     let StringPiece::Part(span) = piece else {
                         continue;
                     };
-                    // A part's own tokens: the names of its expression.
-                    let part = crate::lexer::lex_span(source, *span);
+                    // A part's own tokens: the names of its expression,
+                    // before its format (06 §15.09.05).
+                    let expression = crate::lexer::part_format(source, *span)
+                        .map_or(*span, |split| split.expression);
+                    let part = crate::lexer::lex_span(source, expression);
                     names.extend(part.tokens.iter().filter_map(|token| {
                         matches!(token.kind, TokenKind::Identifier).then_some((
                             token.span.start as usize,

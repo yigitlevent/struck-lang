@@ -54,15 +54,17 @@ impl<'a> TypeChecker<'a> {
                         self.declarations
                             .global_types
                             .insert(symbol.key.clone(), ty.clone());
-                        self.declarations.functions.push(FunctionEntry {
-                            module_index,
-                            function,
-                            key: symbol.key.clone(),
-                            receiver: None,
-                            receiver_mutable: false,
-                            exported: symbol.exported,
-                            impl_parameters: Vec::new(),
-                        });
+                        std::rc::Rc::make_mut(&mut self.declarations.functions).push(
+                            FunctionEntry {
+                                module_index,
+                                function,
+                                key: symbol.key.clone(),
+                                receiver: None,
+                                receiver_mutable: false,
+                                exported: symbol.exported,
+                                impl_parameters: Vec::new(),
+                            },
+                        );
                     } else if let Some(ty) = self.extern_function_type(&symbol.key) {
                         // A foreign function has no Struck body: only its
                         // declared signature participates in call inference.
@@ -341,7 +343,7 @@ impl<'a> TypeChecker<'a> {
                             .generic_nodes
                             .insert(Generic::Method(node), node);
                     }
-                    self.declarations.functions.push(FunctionEntry {
+                    std::rc::Rc::make_mut(&mut self.declarations.functions).push(FunctionEntry {
                         module_index,
                         function: method.clone(),
                         key: method_key,

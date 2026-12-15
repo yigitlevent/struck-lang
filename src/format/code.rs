@@ -29,6 +29,24 @@ fn statement_span(statement: &Statement) -> Span {
     }
 }
 
+/// The `if` an `else` block holds and nothing else (06 §15.10).
+enum ElseIf<'a> {
+    Statement(&'a Statement),
+    Value(&'a Expression),
+}
+
+fn else_if(block: &Block) -> Option<ElseIf<'_>> {
+    match (block.statements.as_slice(), &block.tail) {
+        ([inner @ Statement::If { .. }], None) => Some(ElseIf::Statement(inner)),
+        ([], Some(tail))
+            if matches!(tail.kind, ExpressionKind::If { .. }) && tail.span == block.span =>
+        {
+            Some(ElseIf::Value(tail))
+        }
+        _ => None,
+    }
+}
+
 /// The one statement or value of a block that may print on one line.
 fn single(block: &Block) -> Option<Content<'_>> {
     match (block.statements.as_slice(), &block.tail) {
@@ -252,10 +270,42 @@ impl Builder<'_> {
     ) {
         self.condition(condition, out);
         self.block(then_block, out);
-        if let Some(else_block) = else_block {
-            self.line(Doc::Hard, out);
-            self.block(else_block, out);
+        let Some(else_block) = else_block else {
+            return;
+        };
+        self.line(Doc::Hard, out);
+        match else_if(else_block) {
+            Some(ElseIf::Statement(inner)) => self.else_if_statement(else_block, inner, out),
+            Some(ElseIf::Value(inner)) => self.child(inner, out),
+            None => self.block(else_block, out),
         }
+    }
+
+    /// An `else` block that holds only an `if` statement, printed as
+    /// `else if` without its braces when it has no comment of its own (06
+    /// §15.15.03).
+    fn else_if_statement(&mut self, else_block: &Block, inner: &Statement, out: &mut Vec<Doc>) {
+        let (open, end) = self.range(else_block.span);
+        let inner_span = statement_span(inner);
+        if self.symbol(open) != Some(Symbol::LeftBrace) {
+            // Written `else if`: the block is the inner `if`.
+            self.to(self.first(inner_span.start), out);
+            self.statement(inner, out);
+            return;
+        }
+        let close = end - 1;
+        let around = |start: u32, end: u32| Span { start, end };
+        let own_comment = self.has_comment_in(around(self.tokens[open].span.end, inner_span.start))
+            || self.has_comment_in(around(inner_span.end, self.tokens[close].span.start));
+        if own_comment || self.first(inner_span.end) != close {
+            self.block(else_block, out);
+            return;
+        }
+        self.to(open, out);
+        self.drop_token(open);
+        self.statement(inner, out);
+        self.to(close, out);
+        self.drop_token(close);
     }
 
     /// The condition of an `if` or a `while`, or a part of a `for`'s
@@ -322,7 +372,6 @@ impl Builder<'_> {
                 then_block,
                 else_block,
             } => self.if_else(condition, then_block, Some(else_block), out),
-            ExpressionKind::Conditional { .. } => self.conditional(expression, out),
             ExpressionKind::Binary {
                 operator: BinaryOperator::Pipeline,
                 ..
@@ -582,8 +631,7 @@ impl Builder<'_> {
     }
 
     /// Whether `expression` is the whole value after `=` or `return`:
-    /// broken, its first operand starts a line too (06 §15.15 "Pipelines
-    /// and `?:`"). An operand that starts where the value does is not.
+    /// broken, its first operand starts a line too (06 §15.15 "Pipelines"). An operand that starts where the value does is not.
     fn leads(&self, expression: &Expression) -> bool {
         let (head, end) = self.range(expression.span);
         head > 0
@@ -591,53 +639,8 @@ impl Builder<'_> {
             && self.is(end, Symbol::Semicolon)
     }
 
-    /// `a ? b : c ? d : e`: when it doesn't fit, each `? …` and `: …` on
-    /// its own line, level with each other, and after `=` or `return` the
-    /// first condition too (06 §15.15 "Pipelines and `?:`").
-    fn conditional(&mut self, expression: &Expression, out: &mut Vec<Doc>) {
-        let mut links = Vec::new();
-        let mut current = expression;
-        while let ExpressionKind::Conditional {
-            condition,
-            then_value,
-            else_value,
-        } = &current.kind
-        {
-            links.push((condition.as_ref(), then_value.as_ref()));
-            current = else_value;
-            if self.is(self.first(current.span.start), Symbol::LeftParen) {
-                break;
-            }
-        }
-        let last = current;
-        let mut group = Vec::new();
-        let (condition, then_value) = links[0];
-        let lead = self.leads(expression);
-        if !lead {
-            self.child(condition, &mut group);
-        }
-        let inner = self.indented(|builder, docs| {
-            if lead {
-                builder.line(Doc::Line, docs);
-                builder.child(condition, docs);
-            }
-            builder.line(Doc::Line, docs);
-            builder.child(then_value, docs);
-            for (condition, then_value) in &links[1..] {
-                builder.line(Doc::Line, docs);
-                builder.child(condition, docs);
-                builder.line(Doc::Line, docs);
-                builder.child(then_value, docs);
-            }
-            builder.line(Doc::Line, docs);
-            builder.child(last, docs);
-        });
-        group.push(inner);
-        out.push(Doc::group(group, Fit::Width));
-    }
-
     /// `a |> f |> g`: when it doesn't fit, each `|>` starts a line, and
-    /// after `=` or `return` the head too (06 §15.15 "Pipelines and `?:`").
+    /// after `=` or `return` the head too (06 §15.15 "Pipelines").
     fn pipeline(&mut self, expression: &Expression, out: &mut Vec<Doc>) {
         let mut stages = Vec::new();
         let mut current = expression;
@@ -692,7 +695,7 @@ impl Builder<'_> {
 
     /// `a + b - c`: when it doesn't fit, each operator of the loosest
     /// level starts a line, and after `=` or `return` the first operand too
-    /// (06 §15.15.03 "Pipelines and `?:`"). In a condition it stays on its
+    /// (06 §15.15.03 "Pipelines"). In a condition it stays on its
     /// line.
     fn binary_chain(&mut self, expression: &Expression, out: &mut Vec<Doc>) {
         let ExpressionKind::Binary { operator, .. } = &expression.kind else {

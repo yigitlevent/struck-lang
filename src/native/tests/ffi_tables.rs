@@ -76,7 +76,7 @@ fn accepts_c_code_that_reads_and_writes_a_tables_columns() {
              uint64_t cRow(const BodyColumns *b, uint64_t body) { return struck_handle_row(b->handles, body); }\n\
              uint64_t cEcho(uint64_t body) { return body; }\n\
              uint8_t cKind(const BodyColumns *b) {\n\
-               return (uint8_t)(*b->kind + b->count * 10 + (b->handles == NULL ? 100 : 0));\n\
+               return (uint8_t)(*b->kind + b->count * 10 + (b->handles == NULL && struck_handle_row(b->handles, 1) == UINT64_MAX ? 100 : 0));\n\
              }\n\
              void cStop(BodyColumnsMut *b) { *b->position_x = 0; }\n\
              double cShapes(const ShapeColumns *s) {\n\

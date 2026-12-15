@@ -210,6 +210,9 @@ pub struct TypeExpression {
     pub id: NodeId,
     /// Empty for a callable type.
     pub path: Vec<String>,
+    /// The dependency a qualified type names, `physics2d` in
+    /// `physics2d:Body` (06 §15.12 "Names from other packages").
+    pub package: Option<String>,
     /// The generic arguments, `Option<i32>`; empty when there are none.
     pub arguments: Vec<TypeExpression>,
     /// Associated-type arguments after the others, `Sequence<Item = f32>`:
@@ -269,6 +272,9 @@ impl TypeExpression {
             return format!("{references}({})", elements.join(", "));
         }
         let mut written = self.path.join(".");
+        if let Some(package) = &self.package {
+            written = format!("{package}:{written}");
+        }
         if self.dynamic {
             written = format!("dyn {written}");
         }
@@ -751,11 +757,6 @@ pub enum ExpressionKind {
         left: Box<Expression>,
         right: Box<Expression>,
     },
-    Conditional {
-        condition: Box<Expression>,
-        then_value: Box<Expression>,
-        else_value: Box<Expression>,
-    },
     Call {
         callee: Box<Expression>,
         arguments: Vec<Expression>,
@@ -1140,15 +1141,6 @@ pub fn walk_expression<'ast, V: Visitor<'ast> + ?Sized>(
         ExpressionKind::Binary { left, right, .. } => {
             visitor.visit_expression(left);
             visitor.visit_expression(right);
-        }
-        ExpressionKind::Conditional {
-            condition,
-            then_value,
-            else_value,
-        } => {
-            visitor.visit_expression(condition);
-            visitor.visit_expression(then_value);
-            visitor.visit_expression(else_value);
         }
         ExpressionKind::Tuple(elements) | ExpressionKind::ArrayLiteral(elements) => {
             for element in elements {

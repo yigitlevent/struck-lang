@@ -157,7 +157,7 @@ When a function reads two arguments, its result can view either one, and the cal
 
 ```struck
 let longer(a: str, b: str): str {
-  return String.len(a) >= String.len(b) ? a : b;
+  return if (String.len(a) >= String.len(b)) { a } else { b };
 }
 
 let main() {

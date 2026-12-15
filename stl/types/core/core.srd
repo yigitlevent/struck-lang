@@ -139,6 +139,11 @@ impl<T> Slice<T> = {
   // Trades the elements at `i` and `j` in place, moving neither out; an
   // index at or past the length aborts (02 §07.06.04 "Swapping").
   let swap(mut s: Self, i: usize, j: usize): unit;
+  // The order turned around in place, over `swap`; an end element, `None`
+  // when `s` is empty (02 §07.06.04).
+  let reverse(mut s: Self): unit;
+  let first(s: Self): Option<View<T>>;
+  let last(s: Self): Option<View<T>>;
   // The eager transformations (03 §09.04): each step reads
   // each `T`; the `Vec` they build is in `Global`. A function a step takes
   // is call-scoped (02 §07.03 "Callbacks").
@@ -161,6 +166,12 @@ impl<T> Slice<T> = {
   let sequenceMut(mut s: Self): Sequence<ViewMut<T>>;
   let chunks(s: Self, size: usize): Sequence<Slice<T>>;
   let chunksMut(mut s: Self, size: usize): Sequence<SliceMut<T>>;
+  // Each run of `size` neighbours, one starting at each index; none when
+  // `s` is shorter, and a size of 0 aborts (02 §07.06.04).
+  let windows(s: Self, size: usize): Sequence<Slice<T>>;
+  // Each run of neighbours with an equal key, as a sub-slice: no
+  // allocation and no hashing (02 §07.06.04).
+  let groupBy<K: Eq, F: Fn(T) -> K>(s: Self, move key: F): Sequence<Slice<T>>;
 
   when Index<usize> {
     type Output = T;
@@ -171,8 +182,23 @@ impl<T> Slice<T> = {
   }
 }
 
-impl<T: Number> Slice<T> = {
-  // 0 when empty; floats add in the balanced-tree order (03 §10.02).
+// By `cmp` (02 §07.06.04): `sort` is stable; `binarySearch` on a sorted
+// slice gives `Ok` with the index of an equal element or `Err` with where
+// the value would go, and an unspecified index on an unsorted one; `min`
+// and `max` view the first of the least or the greatest elements.
+impl<T: Ord> Slice<T> = {
+  let sort(mut s: Self): unit;
+  let binarySearch(s: Self, value: T): Result<usize, usize>;
+  let min(s: Self): Option<View<T>>;
+  let max(s: Self): Option<View<T>>;
+}
+
+impl<T: Eq> Slice<T> = {
+  let contains(s: Self, value: T): bool;
+}
+
+impl<T: Sum> Slice<T> = {
+  // `T.sum(s)` (02 §07.06.07).
   let sum(s: Self): T;
 }
 
@@ -261,6 +287,17 @@ impl f64 = {
   when Show;
 }
 
+// `x` with `decimals` digits after the point, rounded half to even from its
+// exact binary value; `nan`, `inf` and `-inf` as `show` writes them
+// (02 §07.06.14).
+impl f32 = {
+  let toFixed(this, decimals: usize): String;
+}
+
+impl f64 = {
+  let toFixed(this, decimals: usize): String;
+}
+
 impl bool = {
   when Show;
 }
@@ -271,6 +308,92 @@ impl char = {
 
 impl View<str> = {
   when Show;
+}
+
+// Views of a text and searches in it (02 §07.06.15): offsets count bytes,
+// a `str` result views `this`, and white space is the six ASCII bytes.
+impl str = {
+  let trim(this): str;
+  let trimStart(this): str;
+  let trimEnd(this): str;
+  // `None` past the text, for `start > end`, or inside a character.
+  let slice(this, start: usize, end: usize): Option<str>;
+  // The byte offset of the first `needle`; an empty one is at 0.
+  let find(this, needle: str): Option<usize>;
+  let contains(this, needle: str): bool;
+  let startsWith(this, prefix: str): bool;
+  let endsWith(this, suffix: str): bool;
+  // `String.split` and `String.lines` of `this`.
+  let split(this, separator: str): Sequence<str>;
+  let lines(this): Sequence<str>;
+}
+
+// Why a number's text didn't parse (02 §07.06.15): the empty text, a text
+// not in the number's form, or a number the type can't hold. It has `Eq`
+// and `Show` from its parts (01 §05.04.07).
+type ParseError =
+  | Empty
+  | Invalid
+  | OutOfRange;
+
+// `T.parse(text)` reads an integer's decimal text (02 §07.06.15): digits,
+// with a `-` before them for a signed type, and nothing else.
+impl i8 = {
+  let parse(text: str): Result<i8, ParseError>;
+}
+
+impl i16 = {
+  let parse(text: str): Result<i16, ParseError>;
+}
+
+impl i32 = {
+  let parse(text: str): Result<i32, ParseError>;
+}
+
+impl i64 = {
+  let parse(text: str): Result<i64, ParseError>;
+}
+
+impl i128 = {
+  let parse(text: str): Result<i128, ParseError>;
+}
+
+impl isize = {
+  let parse(text: str): Result<isize, ParseError>;
+}
+
+impl u8 = {
+  let parse(text: str): Result<u8, ParseError>;
+}
+
+impl u16 = {
+  let parse(text: str): Result<u16, ParseError>;
+}
+
+impl u32 = {
+  let parse(text: str): Result<u32, ParseError>;
+}
+
+impl u64 = {
+  let parse(text: str): Result<u64, ParseError>;
+}
+
+impl u128 = {
+  let parse(text: str): Result<u128, ParseError>;
+}
+
+impl usize = {
+  let parse(text: str): Result<usize, ParseError>;
+}
+
+// `f32.parse` and `f64.parse` round the text once, to the nearest value of
+// the type, and read back what `show` writes (02 §07.06.15).
+impl f32 = {
+  let parse(text: str): Result<f32, ParseError>;
+}
+
+impl f64 = {
+  let parse(text: str): Result<f64, ParseError>;
 }
 
 impl<T: Show> View<T> = {
@@ -285,10 +408,14 @@ impl<T: Show> View<T> = {
 type Sequence<T> = {}
 
 impl<T> Sequence<T> = {
+  // `step(source, mut state)` until the first `None` (02 §07.06.04). The
+  // sequence borrows `source` and owns `state` and `step`.
+  let unfold<C, S, F: Fn(C, mut S) -> Option<T>>(source: C, move state: S, move step: F): Sequence<T>;
   let map<U, F: Fn(move T) -> U>(move q: Sequence<T>, move f: F): Sequence<U>;
   let filter<F: Fn(T) -> bool>(move q: Sequence<T>, move keep: F): Sequence<T>;
   let zip<U>(move q: Sequence<T>, move other: Sequence<U>): Sequence<(T, U)>;
   let enumerate(move q: Sequence<T>): Sequence<(usize, T)>;
+  let takeWhile<F: Fn(T) -> bool>(move q: Sequence<T>, move keep: F): Sequence<T>;
   let fold<Acc, F: Fn(move Acc, move T) -> Acc>(move q: Sequence<T>, move init: Acc, move f: F): Acc;
   let tryFold<Acc, E, F: Fn(move Acc, move T) -> Result<Acc, E>>(move q: Sequence<T>, move init: Acc, move f: F): Result<Acc, E>;
   let tryForEach<E, F: Fn(move T) -> Result<unit, E>>(move q: Sequence<T>, move f: F): Result<unit, E>;
@@ -298,6 +425,19 @@ impl<T> Sequence<T> = {
   let all<F: Fn(T) -> bool>(move q: Sequence<T>, move keep: F): bool;
   let count(move q: Sequence<T>): usize;
   let collect(move q: Sequence<T>): Vec<T>;
+  // The first element, or the last one; `first` stops there (02 §07.06.04).
+  let first(move q: Sequence<T>): Option<T>;
+  let last(move q: Sequence<T>): Option<T>;
+}
+
+impl<T: Eq> Sequence<T> = {
+  let contains(move q: Sequence<T>, value: T): bool;
+}
+
+impl<T: Ord> Sequence<T> = {
+  // The first of the least elements, or of the greatest.
+  let min(move q: Sequence<T>): Option<T>;
+  let max(move q: Sequence<T>): Option<T>;
 }
 
 impl<T: Number> Sequence<T> = {
@@ -501,9 +641,19 @@ trait CheckedArithmetic = {
 }
 
 // The number types: every integer and float type has it built in, and no
-// other type may implement it (sealed). `Slice.sum` and `Vec.sum` need it
-// (03 §09.04).
+// other type may implement it (sealed). A `T: Number` has what every number
+// has: `Copy`, `Eq`, `Ord`, `Show`, `+ - * / %` and their assignment forms,
+// and the conversions `T.fromLossy`, `T.tryFrom` and `u64.fromLossy(x)`
+// (01 §05.04.09).
 trait Number = {}
+
+// What a slice of values adds up to; `Slice.sum` and `Vec.sum` call it
+// (02 §07.06.07). Every number type has it: an integer sum adds left to
+// right and aborts on overflow, a float sum adds in the balanced-tree order
+// of 03 §10.02, and either is 0 when empty.
+trait Sum = {
+  let sum(s: Slice<Self>): Self;
+}
 
 // The integer types: each has it built in, and no other type may implement
 // it (sealed). A `T: Integer` has what every integer has: `Copy`, `Eq`,
@@ -555,6 +705,66 @@ impl<T: Eq> Wrapping<T> = {
 
 impl<T: Ord> Wrapping<T> = {
   when Ord;
+}
+
+impl i8 = {
+  when Sum;
+}
+
+impl i16 = {
+  when Sum;
+}
+
+impl i32 = {
+  when Sum;
+}
+
+impl i64 = {
+  when Sum;
+}
+
+impl i128 = {
+  when Sum;
+}
+
+impl isize = {
+  when Sum;
+}
+
+impl u8 = {
+  when Sum;
+}
+
+impl u16 = {
+  when Sum;
+}
+
+impl u32 = {
+  when Sum;
+}
+
+impl u64 = {
+  when Sum;
+}
+
+impl u128 = {
+  when Sum;
+}
+
+impl usize = {
+  when Sum;
+}
+
+impl f32 = {
+  when Sum;
+}
+
+impl f64 = {
+  when Sum;
+}
+
+impl<T: WrappingArithmetic + Integer> Wrapping<T> = {
+  when Sum;
 }
 
 // An integer whose operators give `None` once a step overflows or divides
@@ -654,6 +864,24 @@ impl<T: Ord> Saturating<T> = {
   when Ord;
 }
 
+impl<T: SaturatingArithmetic + Integer> Saturating<T> = {
+  when Sum;
+}
+
+// A value whose order is the reverse of its own (02 §07.06.16):
+// `PriorityQueue<Reverse<T>>` gives the smallest first.
+type Reverse<T> = {
+  pub value: T;
+}
+
+impl<T: Copy> Reverse<T> = {
+  when Copy;
+}
+
+impl<T: Ord> Reverse<T> = {
+  when Ord;
+}
+
 // The minimum `Option` and `Result` APIs (03 §09.05). They take the value
 // first and have no `this`, so they are called qualified and pipe:
 // `found |> Option.unwrapOr(0)`. The predicates borrow; the rest consume.
@@ -714,6 +942,342 @@ impl Math = {
   let clamp<T: Ord>(move x: T, move low: T, move high: T): T;
 }
 
+// Small vectors over a float (02 §07.06.18): `T` is `f32` or `f64`. The fields
+// are laid out in order with no padding, so one crosses to C and to the GPU.
+@repr(C)
+type Vector2D<T> = {
+  pub x: T;
+  pub y: T;
+}
+
+impl<T: Float> Vector2D<T> = {
+  let of(move x: T, move y: T): Vector2D<T>;
+  let zero(): Vector2D<T>;
+  let splat(move value: T): Vector2D<T>;
+  let dot(this, other: Vector2D<T>): T;
+  let lengthSquared(this): T;
+  let length(this): T;
+  let distance(this, other: Vector2D<T>): T;
+  // A zero vector gives a zero vector, never NaN.
+  let normalize(this): Vector2D<T>;
+  // `this` at `t` = 0, `to` at `t` = 1.
+  let lerp(this, to: Vector2D<T>, move t: T): Vector2D<T>;
+  // Field-by-field product, minimum and maximum.
+  let scale(this, other: Vector2D<T>): Vector2D<T>;
+  let min(this, other: Vector2D<T>): Vector2D<T>;
+  let max(this, other: Vector2D<T>): Vector2D<T>;
+  when Copy;
+  when Eq;
+  when Show;
+
+  when Add {
+    type Output = Vector2D<T>;
+  }
+
+  when Sub {
+    type Output = Vector2D<T>;
+  }
+
+  // `v * k` and `v / k` scale by a scalar on the right.
+  when Mul<T> {
+    type Output = Vector2D<T>;
+  }
+
+  when Div<T> {
+    type Output = Vector2D<T>;
+  }
+
+  when Neg {
+    type Output = Vector2D<T>;
+  }
+}
+
+@repr(C)
+type Vector3D<T> = {
+  pub x: T;
+  pub y: T;
+  pub z: T;
+}
+
+impl<T: Float> Vector3D<T> = {
+  let of(move x: T, move y: T, move z: T): Vector3D<T>;
+  let zero(): Vector3D<T>;
+  let splat(move value: T): Vector3D<T>;
+  let dot(this, other: Vector3D<T>): T;
+  let lengthSquared(this): T;
+  let length(this): T;
+  let distance(this, other: Vector3D<T>): T;
+  // A zero vector gives a zero vector, never NaN.
+  let normalize(this): Vector3D<T>;
+  // `this` at `t` = 0, `to` at `t` = 1.
+  let lerp(this, to: Vector3D<T>, move t: T): Vector3D<T>;
+  // Field-by-field product, minimum and maximum.
+  let scale(this, other: Vector3D<T>): Vector3D<T>;
+  let min(this, other: Vector3D<T>): Vector3D<T>;
+  let max(this, other: Vector3D<T>): Vector3D<T>;
+  let cross(this, other: Vector3D<T>): Vector3D<T>;
+  when Copy;
+  when Eq;
+  when Show;
+
+  when Add {
+    type Output = Vector3D<T>;
+  }
+
+  when Sub {
+    type Output = Vector3D<T>;
+  }
+
+  // `v * k` and `v / k` scale by a scalar on the right.
+  when Mul<T> {
+    type Output = Vector3D<T>;
+  }
+
+  when Div<T> {
+    type Output = Vector3D<T>;
+  }
+
+  when Neg {
+    type Output = Vector3D<T>;
+  }
+}
+
+@repr(C)
+type Vector4D<T> = {
+  pub x: T;
+  pub y: T;
+  pub z: T;
+  pub w: T;
+}
+
+impl<T: Float> Vector4D<T> = {
+  let of(move x: T, move y: T, move z: T, move w: T): Vector4D<T>;
+  let zero(): Vector4D<T>;
+  let splat(move value: T): Vector4D<T>;
+  let dot(this, other: Vector4D<T>): T;
+  let lengthSquared(this): T;
+  let length(this): T;
+  let distance(this, other: Vector4D<T>): T;
+  // A zero vector gives a zero vector, never NaN.
+  let normalize(this): Vector4D<T>;
+  // `this` at `t` = 0, `to` at `t` = 1.
+  let lerp(this, to: Vector4D<T>, move t: T): Vector4D<T>;
+  // Field-by-field product, minimum and maximum.
+  let scale(this, other: Vector4D<T>): Vector4D<T>;
+  let min(this, other: Vector4D<T>): Vector4D<T>;
+  let max(this, other: Vector4D<T>): Vector4D<T>;
+  when Copy;
+  when Eq;
+  when Show;
+
+  when Add {
+    type Output = Vector4D<T>;
+  }
+
+  when Sub {
+    type Output = Vector4D<T>;
+  }
+
+  // `v * k` and `v / k` scale by a scalar on the right.
+  when Mul<T> {
+    type Output = Vector4D<T>;
+  }
+
+  when Div<T> {
+    type Output = Vector4D<T>;
+  }
+
+  when Neg {
+    type Output = Vector4D<T>;
+  }
+}
+
+// A signed count of nanoseconds, about 292 years each way (02 §07.06.20).
+// Arithmetic past that aborts, as `i64` arithmetic does. It has `Eq`,
+// `Ord` and `Hash` from its part; `Show` writes it in seconds (`1.5s`).
+type Duration = {
+  nanos: i64;
+}
+
+impl Duration = {
+  let zero(): Duration;
+  let fromNanos(nanos: i64): Duration;
+  let fromMicros(micros: i64): Duration;
+  let fromMillis(millis: i64): Duration;
+  let fromSeconds(seconds: i64): Duration;
+  let fromMinutes(minutes: i64): Duration;
+  let fromHours(hours: i64): Duration;
+  let fromDays(days: i64): Duration;
+  let asNanos(this): i64;
+  // Whole milliseconds, toward zero.
+  let asMillis(this): i64;
+  let asSeconds(this): f64;
+  when Copy;
+  when Show;
+
+  when Add {
+    type Output = Duration;
+  }
+
+  when Sub {
+    type Output = Duration;
+  }
+
+  // `d * k` and `d / k` scale by an integer on the right; `/ 0` aborts.
+  when Mul<i64> {
+    type Output = Duration;
+  }
+
+  when Div<i64> {
+    type Output = Duration;
+  }
+
+  when Neg {
+    type Output = Duration;
+  }
+}
+
+// A reading of the monotonic clock (02 §07.06.20): it never moves back,
+// and means nothing outside the run that read it, so it has no text.
+type Instant = {
+  nanos: i64;
+}
+
+impl Instant = {
+  when Copy;
+  when Eq;
+  when Ord;
+
+  // `later - earlier` is the `Duration` between them.
+  when Sub {
+    type Output = Duration;
+  }
+
+  when Add<Duration> {
+    type Output = Instant;
+  }
+
+  when Sub<Duration> {
+    type Output = Instant;
+  }
+}
+
+// The runtime's clocks (04 §11.02): the monotonic clock and the system
+// clock in nanoseconds, the latter since 1970-01-01T00:00:00Z, and a
+// sleep, which returns at once for a duration not above zero.
+type RawClock = {}
+
+impl RawClock = {
+  @effects(io)
+  let monotonic(): i64;
+  @effects(io)
+  let system(): i64;
+  @effects(block)
+  let sleep(nanos: i64): unit;
+}
+
+// A day in UTC's proleptic Gregorian calendar, years 1 to 9999
+// (02 §07.06.20): the count of days since 1970-01-01, which `fromDays` and
+// `toDays` give, so a project can build its own calendar on it. It has
+// `Eq`, `Ord` and `Hash` from the count; `Show` writes `2026-12-11`.
+type Date = {
+  days: i64;
+}
+
+impl Date = {
+  // `None` for a day the calendar doesn't have, or a year outside 1 to
+  // 9999.
+  let of(year: i32, month: u32, day: u32): Option<Date>;
+  // Aborts outside 0001-01-01 to 9999-12-31, as `addDays` and
+  // `addMonths` do.
+  let fromDays(days: i64): Date;
+  let toDays(this): i64;
+  let year(this): i32;
+  // 1 to 12.
+  let month(this): u32;
+  let day(this): u32;
+  // ISO 8601: 1 is Monday, 7 is Sunday.
+  let weekday(this): u32;
+  // 1 to 366.
+  let dayOfYear(this): u32;
+  let addDays(this, days: i64): Date;
+  // The same day `months` later, or the month's last day when it is
+  // shorter: January 31 and one month is February 28 or 29.
+  let addMonths(this, months: i64): Date;
+  // `2026-12-11`: four digits of year, two of month and of day.
+  let parseIso(text: str): Result<Date, ParseError>;
+  let toIso(this): String;
+  when Copy;
+  when Show;
+}
+
+// A time of day, to the nanosecond, with no leap second (02 §07.06.20).
+// `Show` writes `23:36:05`, and a fraction when it isn't zero.
+type Time = {
+  nanos: i64;
+}
+
+impl Time = {
+  // `None` past 23:59:59.999999999.
+  let of(hour: u32, minute: u32, second: u32, nanosecond: u32): Option<Time>;
+  let hour(this): u32;
+  let minute(this): u32;
+  let second(this): u32;
+  let nanosecond(this): u32;
+  // `23:36:05`, and `.` with one to nine digits of fraction.
+  let parseIso(text: str): Result<Time, ParseError>;
+  let toIso(this): String;
+  when Copy;
+  when Show;
+}
+
+// An instant in UTC: seconds and nanoseconds since 1970-01-01T00:00:00Z,
+// with no leap seconds, years 1 to 9999 (02 §07.06.20). `Show` writes
+// `2026-12-11T23:36:05Z`.
+type DateTime = {
+  seconds: i64;
+  nanos: i64;
+}
+
+impl DateTime = {
+  let of(date: Date, time: Time): DateTime;
+  // Aborts outside the years 1 to 9999.
+  let fromUnixSeconds(seconds: i64): DateTime;
+  let unixSeconds(this): i64;
+  let date(this): Date;
+  let time(this): Time;
+  let year(this): i32;
+  let month(this): u32;
+  let day(this): u32;
+  let hour(this): u32;
+  let minute(this): u32;
+  let second(this): u32;
+  let nanosecond(this): u32;
+  let weekday(this): u32;
+  let dayOfYear(this): u32;
+  // A date, `T`, a time, and `Z` or an offset (`+02:00`), which it
+  // applies: `2026-12-11T23:36:05Z`. `t` and `z` read as `T` and `Z`.
+  let parseIso(text: str): Result<DateTime, ParseError>;
+  let toIso(this): String;
+  when Copy;
+  when Show;
+
+  // `later - earlier` is the `Duration` between them; past about 292
+  // years it aborts.
+  when Sub {
+    type Output = Duration;
+  }
+
+  // Aborts outside the years 1 to 9999.
+  when Add<Duration> {
+    type Output = DateTime;
+  }
+
+  when Sub<Duration> {
+    type Output = DateTime;
+  }
+}
+
 // A CRC-32 with the IEEE polynomial (02 §07.06.12): `Crc32.of(bytes)` at
 // once, or `new`, `update` and `finish` in pieces. It protects nothing.
 type Crc32 = {
@@ -751,6 +1315,73 @@ impl Hash64 = {
   let seeded(move seed: u64): Hash64;
   let update(mut this, bytes: Slice<u8>): unit;
   let finish(this): u64;
+}
+
+// A key's parts, given to a `Hash64` state (02 §07.06.12): equal values
+// give the same bytes. Records, unions and tuples derive it (01 §05.04.07);
+// floats have none.
+trait Hash = {
+  let hash(this, mut state: Hash64): unit;
+}
+
+impl i8 = {
+  when Hash;
+}
+
+impl i16 = {
+  when Hash;
+}
+
+impl i32 = {
+  when Hash;
+}
+
+impl i64 = {
+  when Hash;
+}
+
+impl isize = {
+  when Hash;
+}
+
+impl u8 = {
+  when Hash;
+}
+
+impl u16 = {
+  when Hash;
+}
+
+impl u32 = {
+  when Hash;
+}
+
+impl u64 = {
+  when Hash;
+}
+
+impl usize = {
+  when Hash;
+}
+
+impl i128 = {
+  when Hash;
+}
+
+impl u128 = {
+  when Hash;
+}
+
+impl bool = {
+  when Hash;
+}
+
+impl char = {
+  when Hash;
+}
+
+impl View<str> = {
+  when Hash;
 }
 
 // Pseudo-random numbers (02 §07.06.13): xoshiro256** seeded through

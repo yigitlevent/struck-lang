@@ -17,7 +17,8 @@ pub(super) struct Declarations {
     pub(super) aliases: BTreeMap<SymbolKey, (usize, TypeDeclaration)>,
     pub(super) global_types: BTreeMap<SymbolKey, Type>,
     pub(super) global_mutability: BTreeMap<SymbolKey, bool>,
-    pub(super) functions: Vec<FunctionEntry>,
+    /// Shared so a pass can walk it while the checker changes.
+    pub(super) functions: std::rc::Rc<Vec<FunctionEntry>>,
     pub(super) destructor_targets: BTreeSet<SymbolKey>,
     /// Each generic function's type parameters and declaring module.
     pub(super) generic_functions: BTreeMap<Generic, (usize, Vec<TypeParameter>)>,
@@ -145,7 +146,7 @@ pub(super) struct InferenceState {
     /// binding of a part that isn't `Copy` views it (02 §06.01.06 "`for`
     /// bindings and patterns").
     pub(super) matched_through: bool,
-    /// The value of a `match` arm or `?:` branch that no type outside
+    /// The value of a `match` arm or `if` branch that no type outside
     /// guides: a dot variant there is told to put a typed branch first
     /// (01 §05.03 "Cheap variants").
     pub(super) unguided_branch: Option<NodeKey>,
@@ -238,6 +239,7 @@ pub(super) struct Output {
     pub(super) type_arguments: BTreeMap<NodeKey, Vec<(NodeKey, Type)>>,
     pub(super) bound_receivers: BTreeMap<NodeKey, ReceiverMode>,
     pub(super) method_calls: BTreeMap<NodeKey, MethodCall>,
+    pub(super) text_receivers: BTreeSet<NodeKey>,
     /// Each operator on a type that takes operator traits: the trait
     /// arguments of the impl or bound it calls.
     pub(super) operator_impls: BTreeMap<NodeKey, Vec<Type>>,

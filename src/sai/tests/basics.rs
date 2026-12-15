@@ -732,7 +732,7 @@ fn accepts_reporting_table_columns_with_their_padding() {
         ]
     );
     let handles = layout_of(&sai, "Table<Player>");
-    assert_eq!(handles["size"], 48, "{handles}");
+    assert_eq!(handles["size"], 64, "{handles}");
     assert_eq!(handles["table"]["handles"], true);
 }
 

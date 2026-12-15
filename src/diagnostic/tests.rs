@@ -184,3 +184,54 @@ fn accepts_one_order_by_path_start_code_rule_and_message() {
     sort_diagnostics(&mut shuffled);
     assert_eq!(shuffled, sorted);
 }
+
+/// The catalog of the compiler written in Struck,
+/// `compiler/src/diagnostic/catalog.sr`, holds this one's entries in the
+/// same order, so both give every code the same text.
+#[test]
+fn accepts_the_struck_catalog_equal_to_this_one() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/compiler/src/diagnostic/catalog.sr"
+    );
+    let text = std::fs::read_to_string(path).expect("the Struck catalog");
+    let literals = struck_literals(&text);
+    let ours: Vec<[&str; 4]> = catalog::CODE_CATALOG
+        .iter()
+        .map(|entry| [entry.code, entry.summary, entry.rule, entry.cause])
+        .collect();
+    let theirs: Vec<Vec<String>> = literals.chunks(4).map(<[String]>::to_vec).collect();
+    assert_eq!(theirs.len(), ours.len(), "one entry per code");
+    for (mine, struck) in ours.iter().zip(&theirs) {
+        assert_eq!(&mine[..], &struck[..], "the entry of {}", mine[0]);
+    }
+}
+
+/// The text of each string literal in the `described(…)` calls of `source`,
+/// with its escapes decoded, whatever the layout.
+fn struck_literals(source: &str) -> Vec<String> {
+    let mut literals = Vec::new();
+    for call in source.split("described(").skip(1) {
+        let mut chars = call.chars();
+        for _ in 0..4 {
+            if !chars.by_ref().any(|c| c == '"') {
+                // The function's own declaration holds no literal.
+                break;
+            }
+            let mut text = String::new();
+            while let Some(c) = chars.next() {
+                match c {
+                    '"' => break,
+                    '\\' => match chars.next() {
+                        Some('n') => text.push('\n'),
+                        Some(other) => text.push(other),
+                        None => {}
+                    },
+                    _ => text.push(c),
+                }
+            }
+            literals.push(text);
+        }
+    }
+    literals
+}

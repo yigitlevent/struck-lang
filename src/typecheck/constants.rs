@@ -78,7 +78,7 @@ impl<'a> TypeChecker<'a> {
         );
     }
 
-    /// The one type of the branches of an `if`, `match` or ternary used as
+    /// The one type of the branches of an `if` or `match` used as
     /// a value. Variants of one union meet at the union: `A.None` and
     /// `A.Some {…}` join as `A<T>`. Only here, so an
     /// assignment never turns a variant-typed place into its union.
@@ -762,9 +762,26 @@ impl<'a> TypeChecker<'a> {
                 effects: *effects,
                 capabilities: *capabilities,
             },
-            Type::Reference { mutable, target } => Type::Reference {
-                mutable: *mutable,
-                target: Box::new(self.resolve_type(target)),
+            Type::Reference { mutable, target } => match self.resolve_type(target) {
+                // `View<T>` at `T = Slice<U>` or `str` is the view itself,
+                // as `substitute` gives it for a type parameter (02
+                // §06.01.07).
+                Type::Reference {
+                    mutable: false,
+                    target: inner,
+                } if !*mutable
+                    && matches!(**target, Type::Variable(_))
+                    && super::generics::is_unsized_view_target(&inner) =>
+                {
+                    Type::Reference {
+                        mutable: false,
+                        target: inner,
+                    }
+                }
+                resolved => Type::Reference {
+                    mutable: *mutable,
+                    target: Box::new(resolved),
+                },
             },
             Type::Named(key, arguments) => Type::Named(
                 key.clone(),

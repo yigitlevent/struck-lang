@@ -37,6 +37,9 @@ impl<'a> FnLowerer<'_, 'a> {
     /// anything but a global's initializer: a local, a global, a field of
     /// a place (through references), or a dereference of a place.
     pub(super) fn place(&mut self, expression: &'a Expression) -> Lowered<Option<(Place, IrType)>> {
+        if let Some(found) = self.evaluated.get(&self.key(expression.id)) {
+            return Ok(Some(found.clone()));
+        }
         match &expression.kind {
             ExpressionKind::Name(_) => {
                 match self.cx.index.references.get(&self.key(expression.id)) {
@@ -147,7 +150,7 @@ impl<'a> FnLowerer<'_, 'a> {
                 if let Some(found) = self.flattened_read(expression)? {
                     return Ok(Some(found));
                 }
-                self.index_place(value, index, false, expression.span)
+                self.index_place(expression, value, index, false)
             }
             _ => Ok(None),
         }
@@ -1317,6 +1320,28 @@ impl<'a> FnLowerer<'_, 'a> {
         let via = resolved.via;
         if via == MethodVia::Dynamic {
             return self.dynamic_method_call(call, receiver, name, arguments, loc);
+        }
+        // A `String` read as its text for a `this` method of `str`
+        // (02 §07.06.15).
+        if self
+            .cx
+            .checked
+            .analysis
+            .types
+            .text_receivers
+            .contains(&self.key(receiver.id))
+        {
+            let Some(text) = crate::typecheck::method_owner(&Type::Str) else {
+                return Err(self.error(receiver.span, "no `str` impl"));
+            };
+            let symbol = self
+                .cx
+                .impl_method_symbol(&text, name, &[], None)
+                .map_err(|error| self.at(call.span, error))?;
+            let Some(this) = self.string_as_str(receiver)? else {
+                return Ok(None);
+            };
+            return self.call_with(call, symbol, vec![this], arguments, loc);
         }
         // A method is found through references, boxes and `Rc`s, unless
         // the `Rc` has it itself (02 §06.04, 02 §07.06).

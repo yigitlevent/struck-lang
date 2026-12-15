@@ -33,51 +33,6 @@ fn golden_dir() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ir/source")
 }
 
-/// Each `name.sr`, with the schema in `name.srd` if there is one, lowers
-/// to the IR in `name.ir`, which verifies and round-trips.
-/// `STRUCK_BLESS=1` rewrites the goldens.
-#[test]
-fn accepts_source_programs_that_lower_to_their_ir_goldens() {
-    let bless = std::env::var("STRUCK_BLESS").ok().as_deref() == Some("1");
-    let mut sources: Vec<_> = std::fs::read_dir(golden_dir())
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "sr"))
-        .collect();
-    sources.sort();
-    assert!(sources.len() >= 4, "the goldens are missing: {sources:?}");
-    for source in sources {
-        let text = std::fs::read_to_string(&source).unwrap();
-        let program = match std::fs::read_to_string(source.with_extension("srd")) {
-            Ok(schema) => lower_project(&TempProject::with_files("lower", &schema, &text), "main"),
-            Err(_) => lower_source(&text, "main"),
-        }
-        .unwrap_or_else(|error| panic!("{}: {error}", source.display()));
-        if let Err(errors) = crate::ir::verify(&program.module) {
-            panic!(
-                "{}: the lowered IR doesn't verify: {errors:?}",
-                source.display()
-            );
-        }
-        let printed = crate::ir::print_module(&program.module);
-        let reparsed = crate::ir::parse_module(&printed).unwrap();
-        assert_eq!(
-            reparsed,
-            program.module,
-            "{}: the IR must round-trip",
-            source.display()
-        );
-        let golden = source.with_extension("ir");
-        if bless {
-            std::fs::write(&golden, &printed).unwrap();
-            continue;
-        }
-        let expected = std::fs::read_to_string(&golden)
-            .unwrap_or_else(|_| panic!("{} has no golden; bless it", source.display()));
-        assert_eq!(printed, expected, "{}: the IR changed", source.display());
-    }
-}
-
 /// The goldens between them lower every construct listed here.
 #[test]
 fn accepts_goldens_that_cover_every_slice_3_1_construct() {
@@ -279,6 +234,32 @@ fn accepts_a_fused_chain_that_stops_at_an_err() {
     }
 }
 
+/// A chain with `takeWhile` lowers to one loop (03 §09.04.03): `small`
+/// calls no `Sequence` operation and boxes no sequence.
+#[test]
+fn accepts_a_take_while_chain_as_one_loop() {
+    let program = lower_source(
+        "let small(mut v: Vec<i32>): usize {\
+           return Vec.drain(mut v) |> Sequence.takeWhile((x: i32) => { return x < 3; }) |> Sequence.count();\
+         }\
+         let main(): i32 {\
+           let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1); Vec.push(mut v, 5); Vec.push(mut v, 2);\
+           if (small(mut v) == 1) { return 1; } return 0;\
+         }",
+        "main",
+    )
+    .unwrap();
+    let text = crate::ir::print_module(&program.module);
+    let start = text.find("fn @_S.main.small(").expect("`small` is lowered");
+    let body = &text[start..start + text[start..].find("\n}\n").unwrap()];
+    for call in ["Sequence.", "box dyn", "struck_alloc"] {
+        assert!(
+            !body.contains(call),
+            "the takeWhile chain calls `{call}`: {body}"
+        );
+    }
+}
+
 /// A fused chain lowers to one loop with no intermediate allocation: its
 /// function calls no `Vec` operation and resizes no buffer.
 #[test]
@@ -305,13 +286,46 @@ fn accepts_a_fused_chain_that_allocates_nothing() {
     }
 }
 
+/// UTF-8 is decoded by prelude bodies, not by the C runtime (04 §11.02.15).
+#[test]
+fn accepts_utf8_decoding_lowered_to_prelude_bodies() {
+    let program = lower_source(
+        "let main(): usize {\
+           let mut b: Vec<u8> = Vec.new(); Vec.push(mut b, 104u8);\
+           let lossy = String.fromUtf8Lossy(b);\
+           let count = String.chars(lossy) |> Sequence.count();\
+           return match (String.fromUtf8(move b)) { Ok { value: s } => { count } Err { error: e } => { 0usize } };\
+         }",
+        "main",
+    )
+    .unwrap();
+    let text = crate::ir::print_module(&program.module);
+    for runtime in ["struck_char_next", "struck_utf8_"] {
+        assert!(
+            !text.contains(runtime),
+            "lowering calls `{runtime}`: {text}"
+        );
+    }
+    for body in [
+        "@_S.core.utf8CharNext(",
+        "@_S.core.utf8Valid(",
+        "@_S.core.utf8LossyLength(",
+        "@_S.core.utf8LossyWrite(",
+    ] {
+        assert!(
+            text.contains(body),
+            "lowering doesn't call `{body}`: {text}"
+        );
+    }
+}
+
 /// The goldens between them lower every construct listed here.
 #[test]
 fn accepts_goldens_that_cover_every_slice_4_5_construct() {
     let text = std::fs::read_to_string(golden_dir().join("chains.ir")).unwrap();
     for construct in [
-        "@struck_char_next(",
-        "@struck_utf8_valid(",
+        "@_S.core.utf8CharNext(",
+        "@_S.core.utf8Valid(",
         "box dyn",
         "_S.core.drop",
     ] {
@@ -322,18 +336,53 @@ fn accepts_goldens_that_cover_every_slice_4_5_construct() {
     }
 }
 
+/// A `@handles` table's bookkeeping is prelude bodies, not the C runtime
+/// (04 §11.02.18).
+#[test]
+fn accepts_handle_bookkeeping_lowered_to_prelude_bodies() {
+    let project = TempProject::with_files(
+        "handles",
+        "@handles table Point { x: i32; y: i64; }",
+        "let main(): i64 {\
+           let mut t: Table<Point> = Table.new();\
+           let h = Table.pushHandle(mut t, Point { x: 1; y: 2; });\
+           Table.insert(mut t, 0, Point { x: 3; y: 4; });\
+           Table.swapRemove(mut t, 1);\
+           Table.remove(mut t, 0);\
+           Table.sortBy(mut t, (p: Row<Point>) => { return p.y; });\
+           Table.clear(mut t);\
+           return match (Table.get(t, h)) { Some { value: p } => { p.y } None => { 0i64 } };\
+         }",
+    );
+    let program = lower_project(&project, "main").unwrap();
+    let text = crate::ir::print_module(&program.module);
+    assert!(
+        !text.contains("struck_handles_"),
+        "lowering calls the runtime's handle functions: {text}"
+    );
+    for body in [
+        "@_S.core.handlesIssue(",
+        "@_S.core.handlesFind(",
+        "fn export c @struck_handle_row(",
+    ] {
+        assert!(
+            text.contains(body),
+            "lowering doesn't call `{body}`: {text}"
+        );
+    }
+}
+
 /// The goldens between them lower every construct listed here.
 #[test]
 fn accepts_goldens_that_cover_every_slice_4_4_construct() {
     let text = std::fs::read_to_string(golden_dir().join("tables.ir")).unwrap();
     for construct in [
         "collection table %main.Point",
-        "collection handles",
         "collection handle",
         "table_resize %main.Point ",
         "= column %main.Point 1, ",
-        "@struck_handles_issue(",
-        "@struck_handles_find(",
+        "@_S.core.handlesIssue(",
+        "@_S.core.handlesFind(",
         "%\"core.Row<Point>\"",
     ] {
         assert!(
@@ -433,7 +482,6 @@ fn accepts_two_nested_functions_of_one_name_under_distinct_symbols() {
 /// (`Vec<u8>`) and `t` (`Table<Item>`, one row).
 const PLACEHOLDER_SAMPLES: &[(&str, &str, &str)] = &[
     ("Vec", "drain", "let m = Vec.drain(mut v) |> Sequence.count();"),
-    ("Vec", "sum", "let m = Vec.sum(move v);"),
     ("Array", "filled", "let a: Array<i64, 3> = Array.filled(2);"),
     ("Array", "len", "let a: Array<i64, 3> = Array.filled(2); let m = Array.len(a);"),
     ("Slice", "len", "let m = Slice.len(v);"),
@@ -446,22 +494,30 @@ const PLACEHOLDER_SAMPLES: &[(&str, &str, &str)] = &[
     ("Slice", "sequence", "let m = Slice.sequence(v) |> Sequence.count();"),
     ("Slice", "sequenceMut", "for (let x in Slice.sequenceMut(mut v)) { x = x + 1; }"),
     ("Slice", "chunks", "for (let c in Slice.chunks(v, 2)) { let m = c[0]; }"),
+    ("Slice", "windows", "for (let c in Slice.windows(v, 2)) { let m = c[0]; }"),
+    ("Slice", "groupBy", "let m = Slice.groupBy(v, (x: i64) => { return x / 2; }) |> Sequence.count();"),
     ("Slice", "chunksMut", "for (let c in Slice.chunksMut(mut v, 2)) { c[0] = 0; }"),
-    ("Slice", "sum", "let m = Slice.sum(v);"),
     ("String", "len", "let m = String.len(\"abc\");"),
+    ("String", "byteAt", "let m = String.byteAt(\"abc\", 1);"),
     ("String", "fromUtf8Lossy", "let m = String.fromUtf8Lossy(b);"),
     ("String", "bytes", "let m = String.bytes(\"ab\") |> Sequence.count();"),
     ("String", "chars", "let m = String.chars(\"ab\") |> Sequence.count();"),
+    ("String", "split", "let m = String.split(\"a,b\", \",\") |> Sequence.count();"),
+    ("String", "lines", "let m = String.lines(\"a\\nb\") |> Sequence.count();"),
+    ("str", "split", "let m = \"a,b\".split(\",\") |> Sequence.count();"),
+    ("str", "lines", "let m = \"a\\nb\".lines() |> Sequence.count();"),
     ("String", "fromUtf8", "let m = String.fromUtf8(move b);"),
     ("Table", "row", "let m = Table.row(t, 0).n;"),
     ("Table", "rowMut", "let m = Table.rowMut(mut t, 0);"),
     ("Table", "rows", "let m = Table.rows(t) |> Sequence.count();"),
     ("Table", "rowsMut", "let m = Table.rowsMut(mut t) |> Sequence.count();"),
     ("Row", "toOwned", "let m: Item = Row.toOwned(Table.row(t, 0));"),
+    ("Sequence", "unfold", "let m = Sequence.unfold(v, 0usize, (s, at) => { if (at >= Vec.len(s)) { return Option.None; } let here: usize = at; at = at + 1; return Option.Some { value: s[here] }; }) |> Sequence.count();"),
     ("Sequence", "map", "let m = Vec.drain(mut v) |> Sequence.map((x: i64) => { return x + 1; }) |> Sequence.sum();"),
     ("Sequence", "filter", "let m = Vec.drain(mut v) |> Sequence.filter((x: i64) => { return x > 1; }) |> Sequence.count();"),
     ("Sequence", "zip", "let m = Vec.drain(mut v) |> Sequence.zip(Vec.drain(mut w)) |> Sequence.count();"),
     ("Sequence", "enumerate", "let m = Vec.drain(mut v) |> Sequence.enumerate() |> Sequence.count();"),
+    ("Sequence", "takeWhile", "let m = Vec.drain(mut v) |> Sequence.takeWhile((x: i64) => { return x < 3; }) |> Sequence.count();"),
     ("Sequence", "fold", "let m = Vec.drain(mut v) |> Sequence.fold(0i64, (a: i64, x: i64) => { return a + x; });"),
     ("Slice", "tryForEach", "let m: Result<unit, i64> = Slice.tryForEach(v, (x: i64) => { if (x > 2) { return .Err(x); } return .Ok(print(\"x\")); });"),
     ("Sequence", "tryFold", "let m: Result<i64, i64> = Vec.drain(mut v) |> Sequence.tryFold(0i64, (a: i64, x: i64) => { if (x > 2) { return .Err(x); } return .Ok(a + x); });"),
@@ -509,8 +565,9 @@ const PLACEHOLDER_SAMPLES: &[(&str, &str, &str)] = &[
 /// The types whose placeholder bodies only the prelude's own bodies call:
 /// the memory under the collections, the shared types and threads. The
 /// samples reach them through `Vec`, `String`, `Table`, `Rc`, `Cell`,
-/// `Thread`, `Process` and `Env`.
-const INTERNAL_TYPES: [&str; 7] = [
+/// `Thread`, `Process`, `Env`, `Console`, `File`, `Net`, `Instant` and
+/// `Thread.sleep`.
+const INTERNAL_TYPES: [&str; 11] = [
     "RawBuffer",
     "RawTable",
     "RawHandles",
@@ -518,6 +575,10 @@ const INTERNAL_TYPES: [&str; 7] = [
     "RawCell",
     "RawThread",
     "RawProcess",
+    "RawConsole",
+    "RawFile",
+    "RawNet",
+    "RawClock",
 ];
 
 // A prelude body that only calls itself stands for an
@@ -557,40 +618,6 @@ fn accepts_a_sample_for_every_placeholder_body_of_the_prelude() {
         stale.is_empty(),
         "a sample's body is no placeholder now {stale:?}"
     );
-}
-
-#[test]
-fn accepts_every_placeholder_sample_lowered() {
-    let failed: Vec<String> = PLACEHOLDER_SAMPLES
-        .iter()
-        .filter_map(|(ty, name, sample)| {
-            let project = TempProject::with_files(
-                "placeholder",
-                "type Item = { n: i64; } impl Item = { when Clone; }",
-                &format!(
-                    "impl Item = {{ when Clone {{ let clone(this) {{ return Item {{ n: this.n; }}; }} }} }}\
-                     let main(): i64 {{\
-                       let mut v: Vec<i64> = Vec.new(); Vec.push(mut v, 1); Vec.push(mut v, 2);\
-                       let mut w: Vec<i64> = Vec.new(); Vec.push(mut w, 3);\
-                       let mut b: Vec<u8> = Vec.new(); Vec.push(mut b, 65);\
-                       let mut t: Table<Item> = Table.new(); Table.push(mut t, Item {{ n: 1; }});\
-                       {sample}\
-                       return 0;\
-                     }}"
-                ),
-            );
-            // An asset for `Asset.bytes` to read (02 §08.02.03).
-            project.write(
-                "struck.json",
-                r#"{ "name": "placeholder", "version": "0.1.0", "assets": { "logo": "logo.bin" } }"#,
-            );
-            project.write_bytes("assets/logo.bin", &[1, 2, 3]);
-            lower_project(&project, "main")
-                .err()
-                .map(|error| format!("{ty}.{name}: {error}"))
-        })
-        .collect();
-    assert!(failed.is_empty(), "each sample lowers {failed:#?}");
 }
 
 // 04 §11.02 "Two move analyses": the ownership pass and drop elaboration
@@ -637,39 +664,6 @@ fn accepts_move_analyses_that_agree_on_a_closure_its_call_consumes() {
         ),
     );
     assert!(differences.is_empty(), "{differences:#?}");
-}
-
-#[test]
-fn accepts_move_analyses_that_agree_on_every_valid_fixture() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    let mut sources = Vec::new();
-    let mut folders = vec![root.join("conformance"), root.join("benchmarks")];
-    while let Some(folder) = folders.pop() {
-        for entry in std::fs::read_dir(&folder).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                folders.push(path);
-            } else if path.ends_with("src/main.sr") && !path.to_string_lossy().contains("/invalid/")
-            {
-                sources.push(path);
-            }
-        }
-    }
-    sources.sort();
-    let mut compared = 0;
-    for source in sources {
-        let project = source.parent().unwrap().parent().unwrap();
-        let Some(differences) = crosscheck::project_drop_disagreements(project) else {
-            continue;
-        };
-        compared += 1;
-        assert!(
-            differences.is_empty(),
-            "{}: {differences:#?}",
-            source.display()
-        );
-    }
-    assert!(compared > 20, "only {compared} fixtures were compared");
 }
 
 // An operation named as a value is one function per type argument list,
@@ -789,4 +783,210 @@ fn accepts_a_long_array_filled_and_vec_from_lowered_as_loops() {
         .filter(|function| function.contains("main"))
         .collect();
     assert!(main.len() < 20_000, "`main` lowers to {} bytes", main.len());
+}
+
+/// `module` as its golden prints it: a location in a prelude file is left
+/// out, so an edit to the standard library moves no golden.
+fn golden_text(module: &crate::ir::Module) -> String {
+    let mut module = module.clone();
+    let prelude: Vec<u32> = (0u32..)
+        .zip(&module.files)
+        .filter(|(_, path)| path.starts_with("<core>/"))
+        .map(|(index, _)| index)
+        .collect();
+    let keep = |loc: &mut Option<crate::ir::Loc>| {
+        if loc.is_some_and(|loc| prelude.contains(&loc.file)) {
+            *loc = None;
+        }
+    };
+    for function in &mut module.functions {
+        keep(&mut function.loc);
+        for block in &mut function.blocks {
+            for statement in &mut block.statements {
+                keep(&mut statement.loc);
+            }
+            keep(&mut block.terminator.loc);
+        }
+    }
+    crate::ir::print_module(&module)
+}
+
+/// Lowers the golden `name` with every prelude file given one more line at
+/// its start, and checks that the golden doesn't change.
+#[test]
+fn accepts_goldens_unchanged_when_the_prelude_moves() {
+    let name = "abstraction";
+    let text = std::fs::read_to_string(golden_dir().join(format!("{name}.sr"))).unwrap();
+    let golden = std::fs::read_to_string(golden_dir().join(format!("{name}.ir"))).unwrap();
+    assert!(
+        golden.contains("file \"<core>/"),
+        "the golden lowers prelude code: {golden}"
+    );
+    let schema = std::fs::read_to_string(golden_dir().join(format!("{name}.srd"))).unwrap();
+    let project = TempProject::with_files("lower", &schema, &text);
+    let mut loaded = load_project(project.path()).unwrap();
+    let moved = |path: &str| format!("\n{}", crate::project::prelude_text(path).unwrap());
+    loaded.prelude.schema = Some(moved(crate::project::PRELUDE_PATH));
+    loaded.prelude.code = Some(moved(crate::project::PRELUDE_CODE_PATH));
+    let program = on_large_stack(move || lower(&check_project(loaded), "main")).unwrap();
+    assert_eq!(golden_text(&program.module), golden, "the golden moved");
+}
+
+/// The tests that sweep every fixture, sample or case, on the parallel
+/// runner: `scripts/quick.sh` skips them with `--skip sweep::`.
+mod sweep {
+    use super::*;
+
+    /// Each `name.sr`, with the schema in `name.srd` if there is one, lowers
+    /// to the IR in `name.ir`, which verifies and round-trips.
+    /// `STRUCK_BLESS=1` rewrites the goldens.
+    #[test]
+    fn accepts_source_programs_that_lower_to_their_ir_goldens() {
+        let bless = std::env::var("STRUCK_BLESS").ok().as_deref() == Some("1");
+        let mut sources: Vec<_> = std::fs::read_dir(golden_dir())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "sr"))
+            .collect();
+        sources.sort();
+        assert!(sources.len() >= 4, "the goldens are missing: {sources:?}");
+        crate::test_support::for_each_fixture(
+            &sources,
+            |source| source.display().to_string(),
+            |source| {
+                let text = std::fs::read_to_string(source).unwrap();
+                let program = match std::fs::read_to_string(source.with_extension("srd")) {
+                    Ok(schema) => {
+                        lower_project(&TempProject::with_files("lower", &schema, &text), "main")
+                    }
+                    Err(_) => lower_source(&text, "main"),
+                }
+                .unwrap_or_else(|error| panic!("{}: {error}", source.display()));
+                if let Err(errors) = crate::ir::verify(&program.module) {
+                    panic!(
+                        "{}: the lowered IR doesn't verify: {errors:?}",
+                        source.display()
+                    );
+                }
+                let printed = crate::ir::print_module(&program.module);
+                let reparsed = crate::ir::parse_module(&printed).unwrap();
+                assert_eq!(
+                    reparsed,
+                    program.module,
+                    "{}: the IR must round-trip",
+                    source.display()
+                );
+                let printed = golden_text(&program.module);
+                let golden = source.with_extension("ir");
+                if bless {
+                    std::fs::write(&golden, &printed).unwrap();
+                    return;
+                }
+                let expected = std::fs::read_to_string(&golden)
+                    .unwrap_or_else(|_| panic!("{} has no golden; bless it", source.display()));
+                assert_eq!(printed, expected, "{}: the IR changed", source.display());
+            },
+        );
+    }
+
+    #[test]
+    fn accepts_every_placeholder_sample_lowered() {
+        let failed: Vec<String> = crate::test_support::for_each_fixture(
+            PLACEHOLDER_SAMPLES,
+            |(ty, name, _)| format!("{ty}.{name}"),
+            |(ty, name, sample)| {
+                let project = TempProject::with_files(
+                    "placeholder",
+                    "type Item = { n: i64; } impl Item = { when Clone; }",
+                    &format!(
+                        "impl Item = {{ when Clone {{ let clone(this) {{ return Item {{ n: this.n; }}; }} }} }}\
+                         let main(): i64 {{\
+                           let mut v: Vec<i64> = Vec.new(); Vec.push(mut v, 1); Vec.push(mut v, 2);\
+                           let mut w: Vec<i64> = Vec.new(); Vec.push(mut w, 3);\
+                           let mut b: Vec<u8> = Vec.new(); Vec.push(mut b, 65);\
+                           let mut t: Table<Item> = Table.new(); Table.push(mut t, Item {{ n: 1; }});\
+                           {sample}\
+                           return 0;\
+                         }}"
+                    ),
+                );
+                // An asset for `Asset.bytes` to read (02 §08.02.03).
+                project.write(
+                    "struck.json",
+                    r#"{ "name": "placeholder", "version": "0.1.0", "assets": { "logo": "logo.bin" } }"#,
+                );
+                project.write_bytes("assets/logo.bin", &[1, 2, 3]);
+                lower_project(&project, "main")
+                    .err()
+                    .map(|error| format!("{ty}.{name}: {error}"))
+            },
+        )
+        .into_iter()
+        .flatten()
+        .collect();
+        assert!(failed.is_empty(), "each sample lowers {failed:#?}");
+    }
+
+    #[test]
+    fn accepts_move_analyses_that_agree_on_every_valid_fixture() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let mut sources = Vec::new();
+        let mut folders = vec![root.join("conformance"), root.join("benchmarks")];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(&folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else if path.ends_with("src/main.sr")
+                    && !path.to_string_lossy().contains("/invalid/")
+                {
+                    sources.push(path);
+                }
+            }
+        }
+        sources.sort();
+        let compared = crate::test_support::for_each_fixture(
+            &sources,
+            |source| source.display().to_string(),
+            |source| {
+                let project = source.parent().unwrap().parent().unwrap();
+                let differences = crosscheck::project_drop_disagreements(project)?;
+                assert!(differences.is_empty(), "{differences:#?}");
+                Some(())
+            },
+        )
+        .into_iter()
+        .flatten()
+        .count();
+        assert!(compared > 20, "only {compared} fixtures were compared");
+    }
+}
+
+// `String.len` of a `mut String` parameter reads the length of the view
+// the parameter lends (02 §07.03).
+#[test]
+fn accepts_the_length_of_a_mut_string_parameter() {
+    let program = lower_source(
+        "let grow(mut text: String): usize { return String.len(text); }\n\
+         let main(): usize { let mut text = String.from(\"ab\"); return grow(mut text); }",
+        "main",
+    )
+    .unwrap();
+    let verified = crate::ir::verify(&program.module);
+    assert!(
+        verified.is_ok(),
+        "why {verified:?}\n{}",
+        crate::ir::print_module(&program.module)
+    );
+}
+
+// A character literal reaches lowering decoded (06 §15.16): `'\\'` is one
+// backslash, not the start of an escape.
+#[test]
+fn accepts_a_backslash_character_literal() {
+    let program = lower_source(
+        "let main(): bool { let c = 'a'; return c == '\\\\' || c == '\\'' || c == '\\n'; }",
+        "main",
+    );
+    assert!(program.is_ok(), "why {:?}", program.err());
 }

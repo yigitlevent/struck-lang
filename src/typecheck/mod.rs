@@ -15,7 +15,7 @@ pub use broken::Broken;
 pub(crate) mod chains;
 mod closures;
 pub(crate) mod codes;
-pub(crate) use closures::is_copy_type;
+pub(crate) use closures::{is_copy_type, NUMBER_BOUNDS};
 pub use closures::{CopyRule, CopyTypes};
 mod constants;
 mod constraints;
@@ -418,6 +418,10 @@ pub struct TypeCheckOutput {
     /// `local_types`, and its result (for lowering).
     pub method_types: BTreeMap<NodeKey, Type>,
     pub expressions: Vec<TypedExpression>,
+    /// Each node's first record in `expressions`, by position, built on
+    /// first use: the semantic model finds a closure's lambda by it
+    /// (04 §11.01.03 "What the numbers say").
+    pub expression_positions: std::sync::OnceLock<HashMap<NodeKey, usize>>,
     /// Each lambda's captures, with kinds from the captured types and uses.
     pub captures: BTreeMap<NodeKey, Vec<crate::resolver::Capture>>,
     /// Each generic declaration's uses with their type arguments.
@@ -432,6 +436,10 @@ pub struct TypeCheckOutput {
     pub bound_receivers: BTreeMap<NodeKey, ReceiverMode>,
     /// Each method call, keyed by its callee expression.
     pub method_calls: BTreeMap<NodeKey, MethodCall>,
+    /// Each method call on a `String` receiver that runs a `this` method of
+    /// `str`, the `String` read as its text, keyed by the receiver
+    /// expression (02 §07.06.15).
+    pub text_receivers: BTreeSet<NodeKey>,
     /// Each operator on a type that takes operator traits (01 §05.04.02),
     /// by the operator's node (a compound assignment's by its target):
     /// the trait arguments of the impl or bound it calls, in the caller's
@@ -622,6 +630,13 @@ struct TypeChecker<'a> {
     state: state::InferenceState,
     deferred: state::Deferred,
     output: state::Output,
+    /// The trait defaults each schema impl inherits, keyed by the impl's
+    /// address in the tree, computed once per check (01 §05.04).
+    inherited_defaults: std::cell::OnceCell<HashMap<usize, Vec<&'a crate::ast::Function>>>,
+    /// Each named type's thread capabilities, once decided (03 §10.01).
+    capability_memo: std::cell::RefCell<threads::CapabilityMemo>,
+    /// Each type's derived traits, once decided (01 §05.04.07).
+    derived_memo: std::cell::RefCell<derived::DerivedMemo>,
 }
 
 impl<'a> TypeChecker<'a> {
@@ -651,6 +666,9 @@ impl<'a> TypeChecker<'a> {
             state: state::InferenceState::default(),
             deferred: state::Deferred::default(),
             output: state::Output::default(),
+            inherited_defaults: std::cell::OnceCell::new(),
+            capability_memo: std::cell::RefCell::default(),
+            derived_memo: std::cell::RefCell::default(),
         }
     }
 
@@ -794,12 +812,14 @@ impl<'a> TypeChecker<'a> {
             local_types,
             method_types,
             expressions: self.output.expressions,
+            expression_positions: std::sync::OnceLock::new(),
             captures: self.output.captures,
             instantiations: self.output.instantiations,
             type_arguments: self.output.type_arguments,
             implementations: self.declarations.implementations,
             bound_receivers: self.output.bound_receivers,
             method_calls: self.output.method_calls,
+            text_receivers: self.output.text_receivers,
             operator_impls,
             pipeline_names: self.output.pipeline_names,
             impl_patterns: self.declarations.impl_patterns,
@@ -1491,6 +1511,20 @@ fn callable_parts(ty: &Type) -> Option<(Vec<Type>, Type)> {
 }
 
 impl TypeCheckOutput {
+    /// The first record of `node` in `expressions`.
+    pub fn expression_of(&self, node: NodeKey) -> Option<&TypedExpression> {
+        let positions = self.expression_positions.get_or_init(|| {
+            let mut positions = HashMap::new();
+            for (position, expression) in self.expressions.iter().enumerate() {
+                positions.entry(expression.node).or_insert(position);
+            }
+            positions
+        });
+        positions
+            .get(&node)
+            .and_then(|position| self.expressions.get(*position))
+    }
+
     /// The type of each expression the source writes, once, as the checker
     /// found it: without the nodes [`elaborate::elaborate`] adds, and
     /// without the type a view `let` gives a use after (02 §06.01.04).

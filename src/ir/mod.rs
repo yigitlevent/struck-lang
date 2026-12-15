@@ -259,8 +259,6 @@ pub enum Collection {
     /// A `Table<T>` (02 §07.01): one allocation holding a column per field
     /// of the row record (the type index), each `capacity` slots long.
     Table(u32),
-    /// A `@handles` table's handle bookkeeping, which the runtime keeps.
-    Handles,
     /// A `Handle<T>`: its generation is never 0, so a union uses its
     /// eight bytes as a niche. It needs no drop.
     Handle,
@@ -626,6 +624,9 @@ pub enum AbortKind {
     Boundary(Operand),
     /// A path the frontend proved is never taken.
     Unreachable,
+    /// A false `assert` (05 §13.08), with a comparison's two sides, which
+    /// the report shows as the interpreter renders them.
+    Assert(Option<(Operand, Operand)>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -817,8 +818,9 @@ pub enum CmpOp {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CastKind {
-    /// Between integer types (wrapping or extending), or from `bool` or
-    /// `char` to an integer.
+    /// Between integer types (wrapping or extending), from `bool` or
+    /// `char` to an integer, or from a `u32` that is a Unicode scalar value
+    /// to `char`.
     IntToInt,
     IntToFloat,
     /// Toward zero, saturating at the bounds, NaN as 0 (06 §15.09).

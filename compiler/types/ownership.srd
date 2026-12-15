@@ -1,0 +1,97 @@
+// Stage 5 (04 §11.01.01): moves, borrows and drops.
+type OwnershipOutput = {
+  pub diagnostics: Vec<Diagnostic>;
+}
+
+type Projection =
+  | Field { name: String }
+  | Index
+  // The value a `Box` owns: `*b`, and the `b.field` that reaches it.
+  | Deref;
+
+// A local, or a projection of one. Two places are the same place when they
+// have the same declaring node, name and projections; `declaredAt` is only
+// reported.
+type Place = {
+  // The node that declares the local this place is rooted at.
+  declaration: NodeKey;
+  // Where that declaration starts, for safety facts: `(path, startByte)`.
+  declaredAt: (String, u32);
+  name: String;
+  projections: Vec<Projection>;
+}
+
+type BorrowAccess =
+  | Read
+  | Write
+  | Move
+  | SharedBorrow
+  | MutableBorrow;
+
+impl BorrowAccess = {
+  when Copy;
+}
+
+// The values each top-level function drops, where; a nested function's
+// count for its owner. The effects pass reads them: a drop runs a
+// destructor, which has effects (03 §09.03).
+type Drops = OrderedMap<NodeKey, Vec<(Dropped, SourceRange)>>;
+
+type SafetyAnalysis = {
+  pub diagnostics: Vec<Diagnostic>;
+  pub facts: Vec<SafetyFact>;
+  pub drops: Drops;
+  // Each named local at each of its drops, for the comparison with drop
+  // elaboration (04 §11.02).
+  pub localDrops: Vec<FlowLocalDrop>;
+  // The lambdas a call consumes (03 §09.02), for lowering.
+  pub calledOnce: OrderedSet<NodeKey>;
+  // Each `parallel for` the iteration rule accepts (03 §10.02).
+  pub parallelLoops: Vec<ParallelLoop>;
+  // The parameters each function's or method's returned view views, by
+  // index, as inferred (02 §06.01.01 rule 1); only results that view.
+  pub resultSources: OrderedMap<SymbolKey, Vec<usize>>;
+  // Each pair of index projections of one collection the checker compared,
+  // and what it proved (07 §16.03).
+  pub indexDisjointness: Vec<DisjointnessFact>;
+  // The fields of `this` each method of the package uses (02 §06.01.08).
+  pub methodFields: OrderedMap<SymbolKey, FieldUse>;
+}
+
+// The project-wide lookups the ownership and effects passes share. Rust
+// borrows the resolved project, the checker's output and the reference index
+// (`&'a ResolvedProject`, `&'a TypeCheckOutput`, `&'a BTreeMap<NodeKey,
+// ReferenceTarget>`); here the methods take them as parameters
+// (`project: ResolvedProject`, `types: TypeCheckOutput`, and the references
+// are `project.referenceIndex`).
+type Lookups = {
+  pub expressionTypes: OrderedMap<NodeKey, Type>;
+  // Types with a destructor mapped to the `drop` method span.
+  pub destructors: OrderedMap<SymbolKey, SourceRange>;
+}
+
+// Project-wide lookups shared by lowering and the dataflow pass: the shared
+// lookups and what only this stage reads. Rust borrows the shared lookups
+// and reaches them through `Deref`; here the record owns them in `lookups`
+// (a move into the context), and the methods take the project and the
+// checker's output as parameters.
+type OwnershipContext = {
+  lookups: Lookups;
+  // Where each referenced local is declared, by its declaring node.
+  localDeclarations: OrderedMap<NodeKey, SourceRange>;
+  receiverModes: OrderedMap<(SymbolKey, String), ReceiverMode>;
+  // Record types mapped to their type parameters and fields.
+  recordFields: OrderedMap<SymbolKey, RecordFields>;
+  // The parameters each function's returned borrow comes from, keyed by
+  // `(module, name)`.
+  functionSources: OrderedMap<(Vec<String>, String), Vec<usize>>;
+  // The same for methods, keyed by type and name; index 0 is the receiver
+  // when the method declares one.
+  methodSources: OrderedMap<(SymbolKey, String), Vec<usize>>;
+  // Which type parameters each generic function's result and parameters
+  // mention, for the generic-result rule (02 §06.01 rule 3).
+  genericSignatures: OrderedMap<(Vec<String>, String), GenericSignature>;
+  // The fields of `this` each method of the package uses, by the method's
+  // member key (02 §06.01.08).
+  methodFields: OrderedMap<SymbolKey, FieldUse>;
+}

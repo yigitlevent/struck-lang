@@ -44,6 +44,7 @@ impl<T, A: Allocator> RawBuffer<T, A> = {
   // slots from `at`, which have room for 32 bytes (`RawBuffer<u8>`), and
   // gives its length in bytes.
   let writeFloat(mut b: Self, at: usize, x: f64, bits: u8): usize;
+  let writeFixed(mut b: Self, at: usize, x: f64, decimals: usize): usize;
   let at(b: Self, i: usize): View<T>;
   let atMut(mut b: Self, i: usize): ViewMut<T>;
   // The first `n` slots.
@@ -103,6 +104,7 @@ impl<T, A: Allocator> Vec<T, A> = {
   let extend<B: Allocator>(mut v: Self, move other: Vec<T, B>): unit;
   let tryExtend<B: Allocator>(mut v: Self, move other: Vec<T, B>): Result<unit, AllocError<Vec<T, B>>>;
   let clear(mut v: Self): unit;
+  let reverse(mut v: Self): unit;
   // The eager transformations (03 §09.04): they consume
   // `v`. `map` and `fold` get each `T`, a predicate reads it; `filter`
   // keeps the elements in place, and a step destroys the elements it
@@ -136,13 +138,29 @@ impl<T, A: Allocator> Vec<T, A> = {
   }
 }
 
-impl<T: Number, A: Allocator> Vec<T, A> = {
+// In place (02 §07.06.03): `sort` and `reverse` as `Slice`'s; `dedup`
+// destroys each element equal to the one kept before it, at once.
+impl<T: Ord, A: Allocator> Vec<T, A> = {
+  let sort(mut v: Self): unit;
+}
+
+impl<T: Eq, A: Allocator> Vec<T, A> = {
+  let dedup(mut v: Self): unit;
+}
+
+impl<T: Sum, A: Allocator> Vec<T, A> = {
+  // `T.sum(v)` (02 §07.06.07).
   let sum(move v: Self): T;
 }
 
 impl<T: Copy, N> Array<T, N> = {
   let filled(x: T): Array<T, N>;
   when Copy;
+}
+
+// Each element in index order (02 §07.06.12).
+impl<T: Hash, N> Array<T, N> = {
+  when Hash;
 }
 
 impl<T, N> Array<T, N> = {
@@ -161,16 +179,29 @@ impl String = {
   let new(): String;
   let from(s: str): String;
   let len(s: str): usize;
+  // The byte at `at`; past the end it aborts, as an index does
+  // (02 §07.06.05).
+  let byteAt(s: str, at: usize): u8;
   @effects(alloc)
   let fromUtf8Lossy(b: Slice<u8>): String;
   let bytes(s: str): Sequence<u8>;
   let chars(s: str): Sequence<char>;
+  // The parts between each `separator`, empty ones kept, and the lines,
+  // each a view of `s`; an empty separator aborts (02 §07.06.15).
+  let split(s: str, separator: str): Sequence<str>;
+  let lines(s: str): Sequence<str>;
+  // The parts with `separator` between each two (02 §07.06.15).
+  let join(parts: Slice<str>, separator: str): String;
   // A text from pieces (02 §07.06): `value`'s text, `text` followed by
   // `value`'s, and `text` followed by `more`. `of` and `with` have the
   // effects of `Show.show`.
   let of<T: Show>(value: T): String;
   let with<T: Show>(move text: String, value: T): String;
   let withText(move text: String, more: str): String;
+  // `s` after spaces up to `width` characters, or before them for
+  // `padRight`; a longer `s` whole (02 §07.06.14).
+  let padLeft(s: str, width: usize): String;
+  let padRight(s: str, width: usize): String;
   when Clone;
 }
 
@@ -180,6 +211,8 @@ impl<A: Allocator> String<A> = {
   let tryPush(mut s: Self, text: str): Result<unit, AllocError<unit>>;
   let fromUtf8(move b: Vec<u8, A>): Result<String<A>, Vec<u8, A>>;
   when Show;
+  when Hash;
+  when Ord;
 }
 
 // Tables (02 §07.01, §07.02). `table Player { … };` declares the row record;
@@ -261,6 +294,37 @@ impl<T> RawHandles<T> = {
   let permute(mut h: Self, order: RawBuffer<usize>, count: usize): unit;
   // Every row removed: every handle goes stale.
   let clear(mut h: Self, count: usize): unit;
+}
+
+// A `@handles` table's bookkeeping in native code (04 §11.02.18): there
+// `RawHandles<T>` is this record, and lowering calls the prelude's
+// `handles…` functions for its operations. Only `core` names it (R0023).
+type HandleBook = {
+  // The slot of each row, or 4294967295 for a row without a handle.
+  rows: RawBuffer<u32>;
+  slots: RawBuffer<HandleSlot>;
+  rowRoom: usize;
+  slotRoom: usize;
+  // The slots made.
+  used: u32;
+  // The last freed slot plus one, or 0 for none.
+  free: u32;
+}
+
+impl HandleBook = {
+  let drop(mut this): unit;
+}
+
+type HandleSlot = {
+  generation: u32;
+  // The slot's row, or 4294967295 while it isn't in use.
+  row: u32;
+  // The slot freed before this one plus one, while this one is free.
+  next: u32;
+}
+
+impl HandleSlot = {
+  when Copy;
 }
 
 impl<T> Row<T> = {
@@ -413,4 +477,248 @@ impl Sha256 = {
   let new(): Sha256;
   let update(mut this, bytes: Slice<u8>): unit;
   let finish(this): Array<u8, 32>;
+}
+
+// A ring buffer (02 §07.03.06, §07.06.16): `count` elements from slot
+// `head`, the ones past the last of `capacity` slots going on at slot 0.
+type Deque<T, A: Allocator = Global> = {
+  items: RawBuffer<T, A>;
+  head: usize;
+  count: usize;
+  capacity: usize;
+}
+
+impl<T> Deque<T> = {
+  let new(): Deque<T>;
+  let withCapacity(n: usize): Deque<T>;
+}
+
+// A clone holds a clone of each element, front first, in a new buffer.
+impl<T: Clone> Deque<T> = {
+  when Clone;
+}
+
+impl<T, A: Allocator> Deque<T, A> = {
+  let newIn(a: A): Deque<T, A>;
+  let len(this): usize;
+  // `None` past the end; the reference borrows the deque.
+  let get(this, i: usize): Option<View<T>>;
+  let front(this): Option<View<T>>;
+  let back(this): Option<View<T>>;
+  let pushBack(mut this, move x: T): unit;
+  let pushFront(mut this, move x: T): unit;
+  let popBack(mut this): Option<T>;
+  let popFront(mut this): Option<T>;
+  // Moves the elements to the start of the buffer, in order.
+  let asSlice(mut this): Slice<T>;
+  let clear(mut this): unit;
+  let drop(mut this): unit;
+
+  // `d[i]` is position `i` from the front, and aborts when `i >= len`.
+  when Index<usize> {
+    type Output = T;
+  }
+
+  when IndexMut<usize> {
+    type Output = T;
+  }
+}
+
+// A binary heap over a `Vec` (02 §07.03.06, §07.06.16): each element is
+// at least as great as the two below it, so the largest is at index 0.
+// A clone clones the `Vec`.
+type PriorityQueue<T, A: Allocator = Global> = {
+  items: Vec<T, A>;
+}
+
+impl<T: Ord> PriorityQueue<T> = {
+  let new(): PriorityQueue<T>;
+  let withCapacity(n: usize): PriorityQueue<T>;
+}
+
+impl<T: Ord, A: Allocator> PriorityQueue<T, A> = {
+  let newIn(a: A): PriorityQueue<T, A>;
+  let len(this): usize;
+  // The largest element; the reference borrows the queue.
+  let peek(this): Option<View<T>>;
+  let push(mut this, move x: T): unit;
+  let pop(mut this): Option<T>;
+  let clear(mut this): unit;
+  // The elements smallest first, sorted in the queue's own buffer.
+  let intoSortedVec(move this): Vec<T, A>;
+}
+
+// A growable set of `usize` (02 §07.03.06, §07.06.16): value `n` is bit
+// `n % 64` of word `n / 64`. A clone clones the words.
+type BitSet<A: Allocator = Global> = {
+  words: Vec<u64, A>;
+}
+
+impl BitSet = {
+  let new(): BitSet;
+}
+
+impl<A: Allocator> BitSet<A> = {
+  let newIn(a: A): BitSet<A>;
+  let insert(mut this, n: usize): bool;
+  let remove(mut this, n: usize): bool;
+  let contains(this, n: usize): bool;
+  let count(this): usize;
+  // The smallest value at least `start`.
+  let next(this, start: usize): Option<usize>;
+  let clear(mut this): unit;
+  let union<B: Allocator>(mut this, other: BitSet<B>): unit;
+  let intersection<B: Allocator>(mut this, other: BitSet<B>): unit;
+  let difference<B: Allocator>(mut this, other: BitSet<B>): unit;
+  // Equal when they hold the same values, whatever their words.
+  when Eq;
+}
+
+// Texts made from a `str` (02 §07.06.15). `replace` finds `pattern` left
+// to right, never inside a match it replaced, and aborts on an empty one;
+// case mapping changes only the ASCII letters.
+impl str = {
+  let replace(this, pattern: str, replacement: str): String;
+  let repeat(this, count: usize): String;
+  let toAsciiUpper(this): String;
+  let toAsciiLower(this): String;
+}
+
+// Maps and sets (02 §07.03.05, §07.06.17). Written in Struck: an
+// `UnorderedMap` holds its entries in one `Vec`, in the map's order, and
+// finds them through `slots`, a table of `slotCount` words with open
+// addressing and linear probing. A word is `0` when free, else the top 32
+// bits of the key's hash above the entry's index plus one.
+type MapEntry<K, V> = {
+  pub key: K;
+  pub value: V;
+}
+
+type UnorderedMap<K, V, A: Allocator = Global> = {
+  entries: Vec<MapEntry<K, V>, A>;
+  slots: RawBuffer<u64, A>;
+  slotCount: usize;
+  seed: u64;
+}
+
+impl<K: Hash + Eq, V> UnorderedMap<K, V> = {
+  let new(): UnorderedMap<K, V>;
+  let withSeed(move seed: u64): UnorderedMap<K, V>;
+  let withCapacity(n: usize): UnorderedMap<K, V>;
+}
+
+impl<K: Hash + Eq, V, A: Allocator> UnorderedMap<K, V, A> = {
+  let newIn(a: A): UnorderedMap<K, V, A>;
+  let len(m: Self): usize;
+  let get(m: Self, key: K): Option<View<V>>;
+  let getMut(mut m: Self, key: K): Option<ViewMut<V>>;
+  let contains(m: Self, key: K): bool;
+  let insert(mut m: Self, move key: K, move value: V): Option<V>;
+  let tryInsert(mut m: Self, move key: K, move value: V): Result<Option<V>, AllocError<MapEntry<K, V>>>;
+  let remove(mut m: Self, key: K): Option<V>;
+  let reserve(mut m: Self, n: usize): unit;
+  let tryReserve(mut m: Self, n: usize): Result<unit, AllocError<unit>>;
+  let clear(mut m: Self): unit;
+  let entries(m: Self): Sequence<View<MapEntry<K, V>>>;
+  let keys(m: Self): Sequence<View<K>>;
+  let values(m: Self): Sequence<View<V>>;
+}
+
+impl<K, V, A: Allocator> UnorderedMap<K, V, A> = {
+  let drop(mut this): unit;
+}
+
+type UnorderedSet<T, A: Allocator = Global> = {
+  map: UnorderedMap<T, unit, A>;
+}
+
+impl<T: Hash + Eq> UnorderedSet<T> = {
+  let new(): UnorderedSet<T>;
+  let withSeed(move seed: u64): UnorderedSet<T>;
+  let withCapacity(n: usize): UnorderedSet<T>;
+}
+
+impl<T: Hash + Eq, A: Allocator> UnorderedSet<T, A> = {
+  let newIn(a: A): UnorderedSet<T, A>;
+  let len(s: Self): usize;
+  let contains(s: Self, x: T): bool;
+  let insert(mut s: Self, move x: T): bool;
+  let remove(mut s: Self, x: T): bool;
+  let clear(mut s: Self): unit;
+  let items(s: Self): Sequence<View<T>>;
+  let isSubset(s: Self, other: Self): bool;
+}
+
+impl<T: Hash + Eq + Clone, A: Allocator> UnorderedSet<T, A> = {
+  let union(s: Self, other: Self): Self;
+  let intersection(s: Self, other: Self): Self;
+  let difference(s: Self, other: Self): Self;
+}
+
+// An `OrderedMap` is a B-tree of entry indexes over `entries`, which holds
+// the pairs in no order. Node `n` is the 25 words of `nodes` from `n * 25`:
+// its count, its parent, 11 entry indexes in key order and 12 children.
+// Node 0 is never used, so 0 is no node, and a leaf's first child is 0;
+// `free` chains the nodes freed by merges through their parent word.
+type OrderedMap<K, V, A: Allocator = Global> = {
+  entries: Vec<MapEntry<K, V>, A>;
+  nodes: Vec<usize, A>;
+  root: usize;
+  free: usize;
+}
+
+impl<K: Ord, V> OrderedMap<K, V> = {
+  let new(): OrderedMap<K, V>;
+}
+
+impl<K: Ord, V, A: Allocator> OrderedMap<K, V, A> = {
+  let newIn(a: A): OrderedMap<K, V, A>;
+  let len(m: Self): usize;
+  let get(m: Self, key: K): Option<View<V>>;
+  let getMut(mut m: Self, key: K): Option<ViewMut<V>>;
+  let contains(m: Self, key: K): bool;
+  let insert(mut m: Self, move key: K, move value: V): Option<V>;
+  let tryInsert(mut m: Self, move key: K, move value: V): Result<Option<V>, AllocError<MapEntry<K, V>>>;
+  let remove(mut m: Self, key: K): Option<V>;
+  let reserve(mut m: Self, n: usize): unit;
+  let tryReserve(mut m: Self, n: usize): Result<unit, AllocError<unit>>;
+  let clear(mut m: Self): unit;
+  let entries(m: Self): Sequence<View<MapEntry<K, V>>>;
+  let keys(m: Self): Sequence<View<K>>;
+  let values(m: Self): Sequence<View<V>>;
+  let first(m: Self): Option<View<MapEntry<K, V>>>;
+  let last(m: Self): Option<View<MapEntry<K, V>>>;
+  let range(m: Self, low: K, high: K): Sequence<View<MapEntry<K, V>>>;
+}
+
+impl<K, V, A: Allocator> OrderedMap<K, V, A> = {
+  let drop(mut this): unit;
+}
+
+type OrderedSet<T, A: Allocator = Global> = {
+  map: OrderedMap<T, unit, A>;
+}
+
+impl<T: Ord> OrderedSet<T> = {
+  let new(): OrderedSet<T>;
+}
+
+impl<T: Ord, A: Allocator> OrderedSet<T, A> = {
+  let newIn(a: A): OrderedSet<T, A>;
+  let len(s: Self): usize;
+  let contains(s: Self, x: T): bool;
+  let insert(mut s: Self, move x: T): bool;
+  let remove(mut s: Self, x: T): bool;
+  let clear(mut s: Self): unit;
+  let items(s: Self): Sequence<View<T>>;
+  let first(s: Self): Option<View<T>>;
+  let last(s: Self): Option<View<T>>;
+  let range(s: Self, low: T, high: T): Sequence<View<T>>;
+  let isSubset(s: Self, other: Self): bool;
+}
+
+impl<T: Ord + Clone, A: Allocator> OrderedSet<T, A> = {
+  let union(s: Self, other: Self): Self;
+  let intersection(s: Self, other: Self): Self;
+  let difference(s: Self, other: Self): Self;
 }

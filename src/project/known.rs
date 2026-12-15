@@ -269,8 +269,10 @@ pub const KNOWN: &[Known] = &[
     op("Rc", "tryNew").alloc(),
     op("Arc", "tryNew").alloc(),
     op("Thread", "spawn").thread(),
+    op("Thread", "spawnWithStack").thread(),
     op("Thread", "scope").once(),
     op("Scope", "spawn").scoped(),
+    op("Scope", "spawnWithStack").scoped(),
     op("RawThread", "new").alloc(),
     op("RawThread", "join").block(),
     op("RawCell", "wait").block(),
@@ -303,9 +305,12 @@ pub const KNOWN: &[Known] = &[
     op("Slice", "count").consumer(),
     op("Slice", "sum").consumer(),
     op("Slice", "sequence").source().parallel(),
+    op("Sequence", "unfold").source(),
     op("Slice", "sequenceMut").source().parallel(),
     op("Slice", "chunks").source().parallel(),
     op("Slice", "chunksMut").source().parallel(),
+    op("Slice", "windows").source(),
+    op("Slice", "groupBy").source(),
     op("Vec", "withCapacity").alloc(),
     op("Vec", "from").alloc(),
     op("Vec", "push").alloc(),
@@ -339,6 +344,17 @@ pub const KNOWN: &[Known] = &[
     op("Vec", "sum").consumer(),
     op("Vec", "collect").alloc().consumer(),
     op("Vec", "drain").source(),
+    // 02 §07.06.16: the operations that grow a deque, a heap or a bit set,
+    // and the ones that destroy their elements.
+    op("Deque", "withCapacity").alloc(),
+    op("Deque", "pushBack").alloc(),
+    op("Deque", "pushFront").alloc(),
+    op("Deque", "clear").drops(),
+    op("PriorityQueue", "withCapacity").alloc(),
+    op("PriorityQueue", "push").alloc(),
+    op("PriorityQueue", "clear").drops(),
+    op("BitSet", "insert").alloc(),
+    op("BitSet", "union").alloc(),
     op("String", "from").alloc(),
     op("String", "push").alloc(),
     op("String", "tryPush").alloc(),
@@ -346,6 +362,8 @@ pub const KNOWN: &[Known] = &[
     op("Asset", "bytes").asset(),
     op("String", "bytes").source(),
     op("String", "chars").source(),
+    op("String", "split").source(),
+    op("String", "lines").source(),
     op("Table", "new").whole_union(),
     op("Table", "len").whole_union(),
     op("Table", "clear").whole_union(),
@@ -377,6 +395,7 @@ pub const KNOWN: &[Known] = &[
     op("Sequence", "filter").drops().step(),
     op("Sequence", "zip").drops().step(),
     op("Sequence", "enumerate").step(),
+    op("Sequence", "takeWhile").drops().step(),
     op("Sequence", "fold").consumer(),
     op("Sequence", "tryFold").drops().consumer().stops(),
     op("Sequence", "tryForEach").drops().consumer().stops(),
@@ -387,6 +406,11 @@ pub const KNOWN: &[Known] = &[
     op("Sequence", "count").drops().consumer(),
     op("Sequence", "sum").consumer(),
     op("Sequence", "collect").consumer(),
+    op("Sequence", "first").drops().consumer().stops(),
+    op("Sequence", "last").drops().consumer(),
+    op("Sequence", "contains").drops().consumer().stops(),
+    op("Sequence", "min").drops().consumer(),
+    op("Sequence", "max").drops().consumer(),
 ];
 
 /// Whether `Table.name` acts on a whole table of a union (02 §07.01).
@@ -442,6 +466,7 @@ pub enum BufferOp {
     Write,
     WriteText,
     WriteFloat,
+    WriteFixed,
     Shift,
     At,
     AtMut,
@@ -529,13 +554,15 @@ pub enum CellOp {
 }
 
 /// `RawThread`'s operations (03 §10.01): a thread's result block, the
-/// thread's start, its result stored, and the wait for it.
+/// thread's start, its result stored, the wait for it, and the count of
+/// cores.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ThreadOp {
     New,
     Start,
     Put,
     Join,
+    Cores,
 }
 
 /// `RawProcess`'s operations (02 §07.06.10): the process's arguments and
@@ -550,6 +577,65 @@ pub enum ProcessOp {
     VarByte,
     Entropy,
     End,
+}
+
+/// `RawConsole`'s operations (02 §07.06.09): standard input a byte at a
+/// time, standard output a byte at a time, and standard error.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConsoleOp {
+    ReadByte,
+    Buffered,
+    WriteByte,
+    Flush,
+    Error,
+}
+
+/// `RawFile`'s operations (02 §07.06.21, 02 §07.06.23): files by handle,
+/// a byte at a time, the kind of the last failure, and what a path is,
+/// its size and time, folders, and the names a listing keeps.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FileOp {
+    Open,
+    ReadByte,
+    WriteByte,
+    Seek,
+    Position,
+    Flush,
+    Sync,
+    Close,
+    Rename,
+    Remove,
+    LastError,
+    Kind,
+    Size,
+    Modified,
+    MakeFolder,
+    RemoveFolder,
+    SetPermissions,
+    List,
+    Current,
+    Canonical,
+    NameLength,
+    NameByte,
+}
+
+/// `RawClock`'s operations (02 §07.06.20): the monotonic and the system
+/// clock in nanoseconds, and a sleep.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClockOp {
+    Monotonic,
+    System,
+    Sleep,
+}
+
+/// `RawNet`'s operations (02 §07.06.19): a lookup by the system's
+/// resolver, and the addresses it found, a byte at a time.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NetOp {
+    Lookup,
+    Count,
+    AddressLength,
+    AddressByte,
 }
 
 /// `Math`'s float functions and `abs` (02 §07.06.11). `Floor` to `Abs`
@@ -644,6 +730,10 @@ pub enum Primitive {
     Thread(ThreadOp),
     Pointer(PointerOp),
     Process(ProcessOp),
+    Console(ConsoleOp),
+    File(FileOp),
+    Net(NetOp),
+    Clock(ClockOp),
     Math(MathOp),
 }
 
@@ -680,6 +770,11 @@ pub const PRIMITIVES: &[(&str, &str, Primitive)] = &[
         "RawBuffer",
         "writeFloat",
         Primitive::Buffer(BufferOp::WriteFloat),
+    ),
+    (
+        "RawBuffer",
+        "writeFixed",
+        Primitive::Buffer(BufferOp::WriteFixed),
     ),
     ("RawBuffer", "shift", Primitive::Buffer(BufferOp::Shift)),
     ("RawBuffer", "at", Primitive::Buffer(BufferOp::At)),
@@ -778,6 +873,7 @@ pub const PRIMITIVES: &[(&str, &str, Primitive)] = &[
     ("RawThread", "start", Primitive::Thread(ThreadOp::Start)),
     ("RawThread", "put", Primitive::Thread(ThreadOp::Put)),
     ("RawThread", "join", Primitive::Thread(ThreadOp::Join)),
+    ("RawThread", "cores", Primitive::Thread(ThreadOp::Cores)),
     (
         "RawProcess",
         "argCount",
@@ -814,6 +910,68 @@ pub const PRIMITIVES: &[(&str, &str, Primitive)] = &[
         Primitive::Process(ProcessOp::Entropy),
     ),
     ("RawProcess", "end", Primitive::Process(ProcessOp::End)),
+    (
+        "RawConsole",
+        "readByte",
+        Primitive::Console(ConsoleOp::ReadByte),
+    ),
+    (
+        "RawConsole",
+        "buffered",
+        Primitive::Console(ConsoleOp::Buffered),
+    ),
+    (
+        "RawConsole",
+        "writeByte",
+        Primitive::Console(ConsoleOp::WriteByte),
+    ),
+    ("RawConsole", "flush", Primitive::Console(ConsoleOp::Flush)),
+    ("RawConsole", "error", Primitive::Console(ConsoleOp::Error)),
+    ("RawFile", "open", Primitive::File(FileOp::Open)),
+    ("RawFile", "readByte", Primitive::File(FileOp::ReadByte)),
+    ("RawFile", "writeByte", Primitive::File(FileOp::WriteByte)),
+    ("RawFile", "seek", Primitive::File(FileOp::Seek)),
+    ("RawFile", "position", Primitive::File(FileOp::Position)),
+    ("RawFile", "flush", Primitive::File(FileOp::Flush)),
+    ("RawFile", "sync", Primitive::File(FileOp::Sync)),
+    ("RawFile", "close", Primitive::File(FileOp::Close)),
+    ("RawFile", "rename", Primitive::File(FileOp::Rename)),
+    ("RawFile", "remove", Primitive::File(FileOp::Remove)),
+    ("RawFile", "lastError", Primitive::File(FileOp::LastError)),
+    ("RawFile", "kind", Primitive::File(FileOp::Kind)),
+    ("RawFile", "size", Primitive::File(FileOp::Size)),
+    ("RawFile", "modified", Primitive::File(FileOp::Modified)),
+    ("RawFile", "makeFolder", Primitive::File(FileOp::MakeFolder)),
+    (
+        "RawFile",
+        "removeFolder",
+        Primitive::File(FileOp::RemoveFolder),
+    ),
+    (
+        "RawFile",
+        "setPermissions",
+        Primitive::File(FileOp::SetPermissions),
+    ),
+    ("RawFile", "list", Primitive::File(FileOp::List)),
+    ("RawFile", "current", Primitive::File(FileOp::Current)),
+    ("RawFile", "canonical", Primitive::File(FileOp::Canonical)),
+    ("RawFile", "nameLength", Primitive::File(FileOp::NameLength)),
+    ("RawFile", "nameByte", Primitive::File(FileOp::NameByte)),
+    (
+        "RawClock",
+        "monotonic",
+        Primitive::Clock(ClockOp::Monotonic),
+    ),
+    ("RawClock", "system", Primitive::Clock(ClockOp::System)),
+    ("RawClock", "sleep", Primitive::Clock(ClockOp::Sleep)),
+    ("RawNet", "lookup", Primitive::Net(NetOp::Lookup)),
+    ("RawNet", "count", Primitive::Net(NetOp::Count)),
+    (
+        "RawNet",
+        "addressLength",
+        Primitive::Net(NetOp::AddressLength),
+    ),
+    ("RawNet", "addressByte", Primitive::Net(NetOp::AddressByte)),
     ("Math", "sqrt", Primitive::Math(MathOp::Sqrt)),
     ("Math", "floor", Primitive::Math(MathOp::Floor)),
     ("Math", "ceil", Primitive::Math(MathOp::Ceil)),
@@ -1094,14 +1252,27 @@ pub const DERIVING_PRELUDE_TYPES: &[&str] = &[
     "IoError",
     "ByteOrder",
     "DecodeError",
+    "ParseError",
     "Base64Alphabet",
     "Base32Alphabet",
+    "IpAddress",
+    "SocketAddress",
+    "NetError",
+    "JsonErrorKind",
+    "JsonError",
+    "Duration",
+    "Date",
+    "Time",
+    "DateTime",
+    "Path",
+    "EntryKind",
+    "DirectoryEntry",
 ];
 
 /// The names a `@derive(…)` written from habit may give that a type has
 /// with nothing written (01 §05.04.07): such an attribute is W0005, and
 /// `struck format` removes it.
-pub const DERIVED_ATTRIBUTE_NAMES: &[&str] = &["clone", "eq", "ord", "show"];
+pub const DERIVED_ATTRIBUTE_NAMES: &[&str] = &["clone", "eq", "hash", "ord", "show"];
 
 /// Whether `attribute` is a `@derive` naming only traits a type has from
 /// its parts (W0005).
@@ -1122,17 +1293,23 @@ pub const PRIVATE_TYPES: &[&str] = &[
     "RawBuffer",
     "RawTable",
     "RawHandles",
+    "HandleBook",
+    "HandleSlot",
     "RawShared",
     "RawCell",
     "RawThread",
     "ThreadJob",
     "RawProcess",
+    "RawConsole",
+    "RawFile",
+    "RawNet",
+    "RawClock",
 ];
 
 /// The standard-library layer of each prelude name outside `core`
 /// (02 §08.02).
 pub const LAYERS: &[(&str, crate::project::manifest::StlLayer)] = {
-    use crate::project::manifest::StlLayer::{Alloc, Collections, Concurrent, Io};
+    use crate::project::manifest::StlLayer::{Alloc, Collections, Concurrent, Io, Json, Net};
     &[
         ("Box", Alloc),
         ("Arena", Alloc),
@@ -1164,6 +1341,14 @@ pub const LAYERS: &[(&str, crate::project::manifest::StlLayer)] = {
         ("Base64", Collections),
         ("Base32", Collections),
         ("Sha256", Collections),
+        ("Deque", Collections),
+        ("PriorityQueue", Collections),
+        ("BitSet", Collections),
+        ("MapEntry", Collections),
+        ("UnorderedMap", Collections),
+        ("UnorderedSet", Collections),
+        ("OrderedMap", Collections),
+        ("OrderedSet", Collections),
         ("print", Io),
         ("IoError", Io),
         ("Reader", Io),
@@ -1174,6 +1359,17 @@ pub const LAYERS: &[(&str, crate::project::manifest::StlLayer)] = {
         ("Process", Io),
         ("Env", Io),
         ("RawProcess", Io),
+        ("Console", Io),
+        ("StandardInput", Io),
+        ("StandardOutput", Io),
+        ("RawConsole", Io),
+        ("FileMode", Io),
+        ("File", Io),
+        ("RawFile", Io),
+        ("Path", Io),
+        ("EntryKind", Io),
+        ("DirectoryEntry", Io),
+        ("Directory", Io),
         ("AtomicBool", Concurrent),
         ("AtomicI32", Concurrent),
         ("AtomicU32", Concurrent),
@@ -1189,6 +1385,15 @@ pub const LAYERS: &[(&str, crate::project::manifest::StlLayer)] = {
         ("RwLock", Concurrent),
         ("ReadGuard", Concurrent),
         ("WriteGuard", Concurrent),
+        ("IpAddress", Net),
+        ("SocketAddress", Net),
+        ("NetError", Net),
+        ("Net", Net),
+        ("RawNet", Net),
+        ("Json", Json),
+        ("JsonField", Json),
+        ("JsonErrorKind", Json),
+        ("JsonError", Json),
     ]
 };
 

@@ -317,3 +317,102 @@ fn accepts_many_readers_and_one_writer() {
         "25",
     );
 }
+
+/// A thread started with a stack size runs recursion that would overflow
+/// the platform's default stack (03 §10.01.04). The run is native only:
+/// the interpreter keeps its own depth limit.
+#[test]
+fn accepts_recursion_past_the_default_stack_in_a_thread_with_a_larger_one() {
+    if !crate::native::clang_available() {
+        return;
+    }
+    // Each call keeps 1 KiB of locals, so 20,000 calls need about 20 MiB,
+    // past Linux's 8 MiB default.
+    let project = TempProject::with_source(
+        "native-stack-size",
+        "let deep(n: usize): usize {\
+           let mut a: Array<usize, 128> = Array.filled(0);\
+           a[n % 128] = 1;\
+           if (n == 0) { return a[0]; }\
+           return a[n % 128] + deep(n - 1);\
+         }\
+         let main(): usize {\
+           let h = Thread.spawnWithStack(move () => { return deep(20000); }, 64 * 1024 * 1024);\
+           return JoinHandle.join(move h);\
+         }",
+    );
+    let loaded = load_project(project.path()).unwrap();
+    let returned = on_large_stack(move || {
+        let checked = check_project(loaded);
+        let native = crate::native::build_and_run(&checked, "main", "-O0", None).unwrap();
+        Did::of_native(&native)
+    });
+    assert_eq!(
+        returned,
+        Some(Did::Returned("20001".to_owned())),
+        "the thread's stack holds every call {returned:?}"
+    );
+}
+
+/// `Thread.coreCount()` is 1 in the interpreter and in a harness build,
+/// so a run is the same on every machine (04 §11.01.06 "Run inputs").
+#[test]
+fn accepts_one_core_in_a_harness_run() {
+    returns("let main(): usize { return Thread.coreCount(); }", "1");
+}
+
+/// A scoped thread with a stack size borrows from the scope's caller.
+#[test]
+fn accepts_a_scoped_thread_with_a_stack_size() {
+    returns(
+        "let main(): i64 {\
+           let n: i64 = 20;\
+           let a = AtomicI64.new(0);\
+           Thread.scope((s) => {\
+             s.spawnWithStack(() => { let old = a.fetchAdd(n); }, 1024 * 1024);\
+             s.spawn(() => { let old = a.fetchAdd(n + 1); });\
+           });\
+           return a.load();\
+         }",
+        "41",
+    );
+}
+
+/// Recursion past a stack's end is reported as an abort (03 §09.05), on
+/// the main thread and on a spawned one, at both optimization levels.
+#[test]
+fn rejects_recursion_past_the_stack_with_a_stack_overflow_report() {
+    if !crate::native::clang_available() {
+        return;
+    }
+    let deep = "let deep(n: usize): usize {\
+                  let mut a: Array<usize, 128> = Array.filled(0);\
+                  a[n % 128] = n;\
+                  if (n == 0) { return a[0]; }\
+                  return a[(n * 7) % 128] + deep(n - 1);\
+                }";
+    let mains = [
+        "let main(): usize { return deep(1_000_000_000); }",
+        "let main(): usize {\
+           let h = Thread.spawn(move () => { return deep(1_000_000_000); });\
+           return JoinHandle.join(move h);\
+         }",
+    ];
+    for main in mains {
+        let project = TempProject::with_source("native-stack-overflow", &format!("{deep}{main}"));
+        let loaded = load_project(project.path()).unwrap();
+        let runs = on_large_stack(move || {
+            let checked = check_project(loaded);
+            ["-O0", "-O2"]
+                .map(|level| crate::native::build_and_run(&checked, "main", level, None).unwrap())
+        });
+        for run in runs {
+            assert_eq!(
+                run.report()
+                    .map(|report| report.lines().next().unwrap_or("")),
+                Some("stack overflow"),
+                "{main}: {run:?}"
+            );
+        }
+    }
+}

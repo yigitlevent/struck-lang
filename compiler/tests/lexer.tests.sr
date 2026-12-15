@@ -1,0 +1,450 @@
+import lexer:part_format(partFormat);
+
+
+let scan(body: str): LexOutput {
+  let source = Result.unwrap(SourceFile.new(String.from("test.sr"), String.from(body)));
+  return lex(source);
+}
+
+// The codes of `output`'s diagnostics, joined with commas.
+let codes(output: LexOutput): String {
+  let mut joined = String.new();
+
+  for (let diagnostic in output.diagnostics) {
+    if (String.len(joined) > 0) {
+      String.push(mut joined, ",");
+    }
+
+    String.push(mut joined, diagnostic.code);
+  }
+
+  return joined;
+}
+
+let hasCode(output: LexOutput, code: str): bool {
+  for (let diagnostic in output.diagnostics) {
+    if (diagnostic.code == code) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+let kindAt(output: LexOutput, index: usize): TokenKind { return output.tokens[index].kind.clone(); }
+
+let textPiece(value: str): StringPiece { return StringPiece.Text { text: String.from(value) }; }
+
+let partPiece(first: u32, last: u32): StringPiece {
+  return StringPiece.Part { span: Span { start: u32.fromLossy(first); end: u32.fromLossy(last) } };
+}
+
+let integerWith(suffix: str): TokenKind {
+  return TokenKind.IntegerLiteral {
+    suffix: Option.Some { value: String.from(suffix) };
+    text: Option.None;
+  };
+}
+
+let floatWith(suffix: str): TokenKind {
+  return TokenKind.FloatLiteral { suffix: Option.Some { value: String.from(suffix) } };
+}
+
+let symbolKind(value: Symbol): TokenKind { return TokenKind.Symbol { symbol: value }; }
+
+let stringOf(value: str): TokenKind {
+  return TokenKind.StringLiteral { value: String.from(value) };
+}
+
+let characterOf(value: str): TokenKind {
+  return TokenKind.CharacterLiteral { value: String.from(value) };
+}
+
+// The text of the first part of the literal that is `source`'s first token.
+let firstPart(source: str): String {
+  let output = scan(source);
+  assert(Vec.len(output.diagnostics) == 0);
+
+  let .InterpolatedString { pieces } = kindAt(output, 0) else { return String.from("no parts"); };
+  let .Part { span: inner } = pieces[0] else { return String.from("text first"); };
+  return String.from(Option.expect(source.slice(usize.fromLossy(inner.start), usize.fromLossy(inner.end)), "the part is in the source"));
+}
+
+test "keywords, identifiers and symbols have byte spans" {
+  let output = scan("let item = true; // note\n");
+  assert(Vec.len(output.diagnostics) == 0);
+  assert(kindAt(output, 0) == TokenKind.Keyword { keyword: Keyword.Let });
+  assert(kindAt(output, 1) == TokenKind.Identifier);
+  assert(kindAt(output, 2) == symbolKind(Symbol.Assign));
+  assert(kindAt(output, 3) == TokenKind.BooleanLiteral { value: true });
+  assert(kindAt(output, 4) == symbolKind(Symbol.Semicolon));
+  assert(kindAt(output, 5) == TokenKind.Eof);
+}
+
+test "integers take bases, separators and suffixes" {
+  let output = scan("12 1_000 0b1010u8 0o77 0xCA_FEusize");
+  assert(codes(output) == "");
+  assert(kindAt(output, 2) == integerWith("u8"));
+  assert(kindAt(output, 4) == integerWith("usize"));
+}
+
+test "decimal floats, and bad suffixes and exponents" {
+  let output = scan("1.25 2e-3f64 1f32 1__2 1e+ 4i7");
+  assert(kindAt(output, 0) == TokenKind.FloatLiteral { suffix: Option.None });
+  assert(kindAt(output, 1) == floatWith("f64"));
+  assert(kindAt(output, 2) == floatWith("f32"));
+  assert(codes(output) == "L0006,L0004,L0005");
+}
+
+test "numbers at their limits lex the same each time" {
+  let valid = ["0", "0b0", "0o77", "0xCA_FEusize", "1_000u32", "1.25", "2e-3f64"];
+
+  for (let number in valid) {
+    let first = scan(number);
+    assert(codes(first) == "");
+    assert(first.tokens == scan(number).tokens);
+  }
+
+  let invalid = [
+    ("0b", "L0003"),
+    ("0o8", "L0003"),
+    ("1_", "L0006"),
+    ("1e+", "L0004"),
+    ("1f16", "L0005"),
+    ("1.", "L0012"),
+    (".5", "L0012"),
+  ];
+
+  for (let (number, code) in invalid) {
+    assert(hasCode(scan(number), code));
+  }
+}
+
+test "string and character escapes decode" {
+  let output = scan("\"a\\n\\u\{1F642}\" '\\u\{41}'");
+  assert(codes(output) == "");
+  assert(kindAt(output, 0) == stringOf("a\n🙂"));
+  assert(kindAt(output, 1) == characterOf("A"));
+}
+
+test "a bad unicode escape and a two-character literal are errors" {
+  let output = scan("\"\\u\{D800}\" 'ab' '\\q'");
+  assert(hasCode(output, "L0010"));
+  assert(hasCode(output, "L0009"));
+}
+
+test "block comments nest and must end" {
+  let valid = scan("a /* outer /* nested */ done */ b");
+  assert(Vec.len(valid.diagnostics) == 0);
+  assert(Vec.len(valid.tokens) == 3);
+  assert(codes(scan("a /* never closed")) == "L0002");
+}
+
+test "a non-ASCII character is an error over its bytes" {
+  let output = scan("é");
+  assert(codes(output) == "L0001");
+  assert(output.diagnostics[0].primary.startByte == 0);
+  assert(output.diagnostics[0].primary.endByte == 2);
+}
+
+test "each lexical error has a precise range" {
+  let cases = [
+    ("é", "L0001"),
+    ("/*", "L0002"),
+    ("0x", "L0003"),
+    ("1e+", "L0004"),
+    ("1i7", "L0005"),
+    ("1__2", "L0006"),
+    ("\"a\nb\"", "L0007"),
+    ("\"unterminated", "L0008"),
+    ("''", "L0009"),
+    ("'\\q'", "L0010"),
+    ("'\\u\{D800}'", "L0011"),
+    ("1.", "L0012"),
+    ("_name", "L0013"),
+  ];
+
+  for (let (source, code) in cases) {
+    let output = scan(source);
+    let mut found = false;
+
+    for (let diagnostic in output.diagnostics) {
+      if (diagnostic.code == code) {
+        found = true;
+        assert(diagnostic.primary.path == "test.sr");
+        assert(diagnostic.primary.startByte < diagnostic.primary.endByte);
+        assert(usize.fromLossy(diagnostic.primary.endByte) <= String.len(source));
+      }
+    }
+
+    assert(found);
+  }
+}
+
+test "every simple escape decodes" {
+  let output = scan("\"\\0\\t\\r\\\\\\\"\\'\"");
+  assert(codes(output) == "");
+  assert(kindAt(output, 0) == stringOf("\0\t\r\\\"'"));
+}
+
+test "a name can't start with an underscore" {
+  let output = scan("_count");
+  assert(codes(output) == "L0013");
+  assert(output.diagnostics[0].repairs[0].edits[0].replacement == "count");
+  let names = scan("_ snake_case x_1");
+  assert(Vec.len(names.diagnostics) == 0);
+}
+
+test "a line break in a literal is one error" {
+  let output = scan("let s = \"open\nlet t = 1;");
+  assert(codes(output) == "L0007");
+  assert(kindAt(output, 3) == stringOf("open"));
+}
+
+test "a bad escape in a character literal is one error" {
+  assert(codes(scan("'\\q'")) == "L0010");
+  assert(codes(scan("'\\u\{D800}'")) == "L0011");
+  assert(codes(scan("'\\nx'")) == "L0009");
+}
+
+test "the words after trait and try are keywords" {
+  let words = ["trait", "try", "where", "from", "const", "table", "parallel"];
+
+  for (let word in words) {
+    let output = scan(word);
+    assert(output.tokens[0].kind is .Keyword { keyword });
+    assert(isReservedWord(word));
+  }
+}
+
+test "an integer before a range stays an integer" {
+  let output = scan("0..n 1..2 1.5 a...b");
+  assert(codes(output) == "");
+  assert(kindAt(output, 0) == TokenKind.IntegerLiteral { suffix: Option.None; text: Option.None });
+  assert(kindAt(output, 1) == symbolKind(Symbol.DotDot));
+  assert(kindAt(output, 2) == TokenKind.Identifier);
+  assert(kindAt(output, 3) == TokenKind.IntegerLiteral { suffix: Option.None; text: Option.None });
+  assert(kindAt(output, 4) == symbolKind(Symbol.DotDot));
+  assert(kindAt(output, 5) == TokenKind.IntegerLiteral { suffix: Option.None; text: Option.None });
+  assert(kindAt(output, 6) == TokenKind.FloatLiteral { suffix: Option.None });
+  assert(kindAt(output, 8) == symbolKind(Symbol.Ellipsis));
+}
+
+test "line and block comments keep their spans" {
+  let source = "let a = 1; // one\n/* two */ let b = 2;";
+  let output = scan(source);
+  assert(codes(output) == "");
+  assert(Vec.len(output.comments) == 2);
+  assert(output.comments[0] == Comment { span: Span { start: 11; end: 17 }; block: false });
+  assert(output.comments[1] == Comment { span: Span { start: 18; end: 27 }; block: true });
+  assert(Vec.len(output.tokens) == 11);
+}
+
+test "a nested block comment is one comment" {
+  let output = scan("/* a /* b */ c */ let x = 1;");
+  assert(codes(output) == "");
+  assert(Vec.len(output.comments) == 1);
+  assert(output.comments[0].span.end == 17);
+}
+
+test "a string with parts gives its pieces in order" {
+  let mut cases: Vec<(String, Vec<StringPiece>)> = Vec.new();
+  Vec.push(mut cases, (String.from("\"\{a}\""), Vec.from([partPiece(2, 3)])));
+
+  Vec.push(mut cases, (String.from("\"x\{a}y\{b.c}\""), Vec.from([
+    textPiece("x"),
+    partPiece(3, 4),
+    textPiece("y"),
+    partPiece(7, 10),
+  ])));
+
+  Vec.push(mut cases, (String.from("\"\{a}\{b}\""), Vec.from([partPiece(2, 3), partPiece(5, 6)])));
+
+  Vec.push(mut cases, (String.from("\"\{this.position.x}!\""), Vec.from([
+    partPiece(2, 17),
+    textPiece("!"),
+  ])));
+
+  for (let (source, pieces) in Vec.drain(mut cases)) {
+    let output = scan(source);
+    assert(codes(output) == "");
+    assert(kindAt(output, 0) == TokenKind.InterpolatedString { pieces: pieces });
+  }
+}
+
+test "an escaped brace is text" {
+  let output = scan("\"\\\{a}\" '\\\{'");
+  assert(codes(output) == "");
+  assert(kindAt(output, 0) == stringOf("\{a}"));
+  assert(kindAt(output, 1) == characterOf("\{"));
+}
+
+test "a closing brace alone is text" {
+  let output = scan("\"a}b\" '}'");
+  assert(codes(output) == "");
+  assert(kindAt(output, 0) == stringOf("a}b"));
+}
+
+test "an unclosed part is an error with a repair" {
+  let output = scan("\"abc \{name\"");
+  assert(codes(output) == "L0014");
+  assert(output.diagnostics[0].primary.startByte == 5);
+  assert(output.diagnostics[0].primary.endByte == 10);
+  assert(output.diagnostics[0].repairs[0].edits[0].replacement == "\\\{");
+}
+
+test "a part holds any expression" {
+  let cases = [
+    ("\"\{a + b}\"", "a + b"),
+    ("\"\{f()}\"", "f()"),
+    ("\"\{ a }\"", " a "),
+    ("\"\{}\"", ""),
+    ("\"\{v[0]}!\"", "v[0]"),
+    ("\"\{Point \{ x: 1, y: 2 }.x} end\"", "Point \{ x: 1, y: 2 }.x"),
+    ("\"\{f(() => \{ return 1; })}\"", "f(() => \{ return 1; })"),
+    ("\"\{c == '}'}\"", "c == '}'"),
+  ];
+
+  for (let (source, inner) in cases) {
+    assert(firstPart(source) == inner);
+  }
+}
+
+test "a string literal can't be inside a part" {
+  assert(hasCode(scan("\"\{f(\"x\")}\""), "L0014"));
+}
+
+test "a literal split over two lines is one error" {
+  let output = scan("let name = \"ada;\n  \";\nlet n = 0;");
+  assert(codes(output) == "L0007");
+  assert(output.diagnostics[0].primary.startByte == 11);
+  assert(output.diagnostics[0].primary.endByte == 16);
+  assert(kindAt(output, 3) == stringOf("ada;"));
+  assert(kindAt(output, 4) == symbolKind(Symbol.Semicolon));
+  assert(kindAt(output, 5) == TokenKind.Keyword { keyword: Keyword.Let });
+}
+
+test "an open literal leaves the next line's literal whole" {
+  let output = scan("let a = \"ada\nlet b = \"x\";");
+  assert(codes(output) == "L0007");
+  let mut found = false;
+
+  for (let token in output.tokens) {
+    if (token.kind == stringOf("x")) {
+      found = true;
+    }
+  }
+
+  assert(found);
+}
+
+test "byte literals are u8 integers" {
+  let output = scan("b'0' b'\\n' b'\\'' b'\\\\' b 'x'");
+  assert(codes(output) == "");
+  let codesAt = [("48u8", 0, 4), ("10u8", 5, 10), ("39u8", 11, 16), ("92u8", 17, 22)];
+  let mut index: usize = 0;
+
+  for (let (code, first, last) in codesAt) {
+    let expected = TokenKind.IntegerLiteral {
+      suffix: Option.Some { value: String.from("u8") };
+      text: Option.Some { value: String.from(code) };
+    };
+
+    assert(kindAt(output, index) == expected);
+
+    assert(output.tokens[index].span
+      == Span { start: u32.fromLossy(first); end: u32.fromLossy(last) });
+
+    index = index + 1;
+  }
+
+  assert(kindAt(output, 4) == TokenKind.Identifier);
+  assert(kindAt(output, 5) == characterOf("x"));
+}
+
+test "a byte literal above ASCII is an error over the literal" {
+  let output = scan("b'é'");
+  assert(codes(output) == "L0016");
+  assert(output.diagnostics[0].primary.startByte == 0);
+  assert(output.diagnostics[0].primary.endByte == 5);
+}
+
+// The format of the one part of the literal `literal` (06 §15.09.05): the
+// expression's text, the format's text and what it says.
+let formatOf(literal: str): Option<(String, String, Option<FormatSpec>)> {
+  let source = Result.unwrap(SourceFile.new(String.from("test.sr"), String.from(literal)));
+  let output = lex(source);
+  let .InterpolatedString { pieces } = kindAt(output, 0) else { return Option.None; };
+  let mut found: Option<Span> = Option.None;
+
+  for (let piece in pieces) {
+    if (piece is .Part { span: inner }) {
+      found = Option.Some { value: inner };
+    }
+  }
+
+  let .Some(inner) = found else { return Option.None; };
+  let .Some(split) = partFormat(source, inner) else { return Option.None; };
+  let expression = String.from(Option.expect(source.slice(split.expression), "the expression is in the source"));
+  let format = String.from(Option.expect(source.slice(split.format), "the format is in the source"));
+  return Option.Some { value: (expression, format, split.spec.clone()) };
+}
+
+let spec(left: bool, width: str, decimals: str): Option<FormatSpec> {
+  let mut widthText: Option<String> = Option.None;
+
+  if (String.len(width) > 0) {
+    widthText = Option.Some { value: String.from(width) };
+  }
+
+  let mut decimalsText: Option<String> = Option.None;
+
+  if (String.len(decimals) > 0) {
+    decimalsText = Option.Some { value: String.from(decimals) };
+  }
+
+  return Option.Some { value: FormatSpec { left: left; width: widthText; decimals: decimalsText } };
+}
+
+let formatIs(literal: str, expression: str, format: str, expected: Option<FormatSpec>): bool {
+  let .Some((gotExpression, gotFormat, gotSpec)) = formatOf(literal) else { return false; };
+  return gotExpression == expression && gotFormat == format && gotSpec == expected;
+}
+
+test "a part's format follows its last colon outside brackets" {
+  assert(formatIs("\"\{x:>9.2}\"", "x", ">9.2", spec(false, "9", "2")));
+  assert(formatIs("\"\{x:<10}\"", "x", "<10", spec(true, "10", "")));
+  assert(formatIs("\"\{x:5}\"", "x", "5", spec(false, "5", "")));
+  assert(formatIs("\"\{x:.3}\"", "x", ".3", spec(false, "", "3")));
+  assert(formatIs("\"\{f((y: i32) => y):4}\"", "f((y: i32) => y)", "4", spec(false, "4", "")));
+  assert(formatIs("\"\{(if (a) \{ b } else \{ c }):4}\"", "(if (a) \{ b } else \{ c })", "4", spec(false, "4", "")));
+  assert(formatIs("\"\{Math.e::<f64>():.3}\"", "Math.e::<f64>()", ".3", spec(false, "", "3")));
+}
+
+test "a format that is not one says nothing" {
+  let literals = [
+    "\"\{x:}\"",
+    "\"\{x:>}\"",
+    "\"\{x:x8}\"",
+    "\"\{x:9.}\"",
+    "\"\{x:>.2}\"",
+    "\"\{x: 5}\"",
+  ];
+
+  for (let literal in literals) {
+    let .Some((expression, format, said)) = formatOf(literal) else {
+      assert(false);
+      return;
+    };
+
+    assert(Option.isNone(said));
+  }
+}
+
+test "a part with no colon of its own has no format" {
+  let literals = ["\"\{x}\"", "\"\{p \{ x: 1 }.x}\"", "\"\{Math.e::<f64>()}\""];
+
+  for (let literal in literals) {
+    assert(Option.isNone(formatOf(literal)));
+  }
+}

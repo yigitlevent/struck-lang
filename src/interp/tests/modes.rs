@@ -76,7 +76,7 @@ fn accepts_the_advance_example_with_no_reference_expression() {
            let mut x: Vec<f64> = Vec.new(); Vec.push(mut x, 1.0); Vec.push(mut x, 2.0);\
            let mut v: Vec<f64> = Vec.new(); Vec.push(mut v, 10.0); Vec.push(mut v, 20.0);\
            advance(mut x, v, 0.5);\
-           return x[0] == 6.0 && x[1] == 12.0 ? 1 : 0;\
+           return if (x[0] == 6.0 && x[1] == 12.0) { 1 } else { 0 };\
          }",
     );
     assert_eq!(got, "1", "1 + 10 * 0.5 and 2 + 20 * 0.5: {got}");
@@ -96,7 +96,7 @@ fn accepts_owned_values_read_as_their_views() {
            let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1); Vec.push(mut v, 2);\
            let boxed = Box.new(P { v: 5; });\
            let n = size(text) + count(v);\
-           return n == 6 ? read(boxed) : 0;\
+           return if (n == 6) { read(boxed) } else { 0 };\
          }",
     );
     assert_eq!(got, "5", "{got:?}");
@@ -114,7 +114,7 @@ fn accepts_a_let_that_views_an_owned_place() {
          }\
          let main(): i32 {\
            let e = Entry { name: String.from(\"ab\"); id: 1; };\
-           return lengths(move e) == 4 ? 1 : 0;\
+           return if (lengths(move e) == 4) { 1 } else { 0 };\
          }",
     );
     assert_eq!(got, "1", "both reads see \"ab\": {got:?}");
@@ -157,7 +157,7 @@ fn accepts_a_pattern_that_views_a_part_through_a_reference() {
          }\
          let main(): i32 {\
            let o = Option.Some { value: String.from(\"abc\") };\
-           return size(o) == 3 && size(o) == 3 ? 1 : 0;\
+           return if (size(o) == 3 && size(o) == 3) { 1 } else { 0 };\
          }",
     );
     assert_eq!(got, "1", "the payload is viewed, not moved {got:?}");
@@ -191,7 +191,7 @@ fn accepts_a_sub_slice_argument_and_a_literal_compared_with_a_reference() {
          let main(): i32 {\
            let text = String.from(\"hello\");\
            let n: u8 = 10;\
-           return count(text[1..3]) == 2 && ten(n) ? 1 : 0;\
+           return if (count(text[1..3]) == 2 && ten(n)) { 1 } else { 0 };\
          }",
     );
     assert_eq!(got, "1", "{got:?}");

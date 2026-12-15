@@ -507,9 +507,6 @@ impl<'m> Emitter<'m> {
                     crate::ir::Collection::Arena => {
                         body.line(format!("call void @struck_arena_free(ptr {p})"));
                     }
-                    crate::ir::Collection::Handles => {
-                        body.line(format!("call void @struck_handles_free(ptr {p})"));
-                    }
                     crate::ir::Collection::Table(row) => self.drop_table(&mut body, p, ty, row)?,
                     crate::ir::Collection::Handle => {}
                     _ => self.drop_collection(&mut body, p, ty)?,

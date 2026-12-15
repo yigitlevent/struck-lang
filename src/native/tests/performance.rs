@@ -134,7 +134,7 @@ fn accepts_the_same_semantic_report_from_two_builds() {
 /// Every benchmark with a Rust twin, and the sizes its timed runs use
 /// (07 §16.01). Each Rust twin takes its sizes the
 /// same way, so both sides fold the same constants.
-const BENCHMARKS: [Benchmark; 11] = [
+const BENCHMARKS: [Benchmark; 12] = [
     Benchmark {
         name: "numeric-kernels",
         sizes: &[("size", 2_000_000), ("steps", 40)],
@@ -179,6 +179,10 @@ const BENCHMARKS: [Benchmark; 11] = [
         name: "sorted-lookup",
         sizes: &[("size", 1_000_000), ("steps", 4_000_000)],
     },
+    Benchmark {
+        name: "maps",
+        sizes: &[("size", 1_000_000), ("steps", 2_000_000)],
+    },
 ];
 
 fn rustc_available() -> bool {
@@ -203,71 +207,6 @@ fn accepts_size_rewrites_of_struck_and_rust_programs() {
         true,
     );
     assert_eq!(rust, "fn size() -> usize { 7 }\nfn main() {}");
-}
-
-/// Every benchmark folder has a Rust twin that gives the Struck program's
-/// checksum at the fixture's own sizes, natively.
-#[test]
-fn accepts_every_rust_twin_with_the_struck_checksum() {
-    if !clang_available() || !rustc_available() {
-        eprintln!("skipping the Rust twins: clang or rustc is not on PATH");
-        return;
-    }
-    let scratch = super::test_helpers::scratch();
-    let mut found: Vec<String> = std::fs::read_dir(benchmark_root())
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|name| benchmark_root().join(name).join("rust/main.rs").is_file())
-        .collect();
-    found.sort();
-    let mut listed: Vec<String> = BENCHMARKS.iter().map(|b| b.name.to_owned()).collect();
-    listed.sort();
-    assert_eq!(
-        found, listed,
-        "every benchmark with a Rust twin needs sizes in BENCHMARKS"
-    );
-    for benchmark in &BENCHMARKS {
-        let small = Benchmark {
-            name: benchmark.name,
-            sizes: &[],
-        };
-        build_both(&small, scratch.path());
-    }
-}
-
-/// Every benchmark, at the fixture's own sizes, gives one checksum in every
-/// build mode (04 §11.04.09).
-#[test]
-fn accepts_every_benchmark_with_one_checksum_in_every_mode() {
-    use super::test_helpers::build_struck;
-    if !clang_available() {
-        return;
-    }
-    let scratch = super::test_helpers::scratch();
-    for benchmark in &BENCHMARKS {
-        let dir = benchmark_root().join(benchmark.name);
-        let source = std::fs::read_to_string(dir.join("src/main.sr")).unwrap();
-        let schema = std::fs::read_to_string(dir.join("types/main.srd")).ok();
-        let c: Vec<_> = std::fs::read_dir(dir.join("c"))
-            .map(|entries| entries.map(|entry| entry.unwrap().path()).collect())
-            .unwrap_or_default();
-        let mut checksums = Vec::new();
-        for mode in Mode::ALL {
-            let exe = scratch
-                .path()
-                .join(format!("{}-{}", benchmark.name, mode.name()));
-            build_struck(&source, schema.as_deref(), &c, mode, &exe)
-                .unwrap_or_else(|error| panic!("{} {mode:?}: {error}", benchmark.name));
-            checksums.push(super::super::run(&exe, None).unwrap().returned());
-        }
-        assert!(
-            checksums
-                .iter()
-                .all(|sum| sum.is_some() && *sum == checksums[0]),
-            "{}: {checksums:?}",
-            benchmark.name
-        );
-    }
 }
 
 /// The baseline run (07): builds every benchmark at its timed sizes on
@@ -711,4 +650,83 @@ fn accepts_a_performance_text_grouped_by_function_with_totals() {
         text.contains("\n    static call: `main.swap` (src/main.sr:"),
         "{text}"
     );
+}
+
+/// The tests that sweep every fixture, sample or case, on the parallel
+/// runner: `scripts/quick.sh` skips them with `--skip sweep::`.
+mod sweep {
+    use super::*;
+
+    /// Every benchmark folder has a Rust twin that gives the Struck program's
+    /// checksum at the fixture's own sizes, natively.
+    #[test]
+    fn accepts_every_rust_twin_with_the_struck_checksum() {
+        if !clang_available() || !rustc_available() {
+            eprintln!("skipping the Rust twins: clang or rustc is not on PATH");
+            return;
+        }
+        let scratch = super::test_helpers::scratch();
+        let mut found: Vec<String> = std::fs::read_dir(benchmark_root())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| benchmark_root().join(name).join("rust/main.rs").is_file())
+            .collect();
+        found.sort();
+        let mut listed: Vec<String> = BENCHMARKS.iter().map(|b| b.name.to_owned()).collect();
+        listed.sort();
+        assert_eq!(
+            found, listed,
+            "every benchmark with a Rust twin needs sizes in BENCHMARKS"
+        );
+        crate::test_support::for_each_fixture(
+            &BENCHMARKS,
+            |benchmark| benchmark.name.to_owned(),
+            |benchmark| {
+                let small = Benchmark {
+                    name: benchmark.name,
+                    sizes: &[],
+                };
+                build_both(&small, scratch.path());
+            },
+        );
+    }
+
+    /// Every benchmark, at the fixture's own sizes, gives one checksum in every
+    /// build mode (04 §11.04.09).
+    #[test]
+    fn accepts_every_benchmark_with_one_checksum_in_every_mode() {
+        use super::test_helpers::build_struck;
+        if !clang_available() {
+            return;
+        }
+        let scratch = super::test_helpers::scratch();
+        crate::test_support::for_each_fixture(
+            &BENCHMARKS,
+            |benchmark| benchmark.name.to_owned(),
+            |benchmark| {
+                let dir = benchmark_root().join(benchmark.name);
+                let source = std::fs::read_to_string(dir.join("src/main.sr")).unwrap();
+                let schema = std::fs::read_to_string(dir.join("types/main.srd")).ok();
+                let c: Vec<_> = std::fs::read_dir(dir.join("c"))
+                    .map(|entries| entries.map(|entry| entry.unwrap().path()).collect())
+                    .unwrap_or_default();
+                let mut checksums = Vec::new();
+                for mode in Mode::ALL {
+                    let exe = scratch
+                        .path()
+                        .join(format!("{}-{}", benchmark.name, mode.name()));
+                    build_struck(&source, schema.as_deref(), &c, mode, &exe)
+                        .unwrap_or_else(|error| panic!("{} {mode:?}: {error}", benchmark.name));
+                    checksums.push(super::super::run(&exe, None).unwrap().returned());
+                }
+                assert!(
+                    checksums
+                        .iter()
+                        .all(|sum| sum.is_some() && *sum == checksums[0]),
+                    "{}: {checksums:?}",
+                    benchmark.name
+                );
+            },
+        );
+    }
 }

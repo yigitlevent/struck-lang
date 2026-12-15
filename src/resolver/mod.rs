@@ -239,9 +239,16 @@ pub fn resolve_project(project: &Project) -> ResolvedProject {
     let mut output = ResolvedProject::default();
     let mut invalid_modules = BTreeSet::new();
 
-    // The prelude goes last, so the project's own modules keep their ids.
+    // The dependencies' modules and the prelude go last, so the project's
+    // own modules keep their ids.
     let prelude = crate::project::prelude_modules(project);
-    for source_module in project.modules.iter().chain(&prelude) {
+    let mut scope = packages::PackageScope::new(&project.packages);
+    for source_module in project
+        .modules
+        .iter()
+        .chain(project.packages.modules())
+        .chain(&prelude)
+    {
         let parsed = parse(&source_module.source);
         if parsed
             .diagnostics
@@ -262,8 +269,9 @@ pub fn resolve_project(project: &Project) -> ResolvedProject {
     }
 
     manifest::check_manifest(project, &invalid_modules, &mut output);
-    schema::check_unique_type_names(&output.modules, &mut output.diagnostics);
+    schema::check_unique_type_names(&output.modules, &scope, &mut output.diagnostics);
     schema::check_prelude_names(&output.modules, &mut output.diagnostics);
+    sections::qualify_imported_impls(&mut output.modules, &scope);
     let without_schema = sections::derive_section_signatures(
         &mut output.modules,
         &invalid_modules,
@@ -286,11 +294,13 @@ pub fn resolve_project(project: &Project) -> ResolvedProject {
     for module in &output.modules {
         collect_module_symbols(module, &mut index, &mut output.diagnostics);
     }
+    scope.index_types(&index);
 
     let imports = collect_imports(
         &output.modules,
         &module_paths,
         &index,
+        &scope,
         &mut output.diagnostics,
     );
 
@@ -303,10 +313,11 @@ pub fn resolve_project(project: &Project) -> ResolvedProject {
             &defaults,
             &mut index,
             &mut method_traits,
+            &scope,
             &mut output.diagnostics,
         );
     }
-    let bindings = collect_associated_bindings(&output.modules, &index, &imports);
+    let bindings = collect_associated_bindings(&output.modules, &index, &imports, &scope);
 
     for module in &mut output.modules {
         let mut module_imports = imports_for_module(&imports, &module.module_path);
@@ -322,7 +333,7 @@ pub fn resolve_project(project: &Project) -> ResolvedProject {
                 }
             }
         }
-        let mut resolver = ModuleResolver::new(module, &index, &module_imports, &bindings);
+        let mut resolver = ModuleResolver::new(module, &index, &module_imports, &bindings, &scope);
         resolver.resolve_module();
         output.diagnostics.extend(resolver.diagnostics);
         output.references.extend(resolver.references);
@@ -376,6 +387,7 @@ mod helpers;
 mod inherited;
 mod manifest;
 mod naming;
+mod packages;
 mod reserved;
 pub use inherited::InheritedMethod;
 mod schema;

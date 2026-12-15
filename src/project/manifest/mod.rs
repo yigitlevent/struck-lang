@@ -1,6 +1,5 @@
-//! `struck.json`, the project manifest (05 §14.01). This
-//! module validates it; nothing reads `dependencies` yet, since there is no
-//! package manager.
+//! `struck.json`, the project manifest (05 §14.01.08), and the
+//! requirements of its `dependencies` (05 §14.01.09).
 
 mod json;
 
@@ -12,9 +11,10 @@ use json::{Json, Member, Node};
 pub const MANIFEST_FILE: &str = "struck.json";
 
 /// The manifest's fields, in the order `struck init` writes them.
-pub const FIELDS: [&str; 11] = [
+pub const FIELDS: [&str; 12] = [
     "name",
     "version",
+    "struck",
     "kind",
     "target",
     "author",
@@ -29,11 +29,17 @@ pub const FIELDS: [&str; 11] = [
 /// The fields of `author`.
 pub const AUTHOR_FIELDS: [&str; 2] = ["name", "email"];
 
+/// The fields of a requirement (05 §14.01.09 "Requirements").
+pub const REQUIREMENT_FIELDS: [&str; 5] = ["url", "folder", "version", "commit", "path"];
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Manifest {
     pub name: String,
     /// A semantic version (`1.2.3`, `1.0.0-beta.1+build.5`).
     pub version: String,
+    /// The compiler release line the project is written for (`0.5`, `1`),
+    /// with the range of its value; `None` when any compiler checks it.
+    pub struck: Option<(String, SourceRange)>,
     pub kind: ProjectKind,
     /// A triple of the target table (`layout::TARGETS`).
     pub target: String,
@@ -44,9 +50,10 @@ pub struct Manifest {
     pub stl: Vec<StlLayer>,
     /// The files built into the program, in the manifest's order.
     pub assets: Vec<Asset>,
-    /// Name and version requirement, in the manifest's order.
-    pub dependencies: Vec<(String, String)>,
-    pub dev_dependencies: Vec<(String, String)>,
+    /// The packages the project needs, in the manifest's order.
+    pub dependencies: Vec<Dependency>,
+    /// The packages its tests need.
+    pub dev_dependencies: Vec<Dependency>,
     /// Script name and shell command, in the manifest's order.
     pub scripts: Vec<(String, String)>,
 }
@@ -58,6 +65,38 @@ pub struct Asset {
     pub name: String,
     pub path: String,
     pub range: SourceRange,
+}
+
+/// One entry of `dependencies` (05 §14.01.09): the package's name, where
+/// it comes from, and the ranges of its key and its value.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Dependency {
+    pub name: String,
+    pub source: Source,
+    pub key_range: SourceRange,
+    pub range: SourceRange,
+}
+
+/// Where a package comes from.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Source {
+    /// A git repository, a folder of it, and a version or a commit.
+    Git {
+        url: String,
+        folder: Option<String>,
+        pin: Pin,
+    },
+    /// A folder on disk, relative to the project.
+    Path(String),
+}
+
+/// What a git requirement asks for.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Pin {
+    /// The minimum version, within its major version.
+    Version(String),
+    /// A full commit id.
+    Commit(String),
 }
 
 /// The folder an asset's path is relative to, at the project root.
@@ -83,15 +122,19 @@ pub enum StlLayer {
     Io,
     Platform,
     Concurrent,
+    Net,
+    Json,
 }
 
 impl StlLayer {
-    pub const ALL: [StlLayer; 5] = [
+    pub const ALL: [StlLayer; 7] = [
         StlLayer::Alloc,
         StlLayer::Collections,
         StlLayer::Io,
         StlLayer::Platform,
         StlLayer::Concurrent,
+        StlLayer::Net,
+        StlLayer::Json,
     ];
 
     pub fn name(self) -> &'static str {
@@ -101,6 +144,8 @@ impl StlLayer {
             StlLayer::Io => "io",
             StlLayer::Platform => "platform",
             StlLayer::Concurrent => "concurrent",
+            StlLayer::Net => "net",
+            StlLayer::Json => "json",
         }
     }
 }
@@ -193,7 +238,172 @@ impl Checker {
         }
     }
 
-    /// A string-to-string object: `dependencies`, `dev_dependencies`, `scripts`.
+    /// `dependencies` or `dev_dependencies`: package names mapped to
+    /// requirement objects (05 §14.01.09). A wrong one is M0010.
+    fn dependencies(&mut self, node: &Node, field: &str) -> Vec<Dependency> {
+        let Json::Object(members) = &node.value else {
+            self.invalid(
+                node,
+                format!("`{field}` must be an object, not {}", node.value.kind()),
+            );
+            return Vec::new();
+        };
+        let mut dependencies = Vec::new();
+        for member in members {
+            let entry = format!("{field}.{}", member.key);
+            if let Some(source) = self.requirement(&member.value, &entry) {
+                dependencies.push(Dependency {
+                    name: member.key.clone(),
+                    source,
+                    key_range: range(member.key_start, member.key_end),
+                    range: node_range(&member.value),
+                });
+            }
+        }
+        dependencies
+    }
+
+    /// One requirement: `{ "url", "folder"?, "version" | "commit" }` or
+    /// `{ "path" }`.
+    fn requirement(&mut self, node: &Node, entry: &str) -> Option<Source> {
+        let Json::Object(members) = &node.value else {
+            self.error(
+                "M0010",
+                format!(
+                    "`{entry}` must be an object such as `{{ \"url\": \"https://…\", \"version\": \"1.0.0\" }}` or `{{ \"path\": \"../shapes\" }}`, not {}",
+                    node.value.kind()
+                ),
+                node_range(node),
+            );
+            return None;
+        };
+        let mut fields: Vec<(&str, &str)> = Vec::new();
+        let mut valid = true;
+        for member in members {
+            let at = range(member.key_start, member.key_end);
+            if !REQUIREMENT_FIELDS.contains(&member.key.as_str()) {
+                self.error(
+                    "M0010",
+                    format!(
+                        "`{}` isn't a field of a requirement; the fields are `url`, `folder`, `version`, `commit` and `path`",
+                        member.key
+                    ),
+                    at,
+                );
+                valid = false;
+                continue;
+            }
+            match &member.value.value {
+                Json::String(text) if !text.trim().is_empty() => {
+                    fields.push((member.key.as_str(), text.as_str()));
+                }
+                other => {
+                    let problem = match other {
+                        Json::String(_) => "is empty".to_owned(),
+                        other => format!("must be a string, not {}", other.kind()),
+                    };
+                    self.error(
+                        "M0010",
+                        format!("`{entry}.{}` {problem}", member.key),
+                        node_range(&member.value),
+                    );
+                    valid = false;
+                }
+            }
+        }
+        if !valid {
+            return None;
+        }
+        let get = |name: &str| {
+            fields
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_owned())
+        };
+        let wrong = |checker: &mut Self, message: String| {
+            checker.error("M0010", format!("`{entry}` {message}"), node_range(node));
+            None
+        };
+        if let Some(path) = get("path") {
+            if fields.len() > 1 {
+                return wrong(
+                    self,
+                    "has `path` and other fields: a path requirement has `path` alone".to_owned(),
+                );
+            }
+            return Some(Source::Path(path));
+        }
+        let Some(url) = get("url") else {
+            return wrong(
+                self,
+                "needs `url` and a `version` or a `commit`, or `path` alone".to_owned(),
+            );
+        };
+        if !is_repository_url(&url) {
+            let member = members.iter().find(|member| member.key == "url")?;
+            self.error(
+                "M0010",
+                format!("`{entry}.url` is `{url}`, which isn't a repository: write an `https://`, `ssh://`, `file://` or `git@host:path` URL"),
+                node_range(&member.value),
+            );
+            return None;
+        }
+        let pin = match (get("version"), get("commit")) {
+            (Some(_), Some(_)) => {
+                return wrong(self, "has both `version` and `commit`: keep one".to_owned())
+            }
+            (None, None) => {
+                return wrong(
+                    self,
+                    "needs a `version` or a `commit` beside `url`".to_owned(),
+                )
+            }
+            (Some(version), None) => {
+                if !is_release(&version) {
+                    let member = members.iter().find(|member| member.key == "version")?;
+                    self.error(
+                        "M0010",
+                        format!("`{entry}.version` is `{version}`, which isn't a version such as `1.2.0`"),
+                        node_range(&member.value),
+                    );
+                    return None;
+                }
+                Pin::Version(version)
+            }
+            (None, Some(commit)) => {
+                if !is_commit(&commit) {
+                    let member = members.iter().find(|member| member.key == "commit")?;
+                    self.error(
+                        "M0010",
+                        format!("`{entry}.commit` is `{commit}`, which isn't a full commit id (40 hexadecimal digits)"),
+                        node_range(&member.value),
+                    );
+                    return None;
+                }
+                Pin::Commit(commit)
+            }
+        };
+        let folder = get("folder").map(|folder| folder.trim_matches('/').to_owned());
+        if let Some(folder) = &folder {
+            let leaves = folder.starts_with('\\')
+                || folder
+                    .split(['/', '\\'])
+                    .any(|part| part == ".." || part == ".")
+                || folder.contains(':');
+            if leaves {
+                let member = members.iter().find(|member| member.key == "folder")?;
+                self.error(
+                    "M0010",
+                    format!("`{entry}.folder` is `{folder}`: write a folder below the repository's root, such as `packages/color`"),
+                    node_range(&member.value),
+                );
+                return None;
+            }
+        }
+        Some(Source::Git { url, folder, pin })
+    }
+
+    /// A string-to-string object: `scripts`.
     fn table(&mut self, node: &Node, field: &str) -> Vec<(String, String)> {
         let Json::Object(members) = &node.value else {
             self.invalid(
@@ -237,6 +447,17 @@ impl Checker {
         };
         let name = required(self, "name").and_then(|node| self.name(node));
         let version = required(self, "version").and_then(|node| self.version(node));
+        let struck = field("struck").and_then(|node| {
+            let text = self.string(node, "struck")?;
+            if !is_release_line(text) {
+                self.invalid(
+                    node,
+                    format!("`struck` is `{text}`, which isn't a compiler release line such as `0.5` or `1`"),
+                );
+                return None;
+            }
+            Some((text.to_owned(), node_range(node)))
+        });
         let kind = field("kind").map_or(Some(ProjectKind::Binary), |node| self.kind(node));
         let target = field("target").map_or(
             Some(crate::target::default_target().triple.to_owned()),
@@ -252,14 +473,16 @@ impl Checker {
         });
         let stl = field("stl").map_or(StlLayer::ALL.to_vec(), |node| self.stl(node));
         let assets = field("assets").map_or(Vec::new(), |node| self.assets(node));
-        let dependencies =
-            field("dependencies").map_or(Vec::new(), |node| self.table(node, "dependencies"));
-        let dev_dependencies = field("dev_dependencies")
-            .map_or(Vec::new(), |node| self.table(node, "dev_dependencies"));
+        let dependencies = field("dependencies")
+            .map_or(Vec::new(), |node| self.dependencies(node, "dependencies"));
+        let dev_dependencies = field("dev_dependencies").map_or(Vec::new(), |node| {
+            self.dependencies(node, "dev_dependencies")
+        });
         let scripts = field("scripts").map_or(Vec::new(), |node| self.table(node, "scripts"));
         Some(Manifest {
             name: name?,
             version: version?,
+            struck,
             kind: kind?,
             target: target?,
             author: author.flatten(),
@@ -435,6 +658,57 @@ impl Checker {
         }
         layers
     }
+}
+
+/// A compiler release line: `MAJOR.MINOR` below 1.0, `MAJOR` from 1.0
+/// (05 §14.01.09 "The compiler and the layers").
+pub fn is_release_line(text: &str) -> bool {
+    let numeric = |part: &str| {
+        !part.is_empty()
+            && part.bytes().all(|byte| byte.is_ascii_digit())
+            && (part == "0" || !part.starts_with('0'))
+    };
+    match text.split_once('.') {
+        Some(("0", minor)) => numeric(minor),
+        Some(_) => false,
+        None => numeric(text) && text != "0",
+    }
+}
+
+/// The release line of a compiler version: `0.5` for `0.5.1`, `1` for
+/// `1.2.0`.
+pub fn release_line(version: &str) -> String {
+    let mut parts = version.split(['.', '-', '+']);
+    let major = parts.next().unwrap_or("0");
+    if major == "0" {
+        format!("0.{}", parts.next().unwrap_or("0"))
+    } else {
+        major.to_owned()
+    }
+}
+
+/// `MAJOR.MINOR.PATCH` with no pre-release and no build part: a version a
+/// requirement or a tag names.
+pub fn is_release(text: &str) -> bool {
+    is_semver(text) && !text.contains(['-', '+'])
+}
+
+/// A full commit id: 40 hexadecimal digits (or 64, for a SHA-256 repository).
+pub fn is_commit(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// A repository URL: `https://`, `ssh://`, `file://` or `git@host:path`
+/// (05 §14.01.09 "Requirements").
+pub fn is_repository_url(text: &str) -> bool {
+    let after = |prefix: &str| text.strip_prefix(prefix).is_some_and(|rest| rest.len() > 1);
+    after("https://")
+        || after("ssh://")
+        || after("file://")
+        || text
+            .strip_prefix("git@")
+            .and_then(|rest| rest.split_once(':'))
+            .is_some_and(|(host, path)| !host.is_empty() && !path.is_empty())
 }
 
 /// `MAJOR.MINOR.PATCH`, then an optional `-pre.release` and `+build`

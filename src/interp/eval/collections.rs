@@ -29,6 +29,10 @@ pub(super) fn is_collection(ty: &SymbolKey) -> bool {
         "RawCell",
         "RawThread",
         "RawProcess",
+        "RawConsole",
+        "RawFile",
+        "RawNet",
+        "RawClock",
         "Math",
         "Pointer",
         "PointerMut",
@@ -468,11 +472,16 @@ impl<'a> Interpreter<'a> {
         {
             let low = index_of(&self.expression(low)?)?;
             let high = index_of(&self.expression(high)?)?;
-            let text = with_place(&base, |value| match value {
-                Value::Str(text) => Some(text.to_string()),
-                Value::Text { bytes, .. } => String::from_utf8(bytes.clone()).ok(),
-                other => string_text(other).map(str::to_owned),
-            })?;
+            // A sub-slice is never text, and a place can't reach into one.
+            let text = if matches!(base.path.last(), Some(Step::Slice(..))) {
+                None
+            } else {
+                with_place(&base, |value| match value {
+                    Value::Str(text) => Some(text.to_string()),
+                    Value::Text { bytes, .. } => String::from_utf8(bytes.clone()).ok(),
+                    other => string_text(other).map(str::to_owned),
+                })?
+            };
             if let Some(text) = text {
                 return self.text_slice(&text, low, high, &range);
             }
@@ -655,6 +664,7 @@ impl<'a> Interpreter<'a> {
         (module, function): (ModuleId, &'a crate::ast::Function),
         ty: &str,
         values: Vec<Value<'a>>,
+        bindings: HashMap<NodeKey, Type>,
         range: SourceRange,
     ) -> Eval<'a, Value<'a>> {
         // How far past the last element the index may be.
@@ -675,11 +685,14 @@ impl<'a> Interpreter<'a> {
         if outermost {
             self.caller = Some(range.clone());
         }
+        // The impl's parameters, for a body that names one: `T.sum(s)`.
+        self.bindings = (!bindings.is_empty()).then_some(bindings);
         let result = self.apply(
             Value::Function(module, function),
             values.into_iter().map(Some).collect(),
             range,
         );
+        self.bindings = None;
         if outermost {
             self.caller = None;
         }
@@ -709,6 +722,10 @@ impl<'a> Interpreter<'a> {
                 Primitive::Thread(op) => self.raw_thread(op, values, range),
                 Primitive::Pointer(op) => self.raw_pointer(op, values),
                 Primitive::Process(op) => self.raw_process(op, values, range),
+                Primitive::Net(op) => self.raw_net(op, values),
+                Primitive::Console(op) => self.raw_console(op, values),
+                Primitive::File(op) => self.raw_file(op, values),
+                Primitive::Clock(op) => self.raw_clock(op, values),
                 Primitive::Math(op) => self.math(call, op, values, range),
             };
         }
@@ -722,7 +739,17 @@ impl<'a> Interpreter<'a> {
         }
         if matches!(ty, "Vec" | "String" | "Table" | "Slice" | "Math") {
             if let Some(method) = self.prelude_body(ty, name) {
-                return self.run_prelude_body((method.module, method.body), ty, values, range);
+                let bindings = match &call.kind {
+                    ExpressionKind::Call { callee, .. } => self.call_bindings(callee),
+                    _ => HashMap::new(),
+                };
+                return self.run_prelude_body(
+                    (method.module, method.body),
+                    ty,
+                    values,
+                    bindings,
+                    range,
+                );
             }
         }
         if matches!(ty, "Table" | "Row" | "Handle") {
@@ -809,6 +836,21 @@ impl<'a> Interpreter<'a> {
                 Ok(Value::Int(
                     text.len() as i128,
                     IntType::of(&Type::Usize).expect("usize"),
+                ))
+            }
+            // `String.byteAt(s, at)`: the byte at `at`, or an abort past
+            // the end, as an index (02 §07.06.05).
+            ("String", "byteAt") => {
+                let text = self.text_of(&next()?)?;
+                let at = index_of(&next()?)?;
+                self.check_bounds(at, text.len(), &range)?;
+                Ok(Value::Int(
+                    i128::from(text.as_bytes()[at]),
+                    IntType::of(&Type::Integer {
+                        signed: false,
+                        bits: 8,
+                    })
+                    .expect("u8"),
                 ))
             }
             ("String", "fromUtf8") => {
@@ -961,6 +1003,7 @@ impl<'a> Interpreter<'a> {
                     (method.module, method.body),
                     "Table",
                     Vec::new(),
+                    HashMap::new(),
                     range.clone(),
                 )?;
                 fields.push((variant, table));
@@ -1174,6 +1217,21 @@ impl<'a> Interpreter<'a> {
                 for (offset, byte) in text.bytes().enumerate() {
                     if !self.write_text_byte(&place, at + offset, i128::from(byte))? {
                         return fault("`RawBuffer.writeFloat` into a buffer that is no `String`'s");
+                    }
+                }
+                Ok(super::transform::usize_value(text.len()))
+            }
+            BufferOp::WriteFixed => {
+                let place = self.target(&next()?)?;
+                let at = index_of(&next()?)?;
+                let Value::Float(x, _) = next()? else {
+                    return fault("`RawBuffer.writeFixed` of a value that is no float");
+                };
+                let decimals = index_of(&next()?)?;
+                let text = super::convert::fixed_text(x, decimals);
+                for (offset, byte) in text.bytes().enumerate() {
+                    if !self.write_text_byte(&place, at + offset, i128::from(byte))? {
+                        return fault("`RawBuffer.writeFixed` into a buffer that is no `String`'s");
                     }
                 }
                 Ok(super::transform::usize_value(text.len()))

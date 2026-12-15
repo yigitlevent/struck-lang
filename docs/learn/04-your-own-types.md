@@ -134,7 +134,7 @@ src/main.sr:2:17: error[T0025]: match expression is not exhaustive: missing `Rec
 
 There is no catch-all arm such as `_ =>`: `_` alone is not a pattern (P0016). So when you add a variant to a union, every `match` that doesn't handle it becomes an error, and the compiler lists each one for you.
 
-For the same reason, a `match` on a number or on text is never complete. Test those with `if` or `? :`.
+For the same reason, a `match` on a number or on text is never complete. Test those with `if` and `else if`.
 
 ### More patterns
 
@@ -166,7 +166,7 @@ A tuple groups values without names. Its type lists the types in parentheses:
 
 ```struck
 let minMax(a: i32, b: i32): (i32, i32) {
-  return a < b ? (a, b) : (b, a);
+  return if (a < b) { (a, b) } else { (b, a) };
 }
 
 let main() {

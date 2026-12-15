@@ -7,6 +7,7 @@
 pub use crate::diagnostic::sort_diagnostics;
 
 mod index;
+pub mod stage;
 use crate::diagnostic::Diagnostic;
 use crate::project::Project;
 use crate::resolver::{resolve_project, ResolvedProject};
@@ -189,6 +190,11 @@ pub fn analyze_for(
     crate::diagnostic::drop_follow_on_errors(&mut diagnostics);
     // After: a nesting error leaves a whole tree, so it buries nothing.
     diagnostics.extend(nesting);
+    // 05 §14.01.09: a dependency's warnings are not shown.
+    diagnostics.retain(|diagnostic| {
+        diagnostic.severity == crate::diagnostic::Severity::Error
+            || !crate::project::packages::is_package_path(&diagnostic.primary.path)
+    });
     sort_diagnostics(&mut diagnostics);
     Analysis {
         types,
@@ -293,6 +299,8 @@ fn same_sources(left: &Project, right: &Project) -> bool {
             })
 }
 
+#[cfg(test)]
+pub(crate) mod stage_compare;
 #[cfg(test)]
 pub(crate) mod test_helpers;
 #[cfg(test)]

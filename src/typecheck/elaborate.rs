@@ -741,15 +741,6 @@ impl Walker<'_> {
                 self.expression(left);
                 self.expression(right);
             }
-            ExpressionKind::Conditional {
-                condition,
-                then_value,
-                else_value,
-            } => {
-                self.expression(condition);
-                self.expression(then_value);
-                self.expression(else_value);
-            }
             ExpressionKind::Tuple(elements) | ExpressionKind::ArrayLiteral(elements) => {
                 for element in elements {
                     self.expression(element);

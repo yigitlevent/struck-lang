@@ -1,4 +1,4 @@
-//! The derived `clone`, `eq`, `cmp` and `show` of a record, a union or a
+//! The derived `clone`, `eq`, `hash`, `cmp` and `show` of a record, a union or a
 //! tuple (01 §05.04.07): one function per type and method, made the first
 //! time a call or an operator needs it. A part is cloned, compared or
 //! shown by its own method, by its derived one, or, for a number, text or
@@ -15,7 +15,7 @@ use crate::source::Span;
 use crate::typecheck::{ShapeBody, Type};
 
 /// The methods a type has from its parts.
-const DERIVED_METHODS: [&str; 4] = ["clone", "eq", "cmp", "show"];
+const DERIVED_METHODS: [&str; 5] = ["clone", "eq", "hash", "cmp", "show"];
 
 /// A derived method to lower: the type, the method, and the place of the
 /// use that first needed it.
@@ -161,8 +161,8 @@ impl<'a> Lowerer<'a> {
 }
 
 impl<'l, 'a> FnLowerer<'l, 'a> {
-    /// The lowerer of a derived method: `this`, then `other` (`eq`, `cmp`)
-    /// or `out` (`show`), each by reference.
+    /// The lowerer of a derived method: `this`, then `other` (`eq`, `cmp`),
+    /// `out` (`show`) or `state` (`hash`), each by reference.
     pub(super) fn derived(cx: &'l mut Lowerer<'a>, queued: Queued<'a>) -> Lowered<Self> {
         let Queued {
             symbol,
@@ -189,6 +189,10 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             "show" => {
                 let string = this.string_type(body.span)?;
                 this.local(IrType::ptr(true, string), Some("out".to_owned()));
+            }
+            "hash" => {
+                let state = this.ir_type(&prelude_named("Hash64", Vec::new()), body.span)?;
+                this.local(IrType::ptr(true, state), Some("state".to_owned()));
             }
             _ => {}
         }
@@ -219,6 +223,10 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             }
             "show" => {
                 self.show_whole(this, &body.ty, parts, body.span, loc)?;
+                self.ret(Operand::Const(Constant::Unit), loc);
+            }
+            "hash" => {
+                self.hash_whole(this, parts, body.span, loc)?;
                 self.ret(Operand::Const(Constant::Unit), loc);
             }
             name => {
@@ -779,6 +787,114 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
         );
         let out = Operand::Copy(Place::local(1));
         self.call_symbol(symbol, vec![this, out], IrType::Unit, loc);
+        Ok(())
+    }
+
+    // ----- hash ---------------------------------------------------------
+
+    /// Gives each part to the state in declaration order; a union's
+    /// variant index first, as a `u64` (02 §07.06.12).
+    fn hash_whole(
+        &mut self,
+        this: Place,
+        parts: Vec<(Option<String>, Vec<Part>)>,
+        span: Span,
+        loc: Loc,
+    ) -> Lowered<()> {
+        let union = parts.first().is_some_and(|(variant, _)| variant.is_some());
+        if !union {
+            for (_, parts) in parts {
+                for (_, index, part) in parts {
+                    self.hash_part(field(&this, None, index), &part, span, loc)?;
+                }
+            }
+            return Ok(());
+        }
+        let held = self.temp(
+            IrType::Int(IntKind::U32),
+            Rvalue::Discriminant(this.clone()),
+            loc,
+        );
+        let after = self.new_block();
+        for (variant, (_, parts)) in parts.into_iter().enumerate() {
+            let (inside, other) = (self.new_block(), self.new_block());
+            let this_one = self.temp(
+                IrType::Bool,
+                Rvalue::Compare(
+                    CmpOp::Eq,
+                    held.clone(),
+                    Operand::Const(Constant::Int(variant as i128, IntKind::U32)),
+                ),
+                loc,
+            );
+            self.terminate(
+                TerminatorKind::Branch {
+                    condition: this_one,
+                    then: inside,
+                    otherwise: other,
+                },
+                loc,
+            );
+            self.switch_to(inside);
+            let index = Operand::Const(Constant::Int(variant as i128, IntKind::U64));
+            self.call_prelude("hashWord", index, span, loc)?;
+            for (_, field_index, part) in parts {
+                let place = field(&this, Some(variant as u32), field_index);
+                self.hash_part(place, &part, span, loc)?;
+            }
+            self.goto(after, loc);
+            self.switch_to(other);
+        }
+        self.goto(after, loc);
+        self.switch_to(after);
+        Ok(())
+    }
+
+    /// Gives one part to the state by its own `hash` or its derived one.
+    fn hash_part(&mut self, mut place: Place, ty: &Type, span: Span, loc: Loc) -> Lowered<()> {
+        let mut ty = ty.clone();
+        while let Type::Reference { target, .. } = ty {
+            place.projections.push(Projection::Deref);
+            ty = *target;
+        }
+        let owner = crate::typecheck::method_owner(&ty).map(|key| Lowerer::union_of(&key));
+        let symbol = match (&owner, &ty) {
+            (Some(key), _)
+                if self
+                    .cx
+                    .index
+                    .methods
+                    .contains_key(&(key.clone(), "hash".to_owned())) =>
+            {
+                let arguments = match &ty {
+                    Type::Named(_, arguments) => arguments.clone(),
+                    _ => Vec::new(),
+                };
+                self.cx
+                    .method_symbol(key, "hash", &arguments)
+                    .map_err(|error| self.at(span, error))?
+            }
+            (_, ty) if self.cx.derives(ty, "hash") => {
+                self.cx.derived_symbol(ty, "hash", self.module, span)?
+            }
+            (_, ty) => {
+                return Err(self.error(
+                    span,
+                    format!("a `hash` of `{}`", crate::typecheck::display_type(ty)),
+                ))
+            }
+        };
+        let ir = self.ir_type(&ty, span)?;
+        let this = self.temp(
+            IrType::ptr(false, ir),
+            Rvalue::Ref {
+                mutable: false,
+                place,
+            },
+            loc,
+        );
+        let state = Operand::Copy(Place::local(1));
+        self.call_symbol(symbol, vec![this, state], IrType::Unit, loc);
         Ok(())
     }
 

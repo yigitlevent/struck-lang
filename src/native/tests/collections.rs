@@ -237,7 +237,7 @@ fn accepts_vec_transformations_alone_in_the_interpreters_order_natively() {
 fn accepts_vec_sort_by_and_retain_natively() {
     logs(
         "impl Guard = { when Ord; }",
-        "impl Guard = { when Ord { let cmp(this, other) { return this.id < other.id ? Ordering.Less : (this.id == other.id ? Ordering.Equal : Ordering.Greater); } } }\
+        "impl Guard = { when Ord { let cmp(this, other) { return if (this.id < other.id) { Ordering.Less } else if (this.id == other.id) { Ordering.Equal } else { Ordering.Greater }; } } }\
          let main(): i32 {\
            let mut v: Vec<Guard> = Vec.new();\
            Vec.push(mut v, Guard { id: 3; }); Vec.push(mut v, Guard { id: 1; });\
@@ -296,7 +296,7 @@ fn accepts_vec_map_and_sort_by_within_the_interpreters_budget_natively() {
 #[test]
 fn accepts_string_equality_natively() {
     returns(
-        r#"let flag(b: bool, at: i32): i32 { return b ? at : 0; }
+        r#"let flag(b: bool, at: i32): i32 { return if (b) { at } else { 0 }; }
         let main(): i32 {
             let a = String.from("ab");
             let b = String.from("ab");
@@ -397,7 +397,7 @@ fn accepts_str_equal_to_string() {
            if (\"blue\" == s) { n = n + 10; }\
            if (\"blue\" != s) { n = n + 100; }\
            if (word != s) { n = n + 1000; }\
-           return s == \"red\" ? n : 0;\
+           return if (s == \"red\") { n } else { 0 };\
          }",
         "101",
     );
@@ -502,4 +502,50 @@ fn accepts_a_long_array_filled_and_vec_from_natively() {
             "each guard is destroyed once {destroyed:?}"
         );
     }
+}
+
+// 01 §05.04: `d[i]` on a type with its own `Index` and `IndexMut` impls
+// calls them, read and written, as the interpreter does.
+#[test]
+fn accepts_indexing_a_user_type_natively() {
+    returns_fixture("collections/valid/deque-index", "2390");
+    returns_project(
+        "type Grid = { a: i32; b: i32; c: i32; }\
+         impl Grid = { when Index<usize> { type Output = i32; let index(this, at: usize): View<i32>; } }\
+         impl Grid = { when IndexMut<usize> { type Output = i32; let indexMut(mut this, at: usize): ViewMut<i32>; } }",
+        "impl Grid = { when Index<usize> { let index(this, at) {\
+           return if (at == 0) { this.a } else if (at == 1) { this.b } else { this.c };\
+         } } }\
+         impl Grid = { when IndexMut<usize> { let indexMut(this, at) {\
+           return if (at == 0) { this.a } else if (at == 1) { this.b } else { this.c };\
+         } } }\
+         let main(): i32 {\
+           let mut g = Grid { a: 10; b: 20; c: 30; };\
+           g[2] = 7;\
+           g[0] += 5;\
+           return g[0] * 100 + g[1] + g[2];\
+         }",
+        "1527",
+    );
+}
+
+// A union that holds itself through a `Vec` of records has the layout
+// its facts give (04 §11.03 "Layout rules"), though each type is lowered
+// while the other is.
+#[test]
+fn accepts_a_union_that_holds_itself_through_a_vec_of_records() {
+    returns_project(
+        "type Node = | Leaf { value: i64 } | Many { items: Vec<Entry> }\
+         type Entry = { name: String; node: Node; }",
+        "let main(): i32 {\
+           let mut items: Vec<Entry> = Vec.new();\
+           Vec.push(mut items, Entry { name: String.from(\"a\"); node: Node.Leaf { value: 3 }; });\
+           let tree = Node.Many { items: items };\
+           return match (tree) {\
+             | .Leaf { value } => { 1 }\
+             | .Many { items: held } => { i32.fromLossy(Vec.len(held)) }\
+           };\
+         }",
+        "1",
+    );
 }

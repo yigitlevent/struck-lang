@@ -618,6 +618,19 @@ fn accepts_a_str_function_where_a_bound_views_a_str() {
     assert!(codes.is_empty(), "`View<str>` is `str` {codes:?}");
 }
 
+// 02 §06.01.07: a `str` parameter takes a view, and a generic call's
+// `str` is a view already, so the call's result isn't unwrapped to `str`.
+#[test]
+fn accepts_a_generic_call_giving_a_str_to_a_str_parameter() {
+    let codes = crate::driver::test_helpers::check_codes(
+        "",
+        "let pick(): Option<str> { return Option.Some { value: \"a\" }; }\
+         let show(text: str) {}\
+         let main() { show(Option.unwrapOr(pick(), \"none\")); show(Option.unwrap(pick())); }",
+    );
+    assert!(codes.is_empty(), "the result is a `str` view {codes:?}");
+}
+
 // A parameter that reads its argument wants `&T`; a call that only its
 // context types takes `T` and is lent (02 §06.01.06).
 #[test]

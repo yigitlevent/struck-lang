@@ -1,0 +1,92 @@
+// The dataflow pass over the control-flow graph (02 §06.01).
+
+// A value dropped whole, or, for a partially moved record, only its own
+// destructor: its fields that are still there are listed on their own.
+type Dropped =
+  | Value { ty: Type }
+  | Destructor { key: SymbolKey }
+
+// The dataflow state at one program point.
+type FlowState = {
+  // Places that may be moved, each with the first move found.
+  moved: OrderedMap<Place, SourceRange>;
+  // Issued loans that may still be in effect, each with whether it is active
+  // (a two-phase loan is inactive until its call).
+  loans: OrderedMap<LoanId, bool>;
+  // Loans refused for a conflict. An access through a reference that holds
+  // one is not reported again.
+  refused: OrderedSet<LoanId>;
+}
+
+// The locals live before and after one op.
+type Live = {
+  before: OrderedSet<NodeKey>;
+  after: OrderedSet<NodeKey>;
+}
+
+// A loop of a body: its blocks, and the loans still live where it starts its
+// next iteration.
+type Loop = {
+  blocks: OrderedSet<BlockId>;
+  carried: OrderedSet<LoanId>;
+}
+
+// The loops of a body, and the blocks that issue each loan.
+type FlowLoops = {
+  loops: Vec<Loop>;
+  issued: OrderedMap<LoanId, OrderedSet<BlockId>>;
+}
+
+// A named local at one of its drops.
+type FlowLocalDrop = {
+  pub name: String;
+  // Where the local is declared: `(path, startByte)`.
+  pub declaredAt: (String, u32);
+  pub state: DropState;
+}
+
+// The dataflow analysis of one function. Rust borrows the context and the
+// graph (`&'c Context<'a>`, `&'c Graph`) and an index prover; here the
+// methods take them as parameters (`context: OwnershipContext`,
+// `graph: Graph`, and the prover's inputs: `lookups`, `module`, `function`),
+// and `hasProver` records whether index projections are compared at all.
+type Analyzer = {
+  pub diagnostics: Vec<Diagnostic>;
+  pub facts: Vec<SafetyFact>;
+  // The values this function drops, where: the effect analysis adds the
+  // destructors they run (03 §09.03).
+  pub dropped: Vec<(Dropped, SourceRange)>;
+  // Each named local where a scope end or an assignment drops it, with what
+  // the moved set says of it there.
+  pub localDrops: Vec<FlowLocalDrop>;
+  // Loans whose reference has a last use, which ends them there.
+  lastUsed: OrderedSet<LoanId>;
+  // Each local and loan that already gave an O0004: a later use of the same
+  // local against the same loan is the same conflict.
+  conflicted: OrderedMap<(NodeKey, LoanId), SourceRange>;
+  // `end_borrow` facts at the end of a scope, for loans held by a
+  // reference: kept only for a loan with no last use.
+  scopeEnds: Vec<(LoanId, SafetyFact)>;
+  // Whether two index projections of one collection are compared
+  // (07 §16.03); the prover itself is made from its parameters.
+  hasProver: bool;
+  // The prover's answer for each pair compared, by live borrow and later
+  // range.
+  compared: OrderedMap<(u32, u32, u32, u32), Option<Comparison>>;
+  // Whether each range compared is an index projection.
+  indexPlaces: OrderedMap<(u32, u32), bool>;
+  // Each pair compared, as the `indexDisjointness` fact.
+  pub indexFacts: Vec<DisjointnessFact>;
+}
+
+// Where an op runs. Rust borrows the locals live there (before the op and
+// after it), the loans a lambda inherited and the loops of the body
+// (`&'p BTreeSet<NodeKey>`, `&'p Loops`); here the methods take those as
+// parameters (`live: OrderedSet<NodeKey>`, `after: OrderedSet<NodeKey>`,
+// `pinned: OrderedSet<LoanId>`, `loops: Option<FlowLoops>`).
+type Point = {
+  // Whether to report.
+  report: bool;
+  body: BodyId;
+  block: BlockId;
+}

@@ -59,17 +59,17 @@ src/main.sr:1:1: error[T0011]: function `sign` may finish without returning a va
 
 The last value of a function's body is not its result, as it would be in Rust: `width * height` with no `return` is P0001, a parse error that asks for the `;` of a statement.
 
-`return` can leave early, which is how Struck writes a chain of tests: one `if` for each case, each with its own `return`.
+`return` can leave early. A chain of tests is an `if` with `else if` arms, as chapter 2 showed, and each arm can return its own value:
 
 ```struck
 let classify(temperature: i32): str {
   if (temperature < 0) {
     return "freezing";
   }
-  if (temperature < 15) {
+  else if (temperature < 15) {
     return "cold";
   }
-  if (temperature < 25) {
+  else if (temperature < 25) {
     return "mild";
   }
   return "hot";
@@ -81,19 +81,19 @@ let main() {
 }
 ```
 
-It prints `mild`. Each test runs only if the ones before it didn't return, so `temperature < 15` means "at least 0 and below 15" without saying so.
+It prints `mild`. Each test runs only if the ones before it didn't hold, so `temperature < 15` means "at least 0 and below 15" without saying so.
 
-## Values from `if` and `? :`
+## Values from `if`
 
-An `if` with an `else`, and `? :`, give values, as chapter 2 showed. A function can return one directly:
+An `if` with an `else` gives a value, as chapter 2 showed. A function can return one directly:
 
 ```struck
 let larger(a: i32, b: i32): i32 {
-  return a > b ? a : b;
+  return if (a > b) { a } else { b };
 }
 
 let clamp(n: i32, low: i32, high: i32): i32 {
-  return n < low ? low : n > high ? high : n;
+  return if (n < low) { low } else if (n > high) { high } else { n };
 }
 
 let main() {

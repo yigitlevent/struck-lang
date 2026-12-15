@@ -1,0 +1,125 @@
+// `symbol.at`: the symbol under a cursor, for editors.
+type SymbolAtParams = {
+  // The file, relative to the project root (`src/main.sr`).
+  pub path: String;
+  // A byte offset into the file's text; the end of a word counts as in it.
+  pub offset: u32;
+  // Text that replaces files on disk, as in `code.check`.
+  pub sources: Option<Vec<SourceOverlay>>;
+  // Fails with `snapshot.mismatch` unless the project is in this state.
+  pub expectedSnapshot: Option<String>;
+}
+
+type SymbolAtResult = {
+  // What is at the offset; absent for whitespace, a literal, a keyword
+  // or a name the checker didn't resolve.
+  pub target: Option<SymbolAt>;
+  pub meta: ResultMeta;
+}
+
+type SymbolAt = {
+  // The name as written at the offset: its last segment (`sum` in `p.sum`).
+  pub name: String;
+  pub kind: SymbolAtKind;
+  // Where the name is written.
+  pub range: SourceRange;
+  // The project symbol; absent for a local, a field, or a method a trait
+  // bound or a `dyn` value gives.
+  pub symbol: Option<SymbolRef>;
+  // The value's type at the offset; absent for a type or a trait, or when
+  // source errors hide it.
+  pub typeExpr: Option<TypeExpr>;
+  // Where it is declared: a `.srd` declaration first, then the `.sr`
+  // body; one range for a local (its `let` or parameter) or a field.
+  pub declarations: Vec<SourceRange>;
+  // A function's or method's `@effects`, declared or inferred, sorted.
+  pub effects: Vec<String>;
+  // The effects were computed from a body, not stated (03 §09.03.01): the
+  // hover marks them.
+  pub effectsComputed: bool;
+  // A method signature a `when` section takes from its trait, as code
+  // (01 §05.04.06): the hover shows it in place of the declaration.
+  pub derivedSignature: Option<String>;
+  // A type's derived traits (01 §05.04.07): the hover lists them and the
+  // part that blocks a missing one.
+  pub derivedTraits: Vec<DerivedTraitInfo>;
+  // The fields of `this` a method's call lends (02 §06.01.08): the hover
+  // lists them.
+  pub receiverFields: Option<ReceiverFields>;
+  // How a local holds its value (02 §06.01.04, 02 §06.01.06).
+  pub binding: Option<AtLocalBinding>;
+  // A parameter's mode as written.
+  pub mode: Option<ParameterModeName>;
+}
+
+// How a local holds its value.
+type AtLocalBinding =
+  // A `let` that views its place: it reads the place, never moves it.
+  | View
+  // A `let` that holds its own value: moved, copied or made.
+  | Value
+  // A function's or lambda's parameter, with its `mode`.
+  | Parameter;
+
+impl AtLocalBinding = {
+  when Copy;
+}
+
+type SymbolAtKind =
+  | Type
+  | Function
+  | Value
+  | Method
+  | Variant
+  | Trait
+  | Local
+  | Field
+  // A `test "name" { … }` block (05 §13.08), by its written name.
+  | Test;
+
+impl SymbolAtKind = {
+  when Copy;
+}
+
+// Finds the symbol at an offset. Rust borrows the checked project, the
+// file's path and its text; here the methods take them as parameters
+// (`checked: CheckedProject`, `path: String`, `text: String`). The two
+// once-cells are `Option`s the first question fills.
+type Finder = {
+  // The records of this file, gathered on the first question: a file asks
+  // about each of its names, and the project's records are mostly the
+  // prelude's.
+  file: Option<FileRecords>;
+  // Each symbol's declarations and its methods' `.srd` signatures. Rust
+  // keys it by a borrowed key; here the key is a copy.
+  declarations: Option<OrderedMap<SymbolKey, Vec<SourceRange>>>;
+  // Leave out what only a hover shows: effects, derived traits and a
+  // derived signature.
+  brief: bool;
+}
+
+// One file's share of the checker's records. Rust holds references into the
+// checked project; here the records are copies, and each map holds an index
+// into its vector.
+type FileRecords = {
+  references: Vec<ResolvedReference>;
+  // The references that hold a word, by the word's first byte: indexes into
+  // `references`.
+  referencesAt: UnorderedMap<usize, Vec<usize>>;
+  expressions: Vec<ExpressionInfo>;
+  // The first expression with each range: an index into `expressions`.
+  expressionAt: UnorderedMap<(u32, u32), usize>;
+  methodCalls: Vec<MethodCall>;
+  pipelineNames: Vec<PipelineName>;
+  // The symbols declared in this file.
+  symbols: Vec<ResolverSymbol>;
+  // Each field name a record literal writes, by its first byte: the
+  // literal's bytes and the variant it builds, when it names one.
+  recordFields: UnorderedMap<usize, (Span, Option<String>)>;
+}
+
+// The field names of the record literals in a file (06 §15.07). The variant
+// is a copy of the name Rust borrows from the tree.
+type AtRecordFields = {
+  found: UnorderedMap<usize, (Span, Option<String>)>;
+}

@@ -106,7 +106,7 @@ impl<'a> TypeChecker<'a> {
                 self.declarations
                     .generic_nodes
                     .insert(Generic::Method(node), node);
-                self.declarations.functions.push(FunctionEntry {
+                std::rc::Rc::make_mut(&mut self.declarations.functions).push(FunctionEntry {
                     module_index: trait_module,
                     function: method.clone(),
                     key: trait_key.member(&method.name, SymbolKind::Method),
@@ -140,12 +140,21 @@ impl<'a> TypeChecker<'a> {
             return Vec::new();
         };
         let project = self.project;
-        let defaults: Vec<&Function> = project
-            .inherited_methods()
-            .into_iter()
-            .filter(|inherited| std::ptr::eq(inherited.implementation, implementation))
-            .map(|inherited| inherited.method)
-            .collect();
+        let defaults: Vec<&Function> = self
+            .inherited_defaults
+            .get_or_init(|| {
+                let mut by_impl: HashMap<usize, Vec<&Function>> = HashMap::new();
+                for inherited in project.inherited_methods() {
+                    by_impl
+                        .entry(std::ptr::from_ref(inherited.implementation) as usize)
+                        .or_default()
+                        .push(inherited.method);
+                }
+                by_impl
+            })
+            .get(&(std::ptr::from_ref(implementation) as usize))
+            .cloned()
+            .unwrap_or_default();
         let Some(trait_key) = self
             .references
             .get(&module.key(trait_ref.id))

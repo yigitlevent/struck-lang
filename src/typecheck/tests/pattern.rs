@@ -834,7 +834,7 @@ fn accepts_match_and_if_values_typed_by_the_expected_type() {
              let a(move c: Color): u64 {{ let v: u64 = match (c) {{ Red => {{ 1 }} Green => {{ 2 }} }}; return v; }}\
              let b(move c: Color): u64 {{ return match (c) {{ Red => {{ 1 }} Green => {{ 2 }} }}; }}\
              let d(x: bool): u64 {{ let v: u64 = if (x) {{ 1 }} else {{ 2 }}; return v; }}\
-             let e(x: bool): u8 {{ return x ? 1 : 2; }}\
+             let e(x: bool): u8 {{ return if (x) {{ 1 }} else {{ 2 }}; }}\
              let h(move c: Color): i32 {{\
                 let g: Box<dyn Fn(i32) -> i32> = match (c) {{\
                     Red => {{ Box.new((x) => {{ return x; }}) }}\
@@ -865,7 +865,7 @@ fn accepts_variants_of_one_union_joined_across_branches() {
              let a(move c: Color): i32 {{ let v = match (c) {{ Red => {{ Maybe.None }} Green => {{ Maybe.Some {{ value: 1; }} }} }}; return takeM(move v); }}\
              let b(move c: Color): i32 {{ let v: Maybe<i32> = match (c) {{ Red => {{ Maybe.None }} Green => {{ Maybe.Some {{ value: 1; }} }} }}; return takeM(move v); }}\
              let d(x: bool): i32 {{ let v = if (x) {{ Maybe.None }} else {{ Maybe.Some {{ value: 1; }} }}; return takeM(move v); }}\
-             let e(x: bool): i32 {{ return takeM(x ? Maybe.None : Maybe.Some {{ value: 1; }}); }}"
+             let e(x: bool): i32 {{ return takeM(if (x) {{ Maybe.None }} else {{ Maybe.Some {{ value: 1; }} }}); }}"
         ),
     );
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -1074,4 +1074,29 @@ fn accepts_let_else_with_a_pattern_that_always_matches() {
         "let f(p: (i32, i32)): i32 { let (a, b) = p else { return 0; }; return a + b; }",
     );
     assert!(diagnostics.is_empty(), "no overlap {diagnostics:?}");
+}
+
+// 02 §06.01.06: matching a read value binds views into it, and a method's
+// `this` reads its receiver, so its payload is viewed, not moved.
+#[test]
+fn accepts_a_match_on_this_viewing_a_payload() {
+    let codes = crate::driver::test_helpers::check_codes(
+        "type Problem =\n  | Missing { path: String }\n  | Other;\n\
+         impl Problem = {\n  let message(this): String;\n  let rename(mut this): unit;\n}",
+        "impl Problem = {\
+           let message(this): String {\
+             return match (this) {\
+               | Missing { path } => { String.withText(String.from(\"missing \"), path) }\
+               | Other => { String.from(\"other\") }\
+             };\
+           }\
+           let rename(mut this) {\
+             match (this) {\
+               | Missing { path: mut path } => { String.push(mut path, \"!\"); }\
+               | Other => {}\
+             };\
+           }\
+         }",
+    );
+    assert!(codes.is_empty(), "the payload is viewed {codes:?}");
 }

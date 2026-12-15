@@ -191,7 +191,7 @@ fn accepts_an_export_as_a_visibility_change() {
 #[test]
 fn accepts_a_field_without_ord_as_a_derived_impl_change() {
     let project = temp_project(
-        "type Point = { x: i32; y: i32; name: String; }\n",
+        "type Point = { x: i32; y: i32; items: Vec<i32>; }\n",
         "let main(): i32 { return 0; }\n",
     );
     let result = analyze(&project, TYPES, "let main(): i32 { return 0; }\n");

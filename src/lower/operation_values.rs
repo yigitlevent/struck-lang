@@ -126,12 +126,14 @@ impl<'a> FnLowerer<'_, 'a> {
             subst: super::Subst::clone(&self.subst),
             lambda: None,
             captured: std::collections::HashMap::new(),
+            evaluated: std::collections::HashMap::new(),
             piped: None,
             preset: None,
             plans: std::collections::HashMap::new(),
             chains: Vec::new(),
             bind_log: None,
             derived: None,
+            writing: false,
         };
         // The function has the position of the value that named it.
         let at = body.loc(span);

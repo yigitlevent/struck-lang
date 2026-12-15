@@ -402,12 +402,35 @@ const NARROW: Target = Target {
     max_alignment: 8,
     int128_alignment: 8,
     c_abis: &["C"],
+    c_extends_narrow: true,
 };
 
+/// 05 §14.01.01: `struck init` writes the machine's own triple when the
+/// table has it, and the first entry otherwise.
 #[test]
-fn accepts_x86_64_linux_as_the_only_entry_of_the_target_table() {
+fn accepts_the_host_target_for_a_machine_the_table_holds() {
+    let host = |arch, os| crate::target::host_target_for(arch, os).triple;
+    assert_eq!(host("aarch64", "linux"), "aarch64-unknown-linux-gnu");
+    assert_eq!(host("x86_64", "linux"), "x86_64-unknown-linux-gnu");
+    assert_eq!(
+        host("riscv64", "linux"),
+        "x86_64-unknown-linux-gnu",
+        "not in the table"
+    );
+    assert_eq!(
+        host("x86_64", "freebsd"),
+        "x86_64-unknown-linux-gnu",
+        "not in the table"
+    );
+}
+
+#[test]
+fn accepts_x86_64_and_arm64_linux_as_the_entries_of_the_target_table() {
     let triples: Vec<&str> = TARGETS.iter().map(|target| target.triple).collect();
-    assert_eq!(triples, ["x86_64-unknown-linux-gnu"]);
+    assert_eq!(
+        triples,
+        ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+    );
     let host = target("x86_64-unknown-linux-gnu").expect("in the table");
     assert_eq!(
         (host.pointer_size, host.max_alignment, host.int128_alignment),
@@ -415,9 +438,19 @@ fn accepts_x86_64_linux_as_the_only_entry_of_the_target_table() {
     );
     assert!(
         std::ptr::eq(default_target(), host),
-        "the default is the entry"
+        "the default is the first entry"
     );
-    assert!(target("aarch64-unknown-linux-gnu").is_none());
+    let arm = target("aarch64-unknown-linux-gnu").expect("in the table");
+    assert_eq!(
+        (
+            arm.pointer_size,
+            arm.max_alignment,
+            arm.int128_alignment,
+            arm.c_abis
+        ),
+        (8, 16, 16, &["C"][..])
+    );
+    assert!(target("aarch64-apple-darwin").is_none());
 }
 
 #[test]

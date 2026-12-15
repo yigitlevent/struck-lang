@@ -324,8 +324,8 @@ impl Layouter<'_> {
         }
     }
 
-    /// `Table<T>`: a header (and, for `@handles`, a second one for the
-    /// generations), and one column per field of `T`, each flattened field
+    /// `Table<T>`: a header (and, for `@handles`, the handle bookkeeping
+    /// after it), and one column per field of `T`, each flattened field
     /// one per subfield (02 §07.01).
     fn table_layout(&mut self, row: Option<&Type>) -> Result<LayoutFacts, LayoutError> {
         let table = self.table;
@@ -340,7 +340,10 @@ impl Layouter<'_> {
         };
         let map = instantiate(&key.name, &entry.parameters, arguments)?;
         let columns = self.columns(&entry.fields, &entry.flattened, &map)?;
-        let mut facts = header(self.table.target, if entry.handles { 1 } else { 0 });
+        let mut facts = header(self.table.target, 0);
+        if entry.handles {
+            facts.size += handle_book_size(self.table.target);
+        }
         facts.table = Some(TableFacts {
             storage: "soa".to_owned(),
             handles: entry.handles,
@@ -494,6 +497,13 @@ fn header(target: &Target, extra: u64) -> LayoutFacts {
         niche: false,
         ..pointer(target, 3 * (1 + extra))
     }
+}
+
+/// The prelude's `HandleBook`, a `@handles` table's bookkeeping
+/// (04 §11.02.18): two arrays and their capacities, then two `u32` counts.
+fn handle_book_size(target: &Target) -> u64 {
+    let size = 4 * target.pointer_size + 8;
+    size.div_ceil(target.pointer_size) * target.pointer_size
 }
 
 /// A `u32` slot and a `u32` generation that is never 0.

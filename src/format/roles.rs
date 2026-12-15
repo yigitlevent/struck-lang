@@ -12,8 +12,6 @@ pub(super) enum Role {
     Plain,
     /// The operator of a binary expression: spaced on both sides.
     Binary,
-    /// The `?` or `:` of a conditional: spaced on both sides.
-    Ternary,
     /// The second `<` or `>` of a shift, or the `<=` or `>=` of a shift
     /// assignment: written against the token before it.
     Joined,
@@ -348,19 +346,6 @@ impl Walk<'_> {
                 }
                 self.expression(left);
                 self.expression(right);
-            }
-            ExpressionKind::Conditional {
-                condition,
-                then_value,
-                else_value,
-            } => {
-                let question = self.first(condition.span.end);
-                self.mark(question, Role::Ternary);
-                let colon = self.first(then_value.span.end);
-                self.mark(colon, Role::Ternary);
-                self.expression(condition);
-                self.expression(then_value);
-                self.expression(else_value);
             }
             ExpressionKind::Call { callee, arguments } => {
                 self.expression(callee);

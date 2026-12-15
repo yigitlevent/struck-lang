@@ -165,12 +165,14 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             subst: Subst::clone(&self.subst),
             lambda: None,
             captured: HashMap::new(),
+            evaluated: HashMap::new(),
             piped: None,
             preset: None,
             plans: HashMap::new(),
             chains: Vec::new(),
             bind_log: None,
             derived: None,
+            writing: false,
         };
         let loc = body.loc(span);
         body.new_block();

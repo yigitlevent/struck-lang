@@ -16,6 +16,7 @@
 //! removes the drops of what was moved and guards with a flag the drops
 //! of what was moved on some paths only.
 
+mod assert;
 mod assets;
 mod bits;
 mod cell;
@@ -23,18 +24,22 @@ mod chains;
 mod closures;
 mod collections;
 mod compare;
+mod console;
 #[cfg(test)]
 pub(crate) mod crosscheck;
 mod data;
 mod derived;
 mod drops;
 mod dynamic;
+mod files;
 mod flatten;
 mod foreign_nominals;
 mod foreign_tables;
 mod memory;
 pub use memory::PANIC_VALUE;
+mod clock;
 mod math;
+mod net;
 mod numbers;
 mod operation_values;
 mod parallel;
@@ -71,6 +76,9 @@ use crate::typecheck::Type;
 pub struct Program {
     pub module: ir::Module,
     pub entry: Option<String>,
+    /// A test program's tests (05 §13.08), by symbol: the one the run asks
+    /// for runs in place of an entry.
+    pub tests: Vec<String>,
     /// Where each C symbol the program imports is declared (04 §12.05).
     pub imports: BTreeMap<String, SourceRange>,
     /// Each named local at each of its drops, as drop elaboration found
@@ -125,7 +133,25 @@ pub fn lower(checked: &CheckedProject, entry: &str) -> Lowered<Program> {
 
 /// [`lower`], or without an entry the exported items alone (an object file that C code calls into).
 pub fn lower_from(checked: &CheckedProject, entry: Option<&str>) -> Lowered<Program> {
+    lower_roots(checked, entry, &[])
+}
+
+/// The program of `tests` (05 §13.08), which runs the one it is asked
+/// for.
+pub fn lower_tests(checked: &CheckedProject, tests: &[SymbolKey]) -> Lowered<Program> {
+    lower_roots(checked, None, tests)
+}
+
+fn lower_roots(
+    checked: &CheckedProject,
+    entry: Option<&str>,
+    tests: &[SymbolKey],
+) -> Lowered<Program> {
     let mut cx = Lowerer::new(checked);
+    let tests = tests
+        .iter()
+        .map(|key| cx.function_symbol(key, &[]))
+        .collect::<Lowered<Vec<String>>>()?;
     let entry = match entry {
         Some(entry) => {
             let Some(key) = cx.entry(entry) else {
@@ -154,6 +180,7 @@ pub fn lower_from(checked: &CheckedProject, entry: Option<&str>) -> Lowered<Prog
             cx.global_symbol(&key)?;
         }
     }
+    let mut handle_row = false;
     loop {
         if let Some(queued) = cx.queue.pop_front() {
             let instance = match &queued.instance {
@@ -185,6 +212,16 @@ pub fn lower_from(checked: &CheckedProject, entry: Option<&str>) -> Lowered<Prog
             let lowered =
                 FnLowerer::initializer(&mut cx, symbol, module, binding, global, flag).lower()?;
             cx.module.functions.push(lowered);
+        } else if cx.handle_book.is_some() && !handle_row {
+            // C code that reads a `@handles` table finds a handle's row
+            // with `struck_handle_row` (04 §12.06).
+            handle_row = true;
+            let key = SymbolKey {
+                module: vec![crate::project::PRELUDE_MODULE.to_owned()],
+                name: "handlesRowForC".to_owned(),
+                kind: SymbolKind::Function,
+            };
+            cx.export_function(&key, "struck_handle_row")?;
         } else {
             break;
         }
@@ -192,6 +229,7 @@ pub fn lower_from(checked: &CheckedProject, entry: Option<&str>) -> Lowered<Prog
     Ok(Program {
         module: cx.module,
         entry,
+        tests,
         imports: cx.imports,
         local_drops: cx.local_drops,
     })
@@ -288,6 +326,12 @@ struct Lowerer<'a> {
     type_ids: BTreeMap<Type, u32>,
     /// The IR types whose values are copied, not moved.
     copy_types: HashSet<u32>,
+    /// How many named types are being lowered, one inside another.
+    types_in_progress: usize,
+    /// The layouts to compare with their facts when the outermost type is
+    /// lowered: a type lowered inside another may hold it, so its layout
+    /// is known only then.
+    pending_layouts: Vec<(u32, String, crate::layout::LayoutFacts)>,
     layout_table: crate::layout::TypeTable,
     /// How each queued method takes `this`, by symbol: its signature's
     /// declared receiver, else its body's.
@@ -318,6 +362,9 @@ struct Lowerer<'a> {
     variant_row_ids: BTreeMap<SymbolKey, u32>,
     /// Each such row record's union and variant index.
     variant_rows: HashMap<u32, (u32, u32)>,
+    /// The IR type of the prelude's `HandleBook`, once a `@handles`
+    /// table needs it (04 §11.02.18).
+    handle_book: Option<u32>,
 }
 
 /// A global's symbol, and the function that initializes it on first use
@@ -349,6 +396,8 @@ impl<'a> Lowerer<'a> {
             files: HashMap::new(),
             type_ids: BTreeMap::new(),
             copy_types: HashSet::new(),
+            types_in_progress: 0,
+            pending_layouts: Vec::new(),
             layout_table: crate::layout::type_table(resolved, typed),
             receivers: HashMap::new(),
             closures: BTreeMap::new(),
@@ -356,6 +405,7 @@ impl<'a> Lowerer<'a> {
             sequence_dyns: BTreeMap::new(),
             vtables: BTreeMap::new(),
             row_views: HashMap::new(),
+            handle_book: None,
             foreign_tables: HashMap::new(),
             foreign_nominals: HashMap::new(),
             variant_row_ids: BTreeMap::new(),
@@ -931,8 +981,9 @@ impl<'a> Lowerer<'a> {
                 Constant::Float(round(value, bits), float_kind(bits))
             }
             Literal::String(text) => Constant::Str(text.clone()),
+            // The lexer decoded the literal's one character (06 §15.16).
             Literal::Character(text) => {
-                Constant::Char(unescape(text).ok_or_else(|| bad("a character"))?)
+                Constant::Char(text.chars().next().ok_or_else(|| bad("a character"))?)
             }
             Literal::Boolean(value) => Constant::Bool(*value),
             Literal::Unit => Constant::Unit,
@@ -949,8 +1000,32 @@ fn is_prelude(key: &SymbolKey) -> bool {
 /// or call methods of numbers.
 /// Their bodies are lowered, except the ones that only call themselves:
 /// those operations are compiler-known and wait for a later slice.
-const LOWERED_PRELUDE_TYPES: [&str; 52] = [
+const LOWERED_PRELUDE_TYPES: [&str; 84] = [
+    "Sequence",
+    "Json",
+    "File",
+    "RawFile",
+    "Path",
+    "Directory",
+    "Console",
+    "StandardInput",
+    "StandardOutput",
+    "RawConsole",
+    "HandleBook",
     "Math",
+    "IpAddress",
+    "SocketAddress",
+    "Net",
+    "RawNet",
+    "Vector2D",
+    "Vector3D",
+    "Vector4D",
+    "Duration",
+    "Instant",
+    "RawClock",
+    "Date",
+    "Time",
+    "DateTime",
     "Crc32",
     "Hash64",
     "Random",
@@ -965,12 +1040,16 @@ const LOWERED_PRELUDE_TYPES: [&str; 52] = [
     "BufferedReader",
     "BufferedWriter",
     "Saturating",
+    "Reverse",
     "Arena",
     "Table",
     "Handle",
     "Option",
     "Result",
     "Vec",
+    "Deque",
+    "PriorityQueue",
+    "BitSet",
     "String",
     "Slice",
     "RawBuffer",
@@ -1002,6 +1081,10 @@ const LOWERED_PRELUDE_TYPES: [&str; 52] = [
     "Hex",
     "Base64",
     "Base32",
+    "UnorderedMap",
+    "UnorderedSet",
+    "OrderedMap",
+    "OrderedSet",
 ];
 
 /// A prelude type whose methods are not lowered yet.
@@ -1021,7 +1104,7 @@ fn expands_in_place(ty: &SymbolKey, name: &str) -> bool {
         || (is("Box") && matches!(name, "new" | "newIn" | "tryNew" | "tryNewIn"))
         || crate::project::primitive(&ty.name, name).is_some()
         || (is("Table") && matches!(name, "row" | "rowMut"))
-        || (is("String") && matches!(name, "fromUtf8" | "fromUtf8Lossy" | "len"))
+        || (is("String") && matches!(name, "fromUtf8" | "fromUtf8Lossy" | "len" | "byteAt"))
         || (is("Row") && name == "toOwned")
         || (is("Array") && matches!(name, "filled" | "len"))
         || (is("Vec") && name == "from")
@@ -1074,27 +1157,6 @@ fn int_kind(ty: &Type) -> Option<IntKind> {
     })
 }
 
-/// A character literal's character, escapes decoded as the lexer reads
-/// them.
-fn unescape(text: &str) -> Option<char> {
-    let mut chars = text.chars();
-    let first = chars.next()?;
-    if first != '\\' {
-        return Some(first);
-    }
-    Some(match chars.next()? {
-        'n' => '\n',
-        't' => '\t',
-        'r' => '\r',
-        '0' => '\0',
-        'u' => {
-            let hex: String = chars.filter(char::is_ascii_hexdigit).collect();
-            char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?
-        }
-        other => other,
-    })
-}
-
 /// A block being built: its statements, and its terminator once it ends.
 struct Building {
     statements: Vec<ir::Statement>,
@@ -1128,6 +1190,9 @@ struct FnLowerer<'l, 'a> {
     /// environment, or behind a reference there.
     lambda: Option<closures::LambdaBody<'a>>,
     captured: HashMap<NodeKey, Place>,
+    /// The sides of the comparison an `assert` is lowering, evaluated
+    /// before it (05 §13.08): their places stand in for them.
+    evaluated: HashMap<NodeKey, (Place, IrType)>,
     /// A pipeline's value, waiting for its stage's call (by node): it
     /// goes first, or into the stage's `$`. The type is the pipeline's,
     /// which the checker types instead of the stage's call; then the
@@ -1151,6 +1216,9 @@ struct FnLowerer<'l, 'a> {
     bind_log: Option<Vec<(NodeKey, u32, Option<Place>)>>,
     /// The derived method being lowered, if this is one.
     derived: Option<derived::DerivedBody>,
+    /// While the place an assignment writes is lowered: an index on its
+    /// path into a user type calls `indexMut`, not `index` (01 §05.04).
+    writing: bool,
 }
 
 /// `None` when the code diverged: the current block ended in a return,
@@ -1184,12 +1252,14 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             subst,
             lambda: None,
             captured: HashMap::new(),
+            evaluated: HashMap::new(),
             piped: None,
             preset: None,
             plans: HashMap::new(),
             chains: Vec::new(),
             bind_log: None,
             derived: None,
+            writing: false,
         };
         let key = this.key(function.id);
         let typed = &this.cx.checked.analysis.types;
@@ -1292,12 +1362,14 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             subst: Subst::default(),
             lambda: None,
             captured: HashMap::new(),
+            evaluated: HashMap::new(),
             piped: None,
             preset: None,
             plans: HashMap::new(),
             chains: Vec::new(),
             bind_log: None,
             derived: None,
+            writing: false,
         }
     }
 
@@ -2298,7 +2370,10 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
 
     /// The place an assignment writes.
     fn target(&mut self, target: &'a Expression) -> Lowered<Place> {
-        match self.place(target)? {
+        let outer = std::mem::replace(&mut self.writing, true);
+        let place = self.place(target);
+        self.writing = outer;
+        match place? {
             Some((place, _)) => Ok(place),
             None => Err(self.unsupported(target.span, "an assignment to a temporary")),
         }
@@ -2314,6 +2389,9 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
     /// `expression`'s value as its own type, before a `dyn` coercion.
     fn uncoerced(&mut self, expression: &'a Expression) -> Lowered<Value> {
         let loc = self.loc(expression.span);
+        if let Some((place, ty)) = self.evaluated.get(&self.key(expression.id)).cloned() {
+            return Ok(Some(self.read(place, ty, loc)));
+        }
         if let Some(value) = self.chain_value(expression)? {
             return Ok(value);
         }
@@ -2337,28 +2415,11 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
                 left,
                 right,
             } => self.binary(*operator, left, right, expression, loc),
-            ExpressionKind::Conditional {
-                condition,
-                then_value,
-                else_value,
-            } => self.choice(
-                expression,
-                condition,
-                Arm::Expression(then_value),
-                Arm::Expression(else_value),
-                loc,
-            ),
             ExpressionKind::If {
                 condition,
                 then_block,
                 else_block,
-            } => self.choice(
-                expression,
-                condition,
-                Arm::Block(then_block),
-                Arm::Block(else_block),
-                loc,
-            ),
+            } => self.choice(expression, condition, then_block, else_block, loc),
             ExpressionKind::Call { callee, arguments } => {
                 self.call(expression, callee, arguments, loc)
             }
@@ -2623,6 +2684,23 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
                 {
                     return self.compare_values(operator, left, right, expression, loc);
                 }
+                // A generic value read by reference compares the scalar it
+                // points at (01 §05.04 "Operators").
+                let scalar = |ty: &IrType| {
+                    matches!(
+                        ty,
+                        IrType::Int(_) | IrType::Float(_) | IrType::Bool | IrType::Char
+                    )
+                };
+                let right_ty = self.type_of(right)?;
+                let (_, right_looked) = self.deref_all(Place::local(0), right_ty.clone());
+                if !addresses
+                    && scalar(&looked)
+                    && scalar(&right_looked)
+                    && (looked != ty || right_looked != right_ty)
+                {
+                    return self.compare_scalars_behind_references(operator, left, right, loc);
+                }
                 let text = ty == IrType::ptr(false, IrType::Str)
                     && matches!(operator, BinaryOperator::Equal | BinaryOperator::NotEqual);
                 if !text
@@ -2770,13 +2848,13 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
         Operand::Copy(field(0))
     }
 
-    /// `c ? a : b` and `if (c) { a } else { b }`: one arm runs.
+    /// `if (c) { a } else { b }`: one arm runs.
     fn choice(
         &mut self,
         expression: &'a Expression,
         condition: &'a Expression,
-        then_arm: Arm<'a>,
-        else_arm: Arm<'a>,
+        then_arm: &'a Block,
+        else_arm: &'a Block,
         loc: Loc,
     ) -> Lowered<Value> {
         let ty = self.type_of(expression)?;
@@ -2790,10 +2868,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
         let mut join = None;
         for (block, arm) in [(then, then_arm), (otherwise, else_arm)] {
             self.switch_to(block);
-            let value = match arm {
-                Arm::Expression(expression) => self.expression(expression)?,
-                Arm::Block(block) => self.block(block)?,
-            };
+            let value = self.block(arm)?;
             if let Some(value) = value {
                 if let Some(result) = result {
                     self.assign(Place::local(result), Rvalue::Use(value), loc);
@@ -2832,26 +2907,8 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             } else {
                 named
             };
-            let local_base = matches!(
-                self.cx.index.references.get(&self.key(base.id)),
-                Some(ReferenceTarget::Local { .. })
-            );
-            if crate::typecheck::conversions::is_number_conversion(name)
-                && matches!(&base.kind, ExpressionKind::Name(ty) if crate::typecheck::is_number_type_name(ty))
-                && !local_base
-                && arguments.len() == 1
-            {
-                return self.conversion(call, name, &arguments[0], loc);
-            }
-            // `T.fromLossy(n)` in a body generic over `T: Integer`, where
-            // `T` is a number type in this instantiation (01 §05.04.09).
-            if crate::typecheck::conversions::is_number_conversion(name)
-                && arguments.len() == 1
-                && self
-                    .parameter_type(base)
-                    .is_some_and(|ty| crate::typecheck::is_numeric(&ty))
-            {
-                return self.conversion(call, name, &arguments[0], loc);
+            if let ([argument], Some(name)) = (arguments, self.number_conversion(named)) {
+                return self.conversion(call, name, argument, loc);
             }
             // `M.unit()` in a body generic over `M`: the type `M` stands
             // for in this instantiation, a named type or a builtin one with
@@ -2904,6 +2961,10 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
                         Primitive::Thread(op) => self.raw_thread(call, op, arguments, loc),
                         Primitive::Pointer(op) => self.raw_pointer(call, op, arguments, loc),
                         Primitive::Process(op) => self.raw_process(op, arguments, loc),
+                        Primitive::Net(op) => self.raw_net(op, arguments, loc),
+                        Primitive::Console(op) => self.raw_console(op, arguments, loc),
+                        Primitive::File(op) => self.raw_file(op, arguments, loc),
+                        Primitive::Clock(op) => self.raw_clock(op, arguments, loc),
                         Primitive::Math(op) => self.math(call, op, arguments, loc),
                     };
                 }
@@ -2982,6 +3043,9 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
                     }
                     if symbol.name == "print" {
                         return self.print(arguments, loc);
+                    }
+                    if symbol.name == "assert" {
+                        return self.assert(call, arguments, loc);
                     }
                 }
                 self.cx
@@ -3319,8 +3383,14 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
         let ExpressionKind::Call { callee, arguments } = &right.kind else {
             return self.call_stage(right, value, ty, loc);
         };
-        let key = self.key(right.id);
         let value_type = self.type_of(left)?;
+        if let ([], Some(name)) = (arguments.as_slice(), self.number_conversion(callee)) {
+            let Some(result) = self.checked_type(self.key(expression.id)) else {
+                return Err(self.error(right.span, "a conversion with no checked type"));
+            };
+            return self.convert(right.span, name, (value, value_type), &result, loc);
+        }
+        let key = self.key(right.id);
         self.piped = Some((key, value, ty, value_type));
         let result = self.call(right, callee, arguments, loc)?;
         if matches!(&self.piped, Some((stage, ..)) if *stage == key) {
@@ -3400,6 +3470,32 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
 
     /// `T.from(x)` and the other conversions between number types (06
     /// §15.09).
+    /// The conversion `name` when `callee` is `T.name` for a number type
+    /// `T`, written or, in a body generic over `T: Integer`, a number type
+    /// in this instantiation (01 §05.04.09).
+    fn number_conversion(&self, callee: &'a Expression) -> Option<&'a str> {
+        let named = match &callee.kind {
+            ExpressionKind::Turbofish { value, .. } => &**value,
+            _ => callee,
+        };
+        let ExpressionKind::Field { value: base, name } = &named.kind else {
+            return None;
+        };
+        if !crate::typecheck::conversions::is_number_conversion(name) {
+            return None;
+        }
+        let local_base = matches!(
+            self.cx.index.references.get(&self.key(base.id)),
+            Some(ReferenceTarget::Local { .. })
+        );
+        let written = !local_base
+            && matches!(&base.kind, ExpressionKind::Name(ty) if crate::typecheck::is_number_type_name(ty));
+        let generic = self
+            .parameter_type(base)
+            .is_some_and(|ty| crate::typecheck::is_numeric(&ty));
+        (written || generic).then_some(name.as_str())
+    }
+
     fn conversion(
         &mut self,
         call: &'a Expression,
@@ -3461,13 +3557,6 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             _ => return Err(self.unsupported(span, "a conversion of a value that isn't a number")),
         }))
     }
-}
-
-/// One arm of a two-way choice.
-#[derive(Clone, Copy)]
-enum Arm<'a> {
-    Expression(&'a Expression),
-    Block(&'a Block),
 }
 
 /// The type of a scalar constant: a number, a `bool` or a `char`.

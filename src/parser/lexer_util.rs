@@ -87,6 +87,7 @@ impl<'a> Parser<'a> {
     ) -> Option<TypeExpression> {
         let ty = match ty {
             None if name == "this" && mode != ParameterMode::Read => Some(TypeExpression {
+                package: None,
                 id: self.node_id(),
                 path: vec!["Self".to_owned()],
                 arguments: Vec::new(),

@@ -84,3 +84,18 @@ fn accepts_pipelines_into_closures_and_partial_methods_natively() {
         "6120904",
     );
 }
+
+// A number conversion is a call stage like any other (06 §15.09).
+#[test]
+fn accepts_a_number_conversion_as_a_pipeline_stage_natively() {
+    returns(
+        "let main(): i64 {
+           let mut v: Vec<i64> = Vec.new();
+           Vec.push(mut v, 4);
+           let n = Vec.len(v) |> i64.fromLossy();
+           let m = 300i32 |> u8.fromLossy();
+           return n * 1000 + i64.from(m);
+         }",
+        "1044",
+    );
+}

@@ -1,0 +1,508 @@
+// A source range of the IR: a file index and byte offsets (04 §11.02).
+type Loc = {
+  pub file: u32;
+  pub start: u32;
+  pub end: u32;
+}
+
+impl Loc = {
+  when Copy;
+}
+
+// The integer types of the IR.
+type IntKind =
+  | I8
+  | I16
+  | I32
+  | I64
+  | I128
+  | Isize
+  | U8
+  | U16
+  | U32
+  | U64
+  | U128
+  | Usize;
+
+impl IntKind = {
+  when Copy;
+}
+
+type FloatKind =
+  // A float for storage only (06 §15.09.06).
+  | F16
+  | F32
+  | F64;
+
+impl FloatKind = {
+  when Copy;
+}
+
+// A type of the IR (04 §11.02).
+type IrType =
+  | Unit
+  // The result of a call that never returns.
+  | Never
+  | Bool
+  | Char
+  | Int { kind: IntKind }
+  | Float { kind: FloatKind }
+  // `&T` or `&mut T`. A pointer to `str`, `[T]` or a `dyn` type carries a
+  // length or a vtable next to the address.
+  | Ptr { mutable: bool; target: Box<IrType> }
+  // `[T; N]`.
+  | Array { element: Box<IrType>; length: u64 }
+  // `[T]`: unsized, only behind a pointer.
+  | Slice { element: Box<IrType> }
+  // UTF-8 text: unsized, only behind a pointer.
+  | Str
+  | Tuple { elements: Vec<IrType> }
+  // A function pointer.
+  | Fn { signature: Box<IrSignature> }
+  // A record or union of `IrModule.types`, by index.
+  | Named { index: u32 }
+  // `Box<T>`: the address of one heap value it owns.
+  | Box { value: Box<IrType> }
+  // `Box<T, Arena>`: the address of one value in an arena.
+  | ArenaBox { value: Box<IrType> }
+  // A `dyn` type of `IrModule.dyns`, by index: unsized, only behind a
+  // pointer.
+  | Dyn { index: u32 }
+  // `RawBuffer<T>`: the address of `T` slots the standard library manages.
+  | Buffer { element: Box<IrType> }
+  // `RawBuffer<T, Arena>`: a buffer's address, then its arena's.
+  | ArenaBuffer { element: Box<IrType> }
+
+type IrSignature = {
+  pub params: Vec<IrType>;
+  pub result: IrType;
+}
+
+// The typed intermediate representation of a program (04 §11.02): a list of
+// functions over typed locals.
+type IrModule = {
+  // Source files, by index: a `Loc` names one.
+  pub files: Vec<String>;
+  // Records and unions, referred to by index (`IrType.Named`).
+  pub types: Vec<TypeDef>;
+  // `dyn` types, referred to by index (`IrType.Dyn`).
+  pub dyns: Vec<DynDef>;
+  pub vtables: Vec<Vtable>;
+  pub globals: Vec<IrGlobal>;
+  // Foreign functions this module calls.
+  pub externs: Vec<Extern>;
+  pub functions: Vec<IrFunction>;
+}
+
+// A record or union, after monomorphization: `name` is the source type it
+// came from, with its arguments (`main.Pair<i32, f64>`).
+type TypeDef = {
+  pub name: String;
+  pub repr: Repr;
+  // `@align(N)` on a record: its alignment, above its fields'.
+  pub align: Option<u64>;
+  // A record's fields marked `@flatten`, in order (02 §07.01).
+  pub flatten: Vec<u32>;
+  pub kind: TypeDefKind;
+  // The type's destructor, which takes `&mut` of the type and returns unit
+  // (02 §06.05).
+  pub drop: Option<String>;
+  // A standard collection (`Vec`, `String`): a record whose fields are a
+  // buffer, the count of slots in use and the capacity.
+  pub collection: Option<Collection>;
+}
+
+type Collection =
+  // Shown as `[a, b]`.
+  | List
+  // UTF-8 bytes, shown as a quoted string.
+  | Text
+  // The prelude's `Arena`: dropping it frees its memory.
+  | Arena
+  // A `Table<T>` (02 §07.01): one allocation holding a column per field of
+  // the row record (the type index), each `capacity` slots long.
+  | Table { row: u32 }
+  // A `Handle<T>`: its generation is never 0, so a union uses its eight
+  // bytes as a niche.
+  | Handle
+  // The prelude's `RawCell<T>` (02 §06.04): a record whose fields stay
+  // writable when it is reached through `&T`.
+  | Cell;
+
+type Repr =
+  // The compiler chooses (02 §07.05).
+  | Default
+  // `@repr(C)`.
+  | C
+  // `@repr(u8)` and the other integer types: a union with numeric codes.
+  | Int { kind: IntKind }
+
+impl Repr = {
+  when Copy;
+}
+
+type TypeDefKind =
+  | Record { fields: Vec<Field> }
+  | Union { variants: Vec<Variant> }
+
+type Field = {
+  pub name: String;
+  pub ty: IrType;
+}
+
+type Variant = {
+  pub name: String;
+  // The numeric code, on a union with codes only.
+  pub code: Option<i128>;
+  pub fields: Vec<Field>;
+}
+
+// A `dyn` type: the signatures of its methods, without the receiver.
+type DynDef = {
+  pub name: String;
+  pub methods: Vec<IrSignature>;
+}
+
+// The methods of one type for one `dyn` type, in the `dyn` type's order.
+type Vtable = {
+  pub dynType: u32;
+  pub ty: IrType;
+  pub methods: Vec<String>;
+  // Destroys a `ty` through `&mut ty`; `None` when it has nothing to do.
+  pub drop: Option<String>;
+}
+
+type Linkage =
+  // Hidden; mangled `_S…` (04 §11.02).
+  | Internal
+  // Visible to other objects under its C or `@link_name` name.
+  | Export
+  // Defined in another object; globals only.
+  | Import;
+
+impl Linkage = {
+  when Copy;
+}
+
+type Abi =
+  | Struck
+  | C;
+
+impl Abi = {
+  when Copy;
+}
+
+type IrGlobal = {
+  pub symbol: String;
+  pub ty: IrType;
+  pub mutable: bool;
+  pub linkage: Linkage;
+  // The initial value. An imported global has none; a mutable one without
+  // one starts zeroed.
+  pub init: Option<Constant>;
+}
+
+type Extern = {
+  pub symbol: String;
+  pub abi: Abi;
+  pub signature: IrSignature;
+}
+
+type IrFunction = {
+  pub symbol: String;
+  pub linkage: Linkage;
+  pub abi: Abi;
+  // The first `params` locals are the parameters.
+  pub params: u32;
+  pub locals: Vec<Local>;
+  pub result: IrType;
+  pub blocks: Vec<IrBlock>;
+  pub loc: Option<Loc>;
+  // The generic function this one instantiates.
+  pub instance: Option<Instance>;
+}
+
+type Instance = {
+  // The generic declaration, by its source path (`main.wrap`).
+  pub generic: String;
+  pub arguments: Vec<IrType>;
+}
+
+// One generic instantiation and what it costs in code.
+type InstantiationCost = {
+  pub symbol: String;
+  pub generic: String;
+  pub arguments: Vec<IrType>;
+  pub size: usize;
+}
+
+// One column of a table: a field of its row record, or a field of a
+// flattened field's record (02 §07.01).
+type TableColumn = {
+  // The row record's field.
+  pub field: u32;
+  // The field of `field`'s record, when `field` is flattened.
+  pub sub: Option<u32>;
+  // `position.x` for a subfield.
+  pub name: String;
+  pub ty: IrType;
+}
+
+type Local = {
+  pub ty: IrType;
+  // The source name, for debug information.
+  pub name: Option<String>;
+}
+
+type IrBlock = {
+  pub statements: Vec<IrStatement>;
+  pub terminator: IrTerminator;
+  // A block that inlining copied from a callee: the call site, in the
+  // function the source wrote it in, that the copy replaces (04 §11.04).
+  pub inlinedAt: Option<Loc>;
+}
+
+type IrStatement = {
+  pub kind: StatementKind;
+  pub loc: Option<Loc>;
+}
+
+type StatementKind =
+  | Assign { place: IrPlace; value: Rvalue }
+  // Runs the destructors of the value in the place, which is then
+  // uninitialized.
+  | Drop { place: IrPlace }
+  // Frees the memory of the box in the place, whose value was moved out,
+  // without dropping anything.
+  | Free { place: IrPlace }
+  // Resizes the buffer in the place from `old` slots to `new`, keeping the
+  // first of them. With `ok`, running out of memory leaves the buffer
+  // unchanged and stores `false` there instead.
+  | Resize { buffer: IrPlace; old: Operand; new: Operand; ok: Option<IrPlace> }
+  // Moves `count` slots starting at `source` to start at `target`; the ranges may
+  // overlap.
+  | MoveSlots { source: IrPlace; target: IrPlace; count: Operand }
+  // Stores the operand into the integer or pointer place atomically,
+  // sequentially consistent (04 §11.02).
+  | AtomicStore { place: IrPlace; value: Operand }
+  // A table's columns from `old` rows of capacity to `new`, keeping the
+  // first `count` rows of each column of the row record `row`; `ok` as for
+  // `Resize`.
+  | TableResize { row: u32; columns: IrPlace; count: Operand; old: Operand; new: Operand; ok: Option<IrPlace> }
+
+type IrTerminator = {
+  pub kind: TerminatorKind;
+  pub loc: Option<Loc>;
+}
+
+type TerminatorKind =
+  | Goto { target: u32 }
+  | Branch { condition: Operand; then: u32; otherwise: u32 }
+  // Jumps to the block of the case equal to `value`, else `default`.
+  | Switch { value: Operand; cases: Vec<(i128, u32)>; default: u32 }
+  // `destination` takes the result; `next` is `None` for a call that never
+  // returns.
+  | Call { callee: Callee; args: Vec<Operand>; destination: Option<IrPlace>; next: Option<u32> }
+  | Return { value: Operand }
+  // Stops the program through the abort report hook (03 §09.05); there is
+  // no unwinding.
+  | Abort { kind: AbortKind }
+
+type Callee =
+  // A function or extern of the module, by symbol.
+  | Direct { symbol: String }
+  // A function pointer.
+  | Indirect { pointer: Operand }
+  // Method `slot` of the `dyn` type the first argument points to.
+  | Dynamic { slot: u32 }
+
+type AbortKind =
+  | Overflow
+  | DivideByZero
+  // An index or range end past the length.
+  | Bounds { index: Operand; length: Operand }
+  // `panic(message)`, the message a `&str`.
+  | Panic { message: Operand }
+  // A text range end at byte `offset`, which is inside a character.
+  | Boundary { offset: Operand }
+  // A path the frontend proved is never taken.
+  | Unreachable
+  // A false `assert` (05 §13.08), with a comparison's two sides.
+  | Assert { sides: Option<(Operand, Operand)> }
+
+type IrPlace = {
+  pub root: Root;
+  pub projections: Vec<IrProjection>;
+}
+
+type Root =
+  | Local { index: u32 }
+  // A global, by symbol.
+  | Global { symbol: String }
+
+type IrProjection =
+  // A record's or tuple's field, or the current variant's field.
+  | Field { index: u32 }
+  // Views a union as one of its variants, by index.
+  | Variant { index: u32 }
+  | Deref
+  // An element of an array or slice, by a `usize` local; the bounds check
+  // is a separate branch.
+  | Index { local: u32 }
+
+type Operand =
+  | Copy { place: IrPlace }
+  // Reads the value and leaves the place uninitialized.
+  | Move { place: IrPlace }
+  | Const { value: Constant }
+
+type Constant =
+  | Unit
+  | Bool { value: bool }
+  | Char { value: char }
+  | Int { value: i128; kind: IntKind }
+  | Float { value: f64; kind: FloatKind }
+  // A string literal, as a `&str`.
+  | Str { value: String }
+  // Bytes, as a `[u8; N]`: the initial value of an asset's global
+  // (02 §08.02.03).
+  | Bytes { value: Vec<u8> }
+  // A function or extern, as a function pointer.
+  | Function { symbol: String }
+
+type Rvalue =
+  | Use { operand: Operand }
+  // Integer arithmetic wraps; float arithmetic is IEEE.
+  | Binary { op: BinOp; left: Operand; right: Operand }
+  // Integer `add`, `sub` or `mul` giving `(result, overflowed)`.
+  | Checked { op: BinOp; left: Operand; right: Operand }
+  | Unary { op: UnOp; operand: Operand }
+  // Numbers, `bool`, `char` and sized pointers (by address); `eq` and `ne`
+  // also compare two `&str` by their bytes.
+  | Compare { op: CmpOp; left: Operand; right: Operand }
+  | Cast { kind: CastKind; operand: Operand; target: IrType }
+  | Ref { mutable: bool; place: IrPlace }
+  | Aggregate { kind: AggregateKind; operands: Vec<Operand> }
+  // An array of `count` copies of the `Copy` operand (04 §11.02.15).
+  | Repeat { operand: Operand; count: u64 }
+  // The index of the variant a union holds, as a `u32`.
+  | Discriminant { place: IrPlace }
+  // A pointer to the vtable's type as a pointer to its `dyn` type.
+  | MakeDyn { pointer: Operand; vtable: u32 }
+  // The length of a `&[T]` (elements) or `&str` (bytes), as a `usize`.
+  | Length { operand: Operand }
+  // A buffer of no slots: it allocates nothing. With an arena (a `&Arena`),
+  // the buffer is one in that arena.
+  | EmptyBuffer { element: IrType; arena: Option<Operand> }
+  // Whether a value of the type can be allocated now (in the arena
+  // `&Arena`, if given): `true` sets the memory aside for the `box` that
+  // follows, which then can't fail.
+  | Reserve { ty: IrType; arena: Option<Operand> }
+  // A `&[T]`, `&mut [T]` or `&str` of `length` elements starting at the
+  // element place `start`.
+  | MakeSlice { kind: SliceKind; start: IrPlace; length: Operand }
+  // The integer or pointer place's value, read atomically; every atomic
+  // form is sequentially consistent (04 §11.02).
+  | AtomicLoad { place: IrPlace }
+  // Changes the integer place atomically by the operand and gives its old
+  // value.
+  | AtomicRmw { op: AtomicOp; place: IrPlace; operand: Operand }
+  // Stores `new` in the integer or pointer place if it holds `expected`,
+  // atomically; gives `(old, stored)`.
+  | CompareExchange { place: IrPlace; expected: Operand; new: Operand }
+  // Column `column` of a table of the row record `row`: a `buffer` of the
+  // field's type into `columns` whose table holds `capacity` rows.
+  | Column { row: u32; column: u32; columns: Operand; capacity: Operand }
+
+// The read-modify-write operation of `Rvalue.AtomicRmw`.
+type AtomicOp =
+  | Add
+  | Sub
+  | And
+  | Or
+  | Xchg;
+
+impl AtomicOp = {
+  when Copy;
+}
+
+type SliceKind =
+  | Shared
+  | Mutable
+  | Text;
+
+impl SliceKind = {
+  when Copy;
+}
+
+type BinOp =
+  | Add
+  | Sub
+  | Mul
+  | Div
+  | Rem
+  | And
+  | Or
+  | Xor
+  | Shl
+  | Shr;
+
+impl BinOp = {
+  when Copy;
+}
+
+type UnOp =
+  | Neg
+  | Not
+  // A float rounded to a whole float, as LLVM's `floor`, `ceil`, `round`
+  // (half away from zero) and `trunc` do (06 §15.09 "Float to integer").
+  | Floor
+  | Ceil
+  | Round
+  | Trunc;
+
+impl UnOp = {
+  when Copy;
+}
+
+type CmpOp =
+  | Eq
+  | Ne
+  | Lt
+  | Le
+  | Gt
+  | Ge;
+
+impl CmpOp = {
+  when Copy;
+}
+
+type CastKind =
+  // Between integer types (wrapping or extending), from `bool` or `char` to
+  // an integer, or from a `u32` that is a Unicode scalar value to `char`.
+  | IntToInt
+  | IntToFloat
+  // Toward zero, saturating at the bounds, NaN as 0 (06 §15.09).
+  | FloatToInt
+  | FloatToFloat
+  // A float's bits as the integer of its width, unchanged (04 §11.02.13).
+  | Bits
+  // `&[T; N]` to `&[T]`.
+  | ArrayToSlice
+  // The same address as another pointer to a sized type, or a buffer: a raw
+  // pointer's `cast` and `offset` (02 §06.06).
+  | Address;
+
+impl CastKind = {
+  when Copy;
+}
+
+type AggregateKind =
+  | Record { ty: u32 }
+  | Tuple
+  // A union value of one variant: type, variant index.
+  | Variant { ty: u32; variant: u32 }
+  // An array of the element type.
+  | Array { element: IrType }
+  // A new box holding the one operand; out of memory aborts.
+  | Box;

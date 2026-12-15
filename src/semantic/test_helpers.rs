@@ -12,6 +12,7 @@ pub(crate) fn checked_model(types: &str, code: &str) -> SemanticModel {
     }
     modules.push(ModuleSource::new("src/main.sr", code.to_owned()).unwrap());
     let project = Project {
+        packages: Default::default(),
         prelude: Default::default(),
         manifest: None,
         root: std::path::PathBuf::new(),

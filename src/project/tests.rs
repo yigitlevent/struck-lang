@@ -450,6 +450,13 @@ fn accepts_the_same_allocating_operations_as_before() {
         "Table.tryAdd",
         "Table.addHandle",
         "Table.tryAddHandle",
+        "Deque.withCapacity",
+        "Deque.pushBack",
+        "Deque.pushFront",
+        "PriorityQueue.withCapacity",
+        "PriorityQueue.push",
+        "BitSet.insert",
+        "BitSet.union",
     ];
     assert_same_set(&before, |known| known.allocates);
 }
@@ -465,6 +472,8 @@ fn accepts_the_same_element_dropping_operations_as_before() {
         "Vec.zip",
         "Vec.clear",
         "Vec.retain",
+        "Deque.clear",
+        "PriorityQueue.clear",
         "RawShared.destroy",
         "Sequence.filter",
         "Sequence.find",
@@ -476,6 +485,12 @@ fn accepts_the_same_element_dropping_operations_as_before() {
         "Vec.tryForEach",
         "Sequence.tryFold",
         "Sequence.tryForEach",
+        "Sequence.takeWhile",
+        "Sequence.first",
+        "Sequence.last",
+        "Sequence.contains",
+        "Sequence.min",
+        "Sequence.max",
     ];
     assert_same_set(&before, |known| known.drops_elements);
 }
@@ -487,8 +502,13 @@ fn accepts_the_same_sequence_sources_as_before() {
         "Slice.sequenceMut",
         "Slice.chunks",
         "Slice.chunksMut",
+        "Slice.windows",
+        "Slice.groupBy",
+        "Sequence.unfold",
         "String.bytes",
         "String.chars",
+        "String.split",
+        "String.lines",
         "Table.rows",
         "Table.rowsMut",
         "Vec.drain",
@@ -543,6 +563,83 @@ fn rejects_thread_spawn_without_the_concurrent_layer() {
             "{name}: {layered:?}"
         );
     }
+}
+
+// 02 §08.02.01: the address types are the `net` layer's, so a project
+// that leaves it out sees none of them.
+#[test]
+fn rejects_addresses_without_the_net_layer() {
+    let project = TempProject::with_source(
+        "layers-net",
+        "let main(): i32 {\n\
+           let at = SocketAddress { address: IpAddress.V4 { bytes: [127, 0, 0, 1] }; port: 80 };\n\
+           let failed: NetError = NetError.NotFound;\n\
+           return 0;\n\
+         }",
+    );
+    project.write(
+        "struck.json",
+        r#"{ "name": "demo", "version": "0.1.0", "stl": ["alloc", "collections", "io"] }"#,
+    );
+    let diagnostics = diagnostics_of(&project);
+    let layered: Vec<&str> = diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == "M0007")
+        .map(|diagnostic| diagnostic.message.as_str())
+        .collect();
+    for name in ["SocketAddress", "IpAddress", "NetError"] {
+        assert!(
+            layered
+                .iter()
+                .any(|message| message.contains(&format!("`{name}`")) && message.contains("`net`")),
+            "{name}: {layered:?}"
+        );
+    }
+    project.write(
+        "struck.json",
+        r#"{ "name": "demo", "version": "0.1.0", "stl": ["net"] }"#,
+    );
+    let diagnostics = diagnostics_of(&project);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+// 02 §08.02.01: the JSON types are the `json` layer's, so a project that
+// leaves it out sees none of them.
+#[test]
+fn rejects_json_without_the_json_layer() {
+    let project = TempProject::with_source(
+        "layers-json",
+        "let main(): i32 {\n\
+           let doc = Json.parse(\"[1]\");\n\
+           let field = JsonField { key: String.from(\"k\"); value: Json.Null; };\n\
+           let kind: JsonErrorKind = JsonErrorKind.TooDeep;\n\
+           return 0;\n\
+         }",
+    );
+    project.write(
+        "struck.json",
+        r#"{ "name": "demo", "version": "0.1.0", "stl": ["alloc", "collections", "io"] }"#,
+    );
+    let diagnostics = diagnostics_of(&project);
+    let layered: Vec<&str> = diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == "M0007")
+        .map(|diagnostic| diagnostic.message.as_str())
+        .collect();
+    for name in ["Json", "JsonField", "JsonErrorKind"] {
+        assert!(
+            layered
+                .iter()
+                .any(|message| message.contains(&format!("`{name}`")) && message.contains("`json`")),
+            "{name}: {layered:?}"
+        );
+    }
+    project.write(
+        "struck.json",
+        r#"{ "name": "demo", "version": "0.1.0", "stl": ["collections", "json"] }"#,
+    );
+    let diagnostics = diagnostics_of(&project);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
 #[test]
@@ -643,7 +740,7 @@ fn rejects_io_error_without_the_io_layer() {
 /// The prelude's diagnostics when it holds only the `loaded` layers.
 fn prelude_diagnostics(
     project: &TempProject,
-    loaded: [bool; 5],
+    loaded: [bool; crate::project::LAYER_COUNT],
 ) -> Vec<crate::diagnostic::Diagnostic> {
     let mut loaded_project = crate::project::load_project(&project.0).expect("the project loads");
     let (schema, code) = crate::project::layered_prelude(loaded);
@@ -840,6 +937,48 @@ let main(): i32 {
             && found[0].1.contains("`Sha256`")
             && found[0].1.contains("`collections`"),
         "only `Sha256` needs a layer {found:?}"
+    );
+}
+
+/// 02 §07.03.06: `Deque`, `PriorityQueue` and `BitSet` are `collections`;
+/// `Reverse` is `core`.
+#[test]
+fn rejects_the_queues_and_bit_set_without_the_collections_layer() {
+    let project = TempProject::with_source(
+        "layers-queues",
+        "let make(): unit {
+  let d: Deque<i32> = Deque.new();
+  let q: PriorityQueue<i32> = PriorityQueue.new();
+  let s = BitSet.new();
+}
+
+let main(): i32 {
+  let r = Reverse { value: 1 };
+  return r.value;
+}",
+    );
+    project.write(
+        "struck.json",
+        r#"{ "name": "demo", "version": "0.1.0", "stl": ["core"] }"#,
+    );
+    let diagnostics = diagnostics_of(&project);
+    let layered: Vec<&str> = diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == "M0007")
+        .map(|diagnostic| diagnostic.message.as_str())
+        .collect();
+    for name in ["Deque", "PriorityQueue", "BitSet"] {
+        assert!(
+            layered
+                .iter()
+                .any(|message| message.contains(&format!("`{name}`"))
+                    && message.contains("`collections`")),
+            "{name}: {layered:?}"
+        );
+    }
+    assert!(
+        !layered.iter().any(|message| message.contains("`Reverse`")),
+        "`Reverse` is `core` {layered:?}"
     );
 }
 

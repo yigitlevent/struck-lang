@@ -1,4 +1,4 @@
-//! Derived `clone`, `eq`, `cmp` and `show` (01 §05.04.07), natively and
+//! Derived `clone`, `eq`, `hash`, `cmp` and `show` (01 §05.04.07), natively and
 //! interpreted.
 
 use super::{prints_project, returns_project};
@@ -184,5 +184,30 @@ fn accepts_float_cmp_over_nan_in_a_record_and_a_sort_natively() {
            return r;\
          }",
         "11111",
+    );
+}
+
+// A derived `hash` feeds each part in order, and a variant's position
+// first (02 §07.06.12 "The `Hash` trait").
+#[test]
+fn accepts_a_derived_hash() {
+    returns_project(
+        "type Spot = { x: i32; y: i32; }\
+         type Key = | Named { name: String } | At { spot: Spot } | Nowhere;",
+        "let of<T: Hash>(value: T): u64 { let mut s = Hash64.new(); value.hash(mut s); return s.finish(); }\
+         let main(): i32 {\
+           let mut s = Hash64.new(); 1i32.hash(mut s); 2i32.hash(mut s);\
+           let record = if (of(Spot { x: 1; y: 2; }) == s.finish()) { 1 } else { 0 };\
+           let mut t = Hash64.new(); 1u64.hash(mut t); 1i32.hash(mut t); 2i32.hash(mut t);\
+           let variant = if (of(Key.At { spot: Spot { x: 1; y: 2; } }) == t.finish()) { 2 } else { 0 };\
+           let mut u = Hash64.new(); 3i32.hash(mut u); true.hash(mut u);\
+           let tuple = if (of((3i32, true)) == u.finish()) { 4 } else { 0 };\
+           let spot = Spot { x: 5; y: 6; };\
+           let mut w = Hash64.new(); spot.hash(mut w);\
+           let method = if (w.finish() == of(Spot { x: 5; y: 6; })) { 8 } else { 0 };\
+           let apart = if (of(Spot { x: 1; y: 2; }) != of(Spot { x: 2; y: 1; })) { 16 } else { 0 };\
+           return record + variant + tuple + method + apart;\
+         }",
+        "31",
     );
 }

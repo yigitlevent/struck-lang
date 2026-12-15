@@ -620,11 +620,9 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
         let (receiver, mode, sources) = match &callee.kind {
             ExpressionKind::Field { value, name } => {
                 let mode = self.receiver_mode(value, name);
-                let sources = named_type_key(self.ty(value)).and_then(|key| {
-                    self.context
-                        .method_sources
-                        .get(&(key.clone(), name.clone()))
-                });
+                let sources = self
+                    .method_owner_of(value)
+                    .and_then(|key| self.context.method_sources.get(&(key, name.clone())));
                 (Some(&**value), mode, sources)
             }
             _ => (None, None, self.function_sources(callee)),
@@ -659,7 +657,7 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
             .types
             .type_arguments
             .get(&self.key(callee.id))?;
-        let lending: BTreeSet<usize> = signature
+        let mut lending: BTreeSet<usize> = signature
             .result
             .iter()
             .copied()
@@ -669,6 +667,15 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
                     .is_some_and(|(_, ty)| crate::typecheck::holds_borrow(ty))
             })
             .collect();
+        // A callback whose result gives such a view can view what it is
+        // given: `step(source, …)` returns a view of `source`.
+        let given: Vec<usize> = signature
+            .callbacks
+            .iter()
+            .filter(|(result, _)| !result.is_disjoint(&lending))
+            .flat_map(|(_, given)| given.iter().copied())
+            .collect();
+        lending.extend(given);
         Some(
             signature
                 .parameters
@@ -765,7 +772,7 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
     }
 
     /// Whether `expression` is static text: a string literal, a string
-    /// literal union's `toText` (06 §15.05.01 "Text"), or a `?:`, `if` or
+    /// literal union's `toText` (06 §15.05.01 "Text"), or an `if` or
     /// `match` whose every value is static text; a `str` that borrows
     /// nothing a function owns (02 §07.03).
     pub(super) fn is_static_text(&self, expression: &Expression) -> bool {

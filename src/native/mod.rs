@@ -5,11 +5,16 @@
 
 mod performance;
 #[cfg(test)]
+mod program_cache;
+mod runtime_object;
+#[cfg(test)]
 mod test_helpers;
+mod test_program;
 #[cfg(test)]
 mod tests;
 
 pub use performance::{performance, Fact, PerformanceReport};
+pub use runtime_object::{clang_version, runtime_object, Fnv};
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -25,6 +30,8 @@ use crate::lower::LowerError;
 use crate::opt::Passes;
 use crate::source::SourceRange;
 
+pub use test_program::TestProgram;
+
 /// The runtime's C source, compiled into every program.
 pub use crate::runtime::RUNTIME;
 
@@ -38,6 +45,9 @@ pub struct NativeRun {
     pub status: Option<i32>,
     pub stdout: String,
     pub stderr: String,
+    /// Each file of the folder it ran in that it made or changed, with its
+    /// text, by path (04 §11.01.06 "Run inputs").
+    pub changed_files: Vec<(String, String)>,
 }
 
 impl NativeRun {
@@ -80,6 +90,42 @@ impl NativeRun {
             .filter(|(kind, _)| *kind == crate::runtime::ENTRY_PRINT)
             .map(|(_, text)| text)
             .collect()
+    }
+
+    /// The bytes written to standard output, as text (02 §07.06.09).
+    /// Each byte is an entry of its own, holding its value in digits.
+    pub fn output(&self) -> String {
+        let bytes: Vec<u8> = entries(&self.stdout)
+            .into_iter()
+            .filter(|(kind, _)| *kind == crate::runtime::ENTRY_OUTPUT)
+            .filter_map(|(_, digits)| digits.parse().ok())
+            .collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// Each line written to standard error, in order (02 §07.06.09).
+    pub fn errors(&self) -> Vec<String> {
+        entries(&self.stdout)
+            .into_iter()
+            .filter(|(kind, _)| *kind == crate::runtime::ENTRY_ERROR)
+            .map(|(_, text)| text)
+            .collect()
+    }
+
+    /// A false `assert`'s two sides, rendered, when it wrote them
+    /// (05 §13.08).
+    pub fn assert_sides(&self) -> Option<(String, String)> {
+        let entries = entries(&self.stdout);
+        let side = |kind: u8| {
+            entries
+                .iter()
+                .find(|(found, _)| *found == kind)
+                .map(|(_, text)| text.clone())
+        };
+        Some((
+            side(crate::runtime::ENTRY_ASSERT_LEFT)?,
+            side(crate::runtime::ENTRY_ASSERT_RIGHT)?,
+        ))
     }
 
     pub fn report(&self) -> Option<&str> {
@@ -304,13 +350,33 @@ fn prepare_from(
     Ok((program, remarks))
 }
 
+/// The verified IR of a program of `tests` (05 §13.08), unoptimized: the
+/// passes find little in code that runs once.
+fn prepare_tests(
+    checked: &CheckedProject,
+    tests: &[crate::resolver::SymbolKey],
+) -> Result<crate::lower::Program, NativeError> {
+    let program = crate::lower::lower_tests(checked, tests).map_err(NativeError::Lower)?;
+    crate::ir::verify(&program.module).map_err(|errors| {
+        NativeError::Verify(
+            errors
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; "),
+        )
+    })?;
+    Ok(program)
+}
+
 /// Names a location `path:line:column`, or by its file alone.
 fn locator(checked: &CheckedProject, files: &[String]) -> impl Fn(Loc) -> String {
     located(checked.project.source_map().ok(), files)
 }
 
-/// [`locator`], with lines and columns in the prelude's files too, from
-/// which inlined and instantiated code comes (04 §11.04).
+/// [`locator`], with lines and columns in the dependencies' and the
+/// prelude's files too, from which inlined and instantiated code comes
+/// (04 §11.04).
 fn prelude_locator(checked: &CheckedProject, files: &[String]) -> impl Fn(Loc) -> String {
     let prelude = crate::project::prelude_modules(&checked.project);
     let map = crate::source::SourceMap::from_sources(
@@ -318,6 +384,7 @@ fn prelude_locator(checked: &CheckedProject, files: &[String]) -> impl Fn(Loc) -
             .project
             .modules
             .iter()
+            .chain(checked.project.packages.modules())
             .chain(&prelude)
             .map(|module| module.source.clone()),
     )
@@ -386,14 +453,18 @@ pub fn build_and_run_given(
 ) -> Result<NativeRun, NativeError> {
     let dir = Scratch::new()?;
     let exe = dir.path().join("program");
-    build(
+    let options = BuildOptions {
+        optimize: optimize.to_owned(),
+        target: inputs.target.unwrap_or(crate::layout::default_target()),
+        ..BuildOptions::default()
+    };
+    let (ir, imports) = program_ir_for(
         checked,
-        entry,
-        optimize,
+        Some(entry),
         Passes::for_level(optimize),
-        &Link::default(),
-        &exe,
+        options.target,
     )?;
+    compile(&ir, &imports, &options, &exe)?;
     run_given(&exe, budget, None, inputs)
 }
 
@@ -559,6 +630,34 @@ fn unreached_sections_flag(triple: &str) -> &'static str {
     }
 }
 
+/// The flags the runtime is compiled with for `options`: the program's
+/// level, target and sections, and the defines and sanitizer of its kind.
+fn runtime_flags(options: &BuildOptions) -> Vec<String> {
+    let mut flags: Vec<String> = [
+        options.optimize.as_str(),
+        "-w",
+        "-pthread",
+        "-ffunction-sections",
+        "-fdata-sections",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    flags.push(format!("--target={}", options.target.triple));
+    if let Ok(Some(foreign)) = foreign(options.target) {
+        flags.push(format!("--sysroot={}", foreign.sysroot.display()));
+    }
+    if options.output == Output::Object {
+        flags.push("-DSTRUCK_NO_MAIN".to_owned());
+    }
+    if options.standalone {
+        flags.push("-DSTRUCK_STANDALONE".to_owned());
+    }
+    if options.thread_sanitizer {
+        flags.extend(["-fsanitize=thread", "-g"].map(str::to_owned));
+    }
+    flags
+}
+
 /// Compiles the LLVM IR `ir` with the runtime and the options' link files
 /// into `out`, with `clang` at the options' level for their target.
 /// `imports` names the `extern` item of each imported symbol, for link
@@ -576,11 +675,18 @@ pub fn compile(
         ));
     }
     let exe = out;
+    let foreign = foreign(options.target)?;
     let dir = Scratch::new()?;
     write(&dir.path().join("program.ll"), ir)?;
-    write(&dir.path().join("struck_rt.c"), RUNTIME)?;
+    let (runtime, _) = runtime_object(RUNTIME, &runtime_flags(options))?;
     let here = std::env::current_dir()
         .map_err(|error| NativeError::Tool(format!("couldn't read the current folder: {error}")))?;
+    #[cfg(test)]
+    let cached = program_cache::Key::new(ir, options, &runtime);
+    #[cfg(test)]
+    if cached.as_ref().is_some_and(|key| key.take(&here.join(exe))) {
+        return Ok(());
+    }
     let mut command = Command::new("clang");
     command
         .current_dir(dir.path())
@@ -592,15 +698,18 @@ pub fn compile(
         // what nothing reaches (04 §11.02.01 "The standard library and the
         // C runtime").
         .args(["-ffunction-sections", "-fdata-sections"]);
+    if let Some(foreign) = &foreign {
+        command
+            .arg(format!("--sysroot={}", foreign.sysroot.display()))
+            .arg("-fuse-ld=lld");
+    }
     if output == Output::Object {
         // A relocatable link: one object with the program and the runtime,
-        // without the runtime's `main`. Its user's link drops the rest.
-        command.args(["-r", "-DSTRUCK_NO_MAIN"]);
+        // without the runtime's `main` (`runtime_flags`). Its user's link
+        // drops the rest.
+        command.arg("-r");
     } else {
         command.arg(unreached_sections_flag(options.target.triple));
-    }
-    if options.standalone {
-        command.arg("-DSTRUCK_STANDALONE");
     }
     if options.thread_sanitizer {
         command.args(["-fsanitize=thread", "-g"]);
@@ -612,7 +721,7 @@ pub fn compile(
         .arg("-o")
         .arg(here.join(exe))
         .arg("program.ll")
-        .arg("struck_rt.c")
+        .arg(&runtime)
         .args(link.files.iter().map(|file| here.join(file)));
     if output == Output::Executable {
         command
@@ -644,6 +753,10 @@ pub fn compile(
             "`{command:?}` failed:\n{}",
             String::from_utf8_lossy(&output.stderr)
         )));
+    }
+    #[cfg(test)]
+    if let Some(key) = &cached {
+        key.keep(&here.join(exe))?;
     }
     Ok(())
 }
@@ -724,6 +837,66 @@ pub struct ProcessInputs {
     /// The program's name, its first argument (02 §07.06.10); the
     /// executable's path when `None`.
     pub program: Option<String>,
+    /// The target the program is built for, which runs under its emulator
+    /// when it isn't this machine's; this machine's when `None`.
+    pub target: Option<&'static crate::layout::Target>,
+}
+
+/// What building for and running a target that isn't this machine's needs
+/// besides `clang` (04 §12.04): its C library, and its emulator to run.
+#[derive(Clone, Debug)]
+pub struct Foreign {
+    /// The folder of the target's C library and headers.
+    pub sysroot: PathBuf,
+    /// The user-mode emulator that runs its programs.
+    pub emulator: String,
+}
+
+/// `None` for this machine's own target; for another Linux target, its C
+/// library in `/usr/<arch>-linux-gnu`, its `ld.lld` link and its
+/// `qemu-<arch>` emulator, or an error that names the tool missing and the
+/// triple (04 §12.04).
+pub fn foreign(target: &crate::layout::Target) -> Result<Option<Foreign>, NativeError> {
+    let triple = target.triple;
+    let arch = triple.split('-').next().unwrap_or(triple);
+    let linux = triple.ends_with("-linux-gnu");
+    if linux && arch == std::env::consts::ARCH && std::env::consts::OS == "linux" {
+        return Ok(None);
+    }
+    if !linux {
+        return Err(NativeError::Tool(format!(
+            "building for `{triple}` needs a machine of that system"
+        )));
+    }
+    let sysroot = PathBuf::from(format!("/usr/{arch}-linux-gnu"));
+    if !sysroot.join("lib").is_dir() {
+        return Err(NativeError::Tool(format!(
+            "building for `{triple}` needs its C library in {}; install the `{arch}-linux-gnu` C library",
+            sysroot.display()
+        )));
+    }
+    if !on_path("ld.lld") {
+        return Err(NativeError::Tool(format!(
+            "building for `{triple}` needs the linker `ld.lld`; install LLD"
+        )));
+    }
+    let emulator = format!("qemu-{arch}");
+    if !on_path(&emulator) {
+        return Err(NativeError::Tool(format!(
+            "running a program built for `{triple}` needs `{emulator}`; install QEMU's user-mode emulators"
+        )));
+    }
+    Ok(Some(Foreign { sysroot, emulator }))
+}
+
+/// Whether `tool` runs.
+fn on_path(tool: &str) -> bool {
+    Command::new(tool)
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 /// [`run`] with `workers` threads running each `parallel for`, the
@@ -757,11 +930,28 @@ fn run_given(
     }
     let exe = &std::path::absolute(exe)
         .map_err(|error| NativeError::Tool(format!("couldn't find {}: {error}", exe.display())))?;
-    let mut command = Command::new(exe);
+    let foreign = match inputs.target {
+        Some(target) => foreign(target)?,
+        None => None,
+    };
+    let mut command = match &foreign {
+        // The emulator runs the program with the target's C library and
+        // gives it its first argument.
+        Some(foreign) => {
+            let mut command = Command::new(&foreign.emulator);
+            command.arg("-L").arg(&foreign.sysroot);
+            if let Some(program) = &inputs.program {
+                command.arg("-0").arg(program);
+            }
+            command.arg(exe);
+            command
+        }
+        None => Command::new(exe),
+    };
     // Windows has no separate first argument: there the executable's path
     // stays the program's name.
     #[cfg(unix)]
-    if let Some(program) = &inputs.program {
+    if let (Some(program), None) = (&inputs.program, &foreign) {
         use std::os::unix::process::CommandExt as _;
         command.arg0(program);
     }
@@ -825,11 +1015,42 @@ fn run_given(
     let stdout = out.join().unwrap_or_default();
     let stderr = err.join().unwrap_or_default();
     let _ = feed.join();
+    let mut changed_files = Vec::new();
+    folder_files(folder.path(), "", &mut changed_files);
+    changed_files.retain(|(path, text)| {
+        !inputs
+            .files
+            .iter()
+            .any(|(given, was)| given == path && was == text)
+    });
+    changed_files.sort();
     Ok(NativeRun {
         status: status.code(),
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
         stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        changed_files,
     })
+}
+
+/// Every file below `dir`, by its path from the run's folder (`prefix`
+/// names `dir`), with its text.
+fn folder_files(dir: &Path, prefix: &str, files: &mut Vec<(String, String)>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if entry.path().is_dir() {
+            folder_files(&entry.path(), &path, files);
+        } else if let Ok(bytes) = std::fs::read(entry.path()) {
+            files.push((path, String::from_utf8_lossy(&bytes).into_owned()));
+        }
+    }
 }
 
 fn write(path: &Path, text: &str) -> Result<(), NativeError> {

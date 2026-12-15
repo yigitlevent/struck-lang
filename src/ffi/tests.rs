@@ -278,6 +278,7 @@ const TWO_ABIS: crate::layout::Target = crate::layout::Target {
     max_alignment: 16,
     int128_alignment: 16,
     c_abis: &["C", "system"],
+    c_extends_narrow: true,
 };
 
 #[test]

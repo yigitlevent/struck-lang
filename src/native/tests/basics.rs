@@ -212,6 +212,8 @@ fn c_field_type(ty: &str) -> String {
     match ty {
         "i8" | "i16" | "i32" | "i64" => format!("int{}_t", &ty[1..]),
         "u8" | "u16" | "u32" | "u64" => format!("uint{}_t", &ty[1..]),
+        "i128" => "__int128".to_owned(),
+        "u128" => "unsigned __int128".to_owned(),
         "isize" => "ptrdiff_t".to_owned(),
         "usize" => "size_t".to_owned(),
         "f32" => "float".to_owned(),
@@ -265,16 +267,20 @@ fn assert_c_agrees(project: &std::path::Path, names: &[String]) {
     let dir = Scratch::new().unwrap();
     let file = dir.path().join("layout.c");
     std::fs::write(&file, &source).unwrap();
-    let output = std::process::Command::new("clang")
-        .arg("-fsyntax-only")
-        .arg(&file)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "C disagrees with the layout facts:\n{source}\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    for target in crate::target::TARGETS {
+        let output = std::process::Command::new("clang")
+            .arg(format!("--target={}", target.triple))
+            .args(["-ffreestanding", "-fsyntax-only"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "C on {} disagrees with the layout facts:\n{source}\n{}",
+            target.triple,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
 
 /// The records a schema marks `@repr(C)`, in order.
@@ -293,7 +299,7 @@ fn repr_c_records(schema: &str) -> Vec<String> {
 }
 
 /// Every `@repr(C)` record of the ABI fixtures, and one of each bridge
-/// scalar, has the layout a C compiler gives it on the first target.
+/// scalar, has the layout a C compiler gives it on every target.
 #[test]
 fn accepts_repr_c_layouts_that_a_c_compiler_agrees_with() {
     if !clang_available() {
@@ -313,10 +319,14 @@ fn accepts_repr_c_layouts_that_a_c_compiler_agrees_with() {
     let project = TempProject::with_files(
         "native",
         "@repr(C) type Small = { flag: bool; letter: char; half: u16; }\
-         @repr(C) type Wide = { tiny: i8; small: Small; real: f32; count: usize; offset: isize; big: u64; tail: u8; }",
+         @repr(C) type Wide = { tiny: i8; small: Small; real: f32; count: usize; offset: isize; big: u64; tail: u8; }\
+         @repr(C) type Bin = { header: i8; payload: f64; tail: u32; wide: i128; }",
         "let main(): i32 { return 0; }",
     );
-    assert_c_agrees(project.path(), &["Small".to_owned(), "Wide".to_owned()]);
+    assert_c_agrees(
+        project.path(),
+        &["Small".to_owned(), "Wide".to_owned(), "Bin".to_owned()],
+    );
 }
 
 #[test]

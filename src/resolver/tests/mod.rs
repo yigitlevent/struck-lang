@@ -538,7 +538,9 @@ fn accepts_pattern_bindings_declared_at_their_own_names() {
                     name: local,
                     declaration,
                     node,
-                } if local == name => Some((declaration.clone(), *node)),
+                } if local == name && declaration.path == "src/main.sr" => {
+                    Some((declaration.clone(), *node))
+                }
                 _ => None,
             })
             .unwrap_or_else(|| panic!("no local reference to `{name}`"))
@@ -833,6 +835,20 @@ fn accepts_a_function_named_as_a_prelude_function_that_is_not_exported() {
 fn rejects_a_user_type_named_wrapping() {
     let project = TempProject::new("resolver");
     project.write("types/main.srd", "type Wrapping = { value: i32; }");
+    project.write("src/main.sr", "let main() { }");
+    let resolved = resolve_project(&load_project(&project.0).unwrap());
+    assert!(
+        resolved.diagnostics.iter().any(|d| d.code == "R0017"),
+        "{:?}",
+        resolved.diagnostics
+    );
+}
+
+// `ParseError` is the error of every number's `parse` (02 §07.06.15).
+#[test]
+fn rejects_a_user_type_named_parse_error() {
+    let project = TempProject::new("resolver");
+    project.write("types/main.srd", "type ParseError = | Bad;");
     project.write("src/main.sr", "let main() { }");
     let resolved = resolve_project(&load_project(&project.0).unwrap());
     assert!(
@@ -1555,10 +1571,10 @@ fn rejects_a_project_method_named_like_a_prelude_method() {
 fn accepts_module_level_recursion_without_rec() {
     let diagnostics = project_diagnostics(&[(
         "src/main.sr",
-        "let isEven(n: i32): bool { return n == 0 ? true : isOdd(n - 1); }\n\
-         let isOdd(n: i32): bool { return n == 0 ? false : isEven(n - 1); }\n\
-         let count(n: i32): i32 { return n == 0 ? 0 : count(n - 1); }\n\
-         let main(): i32 { return isEven(4) ? count(3) : 0; }",
+        "let isEven(n: i32): bool { return if (n == 0) { true } else { isOdd(n - 1) }; }\n\
+         let isOdd(n: i32): bool { return if (n == 0) { false } else { isEven(n - 1) }; }\n\
+         let count(n: i32): i32 { return if (n == 0) { 0 } else { count(n - 1) }; }\n\
+         let main(): i32 { return if (isEven(4)) { count(3) } else { 0 }; }",
     )]);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
@@ -1568,7 +1584,7 @@ fn rejects_nested_self_call_without_rec() {
     let diagnostics = project_diagnostics(&[(
         "src/main.sr",
         "let main(): i32 {\n\
-           let count(n: i32): i32 { return n == 0 ? 0 : count(n - 1); }\n\
+           let count(n: i32): i32 { return if (n == 0) { 0 } else { count(n - 1) }; }\n\
            return count(3);\n\
          }",
     )]);
@@ -1580,7 +1596,7 @@ fn accepts_nested_recursion_with_rec() {
     let diagnostics = project_diagnostics(&[(
         "src/main.sr",
         "let main(): i32 {\n\
-           let rec count(n: i32): i32 { return n == 0 ? 0 : count(n - 1); }\n\
+           let rec count(n: i32): i32 { return if (n == 0) { 0 } else { count(n - 1) }; }\n\
            return count(3);\n\
          }",
     )]);

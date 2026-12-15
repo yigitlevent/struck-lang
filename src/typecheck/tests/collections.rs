@@ -34,6 +34,7 @@ fn accepts_handling_empty_resolved_projects() {
     let output = check_types(&ResolvedProject::default());
     assert!(output.diagnostics.is_empty());
     let empty = Project {
+        packages: Default::default(),
         prelude: Default::default(),
         manifest: None,
         root: PathBuf::new(),
@@ -119,6 +120,20 @@ fn accepts_vectors_and_arrays_as_slices_and_strings_as_str() {
         let diagnostics = check_source("", source);
         assert_eq!(codes(&diagnostics), [code], "{source}: {diagnostics:?}");
     }
+}
+
+// A `String` receiver reaches the `this` methods of `str` (02 §07.06.15),
+// and a function without `this` is never one of them.
+#[test]
+fn accepts_str_methods_on_a_string_receiver() {
+    let diagnostics = check_source(
+        "",
+        "let f(s: String): usize {\
+           let t: str = s.trim();\
+           let n = s.split(\",\") |> Sequence.count();\
+           return String.len(t) + n + (if (s.startsWith(\"a\")) { 1usize } else { 0usize }); }",
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
 // `Vec`, `Array` and `Slice` are indexed by `usize`

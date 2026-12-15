@@ -66,7 +66,6 @@ pub fn print_module(module: &Module) -> String {
             Some(Collection::Table(row)) => {
                 let _ = write!(out, " collection table {}", printer.type_name(row));
             }
-            Some(Collection::Handles) => out.push_str(" collection handles"),
             Some(Collection::Handle) => out.push_str(" collection handle"),
             Some(Collection::Cell) => out.push_str(" collection cell"),
             None => {}
@@ -575,6 +574,12 @@ impl Printer<'_> {
                 AbortKind::Overflow => "abort overflow".into(),
                 AbortKind::DivideByZero => "abort divide_by_zero".into(),
                 AbortKind::Unreachable => "abort unreachable".into(),
+                AbortKind::Assert(None) => "abort assert".into(),
+                AbortKind::Assert(Some((left, right))) => format!(
+                    "abort assert_sides {}, {}",
+                    self.operand(left),
+                    self.operand(right)
+                ),
                 AbortKind::Panic(message) => format!("abort panic {}", self.operand(message)),
                 AbortKind::Boundary(offset) => format!("abort boundary {}", self.operand(offset)),
                 AbortKind::Bounds { index, length } => format!(

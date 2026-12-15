@@ -3,7 +3,7 @@ use super::*;
 /// The tree's debug text without its byte offsets (spans and
 /// `attribute_start`): deleting a `;` moves what follows it, and nothing
 /// else may differ.
-fn without_spans(output: &ParseOutput) -> String {
+pub(super) fn without_spans(output: &ParseOutput) -> String {
     let text = format!("{:?}", output.module);
     let mut out = String::with_capacity(text.len());
     let mut rest = text.as_str();

@@ -108,10 +108,13 @@ fn accepts_equality_on_a_union_whose_variants_hold_values() {
     assert!(codes.is_empty(), "derived `Eq` (01 §05.04.07): {codes:?}");
 }
 
-// `Label` holds a `String`, which has no `Ord`, so `Shape` has none.
+// `Full` holds a `Vec`, which has no `Ord`, so `Bag` has none.
 #[test]
 fn rejects_ordering_a_union_with_a_part_without_ord() {
-    let codes = check_codes(SHAPES, "let f(s: Shape, t: Shape): bool { return s < t; }");
+    let codes = check_codes(
+        "type Bag = | Full { items: Vec<i32> } | Empty;",
+        "let f(s: Bag, t: Bag): bool { return s < t; }",
+    );
     assert!(codes == ["T0051"], "{codes:?}");
 }
 

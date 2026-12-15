@@ -1,21 +1,35 @@
 //! `struck test`: checks the project, then runs every test in the
-//! reference interpreter, on worker threads in parallel (05 §13.08). The
-//! JSON form is SAI `test.run`'s report.
+//! reference interpreter, on worker threads in parallel, or natively with
+//! `--native` (05 §14.01.03). The JSON form is SAI `test.run`'s report.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use super::{project_root, USAGE_ERROR};
 use crate::sai::{Sai, SaiRequest, SaiResponse, TestRunParams, TestSelection};
-use crate::verify::run::{TestOutcome, TestReport};
+use crate::verify::run::{RunOptions, TestOutcome, TestReport};
 
-pub(super) fn run(root: Option<PathBuf>, only: Option<&str>, as_json: bool) -> ExitCode {
+/// `struck test`'s options for a native run (05 §14.01.03).
+#[derive(Clone, Debug, Default)]
+pub(super) struct Options {
+    pub native: bool,
+    /// C sources or objects to link, relative to the working directory.
+    pub link: Vec<std::path::PathBuf>,
+    pub libraries: Vec<String>,
+}
+
+pub(super) fn run(
+    root: Option<PathBuf>,
+    only: Option<&str>,
+    as_json: bool,
+    options: &Options,
+) -> ExitCode {
     let root = match project_root(root, "test") {
         Ok(root) => root,
         Err(code) => return code,
     };
     if as_json {
-        let report = match through_sai(&root, only) {
+        let report = match through_sai(&root, only, options) {
             Ok(report) => report,
             Err(error) => {
                 eprintln!("struck test: {error}");
@@ -31,7 +45,7 @@ pub(super) fn run(root: Option<PathBuf>, only: Option<&str>, as_json: bool) -> E
         }
         return ExitCode::from(report.exit_code());
     }
-    let report = match collect(&root, only) {
+    let report = match collect(&root, only, options) {
         Ok(report) => report,
         Err(error) => {
             eprintln!("struck test: {error}");
@@ -46,7 +60,11 @@ pub(super) fn run(root: Option<PathBuf>, only: Option<&str>, as_json: bool) -> E
 }
 
 /// Every page of SAI `test.run` for the tests under `only`, joined.
-pub(super) fn through_sai(root: &Path, only: Option<&str>) -> Result<TestReport, String> {
+pub(super) fn through_sai(
+    root: &Path,
+    only: Option<&str>,
+    options: &Options,
+) -> Result<TestReport, String> {
     crate::project::load_project(root).map_err(|error| error.to_string())?;
     let sai = Sai::newest(root);
     let mut params = TestRunParams {
@@ -58,6 +76,13 @@ pub(super) fn through_sai(root: &Path, only: Option<&str>) -> Result<TestReport,
         output_budget: None,
         continuation: None,
         expected_snapshot: None,
+        native: options.native,
+        link: options
+            .link
+            .iter()
+            .map(|file| absolute(file).to_string_lossy().into_owned())
+            .collect(),
+        libraries: options.libraries.clone(),
     };
     let mut joined: Option<TestReport> = None;
     loop {
@@ -85,16 +110,31 @@ pub(super) fn through_sai(root: &Path, only: Option<&str>) -> Result<TestReport,
 
 /// Checks the project at `root` and runs its tests, or those under the
 /// file or folder `only`.
-pub(super) fn collect(root: &Path, only: Option<&str>) -> Result<TestReport, String> {
+pub(super) fn collect(
+    root: &Path,
+    only: Option<&str>,
+    options: &Options,
+) -> Result<TestReport, String> {
+    let run = RunOptions {
+        native: options.native,
+        link: crate::native::Link {
+            files: options.link.iter().map(|file| absolute(file)).collect(),
+            libraries: options.libraries.clone(),
+        },
+    };
     let project = crate::project::load_project(root).map_err(|error| error.to_string())?;
     let only = only.map(|path| path.trim_end_matches('/').to_owned());
     Ok(crate::driver::on_large_stack(move || {
         let checked = crate::driver::check_project(project);
-        TestReport::of(&checked, |test| {
-            only.as_deref().is_none_or(|only| {
-                test.range.path == only || test.range.path.starts_with(&format!("{only}/"))
-            })
-        })
+        TestReport::of(
+            &checked,
+            |test| {
+                only.as_deref().is_none_or(|only| {
+                    test.range.path == only || test.range.path.starts_with(&format!("{only}/"))
+                })
+            },
+            &run,
+        )
     }))
 }
 
@@ -146,4 +186,9 @@ pub(super) fn human(report: &TestReport) -> String {
         report.ran, report.failed, report.not_run
     ));
     text
+}
+
+/// `file`, a path the command line gave, from the working directory.
+fn absolute(file: &Path) -> PathBuf {
+    std::path::absolute(file).unwrap_or_else(|_| file.to_path_buf())
 }

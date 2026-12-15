@@ -20,7 +20,7 @@ fn accepts_mutable_locals_loops_and_conditions() {
            let mut n = 3;\
            while (n > 0) { n -= 1; total = total + 10; }\
            if (total == 40) { total = total * 2; }\
-           let parity = total % 2 == 0 ? 1 : 0;\
+           let parity = if (total % 2 == 0) { 1 } else { 0 };\
            return if (parity == 1) { total } else { 0 };\
          }",
     );
@@ -34,7 +34,7 @@ fn accepts_floats_and_booleans() {
         "let main(): f64 {\
            let half = 1.0 / 2.0;\
            let both = true && !false;\
-           return both ? half * 3.0 : 0.0;\
+           return if (both) { half * 3.0 } else { 0.0 };\
          }",
     );
     assert_eq!(got, "1.5", "{got:?}");
@@ -161,7 +161,7 @@ fn accepts_sort_by_a_key_with_a_user_ord() {
          impl Key = { when Ord; }\
          type P = { id: i32; k: i32; }",
         "impl Key = { when Ord { let cmp(this, other) {\
-           return this.major > other.major ? Ordering.Less : (this.major < other.major ? Ordering.Greater : Ordering.Equal);\
+           return if (this.major > other.major) { Ordering.Less } else if (this.major < other.major) { Ordering.Greater } else { Ordering.Equal };\
          } } }\
          let main(): i32 {\
            let mut ps: Vec<P> = Vec.new();\
@@ -181,7 +181,7 @@ fn accepts_f16_rounding_to_the_nearest_half() {
     let got = returns(
         "type Pair = { a: f16; b: f16; }",
         "let r(x: f64): f64 { return f64.from(f16.fromLossy(x)); }\
-         let bit(c: bool): i64 { return c ? 1 : 0; }\
+         let bit(c: bool): i64 { return if (c) { 1 } else { 0 }; }\
          let main(): i64 {\
            let zero: f64 = 0.0;\
            let nan = zero / zero;\
@@ -204,4 +204,16 @@ fn accepts_f16_rounding_to_the_nearest_half() {
          }",
     );
     assert_eq!(got, "111111111111", "each digit is one edge value: {got}");
+}
+
+// 02 §07.06.15: a `str` parameter given a `String` runs the `str` methods on
+// its text.
+#[test]
+fn accepts_str_methods_on_a_parameter_given_a_string() {
+    let got = returns(
+        "",
+        "let has(t: str): bool { return t.contains(\":\") && t.startsWith(\"a\"); }\
+         let main(): bool { let s = String.from(\"a:b\"); return has(s); }",
+    );
+    assert_eq!(got, "true", "{got:?}");
 }

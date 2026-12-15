@@ -1,0 +1,108 @@
+// Index disjointness (07 §16.03): whether a listed pattern proves two index
+// projections of one collection distinct.
+
+// What the checker concluded about two index projections of one collection
+// that would otherwise conflict.
+type DisjointnessFact = {
+  // The later borrow or access: where an O0004 is reported.
+  pub range: SourceRange;
+  // The live borrow it is compared with.
+  pub other: SourceRange;
+  pub proof: Proof;
+  // The listed pattern that proves it; absent when unknown.
+  pub pattern: Option<IndexesPattern>;
+  // Why: the indexes compared, or what stopped the proof.
+  pub evidence: String;
+}
+
+type Proof =
+  | Proven
+  | Unknown;
+
+impl Proof = {
+  when Copy;
+}
+
+// The listed patterns (07 §16.03).
+type IndexesPattern =
+  // `v[0]` and `v[1]`.
+  | DistinctConstants
+  // `v[i]` and `v[i + 1]`: one variable, different offsets.
+  | ConstantOffset
+  // `v[a..k]` and `v[k..b]`, or `v[i]` and `v[i + 1..n]`.
+  | SplitRanges
+  // `v[i]` and `v[j]` inside `if (i != j)`, or the `else` of `i == j`.
+  | GuardedInequality;
+
+impl IndexesPattern = {
+  when Copy;
+}
+
+// The prover's answer for one pair.
+type Comparison = {
+  proof: Proof;
+  pattern: Option<IndexesPattern>;
+  evidence: String;
+  // A proof that holds only if neither borrow is live where a loop around
+  // them starts its next iteration: a variable it uses has a value per
+  // iteration, not per call.
+  perIteration: bool;
+}
+
+// An index as `variable + offset`, or a constant when `variable` is `None`.
+// Indexes are `usize` and their arithmetic aborts on overflow, so the forms
+// are exact for every index that is evaluated.
+type Linear = {
+  variable: Option<NodeKey>;
+  offset: i128;
+}
+
+// The variables a proof uses that are not stable for the whole call, by
+// declaration, with their names.
+type Unsteady = OrderedMap<NodeKey, String>;
+
+// One step of a place, outermost last: `v[k][i]` is `[Index k, Index i]`.
+// Rust borrows the field name and the two expressions; here the field name
+// is an owned copy and an expression is named by its node (`NodeId`), which
+// the functions that read it find in the function they walk.
+type IndexesStep =
+  | Field { name: String }
+  | Deref
+  // The collection and the index into it.
+  | Index { collection: NodeId; index: NodeId }
+
+// An enclosing `if` condition: whether the expression is in its `then`
+// branch (`true`) or its `else` branch, and where that branch ends. Rust
+// borrows the condition (`&'a Expression`); here it is named by its node.
+type Guard = {
+  condition: NodeId;
+  holds: bool;
+  end: u32;
+}
+
+// A borrow expression the scan found, and the guards it is under. Rust
+// borrows the expression; here it is named by its node.
+type Found = {
+  expression: NodeId;
+  guards: Vec<Guard>;
+}
+
+// Walks a function once: finds the two borrows, records which local
+// declarations have one value for the whole call, and where each local is
+// assigned or lent `mut`. Rust borrows the module (`&'a ResolvedModule`);
+// here `scan` takes it as a parameter.
+type Scan = {
+  wanted: ((u32, u32), (u32, u32));
+  found: OrderedMap<(u32, u32), Found>;
+  // Each declaration with one value per call of its function.
+  stable: OrderedMap<NodeKey, String>;
+  // Each local that is changed, by the node of the name changed, with the
+  // text of each change: all of the function for a change inside a lambda,
+  // which may run at any call of it.
+  changes: OrderedMap<NodeKey, Vec<(u32, u32)>>;
+  // Loops, lambdas and nested functions around the current node.
+  repeats: usize;
+  // Lambdas around the current node.
+  lambdas: usize;
+  guards: Vec<Guard>;
+}

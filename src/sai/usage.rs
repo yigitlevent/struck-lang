@@ -368,7 +368,7 @@ fn substitutions(info: &SymbolInfo) -> BTreeMap<String, TypeExpr> {
             TypeExpr::Primitive {
                 name: "f64".to_owned(),
             }
-        } else if bound == "Integer" {
+        } else if bound == "Integer" || bound == "Number" {
             TypeExpr::Primitive {
                 name: "i64".to_owned(),
             }
@@ -661,6 +661,18 @@ impl Values<'_> {
                         "String" => return Ok("String.from(\"text\")".to_owned()),
                         "Vec" => return Ok("Vec.new()".to_owned()),
                         "Option" => return Ok("Option.None".to_owned()),
+                        "Array" => {
+                            if let [TypeArgument::Type(element), TypeArgument::IntegerConstant { integer_constant }] =
+                                arguments.as_slice()
+                            {
+                                let length: usize = integer_constant.parse().unwrap_or(usize::MAX);
+                                if length <= 32 {
+                                    let element = self.value(element, home, depth + 1)?;
+                                    return Ok(format!("[{}]", vec![element; length].join(", ")));
+                                }
+                            }
+                            return none();
+                        }
                         "Result" => {
                             if let Some(TypeArgument::Type(ok)) = arguments.first() {
                                 let ok = self.value(ok, home, depth + 1)?;
@@ -669,6 +681,11 @@ impl Values<'_> {
                         }
                         _ => {}
                     }
+                }
+                if module == crate::project::PRELUDE_MODULE
+                    && matches!(name.as_str(), "Pointer" | "PointerMut")
+                {
+                    return Err(format!("`{name}` is made only in unsafe code"));
                 }
                 if module == crate::project::PRELUDE_MODULE && is_private(name) {
                     return Err(format!("`{name}` belongs to the standard library"));
@@ -682,24 +699,63 @@ impl Values<'_> {
                 let qualified = module == home || module == crate::project::PRELUDE_MODULE;
                 match info.kind {
                     TypeDefinitionKind::Record if qualified && !info.fields.is_empty() => {
+                        // A field of type `T` takes the type's argument for `T`.
+                        let given: BTreeMap<String, TypeExpr> = info
+                            .type_parameters
+                            .iter()
+                            .zip(arguments)
+                            .filter_map(|(parameter, argument)| match argument {
+                                TypeArgument::Type(ty) => Some((parameter.clone(), ty.clone())),
+                                _ => None,
+                            })
+                            .collect();
                         let mut fields = Vec::new();
                         for field in &info.fields {
                             let Some(ty) = &field.r#type else {
                                 return none();
                             };
-                            let value =
-                                self.value(&stand_in(ty, &BTreeMap::new()), home, depth + 1)?;
+                            let value = self.value(&stand_in(ty, &given), home, depth + 1)?;
                             fields.push(format!("{}: {value};", field.name));
                         }
                         Ok(format!("{name} {{ {} }}", fields.join(" ")))
                     }
-                    TypeDefinitionKind::Union if qualified => info
-                        .variants
-                        .iter()
-                        .find(|variant| variant.payload_kind == PayloadKind::Unit)
-                        .map(|variant| format!("{name}.{}", variant.name))
-                        .ok_or(())
-                        .or_else(|()| none()),
+                    TypeDefinitionKind::Union if qualified => {
+                        if let Some(variant) = info
+                            .variants
+                            .iter()
+                            .find(|variant| variant.payload_kind == PayloadKind::Unit)
+                        {
+                            return Ok(format!("{name}.{}", variant.name));
+                        }
+                        // A variant with fields, each given a value.
+                        for variant in &info.variants {
+                            if !matches!(
+                                variant.payload_kind,
+                                PayloadKind::Record | PayloadKind::Struct
+                            ) || variant.fields.is_empty()
+                            {
+                                continue;
+                            }
+                            let fields = variant
+                                .fields
+                                .iter()
+                                .map(|field| match &field.r#type {
+                                    Some(ty) => self
+                                        .value(ty, home, depth + 1)
+                                        .map(|value| format!("{}: {value};", field.name)),
+                                    None => none(),
+                                })
+                                .collect::<Result<Vec<_>, _>>();
+                            if let Ok(fields) = fields {
+                                return Ok(format!(
+                                    "{name}.{} {{ {} }}",
+                                    variant.name,
+                                    fields.join(" ")
+                                ));
+                            }
+                        }
+                        none()
+                    }
                     _ => none(),
                 }
             }
@@ -707,8 +763,10 @@ impl Values<'_> {
         }
     }
 
-    /// `Type.new(…)` when the type has a `new` that takes no receiver and
-    /// a value for each of its parameters.
+    /// A call that makes a value of the type `module:name`, so an example
+    /// needs no field the type keeps private: `Type.new(…)`, else the first
+    /// function of the type with no receiver that gives the type, else the
+    /// first that gives an `Option` of it, unwrapped.
     fn constructor(
         &self,
         module: &str,
@@ -716,20 +774,64 @@ impl Values<'_> {
         home: &str,
         depth: u8,
     ) -> Result<Option<String>, String> {
-        let key = SymbolKey {
-            module: Vec::new(),
-            name: SymbolKey::member_name(name, "new"),
-            kind: SymbolKind::Method,
-        };
-        let Some(info) = self
+        let prefix = SymbolKey::member_name(name, "");
+        let functions: Vec<&SymbolInfo> = self
             .checked
             .model
             .symbols
             .iter()
-            .find(|info| info.symbol.module == module && info.symbol.name == key.name)
-        else {
-            return Ok(None);
+            .filter(|info| {
+                info.symbol.module == module
+                    && info.symbol.kind == crate::semantic::SemanticSymbolKind::Method
+                    && info.symbol.name.starts_with(&prefix)
+            })
+            .collect();
+        let new = SymbolKey::member_name(name, "new");
+        if let Some(info) = functions.iter().find(|info| info.symbol.name == new) {
+            return self.call(info, home, depth);
+        }
+        for unwrap in [false, true] {
+            for info in &functions {
+                let Some(signature) = &info.signature else {
+                    continue;
+                };
+                let gives = |ty: &TypeExpr| matches!(ty, TypeExpr::Named { module: m, name: n, .. } if m == module && n == name);
+                let fits = if unwrap {
+                    matches!(&signature.result, TypeExpr::Named { module: m, name: n, arguments }
+                        if m == crate::project::PRELUDE_MODULE && n == "Option"
+                            && matches!(arguments.first(), Some(TypeArgument::Type(ty)) if gives(ty)))
+                } else {
+                    gives(&signature.result)
+                };
+                if !fits || self.has_receiver(info) {
+                    continue;
+                }
+                if let Ok(Some(call)) = self.call(info, home, depth) {
+                    return Ok(Some(if unwrap {
+                        format!("{call} |> Option.unwrap()")
+                    } else {
+                        call
+                    }));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether the method `info` takes a receiver.
+    fn has_receiver(&self, info: &SymbolInfo) -> bool {
+        let key = SymbolKey {
+            module: info.symbol.module.split(':').map(str::to_owned).collect(),
+            name: info.symbol.name.clone(),
+            kind: SymbolKind::Method,
         };
+        crate::semantic::function_for_symbol(&self.checked.resolved, &key)
+            .is_none_or(|function| function.declared_receiver().is_some())
+    }
+
+    /// `Type.function(…)` with a value for each parameter, or `None` when a
+    /// parameter is `mut`.
+    fn call(&self, info: &SymbolInfo, home: &str, depth: u8) -> Result<Option<String>, String> {
         let Some(signature) = &info.signature else {
             return Ok(None);
         };
@@ -742,7 +844,11 @@ impl Values<'_> {
             let ty = stand_in(&self.complete(&parameter.r#type), &substitutions);
             arguments.push(self.value(&ty, home, depth + 1)?);
         }
-        Ok(Some(format!("{name}.new({})", arguments.join(", "))))
+        Ok(Some(format!(
+            "{}({})",
+            info.symbol.name,
+            arguments.join(", ")
+        )))
     }
 
     /// `ty` as source, when the example's module can name it.

@@ -42,10 +42,10 @@ impl TypeChecker<'_> {
     /// thread.
     pub(crate) fn leaving_captures(&mut self) {
         let mut sites = Sites::default();
-        let functions = self.declarations.functions.clone();
+        let functions = std::rc::Rc::clone(&self.declarations.functions);
         let mut move_parameters = BTreeMap::new();
         let mut names = BTreeMap::new();
-        for entry in &functions {
+        for entry in functions.iter() {
             let module = &self.project.modules[entry.module_index];
             for (position, parameter) in entry.function.parameters.iter().enumerate() {
                 if parameter.mode == ParameterMode::Move {
@@ -54,7 +54,7 @@ impl TypeChecker<'_> {
                 }
             }
         }
-        for entry in &functions {
+        for entry in functions.iter() {
             let Some(body) = &entry.function.body else {
                 continue;
             };

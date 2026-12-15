@@ -49,6 +49,19 @@ fn usage(sai: &Sai, name: &str, kind: &str) -> Value {
     result["usage"].clone()
 }
 
+/// The usage of the prelude method `name`.
+fn prelude_usage(sai: &Sai, name: &str) -> Value {
+    let result = call(
+        sai,
+        "symbol.inspect",
+        json!({
+            "symbol": { "module": "core", "name": name, "kind": "method" },
+            "examples": true
+        }),
+    );
+    result["usage"].clone()
+}
+
 fn mistake_codes(usage: &Value) -> Vec<String> {
     usage["mistakes"]
         .as_array()
@@ -90,6 +103,66 @@ fn accepts_a_checked_example_for_a_generic_function() {
     assert!(example.contains("largest(a, b)"), "{example}");
 }
 
+// 04 §11.03.08: a field of a generic record gets a value of the type's
+// argument, here `f64` for `T: Float`, not the stand-in.
+#[test]
+fn accepts_a_checked_example_for_a_method_of_a_generic_record() {
+    let project = TempProject::new("sai");
+    project.write(
+        "types/main.srd",
+        "type Pair<T> = { left: T; right: T; }\n\nimpl<T: Float> Pair<T> = {\n  let total(this): T;\n}\n",
+    );
+    project.write(
+        "src/main.sr",
+        "impl<T: Float> Pair<T> = {\n  let total(this) { return this.left + this.right; }\n}\n\nlet main(): i32 { return 0; }\n",
+    );
+    let usage = usage(&sai(&project), "Pair.total", "method");
+    let example = usage["example"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{usage:?}"));
+    assert!(
+        example.contains("Pair { left: 0.0; right: 0.0; }"),
+        "{example}"
+    );
+}
+
+// A record whose fields the example can't name is built by one of its
+// own functions: one that gives the type, or else an `Option` of it.
+#[test]
+fn accepts_an_example_built_by_a_constructor_when_the_fields_are_private() {
+    let project = TempProject::with_source("sai", "let main(): i32 { return 0; }\n");
+    let model = sai(&project);
+    for (name, built) in [
+        ("Duration.asMillis", "= Duration."),
+        ("Date.weekday", "= Date."),
+        ("Time.hour", "Time.of(0, 0, 0, 0) |> Option.unwrap()"),
+    ] {
+        let usage = prelude_usage(&model, name);
+        let example = usage["example"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{name}: {usage:?}"));
+        assert!(
+            example.contains(built) && !example.contains('{'),
+            "{name}: {example}"
+        );
+    }
+}
+
+// An array is its length of one value, and a union with no unit variant
+// is built by a variant with fields.
+#[test]
+fn accepts_an_example_value_for_an_array_and_a_union_with_fields() {
+    let project = TempProject::with_source("sai", "let main(): i32 { return 0; }\n");
+    let usage = prelude_usage(&sai(&project), "IpAddress.isLoopback");
+    let example = usage["example"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{usage:?}"));
+    assert!(
+        example.contains("IpAddress.V4 { bytes: [0, 0, 0, 0]; }"),
+        "{example}"
+    );
+}
+
 #[test]
 fn accepts_call_marks_in_an_example() {
     let project = project();
@@ -112,7 +185,10 @@ fn accepts_an_example_left_out_with_its_reason() {
     let reason = usage["reason"]
         .as_str()
         .unwrap_or_else(|| panic!("{usage:?}"));
-    assert!(reason.contains("Pointer"), "names the type {reason}");
+    assert!(
+        reason.to_lowercase().contains("pointer"),
+        "names the type {reason}"
+    );
 }
 
 #[test]

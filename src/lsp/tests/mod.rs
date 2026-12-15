@@ -1435,7 +1435,7 @@ fn accepts_hover_shows_a_view_let_and_a_parameter_mode() {
 // blocks a missing one.
 #[test]
 fn accepts_hover_shows_derived_traits() {
-    let types = "type Ledger = { owner: String; count: u32; }";
+    let types = "type Ledger = { tags: Vec<u8>; count: u32; }";
     let source = "let copyOf(l: Ledger): Ledger { return l.clone(); }\n\
                   let main(): i32 { return 0; }\n";
     let project = TempProject::with_files("lsp-hover-derived", types, source);
@@ -1444,7 +1444,7 @@ fn accepts_hover_shows_derived_traits() {
     open(&mut server, &uri, source);
     let ledger = hover_in(&mut server, &uri, source, "Ledger)");
     assert!(
-        ledger.contains("derived: `Clone`, `Eq`, `Show`; no `Ord`: its field `owner`"),
+        ledger.contains("derived: `Clone`, `Eq`;") && ledger.contains("no `Ord`: its field `tags`"),
         "the derived traits and the blocker {ledger}"
     );
 }

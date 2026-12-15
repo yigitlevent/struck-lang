@@ -24,22 +24,30 @@ mod derived;
 mod destructor;
 mod encoding;
 mod ffi_tables;
+mod files;
 mod generic;
 mod io;
+mod json;
 mod literals;
 mod loops;
+mod maps;
 mod math;
 mod nominal;
+mod packages;
 mod parallel;
 mod pattern;
 mod performance;
 mod pipelines;
 mod pointers;
 mod process;
+mod program_cache;
+mod runtime_object;
 mod sequences;
 mod shared;
 mod show;
 mod tables;
+mod targets;
+mod text;
 mod threads;
 mod traits;
 mod try_operator;
@@ -136,6 +144,20 @@ fn same_within_memory(
 /// level and returns the interpreter's result and destruction log, after
 /// checking that every native run did the same. `None` when `clang` is
 /// missing.
+/// Runs the conformance fixture at `fixture` (`maps/valid/<name>`) both
+/// ways and checks what `main` returns.
+fn returns_fixture(fixture: &str, value: &str) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/conformance")
+        .join(fixture);
+    let types = std::fs::read_to_string(root.join("types/main.srd")).unwrap_or_default();
+    let source = std::fs::read_to_string(root.join("src/main.sr")).unwrap();
+    let project = TempProject::with_files("native", &types, &source);
+    if let Some((did, _)) = compare_project(&project) {
+        assert_eq!(did, Did::Returned(value.to_owned()), "{fixture}: {did:?}");
+    }
+}
+
 fn compare_project(project: &TempProject) -> Option<Ran> {
     compare_within(project, None)
 }
@@ -156,8 +178,9 @@ fn compare_printing(
 
 /// What a native run is given for the interpreter's `inputs`: the lines
 /// on standard input, the files in its folder, the arguments and the
-/// variables, and the clock and the entropy seed as `STRUCK_CLOCK`
-/// (`start,step`) and `STRUCK_ENTROPY`, which only a harness build reads
+/// variables, the clock and the entropy seed as `STRUCK_CLOCK`
+/// (`start,step`) and `STRUCK_ENTROPY`, and the hosts as `STRUCK_HOSTS` (a
+/// line a host: its name, then its addresses), which only a harness build reads
 /// (04 §11.01.06 "Run inputs").
 fn process_inputs(inputs: &RunInputs) -> ProcessInputs {
     let mut environment: Vec<(String, String)> = inputs
@@ -170,6 +193,17 @@ fn process_inputs(inputs: &RunInputs) -> ProcessInputs {
         format!("{},{}", inputs.clock.start, inputs.clock.step),
     ));
     environment.push(("STRUCK_ENTROPY".to_owned(), inputs.entropy.to_string()));
+    let hosts: Vec<String> = inputs
+        .hosts
+        .iter()
+        .map(|(name, addresses)| {
+            std::iter::once(name.as_str())
+                .chain(addresses.iter().map(String::as_str))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect();
+    environment.push(("STRUCK_HOSTS".to_owned(), hosts.join("\n")));
     ProcessInputs {
         stdin: inputs
             .lines
@@ -184,7 +218,76 @@ fn process_inputs(inputs: &RunInputs) -> ProcessInputs {
         arguments: inputs.arguments.clone(),
         environment,
         program: None,
+        target: None,
     }
+}
+
+/// Runs each conformance fixture of `concern` that pins a run, at least
+/// `at_least` of them, natively and in the interpreter with its run inputs
+/// (04 §11.01.06), and checks both against the pinned result.
+fn compare_concern(concern: &str, at_least: usize) {
+    compare_pinned_runs(Some(concern), None, at_least);
+}
+
+/// Runs each conformance fixture that pins a run, of `concern` or of every
+/// concern, at least `at_least` of them, built for `target` (this
+/// machine's when `None`) and in the interpreter with its run inputs
+/// (04 §11.01.06): the two must agree, and a pinned value is what both
+/// return.
+fn compare_pinned_runs(
+    concern: Option<&str>,
+    target: Option<&'static crate::layout::Target>,
+    at_least: usize,
+) {
+    if !clang_available() {
+        eprintln!("skipping native runs: clang is not on PATH");
+        return;
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/conformance");
+    let manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join("manifest.json")).unwrap())
+            .unwrap();
+    let fixtures: Vec<&serde_json::Value> = manifest["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|fixture| {
+            fixture["run"].is_object()
+                && concern.is_none_or(|concern| fixture["concern"] == concern)
+        })
+        .collect();
+    assert!(
+        fixtures.len() >= at_least,
+        "the {concern:?} fixtures: {}",
+        fixtures.len()
+    );
+    crate::test_support::for_each_fixture(
+        &fixtures,
+        |fixture| fixture["id"].as_str().unwrap_or("?").to_owned(),
+        |fixture| {
+            let dir = root.join(
+                fixture["source"]
+                    .as_str()
+                    .unwrap()
+                    .trim_start_matches("tests/fixtures/conformance/")
+                    .trim_end_matches("/src/main.sr"),
+            );
+            let inputs: RunInputs = std::fs::read_to_string(dir.join("inputs.json"))
+                .map(|text| serde_json::from_str(&text).unwrap())
+                .unwrap_or_default();
+            let budget = fixture["run"]["budget"]
+                .as_u64()
+                .map(|budget| budget as usize);
+            let loaded = load_project(&dir).unwrap();
+            let ran = on_large_stack(move || {
+                compare_checked_on(&check_project(loaded), budget, &inputs, target)
+            });
+            let pinned = fixture["run"]["returns"].as_str();
+            if let (Some((did, _, _)), Some(pinned)) = (ran, pinned) {
+                assert_eq!(did, Did::Returned(pinned.to_owned()), "{}", fixture["id"]);
+            }
+        },
+    );
 }
 
 /// [`compare_printing`], both runs given `inputs`.
@@ -199,64 +302,88 @@ fn compare_given(
         return None;
     }
     let loaded = load_project(project.path()).unwrap();
-    on_large_stack(move || {
-        let checked = check_project(loaded);
-        let errors: Vec<_> = checked
-            .analysis
-            .diagnostics
-            .iter()
-            .filter(|diagnostic| diagnostic.severity == crate::diagnostic::Severity::Error)
-            .collect();
-        assert!(errors.is_empty(), "the program must check: {errors:?}");
-        // The two move analyses agree on every local both drop.
-        if let Ok(program) = crate::lower::lower(&checked, "main") {
-            let differences = crate::lower::crosscheck::drop_disagreements(&checked, &program);
-            assert!(
-                differences.is_empty(),
-                "the ownership pass and drop elaboration disagree: {differences:#?}"
-            );
-        }
-        let run = run_with_inputs(
-            &checked,
-            "main",
-            Limits {
-                budget,
-                ..Limits::default()
-            },
-            &inputs,
+    on_large_stack(move || compare_checked(&check_project(loaded), budget, &inputs))
+}
+
+/// [`compare_given`] for a project checked already, on a large stack.
+fn compare_checked(
+    checked: &CheckedProject,
+    budget: Option<usize>,
+    inputs: &RunInputs,
+) -> Option<(Did, Vec<String>, Vec<String>)> {
+    compare_checked_on(checked, budget, inputs, None)
+}
+
+/// [`compare_checked`] built for `target`, under its emulator when it isn't
+/// this machine's; this machine's when `None`.
+fn compare_checked_on(
+    checked: &CheckedProject,
+    budget: Option<usize>,
+    inputs: &RunInputs,
+    target: Option<&'static crate::layout::Target>,
+) -> Option<(Did, Vec<String>, Vec<String>)> {
+    let errors: Vec<_> = checked
+        .analysis
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == crate::diagnostic::Severity::Error)
+        .collect();
+    assert!(errors.is_empty(), "the program must check: {errors:?}");
+    // The two move analyses agree on every local both drop.
+    if let Ok(program) = crate::lower::lower(checked, "main") {
+        let differences = crate::lower::crosscheck::drop_disagreements(checked, &program);
+        assert!(
+            differences.is_empty(),
+            "the ownership pass and drop elaboration disagree: {differences:#?}"
         );
-        let expected = Did::of_run(&run);
-        let mut given = process_inputs(&inputs);
-        given.program = Some(checked.program_name());
-        for level in ["-O0", "-O2"] {
-            let native = build_and_run_given(&checked, "main", level, budget, &given)
-                .unwrap_or_else(|error| panic!("{level}: {error}"));
-            let got = Did::of_native(&native).unwrap_or_else(|| {
-                panic!("{level}: the program neither returned, aborted nor exited: {native:?}")
-            });
-            let short = run
-                .short_of_memory
-                .filter(|_| crate::opt::Passes::for_level(level).elide);
-            let (printed, destroyed) = (native.printed(), native.destroyed());
-            let checked = same_within_memory(
-                &Seen {
-                    did: &expected,
-                    printed: &run.printed,
-                    destroyed: &run.destroyed,
-                },
-                &Seen {
-                    did: &got,
-                    printed: &printed,
-                    destroyed: &destroyed,
-                },
-                short,
-            );
-            if let Err(why) = checked {
-                panic!("{level}: native and interpreted runs differ: {why}; {native:?}");
-            }
+    }
+    let run = run_with_inputs(
+        checked,
+        "main",
+        Limits {
+            budget,
+            ..Limits::default()
+        },
+        inputs,
+    );
+    let expected = Did::of_run(&run);
+    let mut given = process_inputs(inputs);
+    given.program = Some(checked.program_name());
+    given.target = target;
+    for level in ["-O0", "-O2"] {
+        let native = build_and_run_given(checked, "main", level, budget, &given)
+            .unwrap_or_else(|error| panic!("{level}: {error}"));
+        let got = Did::of_native(&native).unwrap_or_else(|| {
+            panic!("{level}: the program neither returned, aborted nor exited: {native:?}")
+        });
+        let short = run
+            .short_of_memory
+            .filter(|_| crate::opt::Passes::for_level(level).elide);
+        let (printed, destroyed) = (native.printed(), native.destroyed());
+        let checked = same_within_memory(
+            &Seen {
+                did: &expected,
+                printed: &run.printed,
+                destroyed: &run.destroyed,
+            },
+            &Seen {
+                did: &got,
+                printed: &printed,
+                destroyed: &destroyed,
+            },
+            short,
+        );
+        if let Err(why) = checked {
+            panic!("{level}: native and interpreted runs differ: {why}; {native:?}");
         }
-        Some((expected, run.destroyed, run.printed))
-    })
+        assert_eq!(native.output(), run.output, "{level}: standard output");
+        assert_eq!(native.errors(), run.errors, "{level}: standard error");
+        assert_eq!(
+            native.changed_files, run.changed_files,
+            "{level}: the files the run made or changed"
+        );
+    }
+    Some((expected, run.destroyed, run.printed))
 }
 
 fn compare(source: &str) -> Option<Ran> {

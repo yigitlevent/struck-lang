@@ -51,6 +51,8 @@ pub(super) struct Outcome {
     pub errors: Vec<String>,
     pub artifact: Option<PathBuf>,
     pub rebuilt: bool,
+    /// Why a build that succeeded wrote nothing.
+    pub note: Option<String>,
 }
 
 impl Outcome {
@@ -60,6 +62,7 @@ impl Outcome {
             errors,
             artifact: None,
             rebuilt: false,
+            note: None,
         }
     }
 }
@@ -89,6 +92,7 @@ pub(super) fn run(request: Request) -> ExitCode {
             "errors": outcome.errors,
             "artifact": outcome.artifact,
             "rebuilt": outcome.rebuilt,
+            "note": outcome.note,
         });
         outln!("{result}");
     } else {
@@ -108,6 +112,9 @@ pub(super) fn run(request: Request) -> ExitCode {
                 "up to date"
             };
             outln!("{verb} {}", artifact.display());
+        }
+        if let Some(note) = &outcome.note {
+            outln!("{note}");
         }
     }
     ExitCode::from(u8::from(failed))
@@ -179,9 +186,21 @@ fn build(root: &Path, project: crate::project::Project, request: Request) -> Out
         let library = manifest.is_some_and(|manifest| {
             manifest.kind == crate::project::manifest::ProjectKind::Library
         });
-        let emit = request
-            .emit
-            .unwrap_or(if library { Emit::Obj } else { Emit::Exe });
+        // 05 §14.01.05: a library ships as source.
+        if library && request.emit.is_none() {
+            return Outcome {
+                diagnostics,
+                errors: Vec::new(),
+                artifact: None,
+                rebuilt: false,
+                note: Some(
+                    "a library ships as source, so there is nothing to build; \
+                     `--emit obj` writes an object file for a C program"
+                        .to_owned(),
+                ),
+            };
+        }
+        let emit = request.emit.unwrap_or(Emit::Exe);
         let options = BuildOptions {
             target,
             output: match emit {
@@ -221,6 +240,7 @@ fn build(root: &Path, project: crate::project::Project, request: Request) -> Out
                 errors: Vec::new(),
                 artifact: Some(artifact),
                 rebuilt: false,
+                note: None,
             };
         }
         if let Some(folder) = artifact
@@ -260,6 +280,7 @@ fn build(root: &Path, project: crate::project::Project, request: Request) -> Out
             errors: Vec::new(),
             artifact: Some(artifact),
             rebuilt: true,
+            note: None,
         }
     })
 }
@@ -286,7 +307,7 @@ fn stamp_file(artifact: &Path) -> PathBuf {
 /// The stamp of a build: one `key value` line each, the inputs `clang`
 /// reads folded into one hash.
 fn stamp(ir: &str, options: &BuildOptions, mode: Mode, emit: Emit, root: &Path) -> String {
-    let mut hash = Fnv::default();
+    let mut hash = crate::native::Fnv::default();
     hash.add(ir.as_bytes());
     hash.add(crate::native::RUNTIME.as_bytes());
     for file in &options.link.files {
@@ -301,17 +322,7 @@ fn stamp(ir: &str, options: &BuildOptions, mode: Mode, emit: Emit, root: &Path) 
         Emit::Obj => "obj",
     };
     // `clang`'s own version line: a new `clang` rebuilds too.
-    let clang = std::process::Command::new("clang")
-        .arg("--version")
-        .output()
-        .ok()
-        .and_then(|output| {
-            String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .next()
-                .map(str::to_owned)
-        })
-        .unwrap_or_default();
+    let clang = crate::native::clang_version();
     format!(
         "compiler {}\nclang {clang}\ntarget {}\nmode {}\noptimize {}\nemit {emit}\ninputs {:016x}\n",
         crate::VERSION,
@@ -320,25 +331,6 @@ fn stamp(ir: &str, options: &BuildOptions, mode: Mode, emit: Emit, root: &Path) 
         options.optimize,
         hash.0
     )
-}
-
-/// 64-bit FNV-1a: stable across Rust releases, unlike `DefaultHasher`.
-/// Each input is length-prefixed so neighbors can't run together.
-struct Fnv(u64);
-
-impl Default for Fnv {
-    fn default() -> Self {
-        Self(0xcbf2_9ce4_8422_2325)
-    }
-}
-
-impl Fnv {
-    fn add(&mut self, bytes: &[u8]) {
-        for byte in (bytes.len() as u64).to_le_bytes().iter().chain(bytes) {
-            self.0 ^= u64::from(*byte);
-            self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
-        }
-    }
 }
 
 /// A failed link as diagnostics: F0001 for each undefined symbol, at the

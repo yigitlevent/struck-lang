@@ -308,25 +308,6 @@ impl<'a> Visitor<'a> for Scan<'a> {
                 then_block,
                 else_block,
             } => self.branches(condition, then_block, Some(else_block)),
-            ExpressionKind::Conditional {
-                condition,
-                then_value,
-                else_value,
-            } => {
-                self.visit_expression(condition);
-                let then_guard = Guard {
-                    condition,
-                    holds: true,
-                    end: then_value.span.end,
-                };
-                self.guarded(then_guard, |scan| scan.visit_expression(then_value));
-                let else_guard = Guard {
-                    condition,
-                    holds: false,
-                    end: else_value.span.end,
-                };
-                self.guarded(else_guard, |scan| scan.visit_expression(else_value));
-            }
             ExpressionKind::Unary {
                 operator: UnaryOperator::BorrowMutable,
                 operand,

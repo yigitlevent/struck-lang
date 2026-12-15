@@ -123,7 +123,8 @@ fn accepts_every_code_block_of_the_agents_template() {
         "the examples check without diagnostics {:?}",
         checked.analysis.diagnostics
     );
-    let report = super::test::collect(&project.0, None).expect("the project checks");
+    let report = super::test::collect(&project.0, None, &super::test::Options::default())
+        .expect("the project checks");
     let shown = super::test::human(&report);
     assert!(
         report.exit_code() == 0 && shown.ends_with("ran 2 · failed 0 · not run 0\n"),
@@ -139,7 +140,8 @@ fn accepts_the_init_files_with_their_tests_passing() {
             project.write(path, &text);
         }
     }
-    let report = super::test::collect(&project.0, None).expect("the project checks");
+    let report = super::test::collect(&project.0, None, &super::test::Options::default())
+        .expect("the project checks");
     let shown = super::test::human(&report);
     assert!(
         report.exit_code() == 0 && shown.ends_with("ran 1 · failed 0 · not run 0\n"),
@@ -202,6 +204,7 @@ fn accepts_a_backend_error_at_its_line_and_column_counted_as_an_error() {
         errors: vec![line],
         artifact: None,
         rebuilt: false,
+        note: None,
     };
     assert_eq!(super::build::summary(&outcome), "1 error");
 }
@@ -264,7 +267,8 @@ fn accepts_struck_test_with_all_tests_passing() {
          test \"two\" {\n    assert(square(2) == 4);\n}\n\n\
          @effects(io)\ntest \"printed\" {\n    print(\"hello\");\n    assert(square(3) == 9);\n}\n",
     );
-    let report = super::test::collect(&project.0, None).expect("the project checks");
+    let report = super::test::collect(&project.0, None, &super::test::Options::default())
+        .expect("the project checks");
     let shown = super::test::human(&report);
     assert!(
         shown.ends_with("ran 3 · failed 0 · not run 0\n"),
@@ -285,7 +289,8 @@ fn rejects_struck_test_with_a_failing_effectful_test() {
         "test \"one\" {\n    assert(square(1) == 1);\n}\n\n\
          @effects(io)\ntest \"noisy\" {\n    print(\"hello\");\n    assert(square(3) == 10);\n}\n",
     );
-    let report = super::test::collect(&project.0, None).expect("the project checks");
+    let report = super::test::collect(&project.0, None, &super::test::Options::default())
+        .expect("the project checks");
     let shown = super::test::human(&report);
     let expected = "FAIL tests/main.tests.sr:6 \"noisy\"\n\
                     \x20 assert(square(3) == 10)\n\
@@ -320,7 +325,8 @@ fn accepts_the_failed_assert_block_the_design_page_shows() {
         SQUARE,
         "test \"square of three\" {\n  assert(square(3) == 10);\n}\n",
     );
-    let report = super::test::collect(&project.0, None).expect("the project checks");
+    let report = super::test::collect(&project.0, None, &super::test::Options::default())
+        .expect("the project checks");
     let shown = super::test::human(&report);
     assert!(
         shown.starts_with(block),
@@ -330,7 +336,11 @@ fn accepts_the_failed_assert_block_the_design_page_shows() {
 
 #[test]
 fn accepts_a_test_reaching_ffi_through_helpers_as_needing_a_native_run() {
-    // Nothing states `unsafe`: the test's computed set has it (03 §09.03).
+    if !crate::native::clang_available() {
+        return;
+    }
+    // Nothing states `unsafe`: the test's computed set has it (03 §09.03),
+    // so it runs natively, linking the C file that defines `add`.
     let project = test_project(
         "cli-test-native-computed",
         "extern \"C\" {\n    @effects() import let add(a: i32, b: i32): i32;\n}\n\n\
@@ -338,64 +348,42 @@ fn accepts_a_test_reaching_ffi_through_helpers_as_needing_a_native_run() {
          let outer(): i32 {\n    return caller();\n}\n",
         "test \"through helpers\" {\n    assert(outer() == 3);\n}\n",
     );
-    let report = super::test::collect(&project.0, None).expect("the project checks");
+    project.write("c/add.c", "int add(int a, int b) { return a + b; }\n");
+    let options = super::test::Options {
+        link: vec![project.0.join("c/add.c")],
+        ..super::test::Options::default()
+    };
+    let report = super::test::collect(&project.0, None, &options).expect("the project checks");
     let shown = super::test::human(&report);
     assert!(
-        shown.contains("\"through helpers\": needs a native run"),
-        "a helper's extern call needs a native run {shown}"
+        shown.ends_with("ran 1 · failed 0 · not run 0\n"),
+        "a helper's extern call runs natively {shown}"
     );
 }
 
 #[test]
-fn accepts_a_test_needing_a_native_run_as_not_run() {
+fn rejects_a_native_test_whose_c_symbol_is_not_linked() {
+    if !crate::native::clang_available() {
+        return;
+    }
     let project = test_project(
         "cli-test-native",
         "extern \"C\" {\n    @effects() import let add(a: i32, b: i32): i32;\n}\n\n\
          let caller(): i32 {\n    unsafe {\n        return add(1, 2);\n    }\n    return 0;\n}\n",
         "@effects(unsafe)\ntest \"through C\" {\n    assert(caller() == 3);\n}\n",
     );
-    let report = super::test::collect(&project.0, None).expect("the project checks");
+    let report = super::test::collect(&project.0, None, &super::test::Options::default())
+        .expect("the project checks");
     let shown = super::test::human(&report);
     assert!(
-        shown.contains("not run tests/main.tests.sr:2 \"through C\": needs a native run"),
-        "an extern call needs a native run {shown}"
+        shown.contains("FAIL tests/main.tests.sr:2 \"through C\"")
+            && shown.contains("no linked object defines `add`"),
+        "the link failure fails the test {shown}"
     );
     assert!(
-        shown.ends_with("ran 0 · failed 0 · not run 1\n"),
-        "{shown:?}"
+        shown.ends_with("ran 1 · failed 1 · not run 0\n"),
+        "the summary {shown}"
     );
-    assert_eq!(report.exit_code(), 0, "{shown}");
-}
-
-#[test]
-fn accepts_struck_test_json() {
-    let project = test_project(
-        "cli-test-json",
-        SQUARE,
-        "test \"one\" {\n    assert(square(1) == 1);\n}\n\n\
-         test \"two\" {\n    assert(square(2) == 5);\n}\n",
-    );
-    let report = super::test::through_sai(&project.0, None).expect("the project checks");
-    let json = serde_json::to_value(&report).expect("JSON");
-    assert_eq!(
-        (&json["ran"], &json["failed"], &json["not_run"]),
-        (
-            &serde_json::json!(2),
-            &serde_json::json!(1),
-            &serde_json::json!(0)
-        ),
-        "the counts {json}"
-    );
-    let failed = &json["tests"][1];
-    assert_eq!(failed["name"], "two", "{json}");
-    assert_eq!(failed["outcome"], "failed", "{json}");
-    assert_eq!(
-        (&failed["left"], &failed["right"]),
-        (&serde_json::json!("4"), &serde_json::json!("5")),
-        "the sides {json}"
-    );
-    assert_eq!(failed["path"], "tests/main.tests.sr", "{json}");
-    assert_eq!(failed["line"], 5, "{json}");
 }
 
 // 05 §14.01.01: a new project has `assets/` with the Struck icon, from
@@ -421,6 +409,77 @@ fn accepts_a_new_project_with_an_assets_folder() {
         checked.analysis.diagnostics.is_empty(),
         "{:?}",
         checked.analysis.diagnostics
+    );
+}
+
+// 05 §14.01.01: `--kind library` writes a library with no `main` and no
+// `start` script, which checks and tests clean.
+#[test]
+fn accepts_a_library_init_that_checks_and_tests_clean() {
+    use super::init::Kind;
+    let project = TempProject::new("init-library");
+    let root = project.path().join("shapes");
+    let files = super::init::files_of("shapes", Kind::Library, false);
+    super::init::write(&root, &files).expect("written");
+    let manifest = std::fs::read_to_string(root.join("struck.json")).expect("a manifest");
+    let parsed = crate::project::manifest::parse_manifest(&manifest).expect("it validates");
+    assert!(
+        parsed.kind == crate::project::manifest::ProjectKind::Library
+            && !parsed.scripts.iter().any(|(name, _)| name == "start"),
+        "a library with no `start` script {parsed:?}"
+    );
+    assert!(
+        !root.join("src/main.sr").exists() && !root.join(".github").exists(),
+        "no `main` module and no workflow without `-g`"
+    );
+    let loaded = crate::project::load_project(&root).expect("loads");
+    let checked = crate::driver::check_project(loaded);
+    assert!(
+        checked.analysis.diagnostics.is_empty(),
+        "{:?}",
+        checked.analysis.diagnostics
+    );
+    let report = super::test::collect(&root, None, &super::test::Options::default())
+        .expect("the project checks");
+    let shown = super::test::human(&report);
+    assert!(
+        report.exit_code() == 0 && shown.ends_with("ran 1 · failed 0 · not run 0\n"),
+        "the example test passes {shown}"
+    );
+}
+
+// 05 §14.01.01: both kinds state the running compiler's line in `struck`.
+#[test]
+fn accepts_the_running_compiler_line_in_each_kind() {
+    use super::init::Kind;
+    for kind in [Kind::Binary, Kind::Library] {
+        let files = super::init::files_of("demo", kind, false);
+        let manifest = std::str::from_utf8(&files[0].1).expect("text");
+        let parsed = crate::project::manifest::parse_manifest(manifest).expect("it validates");
+        assert_eq!(
+            parsed.struck.as_ref().map(|(line, _)| line.as_str()),
+            Some(crate::project::packages::compiler_line().as_str()),
+            "{kind:?} states the compiler's line {manifest}"
+        );
+    }
+}
+
+// 05 §14.01.01: `-g` writes the release workflow, which installs the
+// version of `struck` that ran `init`.
+#[test]
+fn accepts_a_release_workflow_with_the_running_version() {
+    use super::init::Kind;
+    let files = super::init::files_of("shapes", Kind::Library, true);
+    let (_, workflow) = files
+        .iter()
+        .find(|(path, _)| *path == ".github/workflows/release.yml")
+        .expect("a workflow");
+    let workflow = std::str::from_utf8(workflow).expect("text");
+    assert!(
+        workflow.contains(&format!("STRUCK_VERSION: {}\n", crate::VERSION))
+            && workflow.contains("run: struck package install")
+            && workflow.contains("gh release create"),
+        "{workflow}"
     );
 }
 
@@ -467,5 +526,34 @@ fn accepts_a_missing_trait_method_rendered_with_its_line_and_column() {
             && line.contains("<core>/prelude.srd:")
             && !line.contains('@')),
         "the T0040 rendering {shown:?}"
+    );
+}
+
+#[test]
+fn accepts_the_same_struck_test_json_with_native() {
+    if !crate::native::clang_available() {
+        return;
+    }
+    let project = test_project(
+        "cli-test-native-json",
+        SQUARE,
+        "test \"one\" {\n    print(\"one\");\n    assert(square(1) == 1);\n}\n\n\
+         test \"two\" {\n    assert(square(2) == 5);\n}\n",
+    );
+    let interpreted = super::test::through_sai(&project.0, None, &super::test::Options::default())
+        .expect("the project checks");
+    let native = super::test::through_sai(
+        &project.0,
+        None,
+        &super::test::Options {
+            native: true,
+            ..super::test::Options::default()
+        },
+    )
+    .expect("the project checks");
+    assert_eq!(
+        serde_json::to_value(&native).unwrap(),
+        serde_json::to_value(&interpreted).unwrap(),
+        "both ways give one report"
     );
 }

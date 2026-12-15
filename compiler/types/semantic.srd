@@ -1,0 +1,328 @@
+// The semantic model the SAI serves (07 §16.01): modules, symbols, types and
+// the facts the passes found.
+
+type ModuleInfo = {
+  pub module: String;
+  pub sourcePath: String;
+}
+
+type SymbolRef = {
+  pub module: String;
+  pub name: String;
+  pub kind: SemanticSymbolKind;
+}
+
+type SemanticSymbolKind =
+  | Type
+  | Function
+  | Value
+  | Method
+  | Variant
+  // A `trait` (schema 1.4.0).
+  | Trait;
+
+impl SemanticSymbolKind = {
+  when Copy;
+}
+
+// The direction of an `extern` item, as recorded for code generation.
+type ExternDirectionKind =
+  | Import
+  | Export;
+
+impl ExternDirectionKind = {
+  when Copy;
+}
+
+// A single item inside an `extern` block, capturing the ABI metadata code
+// generation needs to link or export the symbol without re-parsing source.
+type ExternItemInfo = {
+  pub module: String;
+  // The ABI declared by the enclosing `extern` block (e.g. `C`).
+  pub abi: String;
+  pub kind: SemanticSymbolKind;
+  pub direction: ExternDirectionKind;
+  pub name: String;
+  // The native symbol name: the `@link_name` override when present,
+  // otherwise the Struck name.
+  pub symbol: String;
+  // Whether the item is declared `mut` (imported data only; `false`
+  // otherwise).
+  pub mutable: bool;
+  pub declaration: Option<SourceRange>;
+}
+
+// A parameter's mode: `x: T`, `mut x: T` or `move x: T`.
+type ParameterModeName =
+  | Read
+  | Mut
+  | Move;
+
+impl ParameterModeName = {
+  when Copy;
+}
+
+type PassingMode =
+  | Value
+  | SharedBorrow
+  | MutableBorrow;
+
+impl PassingMode = {
+  when Copy;
+}
+
+type OwnershipInfo = {
+  pub parameters: Vec<OwnershipParameter>;
+  pub resultMode: ResultMode;
+  // From 1.45.0, on a method with a `this` or `mut this` receiver of the
+  // package: the fields of `this` a call lends (02 §06.01.08).
+  pub receiverFields: Option<ReceiverFields>;
+}
+
+// The fields of `this` a method's body reads and writes, or why a call lends
+// the whole receiver (02 §06.01.08).
+type ReceiverFields = {
+  pub reads: Vec<String>;
+  pub writes: Vec<String>;
+  pub whole: Option<String>;
+}
+
+type OwnershipParameter = {
+  pub name: String;
+  pub mode: PassingMode;
+  // From 1.44.0: the function gives the argument to another thread (03
+  // §09.02 "Closures that leave their scope").
+  pub onAThread: bool;
+}
+
+type ResultMode =
+  | Owned
+  | Borrowed
+  | Unit
+  | Unknown;
+
+impl ResultMode = {
+  when Copy;
+}
+
+type EffectInfo = {
+  pub status: EffectStatus;
+  pub names: Vec<String>;
+  // From 1.46.0, on a set computed from a body: where the body gets each
+  // effect (03 §09.03.02).
+  pub causes: Vec<EffectCauseInfo>;
+}
+
+// The first call, drop or use in a body that brings one effect.
+type EffectCauseInfo = {
+  pub effect: String;
+  // `calls `print``.
+  pub what: String;
+  pub range: SourceRange;
+}
+
+type EffectStatus =
+  | Known
+  | Unknown;
+
+impl EffectStatus = {
+  when Copy;
+}
+
+// One trait a type has, or lacks, from its parts (01 §05.04.07).
+type DerivedTraitInfo = {
+  pub traitName: String;
+  // Whether every part has it: for a generic type, where its arguments do.
+  pub derived: bool;
+  // The part that lacks it, when the type lacks it: "its field `owner`
+  // (`String`) has none".
+  pub blockedBy: Option<String>;
+}
+
+// Whether values may move to (`send`) or be shared between (`sync`) threads
+// (03 §10.01).
+type ThreadSafetyInfo = {
+  pub send: bool;
+  pub sync: bool;
+  // For each capability it lacks, the chain of parts behind it.
+  pub reasons: Vec<String>;
+}
+
+// How a `table` declaration stores its rows (02 §07.01).
+type TableInfo = {
+  // `@handles`: rows have stable generational handles.
+  pub handles: bool;
+  // `soa-per-variant` for a table of a union, one sub-table per variant;
+  // absent for a table of a record.
+  pub storage: Option<String>;
+  // `@sorted`: the key columns, in the order it names them (02 §07.02.06).
+  pub sorted: Vec<String>;
+}
+
+type TypeRef = {
+  pub module: String;
+  pub name: String;
+}
+
+type TypeDefinitionKind =
+  | Primitive
+  | Record
+  | Union
+  | Schema
+  // A `trait` (schema 1.4.0).
+  | Trait
+  // `type X = nominal T;` (01 §05.07).
+  | Nominal
+  // `type X = T;` (01 §05.08).
+  | Alias;
+
+impl TypeDefinitionKind = {
+  when Copy;
+}
+
+type PayloadKind =
+  | Unit
+  | Record
+  | Struct
+  | Literal;
+
+impl PayloadKind = {
+  when Copy;
+}
+
+type LiteralValue =
+  | Integer { value: String; suffix: Option<String> }
+  | Float { value: String; suffix: Option<String> }
+  | String { value: String }
+  | Character { value: String }
+  | Boolean { value: bool }
+
+// The whole model one check gives (07 §16.01).
+type SemanticModel = {
+  pub schemaVersion: String;
+  pub modules: Vec<ModuleInfo>;
+  pub symbols: Vec<SymbolInfo>;
+  pub externItems: Vec<ExternItemInfo>;
+  pub types: Vec<TypeInfo>;
+  pub expressions: Vec<ExpressionInfo>;
+  pub safetyFacts: Vec<SafetyFact>;
+  pub diagnostics: Vec<Diagnostic>;
+}
+
+type SymbolInfo = {
+  pub symbol: SymbolRef;
+  pub exported: bool;
+  pub typeExpr: Option<TypeExpr>;
+  pub signature: Option<SemanticSignature>;
+  pub ownership: OwnershipInfo;
+  pub effects: EffectInfo;
+  // The effects were computed from a body, not stated by an `@effects`;
+  // `symbol.inspect` gives it as `effects_declared` (1.21.0).
+  pub effectsComputed: bool;
+  pub constraints: Vec<String>;
+  pub declaration: Option<SourceRange>;
+  // The trait whose default body an impl inherits for this method (1.9.0).
+  pub inheritedFrom: Option<SymbolRef>;
+  // The trait a `when` section's method signature comes from, when the
+  // `.srd` doesn't write it (1.22.0).
+  pub signatureFrom: Option<SymbolRef>;
+}
+
+type SemanticSignature = {
+  pub parameters: Vec<SemanticSignatureParameter>;
+  pub result: TypeExpr;
+  // The parameters a returned view views, receiver included, as ownership
+  // inferred them (02 §06.01.01 rule 1; 1.20.0). Empty when the result
+  // isn't a view.
+  pub views: Vec<String>;
+}
+
+type SemanticSignatureParameter = {
+  pub name: String;
+  pub typeName: TypeExpr;
+  pub passing: PassingMode;
+  // The mode written before the name (02 §06.01.06; 1.20.0).
+  pub mode: Option<ParameterModeName>;
+}
+
+type TypeExpr =
+  | Primitive { name: String }
+  | Named { module: String; name: String; arguments: Vec<TypeArgument> }
+  | Reference { mutable: bool; target: Box<TypeExpr> }
+  | Function { parameters: Vec<TypeExpr>; result: Box<TypeExpr> }
+  // A lambda's own type (1.4.0): `lambda` is where the lambda (or the
+  // partial call that made it) is, so two closures with one signature stay
+  // apart, as diagnostics print them.
+  | Closure { lambda: SourceRange; parameters: Vec<TypeExpr>; result: Box<TypeExpr> }
+
+  | DynamicFunction { parameters: Vec<TypeExpr>; result: Box<TypeExpr>;
+    // The `@effects(...)` names, sorted.
+    effects: Vec<String>;
+    // `+ Send + Sync` (1.12.0, 03 §10.01): the capabilities it states,
+    // `Send` first.
+    capabilities: Vec<String> }
+
+  // `dyn Trait<A, Item = T>`: the trait, its arguments and its associated
+  // types by name.
+  | DynamicTrait { module: String; name: String; arguments: Vec<TypeArgument>; associated: OrderedMap<String, TypeExpr>;
+    // The drop `@effects(...)` names, sorted.
+    effects: Vec<String>;
+    // `+ Send + Sync` (1.12.0, 03 §10.01), as on `DynamicFunction`.
+    capabilities: Vec<String> }
+
+  // A type parameter inside its generic declaration, `T`.
+  | Parameter { name: String }
+  // `(A, B, …)` (1.6.0).
+  | Tuple { elements: Vec<TypeExpr> }
+  // `S.Item` (1.10.0, 01 §05.06): the associated type `associated` of the
+  // trait `module`/`name`, with its `arguments`, that the impl for `base`
+  // binds.
+  | Projection { base: Box<TypeExpr>; module: String; name: String; arguments: Vec<TypeArgument>; associated: String }
+
+type TypeArgument =
+  | Type { typeExpr: TypeExpr }
+  | IntegerConstant { integerConstant: String }
+
+type TypeInfo = {
+  pub typeName: TypeRef;
+  // The type's parameters in order (`Pair<T, U>`) (1.4.0).
+  pub typeParameters: Vec<String>;
+  pub kind: TypeDefinitionKind;
+  pub fields: Vec<FieldInfo>;
+  pub variants: Vec<VariantInfo>;
+  // A trait's associated types, in order (1.4.0).
+  pub associatedTypes: Vec<String>;
+  // The traits a type implements, with their arguments, sorted (1.4.0).
+  pub traits: Vec<TypeExpr>;
+  // A `table` declaration's storage options (1.6.0).
+  pub tableArgument: Option<TableInfo>;
+  // A declared type's `Send` and `Sync` (1.12.0, 03 §10.01).
+  pub threadSafety: Option<ThreadSafetyInfo>;
+  // A record's or union's derived traits, those no impl writes, in the
+  // order `Clone`, `Eq`, `Ord`, `Show` (1.24.0, 01 §05.04.07).
+  pub derivedTraits: Vec<DerivedTraitInfo>;
+  // A nominal type's base type (1.28.0, 01 §05.07).
+  pub base: Option<TypeExpr>;
+}
+
+type FieldInfo = {
+  pub name: String;
+  pub typeName: Option<TypeExpr>;
+  // `@flatten` on a table's field: one column per subfield (1.6.0).
+  pub flatten: bool;
+}
+
+type VariantInfo = {
+  pub name: String;
+  pub payloadKind: PayloadKind;
+  pub fields: Vec<FieldInfo>;
+  pub literalValue: Option<LiteralValue>;
+  // The variant's numeric code in decimal, written or implied, when its
+  // union has codes (1.6.0).
+  pub code: Option<String>;
+}
+
+type ExpressionInfo = {
+  pub range: SourceRange;
+  pub typeName: Option<TypeExpr>;
+}

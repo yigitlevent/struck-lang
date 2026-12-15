@@ -191,16 +191,6 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
                 self.expression(left, consume, sides);
                 self.expression(right, consume, sides);
             }
-            ExpressionKind::Conditional {
-                condition,
-                then_value,
-                else_value,
-            } => {
-                self.expression(condition, false, sides);
-                self.branch(&[&**then_value, &**else_value], |builder, value| {
-                    builder.expression(value, true, sides);
-                });
-            }
             ExpressionKind::Call { callee, arguments } => {
                 let arguments: Vec<&Expression> = arguments.iter().collect();
                 self.mark_callbacks(callee, &arguments, sides);

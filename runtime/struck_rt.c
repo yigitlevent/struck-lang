@@ -11,15 +11,19 @@
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <errno.h>
 #include <execinfo.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <math.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/random.h>
+#include <sys/ucontext.h>
 #include <unistd.h>
 
 int32_t struck_entry(void);
@@ -33,6 +37,7 @@ static const char *const abort_names[] = {
     "unreachable",
     "out of memory",
     "panic",
+    "assert failed",
 };
 
 /* With `STRUCK_BACKTRACE` set (and not `0`), writes the calls that led to
@@ -77,7 +82,7 @@ _Noreturn void struck_abort(int32_t kind, const char *at, const char *message,
     for (;;)
       pause();
   fflush(stdout);
-  const char *what = kind >= 0 && kind < 7 ? abort_names[kind] : "abort";
+  const char *what = kind >= 0 && kind < 8 ? abort_names[kind] : "abort";
   fprintf(stderr, "%s at %s", what, at);
   if (kind == 3)
   {
@@ -96,6 +101,85 @@ _Noreturn void struck_abort(int32_t kind, const char *at, const char *message,
   write_backtrace();
   fflush(stderr);
   _Exit(101);
+}
+
+/* A stack overflow (03 §09.05). Each thread runs its signal handlers on a
+ * stack of its own, so a fault past the end of its stack still reaches
+ * `stack_fault`. A fault within `STACK_FAULT_REACH` of the stack pointer
+ * is an overflow: reported as an abort, status 101. Any other fault, or
+ * one on a platform whose stack pointer the handler can't read, ends the
+ * program as it would without the handler. */
+#define SIGNAL_STACK_SIZE 65536
+#define STACK_FAULT_REACH 65536
+
+static uintptr_t fault_stack_pointer(void *context)
+{
+  ucontext_t *state = context;
+#if defined(__linux__) && defined(__x86_64__)
+  return (uintptr_t)state->uc_mcontext.gregs[REG_RSP];
+#elif defined(__linux__) && defined(__aarch64__)
+  return (uintptr_t)state->uc_mcontext.sp;
+#elif defined(__APPLE__) && defined(__aarch64__)
+  return (uintptr_t)state->uc_mcontext->__ss.__sp;
+#elif defined(__APPLE__) && defined(__x86_64__)
+  return (uintptr_t)state->uc_mcontext->__ss.__rsp;
+#else
+  (void)state;
+  return 0;
+#endif
+}
+
+static void stack_fault(int signal_number, siginfo_t *info, void *context)
+{
+  uintptr_t pointer = fault_stack_pointer(context);
+  uintptr_t at = (uintptr_t)info->si_addr;
+  if (pointer != 0 && at + STACK_FAULT_REACH >= pointer && at <= pointer + STACK_FAULT_REACH)
+  {
+    if (__atomic_exchange_n(&aborting, 1, __ATOMIC_SEQ_CST))
+      for (;;)
+        pause();
+    fflush(stdout);
+    static const char report[] = "stack overflow\n";
+    ssize_t written = write(STDERR_FILENO, report, sizeof report - 1);
+    (void)written;
+    _Exit(101);
+  }
+  signal(signal_number, SIG_DFL);
+}
+
+/* Gives the running thread a stack for its signal handlers; the thread
+ * frees it with `signal_stack_end` before it ends. */
+static void *signal_stack_begin(void)
+{
+  stack_t given = {.ss_sp = malloc(SIGNAL_STACK_SIZE), .ss_size = SIGNAL_STACK_SIZE, .ss_flags = 0};
+  if (given.ss_sp != NULL && sigaltstack(&given, NULL) != 0)
+  {
+    free(given.ss_sp);
+    return NULL;
+  }
+  return given.ss_sp;
+}
+
+static void signal_stack_end(void *memory)
+{
+  if (memory == NULL)
+    return;
+  stack_t off = {.ss_sp = NULL, .ss_size = 0, .ss_flags = SS_DISABLE};
+  sigaltstack(&off, NULL);
+  free(memory);
+}
+
+/* Sends a fault on any thread to `stack_fault`, on that thread's signal
+ * stack. */
+static void stack_fault_catch(void)
+{
+  struct sigaction action;
+  memset(&action, 0, sizeof action);
+  action.sa_sigaction = stack_fault;
+  action.sa_flags = SA_SIGINFO | SA_ONSTACK;
+  sigemptyset(&action.sa_mask);
+  sigaction(SIGSEGV, &action, NULL);
+  sigaction(SIGBUS, &action, NULL);
 }
 
 /* Where the latest indirect call was made, set by a module that uses
@@ -201,126 +285,47 @@ void struck_free(void *memory, uint64_t size, uint64_t align)
     free(memory);
 }
 
-/* The character of the UTF-8 text at byte `*index`, moving the index past
- * it. The text is valid UTF-8 and `*index` on a boundary. */
-uint32_t struck_char_next(const uint8_t *text, int64_t length, uint64_t *index)
+/* The length of the part of `text` from byte `*index` up to the next
+ * `separator`, moving the index past that separator; with none left, the
+ * part runs to the end and the index moves one past it (02 §07.06.15). The
+ * separator is not empty. */
+uint64_t struck_text_part(const uint8_t *text, int64_t length, const uint8_t *separator,
+                          int64_t separator_length, uint64_t *index)
 {
-  (void)length;
-  uint64_t at = *index;
-  uint32_t first = text[at];
-  if (first < 0x80)
+  uint64_t start = *index;
+  uint64_t end = (uint64_t)length;
+  uint64_t n = (uint64_t)separator_length;
+  for (uint64_t at = start; at + n <= end; at++)
   {
-    *index = at + 1;
-    return first;
+    if (memcmp(text + at, separator, n) == 0)
+    {
+      *index = at + n;
+      return at - start;
+    }
   }
-  if (first < 0xE0)
-  {
-    *index = at + 2;
-    return (first & 0x1F) << 6 | (text[at + 1] & 0x3F);
-  }
-  if (first < 0xF0)
-  {
-    *index = at + 3;
-    return (first & 0x0F) << 12 | (text[at + 1] & 0x3F) << 6 | (text[at + 2] & 0x3F);
-  }
-  *index = at + 4;
-  return (first & 0x07) << 18 | (text[at + 1] & 0x3F) << 12 | (text[at + 2] & 0x3F) << 6 |
-         (text[at + 3] & 0x3F);
+  *index = end + 1;
+  return end - start;
 }
 
-/* UTF-8 decoding as Rust's `String::from_utf8_lossy` does it, which the
- * interpreter uses: each maximal invalid prefix of a sequence becomes one
- * U+FFFD. Writes into `out` when it isn't NULL; gives the length and
- * whether every byte was valid. */
-static uint64_t utf8_lossy(const uint8_t *bytes, uint64_t length, uint8_t *out, int *valid)
+/* The length of the line of `text` from byte `*index`, without its line
+ * feed or a carriage return before it, moving the index past the line
+ * feed or to the end (02 §07.06.15). */
+uint64_t struck_text_line(const uint8_t *text, int64_t length, uint64_t *index)
 {
-  uint64_t i = 0, written = 0;
-  *valid = 1;
-#define NEXT (i < length ? bytes[i] : 0)
-  while (i < length)
+  uint64_t start = *index;
+  uint64_t end = (uint64_t)length;
+  for (uint64_t at = start; at < end; at++)
   {
-    uint64_t start = i;
-    uint8_t first = bytes[i++];
-    uint64_t bad = 0;
-    if (first < 0x80)
+    if (text[at] == '\n')
     {
+      *index = at + 1;
+      if (at > start && text[at - 1] == '\r')
+        return at - 1 - start;
+      return at - start;
     }
-    else if (first >= 0xC2 && first <= 0xDF)
-    {
-      if ((NEXT & 0xC0) != 0x80)
-        bad = 1;
-      else
-        i++;
-    }
-    else if (first >= 0xE0 && first <= 0xEF)
-    {
-      uint8_t second = NEXT;
-      int ok = (first == 0xE0 && second >= 0xA0 && second <= 0xBF) ||
-               (first >= 0xE1 && first <= 0xEC && second >= 0x80 && second <= 0xBF) ||
-               (first == 0xED && second >= 0x80 && second <= 0x9F) ||
-               (first >= 0xEE && second >= 0x80 && second <= 0xBF);
-      if (!ok)
-        bad = 1;
-      else if (i++, (NEXT & 0xC0) != 0x80)
-        bad = 2;
-      else
-        i++;
-    }
-    else if (first >= 0xF0 && first <= 0xF4)
-    {
-      uint8_t second = NEXT;
-      int ok = (first == 0xF0 && second >= 0x90 && second <= 0xBF) ||
-               (first >= 0xF1 && first <= 0xF3 && second >= 0x80 && second <= 0xBF) ||
-               (first == 0xF4 && second >= 0x80 && second <= 0x8F);
-      if (!ok)
-        bad = 1;
-      else if (i++, (NEXT & 0xC0) != 0x80)
-        bad = 2;
-      else if (i++, (NEXT & 0xC0) != 0x80)
-        bad = 3;
-      else
-        i++;
-    }
-    else
-      bad = 1;
-    if (bad != 0)
-    {
-      *valid = 0;
-      i = start + bad;
-      if (out != NULL)
-      {
-        out[written] = 0xEF;
-        out[written + 1] = 0xBF;
-        out[written + 2] = 0xBD;
-      }
-      written += 3;
-      continue;
-    }
-    if (out != NULL)
-      memcpy(out + written, bytes + start, i - start);
-    written += i - start;
   }
-#undef NEXT
-  return written;
-}
-
-int8_t struck_utf8_valid(const uint8_t *bytes, uint64_t length)
-{
-  int valid;
-  utf8_lossy(bytes, length, NULL, &valid);
-  return (int8_t)valid;
-}
-
-uint64_t struck_utf8_lossy_len(const uint8_t *bytes, int64_t length)
-{
-  int valid;
-  return utf8_lossy(bytes, (uint64_t)length, NULL, &valid);
-}
-
-void struck_utf8_lossy_write(const uint8_t *bytes, int64_t length, uint8_t *out)
-{
-  int valid;
-  utf8_lossy(bytes, (uint64_t)length, out, &valid);
+  *index = end;
+  return end - start;
 }
 
 /* Whether `scientific`, a `%e` text, reads back as `x`, a float of `bits`
@@ -336,20 +341,53 @@ static int float_text_reads_back(const char *scientific, double x, uint8_t bits)
 static int float_text_step(char *scientific, int step)
 {
   char *end = strchr(scientific, 'e');
-  for (char *c = end - 1; c >= scientific; c--) {
+  for (char *c = end - 1; c >= scientific; c--)
+  {
     if (*c == '.')
       continue;
-    if (step > 0 && *c < '9') {
+    if (step > 0 && *c < '9')
+    {
       (*c)++;
       return 1;
     }
-    if (step < 0 && *c > '0') {
+    if (step < 0 && *c > '0')
+    {
       (*c)--;
       return c != scientific || *c != '0';
     }
     *c = step > 0 ? '0' : '9';
   }
   return 0;
+}
+
+/* `x` with `decimals` digits after the point (02 §07.06.14), rounded half
+ * to even from its exact binary value: `%.*f` rounds so in the default
+ * rounding mode. Past 1074 decimals, where an `f64`'s exact value ends,
+ * the digits are zeros. `nan`, `inf` and `-inf` as `struck_float_text`
+ * writes them. The caller reserves 330 bytes and `decimals`; gives the
+ * length. */
+uint64_t struck_fixed_text(uint8_t *out, double x, uint64_t decimals)
+{
+  char *text = (char *)out;
+  if (isnan(x))
+  {
+    memcpy(text, "nan", 3);
+    return 3;
+  }
+  if (isinf(x))
+  {
+    if (x < 0)
+    {
+      memcpy(text, "-inf", 4);
+      return 4;
+    }
+    memcpy(text, "inf", 3);
+    return 3;
+  }
+  uint64_t exact = decimals < 1074 ? decimals : 1074;
+  int n = snprintf(text, 330 + exact + 1, "%.*f", (int)exact, x);
+  memset(text + n, '0', decimals - exact);
+  return (uint64_t)n + (decimals - exact);
 }
 
 /* A float's text (02 §07.06): the shortest digits that read back as the
@@ -360,20 +398,24 @@ uint64_t struck_float_text(uint8_t *out, double x, uint8_t bits)
 {
   char *text = (char *)out;
   uint64_t n = 0;
-  if (isnan(x)) {
+  if (isnan(x))
+  {
     memcpy(text, "nan", 3);
     return 3;
   }
-  if (signbit(x)) {
+  if (signbit(x))
+  {
     text[n++] = '-';
     x = -x;
   }
-  if (isinf(x)) {
+  if (isinf(x))
+  {
     memcpy(text + n, "inf", 3);
     return n + 3;
   }
   char scientific[40];
-  for (int precision = 0; precision < 17; precision++) {
+  for (int precision = 0; precision < 17; precision++)
+  {
     snprintf(scientific, sizeof scientific, "%.*e", precision, x);
     if (float_text_reads_back(scientific, x, bits))
       break;
@@ -382,11 +424,13 @@ uint64_t struck_float_text(uint8_t *out, double x, uint8_t bits)
      * other side may still read back. */
     char other[40];
     int found = 0;
-    for (int step = -1; step <= 1 && !found; step += 2) {
+    for (int step = -1; step <= 1 && !found; step += 2)
+    {
       memcpy(other, scientific, sizeof other);
       found = float_text_step(other, step) && float_text_reads_back(other, x, bits);
     }
-    if (found) {
+    if (found)
+    {
       memcpy(scientific, other, sizeof other);
       break;
     }
@@ -400,7 +444,8 @@ uint64_t struck_float_text(uint8_t *out, double x, uint8_t bits)
   int exponent = atoi(c + 1);
   while (count > 1 && digits[count - 1] == '0')
     count--;
-  if (exponent < -5 || exponent >= 17) {
+  if (exponent < -5 || exponent >= 17)
+  {
     text[n++] = digits[0];
     text[n++] = '.';
     if (count == 1)
@@ -410,7 +455,8 @@ uint64_t struck_float_text(uint8_t *out, double x, uint8_t bits)
     n += (uint64_t)snprintf(text + n, 8, "e%d", exponent);
     return n;
   }
-  if (exponent < 0) {
+  if (exponent < 0)
+  {
     text[n++] = '0';
     text[n++] = '.';
     for (int i = 0; i < -exponent - 1; i++)
@@ -696,170 +742,9 @@ int8_t struck_table_try_resize(void **columns, struck_arena *arena, uint64_t cou
   return (int8_t)table_resize(columns, arena, count, old, new, layout, n);
 }
 
-/* A `@handles` table's handles (02 §07.02), as the interpreter keeps them:
- * each slot has a generation, starting at 1, and its row while in use; a
- * freed slot goes on a stack and is reused last freed first, unless its
- * generation would overflow, which retires it. `rows` gives each row's
- * slot. Its memory is the runtime's and isn't counted against the budget.
- * Its layout is the prelude's `RawHandles` as lowering lays it out. */
-#define NO_SLOT UINT32_MAX
-typedef struct
-{
-  uint32_t generation;
-  uint32_t row;  /* NO_SLOT when the slot isn't in use */
-  uint32_t next; /* the next free slot + 1, while on the free stack */
-} handle_slot;
-
-typedef struct
-{
-  uint32_t *rows;
-  handle_slot *slots;
-  uint32_t used; /* slots made */
-  uint32_t free; /* the top free slot + 1, 0 for none */
-} struck_handles;
-
-typedef struct
-{
-  uint32_t slot;
-  uint32_t generation;
-} struck_handle;
-
-/* Room for `want` entries of `size` bytes in a list that holds `have`,
- * grown to a power of two. */
-static void *grown(void *list, uint64_t have, uint64_t want, uint64_t size)
-{
-  uint64_t room = 4;
-  while (room < have)
-    room *= 2;
-  if (have != 0 && want <= room)
-    return list;
-  while (room < want)
-    room *= 2;
-  void *moved = realloc(list, room * size);
-  if (moved == NULL)
-    struck_abort(5, NULL, NULL, 0, 0, 0);
-  return moved;
-}
-
-static void handle_end(struck_handles *h, uint32_t slot)
-{
-  handle_slot *entry = &h->slots[slot];
-  entry->row = NO_SLOT;
-  if (entry->generation != UINT32_MAX)
-  {
-    entry->generation++;
-    entry->next = h->free;
-    h->free = slot + 1;
-  }
-}
-
-static void handle_repoint(struck_handles *h, uint64_t from, uint64_t count)
-{
-  for (uint64_t row = from; row < count; row++)
-    if (h->rows[row] != NO_SLOT)
-      h->slots[h->rows[row]].row = (uint32_t)row;
-}
-
-void struck_handles_push(struck_handles *h, uint64_t at)
-{
-  h->rows = grown(h->rows, at, at + 1, sizeof(uint32_t));
-  h->rows[at] = NO_SLOT;
-}
-
-/* Returns the handle packed as slot | generation << 32. */
-uint64_t struck_handles_issue(struck_handles *h, uint64_t at)
-{
-  uint32_t slot;
-  if (h->free != 0)
-  {
-    slot = h->free - 1;
-    h->free = h->slots[slot].next;
-  }
-  else
-  {
-    h->slots = grown(h->slots, h->used, (uint64_t)h->used + 1, sizeof(handle_slot));
-    slot = h->used++;
-    h->slots[slot].generation = 1;
-  }
-  h->slots[slot].row = (uint32_t)at;
-  h->rows = grown(h->rows, at, at + 1, sizeof(uint32_t));
-  h->rows[at] = slot;
-  return (uint64_t)slot | (uint64_t)h->slots[slot].generation << 32;
-}
-
-uint64_t struck_handles_find(const struck_handles *h, uint32_t slot, uint32_t generation)
-{
-  if (slot >= h->used || h->slots[slot].generation != generation || h->slots[slot].row == NO_SLOT)
-    return UINT64_MAX;
-  return h->slots[slot].row;
-}
-
-/* For C code that reads a table (04 §12.06): the row of `handle`, packed
- * as `slot | generation << 32`, or UINT64_MAX when it is stale, is 0
- * (`None`), or there are no handles (a row view's record). */
-uint64_t struck_handle_row(const struck_handles *h, uint64_t handle)
-{
-  if (h == NULL)
-    return UINT64_MAX;
-  return struck_handles_find(h, (uint32_t)handle, (uint32_t)(handle >> 32));
-}
-
-void struck_handles_insert_at(struck_handles *h, uint64_t at, uint64_t count)
-{
-  h->rows = grown(h->rows, count, count + 1, sizeof(uint32_t));
-  memmove(&h->rows[at + 1], &h->rows[at], (count - at) * sizeof(uint32_t));
-  h->rows[at] = NO_SLOT;
-  handle_repoint(h, at, count + 1);
-}
-
-void struck_handles_remove_at(struck_handles *h, uint64_t at, uint64_t count)
-{
-  if (h->rows[at] != NO_SLOT)
-    handle_end(h, h->rows[at]);
-  memmove(&h->rows[at], &h->rows[at + 1], (count - at - 1) * sizeof(uint32_t));
-  handle_repoint(h, at, count - 1);
-}
-
-void struck_handles_swap_remove_at(struck_handles *h, uint64_t at, uint64_t count)
-{
-  if (h->rows[at] != NO_SLOT)
-    handle_end(h, h->rows[at]);
-  h->rows[at] = h->rows[count - 1];
-  if (at < count - 1 && h->rows[at] != NO_SLOT)
-    h->slots[h->rows[at]].row = (uint32_t)at;
-}
-
-void struck_handles_clear(struck_handles *h, uint64_t count)
-{
-  for (uint64_t row = 0; row < count; row++)
-    if (h->rows[row] != NO_SLOT)
-      handle_end(h, h->rows[row]);
-}
-
-/* `sortBy`: row `i` is now the one that was at `order[i]`. */
-void struck_handles_permute(struck_handles *h, const uint64_t *order, uint64_t count)
-{
-  if (count == 0)
-    return;
-  uint32_t *rows = malloc(count * sizeof(uint32_t));
-  if (rows == NULL)
-    struck_abort(5, NULL, NULL, 0, 0, 0);
-  for (uint64_t row = 0; row < count; row++)
-    rows[row] = h->rows[order[row]];
-  memcpy(h->rows, rows, count * sizeof(uint32_t));
-  free(rows);
-  handle_repoint(h, 0, count);
-}
-
-void struck_handles_free(struck_handles *h)
-{
-  free(h->rows);
-  free(h->slots);
-}
-
 /* The writers. The program's output for the harness is a stream of
  * entries: 0x02, a kind byte ('R' a result, 'D' a value being destroyed,
- * 'P' a printed message),
+ * 'P' a printed message, 'L' and 'G' a false assert's two sides),
  * the value's text, then 0x03. Text the Rust side must render the way the
  * interpreter does is escaped with 0x01 and a letter: 'd' and 16 hex
  * digits (an f64's bits), 'f' and 8 (an f32's), 'c', a decimal code point
@@ -965,6 +850,476 @@ void struck_print(const char *text, int64_t length)
   putchar(3);
 }
 
+/* The console (02 §07.06.09). Standard input is read a block at a time
+ * into a buffer of its own, with `read`, which gives what a line or a pipe
+ * holds without waiting for the block to fill; a byte comes from the
+ * buffer. Standard output is written through the C library's buffer, the
+ * one `print` writes to, so the two keep their order. A harness build
+ * writes each output byte and each error line as an entry instead. */
+static unsigned char console_input[4096];
+static size_t console_at;
+static size_t console_filled;
+
+int32_t struck_console_read_byte(void)
+{
+  if (console_at == console_filled)
+  {
+    /* What was written, a question for the user say, shows before the
+     * wait. */
+    fflush(stdout);
+    ssize_t count;
+    do
+    {
+      count = read(0, console_input, sizeof console_input);
+    } while (count < 0 && errno == EINTR);
+    if (count == 0)
+    {
+      return -1;
+    }
+    if (count < 0)
+    {
+      return -1 - errno;
+    }
+    console_at = 0;
+    console_filled = (size_t)count;
+  }
+  return console_input[console_at++];
+}
+
+uint64_t struck_console_buffered(void) { return (uint64_t)(console_filled - console_at); }
+
+void struck_console_write_byte(uint8_t byte)
+{
+#ifdef STRUCK_STANDALONE
+  putchar(byte);
+  return;
+#endif
+  /* Its value in digits: a character's bytes, one entry each, would not
+   * be text on their own. */
+  printf("\002O%u\003", (unsigned)byte);
+}
+
+void struck_console_flush(void) { fflush(stdout); }
+
+void struck_console_error(const char *text, int64_t length)
+{
+#ifdef STRUCK_STANDALONE
+  fflush(stdout);
+  fwrite(text, 1, (size_t)length, stderr);
+  fputc('\n', stderr);
+  return;
+#endif
+  printf("\002E\001b%" PRId64 ":", length);
+  fwrite(text, 1, (size_t)length, stdout);
+  putchar(3);
+}
+
+/* Files (02 §07.06.21). A handle is the address of a record holding the C
+ * library's `FILE`, which buffers reads and writes, and the direction of
+ * the last transfer: the library needs a seek between a write and a read.
+ * A failure keeps its kind for `struck_file_last_error`. */
+#include <sys/stat.h>
+
+struct struck_file
+{
+  FILE *stream;
+  int writing;
+};
+
+static _Thread_local int32_t file_last_error;
+
+static int32_t file_fail(void)
+{
+  switch (errno)
+  {
+  case ENOENT:
+  case ENOTDIR:
+    file_last_error = 1;
+    break;
+  case EACCES:
+  case EPERM:
+    file_last_error = 2;
+    break;
+  case EEXIST:
+    file_last_error = 3;
+    break;
+  case EISDIR:
+    file_last_error = 4;
+    break;
+  case EINTR:
+    file_last_error = 5;
+    break;
+  default:
+    file_last_error = 1000 + errno;
+  }
+  return -1;
+}
+
+/* A copy of `length` bytes of `text`, ended by a zero; NULL, with `errno`
+ * set, when there is no memory for it. */
+static char *file_path(const char *text, int64_t length)
+{
+  char *path = malloc((size_t)length + 1);
+  if (path == NULL)
+  {
+    return NULL;
+  }
+  memcpy(path, text, (size_t)length);
+  path[length] = '\0';
+  return path;
+}
+
+int64_t struck_file_open(const char *text, int64_t length, uint32_t mode)
+{
+  static const char *const modes[] = {"rb", "wb", "ab", "r+b"};
+  if (mode > 3)
+  {
+    errno = EINVAL;
+    return file_fail();
+  }
+  char *path = file_path(text, length);
+  if (path == NULL)
+  {
+    return file_fail();
+  }
+  FILE *stream = fopen(path, modes[mode]);
+  free(path);
+  if (stream == NULL)
+  {
+    return file_fail();
+  }
+  struct stat facts;
+  if (fstat(fileno(stream), &facts) == 0 && S_ISDIR(facts.st_mode))
+  {
+    fclose(stream);
+    errno = EISDIR;
+    return file_fail();
+  }
+  struct struck_file *file = malloc(sizeof *file);
+  if (file == NULL)
+  {
+    fclose(stream);
+    errno = ENOMEM;
+    return file_fail();
+  }
+  file->stream = stream;
+  file->writing = mode == 1 || mode == 2;
+  return (int64_t)(intptr_t)file;
+}
+
+static struct struck_file *file_of(int64_t handle) { return (struct struck_file *)(intptr_t)handle; }
+
+/* Turns the stream to reading or to writing. */
+static void file_turn(struct struck_file *file, int writing)
+{
+  if (file->writing != writing)
+  {
+    fseek(file->stream, 0, SEEK_CUR);
+    file->writing = writing;
+  }
+}
+
+int32_t struck_file_read_byte(int64_t handle)
+{
+  struct struck_file *file = file_of(handle);
+  file_turn(file, 0);
+  int byte = getc(file->stream);
+  if (byte != EOF)
+  {
+    return byte;
+  }
+  if (ferror(file->stream))
+  {
+    clearerr(file->stream);
+    file_fail();
+    return -2;
+  }
+  return -1;
+}
+
+int32_t struck_file_write_byte(int64_t handle, uint8_t byte)
+{
+  struct struck_file *file = file_of(handle);
+  file_turn(file, 1);
+  return putc(byte, file->stream) == EOF ? file_fail() : 0;
+}
+
+int32_t struck_file_seek(int64_t handle, uint64_t position)
+{
+  struct struck_file *file = file_of(handle);
+  if (position > (uint64_t)INT64_MAX || fseeko(file->stream, (off_t)position, SEEK_SET) != 0)
+  {
+    return file_fail();
+  }
+  return 0;
+}
+
+int64_t struck_file_position(int64_t handle)
+{
+  off_t at = ftello(file_of(handle)->stream);
+  return at < 0 ? file_fail() : (int64_t)at;
+}
+
+int32_t struck_file_flush(int64_t handle) { return fflush(file_of(handle)->stream) == 0 ? 0 : file_fail(); }
+
+int32_t struck_file_sync(int64_t handle)
+{
+  FILE *stream = file_of(handle)->stream;
+  if (fflush(stream) != 0 || fsync(fileno(stream)) != 0)
+  {
+    return file_fail();
+  }
+  return 0;
+}
+
+int32_t struck_file_close(int64_t handle)
+{
+  struct struck_file *file = file_of(handle);
+  int closed = fclose(file->stream);
+  free(file);
+  return closed == 0 ? 0 : file_fail();
+}
+
+int32_t struck_file_rename(const char *source, int64_t source_length, const char *target,
+                           int64_t target_length)
+{
+  char *from = file_path(source, source_length);
+  char *to = file_path(target, target_length);
+  int renamed = from != NULL && to != NULL ? rename(from, to) : -1;
+  free(from);
+  free(to);
+  return renamed == 0 ? 0 : file_fail();
+}
+
+int32_t struck_file_remove(const char *text, int64_t length)
+{
+  char *path = file_path(text, length);
+  int removed = path != NULL ? remove(path) : -1;
+  free(path);
+  return removed == 0 ? 0 : file_fail();
+}
+
+int32_t struck_file_last_error(void) { return file_last_error; }
+
+/* Paths and folders (02 §07.06.23). Each call gives -1 when it failed, with
+ * its kind kept for `struck_file_last_error`. `struck_file_list`,
+ * `struck_file_current` and `struck_file_canonical` keep a list of names
+ * for the thread, which `struck_file_name_length` and `struck_file_name_byte`
+ * read: a folder's names sorted bytewise, the working folder, or the real
+ * path. */
+#include <dirent.h>
+
+struct file_name
+{
+  char *bytes;
+  size_t length;
+};
+
+static _Thread_local struct file_name *file_names;
+static _Thread_local size_t file_name_count;
+
+static void file_names_clear(void)
+{
+  for (size_t at = 0; at < file_name_count; at++)
+  {
+    free(file_names[at].bytes);
+  }
+  free(file_names);
+  file_names = NULL;
+  file_name_count = 0;
+}
+
+/* Keeps `length` bytes of `bytes` as the next name; false when there is no
+ * memory for it. */
+static int file_names_add(const char *bytes, size_t length)
+{
+  struct file_name *grown = realloc(file_names, (file_name_count + 1) * sizeof *grown);
+  if (grown == NULL)
+  {
+    return 0;
+  }
+  file_names = grown;
+  char *copy = malloc(length + 1);
+  if (copy == NULL)
+  {
+    return 0;
+  }
+  memcpy(copy, bytes, length);
+  copy[length] = '\0';
+  file_names[file_name_count].bytes = copy;
+  file_names[file_name_count].length = length;
+  file_name_count++;
+  return 1;
+}
+
+static int file_names_compare(const void *left, const void *right)
+{
+  const struct file_name *a = left;
+  const struct file_name *b = right;
+  size_t shared = a->length < b->length ? a->length : b->length;
+  int order = memcmp(a->bytes, b->bytes, shared);
+  if (order != 0)
+  {
+    return order;
+  }
+  return a->length < b->length ? -1 : a->length > b->length;
+}
+
+int32_t struck_file_kind(const char *text, int64_t length, _Bool follow)
+{
+  char *path = file_path(text, length);
+  struct stat facts;
+  int found = path != NULL ? (follow ? stat(path, &facts) : lstat(path, &facts)) : -1;
+  free(path);
+  if (found != 0)
+  {
+    return file_fail();
+  }
+  if (S_ISREG(facts.st_mode))
+  {
+    return 1;
+  }
+  if (S_ISDIR(facts.st_mode))
+  {
+    return 2;
+  }
+  return S_ISLNK(facts.st_mode) ? 3 : 4;
+}
+
+int64_t struck_file_size(const char *text, int64_t length)
+{
+  char *path = file_path(text, length);
+  struct stat facts;
+  int found = path != NULL ? stat(path, &facts) : -1;
+  free(path);
+  if (found != 0)
+  {
+    return file_fail();
+  }
+  if (S_ISDIR(facts.st_mode))
+  {
+    errno = EISDIR;
+    return file_fail();
+  }
+  return (int64_t)facts.st_size;
+}
+
+int64_t struck_file_modified(const char *text, int64_t length)
+{
+  char *path = file_path(text, length);
+  struct stat facts;
+  int found = path != NULL ? stat(path, &facts) : -1;
+  free(path);
+  if (found != 0)
+  {
+    file_fail();
+    return INT64_MIN;
+  }
+  return (int64_t)facts.st_mtim.tv_sec * 1000000000 + (int64_t)facts.st_mtim.tv_nsec;
+}
+
+int32_t struck_file_make_folder(const char *text, int64_t length)
+{
+  char *path = file_path(text, length);
+  int made = path != NULL ? mkdir(path, 0777) : -1;
+  free(path);
+  return made == 0 ? 0 : file_fail();
+}
+
+int32_t struck_file_remove_folder(const char *text, int64_t length)
+{
+  char *path = file_path(text, length);
+  int removed = path != NULL ? rmdir(path) : -1;
+  free(path);
+  return removed == 0 ? 0 : file_fail();
+}
+
+int32_t struck_file_set_permissions(const char *text, int64_t length, uint32_t mode)
+{
+  char *path = file_path(text, length);
+  int changed = path != NULL ? chmod(path, (mode_t)mode) : -1;
+  free(path);
+  return changed == 0 ? 0 : file_fail();
+}
+
+int64_t struck_file_list(const char *text, int64_t length)
+{
+  char *path = file_path(text, length);
+  DIR *folder = path != NULL ? opendir(path) : NULL;
+  free(path);
+  if (folder == NULL)
+  {
+    return file_fail();
+  }
+  file_names_clear();
+  struct dirent *entry;
+  int kept = 1;
+  while (kept && (entry = readdir(folder)) != NULL)
+  {
+    if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0)
+    {
+      continue;
+    }
+    kept = file_names_add(entry->d_name, strlen(entry->d_name));
+  }
+  closedir(folder);
+  if (!kept)
+  {
+    file_names_clear();
+    errno = ENOMEM;
+    return file_fail();
+  }
+  qsort(file_names, file_name_count, sizeof *file_names, file_names_compare);
+  return (int64_t)file_name_count;
+}
+
+int64_t struck_file_current(void)
+{
+  char *folder = getcwd(NULL, 0);
+  if (folder == NULL)
+  {
+    return file_fail();
+  }
+  file_names_clear();
+  int kept = file_names_add(folder, strlen(folder));
+  free(folder);
+  if (!kept)
+  {
+    file_names_clear();
+    errno = ENOMEM;
+    return file_fail();
+  }
+  return 1;
+}
+
+int64_t struck_file_canonical(const char *text, int64_t length)
+{
+  char *path = file_path(text, length);
+  char *real = path != NULL ? realpath(path, NULL) : NULL;
+  free(path);
+  if (real == NULL)
+  {
+    return file_fail();
+  }
+  file_names_clear();
+  int kept = file_names_add(real, strlen(real));
+  free(real);
+  if (!kept)
+  {
+    file_names_clear();
+    errno = ENOMEM;
+    return file_fail();
+  }
+  return 1;
+}
+
+uint64_t struck_file_name_length(uint64_t index) { return file_names[index].length; }
+
+uint8_t struck_file_name_byte(uint64_t index, uint64_t at)
+{
+  return (uint8_t)file_names[index].bytes[at];
+}
+
 /* The process (02 §07.06.10). The arguments are kept by a constructor,
  * which the C library calls with `main`'s, so a Struck object linked into a
  * C program has them too. */
@@ -1029,7 +1384,8 @@ uint64_t struck_entropy(void)
 {
 #ifdef STRUCK_STANDALONE
   uint64_t bits = 0;
-  if (getentropy(&bits, sizeof bits) != 0) {
+  if (getentropy(&bits, sizeof bits) != 0)
+  {
     fputs("no entropy from the system\n", stderr);
     abort();
   }
@@ -1044,6 +1400,215 @@ uint64_t struck_entropy(void)
   z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
   return z ^ (z >> 31);
 #endif
+}
+
+/* The clocks (02 §07.06.20), in nanoseconds. A standalone program reads
+ * the system's monotonic clock and its clock since 1970-01-01T00:00:00Z,
+ * and sleeps. A harness build reads both from `STRUCK_CLOCK` (`start,step`;
+ * 0 and 1000 when unset): each reading of either is `start` plus `step`
+ * times the readings before it, as the interpreter counts them, and a
+ * sleep returns at once (04 §11.01.06 "Run inputs"). */
+#include <errno.h>
+#include <time.h>
+
+#ifdef STRUCK_STANDALONE
+static int64_t clock_read(clockid_t clock)
+{
+  struct timespec now;
+  clock_gettime(clock, &now);
+  return (int64_t)now.tv_sec * 1000000000 + (int64_t)now.tv_nsec;
+}
+#else
+static int64_t clock_read(void)
+{
+  static uint64_t reads = 0;
+  uint64_t start = 0;
+  uint64_t step = 1000;
+  const char *given = getenv("STRUCK_CLOCK");
+  if (given != NULL)
+  {
+    char *comma = NULL;
+    start = strtoull(given, &comma, 10);
+    if (comma != NULL && *comma == ',')
+      step = strtoull(comma + 1, NULL, 10);
+  }
+  uint64_t read = __atomic_fetch_add(&reads, 1, __ATOMIC_RELAXED);
+  return (int64_t)(start + step * read);
+}
+#endif
+
+int64_t struck_clock_monotonic(void)
+{
+#ifdef STRUCK_STANDALONE
+  return clock_read(CLOCK_MONOTONIC);
+#else
+  return clock_read();
+#endif
+}
+
+int64_t struck_clock_system(void)
+{
+#ifdef STRUCK_STANDALONE
+  return clock_read(CLOCK_REALTIME);
+#else
+  return clock_read();
+#endif
+}
+
+void struck_sleep(int64_t nanos)
+{
+#ifdef STRUCK_STANDALONE
+  if (nanos <= 0)
+    return;
+  struct timespec wait = {.tv_sec = nanos / 1000000000, .tv_nsec = nanos % 1000000000};
+  while (nanosleep(&wait, &wait) != 0 && errno == EINTR)
+  {
+  }
+#else
+  (void)nanos;
+#endif
+}
+
+/* The resolver (02 §07.06.19). `struck_net_lookup` gives 0 when it found
+ * the host, 1 when it is not found, 2 when the resolver timed out, 3 when
+ * it can't be reached, and minus the system's error number otherwise; the
+ * thread keeps the addresses it found, at most `NET_MOST`, for the other
+ * calls. A standalone program asks the system; a harness build reads the
+ * run's `hosts` from `STRUCK_HOSTS`, a line a host: its name, then its
+ * addresses, split by spaces (04 §11.01.06 "Run inputs"). */
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+
+#define NET_MOST 64
+
+static _Thread_local struct
+{
+  uint8_t length;
+  uint8_t bytes[16];
+} net_found[NET_MOST];
+static _Thread_local uint64_t net_count;
+
+static void net_keep(uint8_t length, const void *bytes)
+{
+  if (net_count == NET_MOST)
+    return;
+  net_found[net_count].length = length;
+  memcpy(net_found[net_count].bytes, bytes, length);
+  net_count += 1;
+}
+
+#ifndef STRUCK_STANDALONE
+/* Keeps the address `text` (of `length` bytes) names; a text that isn't an
+ * address is left out, as the interpreter leaves it out. */
+static void net_keep_text(const char *text, size_t length)
+{
+  char address[64];
+  uint8_t bytes[16];
+  if (length == 0 || length >= sizeof address)
+    return;
+  memcpy(address, text, length);
+  address[length] = 0;
+  if (inet_pton(AF_INET, address, bytes) == 1)
+    net_keep(4, bytes);
+  else if (inet_pton(AF_INET6, address, bytes) == 1)
+    net_keep(16, bytes);
+}
+#endif
+
+int32_t struck_net_lookup(const char *host, int64_t length)
+{
+  net_count = 0;
+  if (length < 0 || memchr(host, 0, (size_t)length) != NULL)
+    return 1;
+#ifdef STRUCK_STANDALONE
+  char *name = malloc((size_t)length + 1);
+  if (name == NULL)
+    return -ENOMEM;
+  memcpy(name, host, (size_t)length);
+  name[length] = 0;
+  struct addrinfo hints;
+  memset(&hints, 0, sizeof hints);
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  struct addrinfo *list = NULL;
+  int code = getaddrinfo(name, NULL, &hints, &list);
+  free(name);
+  switch (code)
+  {
+  case 0:
+    break;
+  case EAI_NONAME:
+#ifdef EAI_NODATA
+  case EAI_NODATA:
+#endif
+#ifdef EAI_ADDRFAMILY
+  case EAI_ADDRFAMILY:
+#endif
+    return 1;
+  case EAI_AGAIN:
+    return 2;
+  case EAI_SYSTEM:
+    return errno == 0 ? 3 : -errno;
+  case EAI_MEMORY:
+    return -ENOMEM;
+  default:
+    return 3;
+  }
+  for (struct addrinfo *at = list; at != NULL; at = at->ai_next)
+  {
+    if (at->ai_family == AF_INET)
+      net_keep(4, &((struct sockaddr_in *)at->ai_addr)->sin_addr);
+    else if (at->ai_family == AF_INET6)
+      net_keep(16, &((struct sockaddr_in6 *)at->ai_addr)->sin6_addr);
+  }
+  freeaddrinfo(list);
+  return 0;
+#else
+  const char *line = getenv("STRUCK_HOSTS");
+  while (line != NULL && *line != 0)
+  {
+    const char *end = strchr(line, '\n');
+    if (end == NULL)
+      end = line + strlen(line);
+    const char *name_end = memchr(line, ' ', (size_t)(end - line));
+    if (name_end == NULL)
+      name_end = end;
+    if ((int64_t)(name_end - line) == length && memcmp(line, host, (size_t)length) == 0)
+    {
+      const char *text = name_end;
+      while (text < end)
+      {
+        text += 1;
+        const char *stop = memchr(text, ' ', (size_t)(end - text));
+        if (stop == NULL)
+          stop = end;
+        net_keep_text(text, (size_t)(stop - text));
+        text = stop;
+      }
+      return 0;
+    }
+    line = *end == 0 ? end : end + 1;
+  }
+  return 1;
+#endif
+}
+
+uint64_t struck_net_count(void)
+{
+  return net_count;
+}
+
+uint64_t struck_net_address_length(uint64_t index)
+{
+  return net_found[index].length;
+}
+
+uint8_t struck_net_address_byte(uint64_t index, uint64_t at)
+{
+  return net_found[index].bytes[at];
 }
 
 /* `Process.exit(code)`: writes what is buffered and ends the process; no
@@ -1067,20 +1632,55 @@ static void *thread_main(void *argument)
 {
   struck_thread *thread = argument;
   void (*entry)(void *) = (void (*)(void *))(uintptr_t)thread->entry;
+  void *signal_stack = signal_stack_begin();
   entry((void *)(uintptr_t)thread->job);
+  signal_stack_end(signal_stack);
   return NULL;
 }
 
-/* Starts a thread that runs `entry(job)`. A system that can't start one
- * is out of memory. */
-void struck_thread_start(struck_thread *thread, void (*entry)(void *), void *job)
+/* Starts a thread that runs `entry(job)`, on a stack of at least `stack`
+ * bytes, or the platform's default for 0; a size below the platform's
+ * least is raised to it, and one above a page boundary rounded up to the
+ * next (03 §10.01.04). A system that can't start one is out of memory. */
+void struck_thread_start(struck_thread *thread, void (*entry)(void *), void *job, size_t stack)
 {
   thread->entry = (uint64_t)(uintptr_t)entry;
   thread->job = (uint64_t)(uintptr_t)job;
+  pthread_attr_t attributes;
+  pthread_attr_t *given = NULL;
+  if (stack != 0)
+  {
+    size_t least = PTHREAD_STACK_MIN;
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    if (stack < least)
+      stack = least;
+    if (page > 0 && stack % page != 0 && stack <= SIZE_MAX - page)
+      stack += page - stack % page;
+    if (pthread_attr_init(&attributes) == 0)
+    {
+      given = &attributes;
+      pthread_attr_setstacksize(&attributes, stack);
+    }
+  }
   pthread_t id;
-  if (pthread_create(&id, NULL, thread_main, thread) != 0)
+  int failed = pthread_create(&id, given, thread_main, thread);
+  if (given != NULL)
+    pthread_attr_destroy(given);
+  if (failed != 0)
     struck_abort(5, struck_alloc_site ? struck_alloc_site : "?", NULL, 0, 0, 0);
   thread->handle = (uint64_t)(uintptr_t)id;
+}
+
+/* The cores the program may run threads on, at least 1. A harness build
+ * counts 1, as the interpreter does (04 §11.01.06 "Run inputs"). */
+size_t struck_thread_cores(void)
+{
+#ifdef STRUCK_STANDALONE
+  long cores = sysconf(_SC_NPROCESSORS_ONLN);
+  return cores > 0 ? (size_t)cores : 1;
+#else
+  return 1;
+#endif
 }
 
 /* Waits for the thread to end. */
@@ -1192,6 +1792,7 @@ static void *parallel_worker(void *argument)
 {
   (void)argument;
   in_parallel = 1;
+  (void)signal_stack_begin();
   uint64_t seen = 0;
   pthread_mutex_lock(&parallel_lock);
   for (;;)
@@ -1261,6 +1862,14 @@ void struck_parallel_for(struck_parallel_body body, void *env, size_t n)
   pthread_mutex_unlock(&parallel_busy);
 }
 
+/* The index of the test a test program runs (05 §13.08), from
+   `STRUCK_TEST`; -1 when it isn't set. */
+int64_t struck_test_index(void)
+{
+  const char *index = getenv("STRUCK_TEST");
+  return index == NULL ? -1 : strtoll(index, NULL, 10);
+}
+
 /* An object file for a C program (`struck build --emit obj`) is built with
    `STRUCK_NO_MAIN`: the C program has its own `main`. */
 #ifndef STRUCK_NO_MAIN
@@ -1269,6 +1878,8 @@ int main(void)
   const char *limit = getenv("STRUCK_BUDGET");
   if (limit != NULL)
     budget = strtoll(limit, NULL, 10);
+  (void)signal_stack_begin();
+  stack_fault_catch();
   int32_t status = struck_entry();
   fflush(stdout);
 #ifdef STRUCK_STANDALONE

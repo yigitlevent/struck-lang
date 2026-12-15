@@ -146,6 +146,41 @@ impl<'a> FnLowerer<'_, 'a> {
         Operand::Copy(Place::local(destination))
     }
 
+    /// A call of the prelude function `name`, which has no type
+    /// parameters: a body written in Struck that lowering calls where it
+    /// would otherwise call the runtime (04 §11.02.15).
+    pub(super) fn prelude_call(
+        &mut self,
+        name: &str,
+        args: Vec<Operand>,
+        result: IrType,
+        span: crate::source::Span,
+        loc: Loc,
+    ) -> Lowered<Operand> {
+        let key = crate::resolver::SymbolKey {
+            module: vec![crate::project::PRELUDE_MODULE.to_owned()],
+            name: name.to_owned(),
+            kind: crate::resolver::SymbolKind::Function,
+        };
+        let symbol = self
+            .cx
+            .function_symbol(&key, &[])
+            .map_err(|error| self.at(span, error))?;
+        let destination = self.local(result, None);
+        let next = self.new_block();
+        self.terminate(
+            TerminatorKind::Call {
+                callee: Callee::Direct(symbol),
+                args,
+                destination: Some(Place::local(destination)),
+                next: Some(next),
+            },
+            loc,
+        );
+        self.switch_to(next);
+        Ok(Operand::Copy(Place::local(destination)))
+    }
+
     /// `Box.new(value)` and `Box.newIn(value, &arena)`: a box in `Global`
     /// or in the arena holding the value. Their `try` forms reserve the
     /// memory first and, without it, give the value back in an
@@ -491,6 +526,35 @@ impl<'a> FnLowerer<'_, 'a> {
                 );
                 return Ok(Some(length));
             }
+            // `writeFixed(b, at, x, decimals)`, as `writeFloat`.
+            BufferOp::WriteFixed => {
+                let (Some(x), Some(decimals)) = (values.next(), values.next()) else {
+                    return Err(
+                        self.error(call.span, "`RawBuffer.writeFixed` without its arguments")
+                    );
+                };
+                let slot = self.slot(&buffer, second, loc);
+                let pointer_type = IrType::ptr(true, element.clone());
+                let at = self.temp(
+                    pointer_type.clone(),
+                    Rvalue::Ref {
+                        mutable: true,
+                        place: slot,
+                    },
+                    loc,
+                );
+                let length = self.runtime_call(
+                    crate::runtime::FIXED_TEXT,
+                    vec![
+                        (at, pointer_type),
+                        (x, IrType::Float(crate::ir::FloatKind::F64)),
+                        (decimals, usize.clone()),
+                    ],
+                    usize.clone(),
+                    loc,
+                );
+                return Ok(Some(length));
+            }
             BufferOp::Empty
             | BufferOp::EmptyIn
             | BufferOp::EmptyLike
@@ -530,10 +594,11 @@ impl<'a> FnLowerer<'_, 'a> {
             // The first `n` slots: `second` was their count.
             BufferOp::Slice | BufferOp::SliceMut => {
                 let zero = Operand::Const(Constant::Int(0, IntKind::Usize));
+                // The count is read before the index is set to 0.
                 let count = Operand::Copy(Place::local(index));
-                self.assign(Place::local(index), Rvalue::Use(zero), loc);
                 let length = self.local(IrType::Int(IntKind::Usize), None);
                 self.assign(Place::local(length), Rvalue::Use(count), loc);
+                self.assign(Place::local(index), Rvalue::Use(zero), loc);
                 let mutable = op == BufferOp::SliceMut;
                 let ty = IrType::ptr(mutable, IrType::Slice(Box::new(element)));
                 let kind = if mutable {
@@ -562,14 +627,15 @@ impl<'a> FnLowerer<'_, 'a> {
             | BufferOp::Free
             | BufferOp::Shift
             | BufferOp::WriteText
-            | BufferOp::WriteFloat => {
+            | BufferOp::WriteFloat
+            | BufferOp::WriteFixed => {
                 return Err(self.error(call.span, "a `RawBuffer` operation lowered twice"))
             }
         }))
     }
 
     /// `base[_i]`, with `index` held in a fresh `usize` local.
-    fn slot(&mut self, base: &Place, index: Operand, loc: Loc) -> Place {
+    pub(super) fn slot(&mut self, base: &Place, index: Operand, loc: Loc) -> Place {
         let local = self.local(IrType::Int(IntKind::Usize), None);
         self.assign(Place::local(local), Rvalue::Use(index), loc);
         let mut slot = base.clone();

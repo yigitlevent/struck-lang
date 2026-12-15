@@ -220,7 +220,7 @@ Then use the operators:
 
 ```struck
 let larger<T: Ord + Copy>(a: T, b: T): T {
-  return a > b ? a : b;
+  return if (a > b) { a } else { b };
 }
 
 let main() {
@@ -327,7 +327,7 @@ let largest(shapes: Slice<Box<dyn Draw>>): f32 {
   let mut best = 0.0;
   for (let shape in shapes) {
     let size = shape.size();
-    best = size > best ? size : best;
+    best = if (size > best) { size } else { best };
   }
   return best;
 }

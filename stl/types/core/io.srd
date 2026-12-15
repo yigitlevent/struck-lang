@@ -2,7 +2,8 @@
 
 // The one error of the `io` layer's operations. `InvalidData` is input
 // not in the form the reader expects, such as a line that isn't UTF-8;
-// `Other` holds the system's error number. It has `Eq` and `Show` from its
+// `AlreadyExists` and `IsADirectory` are a path's; `Other` holds the
+// system's error number. It has `Eq` and `Show` from its
 // parts (01 §05.04.07).
 type IoError =
   | NotFound
@@ -10,6 +11,8 @@ type IoError =
   | EndOfInput
   | Interrupted
   | InvalidData
+  | AlreadyExists
+  | IsADirectory
   | Other { code: i32 }
 
 // A source of bytes (02 §07.06.09). `read` writes from 1 to `len(into)`
@@ -196,6 +199,228 @@ impl<W: Writer> BufferedWriter<W> = {
   when Writer;
 }
 
+// The console (02 §07.06.09): standard input, read a line or a byte at a
+// time, standard output and standard error.
+type Console = {}
+
+impl Console = {
+  // The next line of standard input without its end (`\n` or `\r\n`);
+  // `EndOfInput` when the input has ended, and `InvalidData` for a line
+  // that isn't UTF-8.
+  let readLine(): Result<String, IoError>;
+  // Writes `message` and a newline to standard error.
+  let error(message: str): unit;
+  // Standard input as a `Reader`.
+  let input(): StandardInput;
+  // Standard output as a `Writer`.
+  let output(): StandardOutput;
+}
+
+type StandardInput = {}
+
+impl StandardInput = {
+  when Reader;
+}
+
+type StandardOutput = {}
+
+impl StandardOutput = {
+  when Writer;
+}
+
+// The runtime's console (04 §11.02). `readByte` gives the next byte of
+// standard input, -1 when the input has ended and minus one less the
+// system's error number when the read failed; `buffered` is how many
+// bytes it holds that a read takes without waiting. `io` only.
+type RawConsole = {}
+
+impl RawConsole = {
+  @effects(io, block)
+  let readByte(): i32;
+  @effects(io)
+  let buffered(): usize;
+  @effects(io)
+  let writeByte(b: u8): unit;
+  @effects(io, block)
+  let flush(): unit;
+  @effects(io)
+  let error(message: str): unit;
+}
+
+// How `File.open` opens a file (02 §07.06.21): `Read` one that is there,
+// `Write` a new or emptied one, `Append` at the end of a new or kept one,
+// `ReadWrite` one that is there, from its start.
+type FileMode =
+  | Read
+  | Write
+  | Append
+  | ReadWrite;
+
+// An open file (02 §07.06.21): a `Reader` and a `Writer` with a position.
+// It is closed when it is destroyed; `close` reports a failed close.
+type File = {
+  handle: i64;
+}
+
+impl File = {
+  let open(path: str, mode: FileMode): Result<File, IoError>;
+  // The whole file as text; `InvalidData` when it isn't UTF-8.
+  let readText(path: str): Result<String, IoError>;
+  let readBytes(path: str): Result<Vec<u8>, IoError>;
+  // Makes or empties the file at `path` and writes it.
+  let writeText(path: str, text: str): Result<unit, IoError>;
+  let writeBytes(path: str, bytes: Slice<u8>): Result<unit, IoError>;
+  // Writes at the end of the file at `path`, made when there is none.
+  let append(path: str, bytes: Slice<u8>): Result<unit, IoError>;
+  // Writes a file beside `path`, flushes it to the disk and renames it
+  // over `path`: a crash leaves the old file or the new one, whole.
+  let writeAtomic(path: str, bytes: Slice<u8>): Result<unit, IoError>;
+  // Moves the position to `position` bytes from the start.
+  let seek(mut this, position: u64): Result<unit, IoError>;
+  let position(this): Result<u64, IoError>;
+  let close(move this): Result<unit, IoError>;
+  let drop(mut this): unit;
+  // A file is there, not a folder; links are followed.
+  let exists(path: str): bool;
+  // Removes a file or a link; `IsADirectory` for a folder.
+  let remove(path: str): Result<unit, IoError>;
+  let rename(source: str, target: str): Result<unit, IoError>;
+  let size(path: str): Result<u64, IoError>;
+  let modified(path: str): Result<DateTime, IoError>;
+  // Sets the POSIX mode bits, such as `0o755`.
+  let setPermissions(path: str, mode: u32): Result<unit, IoError>;
+  when Reader;
+  when Writer;
+}
+
+// Text whose parts are split by `/` (02 §07.06.23). It has `Eq`, `Ord`,
+// `Hash` and `Show` from its text.
+type Path = {
+  pub text: String;
+}
+
+impl Path = {
+  let of(text: str): Path;
+  // `part` when it is absolute or `this` is empty, else `this` and `part`
+  // with one `/` between.
+  let join(this, part: str): Path;
+  // As Rust's `Path::parent`: `a/b` gives `a`, `a` gives the empty path,
+  // and `/` and the empty path give `None`.
+  let parent(this): Option<Path>;
+  // The last part; `None` for the empty path, `/` and a last part `..`.
+  let fileName(this): Option<String>;
+  // What follows the last `.` of the file name; `None` when the name has
+  // no `.` or only its first.
+  let extension(this): Option<String>;
+  let isAbsolute(this): bool;
+  let isRelative(this): bool;
+  // The real absolute path: links followed, `.` and `..` gone.
+  let canonical(this): Result<Path, IoError>;
+}
+
+// What a folder holds, as `Directory.list` tells it (02 §07.06.23).
+type EntryKind =
+  | Regular
+  | Folder
+  | Link
+  | Other;
+
+// An entry of a folder: its name, its path (the folder joined with the
+// name) and its kind, which does not follow a link.
+type DirectoryEntry = {
+  pub name: String;
+  pub path: Path;
+  pub kind: EntryKind;
+}
+
+// Folders (02 §07.06.23).
+type Directory = {}
+
+impl Directory = {
+  // The entries sorted by name, bytewise, without `.` and `..`.
+  let list(path: str): Result<Vec<DirectoryEntry>, IoError>;
+  // Makes the missing parents too; a folder already there is `Ok` and a
+  // file is `AlreadyExists`.
+  let create(path: str): Result<unit, IoError>;
+  // The folder and all it holds; a link inside is removed, never followed.
+  let remove(path: str): Result<unit, IoError>;
+  // A folder is there; links are followed.
+  let exists(path: str): bool;
+  let current(): Result<Path, IoError>;
+  // `$TMPDIR` when it is set and absolute, else `/tmp`.
+  let temporary(): Path;
+  // The folders of the user's data, configuration and cache for `app`;
+  // `NotFound` when neither the `XDG_` variable nor `HOME` gives a base.
+  let userData(app: str): Result<Path, IoError>;
+  let userConfig(app: str): Result<Path, IoError>;
+  let userCache(app: str): Result<Path, IoError>;
+}
+
+// The runtime's files (04 §11.02). `open` gives a handle, or -1; `readByte`
+// gives -1 at the end of the file and -2 when the read failed; the others
+// give 0, or -1 when they failed. `lastError` is the kind of the last
+// failure: 1 not found, 2 permission denied, 3 already exists, 4 a
+// directory, 5 interrupted, and 1,000 more than the system's error number
+// otherwise. `io` only.
+type RawFile = {}
+
+impl RawFile = {
+  @effects(io, block)
+  let open(path: str, mode: u32): i64;
+  @effects(io, block)
+  let readByte(handle: i64): i32;
+  @effects(io, block)
+  let writeByte(handle: i64, b: u8): i32;
+  @effects(io, block)
+  let seek(handle: i64, position: u64): i32;
+  @effects(io)
+  let position(handle: i64): i64;
+  @effects(io, block)
+  let flush(handle: i64): i32;
+  @effects(io, block)
+  let sync(handle: i64): i32;
+  @effects(io)
+  let close(handle: i64): i32;
+  @effects(io, block)
+  let rename(source: str, target: str): i32;
+  @effects(io, block)
+  let remove(path: str): i32;
+  @effects(io)
+  let lastError(): i32;
+  // What `path` is, links followed when `follow`: 1 a file, 2 a folder,
+  // 3 a link, 4 another kind; -1 when it failed.
+  @effects(io, block)
+  let kind(path: str, follow: bool): i32;
+  // A file's size in bytes, -1 when it failed; `IsADirectory` for a folder.
+  @effects(io, block)
+  let size(path: str): i64;
+  // The modification time in nanoseconds since 1970; the least `i64` when
+  // it failed.
+  @effects(io, block)
+  let modified(path: str): i64;
+  @effects(io, block)
+  let makeFolder(path: str): i32;
+  // Removes an empty folder.
+  @effects(io, block)
+  let removeFolder(path: str): i32;
+  @effects(io, block)
+  let setPermissions(path: str, mode: u32): i32;
+  // Each of these three keeps a list of names for the thread, which
+  // `nameLength` and `nameByte` read: `list` the names in a folder, sorted
+  // bytewise, `current` the working folder and `canonical` the real path.
+  // They give the count (`canonical` 1), or -1 when they failed.
+  @effects(io, block)
+  let list(path: str): i64;
+  @effects(io, block)
+  let current(): i64;
+  @effects(io, block)
+  let canonical(path: str): i64;
+  @effects(io)
+  let nameLength(index: usize): usize;
+  @effects(io)
+  let nameByte(index: usize, at: usize): u8;
+}
+
 // The process the program runs as (02 §07.06.10): its arguments, its
 // environment and its end.
 type Process = {}
@@ -240,6 +465,18 @@ impl RawProcess = {
 // A generator seeded from the system's entropy (02 §07.06.13): its
 // numbers differ from run to run. A test run's entropy is its `entropy`
 // input (04 §11.01.06 "Run inputs").
+// The monotonic clock's reading now, and how long since `this` was read
+// (02 §07.06.20).
+impl Instant = {
+  let now(): Instant;
+  let elapsed(this): Duration;
+}
+
+// The system clock's reading now, in UTC (02 §07.06.20).
+impl DateTime = {
+  let now(): DateTime;
+}
+
 impl Random = {
   let fromEntropy(): Random;
 }

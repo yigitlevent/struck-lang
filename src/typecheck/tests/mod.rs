@@ -71,6 +71,19 @@ const GENERIC_TYPES: &str = "type Pair<T, U = i32> = { first: T; second: U; }\
      @dyn trait Area = { let area(this): f32; }\
      type Plain = { value: i32; shape: Box<dyn Area>; }";
 
+/// Forty records, each holding the one before it twice: a walk that
+/// decides each part again takes 2^40 steps (01 §05.04.07, 03 §10.01).
+pub(super) fn doubling_types(bottom: &str) -> String {
+    let mut types = format!("type T0 = {{ x: {bottom}; }}\n");
+    for level in 1..=40 {
+        let below = level - 1;
+        types.push_str(&format!(
+            "type T{level} = {{ a: T{below}; b: T{below}; }}\n"
+        ));
+    }
+    types
+}
+
 /// The instantiations of the generic named `name`, as displayed argument
 /// lists.
 fn instantiations_of(checked: &TypeCheckOutput, name: &str) -> Vec<Vec<String>> {

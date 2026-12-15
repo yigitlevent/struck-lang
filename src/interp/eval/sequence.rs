@@ -29,8 +29,18 @@ fn sequence<'a>(items: Vec<Value<'a>>, owned: bool) -> Value<'a> {
         owned,
         buffer: None,
         steps: Vec::new(),
+        groups: None,
+        unfold: None,
     };
     Value::Sequence(Rc::new(Lazy(RefCell::new(Some(chain)))))
+}
+
+/// A part of a text, held in a place of its own as `s[a..b]` is.
+fn text_part<'a>(part: &str) -> Value<'a> {
+    Value::Ref(Place {
+        slot: slot(Value::Str(part.into())),
+        path: Vec::new(),
+    })
 }
 
 impl<'a> Interpreter<'a> {
@@ -93,6 +103,66 @@ impl<'a> Interpreter<'a> {
                     .collect();
                 Ok(sequence(chunks, false))
             }
+            // Each window is a sub-slice of `size` neighbours, one at
+            // each index; a size of 0 aborts (02 §07.06.04).
+            ("Slice", "windows") => {
+                let (container, start, end) = self.extent(&self.target(&first)?)?;
+                let size = match next()? {
+                    Value::Int(size, _) => usize::try_from(size).unwrap_or(0),
+                    other => return fault(format!("a window size `{other}`")),
+                };
+                if size == 0 {
+                    return Err(Flow::Abort(Abort::Panic {
+                        message: "a window size of 0".to_owned(),
+                        range,
+                    }));
+                }
+                let windows = (start..end)
+                    .take_while(|low| low + size <= end)
+                    .map(|low| Value::Ref(container.step(Step::Slice(low, low + size))))
+                    .collect();
+                Ok(sequence(windows, false))
+            }
+            // Each run of neighbours whose keys are equal is a sub-slice,
+            // found as the sequence is pulled (02 §07.06.04).
+            ("Slice", "groupBy") => {
+                let (container, start, end) = self.extent(&self.target(&first)?)?;
+                let key = next()?;
+                let chain = Chain {
+                    items: Vec::new().into_iter(),
+                    owned: false,
+                    buffer: None,
+                    steps: Vec::new(),
+                    groups: Some(Box::new(super::fused::Groups {
+                        container,
+                        at: start,
+                        end,
+                        key,
+                    })),
+                    unfold: None,
+                };
+                Ok(Value::Sequence(Rc::new(Lazy(RefCell::new(Some(chain))))))
+            }
+            // Each element is `step(source, mut state)`, found as the
+            // sequence is pulled (02 §07.06.04).
+            ("Sequence", "unfold") => {
+                let state = slot(next()?);
+                let step = next()?;
+                let chain = Chain {
+                    items: Vec::new().into_iter(),
+                    owned: false,
+                    buffer: None,
+                    steps: Vec::new(),
+                    groups: None,
+                    unfold: Some(Box::new(super::fused::Unfold {
+                        source: first,
+                        state,
+                        step,
+                        done: false,
+                    })),
+                };
+                Ok(Value::Sequence(Rc::new(Lazy(RefCell::new(Some(chain))))))
+            }
             ("String", "bytes") => {
                 let byte = IntType::of(&Type::Integer {
                     signed: false,
@@ -111,6 +181,28 @@ impl<'a> Interpreter<'a> {
                 let text = self.text_of(&first)?;
                 Ok(sequence(text.chars().map(Value::Char).collect(), false))
             }
+            // Each part is a `str` of its own, as `s[a..b]` is; empty parts
+            // are kept, and an empty separator aborts (02 §07.06.15).
+            ("String", "split") => {
+                let text = self.text_of(&first)?;
+                let separator = self.text_of(&next()?)?;
+                if separator.is_empty() {
+                    return Err(Flow::Abort(Abort::Panic {
+                        message: "an empty separator".to_owned(),
+                        range,
+                    }));
+                }
+                Ok(sequence(
+                    text.split(separator.as_str()).map(text_part).collect(),
+                    false,
+                ))
+            }
+            // Lines end at a line feed, a carriage return before it dropped;
+            // a line feed at the end starts no line (02 §07.06.15).
+            ("String", "lines") => {
+                let text = self.text_of(&first)?;
+                Ok(sequence(text.lines().map(text_part).collect(), false))
+            }
             ("Table", "rows" | "rowsMut") => {
                 let place = self.target(&first)?;
                 let length = self.with_table(&place, |rows, _, _| rows.len())?;
@@ -128,13 +220,14 @@ impl<'a> Interpreter<'a> {
                 let items = self.with_items(&place, |items, _| std::mem::take(items))?;
                 Ok(sequence(items, true))
             }
-            ("Sequence", "map" | "filter" | "zip" | "enumerate") => {
+            ("Sequence", "map" | "filter" | "zip" | "enumerate" | "takeWhile") => {
                 let mut chain = self.take_sequence(first)?;
                 let pull = match name {
                     "map" => Pull::Map(next()?),
                     // A predicate gets `&T` (03 §09.04).
                     "filter" => Pull::Filter(next()?, false),
                     "zip" => Pull::ZipSequence(Box::new(self.take_sequence(next()?)?)),
+                    "takeWhile" => Pull::TakeWhile(next()?, false),
                     _ => Pull::Enumerate,
                 };
                 chain.steps.push((pull, 0));

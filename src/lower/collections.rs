@@ -133,14 +133,15 @@ impl<'a> FnLowerer<'_, 'a> {
     /// before the length is read (02 §07.04).
     pub(super) fn index_place(
         &mut self,
+        site: &'a Expression,
         value: &'a Expression,
         index: &'a Expression,
         temporary: bool,
-        span: Span,
     ) -> Lowered<Option<(Place, IrType)>> {
         if matches!(index.kind, ExpressionKind::Range { .. }) {
             return Ok(None);
         }
+        let span = site.span;
         let loc = self.loc(span);
         let base = if temporary {
             self.place_or_temporary(value, loc)?
@@ -151,10 +152,16 @@ impl<'a> FnLowerer<'_, 'a> {
             return Ok(None);
         };
         let (base, ty) = self.deref_all(base, ty);
+        let write = std::mem::replace(&mut self.writing, false);
         // An index that never finishes (`v[panic("x")]`) ends the block.
-        let Some(at) = self.expression(index)? else {
+        let at = self.expression(index);
+        self.writing = write;
+        let Some(at) = at? else {
             return Ok(None);
         };
+        if matches!(ty, IrType::Named(_)) && self.collection_kind(&ty).is_none() {
+            return self.user_index(site, value, (base, ty), at, write);
+        }
         let at = self.usize_local(at, span);
         let extent = self.extent(base, &ty, span)?;
         if extent.text {
@@ -164,6 +171,39 @@ impl<'a> FnLowerer<'_, 'a> {
         let mut items = extent.items;
         items.projections.push(Projection::Index(at));
         Ok(Some((items, extent.element)))
+    }
+
+    /// `g[i]` on a user type: `*g.index(i)`, or `*g.indexMut(i)` for a
+    /// place written (01 §05.04), as the interpreter calls it.
+    fn user_index(
+        &mut self,
+        site: &'a Expression,
+        value: &'a Expression,
+        (base, ty): (Place, IrType),
+        at: Operand,
+        write: bool,
+    ) -> Lowered<Option<(Place, IrType)>> {
+        let loc = self.loc(site.span);
+        let element = self.type_of(site)?;
+        let this = self.temp(
+            IrType::ptr(write, ty),
+            Rvalue::Ref {
+                mutable: write,
+                place: base,
+            },
+            loc,
+        );
+        let name = if write { "indexMut" } else { "index" };
+        let view = IrType::ptr(write, element.clone());
+        let Some(result) = self.operator_method((site, value), name, vec![this, at], view, loc)?
+        else {
+            return Ok(None);
+        };
+        let (Operand::Copy(mut place) | Operand::Move(mut place)) = result else {
+            return Err(self.error(site.span, "an `Index` impl that returned no view"));
+        };
+        place.projections.push(Projection::Deref);
+        Ok(Some((place, element)))
     }
 
     /// `value[index]` read by value.
@@ -177,7 +217,7 @@ impl<'a> FnLowerer<'_, 'a> {
             return Err(self.unsupported(expression.span, "a range index that isn't borrowed"));
         }
         // A base or index that never finishes ended the block.
-        let Some((place, ty)) = self.index_place(value, index, true, expression.span)? else {
+        let Some((place, ty)) = self.index_place(expression, value, index, true)? else {
             return Ok(None);
         };
         let loc = self.loc(expression.span);
@@ -522,7 +562,7 @@ impl<'a> FnLowerer<'_, 'a> {
         if !(array
             || vec_from
             || (is("Slice") && (name == "len" || split || swap))
-            || (is("String") && name == "len"))
+            || (is("String") && matches!(name, "len" | "byteAt")))
         {
             return Ok(None);
         }
@@ -543,6 +583,11 @@ impl<'a> FnLowerer<'_, 'a> {
         let pointer_type = types[0].clone();
         if swap {
             return self.slice_swap(call, &values, pointer_type).map(Some);
+        }
+        if name == "byteAt" {
+            return self
+                .text_byte(call, &values, pointer, pointer_type)
+                .map(Some);
         }
         if !split {
             return Ok(Some(Some(self.view_length(pointer, pointer_type, loc))));
@@ -699,6 +744,33 @@ impl<'a> FnLowerer<'_, 'a> {
     ) -> Operand {
         let place = self.operand_place(pointer, pointer_type, loc);
         self.temp(USIZE, Rvalue::Length(Operand::Copy(place)), loc)
+    }
+
+    /// `String.byteAt(s, at)`: the byte at `at` of the text's bytes, checked
+    /// as an index is (02 §07.06.05).
+    fn text_byte(
+        &mut self,
+        call: &'a Expression,
+        values: &[Operand],
+        text: Operand,
+        text_type: IrType,
+    ) -> Lowered<Value> {
+        let loc = self.loc(call.span);
+        let Some(at) = values.get(1).cloned() else {
+            return Err(self.error(call.span, "`String.byteAt` without its offset"));
+        };
+        let at = self.usize_local(at, call.span);
+        let place = self.operand_place(text, text_type, loc);
+        let length = self.temp(USIZE, Rvalue::Length(Operand::Copy(place.clone())), loc);
+        self.check_bounds(at, length, true, call.span);
+        let mut byte = place;
+        byte.projections.push(Projection::Deref);
+        byte.projections.push(Projection::Index(at));
+        Ok(Some(self.temp(
+            IrType::Int(IntKind::U8),
+            Rvalue::Use(Operand::Copy(byte)),
+            loc,
+        )))
     }
 
     /// `Array.filled(x)`, `N` copies of `x`, and `Array.len(a)`, `N`.

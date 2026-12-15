@@ -30,6 +30,7 @@ mod fmt;
 mod graph;
 mod init;
 mod inspect;
+mod package;
 mod run;
 mod test;
 
@@ -106,6 +107,13 @@ enum Command {
     Init {
         /// The project's name, which is also its directory
         name: String,
+        /// `binary`, a program with `main`, or `library`, a package
+        #[arg(short, long, value_enum, default_value_t = init::Kind::Binary)]
+        kind: init::Kind,
+        /// Also write `.github/workflows/release.yml`, which tags and
+        /// releases each new `version` of a library
+        #[arg(short = 'g', long)]
+        github_workflow: bool,
     },
     /// Check the project and compile it into `.out/<target>/<mode>/`
     Build {
@@ -153,6 +161,11 @@ enum Command {
         #[command(subcommand)]
         what: inspect::What,
     },
+    /// Add, remove, update and fetch the project's packages
+    Package {
+        #[command(subcommand)]
+        what: package::What,
+    },
     /// Run a script from the nearest `struck.json`, with any extra arguments
     Run {
         /// The script's name in `scripts`
@@ -171,6 +184,15 @@ enum Command {
         /// Print one JSON object: diagnostics, each test's result, the counts
         #[arg(long)]
         json: bool,
+        /// Build the tests and run every one natively, not in the interpreter
+        #[arg(long)]
+        native: bool,
+        /// A C source or object a native run links (repeatable)
+        #[arg(long = "link", value_name = "FILE")]
+        link: Vec<PathBuf>,
+        /// A library a native run links, such as `m` for `-lm` (repeatable)
+        #[arg(short = 'l', value_name = "LIBRARY")]
+        libraries: Vec<String>,
     },
     /// Explain a diagnostic code from the catalog (SAI `code.explain`),
     /// or a symbol with `symbol NAME` (SAI `symbol.inspect`)
@@ -190,6 +212,15 @@ enum Command {
         /// Print the SAI result as JSON
         #[arg(long)]
         json: bool,
+    },
+    /// Print the text of the stages up to NAME on each file, after a
+    /// `== <file>` line, as `compiler/`'s `stage` command does (tests only)
+    #[command(hide = true)]
+    Stage {
+        /// The last stage: `lex`
+        name: String,
+        /// The input files
+        files: Vec<PathBuf>,
     },
 }
 
@@ -245,14 +276,58 @@ pub fn main() -> ExitCode {
             }
             (code, None) => explain::run(code, json),
         },
-        Some(Command::Init { name }) => init::run(&name),
+        Some(Command::Init {
+            name,
+            kind,
+            github_workflow,
+        }) => init::run(&name, kind, github_workflow),
         Some(Command::Api { what }) => api::run(what),
         Some(Command::Context(arguments)) => context::run(arguments),
         Some(Command::Inspect { what }) => inspect::run(what),
+        Some(Command::Package { what }) => package::run(what),
         Some(Command::Run { script, arguments }) => run::run(&script, &arguments),
-        Some(Command::Test { root, path, json }) => test::run(root, path.as_deref(), json),
+        Some(Command::Stage { name, files }) => stage(&name, &files),
+        Some(Command::Test {
+            root,
+            path,
+            json,
+            native,
+            link,
+            libraries,
+        }) => test::run(
+            root,
+            path.as_deref(),
+            json,
+            &test::Options {
+                native,
+                link,
+                libraries,
+            },
+        ),
         None => ExitCode::SUCCESS,
     }
+}
+
+/// `struck stage`: the text of the stages up to `name` on each file, as
+/// `compiler/` prints it (04 §11.01.01).
+fn stage(name: &str, files: &[PathBuf]) -> ExitCode {
+    for file in files {
+        let path = file.display().to_string();
+        let Ok(text) = std::fs::read_to_string(file) else {
+            eprintln!("struck stage: can't read `{path}`");
+            return ExitCode::from(USAGE_ERROR);
+        };
+        let Ok(source) = crate::source::SourceFile::new(path.clone(), text) else {
+            eprintln!("struck stage: `{path}` is 4 GiB or more");
+            return ExitCode::from(USAGE_ERROR);
+        };
+        let Some(printed) = crate::driver::stage::stage_text(name, &source) else {
+            eprintln!("struck stage: no stage `{name}`");
+            return ExitCode::from(USAGE_ERROR);
+        };
+        write_stdout(format_args!("== {path}\n{printed}\n"));
+    }
+    ExitCode::SUCCESS
 }
 
 /// The project root a command works on: `--root`, or the working directory.

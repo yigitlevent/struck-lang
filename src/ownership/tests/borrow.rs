@@ -81,6 +81,46 @@ fn rejects_conflicting_borrows_in_call_arguments_and_escaping_references() {
 }
 
 #[test]
+fn accepts_a_returned_view_from_a_str_method_of_a_parameter() {
+    // `trim` gives a view of its receiver (02 §07.06.15), so the result
+    // views the parameter.
+    let allowed = check_source("", "let f(s: str): str { return s.trim(); }");
+    assert!(allowed.is_empty(), "{allowed:?}");
+
+    let local = temp_project(
+        "",
+        "let g(): str { let o = String.from(\" a \"); let t: str = o; return t.trim(); }",
+    );
+    assert!(
+        local.diagnostics().iter().any(|d| d.code == "O0005"),
+        "a view of a local escapes {:?}",
+        local.diagnostics()
+    );
+}
+
+// The parts `split` and `lines` give view their text, so the `String`
+// can't be pushed to while their sequence lives (02 §07.06.15).
+#[test]
+fn rejects_a_push_while_a_split_of_the_string_lives() {
+    for parts in [
+        "String.split(s, \",\")",
+        "String.lines(s)",
+        "s.split(\",\")",
+        "s.lines()",
+    ] {
+        let source = format!(
+            "let main(): usize {{ let mut s = String.from(\"a,b\"); let parts = {parts};\
+             String.push(mut s, \"x\"); return Sequence.count(move parts); }}"
+        );
+        let diagnostics = check_source("", &source);
+        assert!(
+            diagnostics.iter().any(|d| d.code == "O0004"),
+            "{parts}: {diagnostics:?}"
+        );
+    }
+}
+
+#[test]
 fn rejects_direct_return_of_the_sole_borrowed_parameter() {
     let allowed = check_source("", "let first(value: i32): View<i32> { return value; }");
     assert!(allowed.is_empty(), "{:?}", allowed);
@@ -665,7 +705,7 @@ fn accepts_returning_a_conditional_choice_between_two_sources() {
     let diagnostics = check_source(
         "type Player = { health: i32; }",
         "let pick(a: Player, b: Player): View<Player> {\
-             return a.health > b.health ? a : b; }",
+             return if (a.health > b.health) { a } else { b }; }",
     );
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
@@ -1398,7 +1438,7 @@ fn accepts_a_view_of_a_value_made_for_the_call_used_in_its_statement() {
 fn accepts_a_temporary_given_to_a_function_returning_static_text() {
     let diagnostics = check_source(
         "",
-        "let describe(n: Vec<i32>): str { return Vec.len(n) > 2 ? \"many\" : \"few\"; }\
+        "let describe(n: Vec<i32>): str { return if (Vec.len(n) > 2) { \"many\" } else { \"few\" }; }\
          let pair(a: Vec<i32>, b: Vec<i32>): str { return \"x\"; }\
          let wrap(a: Vec<i32>, b: Vec<i32>): str { return pair(a, b); }\
          let main() {\
@@ -1414,7 +1454,7 @@ fn accepts_a_temporary_given_to_a_function_returning_static_text() {
 fn rejects_a_temporary_kept_through_a_function_that_may_return_it() {
     let diagnostics = check_source(
         "",
-        "let pick(s: str, short: bool): str { return short ? \"x\" : s; }\
+        "let pick(s: str, short: bool): str { return if (short) { \"x\" } else { s }; }\
          let main() {\
            let n = 3;\
            let word = pick(\"n{n}\", false);\

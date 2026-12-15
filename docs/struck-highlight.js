@@ -6,7 +6,7 @@
 // The groups follow the VS Code grammar
 // (editors/vscode/syntaxes/struck.tmLanguage.json) so that struck.css can
 // give each the color VS Code gives its scope. Together they are the lexer's
-// keywords (06 §15.16); tests/docs.rs checks it.
+// keywords (06 §15.16); tests/all/docs.rs checks it.
 (function () {
   var hljs = window.hljs;
   if (!hljs) return;

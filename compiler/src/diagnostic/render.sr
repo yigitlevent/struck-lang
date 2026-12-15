@@ -1,0 +1,116 @@
+// A diagnostic as a reader sees it, `path:line:column: severity[code]:
+// message`, and as JSON (06 §15.14).
+
+// `path:line:column` of the start of `range`.
+let location(range: SourceRange, sources: SourceMap): Result<String, DiagnosticRenderError> {
+  let .Some(source) = sources.get(range.path) else {
+    return .Err(DiagnosticRenderError.MissingSource { path: range.path.clone() });
+  };
+
+  let invalid = DiagnosticRenderError.InvalidRange { range: range.clone() };
+
+  if (Option.isNone(sources.slice(range))) {
+    return Result.Err { error: invalid };
+  }
+
+  let position = Option.okOr(source.lineColumn(range.startByte), invalid) |> try;
+  return Result.Ok { value: "{range.path}:{position.line}:{position.column}" };
+}
+
+let severityName(severity: Severity): str {
+  return match (severity) {
+    | Error   => { "error" }
+    | Warning => { "warning" }
+    | Note    => { "note" }
+  };
+}
+
+export let renderHuman(diagnostic: Diagnostic, sources: SourceMap): Result<String, DiagnosticRenderError> {
+  let primary = location(diagnostic.primary, sources) |> try;
+  let severity = severityName(diagnostic.severity);
+  let mut rendered = "{primary}: {severity}[{diagnostic.code}]: {diagnostic.message}";
+
+  for (let related in diagnostic.related) {
+    let at = location(related.range, sources) |> try;
+    String.push(mut rendered, "\n  = {at}: {related.message}");
+  }
+
+  return Result.Ok { value: rendered };
+}
+
+let field(key: str, move value: Json): JsonField {
+  return JsonField { key: String.from(key); value: value };
+}
+
+let text(value: str): Json { return Json.Text { value: String.from(value) }; }
+
+let number(value: u32): Json { return Json.Int { value: i64.from(value) }; }
+
+let rangeJson(range: SourceRange): Json {
+  let mut fields: Vec<JsonField> = Vec.new();
+  Vec.push(mut fields, field("path", text(range.path)));
+  Vec.push(mut fields, field("start_byte", number(range.startByte)));
+  Vec.push(mut fields, field("end_byte", number(range.endByte)));
+  return Json.Object { fields: fields };
+}
+
+let relatedJson(related: RelatedLocation): Json {
+  let mut fields: Vec<JsonField> = Vec.new();
+  Vec.push(mut fields, field("message", text(related.message)));
+  Vec.push(mut fields, field("range", rangeJson(related.range)));
+  return Json.Object { fields: fields };
+}
+
+let editJson(edit: TextEdit): Json {
+  let mut fields: Vec<JsonField> = Vec.new();
+  Vec.push(mut fields, field("range", rangeJson(edit.range)));
+  Vec.push(mut fields, field("replacement", text(edit.replacement)));
+  return Json.Object { fields: fields };
+}
+
+let certaintyName(certainty: RepairCertainty): str {
+  return match (certainty) {
+    | Proven    => { "proven" }
+    | Suggested => { "suggested" }
+  };
+}
+
+let repairJson(repair: Repair): Json {
+  let mut edits: Vec<Json> = Vec.new();
+
+  for (let edit in repair.edits) {
+    Vec.push(mut edits, editJson(edit));
+  }
+
+  let mut fields: Vec<JsonField> = Vec.new();
+  Vec.push(mut fields, field("label", text(repair.label)));
+  Vec.push(mut fields, field("certainty", text(certaintyName(repair.certainty))));
+  Vec.push(mut fields, field("edits", Json.Array { items: edits }));
+  return Json.Object { fields: fields };
+}
+
+// The diagnostic as one line of JSON, its fields in the order the Rust
+// compiler writes them.
+export let renderMachine(diagnostic: Diagnostic): Result<String, JsonError> {
+  let mut related: Vec<Json> = Vec.new();
+
+  for (let place in diagnostic.related) {
+    Vec.push(mut related, relatedJson(place));
+  }
+
+  let mut repairs: Vec<Json> = Vec.new();
+
+  for (let repair in diagnostic.repairs) {
+    Vec.push(mut repairs, repairJson(repair));
+  }
+
+  let mut fields: Vec<JsonField> = Vec.new();
+  Vec.push(mut fields, field("code", text(diagnostic.code)));
+  Vec.push(mut fields, field("severity", text(severityName(diagnostic.severity))));
+  Vec.push(mut fields, field("message", text(diagnostic.message)));
+  Vec.push(mut fields, field("rule", text(diagnostic.rule)));
+  Vec.push(mut fields, field("primary", rangeJson(diagnostic.primary)));
+  Vec.push(mut fields, field("related", Json.Array { items: related }));
+  Vec.push(mut fields, field("repairs", Json.Array { items: repairs }));
+  return Json.write(Json.Object { fields: fields });
+}

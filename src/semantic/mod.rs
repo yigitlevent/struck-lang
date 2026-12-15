@@ -9,12 +9,12 @@ use std::collections::BTreeMap;
 
 pub const SCHEMA_VERSION: &str = "1.11.0";
 pub const SUPPORTED_SCHEMA_VERSIONS: &[&str] = &[
-    "1.46.0", "1.45.0", "1.44.0", "1.43.0", "1.42.0", "1.41.0", "1.40.0", "1.39.0", "1.38.0",
-    "1.37.0", "1.36.0", "1.35.0", "1.34.0", "1.33.0", "1.32.0", "1.31.0", "1.30.0", "1.29.0",
-    "1.28.0", "1.27.0", "1.26.0", "1.25.0", "1.24.0", "1.23.0", "1.22.0", "1.21.0", "1.20.0",
-    "1.19.0", "1.18.0", "1.17.0", "1.16.0", "1.15.0", "1.14.0", "1.13.0", "1.12.0", "1.11.0",
-    "1.10.0", "1.9.0", "1.8.0", "1.7.0", "1.6.0", "1.5.0", "1.4.0", "1.3.0", "1.2.0", "1.1.0",
-    "1.0.0",
+    "1.48.0", "1.47.0", "1.46.0", "1.45.0", "1.44.0", "1.43.0", "1.42.0", "1.41.0", "1.40.0",
+    "1.39.0", "1.38.0", "1.37.0", "1.36.0", "1.35.0", "1.34.0", "1.33.0", "1.32.0", "1.31.0",
+    "1.30.0", "1.29.0", "1.28.0", "1.27.0", "1.26.0", "1.25.0", "1.24.0", "1.23.0", "1.22.0",
+    "1.21.0", "1.20.0", "1.19.0", "1.18.0", "1.17.0", "1.16.0", "1.15.0", "1.14.0", "1.13.0",
+    "1.12.0", "1.11.0", "1.10.0", "1.9.0", "1.8.0", "1.7.0", "1.6.0", "1.5.0", "1.4.0", "1.3.0",
+    "1.2.0", "1.1.0", "1.0.0",
 ];
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -527,10 +527,11 @@ pub fn build_semantic_model(resolved: &ResolvedProject, analysis: Checked<'_>) -
         (&left.module, &left.source_path).cmp(&(&right.module, &right.source_path))
     });
 
+    let functions = info::FunctionIndex::new(resolved);
     let mut symbols = resolved
         .symbols
         .iter()
-        .map(|symbol| symbol_info(resolved, analysis, symbol))
+        .map(|symbol| symbol_info(&functions, analysis, symbol))
         .collect::<Vec<_>>();
     symbols.sort_by(|left, right| {
         (&left.symbol.module, &left.symbol.name, left.symbol.kind).cmp(&(

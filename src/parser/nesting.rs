@@ -2,8 +2,8 @@
 //! levels deep without comment; deeper is the warning W0003, and deeper
 //! than 5 the error P0027. Each block of an `if`, an `else`, a loop, an
 //! `unsafe`, a `match` arm, a lambda or a nested function is one level; a
-//! function's own body, a block with no statements (`{ side * side }`), a
-//! `match` and `? :` are none.
+//! function's own body, a block with no statements (`{ side * side }`), an
+//! `else` block that holds only an `if`, and a `match` are none.
 
 use crate::ast::{self, Block, DeclarationKind, Function, Module, Visitor};
 use crate::diagnostic::{Diagnostic, Severity};
@@ -77,5 +77,28 @@ impl<'ast> Visitor<'ast> for Depth {
         }
         ast::walk_block(self, block);
         self.level -= level;
+    }
+
+    fn visit_statement(&mut self, statement: &'ast ast::Statement) {
+        // An `else` block that holds only an `if`, as `else if` writes it,
+        // adds no level: the inner `if`'s blocks sit beside the outer
+        // one's (06 §15.17 rule 2).
+        if let ast::Statement::If {
+            condition,
+            then_block,
+            else_block: Some(else_block),
+            ..
+        } = statement
+        {
+            if let [inner @ ast::Statement::If { .. }] = else_block.statements.as_slice() {
+                if else_block.tail.is_none() {
+                    self.visit_expression(condition);
+                    self.visit_block(then_block);
+                    self.visit_statement(inner);
+                    return;
+                }
+            }
+        }
+        ast::walk_statement(self, statement);
     }
 }

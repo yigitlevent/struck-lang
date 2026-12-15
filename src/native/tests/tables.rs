@@ -63,7 +63,7 @@ fn accepts_table_mutation_keeping_rows_and_handles_together_natively() {
                for (let row in t) {{ if (row.health != row.id * 10 || row.position.x != row.id) {{ return 0; }} }}\
                let ids = t.id[0] * 1000 + t.id[1] * 100 + t.id[2] * 10 + t.id[3];\
                let handles = id(Table.get(t, a)) * 100 + id(Table.get(t, b)) * 10 + id(Table.get(t, c));\
-               let same = a == a && a != b ? 1 : 0;\
+               let same = if (a == a && a != b) {{ 1 }} else {{ 0 }};\
                match (Table.getMut(mut t, c)) {{ Some {{ value: r }} => {{ r.health = 7; }} None => {{ }} }};\
                let removed = match (Table.removeHandle(mut t, b)) {{ Some {{ value: p }} => {{ p.id }} None => {{ 0 }} }};\
                let again = match (Table.removeHandle(mut t, b)) {{ Some {{ value: p }} => {{ p.id }} None => {{ 9 }} }};\
@@ -122,7 +122,7 @@ fn accepts_table_rows_destroyed_in_the_interpreters_order_natively() {
            let mut whole: Table<Pack> = Table.new();\
            Table.push(mut whole, Pack { first: g(11); last: g(12); });\
            Table.push(mut whole, Pack { first: g(13); last: g(14); });\
-           return Table.len(t) == 0 ? 0 : 1; }",
+           return if (Table.len(t) == 0) { 0 } else { 1 }; }",
         "0",
         &[
             "Guard { id: 2 }",
@@ -181,7 +181,7 @@ fn accepts_tables_in_an_arena_and_try_forms_past_the_budget_natively() {
                let mut o: Table<Player> = Table.new();\
                let f = match (Table.tryExtend(mut t, move o)) {{ Result.Ok ok => {{ 6 }} Result.Err err => {{ 0 }} }};\
                let n: usize = Table.len(t);\
-               return n == 0 ? a * 100000 + b * 10000 + c * 1000 + d * 100 + e * 10 + f : 0;\
+               return if (n == 0) {{ a * 100000 + b * 10000 + c * 1000 + d * 100 + e * 10 + f }} else {{ 0 }};\
              }}"
         ),
     );
@@ -451,5 +451,69 @@ fn accepts_sorted_table_fixtures_natively() {
         let schema = std::fs::read_to_string(dir.join("types/main.srd")).unwrap();
         let source = std::fs::read_to_string(dir.join("src/main.sr")).unwrap();
         returns_project(&schema, &source, value);
+    }
+}
+
+/// The tests that sweep every fixture, sample or case, on the parallel
+/// runner: `scripts/quick.sh` skips them with `--skip sweep::`.
+mod sweep {
+    use super::*;
+
+    /// Each table fixture with a pinned run gives its pin natively, under
+    /// its budget: the handle bookkeeping is the prelude's (04 §11.02.18).
+    #[test]
+    fn accepts_each_table_run_fixture_natively() {
+        if !clang_available() {
+            eprintln!("skipping native runs: clang is not on PATH");
+            return;
+        }
+        let root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/conformance");
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("manifest.json")).unwrap())
+                .unwrap();
+        let fixtures: Vec<&serde_json::Value> = manifest["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|fixture| {
+                fixture["run"].is_object()
+                    && ["tables", "sorted-tables", "ffi-tables"]
+                        .contains(&fixture["concern"].as_str().unwrap_or_default())
+            })
+            .collect();
+        assert!(
+            fixtures.len() >= 13,
+            "the table run fixtures: {}",
+            fixtures.len()
+        );
+        crate::test_support::for_each_fixture(
+            &fixtures,
+            |fixture| fixture["id"].as_str().unwrap_or("?").to_owned(),
+            |fixture| {
+                let run = &fixture["run"];
+                let pinned = match (run["returns"].as_str(), run["aborts"].as_str()) {
+                    (Some(value), _) => Did::Returned(value.to_owned()),
+                    (None, Some(report)) => Did::Aborted(report.to_owned()),
+                    (None, None) => panic!("{}: a run pin without its end", fixture["id"]),
+                };
+                let budget = run["budget"].as_u64().map(|budget| budget as usize);
+                let dir = root.join(
+                    fixture["source"]
+                        .as_str()
+                        .unwrap()
+                        .trim_start_matches("tests/fixtures/conformance/")
+                        .trim_end_matches("/src/main.sr"),
+                );
+                let project = TempProject::new("native-tables");
+                for file in ["src/main.sr", "types/main.srd"] {
+                    if let Ok(text) = std::fs::read_to_string(dir.join(file)) {
+                        project.write(file, &text);
+                    }
+                }
+                let (did, _) = compare_within(&project, budget).expect("clang is here");
+                assert_eq!(did, pinned, "{}", fixture["id"]);
+            },
+        );
     }
 }

@@ -126,7 +126,10 @@ fn accepts_the_tests_that_call_a_function() {
 }
 
 #[test]
-fn accepts_a_test_needing_native_code_as_not_run() {
+fn accepts_a_test_needing_native_code_as_a_native_run() {
+    if !crate::native::clang_available() {
+        return;
+    }
     let project = TempProject::new("sai-test-native");
     project.write(
         "src/main.sr",
@@ -135,15 +138,22 @@ fn accepts_a_test_needing_native_code_as_not_run() {
     );
     project.write(
         "tests/main.tests.sr",
-        "@effects(unsafe)\ntest \"through C\" {\n    assert(caller() == 3);\n}\n",
+        "@effects(unsafe)\ntest \"through C\" {\n    assert(caller() == 4);\n}\n",
     );
-    let report = call(&sai(&project), "test.run", json!({}));
-    assert_eq!(report["tests"][0]["outcome"], "not_run", "{report}");
+    project.write("c/add.c", "int add(int a, int b) { return a + b; }\n");
+    let report = call(&sai(&project), "test.run", json!({ "link": ["c/add.c"] }));
+    assert_eq!(report["tests"][0]["outcome"], "failed", "{report}");
     assert_eq!(
-        report["tests"][0]["reason"], "needs a native run",
+        (&report["tests"][0]["left"], &report["tests"][0]["right"]),
+        (&json!("3"), &json!("4")),
         "{report}"
     );
-    assert_eq!(report["not_run"], 1, "{report}");
+    let native = call(
+        &sai(&project),
+        "test.run",
+        json!({ "link": ["c/add.c"], "native": true }),
+    );
+    assert_eq!(native["tests"], report["tests"], "{native}");
 }
 
 #[test]

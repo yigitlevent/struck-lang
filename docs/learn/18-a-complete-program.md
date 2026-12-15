@@ -67,13 +67,11 @@ let makeReadings(count: u32): Table<Reading> {
 
 ## Step 3: a union and a `match`
 
-A temperature is cold below 10 degrees, hot from 30 and mild between. Early returns say it without `else if` (chapter 3):
+A temperature is cold below 10 degrees, hot from 30 and mild between. An `else if` chain says it (chapter 2):
 
 ```struck id=band
 let band(celsius: f32): Band {
-  if (celsius < 10.0) { return Band.Cold; }
-  if (celsius < 30.0) { return Band.Mild; }
-  return Band.Hot;
+  return if (celsius < 10.0) { Band.Cold } else if (celsius < 30.0) { Band.Mild } else { Band.Hot };
 }
 
 let isHot(celsius: f32): bool {

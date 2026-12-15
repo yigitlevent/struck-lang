@@ -46,7 +46,39 @@ impl<'a> FnLowerer<'_, 'a> {
         let (a, ty) = self.deref_all(a, a_ty);
         let (b, _) = self.deref_all(b, b_ty);
         let checked = self.checked_type(self.key(left.id));
-        self.compare_places(operator, (a, b, ty), checked, expression, loc)
+        self.compare_places(operator, (a, b, ty), checked, expression.span, loc)
+    }
+
+    /// `left op right` on scalars that one side or both reach through a
+    /// reference, as a generic value read by reference does.
+    pub(super) fn compare_scalars_behind_references(
+        &mut self,
+        operator: BinaryOperator,
+        left: &'a Expression,
+        right: &'a Expression,
+        loc: Loc,
+    ) -> Lowered<Value> {
+        let Some((a, a_ty)) = self.place_or_temporary(left, loc)? else {
+            return Ok(None);
+        };
+        let Some((b, b_ty)) = self.place_or_temporary(right, loc)? else {
+            return Ok(None);
+        };
+        let (a, _) = self.deref_all(a, a_ty);
+        let (b, _) = self.deref_all(b, b_ty);
+        let op = match operator {
+            BinaryOperator::Equal => CmpOp::Eq,
+            BinaryOperator::NotEqual => CmpOp::Ne,
+            BinaryOperator::Less => CmpOp::Lt,
+            BinaryOperator::LessEqual => CmpOp::Le,
+            BinaryOperator::Greater => CmpOp::Gt,
+            _ => CmpOp::Ge,
+        };
+        Ok(Some(self.temp(
+            IrType::Bool,
+            Rvalue::Compare(op, Operand::Copy(a), Operand::Copy(b)),
+            loc,
+        )))
     }
 
     /// Whether `left == right` compares a `String` with a `&str` (02
@@ -112,7 +144,7 @@ impl<'a> FnLowerer<'_, 'a> {
         operator: BinaryOperator,
         (a, b, ty): (Place, Place, IrType),
         mut checked: Option<Type>,
-        expression: &'a Expression,
+        span: Span,
         loc: Loc,
     ) -> Lowered<Value> {
         let equality = matches!(operator, BinaryOperator::Equal | BinaryOperator::NotEqual);
@@ -129,37 +161,26 @@ impl<'a> FnLowerer<'_, 'a> {
                 .contains_key(&(key.clone(), name.to_owned()))
             {
                 let owner = Type::Named(key, arguments.clone());
-                return self.compare_by_method(operator, owner, name, (a, b, ty), expression, loc);
+                return self.compare_by_method(operator, owner, name, (a, b, ty), span, loc);
             }
         }
         // A record's, a union's or a tuple's derived `eq` or `cmp` (01
         // §05.04.07).
         if let Some(checked) = checked.filter(|checked| self.cx.derives(checked, name)) {
-            let symbol = self
-                .cx
-                .derived_symbol(&checked, name, self.module, expression.span)?;
+            let symbol = self.cx.derived_symbol(&checked, name, self.module, span)?;
             return self.compare_with(
                 operator,
                 symbol,
                 ReceiverMode::Shared,
                 (a, b, ty),
                 name,
-                expression,
+                span,
                 loc,
             );
         }
         let order = self.local(IrType::Int(IntKind::U8), None);
         let done = self.new_block();
-        self.order_fields(
-            a,
-            b,
-            ty,
-            order,
-            done,
-            (DEPTH, equality),
-            expression.span,
-            loc,
-        )?;
+        self.order_fields(a, b, ty, order, done, (DEPTH, equality), span, loc)?;
         self.set_order(order, EQUAL, loc);
         self.terminate(TerminatorKind::Goto(done), loc);
         self.switch_to(done);
@@ -197,7 +218,7 @@ impl<'a> FnLowerer<'_, 'a> {
         owner: Type,
         name: &str,
         (a, b, ty): (Place, Place, IrType),
-        expression: &'a Expression,
+        span: Span,
         loc: Loc,
     ) -> Lowered<Value> {
         let Type::Named(key, arguments) = &owner else {
@@ -214,8 +235,8 @@ impl<'a> FnLowerer<'_, 'a> {
         let symbol = self
             .cx
             .method_symbol(key, name, arguments)
-            .map_err(|error| self.at(expression.span, error))?;
-        self.compare_with(operator, symbol, mode, (a, b, ty), name, expression, loc)
+            .map_err(|error| self.at(span, error))?;
+        self.compare_with(operator, symbol, mode, (a, b, ty), name, span, loc)
     }
 
     /// `a op b` by calling `symbol`, an `eq` or a `cmp` that takes `this`
@@ -228,7 +249,7 @@ impl<'a> FnLowerer<'_, 'a> {
         mode: ReceiverMode,
         (a, b, ty): (Place, Place, IrType),
         name: &str,
-        expression: &'a Expression,
+        span: Span,
         loc: Loc,
     ) -> Lowered<Value> {
         let this = match mode {
@@ -263,7 +284,7 @@ impl<'a> FnLowerer<'_, 'a> {
             );
             self.cx
                 .ir_type(&ordering)
-                .map_err(|message| self.error(expression.span, message))?
+                .map_err(|message| self.error(span, message))?
         };
         let destination = self.local(result.clone(), None);
         let next = self.new_block();
@@ -377,6 +398,54 @@ impl<'a> FnLowerer<'_, 'a> {
                     let (x, y) = (field(&a, None, index), field(&b, None, index));
                     self.order_fields(x, y, element, order, done, (depth - 1, equality), span, loc)?;
                 }
+            }
+            // An array compares its elements in index order: both have the
+            // same length.
+            IrType::Array(element, length) => {
+                let usize = IrType::Int(IntKind::Usize);
+                let position = self.local(usize, None);
+                self.assign(
+                    Place::local(position),
+                    Rvalue::Use(Operand::Const(Constant::Int(0, IntKind::Usize))),
+                    loc,
+                );
+                let (head, inside, after) = (self.new_block(), self.new_block(), self.new_block());
+                self.terminate(TerminatorKind::Goto(head), loc);
+                self.switch_to(head);
+                let more = self.temp(
+                    IrType::Bool,
+                    Rvalue::Compare(
+                        CmpOp::Lt,
+                        Operand::Copy(Place::local(position)),
+                        Operand::Const(Constant::Int(i128::from(length), IntKind::Usize)),
+                    ),
+                    loc,
+                );
+                self.terminate(
+                    TerminatorKind::Branch {
+                        condition: more,
+                        then: inside,
+                        otherwise: after,
+                    },
+                    loc,
+                );
+                self.switch_to(inside);
+                let mut x = a.clone();
+                x.projections.push(Projection::Index(position));
+                let mut y = b.clone();
+                y.projections.push(Projection::Index(position));
+                self.order_fields(x, y, *element, order, done, (depth - 1, equality), span, loc)?;
+                self.assign(
+                    Place::local(position),
+                    Rvalue::Binary(
+                        BinOp::Add,
+                        Operand::Copy(Place::local(position)),
+                        Operand::Const(Constant::Int(1, IntKind::Usize)),
+                    ),
+                    loc,
+                );
+                self.terminate(TerminatorKind::Goto(head), loc);
+                self.switch_to(after);
             }
             // A `String` compares as the text it holds: a `&str` over its
             // buffer (field 0) and length (field 1).

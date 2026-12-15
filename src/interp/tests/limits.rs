@@ -150,7 +150,7 @@ fn accepts_table_try_forms_past_the_budget_giving_the_rows_back() {
                let list: Vec<Player> = Vec.new();\
                let e = match (Table.tryExtendRows(mut t, move list)) {{ Result.Ok ok => {{ 5 }} Result.Err err => {{ 0 }} }};\
                let n: usize = Table.len(t);\
-               return n == 0 ? a * 10000 + b * 1000 + c * 100 + d * 10 + e : 0;\
+               return if (n == 0) {{ a * 10000 + b * 1000 + c * 100 + d * 10 + e }} else {{ 0 }};\
              }}"
         ),
         0,

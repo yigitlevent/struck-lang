@@ -32,7 +32,7 @@ fn accepts_partial_application() {
 fn accepts_recursion_and_references() {
     let got = returns(
         "",
-        "let fact(n: i64): i64 { return n <= 1 ? 1 : n * fact(n - 1); }\
+        "let fact(n: i64): i64 { return if (n <= 1) { 1 } else { n * fact(n - 1) }; }\
          let bump(mut slot: i64) { slot = slot + 1; }\
          let main(): i64 { let mut n = fact(10); bump(mut n); let r: View<i64> = n; return r; }",
     );
@@ -105,6 +105,16 @@ struct ExpectedRun {
     /// Each `print` message, in call order.
     #[serde(default)]
     printed: Vec<String>,
+    /// The bytes written to standard output, as text (02 §07.06.09).
+    #[serde(default)]
+    output: String,
+    /// Each line written to standard error, in order.
+    #[serde(default)]
+    errors: Vec<String>,
+    /// Each file the run made or changed, with its text, by path
+    /// (04 §11.01.06 "Run inputs").
+    #[serde(default)]
+    changed_files: std::collections::BTreeMap<String, String>,
     /// The run reads the fixture's `inputs.json` (04 §11.01.06 "Run
     /// inputs"), so the pin depends on that file.
     #[serde(default)]
@@ -196,6 +206,26 @@ fn check_pinned_run(id: &str, expected: &ExpectedRun, run: &Run) -> Result<(), S
             expected.printed, run.printed
         ));
     }
+    if run.output != expected.output {
+        return Err(format!(
+            "{id}: standard output: expected {:?}, got {:?}",
+            expected.output, run.output
+        ));
+    }
+    if run.errors != expected.errors {
+        return Err(format!(
+            "{id}: standard error: expected {:?}, got {:?}",
+            expected.errors, run.errors
+        ));
+    }
+    let changed: std::collections::BTreeMap<String, String> =
+        run.changed_files.iter().cloned().collect();
+    if changed != expected.changed_files {
+        return Err(format!(
+            "{id}: changed files: expected {:?}, got {changed:?}",
+            expected.changed_files
+        ));
+    }
     Ok(())
 }
 
@@ -226,6 +256,20 @@ fn run_pinned_by_bless(
     if !run.printed.is_empty() {
         pin["printed"] = run.printed.clone().into();
     }
+    if !run.output.is_empty() {
+        pin["output"] = run.output.clone().into();
+    }
+    if !run.errors.is_empty() {
+        pin["errors"] = run.errors.clone().into();
+    }
+    if !run.changed_files.is_empty() {
+        let files: serde_json::Map<String, serde_json::Value> = run
+            .changed_files
+            .iter()
+            .map(|(path, text)| (path.clone(), text.clone().into()))
+            .collect();
+        pin["changed_files"] = files.into();
+    }
     if let Some(budget) = budget {
         pin["budget"] = budget.into();
     }
@@ -247,116 +291,6 @@ fn bless_run_pins(blessed: &str, old_text: &str, path: &std::path::Path) {
     } else {
         println!("bless: re-pinned the runs of {}", changed.join(", "));
     }
-}
-
-#[test]
-fn accepts_conformance_fixtures_that_pin_a_run() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/conformance");
-    let manifest_path = root.join("manifest.json");
-    let raw = std::fs::read_to_string(&manifest_path).unwrap();
-    let manifest: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    let mut actual = std::collections::BTreeMap::new();
-    let mut ran = 0;
-    for fixture in manifest["projects"].as_array().unwrap() {
-        let Some(expected) = fixture.get("run") else {
-            continue;
-        };
-        let id = fixture["id"].as_str().unwrap();
-        if !crate::manifest::selected(id) {
-            continue;
-        }
-        let expected: ExpectedRun = serde_json::from_value(expected.clone())
-            .unwrap_or_else(|error| panic!("{id}: bad `run`: {error}"));
-        let bless = std::env::var("STRUCK_BLESS").ok().as_deref() == Some("1");
-        if !bless {
-            let pinned = [
-                expected.returns.is_some(),
-                expected.aborts.is_some(),
-                expected.exits.is_some(),
-            ];
-            assert!(
-                pinned.iter().filter(|&&pinned| pinned).count() == 1,
-                "{id}: `run` pins exactly one of `returns`, `aborts` and `exits`"
-            );
-        }
-        let source = fixture["source"].as_str().unwrap();
-        let dir = source
-            .strip_prefix("tests/fixtures/conformance/")
-            .and_then(|path| path.strip_suffix("/src/main.sr"))
-            .unwrap_or_else(|| panic!("{id}: a run fixture needs src/main.sr"));
-        let given = fixture_inputs(&root.join(dir)).unwrap_or_else(|why| panic!("{id}: {why}"));
-        if !bless && given.is_some() != expected.inputs {
-            panic!(
-                "{id}: the pin's `inputs: true` and the fixture's `inputs.json` go together; \
-                 re-bless after adding or removing the file"
-            );
-        }
-        let has_inputs = given.is_some();
-        let given = given.unwrap_or_default();
-        let project = TempProject::new("conformance-run");
-        project.copy_fixture(&root.join(dir));
-        let limits = Limits {
-            budget: expected.budget,
-            ..Limits::default()
-        };
-        let run = run_project_given(&project, limits, &given);
-        // A second run of a fresh copy must match the
-        // first byte for byte: its outcome, report and destruction log.
-        let again = TempProject::new("conformance-run");
-        again.copy_fixture(&root.join(dir));
-        assert_eq!(
-            format!("{run:?}"),
-            format!("{:?}", run_project_given(&again, limits, &given)),
-            "{id}: repeated runs must be byte-identical"
-        );
-        // Iterations of a `parallel for` run in no order (03 §10.02): last
-        // to first, the result and what was destroyed and printed are the
-        // same, though the log's order may differ.
-        let text = std::fs::read_to_string(root.join(source)).unwrap_or_default();
-        if text.contains("parallel for") {
-            let reversed = run_project_given(
-                &again,
-                Limits {
-                    reverse_parallel: true,
-                    ..limits
-                },
-                &given,
-            );
-            let sorted = |log: &[String]| {
-                let mut log = log.to_vec();
-                log.sort();
-                log
-            };
-            assert_eq!(
-                format!("{:?}", run.outcome),
-                format!("{:?}", reversed.outcome),
-                "{id}: a `parallel for` run last to first gives another result"
-            );
-            assert_eq!(sorted(&run.destroyed), sorted(&reversed.destroyed), "{id}");
-            assert_eq!(sorted(&run.printed), sorted(&reversed.printed), "{id}");
-        }
-        if bless {
-            actual.insert(
-                id.to_owned(),
-                crate::manifest::FixtureActual {
-                    run: Some(run_pinned_by_bless(id, &run, expected.budget, has_inputs)),
-                    ..Default::default()
-                },
-            );
-        } else if let Err(why) = check_pinned_run(id, &expected, &run) {
-            panic!("{why}");
-        }
-        ran += 1;
-    }
-    if std::env::var("STRUCK_BLESS").ok().as_deref() == Some("1") {
-        let blessed = crate::manifest::bless(&raw, &actual);
-        bless_run_pins(&blessed, &raw, &manifest_path);
-    }
-    let filtered = std::env::var("STRUCK_CONFORMANCE_ONLY").is_ok_and(|only| !only.is_empty());
-    assert!(
-        filtered || ran >= 3,
-        "at least three fixtures pin a run, got {ran}"
-    );
 }
 
 #[test]
@@ -395,6 +329,8 @@ fn rejects_a_run_pin_with_the_wrong_printed_messages() {
         report: None,
         destroyed: Vec::new(),
         printed: vec!["hello".to_owned()],
+        output: String::new(),
+        errors: Vec::new(),
         short_of_memory: None,
         steps_left: None,
         changed_files: Vec::new(),
@@ -408,6 +344,69 @@ fn rejects_a_run_pin_with_the_wrong_printed_messages() {
         wrong.is_err_and(|why| why.contains("printed")),
         "a wrong `printed` must fail"
     );
+}
+
+// A fixture whose `output` or `errors` pin differs from the run fails:
+// standard output and standard error are pinned apart from `print`.
+#[test]
+fn rejects_a_run_pin_with_the_wrong_standard_output_or_error() {
+    let run = Run {
+        outcome: Outcome::Returned("0".to_owned()),
+        report: None,
+        destroyed: Vec::new(),
+        printed: Vec::new(),
+        output: "hi\n".to_owned(),
+        errors: vec!["bad input".to_owned()],
+        short_of_memory: None,
+        steps_left: None,
+        changed_files: Vec::new(),
+    };
+    let pin = |output: &str, errors: &[&str]| -> ExpectedRun {
+        serde_json::from_value(
+            serde_json::json!({ "returns": "0", "output": output, "errors": errors }),
+        )
+        .unwrap()
+    };
+    assert!(check_pinned_run("ok", &pin("hi\n", &["bad input"]), &run).is_ok());
+    let output = check_pinned_run("bad", &pin("hi", &["bad input"]), &run);
+    assert!(
+        output.is_err_and(|why| why.contains("standard output")),
+        "a wrong `output` must fail"
+    );
+    let errors = check_pinned_run("bad", &pin("hi\n", &[]), &run);
+    assert!(
+        errors.is_err_and(|why| why.contains("standard error")),
+        "a wrong `errors` must fail"
+    );
+}
+
+// A fixture whose `changed_files` pin differs from the files the run made
+// or changed fails (04 §11.01.06 "Run inputs").
+#[test]
+fn rejects_a_run_pin_with_the_wrong_changed_files() {
+    let run = Run {
+        outcome: Outcome::Returned("0".to_owned()),
+        report: None,
+        destroyed: Vec::new(),
+        printed: Vec::new(),
+        output: String::new(),
+        errors: Vec::new(),
+        short_of_memory: None,
+        steps_left: None,
+        changed_files: vec![("out.txt".to_owned(), "done".to_owned())],
+    };
+    let pin = |files: serde_json::Value| -> ExpectedRun {
+        serde_json::from_value(serde_json::json!({ "returns": "0", "changed_files": files }))
+            .unwrap()
+    };
+    assert!(check_pinned_run("ok", &pin(serde_json::json!({ "out.txt": "done" })), &run).is_ok());
+    let wrong = check_pinned_run("bad", &pin(serde_json::json!({ "out.txt": "half" })), &run);
+    assert!(
+        wrong.is_err_and(|why| why.contains("changed files")),
+        "a wrong `changed_files` must fail"
+    );
+    let none = check_pinned_run("bad", &pin(serde_json::json!({})), &run);
+    assert!(none.is_err(), "a file the pin leaves out must fail");
 }
 
 // A raw pointer is a place the interpreter made (02 §06.06): an address
@@ -429,4 +428,129 @@ fn rejects_running_a_foreign_call_that_gives_a_pointer() {
         "the foreign call doesn't run {:?}",
         run.outcome
     );
+}
+
+/// The tests that sweep every fixture, sample or case, on the parallel
+/// runner: `scripts/quick.sh` skips them with `--skip sweep::`.
+mod sweep {
+    use super::*;
+
+    #[test]
+    fn accepts_conformance_fixtures_that_pin_a_run() {
+        let root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/conformance");
+        let manifest_path = root.join("manifest.json");
+        let raw = std::fs::read_to_string(&manifest_path).unwrap();
+        let manifest: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let bless = std::env::var("STRUCK_BLESS").ok().as_deref() == Some("1");
+        let fixtures: Vec<&serde_json::Value> = manifest["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|fixture| fixture.get("run").is_some())
+            .filter(|fixture| crate::manifest::selected(fixture["id"].as_str().unwrap()))
+            .collect();
+        let outcomes = crate::test_support::for_each_fixture(
+            &fixtures,
+            |fixture| fixture["id"].as_str().unwrap().to_owned(),
+            |fixture| {
+                let expected = &fixture["run"];
+                let id = fixture["id"].as_str().unwrap();
+                let expected: ExpectedRun = serde_json::from_value(expected.clone())
+                    .unwrap_or_else(|error| panic!("{id}: bad `run`: {error}"));
+                if !bless {
+                    let pinned = [
+                        expected.returns.is_some(),
+                        expected.aborts.is_some(),
+                        expected.exits.is_some(),
+                    ];
+                    assert!(
+                        pinned.iter().filter(|&&pinned| pinned).count() == 1,
+                        "{id}: `run` pins exactly one of `returns`, `aborts` and `exits`"
+                    );
+                }
+                let source = fixture["source"].as_str().unwrap();
+                let dir = source
+                    .strip_prefix("tests/fixtures/conformance/")
+                    .and_then(|path| path.strip_suffix("/src/main.sr"))
+                    .unwrap_or_else(|| panic!("{id}: a run fixture needs src/main.sr"));
+                let given =
+                    fixture_inputs(&root.join(dir)).unwrap_or_else(|why| panic!("{id}: {why}"));
+                if !bless && given.is_some() != expected.inputs {
+                    panic!(
+                            "{id}: the pin's `inputs: true` and the fixture's `inputs.json` go together; \
+                             re-bless after adding or removing the file"
+                        );
+                }
+                let has_inputs = given.is_some();
+                let given = given.unwrap_or_default();
+                let project = TempProject::new("conformance-run");
+                project.copy_fixture(&root.join(dir));
+                let limits = Limits {
+                    budget: expected.budget,
+                    ..Limits::default()
+                };
+                let run = run_project_given(&project, limits, &given);
+                // A second run of a fresh copy must match the
+                // first byte for byte: its outcome, report and destruction log.
+                let again = TempProject::new("conformance-run");
+                again.copy_fixture(&root.join(dir));
+                assert_eq!(
+                    format!("{run:?}"),
+                    format!("{:?}", run_project_given(&again, limits, &given)),
+                    "{id}: repeated runs must be byte-identical"
+                );
+                // Iterations of a `parallel for` run in no order (03 §10.02): last
+                // to first, the result and what was destroyed and printed are the
+                // same, though the log's order may differ.
+                let text = std::fs::read_to_string(root.join(source)).unwrap_or_default();
+                if text.contains("parallel for") {
+                    let reversed = run_project_given(
+                        &again,
+                        Limits {
+                            reverse_parallel: true,
+                            ..limits
+                        },
+                        &given,
+                    );
+                    let sorted = |log: &[String]| {
+                        let mut log = log.to_vec();
+                        log.sort();
+                        log
+                    };
+                    assert_eq!(
+                        format!("{:?}", run.outcome),
+                        format!("{:?}", reversed.outcome),
+                        "{id}: a `parallel for` run last to first gives another result"
+                    );
+                    assert_eq!(sorted(&run.destroyed), sorted(&reversed.destroyed), "{id}");
+                    assert_eq!(sorted(&run.printed), sorted(&reversed.printed), "{id}");
+                }
+                if !bless {
+                    if let Err(why) = check_pinned_run(id, &expected, &run) {
+                        panic!("{why}");
+                    }
+                    return None;
+                }
+                Some((
+                    id.to_owned(),
+                    crate::manifest::FixtureActual {
+                        run: Some(run_pinned_by_bless(id, &run, expected.budget, has_inputs)),
+                        ..Default::default()
+                    },
+                ))
+            },
+        );
+        let ran = outcomes.len();
+        let actual: std::collections::BTreeMap<_, _> = outcomes.into_iter().flatten().collect();
+        if bless {
+            let blessed = crate::manifest::bless(&raw, &actual);
+            bless_run_pins(&blessed, &raw, &manifest_path);
+        }
+        let filtered = std::env::var("STRUCK_CONFORMANCE_ONLY").is_ok_and(|only| !only.is_empty());
+        assert!(
+            filtered || ran >= 3,
+            "at least three fixtures pin a run, got {ran}"
+        );
+    }
 }

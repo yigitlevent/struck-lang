@@ -171,8 +171,10 @@ pub fn lex_span(source: &SourceFile, span: Span) -> LexOutput {
 }
 
 mod helpers;
+mod part_format;
 #[cfg(test)]
 use helpers::KEYWORDS;
+pub use part_format::{part_format, FormatSpec, PartFormat};
 mod scanner;
 
 #[cfg(test)]

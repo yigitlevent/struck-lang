@@ -23,12 +23,24 @@ pub struct ProjectDescribeParams {
     pub expected_snapshot: Option<String>,
 }
 
-/// A dependency of the manifest.
+/// A dependency of the manifest: its name and its requirement's fields
+/// (05 §14.01.09 "Requirements").
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PackageDependency {
     pub name: String,
+    /// The version, the commit or the path, as written.
     pub requirement: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 /// What `struck.json` states (05 §14.01).
@@ -108,8 +120,20 @@ pub(crate) fn project_describe(
         .collect();
     entry_points.sort_by(|a, b| a.module.cmp(&b.module));
     entry_points.dedup();
+    let mut package_facts =
+        serde_json::to_value(manifest.map(package)).map_err(super::helpers::internal_error)?;
+    // From 1.47.0 a dependency gives where it comes from (05 §14.01.09).
+    if !session.at_least("1.47.0") && package_facts.is_object() {
+        for list in ["dependencies", "dev_dependencies"] {
+            for entry in package_facts[list].as_array_mut().into_iter().flatten() {
+                if let Some(entry) = entry.as_object_mut() {
+                    entry.retain(|key, _| key == "name" || key == "requirement");
+                }
+            }
+        }
+    }
     let data = json!({
-        "package": manifest.map(package),
+        "package": package_facts,
         "diagnostics": diagnostics,
         "entry_points": entry_points,
         "modules": modules,
@@ -123,11 +147,37 @@ pub(crate) fn project_describe(
 }
 
 fn package(manifest: &Manifest) -> PackageFacts {
-    let dependencies = |list: &[(String, String)]| {
+    let dependencies = |list: &[crate::project::manifest::Dependency]| {
+        use crate::project::manifest::{Pin, Source};
         list.iter()
-            .map(|(name, requirement)| PackageDependency {
-                name: name.clone(),
-                requirement: requirement.clone(),
+            .map(|dependency| {
+                let mut entry = PackageDependency {
+                    name: dependency.name.clone(),
+                    requirement: match &dependency.source {
+                        Source::Path(path) => path.clone(),
+                        Source::Git {
+                            pin: Pin::Version(text) | Pin::Commit(text),
+                            ..
+                        } => text.clone(),
+                    },
+                    url: None,
+                    folder: None,
+                    version: None,
+                    commit: None,
+                    path: None,
+                };
+                match &dependency.source {
+                    Source::Path(path) => entry.path = Some(path.clone()),
+                    Source::Git { url, folder, pin } => {
+                        entry.url = Some(url.clone());
+                        entry.folder = folder.clone();
+                        match pin {
+                            Pin::Version(version) => entry.version = Some(version.clone()),
+                            Pin::Commit(commit) => entry.commit = Some(commit.clone()),
+                        }
+                    }
+                }
+                entry
             })
             .collect()
     };
@@ -153,7 +203,9 @@ fn package(manifest: &Manifest) -> PackageFacts {
 fn modules(model: &SemanticModel) -> Vec<ModuleSummary> {
     let mut files: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for module in &model.modules {
-        if !module.source_path.starts_with('<') {
+        if !module.source_path.starts_with('<')
+            && !crate::project::packages::is_package_path(&module.source_path)
+        {
             files
                 .entry(module.module.as_str())
                 .or_default()

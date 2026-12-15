@@ -650,7 +650,11 @@ impl<'a> TypeChecker<'a> {
                     mutable: false,
                     target: target.clone(),
                 };
+                // A `mut String` lent where a `str` is wanted lends its
+                // view (02 §07.03).
+                let coerced = self.state.coerced_expression.replace(key);
                 let ty = self.unify(expected.clone(), lent, range.clone(), "argument");
+                self.state.coerced_expression = coerced;
                 self.output.elaborations.insert(
                     key,
                     Elaboration::Reborrow {
@@ -658,6 +662,9 @@ impl<'a> TypeChecker<'a> {
                         through: false,
                     },
                 );
+                if self.output.view_coercions.contains(&key) {
+                    self.output.lent_types.insert(key, ty.clone());
+                }
                 return Some((inferred.clone(), ty));
             }
         }

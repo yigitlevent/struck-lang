@@ -12,74 +12,87 @@ fn each_pass_alone_given(project: &TempProject, budget: Option<usize>, inputs: &
     }
     let loaded = load_project(project.path()).unwrap();
     let inputs = inputs.clone();
-    on_large_stack(move || {
-        let checked = check_project(loaded);
-        let reference = run_with_inputs(
-            &checked,
-            "main",
-            Limits {
-                budget,
-                ..Limits::default()
-            },
-            &inputs,
-        );
-        let expected = Did::of_run(&reference);
-        let mut given = process_inputs(&inputs);
-        given.program = Some(checked.program_name());
-        let alone = [
-            Passes {
-                fold: true,
-                ..Passes::NONE
-            },
-            Passes {
-                dead_code: true,
-                ..Passes::NONE
-            },
-            Passes {
-                inline: true,
-                ..Passes::NONE
-            },
-            Passes {
-                elide: true,
-                ..Passes::NONE
-            },
-            Passes {
-                ranges: true,
-                ..Passes::NONE
-            },
-            Passes {
-                loops: true,
-                ..Passes::NONE
-            },
-        ];
-        for passes in alone {
-            let dir = Scratch::new().unwrap();
-            let exe = dir.path().join("program");
-            build(&checked, "main", "-O0", passes, &Link::default(), &exe)
-                .unwrap_or_else(|error| panic!("{passes:?}: {error}"));
-            let native = run_given(&exe, budget, None, &given).unwrap();
-            let got = Did::of_native(&native).unwrap_or_else(|| {
-                panic!("{passes:?}: the program neither returned, aborted nor exited: {native:?}")
-            });
-            let (printed, destroyed) = (native.printed(), native.destroyed());
-            let checked = same_within_memory(
-                &Seen {
-                    did: &expected,
-                    printed: &reference.printed,
-                    destroyed: &reference.destroyed,
-                },
-                &Seen {
-                    did: &got,
-                    printed: &printed,
-                    destroyed: &destroyed,
-                },
-                reference.short_of_memory.filter(|_| passes.elide),
-            );
-            if let Err(why) = checked {
-                panic!("{passes:?}: {why}; {native:?}");
-            }
+    on_large_stack(move || each_pass_alone_checked(&check_project(loaded), budget, &inputs));
+}
+
+/// [`each_pass_alone_given`] for a project checked already, on a large stack.
+fn each_pass_alone_checked(checked: &CheckedProject, budget: Option<usize>, inputs: &RunInputs) {
+    let reference = run_with_inputs(
+        checked,
+        "main",
+        Limits {
+            budget,
+            ..Limits::default()
+        },
+        inputs,
+    );
+    let expected = Did::of_run(&reference);
+    let mut given = process_inputs(inputs);
+    given.program = Some(checked.program_name());
+    let alone = [
+        Passes {
+            fold: true,
+            ..Passes::NONE
+        },
+        Passes {
+            dead_code: true,
+            ..Passes::NONE
+        },
+        Passes {
+            inline: true,
+            ..Passes::NONE
+        },
+        Passes {
+            elide: true,
+            ..Passes::NONE
+        },
+        Passes {
+            ranges: true,
+            ..Passes::NONE
+        },
+        Passes {
+            loops: true,
+            ..Passes::NONE
+        },
+    ];
+    // A pass that leaves the IR as it was builds the program the
+    // unoptimized comparison ran already.
+    let unoptimized = program_ir(checked, "main", Passes::NONE)
+        .map(|(ir, _)| ir)
+        .ok();
+    for passes in alone {
+        let changed = program_ir(checked, "main", passes)
+            .map(|(ir, _)| Some(ir) != unoptimized)
+            .unwrap_or(true);
+        if !changed {
+            continue;
         }
-    });
+        let dir = Scratch::new().unwrap();
+        let exe = dir.path().join("program");
+        build(checked, "main", "-O0", passes, &Link::default(), &exe)
+            .unwrap_or_else(|error| panic!("{passes:?}: {error}"));
+        let native = run_given(&exe, budget, None, &given).unwrap();
+        let got = Did::of_native(&native).unwrap_or_else(|| {
+            panic!("{passes:?}: the program neither returned, aborted nor exited: {native:?}")
+        });
+        let (printed, destroyed) = (native.printed(), native.destroyed());
+        let checked = same_within_memory(
+            &Seen {
+                did: &expected,
+                printed: &reference.printed,
+                destroyed: &reference.destroyed,
+            },
+            &Seen {
+                did: &got,
+                printed: &printed,
+                destroyed: &destroyed,
+            },
+            reference.short_of_memory.filter(|_| passes.elide),
+        );
+        if let Err(why) = checked {
+            panic!("{passes:?}: {why}; {native:?}");
+        }
+    }
 }
 
 #[test]
@@ -125,9 +138,9 @@ fn accepts_methods_of_option_and_result_natively() {
         let check(n: i32): Result<i32, Guard> { if (n > 5) { return Result.Err { error: Guard { id: n; }; }; } return Result.Ok { value: n; }; }
         let main(): i32 {
             let four = half(8); let none = half(3);
-            let a = (Option.isSome(four) ? 1 : 0) + (Option.isNone(none) ? 2 : 0) + Option.unwrapOr(half(3), 4) * 10 + Option.unwrap(half(6)) * 100;
+            let a = (if (Option.isSome(four)) { 1 } else { 0 }) + (if (Option.isNone(none)) { 2 } else { 0 }) + Option.unwrapOr(half(3), 4) * 10 + Option.unwrap(half(6)) * 100;
             let b = Option.unwrapOr(Option.map(half(10), (n: i32) => { return n + 1; }), 0) + Option.unwrapOr(Option.andThen(half(12), half), 0) * 10;
-            let two = check(2); let c = Result.isOk(two) ? 1000 : 0;
+            let two = check(2); let c = if (Result.isOk(two)) { 1000 } else { 0 };
             let d = Result.unwrapOr(check(9), 7) + Option.unwrapOr(Result.ok(check(3)), 0) * 10;
             let e = Option.unwrapOr(Result.err(Result.mapErr(check(8), (move g: Guard) => { return g.id * 2; })), 0);
             let f = match (Option.okOr(half(5), Guard { id: 11; })) { Result.Ok { value } => { value } Result.Err { error } => { error.id } };
@@ -147,72 +160,6 @@ fn accepts_a_global_with_a_destructor_that_is_never_destroyed_natively() {
          let main(): i32 { return KEEPER.look() + KEEPER.id; }",
         "18",
         &[],
-    );
-}
-
-/// Every conformance program that pins a run
-/// and lowers in the current slices verifies and runs natively with the
-/// interpreter's result. A program with a construct of a later slice is
-/// counted, not run.
-#[test]
-fn accepts_every_lowerable_conformance_run_natively() {
-    if !clang_available() {
-        eprintln!("skipping native runs: clang is not on PATH");
-        return;
-    }
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/conformance");
-    let raw = std::fs::read_to_string(root.join("manifest.json")).unwrap();
-    let manifest: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    let mut ran = Vec::new();
-    let mut later = Vec::new();
-    for fixture in manifest["projects"].as_array().unwrap() {
-        let Some(run) = fixture.get("run") else {
-            continue;
-        };
-        let budget = run
-            .get("budget")
-            .and_then(serde_json::Value::as_u64)
-            .map(|budget| budget as usize);
-        let id = fixture["id"].as_str().unwrap().to_owned();
-        let source = fixture["source"].as_str().unwrap();
-        let dir = source
-            .strip_prefix("tests/fixtures/conformance/")
-            .and_then(|path| path.strip_suffix("/src/main.sr"))
-            .unwrap();
-        let project = TempProject::new("conformance-native");
-        project.copy_fixture(&root.join(dir));
-        let loaded = load_project(project.path()).unwrap();
-        let lowers = on_large_stack(move || {
-            let checked = check_project(loaded);
-            match llvm_ir(&checked, "main") {
-                Ok(_) => Ok(None),
-                Err(NativeError::Lower(error)) => Ok(Some(error.message)),
-                Err(NativeError::Emit(message)) => Ok(Some(message)),
-                Err(error) => Err(error),
-            }
-        })
-        .unwrap_or_else(|error| panic!("{id}: {error}"));
-        if let Some(reason) = lowers {
-            later.push(format!("{id}: {reason}"));
-            continue;
-        }
-        let inputs: RunInputs = std::fs::read_to_string(root.join(dir).join("inputs.json"))
-            .map(|text| serde_json::from_str(&text).unwrap_or_else(|error| panic!("{id}: {error}")))
-            .unwrap_or_default();
-        compare_given(&project, budget, &inputs);
-        each_pass_alone_given(&project, budget, &inputs);
-        ran.push(id);
-    }
-    assert!(
-        ran.len() >= 39,
-        "the conformance programs must run natively: {ran:?}"
-    );
-    eprintln!(
-        "native conformance runs: {} ran ({}), {} need a later slice:\n{}",
-        ran.len(),
-        ran.join(", "),
-        later.len(),
-        later.join("\n")
     );
 }
 
@@ -487,4 +434,88 @@ fn accepts_try_on_an_error_built_from_a_variant_natively() {
              }",
         "13",
     );
+}
+
+/// The tests that sweep every fixture, sample or case, on the parallel
+/// runner: `scripts/quick.sh` skips them with `--skip sweep::`.
+mod sweep {
+    use super::*;
+
+    /// Every conformance program that pins a run
+    /// and lowers in the current slices verifies and runs natively with the
+    /// interpreter's result. A program with a construct of a later slice is
+    /// counted, not run.
+    #[test]
+    fn accepts_every_lowerable_conformance_run_natively() {
+        if !clang_available() {
+            eprintln!("skipping native runs: clang is not on PATH");
+            return;
+        }
+        let root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/conformance");
+        let raw = std::fs::read_to_string(root.join("manifest.json")).unwrap();
+        let manifest: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let fixtures: Vec<&serde_json::Value> = manifest["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|fixture| fixture.get("run").is_some())
+            .collect();
+        // Each fixture gives `Ok(id)` when it ran, `Err(reason)` when it needs a
+        // construct native code lacks.
+        let outcomes = crate::test_support::for_each_fixture(
+            &fixtures,
+            |fixture| fixture["id"].as_str().unwrap_or("?").to_owned(),
+            |fixture| {
+                let run = &fixture["run"];
+                let budget = run
+                    .get("budget")
+                    .and_then(serde_json::Value::as_u64)
+                    .map(|budget| budget as usize);
+                let id = fixture["id"].as_str().unwrap().to_owned();
+                let source = fixture["source"].as_str().unwrap();
+                let dir = source
+                    .strip_prefix("tests/fixtures/conformance/")
+                    .and_then(|path| path.strip_suffix("/src/main.sr"))
+                    .unwrap();
+                let project = TempProject::new("conformance-native");
+                project.copy_fixture(&root.join(dir));
+                let loaded = load_project(project.path()).unwrap();
+                let checked = check_project(loaded);
+                let lowers = match llvm_ir(&checked, "main") {
+                    Ok(_) => None,
+                    Err(NativeError::Lower(error)) => Some(error.message),
+                    Err(NativeError::Emit(message)) => Some(message),
+                    Err(error) => panic!("{id}: {error}"),
+                };
+                if let Some(reason) = lowers {
+                    return Err(format!("{id}: {reason}"));
+                }
+                let inputs: RunInputs = std::fs::read_to_string(root.join(dir).join("inputs.json"))
+                    .map(|text| {
+                        serde_json::from_str(&text).unwrap_or_else(|error| panic!("{id}: {error}"))
+                    })
+                    .unwrap_or_default();
+                // The runner's workers have large stacks: the one check
+                // serves both comparisons.
+                compare_checked(&checked, budget, &inputs);
+                each_pass_alone_checked(&checked, budget, &inputs);
+                Ok(id)
+            },
+        );
+        let (ran, later): (Vec<_>, Vec<_>) = outcomes.into_iter().partition(Result::is_ok);
+        let ran: Vec<String> = ran.into_iter().flatten().collect();
+        let later: Vec<String> = later.into_iter().filter_map(Result::err).collect();
+        assert!(
+            ran.len() >= 39,
+            "the conformance programs must run natively: {ran:?}"
+        );
+        eprintln!(
+            "native conformance runs: {} ran ({}), {} need a later slice:\n{}",
+            ran.len(),
+            ran.join(", "),
+            later.len(),
+            later.join("\n")
+        );
+    }
 }

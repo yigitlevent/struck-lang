@@ -75,9 +75,9 @@ impl<'a> TypeChecker<'a> {
     }
 
     pub(crate) fn check_functions(&mut self) {
-        let functions = self.declarations.functions.clone();
-        for entry in functions {
-            self.check_function_entry(&entry);
+        let functions = std::rc::Rc::clone(&self.declarations.functions);
+        for entry in functions.iter() {
+            self.check_function_entry(entry);
         }
     }
 
@@ -766,6 +766,17 @@ impl<'a> TypeChecker<'a> {
                 _ => None,
             };
             let value_type = self.infer_expression(module_index, value, hint);
+            // A view of a value reads as the value when the target is
+            // one, as an operand of the matching operator does
+            // (02 §06.01.07).
+            let is_reference =
+                |this: &Self, ty: &Type| matches!(this.resolve_type(ty), Type::Reference { .. });
+            let value_type = if is_reference(self, &value_type) && !is_reference(self, &target_type)
+            {
+                self.read_operand(module_index, value, value_type)
+            } else {
+                value_type
+            };
             self.check_assignment_operator(
                 module.key(target.id),
                 op,

@@ -1,5 +1,5 @@
 //! Derived impls (01 §05.04.07): a record, a union or a tuple has `Clone`,
-//! `Eq`, `Ord` and `Show` when it has no impl of the trait and every part
+//! `Eq`, `Hash`, `Ord` and `Show` when it has no impl of the trait and every part
 //! has it. The rule is answered where built-in impls are, on demand; a type
 //! being answered is assumed to have the trait, so a recursive type
 //! qualifies. `@derive(…)` is not an attribute, and is reported where it is
@@ -13,7 +13,7 @@ use crate::resolver::SymbolKind;
 use crate::source::Span;
 
 /// The traits a type has from its parts.
-pub(crate) const DERIVED_TRAITS: [&str; 4] = ["Clone", "Eq", "Ord", "Show"];
+pub(crate) const DERIVED_TRAITS: [&str; 5] = ["Clone", "Eq", "Hash", "Ord", "Show"];
 
 /// One part of a type that a derived impl reaches: a field of a record, a
 /// field of a variant, or an element of a tuple. Its type is written in the
@@ -46,6 +46,7 @@ impl DerivedPart {
 }
 
 /// Whether a type has a derived trait.
+#[derive(Clone)]
 pub(crate) enum Derived {
     /// It has the trait from its parts.
     Has,
@@ -53,6 +54,38 @@ pub(crate) enum Derived {
     Lacks(Box<DerivedPart>, Type),
     /// The rule doesn't reach the type.
     Outside,
+}
+
+/// What is known of types' derived traits, so each is decided once (01
+/// §05.04.07). A type that lacks one lacks it for good. A type found to
+/// have one while others were still being decided has it only if they
+/// do: it is kept apart until the outermost question is answered, then
+/// kept for good if the answer is yes and dropped if no.
+#[derive(Default)]
+pub(super) struct DerivedMemo {
+    decided: BTreeMap<(Type, String), Derived>,
+    provisional: BTreeSet<(Type, String)>,
+}
+
+/// Whether the answer for `ty` holds wherever it is asked: no inference
+/// variable a later step may bind, no closure whose captures may grow,
+/// and no type parameter or projection, whose bounds depend on where
+/// the question is asked.
+fn plain(ty: &Type) -> bool {
+    match ty {
+        Type::Variable(_)
+        | Type::Closure { .. }
+        | Type::Parameter { .. }
+        | Type::Projection { .. } => false,
+        Type::Function(parameters, result)
+        | Type::DynamicFunction {
+            parameters, result, ..
+        } => parameters.iter().all(plain) && plain(result),
+        Type::Reference { target, .. } => plain(target),
+        Type::DynamicTrait { .. } => ty.dynamic_trait_types().into_iter().all(plain),
+        Type::Named(_, arguments) | Type::Tuple(arguments) => arguments.iter().all(plain),
+        _ => true,
+    }
 }
 
 /// Whether `key` is a type the rule reaches: one outside the prelude, or
@@ -158,7 +191,7 @@ impl<'a> TypeChecker<'a> {
                         self.error(
                             "T0095",
                             format!(
-                                "`@derive` is not an attribute, and `{shown}` is not a derived trait; `{}` has `Clone`, `Eq`, `Ord` and `Show` from its parts, with nothing written (01 §05.04.07)",
+                                "`@derive` is not an attribute, and `{shown}` is not a derived trait; `{}` has `Clone`, `Eq`, `Hash`, `Ord` and `Show` from its parts, with nothing written (01 §05.04.07)",
                                 ty.name
                             ),
                             range,
@@ -244,15 +277,58 @@ impl<'a> TypeChecker<'a> {
         {
             return Derived::Has;
         }
-        self.declarations.derived_assumed.borrow_mut().push(assumed);
+        let plain = plain(ty);
+        if plain {
+            let memo = self.derived_memo.borrow();
+            if let Some(result) = memo.decided.get(&assumed) {
+                return result.clone();
+            }
+            if memo.provisional.contains(&assumed) {
+                return Derived::Has;
+            }
+        }
+        self.declarations
+            .derived_assumed
+            .borrow_mut()
+            .push(assumed.clone());
         let lacking = parts
             .into_iter()
             .find(|(_, part_ty)| !self.has_operator(part_ty, name));
-        self.declarations.derived_assumed.borrow_mut().pop();
-        match lacking {
+        let outermost = {
+            let mut deciding = self.declarations.derived_assumed.borrow_mut();
+            deciding.pop();
+            deciding.is_empty()
+        };
+        let result = match lacking {
             Some((part, part_ty)) => Derived::Lacks(Box::new(part), part_ty),
             None => Derived::Has,
+        };
+        let mut memo = self.derived_memo.borrow_mut();
+        match result {
+            Derived::Has if outermost => {
+                let provisional = std::mem::take(&mut memo.provisional);
+                for found in provisional {
+                    memo.decided.insert(found, Derived::Has);
+                }
+                if plain {
+                    memo.decided.insert(assumed, Derived::Has);
+                }
+            }
+            Derived::Has => {
+                if plain {
+                    memo.provisional.insert(assumed);
+                }
+            }
+            _ => {
+                if outermost {
+                    memo.provisional.clear();
+                }
+                if plain {
+                    memo.decided.insert(assumed, result.clone());
+                }
+            }
         }
+        result
     }
 
     /// Why a derived trait is missing: "its field `tags` (`Vec<Tag>`) has
@@ -289,7 +365,7 @@ pub struct DerivedTrait {
 }
 
 impl<'a> TypeChecker<'a> {
-    /// Each type's derived traits: the four the rule gives, except those
+    /// Each type's derived traits: the five the rule gives, except those
     /// an impl writes. A generic type is asked with every argument `i32`,
     /// so it has a trait where its arguments do.
     pub(super) fn derived_traits_of_types(&self) -> BTreeMap<SymbolKey, Vec<DerivedTrait>> {
@@ -363,6 +439,7 @@ impl<'a> TypeChecker<'a> {
         let trait_name = match name {
             "clone" => "Clone",
             "eq" => "Eq",
+            "hash" => "Hash",
             "cmp" => "Ord",
             "show" => "Show",
             _ => return String::new(),

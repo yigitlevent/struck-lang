@@ -1,0 +1,91 @@
+import diagnostic:catalog(diagnosticCodeCatalog, explainDiagnosticCode);
+import diagnostic:render(renderHuman, renderMachine);
+
+
+let sourcesOf(path: str, text: str): SourceMap {
+  let mut files: Vec<SourceFile> = Vec.new();
+  Vec.push(mut files, Result.unwrap(SourceFile.new(String.from(path), String.from(text))));
+  return Result.unwrap(SourceMap.fromSources(move files));
+}
+
+let rangeIn(path: str, start: u32, end: u32): SourceRange {
+  return SourceRange { path: String.from(path); startByte: start; endByte: end };
+}
+
+test "a diagnostic renders the same for a reader and as JSON every time" {
+  let sources = sourcesOf("main.sr", "aé\n");
+  let diagnostic = Diagnostic.error("T0002", String.from("expected `i32`, found `bool`"), rangeIn("main.sr", 1, 3));
+  let human = Result.unwrap(renderHuman(diagnostic, sources));
+  assert(human == "main.sr:1:2: error[T0002]: expected `i32`, found `bool`");
+  let machine = Result.unwrap(renderMachine(diagnostic));
+
+  assert(machine
+    == "\{\"code\":\"T0002\",\"severity\":\"error\",\"message\":\"expected `i32`, found `bool`\",\"rule\":\"type.mismatch\",\"primary\":\{\"path\":\"main.sr\",\"start_byte\":1,\"end_byte\":3},\"related\":[],\"repairs\":[]}");
+}
+
+test "the catalog holds each code once, in order, and no unknown code" {
+  let catalog = diagnosticCodeCatalog();
+  let mut index: usize = 1;
+
+  while (index < Vec.len(catalog)) {
+    assert(catalog[index - 1].code < catalog[index].code);
+    index = index + 1;
+  }
+
+  assert(Option.isSome(explainDiagnosticCode("T0002")));
+  assert(Option.isSome(explainDiagnosticCode("sai.unsupported_version")));
+  assert(Option.isSome(explainDiagnosticCode("project.not_found")));
+  assert(Option.isNone(explainDiagnosticCode("unknown.code")));
+}
+
+test "the reader's form refuses a missing file and a range outside its file" {
+  let missing = Diagnostic.error("T0002", String.from("mismatch"), rangeIn("missing.sr", 0, 1));
+  let empty = SourceMap.new();
+
+  assert(renderHuman(missing, empty)
+    == .Err(DiagnosticRenderError.MissingSource { path: String.from("missing.sr") }));
+
+  let sources = sourcesOf("main.sr", "é");
+  let outside = Diagnostic.error("T0002", String.from("mismatch"), rangeIn("main.sr", 0, 3));
+
+  assert(renderHuman(outside, sources)
+    == .Err(DiagnosticRenderError.InvalidRange { range: rangeIn("main.sr", 0, 3) }));
+}
+
+test "a file with a syntax error keeps only its syntax errors" {
+  let mut diagnostics: Vec<Diagnostic> = Vec.new();
+  Vec.push(mut diagnostics, Diagnostic.error("R0005", String.from("unknown"), rangeIn("a.sr", 4, 5)));
+  Vec.push(mut diagnostics, Diagnostic.error("P0001", String.from("expected"), rangeIn("a.sr", 0, 1)));
+  Vec.push(mut diagnostics, Diagnostic.error("R0005", String.from("unknown"), rangeIn("b.sr", 0, 1)));
+  dropFollowOnErrors(mut diagnostics);
+  assert(Vec.len(diagnostics) == 2);
+  assert(diagnostics[0].code == "P0001");
+  assert(diagnostics[1].primary.path == "b.sr");
+}
+
+test "diagnostics sort by path, then start, then code" {
+  let mut diagnostics: Vec<Diagnostic> = Vec.new();
+  Vec.push(mut diagnostics, Diagnostic.error("T0002", String.from("m"), rangeIn("b.sr", 0, 1)));
+  Vec.push(mut diagnostics, Diagnostic.error("T0002", String.from("m"), rangeIn("a.sr", 5, 6)));
+  Vec.push(mut diagnostics, Diagnostic.error("R0005", String.from("m"), rangeIn("a.sr", 5, 6)));
+  Vec.push(mut diagnostics, Diagnostic.error("T0002", String.from("m"), rangeIn("a.sr", 1, 2)));
+  sortDiagnostics(mut diagnostics);
+  assert(diagnostics[0].primary.startByte == 1);
+  assert(diagnostics[1].code == "R0005");
+  assert(diagnostics[2].code == "T0002" && diagnostics[2].primary.path == "a.sr");
+  assert(diagnostics[3].primary.path == "b.sr");
+}
+
+test "a render error names the file or the range" {
+  let missing: DiagnosticRenderError = DiagnosticRenderError.MissingSource {
+    path: String.from("a.sr");
+  };
+
+  assert(missing.message() == "source `a.sr` is unavailable");
+
+  let invalid: DiagnosticRenderError = DiagnosticRenderError.InvalidRange {
+    range: rangeIn("a.sr", 2, 9);
+  };
+
+  assert(invalid.message() == "range 2..9 is invalid for source `a.sr`");
+}

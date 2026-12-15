@@ -190,9 +190,16 @@ impl Analysis<'_, '_> {
         if let End::For(iterable) = end {
             dropping.push((consumer.clone(), iterable));
         }
-        let reason = stages
-            .iter()
-            .find_map(|stage| self.callback_reason(module_id, stage))
+        let summed = match end {
+            End::Consumer(stage) => self.sum_reason(module_id, stage),
+            End::For(_) => None,
+        };
+        let reason = summed
+            .or_else(|| {
+                stages
+                    .iter()
+                    .find_map(|stage| self.callback_reason(module_id, stage))
+            })
             .or_else(|| {
                 dropping
                     .iter()
@@ -309,6 +316,30 @@ impl Analysis<'_, '_> {
             }
         }
         None
+    }
+
+    /// Why the consumer `stage` takes its elements built: a `sum` of a type
+    /// that isn't a number calls the type's `sum` on a slice
+    /// (02 §07.06.07).
+    fn sum_reason(&self, module_id: ModuleId, stage: &Stage) -> Option<String> {
+        if stage.operation != "sum" || stage.namespace == "Sequence" {
+            return None;
+        }
+        let ty = self.context.expression_type(module_id, stage.expression)?;
+        let number = match ty {
+            Type::Error | Type::Variable(_) => true,
+            Type::Parameter { bounds, .. } => bounds
+                .iter()
+                .any(|bound| crate::typecheck::NUMBER_BOUNDS.contains(&bound.as_str())),
+            _ => crate::typecheck::is_numeric(ty),
+        };
+        let shown = crate::typecheck::display_type(ty);
+        (!number).then(|| {
+            format!(
+                "`{}` of `{shown}` calls `{shown}.sum` on a slice, so the elements are built first",
+                stage.name()
+            )
+        })
     }
 
     /// Why `stage` dropping the elements of `source` breaks fusion: their

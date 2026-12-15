@@ -100,3 +100,190 @@ fn accepts_a_pure_test_past_the_depth_limit_as_left_to_struck_test() {
     );
     assert_eq!(left, 1, "left to `struck test`");
 }
+
+/// The report of a project of `src/main.sr` and `tests/main.tests.sr`,
+/// every test run natively when `native`, else only those that need it.
+fn report(source: &str, tests: &str, native: bool) -> run::TestReport {
+    let project = TempProject::new("verify-native");
+    let (types, source) = source.split_once("\n---\n").unwrap_or(("", source));
+    if !types.is_empty() {
+        project.write("types/main.srd", types);
+    }
+    project.write("src/main.sr", source);
+    project.write("tests/main.tests.sr", tests);
+    let loaded = load_project(project.path()).unwrap();
+    let checked = on_large_stack(move || check_project(loaded));
+    run::TestReport::of(
+        &checked,
+        |_| true,
+        &run::RunOptions {
+            native,
+            ..run::RunOptions::default()
+        },
+    )
+}
+
+const C_ABS: &str = "extern \"C\" {\n    import let abs(n: i32): i32;\n    import let abort(): unit;\n}\n\nexport let magnitude(n: i32): i32 {\n    unsafe {\n        return abs(n);\n    }\n}\n";
+
+fn outcome(report: &run::TestReport, name: &str) -> run::TestOutcome {
+    report
+        .tests
+        .iter()
+        .find(|test| test.name == name)
+        .unwrap_or_else(|| panic!("no test {name} in {report:?}"))
+        .outcome
+        .clone()
+}
+
+#[test]
+fn accepts_a_test_that_calls_c() {
+    if !crate::native::clang_available() {
+        return;
+    }
+    let report = report(
+        C_ABS,
+        "test \"abs\" {\n    assert(magnitude(-3) == 3);\n}\n",
+        false,
+    );
+    assert_eq!(
+        outcome(&report, "abs"),
+        run::TestOutcome::Passed,
+        "{report:?}"
+    );
+}
+
+#[test]
+fn rejects_a_native_test_that_panics_or_crashes_alone() {
+    if !crate::native::clang_available() {
+        return;
+    }
+    let report = report(
+        C_ABS,
+        "test \"panics\" {\n    print(\"before\");\n    if (magnitude(-3) == 3) {\n        panic(\"boom\");\n    }\n}\n\n\
+         test \"crashes\" {\n    unsafe {\n        abort();\n    }\n}\n\n\
+         test \"passes\" {\n    assert(magnitude(2) == 2);\n}\n",
+        false,
+    );
+    let run::TestOutcome::Failed {
+        report: text,
+        printed,
+        ..
+    } = outcome(&report, "panics")
+    else {
+        panic!("the panic fails its test {report:?}");
+    };
+    assert!(
+        text.starts_with("panic at tests/main.tests.sr:4:9") && text.ends_with(": boom"),
+        "the panic's report {text:?}"
+    );
+    assert_eq!(printed, vec!["before".to_owned()], "what it printed");
+    let run::TestOutcome::Failed { report: text, .. } = outcome(&report, "crashes") else {
+        panic!("the crash fails its test {report:?}");
+    };
+    assert!(text.contains("signal 6"), "the crash's report {text:?}");
+    assert_eq!(outcome(&report, "passes"), run::TestOutcome::Passed);
+    assert_eq!((report.ran, report.failed, report.not_run), (3, 2, 0));
+}
+
+#[test]
+fn rejects_a_native_assert_with_both_sides() {
+    if !crate::native::clang_available() {
+        return;
+    }
+    let report = report(
+        C_ABS,
+        "test \"abs\" {\n    assert(magnitude(-3) == 4);\n}\n",
+        false,
+    );
+    let run::TestOutcome::Failed {
+        report: text,
+        left,
+        right,
+        assert,
+        ..
+    } = outcome(&report, "abs")
+    else {
+        panic!("the assert fails its test {report:?}");
+    };
+    assert_eq!(
+        text, "assert failed at tests/main.tests.sr:2:5: left 3, right 4",
+        "the report"
+    );
+    assert_eq!((left, right), (Some("3".to_owned()), Some("4".to_owned())));
+    assert_eq!(assert.as_deref(), Some("assert(magnitude(-3) == 4)"));
+}
+
+/// `types/main.srd`, a line `---`, then `src/main.sr`.
+const SHAPES: &str = "type Point = { pub x: i32; pub y: i32; }\n---\n\
+export let named(n: i32): String {\n    return String.of(n);\n}\n\n\
+export let deep(n: i64): i64 {\n    if (n == 0) {\n        return 0;\n    }\n    return deep(n - 1) + 1;\n}\n";
+
+const SHAPE_TESTS: &str = "test \"text\" {\n    assert(named(1) == \"m\");\n}\n\n\
+test \"strings\" {\n    assert(named(1) == named(2));\n    assert(named(1) != named(2));\n}\n\n\
+test \"points\" {\n    print(\"comparing\");\n    assert(Point { x: 1; y: 2 } == Point { x: 1; y: 3 });\n}\n\n\
+test \"plain\" {\n    let yes = 1 > 2;\n    assert(yes);\n}\n\n\
+test \"overflow\" {\n    let big: i32 = 2147483647;\n    assert(big + 1 > 0);\n}\n";
+
+#[test]
+fn accepts_the_same_report_from_both_ways_of_running() {
+    if !crate::native::clang_available() {
+        return;
+    }
+    let interpreted = report(SHAPES, SHAPE_TESTS, false);
+    let native = report(SHAPES, SHAPE_TESTS, true);
+    assert_eq!(
+        serde_json::to_value(&native).unwrap(),
+        serde_json::to_value(&interpreted).unwrap(),
+        "native {native:#?}\ninterpreted {interpreted:#?}"
+    );
+    assert_eq!(interpreted.failed, 5, "{interpreted:#?}");
+}
+
+#[test]
+fn accepts_a_native_test_nested_past_the_interpreters_depth() {
+    if !crate::native::clang_available() {
+        return;
+    }
+    let tests = "test \"deep\" {\n    assert(deep(50000) == 50000);\n}\n";
+    let native = report(SHAPES, tests, true);
+    assert_eq!(
+        outcome(&native, "deep"),
+        run::TestOutcome::Passed,
+        "{native:?}"
+    );
+    let interpreted = report(SHAPES, tests, false);
+    assert!(
+        matches!(
+            outcome(&interpreted, "deep"),
+            run::TestOutcome::Failed { .. }
+        ),
+        "the interpreter stops at its depth {interpreted:?}"
+    );
+}
+
+#[test]
+fn rejects_a_native_pass_of_a_test_the_interpreter_failed() {
+    let project = TempProject::new("verify-compared");
+    project.write("src/main.sr", SQUARE);
+    project.write(
+        "tests/main.tests.sr",
+        "test \"square\" {\n    assert(square(3) == 10);\n}\n",
+    );
+    let loaded = load_project(project.path()).unwrap();
+    let checked = on_large_stack(move || check_project(loaded));
+    let test = super::tests(&checked).remove(0);
+    let passed = run::TestResult {
+        name: test.name.clone(),
+        path: test.range.path.clone(),
+        line: 1,
+        outcome: run::TestOutcome::Passed,
+    };
+    let run::TestOutcome::Failed { report, .. } = run::compared(&checked, &test, passed).outcome
+    else {
+        panic!("a disagreement fails the test");
+    };
+    assert_eq!(
+        report,
+        "the native run passed, but the interpreter's failed: assert failed: left 9, right 10"
+    );
+}

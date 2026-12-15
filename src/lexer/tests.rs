@@ -588,3 +588,130 @@ fn rejects_a_byte_literal_above_ascii() {
         "the range is the literal"
     );
 }
+
+/// The format of the one part of the literal `text` (06 §15.09.05).
+fn format_of(text: &str) -> Option<(String, String, Option<FormatSpec>)> {
+    let source = crate::source::SourceFile::new("test.sr", text).unwrap();
+    let output = lex(&source);
+    let TokenKind::InterpolatedString(pieces) = &output.tokens[0].kind else {
+        panic!("no literal with parts in {text:?}");
+    };
+    let part = pieces
+        .iter()
+        .find_map(|piece| match piece {
+            StringPiece::Part(span) => Some(*span),
+            StringPiece::Text(_) => None,
+        })
+        .unwrap();
+    part_format(&source, part).map(|split| {
+        (
+            source.slice(split.expression).unwrap().to_owned(),
+            source.slice(split.format).unwrap().to_owned(),
+            split.spec,
+        )
+    })
+}
+
+fn spec(left: bool, width: Option<&str>, decimals: Option<&str>) -> Option<FormatSpec> {
+    Some(FormatSpec {
+        left,
+        width: width.map(str::to_owned),
+        decimals: decimals.map(str::to_owned),
+    })
+}
+
+#[test]
+fn accepts_a_part_format_after_the_last_colon_outside_brackets() {
+    let cases = [
+        (
+            "\"{x:>9.2}\"",
+            "x",
+            ">9.2",
+            spec(false, Some("9"), Some("2")),
+        ),
+        ("\"{x:<10}\"", "x", "<10", spec(true, Some("10"), None)),
+        ("\"{x:5}\"", "x", "5", spec(false, Some("5"), None)),
+        ("\"{x:.3}\"", "x", ".3", spec(false, None, Some("3"))),
+        (
+            "\"{f((y: i32) => y):4}\"",
+            "f((y: i32) => y)",
+            "4",
+            spec(false, Some("4"), None),
+        ),
+        (
+            "\"{(if (a) { b } else { c }):4}\"",
+            "(if (a) { b } else { c })",
+            "4",
+            spec(false, Some("4"), None),
+        ),
+        (
+            "\"{Math.e::<f64>():.3}\"",
+            "Math.e::<f64>()",
+            ".3",
+            spec(false, None, Some("3")),
+        ),
+    ];
+    for (text, expression, format, expected) in cases {
+        let got = format_of(text);
+        assert!(
+            got == Some((expression.to_owned(), format.to_owned(), expected.clone())),
+            "why {text}: {got:?}"
+        );
+    }
+}
+
+#[test]
+fn rejects_a_part_format_that_is_not_one() {
+    for text in [
+        "\"{x:}\"",
+        "\"{x:>}\"",
+        "\"{x:x8}\"",
+        "\"{x:9.}\"",
+        "\"{x:>.2}\"",
+        "\"{x: 5}\"",
+    ] {
+        let got = format_of(text);
+        assert!(matches!(&got, Some((_, _, None))), "why {text}: {got:?}");
+    }
+}
+
+#[test]
+fn accepts_a_part_with_no_colon_of_its_own_as_having_no_format() {
+    for text in ["\"{x}\"", "\"{p { x: 1 }.x}\"", "\"{Math.e::<f64>()}\""] {
+        let got = format_of(text);
+        assert!(got.is_none(), "why {text}: {got:?}");
+    }
+}
+
+mod sweep {
+    use crate::driver::stage::stage_text;
+    use crate::driver::stage_compare::{compare_stage, stage_inputs, struck_compiler};
+
+    /// The Struck lexer of `compiler/` (04 §11.01.01), built natively,
+    /// gives the tokens, comments and diagnostics of this one on every
+    /// fixture, library and docs file and on fuzz mutants.
+    #[test]
+    fn accepts_the_struck_lexer_equal_to_this_one() {
+        let Some(compiler) = struck_compiler("-O0") else {
+            return;
+        };
+        let inputs = stage_inputs();
+        let failures = compare_stage(&compiler.path, "lex", &inputs, |source| {
+            stage_text("lex", source).unwrap()
+        });
+        assert!(
+            failures.is_empty(),
+            "the Struck lexer differs on {} of {} inputs:\n{}",
+            failures.len(),
+            inputs.len(),
+            failures.join("\n")
+        );
+    }
+
+    /// Run by `scripts/test-all.sh --slow`, on release builds.
+    #[test]
+    #[ignore = "a measurement on release builds"]
+    fn accepts_the_struck_lexer_within_time() {
+        crate::driver::stage_compare::assert_stage_within_time("lex");
+    }
+}

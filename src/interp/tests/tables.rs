@@ -21,7 +21,7 @@ fn accepts_split_halves_written_together_nested_and_on_columns() {
            Table.push(mut t, Player { id: 2; position: Vec2 { x: 3; y: 4; }; health: 20; });\
            let (lo, hi) = Slice.splitAtMut(mut t.health, 1);\
            let (p, q) = Slice.splitAtMut(mut t.position, 1);\
-           lo[0] = hi[0] + q[0].x; p[0].y = Slice.len(hi) == 1 ? 9 : 0;\
+           lo[0] = hi[0] + q[0].x; p[0].y = if (Slice.len(hi) == 1) { 9 } else { 0 };\
            if (lens != 430) { return -1; }\
            return v[0] * 1000 + v[1] * 100 + v[2] + v[3] * 0 + t.health[0] * 100000 + t.position[0].y * 10000000 + g[2] * 0;\
          }",
@@ -246,7 +246,7 @@ fn accepts_table_rows_destroyed_in_declaration_order() {
            Table.retain(mut t, (r: Row<Pack>) => { return r.first.id != 5; });\
            Table.push(mut t, Pack { first: g(9); last: g(10); });\
            Table.clear(mut t);\
-           return Table.len(t) == 0 ? 0 : 1; }",
+           return if (Table.len(t) == 0) { 0 } else { 1 }; }",
     );
     assert_eq!(outcome, Outcome::Returned("0".into()), "{outcome:?}");
     let want = [2, 1, 4, 3, 6, 5, 10, 8, 9, 7].map(|id| format!("Guard {{ id: {id} }}"));
@@ -296,7 +296,7 @@ fn accepts_a_failed_try_extend_giving_the_table_back_with_its_handles() {
                    let mut back = err.error.value;\
                    let first = Table.remove(mut back, 0);\
                    let n: usize = Table.len(t);\
-                   n == 0 ? first.id * 100 + id(Table.get(back, b)) * 10 + id(Table.get(back, a)) : 9\
+                   if (n == 0) {{ first.id * 100 + id(Table.get(back, b)) * 10 + id(Table.get(back, a)) }} else {{ 9 }}\
                  }}\
                }};\
              }}"

@@ -15,7 +15,7 @@ impl ByteReader = {
   when Reader {
     let read(this, into) {
       let left = Vec.len(this.bytes) - this.at;
-      let n = left < Slice.len(into) ? left : Slice.len(into);
+      let n = if (left < Slice.len(into)) { left } else { Slice.len(into) };
 
       for (let mut i: usize = 0; i < n; i = i + 1) {
         into[i] = this.bytes[this.at + i];
@@ -136,7 +136,7 @@ impl<R: Reader> BufferedReader<R> = {
       }
 
       let left = this.filled - this.at;
-      let n = left < Slice.len(into) ? left : Slice.len(into);
+      let n = if (left < Slice.len(into)) { left } else { Slice.len(into) };
 
       for (let mut i: usize = 0; i < n; i = i + 1) {
         into[i] = this.buffer[this.at + i];
@@ -182,6 +182,700 @@ impl<W: Writer> BufferedWriter<W> = {
       return this.sink.flush();
     }
   }
+}
+
+// The next byte of standard input, `None` when the input has ended.
+let consoleByte(): Result<Option<u8>, IoError> {
+  let b = RawConsole.readByte();
+
+  if (b == -1) {
+    return Result.Ok { value: Option.None };
+  }
+
+  if (b < -1) {
+    return Result.Err { error: IoError.Other { code: -b - 1 } };
+  }
+
+  return Result.Ok { value: Option.Some { value: u8.fromLossy(b) } };
+}
+
+impl Console = {
+  let readLine() {
+    let mut bytes: Vec<u8> = Vec.new();
+    let mut any = false;
+    let mut more = true;
+
+    while (more) {
+      match (consoleByte() |> try) {
+        | Option.Some some => {
+            any = true;
+
+            if (some.value == 10u8) {
+              more = false;
+            }
+            else {
+              Vec.push(mut bytes, some.value);
+            }
+          }
+        | Option.None => {
+            more = false;
+          }
+      };
+    }
+
+    if (!any) {
+      return Result.Err { error: IoError.EndOfInput };
+    }
+
+    let count = Vec.len(bytes);
+
+    if (count > 0 && bytes[count - 1] == 13u8) {
+      Vec.remove(mut bytes, count - 1);
+    }
+
+    return match (String.fromUtf8(move bytes)) {
+      | Result.Ok ok => { Result.Ok { value: ok.value } }
+      | Result.Err err => { Result.Err { error: IoError.InvalidData } }
+    };
+  }
+
+  let error(message) { RawConsole.error(message); }
+  let input() { return StandardInput {}; }
+  let output() { return StandardOutput {}; }
+}
+
+impl StandardInput = {
+  when Reader {
+    // Waits for the first byte only, then takes what the runtime holds.
+    let read(this, into) {
+      if (Slice.len(into) == 0) {
+        return Result.Ok { value: 0 };
+      }
+
+      let first = match (consoleByte() |> try) {
+        | Option.Some some => { some.value }
+        | Option.None => { return Result.Ok { value: 0 }; }
+      };
+
+      into[0] = first;
+      let mut n: usize = 1;
+
+      while (n < Slice.len(into) && RawConsole.buffered() > 0) {
+        match (consoleByte() |> try) {
+          | Option.Some some => {
+              into[n] = some.value;
+              n = n + 1;
+            }
+          | Option.None => {
+              return Result.Ok { value: n };
+            }
+        };
+      }
+
+      return Result.Ok { value: n };
+    }
+  }
+}
+
+impl StandardOutput = {
+  when Writer {
+    let write(this, bytes) {
+      for (let b in bytes) {
+        RawConsole.writeByte(b);
+      }
+
+      return Result.Ok { value: Slice.len(bytes) };
+    }
+
+    let flush(this) {
+      RawConsole.flush();
+      return Result.Ok { value: () };
+    }
+  }
+}
+
+impl RawConsole = {
+  let readByte() { return RawConsole.readByte(); }
+  let buffered() { return RawConsole.buffered(); }
+  let writeByte(b) { return RawConsole.writeByte(b); }
+  let flush() { return RawConsole.flush(); }
+  let error(message) { return RawConsole.error(message); }
+}
+
+// The `IoError` of the last `RawFile` operation that failed.
+let fileError(): IoError {
+  let kind = RawFile.lastError();
+
+  if (kind == 1) {
+    return IoError.NotFound;
+  }
+
+  if (kind == 2) {
+    return IoError.PermissionDenied;
+  }
+
+  if (kind == 3) {
+    return IoError.AlreadyExists;
+  }
+
+  if (kind == 4) {
+    return IoError.IsADirectory;
+  }
+
+  if (kind == 5) {
+    return IoError.Interrupted;
+  }
+
+  return IoError.Other { code: kind - 1000 };
+}
+
+// `Ok`, or the last failure when `status` is negative.
+let fileStatus(status: i32): Result<unit, IoError> {
+  if (status < 0) {
+    return Result.Err { error: fileError() };
+  }
+
+  return Result.Ok { value: () };
+}
+
+// Opens `path` as `mode` asks, writes `bytes` and closes it.
+let writeWhole(path: str, mode: FileMode, bytes: Slice<u8>, sync: bool): Result<unit, IoError> {
+  let mut file = File.open(path, mode) |> try;
+  file.writeAll(bytes) |> try;
+
+  if (sync) {
+    fileStatus(RawFile.flush(file.handle)) |> try;
+    fileStatus(RawFile.sync(file.handle)) |> try;
+  }
+
+  return file.close();
+}
+
+impl File = {
+  let open(path, mode) {
+    let code: u32 = match (mode) {
+      | FileMode.Read => { 0u32 }
+      | FileMode.Write => { 1u32 }
+      | FileMode.Append => { 2u32 }
+      | FileMode.ReadWrite => { 3u32 }
+    };
+    let handle = RawFile.open(path, code);
+
+    if (handle < 0) {
+      return Result.Err { error: fileError() };
+    }
+
+    return Result.Ok { value: File { handle: handle } };
+  }
+
+  let readBytes(path) {
+    let mut file = File.open(path, FileMode.Read) |> try;
+    let mut bytes: Vec<u8> = Vec.new();
+    file.readAll(mut bytes) |> try;
+    file.close() |> try;
+    return Result.Ok { value: bytes };
+  }
+
+  let readText(path) {
+    let bytes = File.readBytes(path) |> try;
+
+    return match (String.fromUtf8(move bytes)) {
+      | Result.Ok ok => { Result.Ok { value: ok.value } }
+      | Result.Err err => { Result.Err { error: IoError.InvalidData } }
+    };
+  }
+
+  let writeText(path, text) {
+    let mut file = File.open(path, FileMode.Write) |> try;
+
+    for (let b in String.bytes(text)) {
+      fileStatus(RawFile.writeByte(file.handle, b)) |> try;
+    }
+
+    return file.close();
+  }
+
+  let writeBytes(path, bytes) { return writeWhole(path, FileMode.Write, bytes, false); }
+  let append(path, bytes) { return writeWhole(path, FileMode.Append, bytes, false); }
+
+  let writeAtomic(path, bytes) {
+    let temporary: String = "{path}.struck-new";
+
+    match (writeWhole(temporary, FileMode.Write, bytes, true)) {
+      | Result.Ok ok => {}
+      | Result.Err err => {
+          RawFile.remove(temporary);
+          return Result.Err { error: err.error };
+        }
+    };
+
+    if (RawFile.rename(temporary, path) < 0) {
+      let error = fileError();
+      RawFile.remove(temporary);
+      return Result.Err { error: error };
+    }
+
+    return Result.Ok { value: () };
+  }
+
+  let seek(this, position) { return fileStatus(RawFile.seek(this.handle, position)); }
+
+  let position(this) {
+    let at = RawFile.position(this.handle);
+
+    if (at < 0) {
+      return Result.Err { error: fileError() };
+    }
+
+    return Result.Ok { value: u64.fromLossy(at) };
+  }
+
+  let close(this) {
+    let mut file = this;
+    let handle = file.handle;
+    file.handle = -1;
+    return fileStatus(RawFile.close(handle));
+  }
+
+  let drop(this) {
+    if (this.handle >= 0) {
+      RawFile.close(this.handle);
+    }
+  }
+
+  let exists(path) { return RawFile.kind(path, true) == 1; }
+
+  let remove(path) {
+    let kind = RawFile.kind(path, false);
+
+    if (kind < 0) {
+      return Result.Err { error: fileError() };
+    }
+
+    if (kind == 2) {
+      return Result.Err { error: IoError.IsADirectory };
+    }
+
+    return fileStatus(RawFile.remove(path));
+  }
+
+  let rename(source, target) { return fileStatus(RawFile.rename(source, target)); }
+
+  let size(path) {
+    let bytes = RawFile.size(path);
+
+    if (bytes < 0) {
+      return Result.Err { error: fileError() };
+    }
+
+    return Result.Ok { value: u64.fromLossy(bytes) };
+  }
+
+  let modified(path) {
+    let nanos = RawFile.modified(path);
+
+    if (nanos == -9223372036854775807 - 1) {
+      return Result.Err { error: fileError() };
+    }
+
+    let seconds = nanos / 1000000000;
+    let rest = nanos % 1000000000;
+
+    if (rest < 0) {
+      return Result.Ok { value: DateTime { seconds: seconds - 1; nanos: rest + 1000000000 } };
+    }
+
+    return Result.Ok { value: DateTime { seconds: seconds; nanos: rest } };
+  }
+
+  let setPermissions(path, mode) { return fileStatus(RawFile.setPermissions(path, mode)); }
+
+  when Reader {
+    let read(this, into) {
+      let mut n: usize = 0;
+
+      while (n < Slice.len(into)) {
+        let b = RawFile.readByte(this.handle);
+
+        if (b == -1) {
+          return Result.Ok { value: n };
+        }
+
+        if (b < -1) {
+          return Result.Err { error: fileError() };
+        }
+
+        into[n] = u8.fromLossy(b);
+        n = n + 1;
+      }
+
+      return Result.Ok { value: n };
+    }
+  }
+
+  when Writer {
+    let write(this, bytes) {
+      for (let b in bytes) {
+        fileStatus(RawFile.writeByte(this.handle, b)) |> try;
+      }
+
+      return Result.Ok { value: Slice.len(bytes) };
+    }
+
+    let flush(this) { return fileStatus(RawFile.flush(this.handle)); }
+  }
+}
+
+// The part of `text` from `start` to `end`, both at a `/` or a `.` or an
+// end, so never inside a character.
+let pathSlice(text: str, start: usize, end: usize): str {
+  return text.slice(start, end) |> Option.unwrap();
+}
+
+// How long `text` is without the `/`s that end it.
+let pathTrimmed(text: str): usize {
+  let mut end = String.len(text);
+
+  while (end > 0 && String.byteAt(text, end - 1) == 47u8) {
+    end = end - 1;
+  }
+
+  return end;
+}
+
+// The offset of the last `/` before `end`.
+let pathLastSlash(text: str, end: usize): Option<usize> {
+  let mut at = end;
+
+  while (at > 0) {
+    at = at - 1;
+
+    if (String.byteAt(text, at) == 47u8) {
+      return Option.Some { value: at };
+    }
+  }
+
+  return Option.None;
+}
+
+// The last part of `text`, ignoring the `/`s that end it; empty when
+// there is none or it is `..`.
+let pathName(text: str): str {
+  let end = pathTrimmed(text);
+
+  if (end == 0) {
+    return "";
+  }
+
+  let start = match (pathLastSlash(text, end)) {
+    | Option.Some slash => { slash.value + 1 }
+    | Option.None => { 0 }
+  };
+
+  if (pathSlice(text, start, end) == "..") {
+    return "";
+  }
+
+  return pathSlice(text, start, end);
+}
+
+// The value of the variable `name` when it is set and absolute.
+let absoluteVariable(name: str): Option<String> {
+  return match (Env.get(name)) {
+    | Option.Some some => {
+        if (String.len(some.value) > 0 && String.byteAt(some.value, 0) == 47u8) {
+          Option.Some { value: some.value }
+        }
+        else {
+          Option.None
+        }
+      }
+    | Option.None => { Option.None }
+  };
+}
+
+// `variable` when it is absolute, else `$HOME/fallback`, then `app`.
+let userFolder(app: str, variable: str, fallback: str): Result<Path, IoError> {
+  match (absoluteVariable(variable)) {
+    | Option.Some some => {
+        let base = Path { text: some.value };
+        return Result.Ok { value: base.join(app) };
+      }
+    | Option.None => {}
+  };
+
+  match (absoluteVariable("HOME")) {
+    | Option.Some some => {
+        let home = Path { text: some.value };
+        let base = home.join(fallback);
+        return Result.Ok { value: base.join(app) };
+      }
+    | Option.None => {}
+  };
+
+  return Result.Err { error: IoError.NotFound };
+}
+
+// The name number `index` of the thread's list, as text.
+let nameText(index: usize): String {
+  let mut bytes: Vec<u8> = Vec.new();
+  let length = RawFile.nameLength(index);
+
+  for (let mut at: usize = 0; at < length; at = at + 1) {
+    Vec.push(mut bytes, RawFile.nameByte(index, at));
+  }
+
+  return String.fromUtf8Lossy(bytes);
+}
+
+// The names of the folder `path`, which the thread's list holds.
+let folderNames(path: str): Result<Vec<String>, IoError> {
+  let count = RawFile.list(path);
+
+  if (count < 0) {
+    return Result.Err { error: fileError() };
+  }
+
+  let total = usize.fromLossy(count);
+  let mut names: Vec<String> = Vec.new();
+
+  for (let mut at: usize = 0; at < total; at = at + 1) {
+    Vec.push(mut names, nameText(at));
+  }
+
+  return Result.Ok { value: names };
+}
+
+let entryKind(kind: i32): EntryKind {
+  if (kind == 1) {
+    return EntryKind.Regular;
+  }
+
+  if (kind == 2) {
+    return EntryKind.Folder;
+  }
+
+  if (kind == 3) {
+    return EntryKind.Link;
+  }
+
+  return EntryKind.Other;
+}
+
+impl Path = {
+  let of(text) { return Path { text: String.from(text) }; }
+
+  let join(this, part) {
+    if (String.len(part) > 0 && String.byteAt(part, 0) == 47u8) {
+      return Path { text: String.from(part) };
+    }
+
+    let length = String.len(this.text);
+
+    if (length == 0) {
+      return Path { text: String.from(part) };
+    }
+
+    let mut text = String.from(this.text);
+
+    if (String.byteAt(this.text, length - 1) != 47u8) {
+      String.push(mut text, "/");
+    }
+
+    String.push(mut text, part);
+    return Path { text: text };
+  }
+
+  let parent(this) {
+    let end = pathTrimmed(this.text);
+
+    if (end == 0) {
+      return Option.None;
+    }
+
+    match (pathLastSlash(this.text, end)) {
+      | Option.Some slash => {
+          let head = pathTrimmed(pathSlice(this.text, 0, slash.value));
+
+          if (head == 0) {
+            return Option.Some { value: Path { text: String.from("/") } };
+          }
+
+          return Option.Some { value: Path { text: String.from(pathSlice(this.text, 0, head)) } };
+        }
+      | Option.None => {}
+    };
+
+    return Option.Some { value: Path { text: String.new() } };
+  }
+
+  let fileName(this) {
+    let name = pathName(this.text);
+
+    if (String.len(name) == 0) {
+      return Option.None;
+    }
+
+    return Option.Some { value: String.from(name) };
+  }
+
+  let extension(this) {
+    let name = pathName(this.text);
+    let mut at = String.len(name);
+
+    while (at > 0) {
+      at = at - 1;
+
+      if (String.byteAt(name, at) == 46u8) {
+        if (at == 0) {
+          return Option.None;
+        }
+
+        return Option.Some { value: String.from(pathSlice(name, at + 1, String.len(name))) };
+      }
+    }
+
+    return Option.None;
+  }
+
+  let isAbsolute(this) { return String.len(this.text) > 0 && String.byteAt(this.text, 0) == 47u8; }
+  let isRelative(this) { return !this.isAbsolute(); }
+
+  let canonical(this) {
+    if (RawFile.canonical(this.text) < 0) {
+      return Result.Err { error: fileError() };
+    }
+
+    return Result.Ok { value: Path { text: nameText(0) } };
+  }
+}
+
+impl Directory = {
+  let list(path) {
+    let kind = RawFile.kind(path, true);
+
+    if (kind < 0) {
+      return Result.Err { error: fileError() };
+    }
+
+    // `ENOTDIR`: the system's error number, as `Other` holds it.
+    if (kind != 2) {
+      return Result.Err { error: IoError.Other { code: 20 } };
+    }
+
+    let names = folderNames(path) |> try;
+    let base = Path.of(path);
+    let mut entries: Vec<DirectoryEntry> = Vec.new();
+
+    for (let name in names) {
+      let child = base.join(name);
+      let found = RawFile.kind(child.text, false);
+      Vec.push(mut entries, DirectoryEntry { name: String.from(name); path: child; kind: entryKind(found) });
+    }
+
+    return Result.Ok { value: entries };
+  }
+
+  let create(path) {
+    let kind = RawFile.kind(path, true);
+
+    if (kind == 2) {
+      return Result.Ok { value: () };
+    }
+
+    if (kind > 0) {
+      return Result.Err { error: IoError.AlreadyExists };
+    }
+
+    if (RawFile.lastError() != 1) {
+      return Result.Err { error: fileError() };
+    }
+
+    match (Path.of(path).parent()) {
+      | Option.Some some => {
+          if (String.len(some.value.text) > 0) {
+            Directory.create(some.value.text) |> try;
+          }
+        }
+      | Option.None => {}
+    };
+
+    return fileStatus(RawFile.makeFolder(path));
+  }
+
+  let remove(path) {
+    let kind = RawFile.kind(path, false);
+
+    if (kind < 0) {
+      return Result.Err { error: fileError() };
+    }
+
+    if (kind != 2) {
+      return Result.Err { error: IoError.Other { code: 20 } };
+    }
+
+    let names = folderNames(path) |> try;
+    let base = Path.of(path);
+
+    for (let name in names) {
+      let child = base.join(name);
+
+      if (RawFile.kind(child.text, false) == 2) {
+        Directory.remove(child.text) |> try;
+      }
+      else {
+        fileStatus(RawFile.remove(child.text)) |> try;
+      }
+    }
+
+    return fileStatus(RawFile.removeFolder(path));
+  }
+
+  let exists(path) { return RawFile.kind(path, true) == 2; }
+
+  let current() {
+    if (RawFile.current() < 0) {
+      return Result.Err { error: fileError() };
+    }
+
+    return Result.Ok { value: Path { text: nameText(0) } };
+  }
+
+  let temporary() {
+    return match (absoluteVariable("TMPDIR")) {
+      | Option.Some some => { Path { text: some.value } }
+      | Option.None => { Path.of("/tmp") }
+    };
+  }
+
+  let userData(app) { return userFolder(app, "XDG_DATA_HOME", ".local/share"); }
+  let userConfig(app) { return userFolder(app, "XDG_CONFIG_HOME", ".config"); }
+  let userCache(app) { return userFolder(app, "XDG_CACHE_HOME", ".cache"); }
+}
+
+impl RawFile = {
+  let open(path, mode) { return RawFile.open(path, mode); }
+  let readByte(handle) { return RawFile.readByte(handle); }
+  let writeByte(handle, b) { return RawFile.writeByte(handle, b); }
+  let seek(handle, position) { return RawFile.seek(handle, position); }
+  let position(handle) { return RawFile.position(handle); }
+  let flush(handle) { return RawFile.flush(handle); }
+  let sync(handle) { return RawFile.sync(handle); }
+  let close(handle) { return RawFile.close(handle); }
+  let rename(source, target) { return RawFile.rename(source, target); }
+  let remove(path) { return RawFile.remove(path); }
+  let lastError() { return RawFile.lastError(); }
+  let kind(path, follow) { return RawFile.kind(path, follow); }
+  let size(path) { return RawFile.size(path); }
+  let modified(path) { return RawFile.modified(path); }
+  let makeFolder(path) { return RawFile.makeFolder(path); }
+  let removeFolder(path) { return RawFile.removeFolder(path); }
+  let setPermissions(path, mode) { return RawFile.setPermissions(path, mode); }
+  let list(path) { return RawFile.list(path); }
+  let current() { return RawFile.current(); }
+  let canonical(path) { return RawFile.canonical(path); }
+  let nameLength(index) { return RawFile.nameLength(index); }
+  let nameByte(index, at) { return RawFile.nameByte(index, at); }
 }
 
 impl Process = {
@@ -234,6 +928,25 @@ impl RawProcess = {
   let varByte(name, at) { return RawProcess.varByte(name, at); }
   let entropy() { return RawProcess.entropy(); }
   let end(code) { return RawProcess.end(code); }
+}
+
+impl Instant = {
+  let now() { return Instant { nanos: RawClock.monotonic() }; }
+  let elapsed(this) { return Instant.now() - this; }
+}
+
+impl DateTime = {
+  let now() {
+    let nanos = RawClock.system();
+    let seconds = nanos / 1000000000;
+    let rest = nanos % 1000000000;
+
+    if (rest < 0) {
+      return DateTime { seconds: seconds - 1; nanos: rest + 1000000000 };
+    }
+
+    return DateTime { seconds: seconds; nanos: rest };
+  }
 }
 
 impl Random = {

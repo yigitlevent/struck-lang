@@ -3,7 +3,7 @@
 A small orbital-traffic simulator written in Struck. A script places stars,
 planets and ships and says how long to run. The program steps the system,
 prints a report where the script asks for one, and ends with the events of
-the run and a digest of it.
+the run and a digest of it, between the run's start and end times.
 
 ```text
 # one star, two planets, four ships
@@ -18,14 +18,16 @@ report
 repeat 3 { run 400 report }
 ```
 
-Struck has no file input, so this script is built in `src/main.sr`, next
-to a broken one that shows the error path.
+This script is `data/good.orbit`; `data/broken.orbit`, beside it, shows
+the error path. The program reads both from the working folder, so run it
+from `examples/orrery`.
 
 ## Run it
 
 ```sh
-struck build --root examples/orrery --link c/host.c
-examples/orrery/.out/x86_64-unknown-linux-gnu/debug/orrery
+cd examples/orrery
+struck build --link c/host.c
+.out/x86_64-unknown-linux-gnu/debug/orrery
 ```
 
 Inside the project, `struck run start` does both. The build needs `clang`.
@@ -37,19 +39,18 @@ Inside the project, `struck run start` does both. The build needs `clang`.
 examples/orrery/
 ├── struck.json         the manifest; `start` builds with the link flags
 ├── c/host.c            the C function that reads the bodies' columns for its digest
+├── data/               the scripts: good.orbit, and broken.orbit for the error path
 ├── types/              every type lives here (.srd)
-│   ├── vec2.srd        Vec2 and its operators                 ↔ src/vec2.sr
 │   ├── world.srd       BodyKind, table Body, table Event, World, Summary
 │   ├── pilot.srd       trait Autopilot, its three impls, Pilot ↔ src/pilot.sr
 │   ├── gauge.srd       trait Gauge, Joules, their impls       ↔ src/gauge.sr
 │   ├── journal.srd     Journal, with a destructor             ↔ src/journal.sr
 │   └── script.srd      Token, ScriptError, OrderWord, CommandWord, Order, Command
 └── src/                implementations (.sr), one module per file
-    ├── main.sr         the scripts, command execution, reports
+    ├── main.sr         loading the scripts, command execution, reports
     ├── script.sr       text → tokens → commands
     ├── physics.sr      one tick: gravity, thrust, integration, crashes
-    ├── host.sr         the `extern "C"` block and its safe wrappers
-    └── format.sr       fixed-point numbers → text, padding
+    └── host.sr         the `extern "C"` block and its safe wrappers
 ```
 
 ## What it exercises
@@ -62,13 +63,14 @@ examples/orrery/
 | `gravity` | `Slice.splitAtMut`, so one loop writes both bodies of a pair |
 | `Autopilot` | A `@dyn` trait, `Box<dyn Autopilot>` in a `Vec`, a box replaced when a ship runs out of fuel |
 | `Gauge` and `measured` | An associated type, a bound that pins it (`G: Gauge<Reading = R>, R: Show`), the prelude's `Show`, built in for `usize` and implemented by the project for `Joules` |
-| `Vec2` | `Copy`, operator traits, `Mul<f64>` |
+| `Vector2D<f64>` | The prelude's small vector (02 §07.06.18): operators, `Copy`, `Mul` by a scalar |
 | Stale handles | A crashed ship's row is removed; its pilot's handle then finds nothing and `Vec.retain` drops the pilot |
 | `Event.Crashed` | The removed row's `name` moves into the event: no copy |
 | `script.sr` | Unions with payloads, a word read as a union of string literals (`CommandWord.tryFromText`), exhaustive `match`, tuples as results, `try`, `let rec` for nested `repeat` blocks, a function passed as a value (`skipWhile(bytes, at, isLetter)`) |
+| `load` in `main.sr` | `File.readText` (02 §07.06.21): a missing file is an `IoError` written to the journal, and `main` returns 1 |
 | `read` in `main.sr` | An `Arena`: the bytes and tokens of a script are freed together |
 | `nameOf` | A returned borrow with two sources, `registry` and `fallback` |
-| `report` | A partial application, `cell($, 9)`; string literals with parts (`"tick {world.tick}: {stars}, …"`) |
+| `report` | A partial application, `cell($, 9)`; string literals with parts (`"tick {world.tick}: {stars}, …"`); fixed decimals (`x.toFixed(2)`) and columns (`String.padLeft`, `String.padRight`) |
 | `describe`, `Census`, `hitBy` | `Sequence` pipelines: `filter`, `find`, `map`, `count` |
 | `fly`, `crash` | `is` tests that bind (`own is .Some(ship) && goal is .Some(target)`) |
 | `Journal` | A private field, `mut this` methods, a destructor that prints (`io`) |
@@ -140,16 +142,12 @@ Each of these checks, or should; the list is what the example avoided.
 - **A flattened field read whole.** `bodies.position[i]` checks, but the
   native backend has no lowering for it. `gravity` reads
   `bodies.position.x[i]` and `bodies.position.y[i]`.
-- **A view parameter behind `$`.** `padLeft($, 9)`, whose first parameter
-  is a `str`, is O0022: a lambda borrows it instead. `cell($, 9)` takes its
+- **A view parameter behind `$`.** `String.padLeft($, 9)`, whose first
+  parameter is a `str`, is O0022: a lambda borrows it instead. `cell($, 9)` takes its
   number by value.
 - **A loop over a `Slice<str>`.** `for (let part in parts) { String.push(mut text, part); }`
   is T0002 ("expected `str`, found `str`"), and with `"{part}\n"` it checks
-  but the native build fails IR verification, so each script pushes its
-  lines one call at a time.
+  but the native build fails IR verification.
 - **No `break`, `continue` or `else if`.** Blocks may nest at most 4
   levels (P0027), so the lexer reads one token per call (`lexAt`) and
   returns early, and `fly` hands a pilot's turn to `steerTowards`.
-- **No fixed decimals.** `Show` for a float writes its shortest digits, so `format.sr` writes two
-  decimals by hand (`formatFixed`) and pads columns itself (roadmap row 94).
-- **No file input.** The scripts are built in `main.sr`.

@@ -88,10 +88,9 @@ impl Lowerer<'_> {
         })())
     }
 
-    /// `RawHandles<T>`'s IR type. A `@handles` table's is one record the
-    /// runtime keeps, shared by every row type so that one runtime
-    /// function takes any; another table's is a record of nothing. `None`
-    /// for another type.
+    /// `RawHandles<T>`'s IR type. A `@handles` table's is the prelude's
+    /// `HandleBook`, the same record for every row type; another table's
+    /// is a record of nothing. `None` for another type.
     pub(super) fn raw_handles_type(
         &mut self,
         key: &SymbolKey,
@@ -108,49 +107,32 @@ impl Lowerer<'_> {
                 .is_some_and(|entry| entry.handles),
             _ => false,
         };
-        let source = Type::Named(
-            key.clone(),
-            if handles {
-                Vec::new()
-            } else {
-                arguments.to_vec()
-            },
-        );
+        if handles {
+            let book = SymbolKey {
+                module: vec![crate::project::PRELUDE_MODULE.to_owned()],
+                name: "HandleBook".to_owned(),
+                kind: SymbolKind::Type,
+            };
+            let index = self.named(&book, &[]);
+            if let Ok(index) = index {
+                self.handle_book = Some(index);
+            }
+            return Some(index);
+        }
+        let source = Type::Named(key.clone(), arguments.to_vec());
         if let Some(index) = self.type_ids.get(&source) {
             return Some(Ok(*index));
         }
         let index = self.module.types.len() as u32;
         self.type_ids.insert(source.clone(), index);
-        let field = |name: &str, ty: IrType| ir::Field {
-            name: name.to_owned(),
-            ty,
-        };
-        let (name, fields, collection) = if handles {
-            (
-                "core.RawHandles".to_owned(),
-                vec![
-                    field("rows", USIZE),
-                    field("slots", USIZE),
-                    field("used", U32),
-                    field("free", U32),
-                ],
-                Some(Collection::Handles),
-            )
-        } else {
-            (
-                format!("core.{}", self.type_label(&source)),
-                Vec::new(),
-                None,
-            )
-        };
         self.module.types.push(ir::TypeDef {
-            name,
+            name: format!("core.{}", self.type_label(&source)),
             repr: ir::Repr::Default,
             align: None,
             flatten: Vec::new(),
-            kind: TypeDefKind::Record(fields),
+            kind: TypeDefKind::Record(Vec::new()),
             drop: None,
-            collection,
+            collection: None,
         });
         Some(Ok(index))
     }
@@ -823,8 +805,9 @@ impl<'a> FnLowerer<'_, 'a> {
         Ok(Some(Some(Operand::Const(Constant::Unit))))
     }
 
-    /// `RawHandles.name(h, …)`: the runtime's handle bookkeeping for a
-    /// `@handles` table; nothing for another.
+    /// `RawHandles.name(h, …)`: a call of the prelude's bookkeeping for a
+    /// `@handles` table, whose `RawHandles` is a `HandleBook`
+    /// (04 §11.02.18); nothing for another.
     pub(super) fn raw_handles(
         &mut self,
         call: &'a Expression,
@@ -837,20 +820,13 @@ impl<'a> FnLowerer<'_, 'a> {
             let IrType::Named(index) = ty else {
                 return Err(self.error(call.span, "`RawHandles.empty` that isn't a record"));
             };
-            let fields = match &self.cx.module.types[index as usize].kind {
-                TypeDefKind::Record(fields) => fields.clone(),
-                TypeDefKind::Union(_) => Vec::new(),
-            };
-            let zeros = fields
-                .iter()
-                .map(|field| match field.ty {
-                    IrType::Int(kind) => Operand::Const(Constant::Int(0, kind)),
-                    _ => Operand::Const(Constant::Unit),
-                })
-                .collect();
+            if Some(index) == self.cx.handle_book {
+                let book = self.prelude_call("handlesEmpty", Vec::new(), ty, call.span, loc)?;
+                return Ok(Some(book));
+            }
             return Ok(Some(self.temp(
                 ty,
-                Rvalue::Aggregate(AggregateKind::Record(index), zeros),
+                Rvalue::Aggregate(AggregateKind::Record(index), Vec::new()),
                 loc,
             )));
         }
@@ -859,8 +835,7 @@ impl<'a> FnLowerer<'_, 'a> {
         };
         let pointer_type = self.type_of(&arguments[0])?;
         let handles = matches!(&pointer_type, IrType::Ptr { target, .. }
-            if matches!(**target, IrType::Named(index)
-                if self.cx.module.types[index as usize].collection == Some(Collection::Handles)));
+            if matches!(**target, IrType::Named(index) if Some(index) == self.cx.handle_book));
         let unit = Some(Operand::Const(Constant::Unit));
         if !handles {
             return match op {
@@ -878,19 +853,19 @@ impl<'a> FnLowerer<'_, 'a> {
         let pointer = values
             .next()
             .ok_or_else(|| self.error(call.span, "a `RawHandles` operation without its handles"))?;
-        let mut args = vec![(pointer, pointer_type)];
-        let symbol = match op {
+        let mut args = vec![pointer];
+        let name = match op {
             HandlesOp::Empty => {
                 return Err(self.error(call.span, "`RawHandles.empty` lowered twice"))
             }
-            HandlesOp::Push => "struck_handles_push",
-            HandlesOp::Issue => "struck_handles_issue",
-            HandlesOp::Find => "struck_handles_find",
-            HandlesOp::InsertAt => "struck_handles_insert_at",
-            HandlesOp::RemoveAt => "struck_handles_remove_at",
-            HandlesOp::SwapRemoveAt => "struck_handles_swap_remove_at",
-            HandlesOp::Permute => "struck_handles_permute",
-            HandlesOp::Clear => "struck_handles_clear",
+            HandlesOp::Push => "handlesPush",
+            HandlesOp::Issue => "handlesIssue",
+            HandlesOp::Find => "handlesFind",
+            HandlesOp::InsertAt => "handlesInsertAt",
+            HandlesOp::RemoveAt => "handlesRemoveAt",
+            HandlesOp::SwapRemoveAt => "handlesSwapRemoveAt",
+            HandlesOp::Permute => "handlesPermute",
+            HandlesOp::Clear => "handlesClear",
         };
         if op == HandlesOp::Find {
             // A handle crosses as its slot and generation.
@@ -899,31 +874,19 @@ impl<'a> FnLowerer<'_, 'a> {
                 .ok_or_else(|| self.error(call.span, "`RawHandles.find` without a handle"))?;
             let handle_type = self.type_of(&arguments[1])?;
             let place = self.operand_place(handle, handle_type, loc);
-            args.push((Operand::Copy(Self::field_of(&place, 0)), U32));
-            args.push((Operand::Copy(Self::field_of(&place, 1)), U32));
-            return Ok(Some(self.runtime_call(symbol, args, USIZE, loc)));
+            args.push(Operand::Copy(Self::field_of(&place, 0)));
+            args.push(Operand::Copy(Self::field_of(&place, 1)));
+            return Ok(Some(self.prelude_call(name, args, USIZE, call.span, loc)?));
         }
-        if op == HandlesOp::Permute {
-            // The order crosses as its buffer's memory.
-            let order = values
-                .next()
-                .ok_or_else(|| self.error(call.span, "`RawHandles.permute` without its order"))?;
-            let order_type = self.type_of(&arguments[1])?;
-            let holder = self.local(order_type, None);
-            self.assign(Place::local(holder), Rvalue::Use(order), loc);
-            let mut memory = Place::local(holder);
-            memory.projections.push(Projection::Deref);
-            args.push((Operand::Copy(memory), IrType::Buffer(Box::new(USIZE))));
-        }
-        args.extend(values.map(|value| (value, USIZE)));
+        args.extend(values);
         if op != HandlesOp::Issue {
-            self.runtime_call(symbol, args, IrType::Unit, loc);
+            self.prelude_call(name, args, IrType::Unit, call.span, loc)?;
             return Ok(unit);
         }
-        // The runtime gives the slot in the low half, the generation in
+        // `handlesIssue` gives the slot in the low half, the generation in
         // the high one.
         let u64 = IrType::Int(IntKind::U64);
-        let both = self.runtime_call(symbol, args, u64.clone(), loc);
+        let both = self.prelude_call(name, args, u64.clone(), call.span, loc)?;
         let slot = self.temp(
             U32,
             Rvalue::Cast(CastKind::IntToInt, both.clone(), U32),

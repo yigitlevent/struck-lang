@@ -223,6 +223,7 @@ fn rejects_unknown_fields_in_a_semantic_model() {
 #[test]
 fn accepts_method_signatures_from_imported_type_impls() {
     let project = Project {
+        packages: Default::default(),
         prelude: Default::default(),
         manifest: None,
         root: PathBuf::new(),
@@ -306,6 +307,7 @@ fn accepts_the_same_canonical_types_in_diagnostics_and_the_semantic_model() {
         ModuleSource::new("src/main.sr", code.to_owned()).unwrap(),
     ];
     let project = Project {
+        packages: Default::default(),
         prelude: Default::default(),
         manifest: None,
         root: PathBuf::new(),
@@ -317,18 +319,35 @@ fn accepts_the_same_canonical_types_in_diagnostics_and_the_semantic_model() {
     assert!(model.diagnostics.is_empty(), "{:?}", model.diagnostics);
     let mut lambdas = Vec::new();
     for expression in analysis.types.written_expressions() {
+        // A range inside an index has no type of its own (02 §07.03.02),
+        // and the model gives an untyped expression none.
+        if expression.ty == crate::typecheck::Type::Error {
+            continue;
+        }
         let text = crate::typecheck::display_type(&expression.ty);
-        let semantic = model
+        // A text piece of a literal with parts has the literal's range, as
+        // the `String` it builds does (06 §15.09), so the model holds both
+        // at one range.
+        let at_range: Vec<&TypeExpr> = model
             .expressions
             .iter()
-            .find(|info| info.range == expression.range)
-            .and_then(|info| info.r#type.as_ref());
+            .filter(|info| info.range == expression.range)
+            .filter_map(|info| info.r#type.as_ref())
+            .collect();
+        let semantic = at_range
+            .iter()
+            .copied()
+            .find(|ty| type_expr_text(ty) == text)
+            .or(at_range.first().copied());
         assert_eq!(
             Some(&text),
             semantic.map(type_expr_text).as_ref(),
             "{expression:?}"
         );
-        if let Some(TypeExpr::Closure { lambda, .. }) = semantic {
+        // The prelude's own lambdas are in its text, not in `code`.
+        if let Some(TypeExpr::Closure { lambda, .. }) =
+            semantic.filter(|_| expression.range.path == "src/main.sr")
+        {
             lambdas.push(&code[lambda.start_byte as usize..lambda.end_byte as usize]);
         }
     }
@@ -348,9 +367,9 @@ fn accepts_the_same_canonical_types_in_diagnostics_and_the_semantic_model() {
 #[test]
 fn accepts_known_effects_in_symbol_inspect_and_never_a_false_pure() {
     let model = checked_model(
-        "type File = { fd: i32; } impl File = { let drop(mut this): unit; }",
+        "type Journal = { fd: i32; } impl Journal = { let drop(mut this): unit; }",
         "let log(n: i32): i32 { print(\"log\"); return n; }\
-         impl File = { let drop(mut this) { let n = log(this.fd); } }\
+         impl Journal = { let drop(mut this) { let n = log(this.fd); } }\
          let pure(n: i32): i32 { return n; }\
          let twice<T>(n: i32): i32 { return log(n); }\
          let consume<T>(move x: T): unit { }",
@@ -366,7 +385,7 @@ fn accepts_known_effects_in_symbol_inspect_and_never_a_false_pure() {
     assert_eq!(effects("log"), (EffectStatus::Known, vec!["io".to_owned()]));
     assert_eq!(effects("pure"), (EffectStatus::Known, Vec::new()));
     assert_eq!(
-        effects("File.drop"),
+        effects("Journal.drop"),
         (EffectStatus::Known, vec!["io".to_owned()])
     );
     // A generic's set is computed from its body.

@@ -598,6 +598,35 @@ fn rejects_a_destructor_that_allocates() {
 }
 
 #[test]
+fn rejects_a_destructor_that_grows_a_deque() {
+    let codes = check_codes(
+        BIN,
+        "impl Bin = { let drop(mut this) {\
+             let mut d: Deque<i32> = Deque.new();\
+             d.pushBack(this.value);\
+             d.pushFront(this.value);\
+         } }",
+    );
+    assert_eq!(codes, ["O0008", "O0008"]);
+}
+
+#[test]
+fn rejects_a_destructor_that_grows_a_heap_or_a_bit_set() {
+    let codes = check_codes(
+        BIN,
+        "impl Bin = { let drop(mut this) {\
+             let mut q: PriorityQueue<i32> = PriorityQueue.new();\
+             q.push(this.value);\
+             let mut s = BitSet.new();\
+             let grew = s.insert(3);\
+             let t = BitSet.new();\
+             s.union(t);\
+         } }",
+    );
+    assert_eq!(codes, ["O0008", "O0008", "O0008"]);
+}
+
+#[test]
 fn accepts_a_destructor_with_io_it_declares() {
     let codes = check_codes(
         "type Bin = { value: i32; } impl Bin = { let drop(mut this): unit; }",
@@ -637,36 +666,36 @@ fn accepts_a_destructor_building_a_variant_and_converting_a_number() {
 
 #[test]
 fn accepts_holding_a_value_whose_destructor_has_io_as_io() {
-    let types = "type File = { fd: i32; } impl File = { let drop(mut this): unit; }";
+    let types = "type Journal = { fd: i32; } impl Journal = { let drop(mut this): unit; }";
     let source = |main: &str| {
         format!(
             "{LOG}\
-             impl File = {{ let drop(mut this) {{ let n = log(this.fd); }} }}\
+             impl Journal = {{ let drop(mut this) {{ let n = log(this.fd); }} }}\
              {main}"
         )
     };
     assert_computed(
         types,
-        &source("let main(): i32 { let f = File { fd: 1; }; return f.fd; }"),
+        &source("let main(): i32 { let f = Journal { fd: 1; }; return f.fd; }"),
         "main()",
         "io",
     );
     // A value moved out is dropped by its new owner.
     assert_computed(
         types,
-        &source("let open(): File { return File { fd: 1; }; }"),
+        &source("let open(): Journal { return Journal { fd: 1; }; }"),
         "let f = open()",
         "io",
     );
     assert_computed(
         types,
-        &source("let open(): File { return File { fd: 1; }; }"),
+        &source("let open(): Journal { return Journal { fd: 1; }; }"),
         "open().fd",
         "io",
     );
     let codes = check_codes(
         types,
-        &source("let open(): File { return File { fd: 1; }; }"),
+        &source("let open(): Journal { return Journal { fd: 1; }; }"),
     );
     assert!(codes.is_empty(), "{codes:?}");
 }
@@ -695,18 +724,18 @@ fn rejects_a_foreign_call_outside_unsafe_in_a_destructor() {
 
 #[test]
 fn accepts_a_lambdas_drops_where_it_is_called() {
-    let types = "type File = { fd: i32; } impl File = { let drop(mut this): unit; }";
+    let types = "type Journal = { fd: i32; } impl Journal = { let drop(mut this): unit; }";
     let source = |main: &str| {
         format!(
             "{LOG}\
-             impl File = {{ let drop(mut this) {{ let n = log(this.fd); }} }}\
+             impl Journal = {{ let drop(mut this) {{ let n = log(this.fd); }} }}\
              {main}"
         )
     };
     assert_computed(
         types,
         &source(
-            "let main(): i32 { let g = () => { let f = File { fd: 1; }; return 0; }; return 0; }",
+            "let main(): i32 { let g = () => { let f = Journal { fd: 1; }; return 0; }; return 0; }",
         ),
         "main()",
         "",
@@ -714,7 +743,7 @@ fn accepts_a_lambdas_drops_where_it_is_called() {
     assert_computed(
         types,
         &source(
-            "let main(): i32 { let g = () => { let f = File { fd: 1; }; return 0; }; return g(); }",
+            "let main(): i32 { let g = () => { let f = Journal { fd: 1; }; return 0; }; return g(); }",
         ),
         "main()",
         "io",
@@ -735,12 +764,13 @@ fn rejects_a_destructor_naming_the_chain_through_a_closure() {
     );
 }
 
-const FILE_TYPES: &str = "type File = { fd: i32; } impl File = { let drop(mut this): unit; }";
+const JOURNAL_TYPES: &str =
+    "type Journal = { fd: i32; } impl Journal = { let drop(mut this): unit; }";
 
 fn with_file(main: &str) -> String {
     format!(
         "{LOG}\
-         impl File = {{ let drop(mut this) {{ let n = log(this.fd); }} }}\
+         impl Journal = {{ let drop(mut this) {{ let n = log(this.fd); }} }}\
          {main}"
     )
 }
@@ -751,34 +781,34 @@ fn accepts_calling_a_generic_that_drops_a_value_with_its_destructor_effects() {
                     let pass<T>(move x: T): unit { consume(move x); }";
     let computed = |main: &str, call: &str, effects: &str| {
         assert_computed(
-            FILE_TYPES,
+            JOURNAL_TYPES,
             &with_file(&format!("{generics} {main}")),
             call,
             effects,
         );
     };
-    // consume<File> drops a File.
+    // consume<Journal> drops a Journal.
     computed(
-        "let main(): unit { consume(File { fd: 1; }); }",
+        "let main(): unit { consume(Journal { fd: 1; }); }",
         "main()",
         "io",
     );
-    // pass<File> drops it through consume.
+    // pass<Journal> drops it through consume.
     computed(
-        "let main(): unit { pass(File { fd: 1; }); }",
+        "let main(): unit { pass(Journal { fd: 1; }); }",
         "main()",
         "io",
     );
     // A generic that returns its value drops nothing.
     computed(
-        "let open(): File { return keep(File { fd: 1; }); }",
+        "let open(): Journal { return keep(Journal { fd: 1; }); }",
         "open().fd",
         "io",
     );
     let kept = check_codes(
-        FILE_TYPES,
+        JOURNAL_TYPES,
         &with_file(&format!(
-            "{generics} let open(): File {{ return keep(File {{ fd: 1; }}); }}"
+            "{generics} let open(): Journal {{ return keep(Journal {{ fd: 1; }}); }}"
         )),
     );
     assert!(kept.is_empty(), "{kept:?}");
@@ -787,33 +817,33 @@ fn accepts_calling_a_generic_that_drops_a_value_with_its_destructor_effects() {
 
 #[test]
 fn accepts_dropping_a_container_of_a_value_with_a_destructor_with_its_effects() {
-    // Dropping a Box<File> runs File.drop.
+    // Dropping a Box<Journal> runs Journal.drop.
     assert_computed(
-        FILE_TYPES,
-        &with_file("let main(): i32 { let b = Box.new(File { fd: 1; }); return 0; }"),
+        JOURNAL_TYPES,
+        &with_file("let main(): i32 { let b = Box.new(Journal { fd: 1; }); return 0; }"),
         "main()",
         "alloc, io",
     );
-    // Dropping an Option<File> runs File.drop.
+    // Dropping an Option<Journal> runs Journal.drop.
     assert_computed(
-        FILE_TYPES,
+        JOURNAL_TYPES,
         &with_file(
-            "let main(): i32 { let o = Option.Some { value: File { fd: 1; }; }; return 0; }",
+            "let main(): i32 { let o = Option.Some { value: Journal { fd: 1; }; }; return 0; }",
         ),
         "main()",
         "io",
     );
-    // A Box<File> field is dropped with its record.
+    // A Box<Journal> field is dropped with its record.
     assert_computed(
-        &format!("{FILE_TYPES} type Holder = {{ f: Box<File>; }}"),
+        &format!("{JOURNAL_TYPES} type Holder = {{ f: Box<Journal>; }}"),
         &with_file(
-            "let main(): i32 { let h = Holder { f: Box.new(File { fd: 1; }); }; return 0; }",
+            "let main(): i32 { let h = Holder { f: Box.new(Journal { fd: 1; }); }; return 0; }",
         ),
         "main()",
         "alloc, io",
     );
     assert_computed(
-        FILE_TYPES,
+        JOURNAL_TYPES,
         &with_file("let main(): i32 { let b = Box.new(1); return 0; }"),
         "main()",
         "alloc",
@@ -824,9 +854,9 @@ fn accepts_dropping_a_container_of_a_value_with_a_destructor_with_its_effects() 
 fn accepts_projecting_a_temporary_with_a_destructor_with_its_effects() {
     // The temporary mk() is dropped.
     assert_computed(
-        FILE_TYPES,
+        JOURNAL_TYPES,
         &with_file(
-            "let mk(): File { return File { fd: 1; }; }\
+            "let mk(): Journal { return Journal { fd: 1; }; }\
              let main(): i32 { let n = mk().fd; return n; }",
         ),
         "main()",
@@ -836,16 +866,16 @@ fn accepts_projecting_a_temporary_with_a_destructor_with_its_effects() {
 
 #[test]
 fn accepts_dropping_a_closure_that_moved_a_value_with_a_destructor_with_its_effects() {
-    // Dropping g drops the File it moved in.
-    assert_computed(FILE_TYPES, &with_file(
-        "let main(): i32 { let f = File { fd: 1; }; let g = move () => { return f.fd; }; return 0; }",
+    // Dropping g drops the Journal it moved in.
+    assert_computed(JOURNAL_TYPES, &with_file(
+        "let main(): i32 { let f = Journal { fd: 1; }; let g = move () => { return f.fd; }; return 0; }",
     ), "main()", "io");
-    // A borrowing closure leaves the File to `main`.
-    assert_computed(FILE_TYPES, &with_file(
-        "let main(): i32 { let f = File { fd: 1; }; let g = () => { return f.fd; }; return g(); }",
+    // A borrowing closure leaves the Journal to `main`.
+    assert_computed(JOURNAL_TYPES, &with_file(
+        "let main(): i32 { let f = Journal { fd: 1; }; let g = () => { return f.fd; }; return g(); }",
     ), "main()", "io");
-    let borrowed = check_codes(FILE_TYPES, &with_file(
-        "let main(): i32 { let f = File { fd: 1; }; let g = () => { return f.fd; }; return g(); }",
+    let borrowed = check_codes(JOURNAL_TYPES, &with_file(
+        "let main(): i32 { let f = Journal { fd: 1; }; let g = () => { return f.fd; }; return g(); }",
     ));
     assert!(borrowed.is_empty(), "{borrowed:?}");
 }
@@ -853,16 +883,16 @@ fn accepts_dropping_a_closure_that_moved_a_value_with_a_destructor_with_its_effe
 #[test]
 fn accepts_a_reference_local_without_its_targets_destructor_effects() {
     let codes = check_codes(
-        FILE_TYPES,
-        &with_file("let peek(f: File): i32 { let r = f; return r.fd; }"),
+        JOURNAL_TYPES,
+        &with_file("let peek(f: Journal): i32 { let r = f; return r.fd; }"),
     );
     assert!(codes.is_empty(), "a reference drops nothing: {codes:?}");
 }
 
 #[test]
 fn accepts_matching_an_owned_option_of_a_value_with_a_destructor_with_its_effects() {
-    assert_computed(FILE_TYPES, &with_file(
-        "let take(move o: Option<File>): i32 { return match (o) { Option.Some s => { 0 } Option.None => { 1 } }; }",
+    assert_computed(JOURNAL_TYPES, &with_file(
+        "let take(move o: Option<Journal>): i32 { return match (o) { Option.Some s => { 0 } Option.None => { 1 } }; }",
     ), "take(Option.None)", "io");
 }
 
@@ -870,10 +900,10 @@ fn accepts_matching_an_owned_option_of_a_value_with_a_destructor_with_its_effect
 fn accepts_a_value_moved_on_one_path_only_with_its_destructor_effects() {
     // The other path drops f.
     assert_computed(
-        FILE_TYPES,
+        JOURNAL_TYPES,
         &with_file(
-            "let sink(move f: File): unit { } let wrap(move f: File): unit { sink(move f); }\
-         let main(flag: bool): i32 { let f = File { fd: 1; }; if (flag) { sink(move f); } return 0; }",
+            "let sink(move f: Journal): unit { } let wrap(move f: Journal): unit { sink(move f); }\
+         let main(flag: bool): i32 { let f = Journal { fd: 1; }; if (flag) { sink(move f); } return 0; }",
         ),
         "main(true)",
         "io",
@@ -882,30 +912,30 @@ fn accepts_a_value_moved_on_one_path_only_with_its_destructor_effects() {
 
 #[test]
 fn accepts_a_static_call_on_a_type_with_a_destructor() {
-    let codes = check_codes(&format!("{FILE_TYPES} impl File = {{ let make(): File; }}"), &format!("{LOG}\
-         impl File = {{ let drop(mut this) {{ let n = log(this.fd); }} let make(): File {{ return File {{ fd: 1; }}; }} }}\
-         let open(): File {{ return File.make(); }}"
+    let codes = check_codes(&format!("{JOURNAL_TYPES} impl Journal = {{ let make(): Journal; }}"), &format!("{LOG}\
+         impl Journal = {{ let drop(mut this) {{ let n = log(this.fd); }} let make(): Journal {{ return Journal {{ fd: 1; }}; }} }}\
+         let open(): Journal {{ return Journal.make(); }}"
     ));
     assert!(codes.is_empty(), "the type name is no temporary: {codes:?}");
 }
 
 #[test]
 fn accepts_a_consuming_method_of_a_generic_impl_with_its_values_drop_effects() {
-    // eat drops a Holder<File>.
-    assert_computed(&format!("{FILE_TYPES} type Holder<T> = {{ item: T; }} impl<T> Holder<T> = {{ let eat(move this: Self): unit; }}"), &format!("{LOG}\
-         impl File = {{ let drop(mut this) {{ let n = log(this.fd); }} }}\
+    // eat drops a Holder<Journal>.
+    assert_computed(&format!("{JOURNAL_TYPES} type Holder<T> = {{ item: T; }} impl<T> Holder<T> = {{ let eat(move this: Self): unit; }}"), &format!("{LOG}\
+         impl Journal = {{ let drop(mut this) {{ let n = log(this.fd); }} }}\
          impl<T> Holder<T> = {{ let eat(move this: Self) {{ }} }}\
-         let main(): unit {{ let h = Holder {{ item: File {{ fd: 1; }}; }}; h.eat(); }}"
+         let main(): unit {{ let h = Holder {{ item: Journal {{ fd: 1; }}; }}; h.eat(); }}"
     ), "main()", "io");
 }
 
 #[test]
 fn accepts_a_turbofish_stage_into_a_generic_with_its_values_drop_effects() {
     assert_computed(
-        FILE_TYPES,
+        JOURNAL_TYPES,
         &with_file(
             "let consume<T>(move x: T): unit { }\
-         let main(): unit { File { fd: 1; } |> consume::<File>; }",
+         let main(): unit { Journal { fd: 1; } |> consume::<Journal>; }",
         ),
         "main()",
         "io",
@@ -914,20 +944,20 @@ fn accepts_a_turbofish_stage_into_a_generic_with_its_values_drop_effects() {
 
 #[test]
 fn accepts_replacing_or_matching_a_value_with_a_destructor_with_its_effects() {
-    // The assignment drops the old File.
+    // The assignment drops the old Journal.
     assert_computed(
-        FILE_TYPES,
+        JOURNAL_TYPES,
         &with_file(
-            "let open(): i32 { let mut g = File { fd: 1; }; g = File { fd: 2; }; let n = g.fd; return 0; }",
+            "let open(): i32 { let mut g = Journal { fd: 1; }; g = Journal { fd: 2; }; let n = g.fd; return 0; }",
         ),
         "open()",
         "io",
     );
     // The matched temporary is dropped.
     assert_computed(
-        FILE_TYPES,
+        JOURNAL_TYPES,
         &with_file(
-            "let mo(): Option<File> { return Option.None; }\
+            "let mo(): Option<Journal> { return Option.None; }\
          let main(): i32 { return match (mo()) { Option.Some s => { 0 } Option.None => { 1 } }; }",
         ),
         "main()",
@@ -962,12 +992,12 @@ fn accepts_a_destructor_calling_unwrap() {
 #[test]
 fn accepts_a_panic_path_without_its_values_destructor_effects() {
     let source = with_file(
-        "let stop(): i32 { let f = File { fd: 1; }; panic(\"stop\"); }\
-         let pick(o: Option<i32>): i32 { let f = File { fd: 1; }; return match (o) { Option.Some s => { s.value } Option.None => { panic(\"none\") } }; }",
+        "let stop(): i32 { let f = Journal { fd: 1; }; panic(\"stop\"); }\
+         let pick(o: Option<i32>): i32 { let f = Journal { fd: 1; }; return match (o) { Option.Some s => { s.value } Option.None => { panic(\"none\") } }; }",
     );
-    assert_computed(FILE_TYPES, &source, "stop()", "");
+    assert_computed(JOURNAL_TYPES, &source, "stop()", "");
     // Only `pick`'s `Some` path drops `f`.
-    assert_computed(FILE_TYPES, &source, "pick(Option.None)", "io");
+    assert_computed(JOURNAL_TYPES, &source, "pick(Option.None)", "io");
 }
 
 // A `$` stage is the call it stands for, not a partial application.
@@ -986,16 +1016,16 @@ fn accepts_the_effects_of_a_placeholder_stage() {
 // states the effects that drop may have (03 §09.03, 01 §05.04).
 fn show_types() -> String {
     format!(
-        "{FILE_TYPES} @dyn trait Echo = {{ let echo(this): i32; }}\
-         impl File = {{ when Echo {{ }} }}"
+        "{JOURNAL_TYPES} @dyn trait Echo = {{ let echo(this): i32; }}\
+         impl Journal = {{ when Echo {{ }} }}"
     )
 }
 
 fn with_show(main: &str) -> String {
     format!(
         "{LOG}\
-         impl File = {{ let drop(mut this) {{ let n = log(this.fd); }} }}\
-         impl File = {{ when Echo {{ let echo(this) {{ return this.fd; }} }} }}\
+         impl Journal = {{ let drop(mut this) {{ let n = log(this.fd); }} }}\
+         impl Journal = {{ when Echo {{ let echo(this) {{ return this.fd; }} }} }}\
          {main}"
     )
 }
@@ -1004,20 +1034,20 @@ fn with_show(main: &str) -> String {
 fn rejects_coercing_a_value_whose_drop_has_effects_to_a_dyn_without_them() {
     let codes = check_codes(
         &show_types(),
-        &with_show("let main(): unit { let s: Box<dyn Echo> = Box.new(File { fd: 1; }); }"),
+        &with_show("let main(): unit { let s: Box<dyn Echo> = Box.new(Journal { fd: 1; }); }"),
     );
     assert_eq!(codes, ["O0019"], "{codes:?}");
     let closure = check_codes(
-        FILE_TYPES,
+        JOURNAL_TYPES,
         &with_file(
-            "let main(): unit { let f = File { fd: 1; };\
+            "let main(): unit { let f = Journal { fd: 1; };\
          let g: Box<dyn Fn() -> i32> = Box.new(move () => { return f.fd; }); }",
         ),
     );
     assert_eq!(
         closure,
         ["O0019"],
-        "a moved `File` is dropped with the closure: {closure:?}"
+        "a moved `Journal` is dropped with the closure: {closure:?}"
     );
 }
 
@@ -1026,8 +1056,8 @@ fn accepts_a_dyn_that_states_the_drop_effects_of_what_it_holds() {
     let codes = check_codes(
         &show_types(),
         &with_show(
-            "let main(): unit { let s: Box<dyn Echo @effects(io)> = Box.new(File { fd: 1; }); }\
-         let other(): unit { let f = File { fd: 1; };\
+            "let main(): unit { let s: Box<dyn Echo @effects(io)> = Box.new(Journal { fd: 1; }); }\
+         let other(): unit { let f = Journal { fd: 1; };\
          let g: Box<dyn Fn() -> i32 @effects(io)> = Box.new(move () => { return f.fd; }); }",
         ),
     );
@@ -1036,11 +1066,11 @@ fn accepts_a_dyn_that_states_the_drop_effects_of_what_it_holds() {
 
 #[test]
 fn accepts_dropping_a_dyn_with_its_stated_drop_effects() {
-    // Dropping `s` may run a `File`'s destructor.
+    // Dropping `s` may run a `Journal`'s destructor.
     assert_computed(
         &show_types(),
         &with_show("let take(move s: Box<dyn Echo @effects(io)>): unit { }"),
-        "take(Box.new(File { fd: 1; }))",
+        "take(Box.new(Journal { fd: 1; }))",
         "alloc, io",
     );
 }
@@ -1048,20 +1078,20 @@ fn accepts_dropping_a_dyn_with_its_stated_drop_effects() {
 #[test]
 fn accepts_a_consuming_generic_operator_with_its_values_drop_effects() {
     let types = format!(
-        "{FILE_TYPES} type Wrap<T> = {{ value: T; }}\
+        "{JOURNAL_TYPES} type Wrap<T> = {{ value: T; }}\
          impl<T> Wrap<T> = {{ when Add {{ type Output = Wrap<T>; }} }}"
     );
     let source = format!(
         "{LOG}\
-         impl File = {{ let drop(mut this) {{ let n = log(this.fd); }} }}\
+         impl Journal = {{ let drop(mut this) {{ let n = log(this.fd); }} }}\
          impl<T> Wrap<T> = {{ when Add {{ let add(this, other) {{ return this; }} }} }}\
-         let main(move a: Wrap<File>, move b: Wrap<File>): Wrap<File> {{ return a + b; }}"
+         let main(move a: Wrap<Journal>, move b: Wrap<Journal>): Wrap<Journal> {{ return a + b; }}"
     );
-    // `add` drops `other`, a `Wrap<File>`.
+    // `add` drops `other`, a `Wrap<Journal>`.
     assert_computed(
         &types,
         &source,
-        "main(Wrap { value: File { fd: 1; }; }, Wrap { value: File { fd: 2; }; }).value.fd",
+        "main(Wrap { value: Journal { fd: 1; }; }, Wrap { value: Journal { fd: 2; }; }).value.fd",
         "io",
     );
 }
@@ -1074,7 +1104,7 @@ fn accepts_a_move_lambda_borrowed_in_place_as_a_dyn_fn() {
         &show_types(),
         &with_show(
             "let take(s: dyn Fn() -> i32): i32 { return s(); }\
-         let mk(): i32 { let f = File { fd: 1; };\
+         let mk(): i32 { let f = Journal { fd: 1; };\
          return take((move () => { return f.fd; })); }",
         ),
     );
@@ -1084,7 +1114,7 @@ fn accepts_a_move_lambda_borrowed_in_place_as_a_dyn_fn() {
         &with_show(
             "let take(s: dyn Fn() -> i32 @effects(alloc, io)): i32 { return s(); }\
          let mk(): i32 { return take(() => {\
-         let s: Box<dyn Echo> = Box.new(File { fd: 1; }); return 1; }); }",
+         let s: Box<dyn Echo> = Box.new(Journal { fd: 1; }); return 1; }); }",
         ),
     );
     assert_eq!(inner, ["O0019"], "{inner:?}");
@@ -1094,16 +1124,16 @@ fn accepts_a_move_lambda_borrowed_in_place_as_a_dyn_fn() {
 fn rejects_storing_a_value_in_a_dyn_field_without_its_drop_effects() {
     let types = |effects: &str| {
         format!(
-            "{FILE_TYPES} type H = {{ s: Box<dyn Echo{effects}>; }}\
+            "{JOURNAL_TYPES} type H = {{ s: Box<dyn Echo{effects}>; }}\
              @dyn trait Echo = {{ let echo(this): i32; }}\
-             impl File = {{ when Echo {{ }} }}"
+             impl Journal = {{ when Echo {{ }} }}"
         )
     };
     let source = format!(
         "{LOG}\
-             impl File = {{ let drop(mut this) {{ let n = log(this.fd); }} }}\
-             impl File = {{ when Echo {{ let echo(this) {{ return this.fd; }} }} }}\
-             let mk(): H {{ return H {{ s: Box.new(File {{ fd: 1; }}); }}; }}"
+             impl Journal = {{ let drop(mut this) {{ let n = log(this.fd); }} }}\
+             impl Journal = {{ when Echo {{ let echo(this) {{ return this.fd; }} }} }}\
+             let mk(): H {{ return H {{ s: Box.new(Journal {{ fd: 1; }}); }}; }}"
     );
     let codes = check_codes(&types(""), &source);
     assert_eq!(codes, ["O0019"], "{codes:?}");
@@ -1120,14 +1150,14 @@ fn rejects_instantiating_a_generic_that_makes_a_dyn_of_a_value_without_its_drop_
     let codes = check_codes(
         &show_types(),
         &with_show(&format!(
-            "{generics} let main(): unit {{ let s = boxed(File {{ fd: 1; }}); }}"
+            "{generics} let main(): unit {{ let s = boxed(Journal {{ fd: 1; }}); }}"
         )),
     );
     assert_eq!(codes, ["O0019"], "{codes:?}");
     let codes = check_codes(
         &show_types(),
         &with_show(&format!(
-            "{generics} let main(): unit {{ let s = forward(File {{ fd: 1; }}); }}"
+            "{generics} let main(): unit {{ let s = forward(Journal {{ fd: 1; }}); }}"
         )),
     );
     assert_eq!(codes, ["O0019"], "through a forwarding generic: {codes:?}");
@@ -1135,7 +1165,7 @@ fn rejects_instantiating_a_generic_that_makes_a_dyn_of_a_value_without_its_drop_
     let codes = check_codes(
         &show_types(),
         &with_show(&format!(
-            "{generics} let main(): unit {{ let f = boxed; let s = f(File {{ fd: 1; }}); }}"
+            "{generics} let main(): unit {{ let f = boxed; let s = f(Journal {{ fd: 1; }}); }}"
         )),
     );
     assert_eq!(codes, ["O0019"], "a generic bound to a local: {codes:?}");
@@ -1143,7 +1173,7 @@ fn rejects_instantiating_a_generic_that_makes_a_dyn_of_a_value_without_its_drop_
         &show_types(),
         &with_show(&format!(
             "{generics} let pass<V: Echo>(move x: V): Box<dyn Echo> {{ let f = boxed; return f(move x); }}\
-         let main(): unit {{ let s = pass(File {{ fd: 1; }}); }}"
+         let main(): unit {{ let s = pass(Journal {{ fd: 1; }}); }}"
         )),
     );
     assert_eq!(codes, ["O0019"], "forwarded through a local: {codes:?}");
@@ -1156,7 +1186,7 @@ fn accepts_instantiating_a_generic_that_makes_a_dyn_of_a_value_its_effects_cover
          let boxed<T: Echo>(move x: T): Box<dyn Echo> { return Box.new(move x); }\
          let loud<T: Echo>(move x: T): Box<dyn Echo @effects(io)> { return Box.new(move x); }\
          let main(): unit { let s = boxed(Plain { n: 1; }); }\
-         let other(): unit { let s = loud(File { fd: 1; }); }",
+         let other(): unit { let s = loud(Journal { fd: 1; }); }",
     );
     let types = format!(
         "{} type Plain = {{ n: i32; }} impl Plain = {{ when Echo {{ }} }}",
@@ -1339,12 +1369,12 @@ fn rejects_fusing_a_chain_with_a_named_intermediate() {
 #[test]
 fn rejects_fusing_a_chain_that_drops_elements_with_io() {
     let project = temp_project(
-        "type File = { fd: i32; } impl File = { let drop(mut this): unit; }",
-        "impl File = { let drop(this) { print(\"close\"); } }\
-         let fdOf(f: File): i32 { return f.fd; }\
-         let open(move files: Vec<File>): usize {\
-             return files |> Vec.filter(move $, (f: File) => { return f.fd > 2; }) |> Vec.count(); }\
-         let borrowed(files: Vec<File>): i32 { return Vec.sum(Slice.map(files, fdOf)); }",
+        "type Journal = { fd: i32; } impl Journal = { let drop(mut this): unit; }",
+        "impl Journal = { let drop(this) { print(\"close\"); } }\
+         let fdOf(f: Journal): i32 { return f.fd; }\
+         let open(move files: Vec<Journal>): usize {\
+             return files |> Vec.filter(move $, (f: Journal) => { return f.fd > 2; }) |> Vec.count(); }\
+         let borrowed(files: Vec<Journal>): i32 { return Vec.sum(Slice.map(files, fdOf)); }",
     );
     let (pipelines, diagnostics) = pipelines(&project);
     let fused: Vec<bool> = pipelines.iter().map(|p| p.fused).collect();
@@ -1357,7 +1387,7 @@ fn rejects_fusing_a_chain_that_drops_elements_with_io() {
         pipelines[0]
             .reason
             .as_deref()
-            .is_some_and(|reason| reason.contains("File`") && reason.contains("io")),
+            .is_some_and(|reason| reason.contains("Journal`") && reason.contains("io")),
         "{pipelines:?}"
     );
     let codes: Vec<&str> = diagnostics.iter().map(|d| d.code.as_str()).collect();
@@ -1369,9 +1399,9 @@ fn rejects_fusing_a_chain_that_drops_elements_with_io() {
 #[test]
 fn rejects_fusing_a_for_loop_whose_elements_drop_with_io() {
     let project = temp_project(
-        "type File = { fd: i32; } impl File = { let drop(mut this): unit; }",
-        "impl File = { let drop(this) { print(\"close\"); } }\
-         let open(fd: i32): File { return File { fd: fd; }; }\
+        "type Journal = { fd: i32; } impl Journal = { let drop(mut this): unit; }",
+        "impl Journal = { let drop(this) { print(\"close\"); } }\
+         let open(fd: i32): Journal { return Journal { fd: fd; }; }\
          let first(fds: Vec<i32>): i32 {\
              for (let f in Slice.map(fds, open)) { return f.fd; } return 0; }",
     );
@@ -1409,17 +1439,17 @@ fn accepts_one_lint_per_bound_intermediate_and_turbofish_stages() {
 #[test]
 fn accepts_sequence_and_element_drop_effects_where_they_run() {
     let diagnostics = check_source(
-        "type File = { fd: i32; } impl File = { let drop(mut this): unit; }",
-        "impl File = { let drop(this) { print(\"close\"); } }\
+        "type Journal = { fd: i32; } impl Journal = { let drop(mut this): unit; }",
+        "impl Journal = { let drop(this) { print(\"close\"); } }\
          let say(x: i32): i32 { print(\"say\"); return x; }\
          let loud(mut v: Vec<i32>): usize { return Slice.sequence(v) |> Sequence.map(say) |> Sequence.count(); }\
-         let close(mut files: Vec<File>): usize { return Vec.drain(files) |> Sequence.count(); }\
-         let leave(mut files: Vec<File>): usize { let q = Vec.drain(files); return 0; }\
-         let count(mut files: Vec<File>): usize { return Vec.count(Vec.drain(files) |> Sequence.collect()); }\
-         let clear(mut files: Vec<File>): usize { Vec.clear(files); return 0; }\
-         let borrowed(mut files: Vec<File>): usize { return Slice.sequence(files) |> Sequence.count(); }\
+         let close(mut files: Vec<Journal>): usize { return Vec.drain(files) |> Sequence.count(); }\
+         let leave(mut files: Vec<Journal>): usize { let q = Vec.drain(files); return 0; }\
+         let count(mut files: Vec<Journal>): usize { return Vec.count(Vec.drain(files) |> Sequence.collect()); }\
+         let clear(mut files: Vec<Journal>): usize { Vec.clear(files); return 0; }\
+         let borrowed(mut files: Vec<Journal>): usize { return Slice.sequence(files) |> Sequence.count(); }\
          let limit<T, F: Fn(mut Vec<T>) -> usize @effects()>(move run: F, mut v: Vec<T>): usize { return run(v); }\
-         let check(mut numbers: Vec<i32>, mut files: Vec<File>): usize {\
+         let check(mut numbers: Vec<i32>, mut files: Vec<Journal>): usize {\
              return limit(loud, numbers) + limit(close, files) + limit(leave, files)\
                  + limit(count, files) + limit(clear, files) + limit(borrowed, files); }",
     );
@@ -1519,29 +1549,29 @@ fn accepts_knowing_the_effects_of_dropping_a_record_with_a_text_field() {
 #[test]
 fn accepts_calling_a_generic_that_drops_an_associated_type_with_its_destructor_effects() {
     let types = format!(
-        "{FILE_TYPES}\
+        "{JOURNAL_TYPES}\
          trait Source = {{ type Item; let take(mut this): Self.Item; }}\
          type Files = {{ n: i32; }}\
-         impl Files = {{ when Source {{ type Item = File; }} }}\
+         impl Files = {{ when Source {{ type Item = Journal; }} }}\
          type Numbers = {{ n: i32; }}\
          impl Numbers = {{ when Source {{ type Item = i32; }} }}"
     );
     let source = |main: &str| {
         with_file(&format!(
-            "impl Files = {{ when Source {{ let take(this) {{ return File {{ fd: this.n; }}; }} }} }}\
+            "impl Files = {{ when Source {{ let take(this) {{ return Journal {{ fd: this.n; }}; }} }} }}\
              impl Numbers = {{ when Source {{ let take(this) {{ return this.n; }} }} }}\
              let drain<S: Source>(mut s: S): unit {{ let item: S.Item = s.take(); }}\
              {main}"
         ))
     };
-    // drain<Files> drops a File.
+    // drain<Files> drops a Journal.
     assert_computed(
         &types,
         &source("let main(): unit { let mut s = Files { n: 1; }; drain(mut s); }"),
         "main()",
         "io",
     );
-    // outer<Files> drops a File through drain.
+    // outer<Files> drops a Journal through drain.
     assert_computed(
         &types,
         &source(
@@ -1565,7 +1595,7 @@ fn rejects_instantiating_a_generic_that_makes_a_dyn_of_an_associated_type_withou
     let types = format!(
         "{} trait Source = {{ type Item: Echo; let take(mut this): Self.Item; }}\
          type Files = {{ n: i32; }}\
-         impl Files = {{ when Source {{ type Item = File; }} }}\
+         impl Files = {{ when Source {{ type Item = Journal; }} }}\
          type Numbers = {{ n: i32; }}\
          impl Numbers = {{ when Echo {{ }} }}\
          impl Numbers = {{ when Source {{ type Item = Numbers; }} }}",
@@ -1573,7 +1603,7 @@ fn rejects_instantiating_a_generic_that_makes_a_dyn_of_an_associated_type_withou
     );
     let source = |main: &str| {
         with_show(&format!(
-            "impl Files = {{ when Source {{ let take(this) {{ return File {{ fd: this.n; }}; }} }} }}\
+            "impl Files = {{ when Source {{ let take(this) {{ return Journal {{ fd: this.n; }}; }} }} }}\
              impl Numbers = {{ when Echo {{ let echo(this) {{ return this.n; }} }} }}\
              impl Numbers = {{ when Source {{ let take(this) {{ return Numbers {{ n: this.n; }}; }} }} }}\
              let boxed<S: Source>(mut s: S): Box<dyn Echo> {{ return Box.new(s.take()); }}\
@@ -1586,7 +1616,7 @@ fn rejects_instantiating_a_generic_that_makes_a_dyn_of_an_associated_type_withou
         &types,
         &source("let main(): unit { let mut s = Files { n: 1; }; let b = boxed(mut s); }"),
     );
-    assert_eq!(files, ["O0019"], "boxed<Files> makes a dyn of a File");
+    assert_eq!(files, ["O0019"], "boxed<Files> makes a dyn of a Journal");
     let forwarded = check_codes(
         &types,
         &source("let main(): unit { let mut s = Files { n: 1; }; let b = forward(mut s); }"),
@@ -1645,18 +1675,18 @@ fn accepts_a_method_value_coerced_to_dyn_fn_with_its_effects() {
 // `Rc<T>` has `T`'s drop effects, as dropping a `Box<T>` does (02 §06.04).
 #[test]
 fn accepts_the_drop_effects_of_the_value_at_an_rc_drop() {
-    let types = "type File = { fd: i32; } impl File = { let drop(mut this): unit; }";
-    let file = "impl File = { let drop(this) { print(\"close\"); } }";
-    // An `Rc<File>` drop is `io`.
+    let types = "type Journal = { fd: i32; } impl Journal = { let drop(mut this): unit; }";
+    let file = "impl Journal = { let drop(this) { print(\"close\"); } }";
+    // An `Rc<Journal>` drop is `io`.
     assert_computed(
         types,
-        &format!("{file} let main(): i32 {{ let f = Rc.new(File {{ fd: 1; }}); return f.fd; }}"),
+        &format!("{file} let main(): i32 {{ let f = Rc.new(Journal {{ fd: 1; }}); return f.fd; }}"),
         "main()",
         "alloc, io",
     );
     assert_computed(
         types,
-        &format!("{file} let main(): i32 {{ let f = Rc.new(File {{ fd: 1; }}); let g = f.clone(); return g.fd; }}"),
+        &format!("{file} let main(): i32 {{ let f = Rc.new(Journal {{ fd: 1; }}); let g = f.clone(); return g.fd; }}"),
         "main()",
         "alloc, io",
     );

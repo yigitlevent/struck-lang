@@ -3,8 +3,8 @@
 
 use super::{
     c_extension, c_result, c_word, int_text, is_memory, is_text, llvm_type, param_type, quote,
-    return_type, FnEmitter, ABORT_BOUNDARY, ABORT_BOUNDS, ABORT_DIVIDE_BY_ZERO, ABORT_OVERFLOW,
-    ABORT_PANIC, ABORT_UNREACHABLE,
+    return_type, FnEmitter, Glue, ABORT_ASSERT, ABORT_BOUNDARY, ABORT_BOUNDS, ABORT_DIVIDE_BY_ZERO,
+    ABORT_OVERFLOW, ABORT_PANIC, ABORT_UNREACHABLE, ENTRY_ASSERT_LEFT, ENTRY_ASSERT_RIGHT,
 };
 use crate::ir::layout;
 use crate::ir::{
@@ -26,7 +26,8 @@ impl FnEmitter<'_, '_> {
 
     /// The place a failed allocation or an abort names: `loc`, or in a
     /// prelude function the call in the program that ran it. Code of the
-    /// program inlined into a prelude function keeps its own place.
+    /// program inlined into a prelude function keeps its own place, and
+    /// prelude code inlined into the program names the call it replaces.
     pub(super) fn allocation_site(&mut self, loc: Option<Loc>) -> String {
         let in_program = loc.is_some_and(|loc| {
             self.emitter
@@ -43,6 +44,9 @@ impl FnEmitter<'_, '_> {
                 let own = self.location(loc);
                 let none = self.value(format!("icmp eq ptr {site}, null"));
                 self.value(format!("select i1 {none}, ptr {own}, ptr {site}"))
+            }
+            None if loc.is_some() && !in_program && self.inlined_at.is_some() => {
+                self.location(self.inlined_at)
             }
             _ => self.location(loc),
         }
@@ -250,6 +254,22 @@ impl FnEmitter<'_, '_> {
         }
     }
 
+    /// Writes a false `assert`'s side as an entry of `kind`, rendered as
+    /// the interpreter renders values (05 §13.08).
+    fn assert_side(&mut self, kind: u8, side: &Operand) -> Result<(), String> {
+        let ty = self.operand_type(side)?;
+        let layout = self.emitter.layout(&ty)?;
+        let slot = self.body.alloca(&layout);
+        if layout.size > 0 {
+            self.write(side, &slot, &ty)?;
+        }
+        let show = self.emitter.glue_symbol(Glue::Show, &ty);
+        self.line(format!("call void @struck_w_begin(i32 {kind})"));
+        self.line(format!("call void @{}(ptr {slot})", quote(&show)));
+        self.line("call void @struck_w_end()".to_owned());
+        Ok(())
+    }
+
     /// Writes an operand of type `ty` at `address`.
     pub(super) fn write(
         &mut self,
@@ -377,17 +397,22 @@ impl FnEmitter<'_, '_> {
                 self.line(format!("store i32 {index}, ptr {address}"));
                 Ok(())
             }
-            // A borrow of a `dyn` value is the fat pointer that reaches it.
+            // A borrow of a `dyn` value, text or a slice is the fat pointer
+            // that reaches it, length or table included.
             Rvalue::Ref { place: target, .. }
                 if target.projections.last() == Some(&Projection::Deref)
-                    && matches!(self.address(target)?.1, IrType::Dyn(_)) =>
+                    && matches!(
+                        self.address(target)?.1,
+                        IrType::Dyn(_) | IrType::Str | IrType::Slice(_)
+                    ) =>
             {
                 let mut holder = target.clone();
                 holder.projections.pop();
-                let (from, _) = self.address(&holder)?;
-                let fat = self.value(format!("load {{ ptr, ptr }}, ptr {from}"));
+                let (from, ty) = self.address(&holder)?;
+                let fat_type = llvm_type(&ty)?;
+                let fat = self.value(format!("load {fat_type}, ptr {from}"));
                 let (address, _) = self.address(place)?;
-                self.line(format!("store {{ ptr, ptr }} {fat}, ptr {address}"));
+                self.line(format!("store {fat_type} {fat}, ptr {address}"));
                 Ok(())
             }
             Rvalue::Ref { place: target, .. } => {
@@ -554,6 +579,8 @@ impl FnEmitter<'_, '_> {
                         let how = if kind.signed() { "sitofp" } else { "uitofp" };
                         self.value(format!("{how} {from} {value} to {to}"))
                     }
+                    // Both are `i32`; the code is a scalar value.
+                    (CastKind::IntToInt, _, IrType::Char) => value,
                     // Truncates toward zero and saturates; NaN is zero.
                     (CastKind::FloatToInt, _, IrType::Int(kind)) => {
                         let how = if kind.signed() { "fptosi" } else { "fptoui" };
@@ -824,13 +851,18 @@ impl FnEmitter<'_, '_> {
                         let loaded = self.value(format!("load {word}, ptr {value}"));
                         values.push(format!("{word} {loaded}"));
                     } else if c {
-                        values.push(format!("{}{} {value}", llvm_type(ty)?, c_extension(ty)));
+                        let extension = c_extension(ty, self.emitter.extends_narrow);
+                        values.push(format!("{}{extension} {value}", llvm_type(ty)?));
                     } else {
                         values.push(format!("{} {value}", param_type(ty)?));
                     }
                 }
                 let result = if c {
-                    c_result(&signature.result, self.emitter.module)?
+                    c_result(
+                        &signature.result,
+                        self.emitter.module,
+                        self.emitter.extends_narrow,
+                    )?
                 } else {
                     return_type(&signature.result)?
                 };
@@ -904,6 +936,13 @@ impl FnEmitter<'_, '_> {
                     AbortKind::Panic(message) => (ABORT_PANIC, Some(message), None, None),
                     AbortKind::Boundary(offset) => (ABORT_BOUNDARY, None, Some(offset), None),
                     AbortKind::Unreachable => (ABORT_UNREACHABLE, None, None, None),
+                    AbortKind::Assert(sides) => {
+                        if let Some((left, right)) = sides {
+                            self.assert_side(ENTRY_ASSERT_LEFT, left)?;
+                            self.assert_side(ENTRY_ASSERT_RIGHT, right)?;
+                        }
+                        (ABORT_ASSERT, None, None, None)
+                    }
                 };
                 let (pointer, size) = match message {
                     Some(message) => {

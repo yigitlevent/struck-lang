@@ -8,7 +8,7 @@ fn accepts_conditional_pipeline_and_loop_expression_constraints() {
         "let add(left: i32, right: i32): i32 { return left + right; }\
          let increment(value: i32): i32 { return value + 1; }\
          let main(flag: bool): i32 {\
-            let selected = flag ? 1 : 2;\
+            let selected = if (flag) { 1 } else { 2 };\
             let piped = selected |> add(3);\
             let branch = if (flag) { piped } else { increment(0) };\
             let mut counter: i32 = +0;\
@@ -40,9 +40,11 @@ fn accepts_partial_application_in_first_middle_and_repeated_positions() {
     );
     let checked = project.check();
     assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    // The program's own closures, not the prelude's.
     let mut closures: Vec<Vec<Type>> = checked
         .expressions
         .iter()
+        .filter(|expression| expression.range.path == "src/main.sr")
         .filter_map(|expression| match &expression.ty {
             Type::Closure {
                 lambda, parameters, ..

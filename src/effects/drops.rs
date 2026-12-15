@@ -129,7 +129,7 @@ impl<'a> Analysis<'_, 'a> {
     pub(super) fn type_drops(&self, ty: &Type, set: &mut DropSet, visiting: &mut Vec<SymbolKey>) {
         match ty {
             Type::Named(key, arguments) => {
-                if visiting.contains(key) {
+                if visiting.contains(key) || !set.walked.insert(ty.clone()) {
                     return;
                 }
                 if self.context.destructors.contains_key(key) {

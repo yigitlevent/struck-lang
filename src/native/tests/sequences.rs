@@ -86,7 +86,7 @@ fn accepts_mutable_sequences_and_a_sum_overflow_natively() {
            for (let mut k = 0; k < 5; k = k + 1) { Vec.push(mut v, k); }\
            for (let x in Slice.sequenceMut(mut v)) { x = x * 3; }\
            let big = Slice.sequence(v) |> Sequence.filter((x: i32) => { return x > 4; }) |> Sequence.count();\
-           return Slice.sum(v) + (big == 3 ? 100 : 0);\
+           return Slice.sum(v) + (if (big == 3) { 100 } else { 0 });\
          }",
         "130",
     );
@@ -231,4 +231,27 @@ fn accepts_ranges_as_sequences_natively() {
          }",
         "30104306",
     );
+}
+
+// `Sequence.unfold` (02 §07.06.04): a counter, a walk over a `Vec` that
+// yields views of it, an early exit, and a sequence boxed to leave its
+// function, each the same natively and interpreted.
+#[test]
+fn accepts_an_unfolded_counter_natively() {
+    returns_fixture("sequences/valid/unfold-counter", "12755");
+}
+
+#[test]
+fn accepts_an_unfolded_walk_over_a_vec_natively() {
+    returns_fixture("sequences/valid/unfold-walks-a-vec", "6458");
+}
+
+#[test]
+fn accepts_an_unfolded_sequence_that_stops_early_natively() {
+    returns_fixture("sequences/valid/unfold-stops-early", "72");
+}
+
+#[test]
+fn accepts_an_unfolded_sequence_returned_from_its_function_natively() {
+    returns_fixture("sequences/valid/unfold-returned", "20");
 }

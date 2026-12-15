@@ -54,6 +54,9 @@ struct Parser<'a> {
     /// unsized: a parameter's type, an impl's target, a bound or an
     /// associated type. Elsewhere they are views (02 §06.01.07).
     unsized_head: bool,
+    /// The type being read is a `where` predicate's subject, which names a
+    /// type parameter, so `T: Copy` is never read as a package's type.
+    bound_head: bool,
     /// Whether the next type parsed is a parameter's, whose `&` the
     /// parameter reports once (02 §06.01.06).
     parameter_head: bool,

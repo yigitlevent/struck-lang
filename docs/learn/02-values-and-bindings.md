@@ -152,7 +152,8 @@ let main() {
   let temperature = 31;
   if (temperature > 30) {
     print("hot");
-  } else {
+  }
+  else {
     print("not hot");
   }
 }
@@ -168,17 +169,35 @@ let main() {
 }
 ```
 
-For a choice between two values, `? :` is shorter: `let tens = n > 5 ? 10 : 1;`. It chains to choose among more than two:
+To test several cases, write `else if` between the branches. The tests run in order, and the first that holds picks its branch:
+
+```struck
+let main() {
+  let temperature = 18;
+
+  if (temperature < 0) {
+    print("freezing");
+  }
+  else if (temperature < 15) {
+    print("cold");
+  }
+  else {
+    print("mild or hot");
+  }
+}
+```
+
+It prints `mild or hot`. A chain gives a value too, when it ends in `else`:
 
 ```struck
 let main() {
   let n = -4;
-  let sign = n < 0 ? -1 : n == 0 ? 0 : 1;
+  let sign = if (n < 0) { -1 } else if (n == 0) { 0 } else { 1 };
   print("{sign}");
 }
 ```
 
-Struck has no `else if`. To test several cases, use a chain of `? :` for a value, a `match` (chapter 4), or a function whose `if`s each `return` (chapter 3).
+It prints `-1`. Struck has no `?:`: a value is chosen with `if`. To choose by the shape of a value, use `match` (chapter 4).
 
 ## `while` and `for`
 
@@ -237,5 +256,5 @@ Use a `for` over a range and four `if`s, one for each kind of line, each with co
 - [06 §15.09.03 Number types and literals](../design/06-syntax/15.09-explicit-conversions/15.09.03-number-types-and-literals.md): every number type and literal.
 - [06 §15.09.04 Arithmetic and overflow](../design/06-syntax/15.09-explicit-conversions/15.09.04-arithmetic-and-overflow.md): what overflow does, and the named alternatives.
 - [06 §15.03 Blocks, records and declarations](../design/06-syntax/15.03-blocks-records-and-declarations.md): `let`, `let mut` and shadowing.
-- [06 §15.10 Control flow](../design/06-syntax/15.10-control-flow.md): `if`, `? :`, `while` and `for`.
+- [06 §15.10 Control flow](../design/06-syntax/15.10-control-flow.md): `if`, `else if`, `while` and `for`.
 - [06 §15.17 Block nesting](../design/06-syntax/15.17-block-nesting.md): the nesting limits.

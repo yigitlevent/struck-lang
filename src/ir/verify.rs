@@ -969,6 +969,7 @@ impl<'a> Verifier<'a> {
                         IrType::Int(_) | IrType::Bool | IrType::Char,
                         IrType::Int(_),
                     ) => true,
+                    (CastKind::IntToInt, IrType::Int(IntKind::U32), IrType::Char) => true,
                     (CastKind::IntToFloat, IrType::Int(_), IrType::Float(_)) => true,
                     (CastKind::FloatToInt, IrType::Float(_), IrType::Int(_)) => true,
                     (CastKind::FloatToFloat, IrType::Float(_), IrType::Float(_)) => true,
@@ -1353,7 +1354,10 @@ impl<'a> Verifier<'a> {
                         }
                     }
                 }
-                AbortKind::Overflow | AbortKind::DivideByZero | AbortKind::Unreachable => {}
+                AbortKind::Overflow
+                | AbortKind::DivideByZero
+                | AbortKind::Unreachable
+                | AbortKind::Assert(_) => {}
             },
         }
     }
@@ -1838,7 +1842,14 @@ impl State {
                     self.operand(index, problems);
                     self.operand(length, problems);
                 }
-                AbortKind::Overflow | AbortKind::DivideByZero | AbortKind::Unreachable => {}
+                AbortKind::Assert(Some((left, right))) => {
+                    self.operand(left, problems);
+                    self.operand(right, problems);
+                }
+                AbortKind::Overflow
+                | AbortKind::DivideByZero
+                | AbortKind::Unreachable
+                | AbortKind::Assert(None) => {}
             },
         }
     }

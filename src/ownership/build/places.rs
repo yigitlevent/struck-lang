@@ -326,11 +326,25 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
         {
             return Some(*mode);
         }
-        let key = named_type_key(self.ty(receiver))?;
+        let key = self.method_owner_of(receiver)?;
         self.context
             .receiver_modes
-            .get(&(key.clone(), method.to_owned()))
+            .get(&(key, method.to_owned()))
             .copied()
+    }
+
+    /// The type whose impl holds `receiver.method(…)`: the receiver's type,
+    /// or `str` for a `String` the checker read as its text (02 §07.06.15).
+    pub(super) fn method_owner_of(&self, receiver: &Expression) -> Option<SymbolKey> {
+        if self
+            .context
+            .types
+            .text_receivers
+            .contains(&self.key(receiver.id))
+        {
+            return crate::typecheck::method_owner(&crate::typecheck::Type::Str);
+        }
+        super::super::method_type_key(self.ty(receiver))
     }
 
     /// Writes `target`: checks the write against the live loans, then

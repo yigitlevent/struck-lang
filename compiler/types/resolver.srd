@@ -1,0 +1,191 @@
+// Stage 3 (04 §11.01.01): what each name refers to.
+type Resolution = {}
+
+type ResolveOutput = {
+  pub resolution: Resolution;
+  pub diagnostics: Vec<Diagnostic>;
+}
+
+// Identifies a module of a resolved project: its index in the project's
+// modules.
+type ModuleId = nominal u32;
+
+// Identifies one syntax node in the project. Every analysis side table is
+// keyed by node, never by source span.
+type NodeKey = {
+  pub module: ModuleId;
+  pub node: NodeId;
+}
+
+type Namespace =
+  | Type
+  | Value
+  | Method
+  | Variant;
+
+type SymbolKind =
+  | Type
+  | Function
+  | Value
+  | Method
+  | Variant
+  // A `trait`; it shares the type namespace.
+  | Trait;
+
+type SymbolKey = {
+  pub module: Vec<String>;
+  pub name: String;
+  pub kind: SymbolKind;
+}
+
+type ResolverSymbol = {
+  pub key: SymbolKey;
+  pub namespace: Namespace;
+  pub exported: bool;
+  pub declaration: Option<SourceRange>;
+}
+
+type ReferenceTarget =
+  | Global { key: SymbolKey }
+
+  | Local { name: String;
+    // Where the local is declared, for diagnostics.
+    declaration: SourceRange;
+    // The node that declares the local; its identity.
+    node: NodeKey }
+
+  // Resolved as enum variant from module: qualified `Module.Variant`.
+  | GlobalVariant { module: String; variant: String }
+
+type ResolvedReference = {
+  pub name: String;
+  pub range: SourceRange;
+  // The node that makes the reference: a name expression, a type
+  // expression, a typed record expression or a pattern.
+  pub node: NodeKey;
+  pub target: ReferenceTarget;
+}
+
+// A type parameter: its name and the bounds it declares, in its list or in
+// a `where` clause, as written (`Copy`, `From<i32>`) and sorted.
+type TypeParameterInfo = {
+  pub name: String;
+  pub bounds: Vec<String>;
+}
+
+// A variable a lambda uses from an enclosing scope.
+type Capture = {
+  pub name: String;
+  pub kind: CaptureKind;
+  // The first reference to the variable inside the lambda.
+  pub range: SourceRange;
+  pub reference: NodeKey;
+  // The node that declares the captured variable.
+  pub declaration: NodeKey;
+  // Whether the lambda's function owns the variable: a local, a loop
+  // variable, a match binding or a `move` parameter. A lambda that leaves
+  // moves such a capture in (03 §09.02 "How a closure captures").
+  pub owned: bool;
+}
+
+// How a closure captures an enclosing-scope variable.
+type CaptureKind =
+  // Shared borrow of the variable.
+  | Borrow
+  // Mutable borrow of the variable.
+  | BorrowMutable
+  // Value copy (the type is `Copy`).
+  | Copy
+  // Move: the closure takes ownership (a `move` lambda).
+  | Move;
+
+// A local (parameter, `let`, loop variable, match binding, `this`) and the
+// byte where its scope ends: it is visible from the end of its declaration
+// up to there.
+type LocalBinding = {
+  pub name: String;
+  pub declaration: SourceRange;
+  pub node: NodeKey;
+  pub scopeEnd: u32;
+}
+
+impl ModuleId = {
+  when Copy;
+}
+
+impl NodeKey = {
+  when Copy;
+}
+
+impl Namespace = {
+  when Copy;
+}
+
+impl SymbolKind = {
+  when Copy;
+}
+
+impl CaptureKind = {
+  when Copy;
+}
+
+type ResolvedModule = {
+  pub id: ModuleId;
+  pub sourcePath: String;
+  pub modulePath: Vec<String>;
+  pub kind: ModuleKind;
+  pub source: SourceFile;
+  pub ast: Module;
+}
+
+type ResolvedProject = {
+  pub modules: Vec<ResolvedModule>;
+  pub symbols: Vec<ResolverSymbol>;
+  pub references: Vec<ResolvedReference>;
+  // `references` by the node that makes each one. Built once here; every
+  // later stage looks a node's target up in it.
+  pub referenceIndex: OrderedMap<NodeKey, ReferenceTarget>;
+  // Each lambda's captures, keyed by the lambda expression.
+  pub captures: OrderedMap<NodeKey, Vec<Capture>>;
+  // The pipeline stages whose callee is an unqualified name found nowhere
+  // in scope, keyed by that name's node: the type checker looks each up in
+  // the namespace of the piped value's type (06 §15.08 "Pipeline-directed
+  // names").
+  pub openStages: OrderedSet<NodeKey>;
+  // Each type parameter, keyed by its declaring node.
+  pub typeParameters: OrderedMap<NodeKey, TypeParameterInfo>;
+  // `Self.Item` written in an `impl Trait for Type` block, keyed by the
+  // type expression, mapped to the type the impl binds (`type Item =
+  // i32;`), keyed by that binding's type expression.
+  pub associatedTypes: OrderedMap<NodeKey, NodeKey>;
+  // `S.Item` written where `S` is a type parameter (01 §05.06), keyed by
+  // the type expression, mapped to the parameter's declaring node and the
+  // associated type's name. The checker finds the bound that declares it.
+  pub projections: OrderedMap<NodeKey, (NodeKey, String)>;
+  // The type parameters, in order, of the generic impl a `Self.Item` in
+  // `associatedTypes` is written in. The binding is written in the
+  // schema's impl and names that impl's parameters; these stand for them.
+  pub associatedTypeParameters: OrderedMap<NodeKey, Vec<NodeKey>>;
+  // Each type parameter's trait bounds as written (`From<i32>`,
+  // `Sequence<Item = E>`), keyed by the parameter; each bound's node
+  // refers to its trait. `Copy` is only in `typeParameters`.
+  pub traitBounds: OrderedMap<NodeKey, Vec<TypeExpression>>;
+  // `Self` written in a generic impl (`impl<T> Pair<T>`), keyed by its type
+  // expression, mapped to the impl's target type expression.
+  pub selfTypes: OrderedMap<NodeKey, NodeKey>;
+  // `where` predicates on types other than a plain type parameter (`where
+  // Pair<T>: Show`), keyed by the declaring function.
+  pub wherePredicates: OrderedMap<NodeKey, Vec<WherePredicate>>;
+  // The validated `struck.json`; none without one or when it has errors.
+  pub manifest: Option<Manifest>;
+  // Each `.sr` method body paired with its `.srd` signature, whose
+  // declaration leaves the schema's AST once matched.
+  pub methodSignatures: Vec<(SourceRange, SourceRange)>;
+  // Every local with where it is visible.
+  pub locals: Vec<LocalBinding>;
+  pub diagnostics: Vec<Diagnostic>;
+}
+
+type SymbolIndex = OrderedMap<(String, Namespace, String), ResolverSymbol>;
+
+type ImportIndex = OrderedMap<(String, Namespace, String), SymbolKey>;

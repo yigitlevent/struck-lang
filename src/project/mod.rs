@@ -10,6 +10,8 @@ pub struct Project {
     pub manifest: Option<SourceFile>,
     /// Text to load in place of the binary's prelude.
     pub prelude: PreludeOverride,
+    /// The packages the manifest names (05 §14.01.09).
+    pub packages: packages::Packages,
 }
 
 /// The kind of source module loaded from disk.
@@ -154,6 +156,7 @@ impl ProjectError {
 
 pub(crate) mod known;
 pub mod manifest;
+pub mod packages;
 mod path;
 mod prelude;
 mod scan;
@@ -162,9 +165,9 @@ mod scan;
 pub(crate) use known::prelude_methods;
 pub use known::{
     acts_on_whole_union_table, chain_role, index_check, is_placeholder_body, known,
-    known_qualified, primitive, reads_asset, BufferOp, CellOp, Chain, HandlesOp, IndexCheck, Known,
-    MathOp, PointerOp, Primitive, ProcessOp, SharedOp, TableOp, ThreadOp, ThreadSite, KNOWN,
-    PRIMITIVES,
+    known_qualified, primitive, reads_asset, BufferOp, CellOp, Chain, ClockOp, ConsoleOp, FileOp,
+    HandlesOp, IndexCheck, Known, MathOp, NetOp, PointerOp, Primitive, ProcessOp, SharedOp,
+    TableOp, ThreadOp, ThreadSite, KNOWN, PRIMITIVES,
 };
 pub use known::{
     layer_message, layer_of, member_layer, read_through, LAYERS, PRIVATE_TYPES, READ_THROUGH,
@@ -174,10 +177,10 @@ pub use path::normalize_source_path;
 #[cfg(test)]
 pub(crate) use prelude::set_test_prelude;
 pub use prelude::{
-    layered_prelude, loaded_layers, prelude_modules, prelude_text, PreludeOverride, LAYER_NEEDS,
-    PRELUDE_CODE_PATH, PRELUDE_LAYERS, PRELUDE_MODULE, PRELUDE_NAMES, PRELUDE_PATH,
+    layered_prelude, loaded_layers, prelude_modules, prelude_text, PreludeOverride, LAYER_COUNT,
+    LAYER_NEEDS, PRELUDE_CODE_PATH, PRELUDE_LAYERS, PRELUDE_MODULE, PRELUDE_NAMES, PRELUDE_PATH,
 };
-pub use scan::load_project;
+pub use scan::{load_project, load_project_with_cache, read_packages};
 
 #[cfg(test)]
 mod tests;

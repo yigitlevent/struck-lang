@@ -13,7 +13,7 @@ let main(): i32 {
   let mut text = String.from("ab");
   String.push(mut text, "c");
   let past = Vec.get(v, 5);
-  return Option.isSome(past) ? 0 : doubled[1];
+  return if (Option.isSome(past)) { 0 } else { doubled[1] };
 }
 ```
 
@@ -39,8 +39,18 @@ let main(): i32 {
 9. [Readers and writers](./07.06.09-readers-and-writers.md): the `Reader` and `Writer` traits, `ByteReader` and the buffered adapters.
 10. [Process and environment](./07.06.10-process-and-environment.md): the arguments, the environment variables and the exit code.
 11. [Math](./07.06.11-math.md): square roots, powers, logarithms, trigonometry, `abs`, `min`, `max` and `clamp`.
-12. [Hashing and checksums](./07.06.12-hashing-and-checksums.md): `Crc32`, `Hash64` and `Sha256`, at once or in pieces.
+12. [Hashing and checksums](./07.06.12-hashing-and-checksums.md): `Crc32`, `Hash64` and `Sha256`, at once or in pieces, and the `Hash` trait.
 13. [Random numbers](./07.06.13-random-numbers.md): `Random`, a seeded generator with the same numbers on every target.
+14. [Fixed decimals and padding](./07.06.14-fixed-decimals-and-padding.md): `toFixed`, and `String.padLeft` and `padRight` for columns.
+15. [Text operations](./07.06.15-text-operations.md): trimming, splitting, searching, slicing by bytes, replacing, ASCII case and number parsing.
+16. [`Deque`, `PriorityQueue` and `BitSet`](./07.06.16-deque-priority-queue-and-bit-set.md): the ring buffer, the binary heap, the bit set and `Reverse`.
+17. [Maps and sets](./07.06.17-maps-and-sets.md): `UnorderedMap`, `OrderedMap`, `UnorderedSet` and `OrderedSet`.
+18. [Small vectors](./07.06.18-small-vectors.md): `Vector2D`, `Vector3D` and `Vector4D` over a float.
+19. [Network addresses](./07.06.19-network-addresses.md): `IpAddress`, `SocketAddress`, their text, and `NetError`.
+20. [Time](./07.06.20-time.md): `Duration`, `Instant`, `Thread.sleep`, and the UTC calendar: `Date`, `Time` and `DateTime`.
+21. [Files](./07.06.21-files.md): `File`, whole-file reads and writes, `writeAtomic`, and an open file with a position.
+22. [JSON](./07.06.22-json.md): `Json`, reading a text into one with its errors, and writing it on one line, indented or canonical.
+23. [Paths and directories](./07.06.23-paths-and-directories.md): `Path`, `Directory`, listing and making folders, and the user's folders.
 
 ## See also
 

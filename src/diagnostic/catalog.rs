@@ -1,6 +1,6 @@
 use super::{DiagnosticCode, DiagnosticExplanation};
 
-const CODE_CATALOG: &[DiagnosticCode] = &[
+pub(super) const CODE_CATALOG: &[DiagnosticCode] = &[
     DiagnosticCode {
         code: "L0001",
         summary: "Unexpected character",
@@ -284,6 +284,18 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         cause: "A function gives its result only with `return` (06 §15.03 rule 6): a value written last in a body that has a result, with no `;`, is not returned. The repair writes `return` before it and `;` after it.",
     },
     DiagnosticCode {
+        code: "P0034",
+        summary: "A written `?:`",
+        rule: "syntax.no_ternary",
+        cause: "Struck has no `?:` (06 §15.11): a value chosen by a condition is an `if` with an `else` (06 §15.10), `if (n > 5) { \"big\" } else { \"small\" }`, and a chain of tests adds `else if` arms. The diagnostic is at the `?`.",
+    },
+    DiagnosticCode {
+        code: "P0035",
+        summary: "A part's format that isn't one",
+        rule: "syntax.part_format",
+        cause: "After the last colon of a string literal's part, outside brackets and not half of a `::`, comes its format (06 §15.09.05): an optional `<` or `>`, then a width, then `.` and the number of decimals, with a width or decimals present and a width after an alignment. Any other text there is not a format.",
+    },
+    DiagnosticCode {
         code: "R0001",
         summary: "Duplicate declaration",
         rule: "resolution.duplicate_declaration",
@@ -425,7 +437,7 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         code: "R0023",
         summary: "A type only the standard library may name, named outside it",
         rule: "resolution.raw_buffer",
-        cause: "`RawBuffer`, `RawTable`, `RawHandles`, `RawShared`, `RawCell`, `RawThread`, `ThreadJob` and `RawProcess` are how the standard library's own modules reach memory, threads and the process (04 §11.02.16). A project uses the types written over them (`Vec`, `String`, `Table`, `Box`, `Rc`, `Cell`, `Thread`, `Process`, `Env`) instead.",
+        cause: "`RawBuffer`, `RawTable`, `RawHandles`, `HandleBook`, `HandleSlot`, `RawShared`, `RawCell`, `RawThread`, `ThreadJob`, `RawProcess`, `RawConsole`, `RawFile`, `RawNet` and `RawClock` are how the standard library's own modules reach memory, handles, threads, the process, the console, files, the resolver and the clocks (04 §11.02.16). A project uses the types written over them (`Vec`, `String`, `Table`, `Box`, `Rc`, `Cell`, `Thread`, `Process`, `Env`, `Console`, `File`, `Net`, `Instant`) instead.",
     },
     DiagnosticCode {
         code: "R0024",
@@ -1205,7 +1217,7 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         code: "M0002",
         summary: "Unknown manifest field",
         rule: "manifest.unknown_field",
-        cause: "The manifest, and its `author` object, accept only their documented fields: `name`, `version`, `kind`, `target`, `author` (`name`, `email`), `git_repo`, `stl`, `dependencies`, `dev_dependencies` and `scripts`. Remove the field or fix its spelling.",
+        cause: "The manifest, and its `author` object, accept only their documented fields: `name`, `version`, `struck`, `kind`, `target`, `author` (`name`, `email`), `git_repo`, `stl`, `assets`, `dependencies`, `dev_dependencies` and `scripts`. Remove the field or fix its spelling.",
     },
     DiagnosticCode {
         code: "M0003",
@@ -1217,7 +1229,7 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         code: "M0004",
         summary: "Invalid manifest value",
         rule: "manifest.invalid_value",
-        cause: "A manifest value has the wrong JSON type or form: the name starts with a letter and holds letters, digits, `-` and `_`; the version is a semantic version (`0.1.0`); the kind is `binary` or `library`; dependencies and scripts map names to non-empty strings.",
+        cause: "A manifest value has the wrong JSON type or form: the name starts with a letter and holds letters, digits, `-` and `_`; the version is a semantic version (`0.1.0`); the kind is `binary` or `library`; assets and scripts map names to non-empty strings; `struck` is a release line such as `0.5`.",
     },
     DiagnosticCode {
         code: "M0005",
@@ -1254,6 +1266,84 @@ const CODE_CATALOG: &[DiagnosticCode] = &[
         summary: "Asset path outside `assets/` or naming no file",
         rule: "manifest.asset_path",
         cause: "Each path in `struck.json`'s `assets` names a file below the project's `assets/` folder (05 §14.01.08): it may not be absolute or climb out with `..`, and the file must exist.",
+    },
+    DiagnosticCode {
+        code: "M0009",
+        summary: "Manifest written for another compiler",
+        rule: "manifest.compiler_line",
+        cause: "The manifest's `struck` field states the compiler release line the project or package is written for (`0.5` below 1.0, the major from 1.0), and this compiler is of another line (05 §14.01.09). Run a compiler of that line, or update the code and the field.",
+    },
+    DiagnosticCode {
+        code: "M0010",
+        summary: "Malformed requirement",
+        rule: "manifest.requirement",
+        cause: "A value of `dependencies` or `dev_dependencies` is an object (05 §14.01.09 \"Requirements\"): `url`, an optional `folder`, and exactly one of `version` (`1.2.0`) and `commit` (a full commit id); or `path` alone. Each value is a non-empty string, and no other field is allowed.",
+    },
+    DiagnosticCode {
+        code: "M0011",
+        summary: "Dependency holds no package",
+        rule: "package.missing",
+        cause: "A requirement's folder or path, or the folder at the selected version, holds no `struck.json`, so it is no package (05 §14.01.09).",
+    },
+    DiagnosticCode {
+        code: "M0012",
+        summary: "Dependency isn't a library",
+        rule: "package.not_library",
+        cause: "A package another project depends on has `\"kind\": \"library\"` in its `struck.json` (05 §14.01.09).",
+    },
+    DiagnosticCode {
+        code: "M0013",
+        summary: "Package name conflict",
+        rule: "package.name_conflict",
+        cause: "A dependency's key is the `name` in its package's `struck.json`; a package is added once; and two packages of one build with one name come from one source (05 §14.01.09).",
+    },
+    DiagnosticCode {
+        code: "M0014",
+        summary: "Requirements in two major versions",
+        rule: "package.major_conflict",
+        cause: "Two packages of the graph require one package in different major versions, and a build has one version of each package (05 §14.01.09 \"Versions\"). Raise the older requirement, or ask its package's author to.",
+    },
+    DiagnosticCode {
+        code: "M0015",
+        summary: "Dependency named like a module",
+        rule: "package.module_name",
+        cause: "A dependency's key matches a top-level folder or file of the project's `src/`, so a path such as `physics2d:bodies` would have two meanings (05 §14.01.09). Rename the module.",
+    },
+    DiagnosticCode {
+        code: "M0016",
+        summary: "Lock file doesn't match the manifest",
+        rule: "package.lock_stale",
+        cause: "`struck-lock.json` records the package graph the manifest's requirements select (05 §14.01.10); after a hand edit of `dependencies`, run `struck package install` to write it again.",
+    },
+    DiagnosticCode {
+        code: "M0017",
+        summary: "Package missing from the cache",
+        rule: "package.not_cached",
+        cause: "A package the lock names isn't in the per-user package cache, or its files there don't match the lock's content hash (05 §14.01.10). Run `struck package install`.",
+    },
+    DiagnosticCode {
+        code: "M0018",
+        summary: "Dependency needs a layer the project leaves out",
+        rule: "package.layer",
+        cause: "A dependency's `stl` needs a standard-library layer that the project's `stl` leaves out (05 §14.01.09). Add the layer to the project's `stl`.",
+    },
+    DiagnosticCode {
+        code: "M0019",
+        summary: "Version tag and manifest disagree",
+        rule: "package.tag_version",
+        cause: "The `version` in a package's `struck.json` at a version tag is the tag's version (05 §14.01.09 \"Versions\"): `color-v1.2.0` needs `\"version\": \"1.2.0\"`.",
+    },
+    DiagnosticCode {
+        code: "M0020",
+        summary: "Package without a release",
+        rule: "package.no_release",
+        cause: "The repository has no version tag for the package (`1.2.0`, `v1.2.0`, or `<name>-v1.2.0` for a package in a folder), so `struck package add` needs `--commit` (05 §14.01.10).",
+    },
+    DiagnosticCode {
+        code: "M0021",
+        summary: "Dependency cycle",
+        rule: "package.cycle",
+        cause: "Packages depend on each other in a circle; a package is checked after the packages it depends on, so the graph has no cycle (05 §14.01.09).",
     },
     DiagnosticCode {
         code: "A0002",

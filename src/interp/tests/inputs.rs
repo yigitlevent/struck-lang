@@ -7,13 +7,26 @@ use crate::interp::inputs::{InputError, Inputs, RunInputs};
 #[test]
 fn accepts_no_lines_by_default_as_end_of_input() {
     let mut inputs = Inputs::new(RunInputs::default());
-    assert_eq!(inputs.read_line(), Err(InputError::EndOfInput));
+    assert_eq!(inputs.read_byte(), None);
 }
 
 #[test]
 fn accepts_no_files_by_default_as_not_found() {
-    let inputs = Inputs::new(RunInputs::default());
-    assert_eq!(inputs.read_file("data.txt"), Err(InputError::NotFound));
+    let mut inputs = Inputs::new(RunInputs::default());
+    assert_eq!(inputs.open_file("data.txt", 0), -1);
+    assert_eq!(inputs.last_file_error(), 1, "not found");
+}
+
+/// Reads the whole file `path` through a handle.
+fn read_whole(inputs: &mut Inputs, path: &str) -> Option<String> {
+    let handle = inputs.open_file(path, 0);
+    if handle < 0 {
+        return None;
+    }
+    let bytes: Vec<u8> =
+        std::iter::from_fn(|| u8::try_from(inputs.read_file_byte(handle)).ok()).collect();
+    inputs.close_file(handle);
+    String::from_utf8(bytes).ok()
 }
 
 #[test]
@@ -61,13 +74,15 @@ fn accepts_given_inputs_read_in_order() {
     }))
     .unwrap();
     let mut inputs = Inputs::new(given);
-    assert_eq!(inputs.read_line(), Ok("4".to_owned()));
-    assert_eq!(inputs.read_line(), Ok("quit".to_owned()));
-    assert_eq!(inputs.read_line(), Err(InputError::EndOfInput));
+    assert_eq!(inputs.buffered(), 7, "each line and its newline");
+    let stdin: Vec<u8> = std::iter::from_fn(|| inputs.read_byte()).collect();
+    assert_eq!(stdin, b"4\nquit\n");
     assert_eq!(
-        inputs.read_file("data/orbits.txt"),
-        Ok("mercury 0.39\n".to_owned())
+        read_whole(&mut inputs, "data/orbits.txt").as_deref(),
+        Some("mercury 0.39\n")
     );
+    assert_eq!(inputs.open_file("data", 0), -1, "a folder");
+    assert_eq!(inputs.last_file_error(), 4);
     assert_eq!(inputs.arguments(), ["--fast"]);
     assert_eq!(inputs.variable("HOME"), Some("/home/test"));
     assert_eq!([inputs.clock(), inputs.clock()], [5, 15]);
@@ -78,13 +93,119 @@ fn accepts_given_inputs_read_in_order() {
 // it, and the run lists it as changed.
 #[test]
 fn accepts_a_written_file_read_back_and_listed_as_changed() {
-    let mut inputs = Inputs::new(RunInputs::default());
-    inputs.write_file("out.txt", "done");
-    assert_eq!(inputs.read_file("out.txt"), Ok("done".to_owned()));
+    let given: RunInputs =
+        serde_json::from_value(serde_json::json!({ "files": { "kept.txt": "same" } })).unwrap();
+    let mut inputs = Inputs::new(given);
+    let handle = inputs.open_file("out.txt", 1);
+    for byte in b"done" {
+        assert_eq!(inputs.write_file_byte(handle, *byte), 0);
+    }
+    assert_eq!(inputs.close_file(handle), 0);
+    let kept = inputs.open_file("kept.txt", 2);
+    inputs.close_file(kept);
+    assert_eq!(read_whole(&mut inputs, "out.txt").as_deref(), Some("done"));
     assert_eq!(
         inputs.changed_files(),
-        [("out.txt".to_owned(), "done".to_owned())]
+        [("out.txt".to_owned(), "done".to_owned())],
+        "a file opened but left as it was is not changed"
     );
+}
+
+/// The names the last listing kept, as text.
+fn kept_names(inputs: &Inputs) -> Vec<String> {
+    inputs
+        .names()
+        .iter()
+        .map(|name| String::from_utf8_lossy(name).into_owned())
+        .collect()
+}
+
+// A folder is a path a file is below, or one the run made: it lists its
+// names sorted by bytes, and a path under `/run` is the relative one.
+#[test]
+fn accepts_folders_listed_sorted_and_reached_through_the_working_folder() {
+    let given: RunInputs = serde_json::from_value(
+        serde_json::json!({ "files": { "tree/b.txt": "b", "tree/a/c.txt": "c" } }),
+    )
+    .unwrap();
+    let mut inputs = Inputs::new(given);
+    assert_eq!(inputs.make_folder("tree/z"), 0);
+    assert_eq!(inputs.list_folder("/run/tree/./a/.."), 3);
+    assert_eq!(kept_names(&inputs), ["a", "b.txt", "z"]);
+    assert_eq!(inputs.path_kind("tree/a", true), 2);
+    assert_eq!(inputs.path_kind("tree/b.txt", false), 1);
+    assert_eq!(inputs.path_kind("/elsewhere/tree", true), -1);
+    assert_eq!(inputs.last_file_error(), 1, "outside `/run` is not found");
+    assert_eq!(inputs.list_folder("tree/b.txt"), -1);
+    assert_eq!(inputs.make_folder("tree/z"), -1);
+    assert_eq!(inputs.last_file_error(), 3, "already exists");
+    assert_eq!(inputs.make_folder("tree/missing/deeper"), -1);
+    assert_eq!(inputs.last_file_error(), 1, "no parent");
+}
+
+// A folder with something in it can't be removed: `Directory.remove`
+// empties it first; a folder stays when its files are removed.
+#[test]
+fn accepts_a_folder_removed_only_when_empty_and_kept_when_its_files_go() {
+    let given: RunInputs =
+        serde_json::from_value(serde_json::json!({ "files": { "tree/b.txt": "b" } })).unwrap();
+    let mut inputs = Inputs::new(given);
+    assert_eq!(inputs.remove_folder("tree"), -1);
+    assert_eq!(inputs.last_file_error(), 1039, "not empty");
+    assert_eq!(inputs.remove_file("tree"), -1);
+    assert_eq!(inputs.last_file_error(), 4, "a folder");
+    assert_eq!(inputs.remove_file("tree/b.txt"), 0);
+    assert_eq!(inputs.path_kind("tree", true), 2);
+    assert_eq!(inputs.remove_folder("tree"), 0);
+    assert_eq!(inputs.path_kind("tree", true), -1);
+}
+
+#[test]
+fn accepts_the_working_folder_and_real_paths_below_run() {
+    let given: RunInputs =
+        serde_json::from_value(serde_json::json!({ "files": { "tree/b.txt": "b" } })).unwrap();
+    let mut inputs = Inputs::new(given);
+    assert_eq!(inputs.current_folder(), 1);
+    assert_eq!(kept_names(&inputs), ["/run"]);
+    assert_eq!(inputs.canonical_path("tree/../tree/b.txt"), 1);
+    assert_eq!(kept_names(&inputs), ["/run/tree/b.txt"]);
+    assert_eq!(inputs.canonical_path("tree/nothing"), -1);
+    assert_eq!(inputs.last_file_error(), 1);
+    assert_eq!(inputs.canonical_path(""), -1, "the empty path is not found");
+}
+
+// A file's time is the clock's start until the run writes it, then what
+// the clock's next reading would be, taken without reading it.
+#[test]
+fn accepts_modification_times_from_the_clock_without_reading_it() {
+    let given: RunInputs = serde_json::from_value(serde_json::json!({
+        "files": { "old.txt": "x" },
+        "clock": { "start": 5000, "step": 100 }
+    }))
+    .unwrap();
+    let mut inputs = Inputs::new(given);
+    assert_eq!(inputs.file_modified("old.txt"), 5000);
+    assert_eq!(inputs.clock(), 5000);
+    assert_eq!(inputs.clock(), 5100);
+    let handle = inputs.open_file("new.txt", 1);
+    inputs.close_file(handle);
+    assert_eq!(inputs.file_modified("new.txt"), 5200);
+    assert_eq!(inputs.clock(), 5200, "the reading was not taken");
+    assert_eq!(inputs.file_modified("nothing"), i64::MIN);
+    assert_eq!(inputs.rename_file("new.txt", "moved.txt"), 0);
+    assert_eq!(inputs.file_modified("moved.txt"), 5200);
+}
+
+#[test]
+fn accepts_sizes_and_modes_of_files_and_refuses_a_folder_size() {
+    let given: RunInputs =
+        serde_json::from_value(serde_json::json!({ "files": { "tree/b.txt": "four" } })).unwrap();
+    let mut inputs = Inputs::new(given);
+    assert_eq!(inputs.file_size("tree/b.txt"), 4);
+    assert_eq!(inputs.file_size("tree"), -1);
+    assert_eq!(inputs.last_file_error(), 4, "a folder");
+    assert_eq!(inputs.set_permissions("tree/b.txt"), 0);
+    assert_eq!(inputs.set_permissions("nothing"), -1);
 }
 
 #[test]
@@ -113,4 +234,55 @@ fn accepts_a_run_given_inputs() {
     });
     assert_eq!(run.outcome, Outcome::Returned("3".to_owned()));
     assert!(run.changed_files.is_empty(), "{:?}", run.changed_files);
+}
+
+#[test]
+fn accepts_no_hosts_by_default_as_not_found() {
+    let inputs = Inputs::new(RunInputs::default());
+    assert_eq!(inputs.lookup("example.test"), Err(InputError::NotFound));
+}
+
+// A name's addresses come in the order the `hosts` input lists them, each
+// as its bytes: 4 for v4, 16 for v6 (04 §11.01.06 "Run inputs").
+#[test]
+fn accepts_a_host_from_the_hosts_input_in_its_order() {
+    let given: RunInputs =
+        serde_json::from_str(r#"{ "hosts": { "example.test": ["192.0.2.1", "::1"] } }"#)
+            .expect("inputs");
+    let inputs = Inputs::new(given);
+    let mut loopback = vec![0u8; 16];
+    loopback[15] = 1;
+    assert_eq!(
+        inputs.lookup("example.test"),
+        Ok(vec![vec![192, 0, 2, 1], loopback])
+    );
+}
+
+// A folder is renamed with what it holds, as `rename` does on disk; a
+// folder can't take the place of a file or of a folder that isn't empty.
+#[test]
+fn accepts_a_folder_renamed_with_what_it_holds() {
+    let given: RunInputs = serde_json::from_value(serde_json::json!({
+        "files": { "tree/a/x.txt": "x", "tree/b.txt": "b", "full/y.txt": "y" }
+    }))
+    .unwrap();
+    let mut inputs = Inputs::new(given);
+    assert_eq!(inputs.make_folder("tree/empty"), 0);
+    assert_eq!(inputs.rename_file("tree", "full/y.txt"), -1);
+    assert_eq!(inputs.last_file_error(), 1, "a folder over a file");
+    assert_eq!(inputs.rename_file("tree", "full"), -1);
+    assert_eq!(
+        inputs.last_file_error(),
+        1039,
+        "over a folder that isn't empty"
+    );
+    assert_eq!(inputs.rename_file("tree", "tree/a/inside"), -1);
+    assert_eq!(inputs.last_file_error(), 1022, "into itself");
+    assert_eq!(inputs.rename_file("tree", "moved"), 0);
+    assert_eq!(inputs.path_kind("tree", true), -1);
+    assert_eq!(inputs.path_kind("moved/a", true), 2);
+    assert_eq!(inputs.path_kind("moved/a/x.txt", true), 1);
+    assert_eq!(inputs.path_kind("moved/empty", true), 2);
+    assert_eq!(inputs.list_folder("moved"), 3);
+    assert_eq!(kept_names(&inputs), ["a", "b.txt", "empty"]);
 }

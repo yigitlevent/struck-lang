@@ -13,6 +13,7 @@ pub(crate) fn diagnostics(types: &str, code: &str) -> Vec<Diagnostic> {
     }
     modules.push(ModuleSource::new("src/main.sr", code.to_owned()).unwrap());
     let project = Project {
+        packages: Default::default(),
         prelude: Default::default(),
         manifest: None,
         root: PathBuf::new(),
@@ -31,6 +32,7 @@ pub(crate) fn by_code<'a>(all: &'a [Diagnostic], code: &str) -> Vec<&'a Diagnost
 /// The FFI diagnostics of a code module checked for `target`.
 pub(crate) fn ffi_diagnostics_for(code: &str, target: &crate::layout::Target) -> Vec<Diagnostic> {
     let project = Project {
+        packages: Default::default(),
         prelude: Default::default(),
         manifest: None,
         root: PathBuf::new(),

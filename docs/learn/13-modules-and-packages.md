@@ -210,6 +210,7 @@ A `.srd` file with no `impl` needs no mirror, as `types/geometry.srd` shows.
   "name": "shapes",
   "version": "0.1.0",
   "kind": "binary",
+  "struck": "0.5",
   "target": "x86_64-unknown-linux-gnu",
   "stl": "default",
   "assets": {},
@@ -226,7 +227,8 @@ Only `name` and `version` are required. The rest:
 
 | Field | Meaning |
 | --- | --- |
-| `kind` | `"binary"` is a program, and needs `let main` in `src/main.sr`. `"library"` is code for others to import, and needs no `main`. |
+| `kind` | `"binary"` is a program, and needs `let main` in `src/main.sr`. `"library"` is code for others to import, and needs no `main`; `struck init --kind library` writes one. |
+| `struck` | The compiler line the project is written for, `0.5` for `struck` 0.5.1. Another line refuses to check it (M0009). |
 | `target` | The machine to build for, as a triple. |
 | `stl` | Which layers of the standard library the program may use. `"default"` is all of them. |
 | `assets` | Files from `assets/` that the program carries inside it. |
@@ -254,7 +256,7 @@ ran 1 · failed 0 · not run 0
 The manifest is checked like source. A field the manifest doesn't have, here a misspelt `licence`, is M0002 at the line of the field:
 
 ```text
-struck.json:5:3: error[M0002]: `licence` isn't a field of the manifest; the fields are `name`, `version`, `kind`, `target`, `author`, `git_repo`, `stl`, `assets`, `dependencies`, `dev_dependencies`, `scripts`
+struck.json:5:3: error[M0002]: `licence` isn't a field of the manifest; the fields are `name`, `version`, `struck`, `kind`, `target`, `author`, `git_repo`, `stl`, `assets`, `dependencies`, `dev_dependencies`, `scripts`
 ```
 
 A `binary` with no `main` is M0006:
@@ -263,27 +265,38 @@ A `binary` with no `main` is M0006:
 struck.json:1:1: error[M0006]: this project is a `binary`, so `src/main.sr` must declare `let main`; add it, or set `"kind": "library"` in `struck.json`
 ```
 
-`struck build` on a `library` writes an object file, `.out/<target>/debug/NAME.o`, not a program.
+A `library` ships as source, so `struck build` checks it and writes nothing; `--emit obj` writes an object file for a C program.
 
 ## Dependencies and the lock file
 
-A package is a project that other projects use. Two manifest fields name the packages a project needs: `dependencies` for the program, and `dev_dependencies` for its tests. Each maps a package's name to a version requirement:
+A package is a `library` project that other projects use, read from its source. Two manifest fields name the packages a project needs: `dependencies` for the program, and `dev_dependencies` for its tests. Each maps a package's name to where it comes from: a git repository and a version, or a folder on disk:
 
 ```json
-"dependencies": { "units": "1.0" }
+"dependencies": {
+  "color": { "url": "https://github.com/yigitlevent/struck-lang/tree/main/packages/color", "version": "0.1.0" },
+  "units": { "path": "../units" }
+}
 ```
 
-A requirement is a string; a number there is M0004:
+You rarely write these by hand. `struck package add` takes the URL, picks the newest release tag and writes both files:
 
-```text
-struck.json:8:29: error[M0004]: `dependencies.units` must be a string, not a number
+```sh
+struck package add https://github.com/yigitlevent/struck-lang/tree/main/packages/color
 ```
 
-`struck-lock.json` is the second file of the pair. The manifest says what versions a project accepts, and the lock file says which exact versions it uses, so that two machines build the same program. A project with no dependencies has `{}` in it, as `struck init` writes.
+`struck-lock.json` is the second file of the pair. The manifest says which versions a project accepts, and the lock file says which exact commit each package is at, with a hash of its files, so two machines build the same program. A project with no dependencies has `{}` in it, as `struck init` writes. When the manifest and the lock disagree, `struck check` gives M0016 and `struck package install` writes the lock again.
 
-A dependency's names stay in a namespace of their own. Its types never join the global names of your `types/`, so a package can't clash with yours: you refer to its names qualified, or import them (06 §15.12 rule 6).
+A dependency's names stay under its name. Its types never join the global names of your `types/`, so a package can't clash with yours. Write a type with the package before a colon, or import it:
 
-`struck` reads the two fields and checks their form. It doesn't fetch a package, so an `import` of a module that only a dependency would hold is R0002, as `physics` was above.
+```struck-sketch
+import color(Rgb);
+
+let accent(): color:Rgb {
+  return Rgb.new(255, 128, 0);
+}
+```
+
+Only the packages your manifest names are in scope. A package that a dependency needs, but you don't name, is R0002 at the `import`, and the message says to add it.
 
 ## Exercise
 
