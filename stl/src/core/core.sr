@@ -2450,6 +2450,509 @@ impl<T: Float> Vector4D<T> = {
   }
 }
 
+impl Duration = {
+  let zero() { return Duration { nanos: 0 }; }
+  let fromNanos(nanos) { return Duration { nanos: nanos }; }
+  let fromMicros(micros) { return Duration { nanos: micros * 1000 }; }
+  let fromMillis(millis) { return Duration { nanos: millis * 1000000 }; }
+  let fromSeconds(seconds) { return Duration { nanos: seconds * 1000000000 }; }
+  let fromMinutes(minutes) { return Duration.fromSeconds(minutes * 60); }
+  let fromHours(hours) { return Duration.fromSeconds(hours * 3600); }
+  let fromDays(days) { return Duration.fromSeconds(days * 86400); }
+  let asNanos(this) { return this.nanos; }
+  let asMillis(this) { return this.nanos / 1000000; }
+  let asSeconds(this) { return f64.fromLossy(this.nanos) / 1000000000.0; }
+
+  when Show {
+    let show(this, out) {
+      let mut magnitude = i128.from(this.nanos);
+
+      if (magnitude < 0) {
+        String.push(out, "-");
+        magnitude = -magnitude;
+      }
+
+      pushSigned128(out, magnitude / 1000000000);
+      timePushFraction(out, i64.fromLossy(magnitude % 1000000000));
+      String.push(out, "s");
+    }
+  }
+
+  when Add {
+    let add(this, other) { return Duration { nanos: this.nanos + other.nanos }; }
+  }
+
+  when Sub {
+    let sub(this, other) { return Duration { nanos: this.nanos - other.nanos }; }
+  }
+
+  when Mul<i64> {
+    let mul(this, k) { return Duration { nanos: this.nanos * k }; }
+  }
+
+  when Div<i64> {
+    let div(this, k) { return Duration { nanos: this.nanos / k }; }
+  }
+
+  when Neg {
+    let neg(this) { return Duration { nanos: -this.nanos }; }
+  }
+}
+
+impl Instant = {
+  when Eq {
+    let eq(this, other) { return this.nanos == other.nanos; }
+  }
+
+  when Ord {
+    let cmp(this, other) { return this.nanos.cmp(other.nanos); }
+  }
+
+  when Sub {
+    let sub(this, other) { return Duration { nanos: this.nanos - other.nanos }; }
+  }
+
+  when Add<Duration> {
+    let add(this, d) { return Instant { nanos: this.nanos + d.nanos }; }
+  }
+
+  when Sub<Duration> {
+    let sub(this, d) { return Instant { nanos: this.nanos - d.nanos }; }
+  }
+}
+
+// Compiler-known: the interpreter and the C runtime implement these, and
+// the bodies never run.
+impl RawClock = {
+  let monotonic() { return RawClock.monotonic(); }
+  let system() { return RawClock.system(); }
+  let sleep(nanos) { return RawClock.sleep(nanos); }
+}
+
+impl Date = {
+  let of(year, month, day) {
+    let y = i64.from(year);
+    let m = i64.from(month);
+    let d = i64.from(day);
+
+    if (y < 1 || y > 9999 || m < 1 || m > 12 || d < 1 || d > timeDaysInMonth(y, m)) {
+      return Option.None;
+    }
+
+    return Option.Some(Date { days: timeDaysFromCivil(y, m, d) });
+  }
+
+  let fromDays(days) {
+    if (days < -719162 || days > 2932896) {
+      panic("`Date`: a day outside the years 1 to 9999");
+    }
+
+    return Date { days: days };
+  }
+
+  let toDays(this) { return this.days; }
+  let year(this) { return i32.fromLossy(timeCivilYear(this.days)); }
+  let month(this) { return u32.fromLossy(timeCivilMonth(this.days)); }
+  let day(this) { return u32.fromLossy(timeCivilDay(this.days)); }
+  let weekday(this) { return u32.fromLossy((this.days % 7 + 10) % 7 + 1); }
+
+  let dayOfYear(this) {
+    let first = timeDaysFromCivil(timeCivilYear(this.days), 1, 1);
+    return u32.fromLossy(this.days - first + 1);
+  }
+
+  let addDays(this, days) { return Date.fromDays(this.days + days); }
+
+  let addMonths(this, months) {
+    let total = timeCivilYear(this.days) * 12 + timeCivilMonth(this.days) - 1 + months;
+
+    if (total < 12 || total >= 120000) {
+      panic("`Date`: a day outside the years 1 to 9999");
+    }
+
+    let year = total / 12;
+    let month = total % 12 + 1;
+    let mut day = timeCivilDay(this.days);
+    let last = timeDaysInMonth(year, month);
+
+    if (day > last) {
+      day = last;
+    }
+
+    return Date { days: timeDaysFromCivil(year, month, day) };
+  }
+
+  let parseIso(text) {
+    if (String.len(text) == 0) {
+      return .Err(ParseError.Empty);
+    }
+
+    if (String.len(text) != 10 || !timeByteIs(text, 4, "-") || !timeByteIs(text, 7, "-")) {
+      return .Err(ParseError.Invalid);
+    }
+
+    let year = timeField(text, 0, 4) |> try;
+    let month = timeField(text, 5, 2) |> try;
+    let day = timeField(text, 8, 2) |> try;
+
+    match (Date.of(i32.fromLossy(year), u32.fromLossy(month), u32.fromLossy(day))) {
+      | .Some(date) => { return .Ok(date); }
+      | .None => { return .Err(ParseError.OutOfRange); }
+    };
+  }
+
+  let toIso(this) { return "{this}"; }
+
+  when Show {
+    let show(this, out) {
+      timePushPadded(out, timeCivilYear(this.days), 4);
+      String.push(out, "-");
+      timePushPadded(out, timeCivilMonth(this.days), 2);
+      String.push(out, "-");
+      timePushPadded(out, timeCivilDay(this.days), 2);
+    }
+  }
+}
+
+impl Time = {
+  let of(hour, minute, second, nanosecond) {
+    if (hour > 23 || minute > 59 || second > 59 || nanosecond > 999999999) {
+      return Option.None;
+    }
+
+    let seconds = i64.from(hour) * 3600 + i64.from(minute) * 60 + i64.from(second);
+    return Option.Some(Time { nanos: seconds * 1000000000 + i64.from(nanosecond) });
+  }
+
+  let hour(this) { return u32.fromLossy(this.nanos / 3600000000000); }
+  let minute(this) { return u32.fromLossy(this.nanos / 60000000000 % 60); }
+  let second(this) { return u32.fromLossy(this.nanos / 1000000000 % 60); }
+  let nanosecond(this) { return u32.fromLossy(this.nanos % 1000000000); }
+
+  let parseIso(text) {
+    let length = String.len(text);
+
+    if (length == 0) {
+      return .Err(ParseError.Empty);
+    }
+
+    if (length < 8 || !timeByteIs(text, 2, ":") || !timeByteIs(text, 5, ":")) {
+      return .Err(ParseError.Invalid);
+    }
+
+    let hour = timeField(text, 0, 2) |> try;
+    let minute = timeField(text, 3, 2) |> try;
+    let second = timeField(text, 6, 2) |> try;
+    let mut nanosecond = 0;
+
+    if (length > 8) {
+      if (!timeByteIs(text, 8, ".") || length == 9 || length > 18) {
+        return .Err(ParseError.Invalid);
+      }
+
+      nanosecond = timeField(text, 9, length - 9) |> try;
+
+      for (let mut digits: usize = length - 9; digits < 9; digits = digits + 1) {
+        nanosecond = nanosecond * 10;
+      }
+    }
+
+    match (Time.of(u32.fromLossy(hour), u32.fromLossy(minute), u32.fromLossy(second), u32.fromLossy(nanosecond))) {
+      | .Some(time) => { return .Ok(time); }
+      | .None => { return .Err(ParseError.OutOfRange); }
+    };
+  }
+
+  let toIso(this) { return "{this}"; }
+
+  when Show {
+    let show(this, out) {
+      timePushPadded(out, this.nanos / 3600000000000, 2);
+      String.push(out, ":");
+      timePushPadded(out, this.nanos / 60000000000 % 60, 2);
+      String.push(out, ":");
+      timePushPadded(out, this.nanos / 1000000000 % 60, 2);
+      timePushFraction(out, this.nanos % 1000000000);
+    }
+  }
+}
+
+impl DateTime = {
+  let of(date, time) {
+    return DateTime {
+      seconds: date.days * 86400 + time.nanos / 1000000000;
+      nanos: time.nanos % 1000000000;
+    };
+  }
+
+  let fromUnixSeconds(seconds) {
+    Date.fromDays(timeFloorDiv(seconds, 86400));
+    return DateTime { seconds: seconds; nanos: 0 };
+  }
+
+  let unixSeconds(this) { return this.seconds; }
+  let date(this) { return Date { days: timeFloorDiv(this.seconds, 86400) }; }
+
+  let time(this) {
+    return Time { nanos: timeFloorMod(this.seconds, 86400) * 1000000000 + this.nanos };
+  }
+
+  let year(this) { return this.date().year(); }
+  let month(this) { return this.date().month(); }
+  let day(this) { return this.date().day(); }
+  let hour(this) { return this.time().hour(); }
+  let minute(this) { return this.time().minute(); }
+  let second(this) { return this.time().second(); }
+  let nanosecond(this) { return u32.fromLossy(this.nanos); }
+  let weekday(this) { return this.date().weekday(); }
+  let dayOfYear(this) { return this.date().dayOfYear(); }
+
+  let parseIso(text) {
+    let length = String.len(text);
+
+    if (length == 0) {
+      return .Err(ParseError.Empty);
+    }
+
+    if (length < 20 || !(timeByteIs(text, 10, "T") || timeByteIs(text, 10, "t"))) {
+      return .Err(ParseError.Invalid);
+    }
+
+    let date = Date.parseIso(text.slice(0, 10) |> Option.unwrap()) |> try;
+    let mut end = length - 1;
+    let mut offset: i64 = 0;
+
+    if (!(timeByteIs(text, end, "Z") || timeByteIs(text, end, "z"))) {
+      end = length - 6;
+      let plus = timeByteIs(text, end, "+");
+
+      if (!(plus || timeByteIs(text, end, "-")) || !timeByteIs(text, end + 3, ":")) {
+        return .Err(ParseError.Invalid);
+      }
+
+      let hours = timeField(text, end + 1, 2) |> try;
+      let minutes = timeField(text, end + 4, 2) |> try;
+
+      if (hours > 23 || minutes > 59) {
+        return .Err(ParseError.OutOfRange);
+      }
+
+      offset = hours * 3600 + minutes * 60;
+
+      if (!plus) {
+        offset = -offset;
+      }
+    }
+
+    let time = Time.parseIso(text.slice(11, end) |> Option.unwrap()) |> try;
+    let at = DateTime.of(date, time);
+    let seconds = at.seconds - offset;
+    let days = timeFloorDiv(seconds, 86400);
+
+    if (days < -719162 || days > 2932896) {
+      return .Err(ParseError.OutOfRange);
+    }
+
+    return .Ok(DateTime { seconds: seconds; nanos: at.nanos });
+  }
+
+  let toIso(this) { return "{this}"; }
+
+  when Show {
+    let show(this, out) {
+      this.date().show(out);
+      String.push(out, "T");
+      this.time().show(out);
+      String.push(out, "Z");
+    }
+  }
+
+  when Sub {
+    let sub(this, other) {
+      let seconds = this.seconds - other.seconds;
+      return Duration { nanos: seconds * 1000000000 + (this.nanos - other.nanos) };
+    }
+  }
+
+  when Add<Duration> {
+    let add(this, d) {
+      let mut seconds = this.seconds + timeFloorDiv(d.nanos, 1000000000);
+      let mut nanos = this.nanos + timeFloorMod(d.nanos, 1000000000);
+
+      if (nanos >= 1000000000) {
+        seconds = seconds + 1;
+        nanos = nanos - 1000000000;
+      }
+
+      Date.fromDays(timeFloorDiv(seconds, 86400));
+      return DateTime { seconds: seconds; nanos: nanos };
+    }
+  }
+
+  when Sub<Duration> {
+    let sub(this, d) { return this + -d; }
+  }
+}
+
+// The days since 1970-01-01 of a day of the proleptic Gregorian calendar,
+// and back (H. Hinnant's `days_from_civil` and `civil_from_days`).
+let timeDaysFromCivil(year: i64, month: i64, day: i64): i64 {
+  let mut y = year;
+
+  if (month <= 2) {
+    y = y - 1;
+  }
+
+  let era = timeFloorDiv(y, 400);
+  let yearOfEra = y - era * 400;
+  let mut shifted = month + 9;
+
+  if (month > 2) {
+    shifted = month - 3;
+  }
+
+  let dayOfYear = (153 * shifted + 2) / 5 + day - 1;
+  let dayOfEra = yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100 + dayOfYear;
+  return era * 146097 + dayOfEra - 719468;
+}
+
+// The year, the day of the year counted from March 1, and the era's day
+// of `days`, from which the three fields come.
+let timeCivilYear(days: i64): i64 {
+  let z = days + 719468;
+  let era = timeFloorDiv(z, 146097);
+  let dayOfEra = z - era * 146097;
+  let yearOfEra = (dayOfEra - dayOfEra / 1460 + dayOfEra / 36524 - dayOfEra / 146096) / 365;
+  let mut year = yearOfEra + era * 400;
+
+  if (timeCivilMonth(days) <= 2) {
+    year = year + 1;
+  }
+
+  return year;
+}
+
+let timeCivilMarchDay(days: i64): i64 {
+  let z = days + 719468;
+  let era = timeFloorDiv(z, 146097);
+  let dayOfEra = z - era * 146097;
+  let yearOfEra = (dayOfEra - dayOfEra / 1460 + dayOfEra / 36524 - dayOfEra / 146096) / 365;
+  return dayOfEra - (365 * yearOfEra + yearOfEra / 4 - yearOfEra / 100);
+}
+
+let timeCivilMonth(days: i64): i64 {
+  let shifted = (5 * timeCivilMarchDay(days) + 2) / 153;
+
+  if (shifted < 10) {
+    return shifted + 3;
+  }
+
+  return shifted - 9;
+}
+
+let timeCivilDay(days: i64): i64 {
+  let dayOfYear = timeCivilMarchDay(days);
+  let shifted = (5 * dayOfYear + 2) / 153;
+  return dayOfYear - (153 * shifted + 2) / 5 + 1;
+}
+
+let timeDaysInMonth(year: i64, month: i64): i64 {
+  if (month == 2) {
+    if (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)) {
+      return 29;
+    }
+
+    return 28;
+  }
+
+  if (month == 4 || month == 6 || month == 9 || month == 11) {
+    return 30;
+  }
+
+  return 31;
+}
+
+let timeFloorDiv(a: i64, b: i64): i64 {
+  let q = a / b;
+
+  if (a % b < 0) {
+    return q - 1;
+  }
+
+  return q;
+}
+
+let timeFloorMod(a: i64, b: i64): i64 {
+  let r = a % b;
+
+  if (r < 0) {
+    return r + b;
+  }
+
+  return r;
+}
+
+// Whether the byte of `text` at `at` is `expected`.
+let timeByteIs(text: str, at: usize, expected: str): bool {
+  return match (text.slice(at, at + 1)) {
+    | .Some(part) => { part == expected }
+    | .None => { false }
+  };
+}
+
+// The `width` decimal digits of `text` from `at`; `Invalid` for anything
+// else there, a sign included.
+let timeField(text: str, at: usize, width: usize): Result<i64, ParseError> {
+  let Option.Some(part) = text.slice(at, at + width) else {
+    return .Err(ParseError.Invalid);
+  };
+
+  for (let b in String.bytes(part)) {
+    if (b < b'0' || b > b'9') {
+      return .Err(ParseError.Invalid);
+    }
+  }
+
+  return i64.parse(part);
+}
+
+// `value` in decimal, with zeros in front up to `width` digits.
+let timePushPadded(mut out: String, value: i64, width: i64): unit {
+  let mut digits = 1;
+  let mut rest = value / 10;
+
+  while (rest != 0) {
+    digits = digits + 1;
+    rest = rest / 10;
+  }
+
+  while (digits < width) {
+    String.push(out, "0");
+    digits = digits + 1;
+  }
+
+  pushSigned(out, value);
+}
+
+// A fraction of a second in nanoseconds, as `.` and its digits without
+// trailing zeros; nothing for 0.
+let timePushFraction(mut out: String, nanos: i64): unit {
+  if (nanos == 0) {
+    return;
+  }
+
+  let mut fraction = nanos;
+  let mut width = 9;
+
+  while (fraction % 10 == 0) {
+    fraction = fraction / 10;
+    width = width - 1;
+  }
+
+  String.push(out, ".");
+  timePushPadded(out, fraction, width);
+}
+
 // The CRC of a nibble (02 §07.06.12): a CRC is linear, so it is the XOR of
 // the CRCs of the nibble's set bits.
 let crcNibble(n: u32): u32 {

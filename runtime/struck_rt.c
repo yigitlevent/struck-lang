@@ -1131,6 +1131,73 @@ uint64_t struck_entropy(void)
 #endif
 }
 
+/* The clocks (02 §07.06.20), in nanoseconds. A standalone program reads
+ * the system's monotonic clock and its clock since 1970-01-01T00:00:00Z,
+ * and sleeps. A harness build reads both from `STRUCK_CLOCK` (`start,step`;
+ * 0 and 1000 when unset): each reading of either is `start` plus `step`
+ * times the readings before it, as the interpreter counts them, and a
+ * sleep returns at once (04 §11.01.06 "Run inputs"). */
+#include <errno.h>
+#include <time.h>
+
+#ifdef STRUCK_STANDALONE
+static int64_t clock_read(clockid_t clock)
+{
+  struct timespec now;
+  clock_gettime(clock, &now);
+  return (int64_t)now.tv_sec * 1000000000 + (int64_t)now.tv_nsec;
+}
+#else
+static int64_t clock_read(void)
+{
+  static uint64_t reads = 0;
+  uint64_t start = 0;
+  uint64_t step = 1000;
+  const char *given = getenv("STRUCK_CLOCK");
+  if (given != NULL)
+  {
+    char *comma = NULL;
+    start = strtoull(given, &comma, 10);
+    if (comma != NULL && *comma == ',')
+      step = strtoull(comma + 1, NULL, 10);
+  }
+  uint64_t read = __atomic_fetch_add(&reads, 1, __ATOMIC_RELAXED);
+  return (int64_t)(start + step * read);
+}
+#endif
+
+int64_t struck_clock_monotonic(void)
+{
+#ifdef STRUCK_STANDALONE
+  return clock_read(CLOCK_MONOTONIC);
+#else
+  return clock_read();
+#endif
+}
+
+int64_t struck_clock_system(void)
+{
+#ifdef STRUCK_STANDALONE
+  return clock_read(CLOCK_REALTIME);
+#else
+  return clock_read();
+#endif
+}
+
+void struck_sleep(int64_t nanos)
+{
+#ifdef STRUCK_STANDALONE
+  if (nanos <= 0)
+    return;
+  struct timespec wait = {.tv_sec = nanos / 1000000000, .tv_nsec = nanos % 1000000000};
+  while (nanosleep(&wait, &wait) != 0 && errno == EINTR)
+  {
+  }
+#else
+  (void)nanos;
+#endif
+}
+
 /* The resolver (02 §07.06.19). `struck_net_lookup` gives 0 when it found
  * the host, 1 when it is not found, 2 when the resolver timed out, 3 when
  * it can't be reached, and minus the system's error number otherwise; the

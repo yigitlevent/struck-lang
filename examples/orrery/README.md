@@ -3,7 +3,7 @@
 A small orbital-traffic simulator written in Struck. A script places stars,
 planets and ships and says how long to run. The program steps the system,
 prints a report where the script asks for one, and ends with the events of
-the run and a digest of it.
+the run and a digest of it, between the run's start and end times.
 
 ```text
 # one star, two planets, four ships

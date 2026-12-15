@@ -28,6 +28,13 @@ pub const EXIT: &str = "struck_exit";
 /// standalone program, and the next of a seeded sequence in a harness
 /// build (04 §11.01.06 "Run inputs").
 pub const ENTROPY: &str = "struck_entropy";
+/// The clocks (02 §07.06.20): the monotonic and the system clock in
+/// nanoseconds, and a sleep. A harness build reads both clocks from
+/// `STRUCK_CLOCK` and returns from a sleep at once (04 §11.01.06 "Run
+/// inputs").
+pub const CLOCK_MONOTONIC: &str = "struck_clock_monotonic";
+pub const CLOCK_SYSTEM: &str = "struck_clock_system";
+pub const SLEEP: &str = "struck_sleep";
 /// The resolver (02 §07.06.19): a lookup's status, then the addresses it
 /// found, a byte at a time. A harness build reads the run's `hosts` from
 /// `STRUCK_HOSTS` (04 §11.01.06 "Run inputs").

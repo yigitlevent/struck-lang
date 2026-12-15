@@ -575,6 +575,15 @@ pub enum ProcessOp {
     End,
 }
 
+/// `RawClock`'s operations (02 §07.06.20): the monotonic and the system
+/// clock in nanoseconds, and a sleep.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClockOp {
+    Monotonic,
+    System,
+    Sleep,
+}
+
 /// `RawNet`'s operations (02 §07.06.19): a lookup by the system's
 /// resolver, and the addresses it found, a byte at a time.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -678,6 +687,7 @@ pub enum Primitive {
     Pointer(PointerOp),
     Process(ProcessOp),
     Net(NetOp),
+    Clock(ClockOp),
     Math(MathOp),
 }
 
@@ -853,6 +863,13 @@ pub const PRIMITIVES: &[(&str, &str, Primitive)] = &[
         Primitive::Process(ProcessOp::Entropy),
     ),
     ("RawProcess", "end", Primitive::Process(ProcessOp::End)),
+    (
+        "RawClock",
+        "monotonic",
+        Primitive::Clock(ClockOp::Monotonic),
+    ),
+    ("RawClock", "system", Primitive::Clock(ClockOp::System)),
+    ("RawClock", "sleep", Primitive::Clock(ClockOp::Sleep)),
     ("RawNet", "lookup", Primitive::Net(NetOp::Lookup)),
     ("RawNet", "count", Primitive::Net(NetOp::Count)),
     (
@@ -1147,6 +1164,10 @@ pub const DERIVING_PRELUDE_TYPES: &[&str] = &[
     "IpAddress",
     "SocketAddress",
     "NetError",
+    "Duration",
+    "Date",
+    "Time",
+    "DateTime",
 ];
 
 /// The names a `@derive(…)` written from habit may give that a type has
@@ -1179,6 +1200,7 @@ pub const PRIVATE_TYPES: &[&str] = &[
     "ThreadJob",
     "RawProcess",
     "RawNet",
+    "RawClock",
 ];
 
 /// The standard-library layer of each prelude name outside `core`

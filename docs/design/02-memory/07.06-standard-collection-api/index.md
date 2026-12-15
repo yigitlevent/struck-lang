@@ -47,6 +47,7 @@ let main(): i32 {
 17. [Maps and sets](./07.06.17-maps-and-sets.md): `UnorderedMap`, `OrderedMap`, `UnorderedSet` and `OrderedSet`.
 18. [Small vectors](./07.06.18-small-vectors.md): `Vector2D`, `Vector3D` and `Vector4D` over a float.
 19. [Network addresses](./07.06.19-network-addresses.md): `IpAddress`, `SocketAddress`, their text, and `NetError`.
+20. [Time](./07.06.20-time.md): `Duration`, `Instant`, `Thread.sleep`, and the UTC calendar: `Date`, `Time` and `DateTime`.
 
 ## See also
 

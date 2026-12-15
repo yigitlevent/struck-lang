@@ -34,6 +34,7 @@ mod foreign_nominals;
 mod foreign_tables;
 mod memory;
 pub use memory::PANIC_VALUE;
+mod clock;
 mod math;
 mod net;
 mod numbers;
@@ -950,7 +951,7 @@ fn is_prelude(key: &SymbolKey) -> bool {
 /// or call methods of numbers.
 /// Their bodies are lowered, except the ones that only call themselves:
 /// those operations are compiler-known and wait for a later slice.
-const LOWERED_PRELUDE_TYPES: [&str; 68] = [
+const LOWERED_PRELUDE_TYPES: [&str; 74] = [
     "Sequence",
     "Math",
     "IpAddress",
@@ -960,6 +961,12 @@ const LOWERED_PRELUDE_TYPES: [&str; 68] = [
     "Vector2D",
     "Vector3D",
     "Vector4D",
+    "Duration",
+    "Instant",
+    "RawClock",
+    "Date",
+    "Time",
+    "DateTime",
     "Crc32",
     "Hash64",
     "Random",
@@ -2927,6 +2934,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
                         Primitive::Pointer(op) => self.raw_pointer(call, op, arguments, loc),
                         Primitive::Process(op) => self.raw_process(op, arguments, loc),
                         Primitive::Net(op) => self.raw_net(op, arguments, loc),
+                        Primitive::Clock(op) => self.raw_clock(op, arguments, loc),
                         Primitive::Math(op) => self.math(call, op, arguments, loc),
                     };
                 }
