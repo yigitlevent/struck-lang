@@ -188,6 +188,23 @@ fn rejects_missing_required_fields() {
     );
 }
 
+// 05 §14.01.08: a release names its line, `0.6` for `0.6.0` and `1` for
+// `1.2.3`.
+#[test]
+fn accepts_a_release_as_the_struck_line() {
+    for (text, line) in [("0.6.0", "0.6"), ("1.2.3", "1"), ("0.6", "0.6")] {
+        let manifest = parse_manifest(&format!(
+            r#"{{ "name": "a", "version": "0.1.0", "struck": "{text}" }}"#
+        ))
+        .expect("valid");
+        assert_eq!(
+            manifest.struck.as_ref().map(|(found, _)| found.as_str()),
+            Some(line),
+            "{text}: {manifest:?}"
+        );
+    }
+}
+
 #[test]
 fn rejects_bad_values() {
     let cases = [
@@ -205,8 +222,8 @@ fn rejects_bad_values() {
             "1",
         ),
         (
-            r#"{ "name": "a", "version": "0.1.0", "struck": "0.5.1" }"#,
-            "\"0.5.1\"",
+            r#"{ "name": "a", "version": "0.1.0", "struck": "0.5.1-beta.1" }"#,
+            "\"0.5.1-beta.1\"",
         ),
         ("[]", "[]"),
     ];

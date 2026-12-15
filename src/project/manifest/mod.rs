@@ -37,8 +37,8 @@ pub struct Manifest {
     pub name: String,
     /// A semantic version (`1.2.3`, `1.0.0-beta.1+build.5`).
     pub version: String,
-    /// The compiler release line the project is written for (`0.5`, `1`),
-    /// with the range of its value; `None` when any compiler checks it.
+    /// The compiler release line the project is written for (`0.5`, `1`;
+    /// a release such as `0.5.1` names its line), with the range of its value; `None` when any compiler checks it.
     pub struck: Option<(String, SourceRange)>,
     pub kind: ProjectKind,
     /// A triple of the target table (`layout::TARGETS`).
@@ -449,14 +449,18 @@ impl Checker {
         let version = required(self, "version").and_then(|node| self.version(node));
         let struck = field("struck").and_then(|node| {
             let text = self.string(node, "struck")?;
-            if !is_release_line(text) {
+            let line = if is_release_line(text) {
+                text.to_owned()
+            } else if is_release(text) {
+                release_line(text)
+            } else {
                 self.invalid(
                     node,
-                    format!("`struck` is `{text}`, which isn't a compiler release line such as `0.5` or `1`"),
+                    format!("`struck` is `{text}`, which isn't a compiler release line such as `0.5` or `1`, or a release such as `0.5.1`"),
                 );
                 return None;
-            }
-            Some((text.to_owned(), node_range(node)))
+            };
+            Some((line, node_range(node)))
         });
         let kind = field("kind").map_or(Some(ProjectKind::Binary), |node| self.kind(node));
         let target = field("target").map_or(
