@@ -137,6 +137,7 @@
       - [§07.06.16 `Deque`, `PriorityQueue` and `BitSet`](design/02-memory/07.06-standard-collection-api/07.06.16-deque-priority-queue-and-bit-set.md)
       - [§07.06.17 Maps and sets](design/02-memory/07.06-standard-collection-api/07.06.17-maps-and-sets.md)
       - [§07.06.18 Small vectors](design/02-memory/07.06-standard-collection-api/07.06.18-small-vectors.md)
+      - [§07.06.19 Network addresses](design/02-memory/07.06-standard-collection-api/07.06.19-network-addresses.md)
     - [§08.01 No mandatory runtime](design/02-memory/08.01-no-mandatory-runtime.md)
     - [§08.02 Standard library layers](design/02-memory/08.02-standard-library-layers/index.md)
       - [§08.02.01 Layers](design/02-memory/08.02-standard-library-layers/08.02.01-layers.md)

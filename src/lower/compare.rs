@@ -399,6 +399,54 @@ impl<'a> FnLowerer<'_, 'a> {
                     self.order_fields(x, y, element, order, done, (depth - 1, equality), span, loc)?;
                 }
             }
+            // An array compares its elements in index order: both have the
+            // same length.
+            IrType::Array(element, length) => {
+                let usize = IrType::Int(IntKind::Usize);
+                let position = self.local(usize, None);
+                self.assign(
+                    Place::local(position),
+                    Rvalue::Use(Operand::Const(Constant::Int(0, IntKind::Usize))),
+                    loc,
+                );
+                let (head, inside, after) = (self.new_block(), self.new_block(), self.new_block());
+                self.terminate(TerminatorKind::Goto(head), loc);
+                self.switch_to(head);
+                let more = self.temp(
+                    IrType::Bool,
+                    Rvalue::Compare(
+                        CmpOp::Lt,
+                        Operand::Copy(Place::local(position)),
+                        Operand::Const(Constant::Int(i128::from(length), IntKind::Usize)),
+                    ),
+                    loc,
+                );
+                self.terminate(
+                    TerminatorKind::Branch {
+                        condition: more,
+                        then: inside,
+                        otherwise: after,
+                    },
+                    loc,
+                );
+                self.switch_to(inside);
+                let mut x = a.clone();
+                x.projections.push(Projection::Index(position));
+                let mut y = b.clone();
+                y.projections.push(Projection::Index(position));
+                self.order_fields(x, y, *element, order, done, (depth - 1, equality), span, loc)?;
+                self.assign(
+                    Place::local(position),
+                    Rvalue::Binary(
+                        BinOp::Add,
+                        Operand::Copy(Place::local(position)),
+                        Operand::Const(Constant::Int(1, IntKind::Usize)),
+                    ),
+                    loc,
+                );
+                self.terminate(TerminatorKind::Goto(head), loc);
+                self.switch_to(after);
+            }
             // A `String` compares as the text it holds: a `&str` over its
             // buffer (field 0) and length (field 1).
             IrType::Named(index)

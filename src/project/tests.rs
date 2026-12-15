@@ -565,6 +565,44 @@ fn rejects_thread_spawn_without_the_concurrent_layer() {
     }
 }
 
+// 02 §08.02.01: the address types are the `net` layer's, so a project
+// that leaves it out sees none of them.
+#[test]
+fn rejects_addresses_without_the_net_layer() {
+    let project = TempProject::with_source(
+        "layers-net",
+        "let main(): i32 {\n\
+           let at = SocketAddress { address: IpAddress.V4 { bytes: [127, 0, 0, 1] }; port: 80 };\n\
+           let failed: NetError = NetError.NotFound;\n\
+           return 0;\n\
+         }",
+    );
+    project.write(
+        "struck.json",
+        r#"{ "name": "demo", "version": "0.1.0", "stl": ["alloc", "collections", "io"] }"#,
+    );
+    let diagnostics = diagnostics_of(&project);
+    let layered: Vec<&str> = diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == "M0007")
+        .map(|diagnostic| diagnostic.message.as_str())
+        .collect();
+    for name in ["SocketAddress", "IpAddress", "NetError"] {
+        assert!(
+            layered
+                .iter()
+                .any(|message| message.contains(&format!("`{name}`")) && message.contains("`net`")),
+            "{name}: {layered:?}"
+        );
+    }
+    project.write(
+        "struck.json",
+        r#"{ "name": "demo", "version": "0.1.0", "stl": ["net"] }"#,
+    );
+    let diagnostics = diagnostics_of(&project);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
 #[test]
 fn rejects_parallel_for_without_the_concurrent_layer() {
     let source = "let fill(mut out: Vec<i64>, n: usize) {\n\
@@ -663,7 +701,7 @@ fn rejects_io_error_without_the_io_layer() {
 /// The prelude's diagnostics when it holds only the `loaded` layers.
 fn prelude_diagnostics(
     project: &TempProject,
-    loaded: [bool; 5],
+    loaded: [bool; crate::project::LAYER_COUNT],
 ) -> Vec<crate::diagnostic::Diagnostic> {
     let mut loaded_project = crate::project::load_project(&project.0).expect("the project loads");
     let (schema, code) = crate::project::layered_prelude(loaded);

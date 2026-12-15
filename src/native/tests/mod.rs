@@ -175,8 +175,9 @@ fn compare_printing(
 
 /// What a native run is given for the interpreter's `inputs`: the lines
 /// on standard input, the files in its folder, the arguments and the
-/// variables, and the clock and the entropy seed as `STRUCK_CLOCK`
-/// (`start,step`) and `STRUCK_ENTROPY`, which only a harness build reads
+/// variables, the clock and the entropy seed as `STRUCK_CLOCK`
+/// (`start,step`) and `STRUCK_ENTROPY`, and the hosts as `STRUCK_HOSTS` (a
+/// line a host: its name, then its addresses), which only a harness build reads
 /// (04 §11.01.06 "Run inputs").
 fn process_inputs(inputs: &RunInputs) -> ProcessInputs {
     let mut environment: Vec<(String, String)> = inputs
@@ -189,6 +190,17 @@ fn process_inputs(inputs: &RunInputs) -> ProcessInputs {
         format!("{},{}", inputs.clock.start, inputs.clock.step),
     ));
     environment.push(("STRUCK_ENTROPY".to_owned(), inputs.entropy.to_string()));
+    let hosts: Vec<String> = inputs
+        .hosts
+        .iter()
+        .map(|(name, addresses)| {
+            std::iter::once(name.as_str())
+                .chain(addresses.iter().map(String::as_str))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect();
+    environment.push(("STRUCK_HOSTS".to_owned(), hosts.join("\n")));
     ProcessInputs {
         stdin: inputs
             .lines

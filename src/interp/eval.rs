@@ -16,6 +16,7 @@ mod convert;
 mod derived;
 mod fused;
 mod math;
+mod net;
 mod pointer;
 mod process;
 pub(super) mod sequence;
@@ -1574,6 +1575,19 @@ impl<'a> Interpreter<'a> {
         }) {
             value = receiver_head(&target)?;
             place = target;
+        }
+        // A `str` parameter given a `String` holds the `String`: a method
+        // `String` lacks is `str`'s, on its text (02 §07.06.15).
+        if matches!(&value, Value::Record { ty, .. } if crate::typecheck::is_prelude_type(ty, "String"))
+            && self.method_for(&value, name).is_none()
+            && self.method_for(&Value::Str("".into()), name).is_some()
+        {
+            let text = self.text_of(&Value::Ref(place))?;
+            value = Value::Str(text.clone().into());
+            place = Place {
+                slot: slot(Value::Str(text.into())),
+                path: Vec::new(),
+            };
         }
         // The receiver type's impl (a builtin type's too), else a blanket
         // impl's, else a scalar's built-in method.

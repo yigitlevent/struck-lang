@@ -22,7 +22,7 @@ The work still to do, in order. The design documents in [`docs/design/`](../desi
 | Standard library | [Hashing, random numbers and cryptography](02-standard-library.md#hashing-random-numbers-and-cryptography) | Checksums, generators, identifiers and the cryptographic primitives. | 2 |
 | Standard library | [Files, console and processes](02-standard-library.md#files-console-and-processes) | Readers and writers, files, paths, the console, the process and its children. | 7 |
 | Standard library | [Time](02-standard-library.md#time) | Instants, durations, dates and time zones. | 2 |
-| Standard library | [Network](02-standard-library.md#network) | Addresses, sockets and the poller. | 4 |
+| Standard library | [Network](02-standard-library.md#network) | Sockets and the poller. | 3 |
 | Official packages | [Data format packages](03-official-packages.md#data-format-packages) | Configuration and document formats, binary formats, serialization, compression and archives. | 8 |
 | Official packages | [Network and web packages](03-official-packages.md#network-and-web-packages) | URLs, TLS, QUIC, HTTP, WebSocket, email and port mapping. | 8 |
 | Official packages | [Database packages](03-official-packages.md#database-packages) | SQLite and PostgreSQL. | 2 |
@@ -31,7 +31,7 @@ The work still to do, in order. The design documents in [`docs/design/`](../desi
 | Official packages | [Game and simulation packages](03-official-packages.md#game-and-simulation-packages) | Grids, noise, spatial structures and Steam. | 4 |
 | Concurrency | [Concurrency](04-concurrency.md) | Message passing, tasks, signals, atomics and thread tools. | 6 |
 | Performance | [Performance](05-performance.md) | Optimizations the compiler guarantees or reports, and the benchmark thresholds that check them. | 10 |
-| Targets | [Targets](06-targets.md) | More native targets, WebAssembly, JavaScript interop and the platform layer. | 8 |
+| Targets | [Targets](06-targets.md) | More native targets, WebAssembly, JavaScript interop and the platform layer. | 9 |
 | Tooling | [Semantic model and agents](07-tooling.md#semantic-model-and-agents) | SAI operations, what the model holds, and the adapters agents use. | 5 |
 | Tooling | [Testing](07-tooling.md#testing) | What `struck test` runs, generates, reports and measures. | 8 |
 | Tooling | [Commands and distribution](07-tooling.md#commands-and-distribution) | The package manager, the remaining commands, the debugger and installers. | 10 |

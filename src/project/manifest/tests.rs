@@ -291,12 +291,12 @@ fn accepts_each_repository_url_form() {
 
 #[test]
 fn rejects_wasm_and_unknown_stl_layers() {
-    let found = errors(r#"{ "name": "a", "version": "0.1.0", "stl": ["io", "wasm", "net"] }"#);
+    let found = errors(r#"{ "name": "a", "version": "0.1.0", "stl": ["io", "wasm", "gpu"] }"#);
     assert_eq!(
         found,
         vec![
             ("M0005".to_owned(), "\"wasm\"".to_owned()),
-            ("M0005".to_owned(), "\"net\"".to_owned())
+            ("M0005".to_owned(), "\"gpu\"".to_owned())
         ],
         "{found:?}"
     );

@@ -1131,6 +1131,148 @@ uint64_t struck_entropy(void)
 #endif
 }
 
+/* The resolver (02 §07.06.19). `struck_net_lookup` gives 0 when it found
+ * the host, 1 when it is not found, 2 when the resolver timed out, 3 when
+ * it can't be reached, and minus the system's error number otherwise; the
+ * thread keeps the addresses it found, at most `NET_MOST`, for the other
+ * calls. A standalone program asks the system; a harness build reads the
+ * run's `hosts` from `STRUCK_HOSTS`, a line a host: its name, then its
+ * addresses, split by spaces (04 §11.01.06 "Run inputs"). */
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+
+#define NET_MOST 64
+
+static _Thread_local struct
+{
+  uint8_t length;
+  uint8_t bytes[16];
+} net_found[NET_MOST];
+static _Thread_local uint64_t net_count;
+
+static void net_keep(uint8_t length, const void *bytes)
+{
+  if (net_count == NET_MOST)
+    return;
+  net_found[net_count].length = length;
+  memcpy(net_found[net_count].bytes, bytes, length);
+  net_count += 1;
+}
+
+#ifndef STRUCK_STANDALONE
+/* Keeps the address `text` (of `length` bytes) names; a text that isn't an
+ * address is left out, as the interpreter leaves it out. */
+static void net_keep_text(const char *text, size_t length)
+{
+  char address[64];
+  uint8_t bytes[16];
+  if (length == 0 || length >= sizeof address)
+    return;
+  memcpy(address, text, length);
+  address[length] = 0;
+  if (inet_pton(AF_INET, address, bytes) == 1)
+    net_keep(4, bytes);
+  else if (inet_pton(AF_INET6, address, bytes) == 1)
+    net_keep(16, bytes);
+}
+#endif
+
+int32_t struck_net_lookup(const char *host, int64_t length)
+{
+  net_count = 0;
+  if (length < 0 || memchr(host, 0, (size_t)length) != NULL)
+    return 1;
+#ifdef STRUCK_STANDALONE
+  char *name = malloc((size_t)length + 1);
+  if (name == NULL)
+    return -ENOMEM;
+  memcpy(name, host, (size_t)length);
+  name[length] = 0;
+  struct addrinfo hints;
+  memset(&hints, 0, sizeof hints);
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  struct addrinfo *list = NULL;
+  int code = getaddrinfo(name, NULL, &hints, &list);
+  free(name);
+  switch (code)
+  {
+  case 0:
+    break;
+  case EAI_NONAME:
+#ifdef EAI_NODATA
+  case EAI_NODATA:
+#endif
+#ifdef EAI_ADDRFAMILY
+  case EAI_ADDRFAMILY:
+#endif
+    return 1;
+  case EAI_AGAIN:
+    return 2;
+  case EAI_SYSTEM:
+    return errno == 0 ? 3 : -errno;
+  case EAI_MEMORY:
+    return -ENOMEM;
+  default:
+    return 3;
+  }
+  for (struct addrinfo *at = list; at != NULL; at = at->ai_next)
+  {
+    if (at->ai_family == AF_INET)
+      net_keep(4, &((struct sockaddr_in *)at->ai_addr)->sin_addr);
+    else if (at->ai_family == AF_INET6)
+      net_keep(16, &((struct sockaddr_in6 *)at->ai_addr)->sin6_addr);
+  }
+  freeaddrinfo(list);
+  return 0;
+#else
+  const char *line = getenv("STRUCK_HOSTS");
+  while (line != NULL && *line != 0)
+  {
+    const char *end = strchr(line, '\n');
+    if (end == NULL)
+      end = line + strlen(line);
+    const char *name_end = memchr(line, ' ', (size_t)(end - line));
+    if (name_end == NULL)
+      name_end = end;
+    if ((int64_t)(name_end - line) == length && memcmp(line, host, (size_t)length) == 0)
+    {
+      const char *text = name_end;
+      while (text < end)
+      {
+        text += 1;
+        const char *stop = memchr(text, ' ', (size_t)(end - text));
+        if (stop == NULL)
+          stop = end;
+        net_keep_text(text, (size_t)(stop - text));
+        text = stop;
+      }
+      return 0;
+    }
+    line = *end == 0 ? end : end + 1;
+  }
+  return 1;
+#endif
+}
+
+uint64_t struck_net_count(void)
+{
+  return net_count;
+}
+
+uint64_t struck_net_address_length(uint64_t index)
+{
+  return net_found[index].length;
+}
+
+uint8_t struck_net_address_byte(uint64_t index, uint64_t at)
+{
+  return net_found[index].bytes[at];
+}
+
 /* `Process.exit(code)`: writes what is buffered and ends the process; no
  * destructor runs. */
 _Noreturn void struck_exit(int32_t code)

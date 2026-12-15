@@ -122,15 +122,17 @@ pub enum StlLayer {
     Io,
     Platform,
     Concurrent,
+    Net,
 }
 
 impl StlLayer {
-    pub const ALL: [StlLayer; 5] = [
+    pub const ALL: [StlLayer; 6] = [
         StlLayer::Alloc,
         StlLayer::Collections,
         StlLayer::Io,
         StlLayer::Platform,
         StlLayer::Concurrent,
+        StlLayer::Net,
     ];
 
     pub fn name(self) -> &'static str {
@@ -140,6 +142,7 @@ impl StlLayer {
             StlLayer::Io => "io",
             StlLayer::Platform => "platform",
             StlLayer::Concurrent => "concurrent",
+            StlLayer::Net => "net",
         }
     }
 }

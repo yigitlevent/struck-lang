@@ -46,6 +46,7 @@ let main(): i32 {
 16. [`Deque`, `PriorityQueue` and `BitSet`](./07.06.16-deque-priority-queue-and-bit-set.md): the ring buffer, the binary heap, the bit set and `Reverse`.
 17. [Maps and sets](./07.06.17-maps-and-sets.md): `UnorderedMap`, `OrderedMap`, `UnorderedSet` and `OrderedSet`.
 18. [Small vectors](./07.06.18-small-vectors.md): `Vector2D`, `Vector3D` and `Vector4D` over a float.
+19. [Network addresses](./07.06.19-network-addresses.md): `IpAddress`, `SocketAddress`, their text, and `NetError`.
 
 ## See also
 

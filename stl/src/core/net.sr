@@ -1,0 +1,469 @@
+// The `net` layer of the standard library (02 §08.02): the bodies of the
+// methods `types/core/net.srd` declares.
+
+impl IpAddress = {
+  let parse(text) {
+    if (String.len(text) == 0) {
+      return .Err(ParseError.Empty);
+    }
+
+    if (text.contains(":")) {
+      return .Ok(IpAddress.V6 { bytes: netParseV6(text) |> try });
+    }
+
+    return .Ok(IpAddress.V4 { bytes: netParseV4(text) |> try });
+  }
+
+  let isLoopback(this) {
+    return match (this) {
+      | .V4 { bytes } => { bytes[0] == 127 }
+      | .V6 { bytes } => { netZeroUpTo(bytes, 15) && bytes[15] == 1 }
+    };
+  }
+
+  let isPrivate(this) {
+    return match (this) {
+      | .V4 { bytes } => {
+          bytes[0] == 10
+            || (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31)
+            || (bytes[0] == 192 && bytes[1] == 168)
+        }
+      | .V6 { bytes } => {
+          bytes[0] == 252 || bytes[0] == 253
+        }
+    };
+  }
+
+  let isUnspecified(this) {
+    return match (this) {
+      | .V4 { bytes } => { bytes[0] == 0 && bytes[1] == 0 && bytes[2] == 0 && bytes[3] == 0 }
+      | .V6 { bytes } => { netZeroUpTo(bytes, 16) }
+    };
+  }
+
+  let isMulticast(this) {
+    return match (this) {
+      | .V4 { bytes } => { bytes[0] >= 224 && bytes[0] <= 239 }
+      | .V6 { bytes } => { bytes[0] == 255 }
+    };
+  }
+
+  when Ord {
+    let cmp(this, other) {
+      return match (this) {
+        | .V4 { bytes } => {
+            match (other) {
+              | .V4 { bytes: theirs } => { netV4Number(bytes).cmp(netV4Number(theirs)) }
+              | .V6 { bytes: theirs } => { Ordering.Less }
+            }
+          }
+        | .V6 { bytes } => {
+            match (other) {
+              | .V4 { bytes: theirs } => { Ordering.Greater }
+              | .V6 { bytes: theirs } => { netCompareV6(bytes, theirs) }
+            }
+          }
+      };
+    }
+  }
+
+  when Show {
+    let show(this, out) {
+      match (this) {
+        | .V4 { bytes } => { netShowV4(out, bytes[0], bytes[1], bytes[2], bytes[3]); }
+        | .V6 { bytes } => { netShowV6(out, bytes); }
+      };
+    }
+  }
+}
+
+impl SocketAddress = {
+  let parse(text) {
+    if (String.len(text) == 0) {
+      return .Err(ParseError.Empty);
+    }
+
+    if (text.startsWith("[")) {
+      let Option.Some(close) = text.find("]:") else { return .Err(ParseError.Invalid); };
+      let inner = text.slice(1, close) |> Option.unwrap();
+      let port = netParsePort(text.slice(close + 2, String.len(text)) |> Option.unwrap()) |> try;
+
+      return .Ok(SocketAddress {
+        address: IpAddress.V6 { bytes: netParseV6(inner) |> try };
+        port: port;
+      });
+    }
+
+    let Option.Some(colon) = text.find(":") else { return .Err(ParseError.Invalid); };
+    let host = text.slice(0, colon) |> Option.unwrap();
+    let port = netParsePort(text.slice(colon + 1, String.len(text)) |> Option.unwrap()) |> try;
+
+    return .Ok(SocketAddress {
+      address: IpAddress.V4 { bytes: netParseV4(host) |> try };
+      port: port;
+    });
+  }
+
+  when Show {
+    let show(this, out) {
+      match (this.address) {
+        | .V4 { bytes } => {
+            netShowV4(out, bytes[0], bytes[1], bytes[2], bytes[3]);
+          }
+        | .V6 { bytes } => {
+            String.push(out, "[");
+            netShowV6(out, bytes);
+            String.push(out, "]");
+          }
+      };
+
+      String.push(out, ":");
+      this.port.show(out);
+    }
+  }
+}
+
+impl Net = {
+  let lookup(host, port) {
+    match (IpAddress.parse(host)) {
+      | .Ok { value } => {
+          let mut found: Vec<SocketAddress> = Vec.new();
+          Vec.push(mut found, SocketAddress { address: value; port: port });
+          return .Ok(found);
+        }
+      | .Err { error } => {}
+    };
+
+    let status = RawNet.lookup(host);
+
+    if (status != 0) {
+      return .Err(netLookupError(status));
+    }
+
+    let mut found: Vec<SocketAddress> = Vec.new();
+    let count = RawNet.count();
+
+    for (let mut index: usize = 0; index < count; index = index + 1) {
+      let address = netFoundAddress(index);
+      Vec.push(mut found, SocketAddress { address: address; port: port });
+    }
+
+    return .Ok(found);
+  }
+}
+
+// Compiler-known: the interpreter and the C runtime implement these, and
+// the bodies never run.
+impl RawNet = {
+  let lookup(host) { return RawNet.lookup(host); }
+  let count() { return RawNet.count(); }
+  let addressLength(index) { return RawNet.addressLength(index); }
+  let addressByte(index, at) { return RawNet.addressByte(index, at); }
+}
+
+// The address at `index` of those the last `RawNet.lookup` found.
+let netFoundAddress(index: usize): IpAddress {
+  if (RawNet.addressLength(index) == 4) {
+    let mut bytes: Array<u8, 4> = Array.filled(0u8);
+
+    for (let mut at: usize = 0; at < 4; at = at + 1) {
+      bytes[at] = RawNet.addressByte(index, at);
+    }
+
+    return IpAddress.V4 { bytes: bytes };
+  }
+
+  let mut bytes: Array<u8, 16> = Array.filled(0u8);
+
+  for (let mut at: usize = 0; at < 16; at = at + 1) {
+    bytes[at] = RawNet.addressByte(index, at);
+  }
+
+  return IpAddress.V6 { bytes: bytes };
+}
+
+// The error a `RawNet.lookup` status stands for.
+let netLookupError(status: i32): NetError {
+  if (status == 1) {
+    return NetError.NotFound;
+  }
+  else if (status == 2) {
+    return NetError.TimedOut;
+  }
+  else if (status == 3) {
+    return NetError.Unreachable;
+  }
+
+  return NetError.Io { error: IoError.Other { code: 0 - status } };
+}
+
+// The decimal text of a port: `Empty` and a sign are `Invalid`, past
+// 65535 is `OutOfRange`.
+let netParsePort(text: str): Result<u16, ParseError> {
+  if (String.len(text) == 0 || !netAllDigits(text)) {
+    return .Err(ParseError.Invalid);
+  }
+
+  return u16.parse(text);
+}
+
+let netAllDigits(text: str): bool {
+  for (let b in String.bytes(text)) {
+    if (b < b'0' || b > b'9') {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+// Four decimal parts, each 0 to 255 with no leading zero.
+let netParseV4(text: str): Result<Array<u8, 4>, ParseError> {
+  let mut bytes: Array<u8, 4> = [0, 0, 0, 0];
+  let mut count: usize = 0;
+
+  for (let part in String.split(text, ".")) {
+    if (count == 4 || String.len(part) == 0 || !netAllDigits(part) || (String.len(part) > 1 && part.startsWith("0"))) {
+      return .Err(ParseError.Invalid);
+    }
+
+    bytes[count] = u8.parse(part) |> try;
+    count = count + 1;
+  }
+
+  if (count != 4) {
+    return .Err(ParseError.Invalid);
+  }
+
+  return .Ok(bytes);
+}
+
+// Eight groups of one to four hex digits, a `::` standing for one or more
+// zero groups, and a v4 address in place of the last two.
+let netParseV6(text: str): Result<Array<u8, 16>, ParseError> {
+  let mut head: Array<u16, 8> = [0, 0, 0, 0, 0, 0, 0, 0];
+  let mut tail: Array<u16, 8> = [0, 0, 0, 0, 0, 0, 0, 0];
+  let mut heads: usize = 0;
+  let mut tails: usize = 0;
+
+  match (text.find("::")) {
+    | .Some(at) => {
+        let before = text.slice(0, at) |> Option.unwrap();
+        let after = text.slice(at + 2, String.len(text)) |> Option.unwrap();
+
+        if (after.contains("::")) {
+        return .Err(ParseError.Invalid);
+      }
+
+        heads = netParseGroups(before, false, mut head) |> try;
+        tails = netParseGroups(after, true, mut tail) |> try;
+
+        if (heads + tails > 7) {
+        return .Err(ParseError.Invalid);
+      }
+      }
+    | .None => {
+        heads = netParseGroups(text, true, mut head) |> try;
+
+        if (heads != 8) {
+        return .Err(ParseError.Invalid);
+      }
+      }
+  };
+
+  let mut bytes: Array<u8, 16> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+  for (let i in 0..heads) {
+    bytes[2 * i] = u8.fromLossy(head[i] >> 8);
+    bytes[2 * i + 1] = u8.fromLossy(head[i] & 255);
+  }
+
+  for (let i in 0..tails) {
+    let at = 8 - tails + i;
+    bytes[2 * at] = u8.fromLossy(tail[i] >> 8);
+    bytes[2 * at + 1] = u8.fromLossy(tail[i] & 255);
+  }
+
+  return .Ok(bytes);
+}
+
+// The groups of `text` into `groups`, and how many; an empty `text` has
+// none. A v4 address may end the text when `last`, as two groups.
+let netParseGroups(text: str, last: bool, mut groups: Array<u16, 8>): Result<usize, ParseError> {
+  if (String.len(text) == 0) {
+    return .Ok(0);
+  }
+
+  let mut count: usize = 0;
+  let mut ended = false;
+
+  for (let part in String.split(text, ":")) {
+    if (ended || count == 8) {
+      return .Err(ParseError.Invalid);
+    }
+
+    if (part.contains(".")) {
+      if (!last || count > 6) {
+        return .Err(ParseError.Invalid);
+      }
+
+      let v4 = netParseV4(part) |> try;
+      groups[count] = u16.from(v4[0]) << 8 | u16.from(v4[1]);
+      groups[count + 1] = u16.from(v4[2]) << 8 | u16.from(v4[3]);
+      count = count + 2;
+      ended = true;
+    }
+    else {
+      groups[count] = netParseHexGroup(part) |> try;
+      count = count + 1;
+    }
+  }
+
+  return .Ok(count);
+}
+
+let netParseHexGroup(text: str): Result<u16, ParseError> {
+  if (String.len(text) == 0 || String.len(text) > 4) {
+    return .Err(ParseError.Invalid);
+  }
+
+  let mut value: u16 = 0;
+
+  for (let b in String.bytes(text)) {
+    let digit = if (b >= b'0' && b <= b'9') {
+      b - b'0'
+    }
+    else if (b >= b'a' && b <= b'f') {
+      b - b'a' + 10
+    }
+    else if (b >= b'A' && b <= b'F') {
+      b - b'A' + 10
+    }
+    else {
+      return .Err(ParseError.Invalid);
+    };
+
+    value = value << 4 | u16.from(digit);
+  }
+
+  return .Ok(value);
+}
+
+// The four bytes as one number, most significant first.
+let netV4Number(bytes: Array<u8, 4>): u32 {
+  return
+    u32.from(bytes[0]) << 24
+    | u32.from(bytes[1]) << 16
+    | u32.from(bytes[2]) << 8
+    | u32.from(bytes[3]);
+}
+
+// The bytes of `a` and `b`, compared in order.
+let netCompareV6(a: Array<u8, 16>, b: Array<u8, 16>): Ordering {
+  for (let i in 0..16) {
+    if (a[i] != b[i]) {
+      return a[i].cmp(b[i]);
+    }
+  }
+
+  return Ordering.Equal;
+}
+
+// Whether the bytes before `end` are all zero.
+let netZeroUpTo(bytes: Array<u8, 16>, end: usize): bool {
+  for (let i in 0..end) {
+    if (bytes[i] != 0) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+let netShowV4(mut out: String, a: u8, b: u8, c: u8, d: u8): unit {
+  a.show(out);
+  String.push(out, ".");
+  b.show(out);
+  String.push(out, ".");
+  c.show(out);
+  String.push(out, ".");
+  d.show(out);
+}
+
+// RFC 5952: lower-case hex without leading zeros, the longest run of two
+// or more zero groups (the first of equal runs) as `::`, and a v4-mapped
+// address with its v4 text.
+let netShowV6(mut out: String, bytes: Array<u8, 16>): unit {
+  if (netZeroUpTo(bytes, 10) && bytes[10] == 255 && bytes[11] == 255) {
+    String.push(out, "::ffff:");
+    netShowV4(out, bytes[12], bytes[13], bytes[14], bytes[15]);
+    return;
+  }
+
+  let mut groups: Array<u16, 8> = [0, 0, 0, 0, 0, 0, 0, 0];
+
+  for (let i in 0..8) {
+    groups[i] = u16.from(bytes[2 * i]) << 8 | u16.from(bytes[2 * i + 1]);
+  }
+
+  let mut best: usize = 0;
+  let mut bestLength: usize = 0;
+  let mut run: usize = 0;
+
+  for (let i in 0..8) {
+    if (groups[i] == 0) {
+      run = run + 1;
+
+      if (run > bestLength) {
+        bestLength = run;
+        best = i + 1 - run;
+      }
+    }
+    else {
+      run = 0;
+    }
+  }
+
+  if (bestLength < 2) {
+    bestLength = 0;
+    best = 8;
+  }
+
+  let mut i: usize = 0;
+
+  while (i < 8) {
+    if (i == best) {
+      String.push(out, "::");
+      i = i + bestLength;
+    }
+    else {
+      if (i > 0 && i != best + bestLength) {
+        String.push(out, ":");
+      }
+
+      netShowHex(out, groups[i]);
+      i = i + 1;
+    }
+  }
+}
+
+let netShowHex(mut out: String, value: u16): unit {
+  let digits = "0123456789abcdef";
+  let mut shift: u32 = 12;
+  let mut started = false;
+
+  while (true) {
+    let digit = usize.from((value >> shift) & 15);
+
+    if (digit != 0 || started || shift == 0) {
+      String.push(out, digits.slice(digit, digit + 1) |> Option.unwrap());
+      started = true;
+    }
+
+    if (shift == 0) {
+      return;
+    }
+
+    shift = shift - 4;
+  }
+}

@@ -1,5 +1,5 @@
 //! A run's inputs (04 §11.01.06 "Run inputs"): the console lines, files,
-//! arguments, environment variables, clock and entropy seed the `io`
+//! arguments, environment variables, clock, entropy seed and hosts the `io`
 //! operations read in the reference interpreter, so an interpreted and a
 //! native run of a program that reads give the same result.
 
@@ -23,6 +23,9 @@ pub(crate) struct RunInputs {
     pub clock: Clock,
     /// The seed every entropy read starts from.
     pub entropy: u64,
+    /// The resolver: each name's addresses, as text, in the order a
+    /// lookup gives them (02 §07.06.19).
+    pub hosts: BTreeMap<String, Vec<String>>,
 }
 
 /// A clock that starts at `start` nanoseconds and moves `step` at each
@@ -58,6 +61,8 @@ pub(crate) struct Inputs {
     clock_reads: u64,
     entropy_reads: u64,
     changed: BTreeSet<String>,
+    /// The addresses of the last lookup, read a byte at a time.
+    found: Vec<Vec<u8>>,
 }
 
 // The `io` operations that read these are each their own roadmap row;
@@ -118,6 +123,32 @@ impl Inputs {
         let now = start.saturating_add(step.saturating_mul(self.clock_reads));
         self.clock_reads += 1;
         now
+    }
+
+    /// The addresses `host` names, each as its bytes (4 for v4, 16 for
+    /// v6); `NotFound` when the `hosts` input doesn't name it. A text that
+    /// isn't an address is left out, as the C runtime's harness build
+    /// leaves it out.
+    pub(crate) fn lookup(&self, host: &str) -> Result<Vec<Vec<u8>>, InputError> {
+        let texts = self.given.hosts.get(host).ok_or(InputError::NotFound)?;
+        Ok(texts
+            .iter()
+            .filter_map(|text| match text.parse::<std::net::IpAddr>().ok()? {
+                std::net::IpAddr::V4(address) => Some(address.octets().to_vec()),
+                std::net::IpAddr::V6(address) => Some(address.octets().to_vec()),
+            })
+            .collect())
+    }
+
+    /// Looks `host` up and keeps its addresses for `found`.
+    pub(crate) fn resolve(&mut self, host: &str) -> Result<(), InputError> {
+        self.found = self.lookup(host)?;
+        Ok(())
+    }
+
+    /// The addresses the last `resolve` found.
+    pub(crate) fn found(&self) -> &[Vec<u8>] {
+        &self.found
     }
 
     pub(crate) fn entropy(&self) -> u64 {

@@ -538,7 +538,9 @@ fn accepts_pattern_bindings_declared_at_their_own_names() {
                     name: local,
                     declaration,
                     node,
-                } if local == name => Some((declaration.clone(), *node)),
+                } if local == name && declaration.path == "src/main.sr" => {
+                    Some((declaration.clone(), *node))
+                }
                 _ => None,
             })
             .unwrap_or_else(|| panic!("no local reference to `{name}`"))

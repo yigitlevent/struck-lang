@@ -29,6 +29,7 @@ pub(super) fn is_collection(ty: &SymbolKey) -> bool {
         "RawCell",
         "RawThread",
         "RawProcess",
+        "RawNet",
         "Math",
         "Pointer",
         "PointerMut",
@@ -718,6 +719,7 @@ impl<'a> Interpreter<'a> {
                 Primitive::Thread(op) => self.raw_thread(op, values, range),
                 Primitive::Pointer(op) => self.raw_pointer(op, values),
                 Primitive::Process(op) => self.raw_process(op, values, range),
+                Primitive::Net(op) => self.raw_net(op, values),
                 Primitive::Math(op) => self.math(call, op, values, range),
             };
         }

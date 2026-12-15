@@ -28,6 +28,13 @@ pub const EXIT: &str = "struck_exit";
 /// standalone program, and the next of a seeded sequence in a harness
 /// build (04 §11.01.06 "Run inputs").
 pub const ENTROPY: &str = "struck_entropy";
+/// The resolver (02 §07.06.19): a lookup's status, then the addresses it
+/// found, a byte at a time. A harness build reads the run's `hosts` from
+/// `STRUCK_HOSTS` (04 §11.01.06 "Run inputs").
+pub const NET_LOOKUP: &str = "struck_net_lookup";
+pub const NET_COUNT: &str = "struck_net_count";
+pub const NET_ADDRESS_LENGTH: &str = "struck_net_address_length";
+pub const NET_ADDRESS_BYTE: &str = "struck_net_address_byte";
 /// Writes a float's text (02 §07.06) and gives its length in bytes.
 pub const FLOAT_TEXT: &str = "struck_float_text";
 /// Writes a float's text with a set number of decimals (02 §07.06.14) and

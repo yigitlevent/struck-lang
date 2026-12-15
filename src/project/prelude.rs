@@ -149,11 +149,20 @@ pub const PRELUDE_NAMES: &[&str] = &[
     "RwLock",
     "ReadGuard",
     "WriteGuard",
+    "IpAddress",
+    "SocketAddress",
+    "NetError",
+    "Net",
+    "RawNet",
 ];
+
+/// How many layers [`PRELUDE_LAYERS`] names.
+pub const LAYER_COUNT: usize = 6;
 
 /// The standard library's layers (02 §08.02), in the order their files join
 /// into the prelude's text.
-pub const PRELUDE_LAYERS: [&str; 5] = ["core", "alloc", "collections", "io", "concurrent"];
+pub const PRELUDE_LAYERS: [&str; LAYER_COUNT] =
+    ["core", "alloc", "collections", "io", "concurrent", "net"];
 
 /// The prelude's declarations: the layer files of `stl/types/core/`, joined
 /// in the order of [`PRELUDE_LAYERS`].
@@ -163,6 +172,7 @@ const PRELUDE_SOURCE: &str = concat!(
     include_str!("../../stl/types/core/collections.srd"),
     include_str!("../../stl/types/core/io.srd"),
     include_str!("../../stl/types/core/concurrent.srd"),
+    include_str!("../../stl/types/core/net.srd"),
 );
 
 /// The prelude's method bodies: the layer files of `stl/src/core/`, joined
@@ -173,39 +183,43 @@ const PRELUDE_CODE: &str = concat!(
     include_str!("../../stl/src/core/collections.sr"),
     include_str!("../../stl/src/core/io.sr"),
     include_str!("../../stl/src/core/concurrent.sr"),
+    include_str!("../../stl/src/core/net.sr"),
 );
 
 /// Each layer's declarations, in the order of [`PRELUDE_LAYERS`].
-pub(super) const SCHEMA_LAYERS: [&str; 5] = [
+pub(super) const SCHEMA_LAYERS: [&str; LAYER_COUNT] = [
     include_str!("../../stl/types/core/core.srd"),
     include_str!("../../stl/types/core/alloc.srd"),
     include_str!("../../stl/types/core/collections.srd"),
     include_str!("../../stl/types/core/io.srd"),
     include_str!("../../stl/types/core/concurrent.srd"),
+    include_str!("../../stl/types/core/net.srd"),
 ];
 
 /// Each layer's method bodies, in the order of [`PRELUDE_LAYERS`].
-const CODE_LAYERS: [&str; 5] = [
+const CODE_LAYERS: [&str; LAYER_COUNT] = [
     include_str!("../../stl/src/core/core.sr"),
     include_str!("../../stl/src/core/alloc.sr"),
     include_str!("../../stl/src/core/collections.sr"),
     include_str!("../../stl/src/core/io.sr"),
     include_str!("../../stl/src/core/concurrent.sr"),
+    include_str!("../../stl/src/core/net.sr"),
 ];
 
 /// The layers each layer's text names, so that loading it loads them too
 /// (02 §08.02 "Layer needs").
-pub const LAYER_NEEDS: [(&str, &[&str]); 5] = [
+pub const LAYER_NEEDS: [(&str, &[&str]); LAYER_COUNT] = [
     ("core", &["alloc", "collections"]),
     ("alloc", &["core"]),
     ("collections", &["core", "alloc"]),
     ("io", &["core", "alloc", "collections"]),
     ("concurrent", &["core", "alloc", "collections"]),
+    ("net", &["core", "alloc", "collections", "io"]),
 ];
 
 /// Which of [`PRELUDE_LAYERS`] a project that lists `listed` loads: `core`,
 /// the listed layers, and every layer a loaded layer needs.
-pub fn loaded_layers(listed: &[&str]) -> [bool; 5] {
+pub fn loaded_layers(listed: &[&str]) -> [bool; LAYER_COUNT] {
     let mut loaded = PRELUDE_LAYERS.map(|layer| layer == "core" || listed.contains(&layer));
     let mut changed = true;
     while changed {
@@ -228,8 +242,8 @@ pub fn loaded_layers(listed: &[&str]) -> [bool; 5] {
 /// The prelude's two texts with only the `loaded` layers. A layer left out
 /// is blank: each of its bytes but a line break becomes a space, so every
 /// position after it stays (02 §08.02).
-pub fn layered_prelude(loaded: [bool; 5]) -> (String, String) {
-    let join = |layers: &[&str; 5]| {
+pub fn layered_prelude(loaded: [bool; LAYER_COUNT]) -> (String, String) {
+    let join = |layers: &[&str; LAYER_COUNT]| {
         let mut text = String::new();
         for (layer, on) in layers.iter().zip(loaded) {
             if on {
@@ -249,14 +263,14 @@ pub fn layered_prelude(loaded: [bool; 5]) -> (String, String) {
 
 /// The layers `project`'s manifest loads; every layer without a manifest
 /// or with one that doesn't parse.
-fn project_layers(project: &Project) -> [bool; 5] {
+fn project_layers(project: &Project) -> [bool; LAYER_COUNT] {
     let Some(stl) = project
         .manifest
         .as_ref()
         .and_then(|file| super::manifest::parse_manifest(file.text()).ok())
         .map(|manifest| manifest.stl)
     else {
-        return [true; 5];
+        return [true; LAYER_COUNT];
     };
     let names: Vec<&str> = stl.iter().map(|layer| layer.name()).collect();
     loaded_layers(&names)
@@ -286,7 +300,7 @@ pub fn prelude_modules(project: &Project) -> Vec<ModuleSource> {
     let binary = || {
         let layers = project_layers(project);
         // An editor that edits the prelude checks all of it (05 §14.01).
-        if layers == [true; 5] || project.prelude != PreludeOverride::default() {
+        if layers == [true; LAYER_COUNT] || project.prelude != PreludeOverride::default() {
             (PRELUDE_SOURCE.to_owned(), Some(PRELUDE_CODE.to_owned()))
         } else {
             let (schema, code) = layered_prelude(layers);

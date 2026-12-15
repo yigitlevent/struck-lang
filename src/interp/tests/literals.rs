@@ -205,3 +205,15 @@ fn accepts_f16_rounding_to_the_nearest_half() {
     );
     assert_eq!(got, "111111111111", "each digit is one edge value: {got}");
 }
+
+// 02 §07.06.15: a `str` parameter given a `String` runs the `str` methods on
+// its text.
+#[test]
+fn accepts_str_methods_on_a_parameter_given_a_string() {
+    let got = returns(
+        "",
+        "let has(t: str): bool { return t.contains(\":\") && t.startsWith(\"a\"); }\
+         let main(): bool { let s = String.from(\"a:b\"); return has(s); }",
+    );
+    assert_eq!(got, "true", "{got:?}");
+}

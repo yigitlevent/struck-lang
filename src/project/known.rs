@@ -575,6 +575,16 @@ pub enum ProcessOp {
     End,
 }
 
+/// `RawNet`'s operations (02 §07.06.19): a lookup by the system's
+/// resolver, and the addresses it found, a byte at a time.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NetOp {
+    Lookup,
+    Count,
+    AddressLength,
+    AddressByte,
+}
+
 /// `Math`'s float functions and `abs` (02 §07.06.11). `Floor` to `Abs`
 /// give the same bits on every target; the others are the C library's.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -667,6 +677,7 @@ pub enum Primitive {
     Thread(ThreadOp),
     Pointer(PointerOp),
     Process(ProcessOp),
+    Net(NetOp),
     Math(MathOp),
 }
 
@@ -842,6 +853,14 @@ pub const PRIMITIVES: &[(&str, &str, Primitive)] = &[
         Primitive::Process(ProcessOp::Entropy),
     ),
     ("RawProcess", "end", Primitive::Process(ProcessOp::End)),
+    ("RawNet", "lookup", Primitive::Net(NetOp::Lookup)),
+    ("RawNet", "count", Primitive::Net(NetOp::Count)),
+    (
+        "RawNet",
+        "addressLength",
+        Primitive::Net(NetOp::AddressLength),
+    ),
+    ("RawNet", "addressByte", Primitive::Net(NetOp::AddressByte)),
     ("Math", "sqrt", Primitive::Math(MathOp::Sqrt)),
     ("Math", "floor", Primitive::Math(MathOp::Floor)),
     ("Math", "ceil", Primitive::Math(MathOp::Ceil)),
@@ -1125,6 +1144,9 @@ pub const DERIVING_PRELUDE_TYPES: &[&str] = &[
     "ParseError",
     "Base64Alphabet",
     "Base32Alphabet",
+    "IpAddress",
+    "SocketAddress",
+    "NetError",
 ];
 
 /// The names a `@derive(…)` written from habit may give that a type has
@@ -1156,12 +1178,13 @@ pub const PRIVATE_TYPES: &[&str] = &[
     "RawThread",
     "ThreadJob",
     "RawProcess",
+    "RawNet",
 ];
 
 /// The standard-library layer of each prelude name outside `core`
 /// (02 §08.02).
 pub const LAYERS: &[(&str, crate::project::manifest::StlLayer)] = {
-    use crate::project::manifest::StlLayer::{Alloc, Collections, Concurrent, Io};
+    use crate::project::manifest::StlLayer::{Alloc, Collections, Concurrent, Io, Net};
     &[
         ("Box", Alloc),
         ("Arena", Alloc),
@@ -1226,6 +1249,11 @@ pub const LAYERS: &[(&str, crate::project::manifest::StlLayer)] = {
         ("RwLock", Concurrent),
         ("ReadGuard", Concurrent),
         ("WriteGuard", Concurrent),
+        ("IpAddress", Net),
+        ("SocketAddress", Net),
+        ("NetError", Net),
+        ("Net", Net),
+        ("RawNet", Net),
     ]
 };
 

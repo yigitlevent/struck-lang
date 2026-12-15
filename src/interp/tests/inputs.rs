@@ -114,3 +114,25 @@ fn accepts_a_run_given_inputs() {
     assert_eq!(run.outcome, Outcome::Returned("3".to_owned()));
     assert!(run.changed_files.is_empty(), "{:?}", run.changed_files);
 }
+
+#[test]
+fn accepts_no_hosts_by_default_as_not_found() {
+    let inputs = Inputs::new(RunInputs::default());
+    assert_eq!(inputs.lookup("example.test"), Err(InputError::NotFound));
+}
+
+// A name's addresses come in the order the `hosts` input lists them, each
+// as its bytes: 4 for v4, 16 for v6 (04 §11.01.06 "Run inputs").
+#[test]
+fn accepts_a_host_from_the_hosts_input_in_its_order() {
+    let given: RunInputs =
+        serde_json::from_str(r#"{ "hosts": { "example.test": ["192.0.2.1", "::1"] } }"#)
+            .expect("inputs");
+    let inputs = Inputs::new(given);
+    let mut loopback = vec![0u8; 16];
+    loopback[15] = 1;
+    assert_eq!(
+        inputs.lookup("example.test"),
+        Ok(vec![vec![192, 0, 2, 1], loopback])
+    );
+}
