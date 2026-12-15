@@ -75,6 +75,12 @@ impl<'a> TypeChecker<'a> {
             },
             other => self.variant_union(&other),
         };
+        // A method's `this` that reads or writes its receiver holds it as a
+        // view, though its type is the receiver's own: matching it binds
+        // views too (02 §06.01.06).
+        if through.is_none() {
+            through = self.receiver_view(module_index, scrutinee);
+        }
         let union = self.union_of(&scrutinee_type);
 
         // A `mut` binding writes into the matched value, so a place it
@@ -1220,4 +1226,35 @@ fn differing_binding(first: &[OrBinding], other: &[OrBinding]) -> Option<String>
                 binding.name
             )
         })
+}
+
+impl TypeChecker<'_> {
+    /// `Some(mutable)` when `scrutinee` names a method's `this` that reads
+    /// (`false`) or writes (`true`) its receiver; `None` otherwise.
+    fn receiver_view(&self, module_index: usize, scrutinee: &Expression) -> Option<bool> {
+        let module = &self.project.modules[module_index];
+        if !matches!(scrutinee.kind, ExpressionKind::Name(_)) {
+            return None;
+        }
+        let Some(crate::resolver::ReferenceTarget::Local { node, .. }) =
+            self.references.get(&module.key(scrutinee.id))
+        else {
+            return None;
+        };
+        if !self.state.mode_views.contains(node) {
+            return None;
+        }
+        let ty = self.resolve_type(self.state.local_types.get(node)?);
+        // A `Copy` value is matched by copy, as before.
+        if matches!(ty, Type::Reference { .. })
+            || super::closures::is_copy_type(&ty, &self.declarations.copy_types)
+        {
+            return None;
+        }
+        match self.output.parameter_modes.get(node)? {
+            crate::ast::ParameterMode::Read => Some(false),
+            crate::ast::ParameterMode::Mut => Some(true),
+            crate::ast::ParameterMode::Move => None,
+        }
+    }
 }

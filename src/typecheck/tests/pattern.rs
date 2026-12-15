@@ -1075,3 +1075,28 @@ fn accepts_let_else_with_a_pattern_that_always_matches() {
     );
     assert!(diagnostics.is_empty(), "no overlap {diagnostics:?}");
 }
+
+// 02 §06.01.06: matching a read value binds views into it, and a method's
+// `this` reads its receiver, so its payload is viewed, not moved.
+#[test]
+fn accepts_a_match_on_this_viewing_a_payload() {
+    let codes = crate::driver::test_helpers::check_codes(
+        "type Problem =\n  | Missing { path: String }\n  | Other;\n\
+         impl Problem = {\n  let message(this): String;\n  let rename(mut this): unit;\n}",
+        "impl Problem = {\
+           let message(this): String {\
+             return match (this) {\
+               | Missing { path } => { String.withText(String.from(\"missing \"), path) }\
+               | Other => { String.from(\"other\") }\
+             };\
+           }\
+           let rename(mut this) {\
+             match (this) {\
+               | Missing { path: mut path } => { String.push(mut path, \"!\"); }\
+               | Other => {}\
+             };\
+           }\
+         }",
+    );
+    assert!(codes.is_empty(), "the payload is viewed {codes:?}");
+}
