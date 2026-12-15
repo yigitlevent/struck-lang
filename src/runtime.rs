@@ -44,6 +44,15 @@ pub const NET_LOOKUP: &str = "struck_net_lookup";
 pub const NET_COUNT: &str = "struck_net_count";
 pub const NET_ADDRESS_LENGTH: &str = "struck_net_address_length";
 pub const NET_ADDRESS_BYTE: &str = "struck_net_address_byte";
+/// The console (02 §07.06.09): standard input a byte at a time, how many
+/// bytes the runtime holds, standard output a byte at a time and its
+/// flush, and a line of standard error. A harness build writes output and
+/// error as entries, apart from what `print` writes.
+pub const CONSOLE_READ_BYTE: &str = "struck_console_read_byte";
+pub const CONSOLE_BUFFERED: &str = "struck_console_buffered";
+pub const CONSOLE_WRITE_BYTE: &str = "struck_console_write_byte";
+pub const CONSOLE_FLUSH: &str = "struck_console_flush";
+pub const CONSOLE_ERROR: &str = "struck_console_error";
 /// Writes a float's text (02 §07.06) and gives its length in bytes.
 pub const FLOAT_TEXT: &str = "struck_float_text";
 /// Writes a float's text with a set number of decimals (02 §07.06.14) and
@@ -74,3 +83,7 @@ pub const ENTRY_RESULT: u8 = b'R';
 pub const ENTRY_DROP: u8 = b'D';
 /// The kind byte of a `print` message's entry.
 pub const ENTRY_PRINT: u8 = b'P';
+/// The kind byte of a byte written to standard output (02 §07.06.09).
+pub const ENTRY_OUTPUT: u8 = b'O';
+/// The kind byte of a line written to standard error (02 §07.06.09).
+pub const ENTRY_ERROR: u8 = b'E';

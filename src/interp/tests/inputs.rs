@@ -7,7 +7,7 @@ use crate::interp::inputs::{InputError, Inputs, RunInputs};
 #[test]
 fn accepts_no_lines_by_default_as_end_of_input() {
     let mut inputs = Inputs::new(RunInputs::default());
-    assert_eq!(inputs.read_line(), Err(InputError::EndOfInput));
+    assert_eq!(inputs.read_byte(), None);
 }
 
 #[test]
@@ -61,9 +61,9 @@ fn accepts_given_inputs_read_in_order() {
     }))
     .unwrap();
     let mut inputs = Inputs::new(given);
-    assert_eq!(inputs.read_line(), Ok("4".to_owned()));
-    assert_eq!(inputs.read_line(), Ok("quit".to_owned()));
-    assert_eq!(inputs.read_line(), Err(InputError::EndOfInput));
+    assert_eq!(inputs.buffered(), 7, "each line and its newline");
+    let stdin: Vec<u8> = std::iter::from_fn(|| inputs.read_byte()).collect();
+    assert_eq!(stdin, b"4\nquit\n");
     assert_eq!(
         inputs.read_file("data/orbits.txt"),
         Ok("mercury 0.39\n".to_owned())

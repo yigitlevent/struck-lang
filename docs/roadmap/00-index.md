@@ -20,7 +20,7 @@ The work still to do, in order. The design documents in [`docs/design/`](../desi
 | Standard library | [Text and data formats](02-standard-library.md#text-and-data-formats) | Unicode, regular expressions, CSV and JSON. | 4 |
 | Standard library | [Collections](02-standard-library.md#collections) | Looping over a deque, a heap and a bit set, and looking up a map by a borrowed key. | 2 |
 | Standard library | [Hashing, random numbers and cryptography](02-standard-library.md#hashing-random-numbers-and-cryptography) | Checksums, generators, identifiers and the cryptographic primitives. | 2 |
-| Standard library | [Files, console and processes](02-standard-library.md#files-console-and-processes) | Readers and writers, files, paths, the console, the process and its children. | 7 |
+| Standard library | [Files, console and processes](02-standard-library.md#files-console-and-processes) | Readers and writers, files, paths, the console, the process and its children. | 6 |
 | Standard library | [Time](02-standard-library.md#time) | Time zones. | 1 |
 | Standard library | [Network](02-standard-library.md#network) | Sockets and the poller. | 3 |
 | Official packages | [Data format packages](03-official-packages.md#data-format-packages) | Configuration and document formats, binary formats, serialization, compression and archives. | 8 |
@@ -34,7 +34,7 @@ The work still to do, in order. The design documents in [`docs/design/`](../desi
 | Targets | [Targets](06-targets.md) | More native targets, WebAssembly, JavaScript interop and the platform layer. | 9 |
 | Tooling | [Semantic model and agents](07-tooling.md#semantic-model-and-agents) | SAI operations, what the model holds, and the adapters agents use. | 5 |
 | Tooling | [Testing](07-tooling.md#testing) | What `struck test` runs, generates, reports and measures. | 8 |
-| Tooling | [Commands and distribution](07-tooling.md#commands-and-distribution) | The package manager, the remaining commands, the debugger and installers. | 10 |
+| Tooling | [Commands and distribution](07-tooling.md#commands-and-distribution) | The package manager, the remaining commands, the debugger, installers and interpreted mode. | 11 |
 | Tooling | [Interop](07-tooling.md#interop) | Declarations written from or for C, Rust and TypeScript. | 3 |
 | Tooling | [Compiler internals](07-tooling.md#compiler-internals) | Check time, the interpreter and what lowering covers: no change to the language. | 5 |
 | Tooling | [Editor and formatting](07-tooling.md#editor-and-formatting) | Editor features served over the semantic model, other editors, and formatter rules. | 2 |

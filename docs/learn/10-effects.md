@@ -74,12 +74,12 @@ A trait method states what every implementation may do, and a call through the t
 trait Sink = {
   @effects(io) let write(this, text: str): unit;
 }
-type Console = { id: i32; }
-impl Console = { when Sink; }
+type Screen = { id: i32; }
+impl Screen = { when Sink; }
 ```
 
 ```struck
-impl Console = {
+impl Screen = {
   when Sink {
     let write(this, text) { print(text); }
   }
@@ -90,14 +90,14 @@ let send<S: Sink>(sink: S, text: str): unit {
 }
 
 let main() {
-  send(Console { id: 1 }, "hello");
+  send(Screen { id: 1 }, "hello");
 }
 ```
 
 It prints `hello`. An implementation with more effects than the trait states is O0018:
 
 ```struck
-impl Console = {
+impl Screen = {
   when Sink {
     let write(this, text) { let b = Box.new(1); print(text); } // O0018
   }
@@ -105,7 +105,7 @@ impl Console = {
 ```
 
 ```text
-src/main.sr:3:37: error[O0018]: `Console.write` has effects trait method `Sink.write` does not declare: alloc
+src/main.sr:3:37: error[O0018]: `Screen.write` has effects trait method `Sink.write` does not declare: alloc
   = src/main.sr:3:37: calls `Box.new` (alloc)
 ```
 

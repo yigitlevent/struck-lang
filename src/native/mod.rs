@@ -86,6 +86,26 @@ impl NativeRun {
             .collect()
     }
 
+    /// The bytes written to standard output, as text (02 §07.06.09).
+    /// Each byte is an entry of its own, holding its value in digits.
+    pub fn output(&self) -> String {
+        let bytes: Vec<u8> = entries(&self.stdout)
+            .into_iter()
+            .filter(|(kind, _)| *kind == crate::runtime::ENTRY_OUTPUT)
+            .filter_map(|(_, digits)| digits.parse().ok())
+            .collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// Each line written to standard error, in order (02 §07.06.09).
+    pub fn errors(&self) -> Vec<String> {
+        entries(&self.stdout)
+            .into_iter()
+            .filter(|(kind, _)| *kind == crate::runtime::ENTRY_ERROR)
+            .map(|(_, text)| text)
+            .collect()
+    }
+
     pub fn report(&self) -> Option<&str> {
         (self.status == Some(101)).then(|| self.stderr.trim_end_matches('\n'))
     }

@@ -165,9 +165,9 @@ mod scan;
 pub(crate) use known::prelude_methods;
 pub use known::{
     acts_on_whole_union_table, chain_role, index_check, is_placeholder_body, known,
-    known_qualified, primitive, reads_asset, BufferOp, CellOp, Chain, ClockOp, HandlesOp,
-    IndexCheck, Known, MathOp, NetOp, PointerOp, Primitive, ProcessOp, SharedOp, TableOp, ThreadOp,
-    ThreadSite, KNOWN, PRIMITIVES,
+    known_qualified, primitive, reads_asset, BufferOp, CellOp, Chain, ClockOp, ConsoleOp,
+    HandlesOp, IndexCheck, Known, MathOp, NetOp, PointerOp, Primitive, ProcessOp, SharedOp,
+    TableOp, ThreadOp, ThreadSite, KNOWN, PRIMITIVES,
 };
 pub use known::{
     layer_message, layer_of, member_layer, read_through, LAYERS, PRIVATE_TYPES, READ_THROUGH,

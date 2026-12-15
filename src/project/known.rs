@@ -579,6 +579,17 @@ pub enum ProcessOp {
     End,
 }
 
+/// `RawConsole`'s operations (02 §07.06.09): standard input a byte at a
+/// time, standard output a byte at a time, and standard error.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConsoleOp {
+    ReadByte,
+    Buffered,
+    WriteByte,
+    Flush,
+    Error,
+}
+
 /// `RawClock`'s operations (02 §07.06.20): the monotonic and the system
 /// clock in nanoseconds, and a sleep.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -690,6 +701,7 @@ pub enum Primitive {
     Thread(ThreadOp),
     Pointer(PointerOp),
     Process(ProcessOp),
+    Console(ConsoleOp),
     Net(NetOp),
     Clock(ClockOp),
     Math(MathOp),
@@ -868,6 +880,23 @@ pub const PRIMITIVES: &[(&str, &str, Primitive)] = &[
         Primitive::Process(ProcessOp::Entropy),
     ),
     ("RawProcess", "end", Primitive::Process(ProcessOp::End)),
+    (
+        "RawConsole",
+        "readByte",
+        Primitive::Console(ConsoleOp::ReadByte),
+    ),
+    (
+        "RawConsole",
+        "buffered",
+        Primitive::Console(ConsoleOp::Buffered),
+    ),
+    (
+        "RawConsole",
+        "writeByte",
+        Primitive::Console(ConsoleOp::WriteByte),
+    ),
+    ("RawConsole", "flush", Primitive::Console(ConsoleOp::Flush)),
+    ("RawConsole", "error", Primitive::Console(ConsoleOp::Error)),
     (
         "RawClock",
         "monotonic",
@@ -1206,6 +1235,7 @@ pub const PRIVATE_TYPES: &[&str] = &[
     "RawThread",
     "ThreadJob",
     "RawProcess",
+    "RawConsole",
     "RawNet",
     "RawClock",
 ];
@@ -1263,6 +1293,10 @@ pub const LAYERS: &[(&str, crate::project::manifest::StlLayer)] = {
         ("Process", Io),
         ("Env", Io),
         ("RawProcess", Io),
+        ("Console", Io),
+        ("StandardInput", Io),
+        ("StandardOutput", Io),
+        ("RawConsole", Io),
         ("AtomicBool", Concurrent),
         ("AtomicI32", Concurrent),
         ("AtomicU32", Concurrent),

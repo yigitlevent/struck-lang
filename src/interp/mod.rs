@@ -41,6 +41,13 @@ pub(crate) struct Run {
     /// Each `print` message, in call order. An abort
     /// keeps what was printed before it.
     pub printed: Vec<String>,
+    /// The bytes written to standard output, as text (02 §07.06.09). Only
+    /// the conformance and native runs read it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub output: String,
+    /// Each line written to standard error, in order (02 §07.06.09).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub errors: Vec<String>,
     /// How much was printed and destroyed when an allocation first found
     /// the budget full, a `try` form's included: from there an optimized
     /// build, which may allocate less (02 §06.03), may go another way. Only
@@ -231,6 +238,8 @@ fn run_found<'a>(
         report,
         destroyed: std::mem::take(&mut interpreter.destroyed),
         printed: std::mem::take(&mut interpreter.printed),
+        output: String::from_utf8_lossy(&std::mem::take(&mut interpreter.output)).into_owned(),
+        errors: std::mem::take(&mut interpreter.errors),
         short_of_memory: interpreter.short_of_memory,
         steps_left: interpreter.steps_left,
         changed_files: std::mem::take(&mut interpreter.inputs).changed_files(),
@@ -801,6 +810,10 @@ pub(crate) struct Interpreter<'a> {
     destroyed: Vec<String>,
     /// Every `print` message, in call order.
     printed: Vec<String>,
+    /// The bytes written to standard output.
+    output: Vec<u8>,
+    /// Each line written to standard error.
+    errors: Vec<String>,
     /// The allocation budget, and how many allocations are live.
     budget: Option<usize>,
     /// The steps the run may still take, and the deepest it may call.
@@ -841,6 +854,8 @@ impl<'a> Interpreter<'a> {
             frames: Vec::new(),
             destroyed: Vec::new(),
             printed: Vec::new(),
+            output: Vec::new(),
+            errors: Vec::new(),
             budget: None,
             steps_left: None,
             depth: None,

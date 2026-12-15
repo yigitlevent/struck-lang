@@ -29,6 +29,7 @@ pub(super) fn is_collection(ty: &SymbolKey) -> bool {
         "RawCell",
         "RawThread",
         "RawProcess",
+        "RawConsole",
         "RawNet",
         "RawClock",
         "Math",
@@ -721,6 +722,7 @@ impl<'a> Interpreter<'a> {
                 Primitive::Pointer(op) => self.raw_pointer(op, values),
                 Primitive::Process(op) => self.raw_process(op, values, range),
                 Primitive::Net(op) => self.raw_net(op, values),
+                Primitive::Console(op) => self.raw_console(op, values),
                 Primitive::Clock(op) => self.raw_clock(op, values),
                 Primitive::Math(op) => self.math(call, op, values, range),
             };

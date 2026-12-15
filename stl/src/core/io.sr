@@ -184,6 +184,124 @@ impl<W: Writer> BufferedWriter<W> = {
   }
 }
 
+// The next byte of standard input, `None` when the input has ended.
+let consoleByte(): Result<Option<u8>, IoError> {
+  let b = RawConsole.readByte();
+
+  if (b == -1) {
+    return Result.Ok { value: Option.None };
+  }
+
+  if (b < -1) {
+    return Result.Err { error: IoError.Other { code: -b - 1 } };
+  }
+
+  return Result.Ok { value: Option.Some { value: u8.fromLossy(b) } };
+}
+
+impl Console = {
+  let readLine() {
+    let mut bytes: Vec<u8> = Vec.new();
+    let mut any = false;
+    let mut more = true;
+
+    while (more) {
+      match (consoleByte() |> try) {
+        | Option.Some some => {
+            any = true;
+
+            if (some.value == 10u8) {
+              more = false;
+            }
+            else {
+              Vec.push(mut bytes, some.value);
+            }
+          }
+        | Option.None => {
+            more = false;
+          }
+      };
+    }
+
+    if (!any) {
+      return Result.Err { error: IoError.EndOfInput };
+    }
+
+    let count = Vec.len(bytes);
+
+    if (count > 0 && bytes[count - 1] == 13u8) {
+      Vec.remove(mut bytes, count - 1);
+    }
+
+    return match (String.fromUtf8(move bytes)) {
+      | Result.Ok ok => { Result.Ok { value: ok.value } }
+      | Result.Err err => { Result.Err { error: IoError.InvalidData } }
+    };
+  }
+
+  let error(message) { RawConsole.error(message); }
+  let input() { return StandardInput {}; }
+  let output() { return StandardOutput {}; }
+}
+
+impl StandardInput = {
+  when Reader {
+    // Waits for the first byte only, then takes what the runtime holds.
+    let read(this, into) {
+      if (Slice.len(into) == 0) {
+        return Result.Ok { value: 0 };
+      }
+
+      let first = match (consoleByte() |> try) {
+        | Option.Some some => { some.value }
+        | Option.None => { return Result.Ok { value: 0 }; }
+      };
+
+      into[0] = first;
+      let mut n: usize = 1;
+
+      while (n < Slice.len(into) && RawConsole.buffered() > 0) {
+        match (consoleByte() |> try) {
+          | Option.Some some => {
+              into[n] = some.value;
+              n = n + 1;
+            }
+          | Option.None => {
+              return Result.Ok { value: n };
+            }
+        };
+      }
+
+      return Result.Ok { value: n };
+    }
+  }
+}
+
+impl StandardOutput = {
+  when Writer {
+    let write(this, bytes) {
+      for (let b in bytes) {
+        RawConsole.writeByte(b);
+      }
+
+      return Result.Ok { value: Slice.len(bytes) };
+    }
+
+    let flush(this) {
+      RawConsole.flush();
+      return Result.Ok { value: () };
+    }
+  }
+}
+
+impl RawConsole = {
+  let readByte() { return RawConsole.readByte(); }
+  let buffered() { return RawConsole.buffered(); }
+  let writeByte(b) { return RawConsole.writeByte(b); }
+  let flush() { return RawConsole.flush(); }
+  let error(message) { return RawConsole.error(message); }
+}
+
 impl Process = {
   let args() {
     let mut all: Vec<String> = Vec.new();

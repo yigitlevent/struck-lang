@@ -24,7 +24,7 @@ impl<'a> Interpreter<'a> {
                 // 1 is the status of a host not found (02 §07.06.19).
                 let status = match self.inputs.resolve(&host) {
                     Ok(()) => 0,
-                    Err(InputError::NotFound | InputError::EndOfInput) => 1,
+                    Err(InputError::NotFound) => 1,
                 };
                 Ok(Value::Int(
                     status,

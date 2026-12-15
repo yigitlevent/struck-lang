@@ -13,6 +13,7 @@ mod assets;
 mod cell;
 mod clock;
 pub(super) mod collections;
+mod console;
 mod convert;
 mod derived;
 mod fused;

@@ -292,6 +292,8 @@ fn compare_checked(
         if let Err(why) = checked {
             panic!("{level}: native and interpreted runs differ: {why}; {native:?}");
         }
+        assert_eq!(native.output(), run.output, "{level}: standard output");
+        assert_eq!(native.errors(), run.errors, "{level}: standard error");
     }
     Some((expected, run.destroyed, run.printed))
 }

@@ -160,6 +160,10 @@ pub const PRELUDE_NAMES: &[&str] = &[
     "NetError",
     "Net",
     "RawNet",
+    "Console",
+    "StandardInput",
+    "StandardOutput",
+    "RawConsole",
 ];
 
 /// How many layers [`PRELUDE_LAYERS`] names.

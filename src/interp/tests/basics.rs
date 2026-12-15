@@ -105,6 +105,12 @@ struct ExpectedRun {
     /// Each `print` message, in call order.
     #[serde(default)]
     printed: Vec<String>,
+    /// The bytes written to standard output, as text (02 §07.06.09).
+    #[serde(default)]
+    output: String,
+    /// Each line written to standard error, in order.
+    #[serde(default)]
+    errors: Vec<String>,
     /// The run reads the fixture's `inputs.json` (04 §11.01.06 "Run
     /// inputs"), so the pin depends on that file.
     #[serde(default)]
@@ -196,6 +202,18 @@ fn check_pinned_run(id: &str, expected: &ExpectedRun, run: &Run) -> Result<(), S
             expected.printed, run.printed
         ));
     }
+    if run.output != expected.output {
+        return Err(format!(
+            "{id}: standard output: expected {:?}, got {:?}",
+            expected.output, run.output
+        ));
+    }
+    if run.errors != expected.errors {
+        return Err(format!(
+            "{id}: standard error: expected {:?}, got {:?}",
+            expected.errors, run.errors
+        ));
+    }
     Ok(())
 }
 
@@ -225,6 +243,12 @@ fn run_pinned_by_bless(
     let mut pin = serde_json::json!({ kind: value, "destroyed": run.destroyed });
     if !run.printed.is_empty() {
         pin["printed"] = run.printed.clone().into();
+    }
+    if !run.output.is_empty() {
+        pin["output"] = run.output.clone().into();
+    }
+    if !run.errors.is_empty() {
+        pin["errors"] = run.errors.clone().into();
     }
     if let Some(budget) = budget {
         pin["budget"] = budget.into();
@@ -285,6 +309,8 @@ fn rejects_a_run_pin_with_the_wrong_printed_messages() {
         report: None,
         destroyed: Vec::new(),
         printed: vec!["hello".to_owned()],
+        output: String::new(),
+        errors: Vec::new(),
         short_of_memory: None,
         steps_left: None,
         changed_files: Vec::new(),
@@ -297,6 +323,40 @@ fn rejects_a_run_pin_with_the_wrong_printed_messages() {
     assert!(
         wrong.is_err_and(|why| why.contains("printed")),
         "a wrong `printed` must fail"
+    );
+}
+
+// A fixture whose `output` or `errors` pin differs from the run fails:
+// standard output and standard error are pinned apart from `print`.
+#[test]
+fn rejects_a_run_pin_with_the_wrong_standard_output_or_error() {
+    let run = Run {
+        outcome: Outcome::Returned("0".to_owned()),
+        report: None,
+        destroyed: Vec::new(),
+        printed: Vec::new(),
+        output: "hi\n".to_owned(),
+        errors: vec!["bad input".to_owned()],
+        short_of_memory: None,
+        steps_left: None,
+        changed_files: Vec::new(),
+    };
+    let pin = |output: &str, errors: &[&str]| -> ExpectedRun {
+        serde_json::from_value(
+            serde_json::json!({ "returns": "0", "output": output, "errors": errors }),
+        )
+        .unwrap()
+    };
+    assert!(check_pinned_run("ok", &pin("hi\n", &["bad input"]), &run).is_ok());
+    let output = check_pinned_run("bad", &pin("hi", &["bad input"]), &run);
+    assert!(
+        output.is_err_and(|why| why.contains("standard output")),
+        "a wrong `output` must fail"
+    );
+    let errors = check_pinned_run("bad", &pin("hi\n", &[]), &run);
+    assert!(
+        errors.is_err_and(|why| why.contains("standard error")),
+        "a wrong `errors` must fail"
     );
 }
 

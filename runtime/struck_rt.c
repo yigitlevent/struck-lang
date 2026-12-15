@@ -11,6 +11,7 @@
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <errno.h>
 #include <execinfo.h>
 #include <inttypes.h>
 #include <limits.h>
@@ -844,6 +845,70 @@ void struck_print(const char *text, int64_t length)
   return;
 #endif
   printf("\002P\001b%" PRId64 ":", length);
+  fwrite(text, 1, (size_t)length, stdout);
+  putchar(3);
+}
+
+/* The console (02 §07.06.09). Standard input is read a block at a time
+ * into a buffer of its own, with `read`, which gives what a line or a pipe
+ * holds without waiting for the block to fill; a byte comes from the
+ * buffer. Standard output is written through the C library's buffer, the
+ * one `print` writes to, so the two keep their order. A harness build
+ * writes each output byte and each error line as an entry instead. */
+static unsigned char console_input[4096];
+static size_t console_at;
+static size_t console_filled;
+
+int32_t struck_console_read_byte(void)
+{
+  if (console_at == console_filled)
+  {
+    /* What was written, a question for the user say, shows before the
+     * wait. */
+    fflush(stdout);
+    ssize_t count;
+    do
+    {
+      count = read(0, console_input, sizeof console_input);
+    } while (count < 0 && errno == EINTR);
+    if (count == 0)
+    {
+      return -1;
+    }
+    if (count < 0)
+    {
+      return -1 - errno;
+    }
+    console_at = 0;
+    console_filled = (size_t)count;
+  }
+  return console_input[console_at++];
+}
+
+uint64_t struck_console_buffered(void) { return (uint64_t)(console_filled - console_at); }
+
+void struck_console_write_byte(uint8_t byte)
+{
+#ifdef STRUCK_STANDALONE
+  putchar(byte);
+  return;
+#endif
+  /* Its value in digits: a character's bytes, one entry each, would not
+   * be text on their own. */
+  printf("\002O%u\003", (unsigned)byte);
+}
+
+void struck_console_flush(void) { fflush(stdout); }
+
+void struck_console_error(const char *text, int64_t length)
+{
+#ifdef STRUCK_STANDALONE
+  fflush(stdout);
+  fwrite(text, 1, (size_t)length, stderr);
+  fputc('\n', stderr);
+  return;
+#endif
+  printf("\002E\001b%" PRId64 ":", length);
   fwrite(text, 1, (size_t)length, stdout);
   putchar(3);
 }

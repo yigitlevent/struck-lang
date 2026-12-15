@@ -50,14 +50,15 @@ impl Default for Clock {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum InputError {
     NotFound,
-    EndOfInput,
 }
 
 /// A run's inputs as the run reads and writes them.
 #[derive(Debug, Default)]
 pub(crate) struct Inputs {
     given: RunInputs,
-    next_line: usize,
+    /// Standard input: each line and its `\n`, and how much was read.
+    stdin: Vec<u8>,
+    stdin_at: usize,
     clock_reads: u64,
     entropy_reads: u64,
     changed: BTreeSet<String>,
@@ -70,17 +71,29 @@ pub(crate) struct Inputs {
 #[cfg_attr(not(test), allow(dead_code))]
 impl Inputs {
     pub(crate) fn new(given: RunInputs) -> Self {
+        let stdin = given
+            .lines
+            .iter()
+            .flat_map(|line| line.bytes().chain(*b"\n"))
+            .collect();
         Inputs {
             given,
+            stdin,
             ..Inputs::default()
         }
     }
 
-    /// The next console line; `EndOfInput` past the last.
-    pub(crate) fn read_line(&mut self) -> Result<String, InputError> {
-        let line = self.given.lines.get(self.next_line).cloned();
-        self.next_line += usize::from(line.is_some());
-        line.ok_or(InputError::EndOfInput)
+    /// The next byte of standard input; `None` past the last.
+    pub(crate) fn read_byte(&mut self) -> Option<u8> {
+        let byte = self.stdin.get(self.stdin_at).copied();
+        self.stdin_at += usize::from(byte.is_some());
+        byte
+    }
+
+    /// How many bytes of standard input are left: all of it is there at
+    /// once.
+    pub(crate) fn buffered(&self) -> usize {
+        self.stdin.len() - self.stdin_at
     }
 
     /// The file at `path`; `NotFound` when there is none.
