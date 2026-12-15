@@ -633,6 +633,10 @@ struct TypeChecker<'a> {
     /// The trait defaults each schema impl inherits, keyed by the impl's
     /// address in the tree, computed once per check (01 §05.04).
     inherited_defaults: std::cell::OnceCell<HashMap<usize, Vec<&'a crate::ast::Function>>>,
+    /// Each named type's thread capabilities, once decided (03 §10.01).
+    capability_memo: std::cell::RefCell<threads::CapabilityMemo>,
+    /// Each type's derived traits, once decided (01 §05.04.07).
+    derived_memo: std::cell::RefCell<derived::DerivedMemo>,
 }
 
 impl<'a> TypeChecker<'a> {
@@ -663,6 +667,8 @@ impl<'a> TypeChecker<'a> {
             deferred: state::Deferred::default(),
             output: state::Output::default(),
             inherited_defaults: std::cell::OnceCell::new(),
+            capability_memo: std::cell::RefCell::default(),
+            derived_memo: std::cell::RefCell::default(),
         }
     }
 

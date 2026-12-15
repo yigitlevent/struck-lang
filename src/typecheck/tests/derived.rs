@@ -59,3 +59,31 @@ fn rejects_a_missing_field_with_no_derived_note() {
         "{missing}"
     );
 }
+
+// 01 §05.04.07: each type's derived trait is decided once, so types that
+// share their parts are answered at once.
+#[test]
+fn accepts_derived_eq_for_types_that_share_their_parts_at_once() {
+    let started = std::time::Instant::now();
+    let diagnostics = check_source(
+        &doubling_types("i32"),
+        "let same(a: T40, b: T40): bool { return a == b; }",
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "each type is decided once {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn rejects_derived_eq_for_types_that_share_a_part_without_it() {
+    let types = format!(
+        "@dyn trait Area = {{ let area(this): f32; }}\n{}",
+        doubling_types("Box<dyn Area>")
+    );
+    let diagnostics = check_source(&types, "let same(a: T40, b: T40): bool { return a == b; }");
+    let codes: Vec<&str> = diagnostics.iter().map(|d| d.code.as_str()).collect();
+    assert!(codes.len() == 1, "one diagnostic {diagnostics:?}");
+}

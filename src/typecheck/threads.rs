@@ -60,6 +60,17 @@ pub struct ThreadSafety {
 /// so a type that reaches itself counts as having it (03 §10.01).
 type Deciding = Vec<(Type, Capability)>;
 
+/// What is known of named types' capabilities, so each is decided once.
+/// A type that lacks one lacks it for good. A type found to have one
+/// while others were still being decided has it only if they do: it is
+/// kept apart until the outermost question is answered, then kept for
+/// good if the answer is yes and dropped if no.
+#[derive(Debug, Default)]
+pub(super) struct CapabilityMemo {
+    decided: BTreeMap<(Type, Capability), Result<(), Vec<String>>>,
+    provisional: BTreeSet<(Type, Capability)>,
+}
+
 impl<'a> TypeChecker<'a> {
     /// Whether `ty` has `capability`; when not, the chain of parts from
     /// `ty` to the one that lacks it, outermost first.
@@ -232,12 +243,48 @@ impl<'a> TypeChecker<'a> {
             }
         }
         let entry = (ty.clone(), capability);
+        let settled = settled(ty);
+        if settled {
+            let memo = self.capability_memo.borrow();
+            if let Some(result) = memo.decided.get(&entry) {
+                return result.clone();
+            }
+            if memo.provisional.contains(&entry) {
+                return Ok(());
+            }
+        }
         if deciding.contains(&entry) {
             return Ok(());
         }
-        deciding.push(entry);
+        deciding.push(entry.clone());
         let result = self.parts_capability(ty, key, arguments, capability, deciding);
         deciding.pop();
+        let mut memo = self.capability_memo.borrow_mut();
+        let outermost = deciding.is_empty();
+        match &result {
+            Ok(()) if outermost => {
+                let provisional = std::mem::take(&mut memo.provisional);
+                for found in provisional {
+                    memo.decided.insert(found, Ok(()));
+                }
+                if settled {
+                    memo.decided.insert(entry, Ok(()));
+                }
+            }
+            Ok(()) => {
+                if settled {
+                    memo.provisional.insert(entry);
+                }
+            }
+            Err(_) => {
+                if outermost {
+                    memo.provisional.clear();
+                }
+                if settled {
+                    memo.decided.insert(entry, result.clone());
+                }
+            }
+        }
         result
     }
 
@@ -567,5 +614,21 @@ pub(super) fn callable_parameters(ty: &Type) -> &[Type] {
     match ty {
         Type::Function(parameters, _) | Type::Closure { parameters, .. } => parameters,
         _ => &[],
+    }
+}
+
+/// Whether `ty` stays as it is: no inference variable, which a later
+/// step may bind, and no closure, whose captures may still grow.
+fn settled(ty: &Type) -> bool {
+    match ty {
+        Type::Variable(_) | Type::Closure { .. } => false,
+        Type::Function(parameters, result)
+        | Type::DynamicFunction {
+            parameters, result, ..
+        } => parameters.iter().all(settled) && settled(result),
+        Type::Reference { target, .. } => settled(target),
+        Type::DynamicTrait { .. } => ty.dynamic_trait_types().into_iter().all(settled),
+        Type::Named(_, arguments) | Type::Tuple(arguments) => arguments.iter().all(settled),
+        _ => true,
     }
 }

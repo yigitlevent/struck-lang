@@ -247,6 +247,9 @@ impl<'a> Analysis<'_, 'a> {
         if seen.contains(&owner) {
             return Some(effects);
         }
+        if let Some(gathered) = self.derived_gathered.borrow().get(key) {
+            return Some(*gathered);
+        }
         seen.push(owner.clone());
         let parts: Vec<&Type> = match types.declared_shapes.get(&owner).map(|shape| &shape.body) {
             Some(ShapeBody::Record(fields)) => fields.iter().map(|field| &field.ty).collect(),
@@ -261,6 +264,12 @@ impl<'a> Analysis<'_, 'a> {
             effects.extend(self.part_effects(part, method, seen));
         }
         seen.pop();
+        let mut gathered = self.derived_gathered.borrow_mut();
+        if seen.is_empty() {
+            gathered.clear();
+        } else {
+            gathered.insert(key.clone(), effects);
+        }
         Some(effects)
     }
 

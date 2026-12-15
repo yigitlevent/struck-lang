@@ -123,6 +123,11 @@ struct Analysis<'c, 'a> {
     /// The type parameters each generic function or method may drop a
     /// value of: a call adds the drops of the types passed for them.
     parameter_drops: BTreeMap<SymbolKey, BTreeSet<NodeKey>>,
+    /// The derived methods already gathered by the outermost
+    /// [`Analysis::derived_effects`] call, so a part shared by many fields is
+    /// gathered once (01 §05.04.07). Emptied when that call returns: a
+    /// written method's effects may grow on the solver's next round.
+    derived_gathered: std::cell::RefCell<BTreeMap<SymbolKey, EffectSet>>,
     /// The same for each lambda and partial application.
     closure_parameter_drops: BTreeMap<NodeKey, BTreeSet<NodeKey>>,
     /// The associated types of type parameters, as `S.Item`, each generic
@@ -158,6 +163,9 @@ struct DropSet {
     projections: BTreeSet<Type>,
     /// The drop effects the `dyn` types it holds state (03 §09.03).
     effects: EffectSet,
+    /// The named types already walked into this set: walking one again adds
+    /// nothing, so a part shared by many fields is walked once.
+    walked: BTreeSet<Type>,
 }
 
 /// The effects analysis's results: its diagnostics, and each function's
@@ -215,6 +223,7 @@ pub(crate) fn check_effects<'c, 'a>(context: &'c Context<'a>, drops: &'c Drops) 
         outside_drops: BTreeMap::new(),
         contents: contents(context, project),
         parameter_drops: BTreeMap::new(),
+        derived_gathered: std::cell::RefCell::default(),
         closure_parameter_drops: BTreeMap::new(),
         projection_drops: BTreeMap::new(),
         closure_projection_drops: BTreeMap::new(),
