@@ -765,7 +765,7 @@ impl<'a> TypeChecker<'a> {
     /// The type a bare variant `| Rectangle` adopts: a schema or record named
     /// like the variant in the union's own module (06 §15.05.01). A type of
     /// another module with that name leaves the variant a unit variant.
-    fn adopted_schema(&self, variant: &VariantDeclaration) -> Option<SymbolKey> {
+    pub(super) fn adopted_schema(&self, variant: &VariantDeclaration) -> Option<SymbolKey> {
         if !variant.is_named() || variant.fields.is_some() || variant.constant.is_some() {
             return None;
         }

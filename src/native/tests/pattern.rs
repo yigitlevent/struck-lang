@@ -310,3 +310,30 @@ fn accepts_union_methods_called_on_a_value_typed_as_one_variant() {
         "1207",
     );
 }
+
+#[test]
+fn accepts_union_methods_called_on_a_variant_written_as_a_path() {
+    returns_project(
+        "type Problem = | Missing { code: usize } | Empty;\
+         impl Problem = { let code(move this): usize; }\
+         type Level = | Low = 1 | High = 2;\
+         impl Level = { let weight(this): usize; }",
+        "impl Problem = {\
+           let code(move this) {\
+             return match (this) {\
+               | Problem.Missing m => { m.code }\
+               | Problem.Empty => { 10 }\
+             };\
+           }\
+         }\
+         impl Level = {\
+           let weight(this) {\
+             return match (this) { | Level.Low => { 100 } | Level.High => { 200 } };\
+           }\
+         }\
+         let main(): usize {\
+           return Problem.Empty.code() + Level.High.weight() + Problem.Missing { code: 7 }.code();\
+         }",
+        "217",
+    );
+}
