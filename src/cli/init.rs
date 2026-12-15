@@ -75,7 +75,7 @@ pub(super) fn files(name: &str) -> Vec<(&'static str, Vec<u8>)> {
 /// The files of a new project, by path; the manifest first. The Struck
 /// icon goes in `assets/` (05 §14.01.01), named by no `assets` entry.
 pub(super) fn files_of(name: &str, kind: Kind, workflow: bool) -> Vec<(&'static str, Vec<u8>)> {
-    let target = crate::layout::default_target().triple;
+    let target = crate::target::host_target().triple;
     let quoted = name.replace('\\', "\\\\").replace('"', "\\\"");
     let (kind_name, scripts) = match kind {
         Kind::Binary => (

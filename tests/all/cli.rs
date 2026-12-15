@@ -691,6 +691,32 @@ fn rejects_a_build_for_a_target_not_in_the_table_before_emission() {
     assert!(!project.0.join(".out").exists(), "nothing is emitted");
 }
 
+/// 04 §12.04: a build for ARM64 Linux on another machine links against
+/// the C library in `/usr/aarch64-linux-gnu` with `ld.lld`.
+#[test]
+fn accepts_a_build_for_arm64_linux_into_its_target_folder() {
+    let sysroot = std::path::Path::new("/usr/aarch64-linux-gnu/lib");
+    let lld = Command::new("ld.lld").arg("--version").output();
+    if !clang_runs() || !sysroot.is_dir() || !lld.is_ok_and(|output| output.status.success()) {
+        eprintln!("skipping: no C library or ld.lld for aarch64-unknown-linux-gnu");
+        return;
+    }
+    if std::env::consts::ARCH == "aarch64" {
+        return;
+    }
+    let project = buildable("cli-build-arm64", "binary", "let main(): i32 { return 3; }");
+    let (code, result) = build_json(&project, &["--target", "aarch64-unknown-linux-gnu"]);
+    assert_eq!(code, Some(0), "{result}");
+    let artifact = project.0.join(".out/aarch64-unknown-linux-gnu/debug/demo");
+    let bytes = std::fs::read(&artifact).unwrap_or_default();
+    // The ELF header's machine field: 183 is AArch64.
+    assert!(
+        bytes.starts_with(b"\x7fELF") && bytes.get(18..20) == Some(&[183, 0][..]),
+        "an AArch64 executable at {} {result}",
+        artifact.display()
+    );
+}
+
 #[test]
 fn accepts_a_clean_build_then_an_incremental_one() {
     if !clang_runs() {

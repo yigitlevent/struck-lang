@@ -2905,26 +2905,8 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             } else {
                 named
             };
-            let local_base = matches!(
-                self.cx.index.references.get(&self.key(base.id)),
-                Some(ReferenceTarget::Local { .. })
-            );
-            if crate::typecheck::conversions::is_number_conversion(name)
-                && matches!(&base.kind, ExpressionKind::Name(ty) if crate::typecheck::is_number_type_name(ty))
-                && !local_base
-                && arguments.len() == 1
-            {
-                return self.conversion(call, name, &arguments[0], loc);
-            }
-            // `T.fromLossy(n)` in a body generic over `T: Integer`, where
-            // `T` is a number type in this instantiation (01 §05.04.09).
-            if crate::typecheck::conversions::is_number_conversion(name)
-                && arguments.len() == 1
-                && self
-                    .parameter_type(base)
-                    .is_some_and(|ty| crate::typecheck::is_numeric(&ty))
-            {
-                return self.conversion(call, name, &arguments[0], loc);
+            if let ([argument], Some(name)) = (arguments, self.number_conversion(named)) {
+                return self.conversion(call, name, argument, loc);
             }
             // `M.unit()` in a body generic over `M`: the type `M` stands
             // for in this instantiation, a named type or a builtin one with
@@ -3399,8 +3381,14 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
         let ExpressionKind::Call { callee, arguments } = &right.kind else {
             return self.call_stage(right, value, ty, loc);
         };
-        let key = self.key(right.id);
         let value_type = self.type_of(left)?;
+        if let ([], Some(name)) = (arguments.as_slice(), self.number_conversion(callee)) {
+            let Some(result) = self.checked_type(self.key(expression.id)) else {
+                return Err(self.error(right.span, "a conversion with no checked type"));
+            };
+            return self.convert(right.span, name, (value, value_type), &result, loc);
+        }
+        let key = self.key(right.id);
         self.piped = Some((key, value, ty, value_type));
         let result = self.call(right, callee, arguments, loc)?;
         if matches!(&self.piped, Some((stage, ..)) if *stage == key) {
@@ -3480,6 +3468,32 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
 
     /// `T.from(x)` and the other conversions between number types (06
     /// §15.09).
+    /// The conversion `name` when `callee` is `T.name` for a number type
+    /// `T`, written or, in a body generic over `T: Integer`, a number type
+    /// in this instantiation (01 §05.04.09).
+    fn number_conversion(&self, callee: &'a Expression) -> Option<&'a str> {
+        let named = match &callee.kind {
+            ExpressionKind::Turbofish { value, .. } => &**value,
+            _ => callee,
+        };
+        let ExpressionKind::Field { value: base, name } = &named.kind else {
+            return None;
+        };
+        if !crate::typecheck::conversions::is_number_conversion(name) {
+            return None;
+        }
+        let local_base = matches!(
+            self.cx.index.references.get(&self.key(base.id)),
+            Some(ReferenceTarget::Local { .. })
+        );
+        let written = !local_base
+            && matches!(&base.kind, ExpressionKind::Name(ty) if crate::typecheck::is_number_type_name(ty));
+        let generic = self
+            .parameter_type(base)
+            .is_some_and(|ty| crate::typecheck::is_numeric(&ty));
+        (written || generic).then_some(name.as_str())
+    }
+
     fn conversion(
         &mut self,
         call: &'a Expression,

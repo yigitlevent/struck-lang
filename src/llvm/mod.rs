@@ -100,6 +100,7 @@ fn emit_roots(
     }
     let mut emitter = Emitter {
         module,
+        extends_narrow: target.c_extends_narrow,
         locate,
         c_abi: module
             .externs
@@ -272,14 +273,14 @@ fn emit_roots(
             .signature
             .params
             .iter()
-            .map(|ty| c_params(ty, module))
+            .map(|ty| c_params(ty, module, target.c_extends_narrow))
             .collect::<Result<Vec<_>, _>>()?
             .concat()
             .join(", ");
         let _ = writeln!(
             out,
             "declare {} @{}({params})",
-            c_result(&item.signature.result, module)?,
+            c_result(&item.signature.result, module, target.c_extends_narrow)?,
             quote(&item.symbol)
         );
     }
@@ -292,10 +293,12 @@ fn emit_roots(
     Ok(out)
 }
 
-/// The C attribute of a narrow integer or `bool` (04 §12.05): SysV extends
-/// it to 32 bits by its signedness, which the callee may rely on.
-fn c_extension(ty: &IrType) -> &'static str {
+/// The C attribute of a narrow integer or `bool` (04 §12.05): System V
+/// extends it to 32 bits by its signedness, which the side that receives it
+/// may rely on; AAPCS64 on Linux extends nothing (`extends` false).
+fn c_extension(ty: &IrType, extends: bool) -> &'static str {
     match ty {
+        _ if !extends => "",
         IrType::Bool => " zeroext",
         IrType::Int(kind) if kind.bits() < 32 && kind.signed() => " signext",
         IrType::Int(kind) if kind.bits() < 32 => " zeroext",
@@ -444,6 +447,8 @@ fn escape_metadata(text: &str) -> String {
 
 struct Emitter<'m> {
     module: &'m Module,
+    /// Whether the target's C ABI extends narrow integers (04 §12.05).
+    extends_narrow: bool,
     locate: &'m dyn Fn(Loc) -> String,
     signatures: HashMap<&'m str, Signature>,
     /// The functions called with the C ABI: the externs and the C-ABI
@@ -501,7 +506,8 @@ impl<'m> Emitter<'m> {
                 // One word: a raw pointer's address or a handle (04 §12.06).
                 params.push(format!("{} %a{index}", c_word(ty, f.emitter.module)));
             } else if c {
-                params.push(format!("{}{} %a{index}", llvm_type(ty)?, c_extension(ty)));
+                let extension = c_extension(ty, f.emitter.extends_narrow);
+                params.push(format!("{}{extension} %a{index}", llvm_type(ty)?));
             } else {
                 params.push(format!("{} %a{index}", param_type(ty)?));
             }
@@ -675,7 +681,7 @@ impl<'m> Emitter<'m> {
             out,
             "define {linkage}{} @{}({}){attributes} !dbg !{scope} {{",
             if c {
-                c_result(&function.result, f.emitter.module)?
+                c_result(&function.result, f.emitter.module, f.emitter.extends_narrow)?
             } else {
                 return_type(&function.result)?
             },

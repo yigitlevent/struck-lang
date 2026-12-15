@@ -46,6 +46,7 @@ mod sequences;
 mod shared;
 mod show;
 mod tables;
+mod targets;
 mod text;
 mod threads;
 mod traits;
@@ -217,6 +218,7 @@ fn process_inputs(inputs: &RunInputs) -> ProcessInputs {
         arguments: inputs.arguments.clone(),
         environment,
         program: None,
+        target: None,
     }
 }
 
@@ -224,6 +226,19 @@ fn process_inputs(inputs: &RunInputs) -> ProcessInputs {
 /// `at_least` of them, natively and in the interpreter with its run inputs
 /// (04 §11.01.06), and checks both against the pinned result.
 fn compare_concern(concern: &str, at_least: usize) {
+    compare_pinned_runs(Some(concern), None, at_least);
+}
+
+/// Runs each conformance fixture that pins a run, of `concern` or of every
+/// concern, at least `at_least` of them, built for `target` (this
+/// machine's when `None`) and in the interpreter with its run inputs
+/// (04 §11.01.06): the two must agree, and a pinned value is what both
+/// return.
+fn compare_pinned_runs(
+    concern: Option<&str>,
+    target: Option<&'static crate::layout::Target>,
+    at_least: usize,
+) {
     if !clang_available() {
         eprintln!("skipping native runs: clang is not on PATH");
         return;
@@ -236,11 +251,14 @@ fn compare_concern(concern: &str, at_least: usize) {
         .as_array()
         .unwrap()
         .iter()
-        .filter(|fixture| fixture["run"].is_object() && fixture["concern"] == concern)
+        .filter(|fixture| {
+            fixture["run"].is_object()
+                && concern.is_none_or(|concern| fixture["concern"] == concern)
+        })
         .collect();
     assert!(
         fixtures.len() >= at_least,
-        "the {concern} fixtures: {}",
+        "the {concern:?} fixtures: {}",
         fixtures.len()
     );
     crate::test_support::for_each_fixture(
@@ -257,13 +275,15 @@ fn compare_concern(concern: &str, at_least: usize) {
             let inputs: RunInputs = std::fs::read_to_string(dir.join("inputs.json"))
                 .map(|text| serde_json::from_str(&text).unwrap())
                 .unwrap_or_default();
-            let project = TempProject::new("native-concern");
-            project.write(
-                "src/main.sr",
-                &std::fs::read_to_string(dir.join("src/main.sr")).unwrap(),
-            );
-            let pinned = fixture["run"]["returns"].as_str().unwrap_or_default();
-            if let Some((did, _, _)) = compare_given(&project, None, &inputs) {
+            let budget = fixture["run"]["budget"]
+                .as_u64()
+                .map(|budget| budget as usize);
+            let loaded = load_project(&dir).unwrap();
+            let ran = on_large_stack(move || {
+                compare_checked_on(&check_project(loaded), budget, &inputs, target)
+            });
+            let pinned = fixture["run"]["returns"].as_str();
+            if let (Some((did, _, _)), Some(pinned)) = (ran, pinned) {
                 assert_eq!(did, Did::Returned(pinned.to_owned()), "{}", fixture["id"]);
             }
         },
@@ -290,6 +310,17 @@ fn compare_checked(
     checked: &CheckedProject,
     budget: Option<usize>,
     inputs: &RunInputs,
+) -> Option<(Did, Vec<String>, Vec<String>)> {
+    compare_checked_on(checked, budget, inputs, None)
+}
+
+/// [`compare_checked`] built for `target`, under its emulator when it isn't
+/// this machine's; this machine's when `None`.
+fn compare_checked_on(
+    checked: &CheckedProject,
+    budget: Option<usize>,
+    inputs: &RunInputs,
+    target: Option<&'static crate::layout::Target>,
 ) -> Option<(Did, Vec<String>, Vec<String>)> {
     let errors: Vec<_> = checked
         .analysis
@@ -318,6 +349,7 @@ fn compare_checked(
     let expected = Did::of_run(&run);
     let mut given = process_inputs(inputs);
     given.program = Some(checked.program_name());
+    given.target = target;
     for level in ["-O0", "-O2"] {
         let native = build_and_run_given(checked, "main", level, budget, &given)
             .unwrap_or_else(|error| panic!("{level}: {error}"));

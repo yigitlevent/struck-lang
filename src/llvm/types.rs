@@ -94,24 +94,28 @@ pub(super) fn c_word(ty: &IrType, module: &Module) -> &'static str {
 /// A C-ABI parameter's LLVM types and attributes: `&str` is two, a
 /// pointer and a length; every other bridge type is one. A value in
 /// memory crosses by value as one word (`c_word`).
-pub(super) fn c_params(ty: &IrType, module: &Module) -> Result<Vec<String>, String> {
+pub(super) fn c_params(ty: &IrType, module: &Module, extends: bool) -> Result<Vec<String>, String> {
     if is_text(ty) {
         return Ok(vec!["ptr".to_owned(), "i64".to_owned()]);
     }
     if is_memory(ty) {
         return Ok(vec![c_word(ty, module).to_owned()]);
     }
-    Ok(vec![format!("{}{}", llvm_type(ty)?, c_extension(ty))])
+    Ok(vec![format!(
+        "{}{}",
+        llvm_type(ty)?,
+        c_extension(ty, extends)
+    )])
 }
 
 /// A C-ABI result's LLVM type, its attribute first: `void` for `()`.
-pub(super) fn c_result(ty: &IrType, module: &Module) -> Result<String, String> {
+pub(super) fn c_result(ty: &IrType, module: &Module, extends: bool) -> Result<String, String> {
     match ty {
         IrType::Unit | IrType::Never => Ok("void".to_owned()),
         ty if is_memory(ty) => Ok(c_word(ty, module).to_owned()),
         ty => {
             let text = llvm_type(ty)?;
-            Ok(match c_extension(ty) {
+            Ok(match c_extension(ty, extends) {
                 "" => text,
                 extension => format!("{} {text}", extension.trim_start()),
             })

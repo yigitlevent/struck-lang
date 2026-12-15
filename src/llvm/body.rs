@@ -846,13 +846,18 @@ impl FnEmitter<'_, '_> {
                         let loaded = self.value(format!("load {word}, ptr {value}"));
                         values.push(format!("{word} {loaded}"));
                     } else if c {
-                        values.push(format!("{}{} {value}", llvm_type(ty)?, c_extension(ty)));
+                        let extension = c_extension(ty, self.emitter.extends_narrow);
+                        values.push(format!("{}{extension} {value}", llvm_type(ty)?));
                     } else {
                         values.push(format!("{} {value}", param_type(ty)?));
                     }
                 }
                 let result = if c {
-                    c_result(&signature.result, self.emitter.module)?
+                    c_result(
+                        &signature.result,
+                        self.emitter.module,
+                        self.emitter.extends_narrow,
+                    )?
                 } else {
                     return_type(&signature.result)?
                 };

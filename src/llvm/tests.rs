@@ -93,6 +93,14 @@ fn accepts_the_target_triple_from_the_target_table() {
         text.contains(&format!("target triple = \"{triple}\"")),
         "{text}"
     );
+    // ARM64 Linux's text is x86-64 Linux's with its own triple.
+    let arm = crate::layout::target("aarch64-unknown-linux-gnu").expect("in the table");
+    let arm_text = emit_for(&module, Some("g"), &locate, arm).unwrap();
+    assert_eq!(
+        arm_text,
+        text.replace(triple, "aarch64-unknown-linux-gnu"),
+        "only the triple differs"
+    );
     // Another 64-bit entry needs no backend change; a 32-bit one does.
     let other = crate::layout::Target {
         triple: "test-other",
@@ -107,6 +115,40 @@ fn accepts_the_target_triple_from_the_target_table() {
     };
     let error = emit_for(&module, Some("g"), &locate, &narrow).unwrap_err();
     assert!(error.contains("64-bit"), "{error}");
+}
+
+/// 04 §12.05: System V extends a narrow integer or `bool` crossing to C,
+/// and the callee may rely on it; AAPCS64 on Linux extends nothing, so the
+/// ARM64 text claims no extension.
+#[test]
+fn accepts_narrow_c_values_extended_only_where_the_abi_extends_them() {
+    let module = crate::ir::parse_module(
+        "extern c @narrow(i8, bool) -> u16\n\
+         fn @g() -> u16 {\n\
+         \x20 let _0: u16\n\
+         bb0:\n\
+         \x20 call @narrow(const i8 1, const true) -> _0 then bb1 at 0:1..2\n\
+         bb1:\n\
+         \x20 return copy _0\n\
+         }\n",
+    )
+    .unwrap();
+    let locate = |loc: crate::ir::Loc| format!("src/main.sr:{}:1", loc.start);
+    let x86 = emit(&module, "g", &locate).unwrap();
+    assert!(
+        x86.contains("declare zeroext i16 @\"narrow\"(i8 signext, i1 zeroext)"),
+        "System V extends: {x86}"
+    );
+    let arm = crate::layout::target("aarch64-unknown-linux-gnu").expect("in the table");
+    let arm = emit_for(&module, Some("g"), &locate, arm).unwrap();
+    assert!(
+        arm.contains("declare i16 @\"narrow\"(i8, i1)"),
+        "AAPCS64 doesn't: {arm}"
+    );
+    assert!(
+        !arm.contains("signext") && !arm.contains("zeroext"),
+        "no extension anywhere: {arm}"
+    );
 }
 
 #[test]

@@ -453,14 +453,18 @@ pub fn build_and_run_given(
 ) -> Result<NativeRun, NativeError> {
     let dir = Scratch::new()?;
     let exe = dir.path().join("program");
-    build(
+    let options = BuildOptions {
+        optimize: optimize.to_owned(),
+        target: inputs.target.unwrap_or(crate::layout::default_target()),
+        ..BuildOptions::default()
+    };
+    let (ir, imports) = program_ir_for(
         checked,
-        entry,
-        optimize,
+        Some(entry),
         Passes::for_level(optimize),
-        &Link::default(),
-        &exe,
+        options.target,
     )?;
+    compile(&ir, &imports, &options, &exe)?;
     run_given(&exe, budget, None, inputs)
 }
 
@@ -639,6 +643,9 @@ fn runtime_flags(options: &BuildOptions) -> Vec<String> {
     .map(str::to_owned)
     .to_vec();
     flags.push(format!("--target={}", options.target.triple));
+    if let Ok(Some(foreign)) = foreign(options.target) {
+        flags.push(format!("--sysroot={}", foreign.sysroot.display()));
+    }
     if options.output == Output::Object {
         flags.push("-DSTRUCK_NO_MAIN".to_owned());
     }
@@ -668,6 +675,7 @@ pub fn compile(
         ));
     }
     let exe = out;
+    let foreign = foreign(options.target)?;
     let dir = Scratch::new()?;
     write(&dir.path().join("program.ll"), ir)?;
     let (runtime, _) = runtime_object(RUNTIME, &runtime_flags(options))?;
@@ -690,6 +698,11 @@ pub fn compile(
         // what nothing reaches (04 §11.02.01 "The standard library and the
         // C runtime").
         .args(["-ffunction-sections", "-fdata-sections"]);
+    if let Some(foreign) = &foreign {
+        command
+            .arg(format!("--sysroot={}", foreign.sysroot.display()))
+            .arg("-fuse-ld=lld");
+    }
     if output == Output::Object {
         // A relocatable link: one object with the program and the runtime,
         // without the runtime's `main` (`runtime_flags`). Its user's link
@@ -824,6 +837,66 @@ pub struct ProcessInputs {
     /// The program's name, its first argument (02 §07.06.10); the
     /// executable's path when `None`.
     pub program: Option<String>,
+    /// The target the program is built for, which runs under its emulator
+    /// when it isn't this machine's; this machine's when `None`.
+    pub target: Option<&'static crate::layout::Target>,
+}
+
+/// What building for and running a target that isn't this machine's needs
+/// besides `clang` (04 §12.04): its C library, and its emulator to run.
+#[derive(Clone, Debug)]
+pub struct Foreign {
+    /// The folder of the target's C library and headers.
+    pub sysroot: PathBuf,
+    /// The user-mode emulator that runs its programs.
+    pub emulator: String,
+}
+
+/// `None` for this machine's own target; for another Linux target, its C
+/// library in `/usr/<arch>-linux-gnu`, its `ld.lld` link and its
+/// `qemu-<arch>` emulator, or an error that names the tool missing and the
+/// triple (04 §12.04).
+pub fn foreign(target: &crate::layout::Target) -> Result<Option<Foreign>, NativeError> {
+    let triple = target.triple;
+    let arch = triple.split('-').next().unwrap_or(triple);
+    let linux = triple.ends_with("-linux-gnu");
+    if linux && arch == std::env::consts::ARCH && std::env::consts::OS == "linux" {
+        return Ok(None);
+    }
+    if !linux {
+        return Err(NativeError::Tool(format!(
+            "building for `{triple}` needs a machine of that system"
+        )));
+    }
+    let sysroot = PathBuf::from(format!("/usr/{arch}-linux-gnu"));
+    if !sysroot.join("lib").is_dir() {
+        return Err(NativeError::Tool(format!(
+            "building for `{triple}` needs its C library in {}; install the `{arch}-linux-gnu` C library",
+            sysroot.display()
+        )));
+    }
+    if !on_path("ld.lld") {
+        return Err(NativeError::Tool(format!(
+            "building for `{triple}` needs the linker `ld.lld`; install LLD"
+        )));
+    }
+    let emulator = format!("qemu-{arch}");
+    if !on_path(&emulator) {
+        return Err(NativeError::Tool(format!(
+            "running a program built for `{triple}` needs `{emulator}`; install QEMU's user-mode emulators"
+        )));
+    }
+    Ok(Some(Foreign { sysroot, emulator }))
+}
+
+/// Whether `tool` runs.
+fn on_path(tool: &str) -> bool {
+    Command::new(tool)
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 /// [`run`] with `workers` threads running each `parallel for`, the
@@ -857,11 +930,28 @@ fn run_given(
     }
     let exe = &std::path::absolute(exe)
         .map_err(|error| NativeError::Tool(format!("couldn't find {}: {error}", exe.display())))?;
-    let mut command = Command::new(exe);
+    let foreign = match inputs.target {
+        Some(target) => foreign(target)?,
+        None => None,
+    };
+    let mut command = match &foreign {
+        // The emulator runs the program with the target's C library and
+        // gives it its first argument.
+        Some(foreign) => {
+            let mut command = Command::new(&foreign.emulator);
+            command.arg("-L").arg(&foreign.sysroot);
+            if let Some(program) = &inputs.program {
+                command.arg("-0").arg(program);
+            }
+            command.arg(exe);
+            command
+        }
+        None => Command::new(exe),
+    };
     // Windows has no separate first argument: there the executable's path
     // stays the program's name.
     #[cfg(unix)]
-    if let Some(program) = &inputs.program {
+    if let (Some(program), None) = (&inputs.program, &foreign) {
         use std::os::unix::process::CommandExt as _;
         command.arg0(program);
     }

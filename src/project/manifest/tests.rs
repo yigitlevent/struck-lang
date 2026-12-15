@@ -316,7 +316,9 @@ fn rejects_a_target_not_in_the_target_table() {
     );
     let message = &parse_manifest(text).expect_err("rejected")[0].message;
     assert!(
-        message.contains("x86_64-unknown-linux-gnu"),
+        message.ends_with(
+            "the supported targets are x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu"
+        ),
         "it lists the supported targets {message}"
     );
 }
