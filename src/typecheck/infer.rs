@@ -2060,13 +2060,15 @@ impl<'a> TypeChecker<'a> {
         };
         // A call lent to a parameter that reads it gives the read type, as a
         // literal does: `read::<Meters>(make())` makes a `Meters` and lends
-        // it (02 §06.01.06).
+        // it (02 §06.01.06). A `str` or a `Slice` is a view already
+        // (02 §06.01.07), so the call gives the view itself.
         let read = match self.resolve_type(expected) {
             Type::Reference {
                 mutable: false,
                 target,
             } if self.state.argument == Some(call)
-                && matches!(self.resolve_type(result), Type::Variable(_)) =>
+                && matches!(self.resolve_type(result), Type::Variable(_))
+                && !generics::is_unsized_view_target(&target) =>
             {
                 Some(*target)
             }
