@@ -2,7 +2,8 @@
 //! thread to its end when it starts, in the spawner's place, and keeps its
 //! result for `join`: a run is the same every time, and a thread that
 //! aborts aborts the program there. A thread that would wait for its
-//! spawner to act later can't run this way.
+//! spawner to act later can't run this way. It takes a thread's stack
+//! size and keeps its own depth limit, and counts one core.
 
 use super::transform::usize_value;
 use super::*;
@@ -23,6 +24,9 @@ impl<'a> Interpreter<'a> {
                 Ok,
             )
         };
+        if op == ThreadOp::Cores {
+            return Ok(usize_value(1));
+        }
         if op == ThreadOp::New {
             if self.budget_full() {
                 let range = self.caller.clone().unwrap_or(range);
@@ -69,7 +73,7 @@ impl<'a> Interpreter<'a> {
                     .take()
                     .map_or_else(|| fault("a thread ended without its result"), Ok)
             }
-            ThreadOp::New => fault("a `RawThread` operation run twice"),
+            ThreadOp::New | ThreadOp::Cores => fault("a `RawThread` operation run twice"),
         }
     }
 }

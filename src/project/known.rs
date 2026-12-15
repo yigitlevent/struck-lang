@@ -269,8 +269,10 @@ pub const KNOWN: &[Known] = &[
     op("Rc", "tryNew").alloc(),
     op("Arc", "tryNew").alloc(),
     op("Thread", "spawn").thread(),
+    op("Thread", "spawnWithStack").thread(),
     op("Thread", "scope").once(),
     op("Scope", "spawn").scoped(),
+    op("Scope", "spawnWithStack").scoped(),
     op("RawThread", "new").alloc(),
     op("RawThread", "join").block(),
     op("RawCell", "wait").block(),
@@ -552,13 +554,15 @@ pub enum CellOp {
 }
 
 /// `RawThread`'s operations (03 §10.01): a thread's result block, the
-/// thread's start, its result stored, and the wait for it.
+/// thread's start, its result stored, the wait for it, and the count of
+/// cores.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ThreadOp {
     New,
     Start,
     Put,
     Join,
+    Cores,
 }
 
 /// `RawProcess`'s operations (02 §07.06.10): the process's arguments and
@@ -827,6 +831,7 @@ pub const PRIMITIVES: &[(&str, &str, Primitive)] = &[
     ("RawThread", "start", Primitive::Thread(ThreadOp::Start)),
     ("RawThread", "put", Primitive::Thread(ThreadOp::Put)),
     ("RawThread", "join", Primitive::Thread(ThreadOp::Join)),
+    ("RawThread", "cores", Primitive::Thread(ThreadOp::Cores)),
     (
         "RawProcess",
         "argCount",

@@ -13,6 +13,7 @@
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -1365,16 +1366,49 @@ static void *thread_main(void *argument)
   return NULL;
 }
 
-/* Starts a thread that runs `entry(job)`. A system that can't start one
- * is out of memory. */
-void struck_thread_start(struck_thread *thread, void (*entry)(void *), void *job)
+/* Starts a thread that runs `entry(job)`, on a stack of at least `stack`
+ * bytes, or the platform's default for 0; a size below the platform's
+ * least is raised to it, and one above a page boundary rounded up to the
+ * next (03 §10.01.04). A system that can't start one is out of memory. */
+void struck_thread_start(struck_thread *thread, void (*entry)(void *), void *job, size_t stack)
 {
   thread->entry = (uint64_t)(uintptr_t)entry;
   thread->job = (uint64_t)(uintptr_t)job;
+  pthread_attr_t attributes;
+  pthread_attr_t *given = NULL;
+  if (stack != 0)
+  {
+    size_t least = PTHREAD_STACK_MIN;
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    if (stack < least)
+      stack = least;
+    if (page > 0 && stack % page != 0 && stack <= SIZE_MAX - page)
+      stack += page - stack % page;
+    if (pthread_attr_init(&attributes) == 0)
+    {
+      given = &attributes;
+      pthread_attr_setstacksize(&attributes, stack);
+    }
+  }
   pthread_t id;
-  if (pthread_create(&id, NULL, thread_main, thread) != 0)
+  int failed = pthread_create(&id, given, thread_main, thread);
+  if (given != NULL)
+    pthread_attr_destroy(given);
+  if (failed != 0)
     struck_abort(5, struck_alloc_site ? struck_alloc_site : "?", NULL, 0, 0, 0);
   thread->handle = (uint64_t)(uintptr_t)id;
+}
+
+/* The cores the program may run threads on, at least 1. A harness build
+ * counts 1, as the interpreter does (04 §11.01.06 "Run inputs"). */
+size_t struck_thread_cores(void)
+{
+#ifdef STRUCK_STANDALONE
+  long cores = sysconf(_SC_NPROCESSORS_ONLN);
+  return cores > 0 ? (size_t)cores : 1;
+#else
+  return 1;
+#endif
 }
 
 /* Waits for the thread to end. */

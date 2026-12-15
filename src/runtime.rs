@@ -12,10 +12,12 @@ pub const RUNTIME: &str = include_str!("../runtime/struck_rt.c");
 pub const PANIC_VALUE: &str = "struck.panic.value";
 
 /// The runtime's thread calls (03 §10.01): start a thread that runs
-/// `entry(job)`, keeping its handle in a thread block's header, and wait
-/// for it to end.
+/// `entry(job)` on a stack of a given size (0 for the default), keeping
+/// its handle in a thread block's header, wait for it to end, and count
+/// the cores (1 in a harness build, 04 §11.01.06 "Run inputs").
 pub const THREAD_START: &str = "struck_thread_start";
 pub const THREAD_JOIN: &str = "struck_thread_join";
+pub const THREAD_CORES: &str = "struck_thread_cores";
 /// The process's arguments and variables, a byte at a time, and its end
 /// (02 §07.06.10). A variable's length is -1 when there is none.
 pub const ARG_COUNT: &str = "struck_arg_count";
