@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use common::TempProject;
 use serde_json::{json, Value};
@@ -109,11 +109,11 @@ fn accepts_disk_project_fixtures_that_match_golden_sai_results() {
     for (project_name, golden) in [
         (
             "valid",
-            include_str!("fixtures/sai/golden/valid-check.json"),
+            include_str!("../fixtures/sai/golden/valid-check.json"),
         ),
         (
             "invalid",
-            include_str!("fixtures/sai/golden/invalid-check.json"),
+            include_str!("../fixtures/sai/golden/invalid-check.json"),
         ),
     ] {
         let project_root = fixture_root.join(project_name);
@@ -161,7 +161,8 @@ fn accepts_disk_project_fixtures_that_match_golden_sai_results() {
     );
     assert_eq!(
         initialization,
-        serde_json::from_str::<Value>(include_str!("fixtures/sai/golden/initialize.json")).unwrap()
+        serde_json::from_str::<Value>(include_str!("../fixtures/sai/golden/initialize.json"))
+            .unwrap()
     );
 }
 

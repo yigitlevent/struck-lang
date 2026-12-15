@@ -5,7 +5,7 @@
 # few minutes at most, so a second one waits about that long.
 #
 #   scripts/heavy.sh scripts/test-all.sh
-#   scripts/heavy.sh timeout 300 cargo test --test conformance
+#   scripts/heavy.sh timeout 300 cargo test --test all conformance::
 #   scripts/heavy.sh --status      # who holds the lock, if anyone
 #
 # A second run waits, printing who holds the lock, then starts. Put a

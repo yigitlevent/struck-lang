@@ -711,6 +711,53 @@ fn accepts_a_long_array_filled_and_vec_from_lowered_as_loops() {
     assert!(main.len() < 20_000, "`main` lowers to {} bytes", main.len());
 }
 
+/// `module` as its golden prints it: a location in a prelude file is left
+/// out, so an edit to the standard library moves no golden.
+fn golden_text(module: &crate::ir::Module) -> String {
+    let mut module = module.clone();
+    let prelude: Vec<u32> = (0u32..)
+        .zip(&module.files)
+        .filter(|(_, path)| path.starts_with("<core>/"))
+        .map(|(index, _)| index)
+        .collect();
+    let keep = |loc: &mut Option<crate::ir::Loc>| {
+        if loc.is_some_and(|loc| prelude.contains(&loc.file)) {
+            *loc = None;
+        }
+    };
+    for function in &mut module.functions {
+        keep(&mut function.loc);
+        for block in &mut function.blocks {
+            for statement in &mut block.statements {
+                keep(&mut statement.loc);
+            }
+            keep(&mut block.terminator.loc);
+        }
+    }
+    crate::ir::print_module(&module)
+}
+
+/// Lowers the golden `name` with every prelude file given one more line at
+/// its start, and checks that the golden doesn't change.
+#[test]
+fn accepts_goldens_unchanged_when_the_prelude_moves() {
+    let name = "abstraction";
+    let text = std::fs::read_to_string(golden_dir().join(format!("{name}.sr"))).unwrap();
+    let golden = std::fs::read_to_string(golden_dir().join(format!("{name}.ir"))).unwrap();
+    assert!(
+        golden.contains("file \"<core>/"),
+        "the golden lowers prelude code: {golden}"
+    );
+    let schema = std::fs::read_to_string(golden_dir().join(format!("{name}.srd"))).unwrap();
+    let project = TempProject::with_files("lower", &schema, &text);
+    let mut loaded = load_project(project.path()).unwrap();
+    let moved = |path: &str| format!("\n{}", crate::project::prelude_text(path).unwrap());
+    loaded.prelude.schema = Some(moved(crate::project::PRELUDE_PATH));
+    loaded.prelude.code = Some(moved(crate::project::PRELUDE_CODE_PATH));
+    let program = on_large_stack(move || lower(&check_project(loaded), "main")).unwrap();
+    assert_eq!(golden_text(&program.module), golden, "the golden moved");
+}
+
 /// The tests that sweep every fixture, sample or case, on the parallel
 /// runner: `scripts/quick.sh` skips them with `--skip sweep::`.
 mod sweep {
@@ -755,6 +802,7 @@ mod sweep {
                     "{}: the IR must round-trip",
                     source.display()
                 );
+                let printed = golden_text(&program.module);
                 let golden = source.with_extension("ir");
                 if bless {
                     std::fs::write(&golden, &printed).unwrap();

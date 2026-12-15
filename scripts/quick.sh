@@ -16,7 +16,7 @@ only=${1:-}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-cargo test --quiet --no-run --lib --test conformance >"$work/build.log" 2>&1 || {
+cargo test --quiet --no-run --lib --test all >"$work/build.log" 2>&1 || {
   grep -E "^error" -A8 "$work/build.log" | head -40 >&2
   exit 1
 }
@@ -26,7 +26,7 @@ pids=() logs=()
 cargo test --quiet --lib -- --skip sweep:: >"$work/lib.log" 2>&1 &
 pids+=($!) logs+=("$work/lib.log")
 if [[ -n $only ]]; then
-  STRUCK_CONFORMANCE_ONLY=$only cargo test --quiet --test conformance >"$work/conformance.log" 2>&1 &
+  STRUCK_CONFORMANCE_ONLY=$only cargo test --quiet --test all conformance:: >"$work/conformance.log" 2>&1 &
   pids+=($!) logs+=("$work/conformance.log")
 fi
 

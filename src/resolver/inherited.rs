@@ -7,6 +7,10 @@ use crate::ast::{DeclarationKind, Function, ImplDeclaration, TraitDeclaration};
 use crate::project::ModuleKind;
 use std::collections::BTreeMap;
 
+/// The methods an impl's blocks write, keyed by module, target and trait
+/// as written.
+type WrittenMethods<'a> = BTreeMap<(&'a Vec<String>, String, Option<String>), Vec<&'a str>>;
+
 /// A method an impl leaves out and inherits from its trait's default.
 #[derive(Clone, Copy)]
 pub struct InheritedMethod<'a> {
@@ -73,6 +77,7 @@ impl ResolvedProject {
         if traits.is_empty() {
             return Vec::new();
         }
+        let written = self.written_methods();
         let mut inherited = Vec::new();
         for module in &self.modules {
             if module.kind != ModuleKind::Schema {
@@ -93,9 +98,16 @@ impl ResolvedProject {
                 let Some(&(trait_module, trait_decl)) = traits.get(trait_key) else {
                     continue;
                 };
-                let written = self.written_methods(module, implementation);
+                let key = (
+                    &module.module_path,
+                    implementation.target.written(),
+                    Some(trait_ref.written()),
+                );
+                let written = written.get(&key);
                 for method in &trait_decl.methods {
-                    if method.body.is_some() && !written.contains(&method.name.as_str()) {
+                    if method.body.is_some()
+                        && !written.is_some_and(|names| names.contains(&method.name.as_str()))
+                    {
                         inherited.push(InheritedMethod {
                             module,
                             implementation,
@@ -111,29 +123,28 @@ impl ResolvedProject {
         inherited
     }
 
-    /// The methods any block of `implementation` writes. A schema
+    /// The methods each impl writes in any of its blocks, keyed by the
+    /// module, the target as written and the trait as written. A schema
     /// signature leaves the schema's tree once its `.sr` body is matched,
     /// so the mirror's block holds it then.
-    fn written_methods<'a>(
-        &'a self,
-        module: &ResolvedModule,
-        implementation: &ImplDeclaration,
-    ) -> Vec<&'a str> {
-        let target = implementation.target.written();
-        let trait_text = implementation.trait_ref.as_ref().map(|t| t.written());
-        self.modules
-            .iter()
-            .filter(|other| other.module_path == module.module_path)
-            .flat_map(|other| &other.ast.declarations)
-            .filter_map(|declaration| match &declaration.kind {
-                DeclarationKind::Impl(block) => Some(block),
-                _ => None,
-            })
-            .filter(|block| {
-                block.target.written() == target
-                    && block.trait_ref.as_ref().map(|t| t.written()) == trait_text
-            })
-            .flat_map(|block| block.methods.iter().map(|method| method.name.as_str()))
-            .collect()
+    fn written_methods(&self) -> WrittenMethods<'_> {
+        let mut written: WrittenMethods<'_> = BTreeMap::new();
+        for module in &self.modules {
+            for declaration in &module.ast.declarations {
+                let DeclarationKind::Impl(block) = &declaration.kind else {
+                    continue;
+                };
+                let key = (
+                    &module.module_path,
+                    block.target.written(),
+                    block.trait_ref.as_ref().map(|t| t.written()),
+                );
+                written
+                    .entry(key)
+                    .or_default()
+                    .extend(block.methods.iter().map(|method| method.name.as_str()));
+            }
+        }
+        written
     }
 }

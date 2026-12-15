@@ -1,6 +1,6 @@
 //! Test helpers shared by the unit tests and the integration tests.
 //!
-//! The library compiles this module under `#[cfg(test)]`; `tests/common/`
+//! The library compiles this module under `#[cfg(test)]`; `tests/all/common/`
 //! includes the same file by path. It therefore uses only `std`.
 
 use std::fs;

@@ -1,15 +1,19 @@
 #!/usr/bin/env bash
-# The full suite, as `cargo test --all-targets` runs it, and the check that
-# keeps it fast: no test may take more than 20 s on its own: a sweep
-# alone already uses every core, so its time alone is its work spread over them.
+# The full suite, as `cargo test --all-targets` runs it, and, with
+# `--slow`, the check that keeps it fast: no test may take more than 20 s on
+# its own: a sweep alone already uses every core, so its time alone is its
+# work spread over them.
 #
 #   scripts/heavy.sh timeout 300 scripts/test-all.sh
-#   LIMIT=5 scripts/test-all.sh        # another limit, in seconds
+#   scripts/test-all.sh --slow             # and the check
+#   LIMIT=5 scripts/test-all.sh --slow     # another limit, in seconds
 #
-# Every test binary runs at once, with libtest's per-test times. A test over
-# the limit there ran beside every other, so it runs again alone; one still over the
-# limit fails the run, named with its time. Fix it (a sweep goes through
-# `test_support::for_each_fixture`) or report it as a bug.
+# Every test binary runs at once, with libtest's per-test times. With
+# `--slow`, a test over the limit there ran beside every other, so it runs
+# again alone; one still over the limit fails the run, named with its time.
+# Fix it (a sweep goes through `test_support::for_each_fixture`) or report it
+# as a bug. The check guards the suite's speed, not the compiler, so it runs
+# on its own, not before every commit.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -58,6 +62,11 @@ echo "suite: $((SECONDS - start)) s"
 if ((failed)); then
   echo "FAILED" >&2
   exit 1
+fi
+
+if [[ ${1:-} != --slow ]]; then
+  echo "ok"
+  exit 0
 fi
 
 # Each test over the limit beside the others, alone.

@@ -4,6 +4,8 @@
 //! and in the reference interpreter and compares what they did.
 
 mod performance;
+#[cfg(test)]
+mod program_cache;
 mod runtime_object;
 #[cfg(test)]
 mod test_helpers;
@@ -610,6 +612,12 @@ pub fn compile(
     let (runtime, _) = runtime_object(RUNTIME, &runtime_flags(options))?;
     let here = std::env::current_dir()
         .map_err(|error| NativeError::Tool(format!("couldn't read the current folder: {error}")))?;
+    #[cfg(test)]
+    let cached = program_cache::Key::new(ir, options, &runtime);
+    #[cfg(test)]
+    if cached.as_ref().is_some_and(|key| key.take(&here.join(exe))) {
+        return Ok(());
+    }
     let mut command = Command::new("clang");
     command
         .current_dir(dir.path())
@@ -671,6 +679,10 @@ pub fn compile(
             "`{command:?}` failed:\n{}",
             String::from_utf8_lossy(&output.stderr)
         )));
+    }
+    #[cfg(test)]
+    if let Some(key) = &cached {
+        key.keep(&here.join(exe))?;
     }
     Ok(())
 }

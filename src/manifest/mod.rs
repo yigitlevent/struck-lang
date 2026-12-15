@@ -8,10 +8,10 @@
 //! existing order). Everything it is not asked to rewrite — `id`,
 //! `concern`, `mode`, `source`, `layout_checks` — is carried over
 //! unchanged. It applies the same shape rules as `assert_diagnostic_shape`
-//! in tests/conformance.rs, so blessing can never turn a valid fixture
+//! in tests/all/conformance.rs, so blessing can never turn a valid fixture
 //! into one with diagnostics, or leave an invalid fixture without any.
 //!
-//! Callers: the conformance suite (`cargo test --test conformance`) with
+//! Callers: the conformance suite (`cargo test --test all conformance::`) with
 //! `STRUCK_BLESS=1` rewrites the checker pins; the interpreter's
 //! `accepts_conformance_fixtures_that_pin_a_run` lib test fills in the
 //! `run` pins of fixtures that have a `run` key.

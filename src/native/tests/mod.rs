@@ -38,6 +38,7 @@ mod performance;
 mod pipelines;
 mod pointers;
 mod process;
+mod program_cache;
 mod runtime_object;
 mod sequences;
 mod shared;

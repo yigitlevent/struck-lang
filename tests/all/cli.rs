@@ -1,4 +1,4 @@
-//! The `struck` command line. `tests/jsonrpc_stdio.rs`
+//! The `struck` command line. `tests/all/jsonrpc_stdio.rs`
 //! covers the `--stdio` server in depth; these tests pin the flags.
 
 use std::io::Write;
@@ -120,7 +120,7 @@ fn accepts_an_sai_initialize_over_stdio() {
 
 // `struck check`.
 
-mod common;
+use crate::common;
 
 use common::{copy_tree, deep_sources, TempProject};
 

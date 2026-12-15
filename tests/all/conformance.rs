@@ -19,7 +19,7 @@
 //! payloads of each pinned effects key. The two interpreter runs of a run
 //! fixture must match too.
 //!
-//! Bless mode: `STRUCK_BLESS=1 cargo test --test conformance` rewrites the
+//! Bless mode: `STRUCK_BLESS=1 cargo test --test all conformance::` rewrites the
 //! pinned diagnostics, safety facts, extern items and effects from the real
 //! output, and `STRUCK_BLESS=1 cargo test --lib
 //! accepts_conformance_fixtures_that_pin_a_run` the runs; each prints which
@@ -27,7 +27,7 @@
 //! checks and blesses only the fixtures whose id starts with a prefix. The suite uses the in-process SAI
 //! adapter only: no network access, no machine-code generation.
 
-mod common;
+use crate::common;
 
 use std::path::{Path, PathBuf};
 use std::sync::{atomic::AtomicU64, OnceLock};

@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Re-pins goldens after an intended change, lists the files that changed,
-# then runs the tests of the changed goldens again without bless to confirm
-# they pass.
+# Re-pins goldens after an intended change and lists the files that changed.
+# A bless writes what the compiler prints, and the conformance test checks
+# every fixture twice while blessing, so the pins it writes are its output;
+# `--verify` runs the tests of the changed goldens again without bless.
 #
 #   scripts/bless.sh               # the lowering goldens (tests/fixtures/ir/source/*.ir)
 #   scripts/bless.sh conformance   # the conformance pins (diagnostics, facts, effects, runs)
 #   scripts/bless.sh all           # both
+#   scripts/bless.sh all --verify  # and run the changed goldens' tests again
 #
 # Review every file it lists: a bless accepts whatever the compiler prints.
 set -euo pipefail
@@ -15,10 +17,13 @@ cd "$(dirname "$0")/.."
 [[ -n ${STRUCK_HEAVY_LOCKED:-} ]] || exec scripts/heavy.sh "$0" "$@"
 
 what=${1:-ir}
+verify=
+[[ ${2:-} == --verify || ${1:-} == --verify ]] && verify=1
+[[ $what == --verify ]] && what=ir
 case "$what" in
   ir | conformance | all) ;;
   *)
-    echo "usage: scripts/bless.sh [ir|conformance|all]" >&2
+    echo "usage: scripts/bless.sh [ir|conformance|all] [--verify]" >&2
     exit 2
     ;;
 esac
@@ -48,7 +53,7 @@ run_tests() {
     pids+=($!) logs+=("$work/lib.log")
   fi
   if [[ -n $conformance ]]; then
-    cargo test --quiet --test conformance >"$work/conformance.log" 2>&1 &
+    cargo test --quiet --test all conformance:: >"$work/conformance.log" 2>&1 &
     pids+=($!) logs+=("$work/conformance.log")
   fi
   local failed=0 n
@@ -65,7 +70,7 @@ run_tests() {
 }
 
 # One build first, so the two runs don't wait on each other's build.
-cargo test --quiet --no-run --lib --test conformance >"$work/build.log" 2>&1 || {
+cargo test --quiet --no-run --lib --test all >"$work/build.log" 2>&1 || {
   grep -E "^error" -A8 "$work/build.log" | head -40 >&2
   exit 1
 }
@@ -97,6 +102,7 @@ if [[ -z "$changed" ]]; then
 fi
 echo "changed, review each:"
 echo "$changed" | sed 's/^/  /'
+[[ -n $verify ]] || exit 0
 
 # Checks again only what the changed files pin.
 lib=()

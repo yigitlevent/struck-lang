@@ -2,7 +2,7 @@
 //! included by path so both use one copy.
 
 #[allow(dead_code)]
-#[path = "../../src/test_support/mod.rs"]
+#[path = "../../../src/test_support/mod.rs"]
 mod test_support;
 
 #[allow(unused_imports)]

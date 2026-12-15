@@ -630,6 +630,9 @@ struct TypeChecker<'a> {
     state: state::InferenceState,
     deferred: state::Deferred,
     output: state::Output,
+    /// The trait defaults each schema impl inherits, keyed by the impl's
+    /// address in the tree, computed once per check (01 §05.04).
+    inherited_defaults: std::cell::OnceCell<HashMap<usize, Vec<&'a crate::ast::Function>>>,
 }
 
 impl<'a> TypeChecker<'a> {
@@ -659,6 +662,7 @@ impl<'a> TypeChecker<'a> {
             state: state::InferenceState::default(),
             deferred: state::Deferred::default(),
             output: state::Output::default(),
+            inherited_defaults: std::cell::OnceCell::new(),
         }
     }
 
