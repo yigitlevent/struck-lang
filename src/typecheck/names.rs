@@ -292,7 +292,11 @@ impl<'a> TypeChecker<'a> {
         receiver: &Type,
         name: &str,
     ) -> Option<(MethodVia, String)> {
-        let key = method_owner(&unwrap_reference_type(self.resolve_type(receiver)))?;
+        let key = method_owner_for(
+            &unwrap_reference_type(self.resolve_type(receiver)),
+            name,
+            &|key, name| self.has_method(key, name),
+        )?;
         let method_key = key.into_member(name, SymbolKind::Method);
         self.declarations.global_types.get(&method_key)?;
         match self
@@ -334,7 +338,7 @@ impl<'a> TypeChecker<'a> {
         let resolved = unwrap_pointer_type(self.resolve_type(receiver), &|key| {
             self.has_method(key, name)
         });
-        let key = method_owner(&resolved)?;
+        let key = method_owner_for(&resolved, name, &|key, name| self.has_method(key, name))?;
         let method_key = key.into_member(name, SymbolKind::Method);
         self.declarations.global_types.get(&method_key).cloned()
     }

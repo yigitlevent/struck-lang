@@ -84,7 +84,7 @@ impl<'a> TypeChecker<'a> {
 
     /// How the impl method `name` of `receiver`'s type takes `this`.
     pub(crate) fn impl_receiver_mode(&self, receiver: &Type, name: &str) -> Option<ReceiverMode> {
-        let owner = method_owner(receiver)?;
+        let owner = method_owner_for(receiver, name, &|key, name| self.has_method(key, name))?;
         self.declarations
             .method_receivers
             .get(&owner.into_member(name, crate::resolver::SymbolKind::Method))

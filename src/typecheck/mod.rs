@@ -958,6 +958,34 @@ pub(crate) fn method_owner(ty: &Type) -> Option<SymbolKey> {
     })
 }
 
+/// The type whose method `name` a value of `ty` calls: [`method_owner`],
+/// except that a value typed as one variant calls its union's method when
+/// the variant has none of that name (06 §15.06). `has_method` says
+/// whether a type declares a method itself.
+pub(crate) fn method_owner_for(
+    ty: &Type,
+    name: &str,
+    has_method: &dyn Fn(&SymbolKey, &str) -> bool,
+) -> Option<SymbolKey> {
+    let owner = method_owner(ty)?;
+    let crate::resolver::SymbolKind::Variant = owner.kind else {
+        return Some(owner);
+    };
+    let Some((union, _)) = owner.split_member() else {
+        return Some(owner);
+    };
+    let union = SymbolKey {
+        module: owner.module.clone(),
+        name: union.to_owned(),
+        kind: crate::resolver::SymbolKind::Type,
+    };
+    Some(if !has_method(&owner, name) && has_method(&union, name) {
+        union
+    } else {
+        owner
+    })
+}
+
 /// Whether `name` is a number type's name (`i64`, `usize`, `f32`), for
 /// the conversions the interpreter runs and lowering lowers.
 pub(crate) fn is_number_type_name(name: &str) -> bool {

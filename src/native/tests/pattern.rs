@@ -283,3 +283,30 @@ fn accepts_let_else_natively() {
         "16",
     );
 }
+
+#[test]
+fn accepts_union_methods_called_on_a_value_typed_as_one_variant() {
+    returns_project(
+        "type Problem = | Missing { code: usize } | Empty;\
+         impl Problem = { when Copy; }\
+         impl Problem = {\
+           let kind(this): usize;\
+           let code(move this): usize;\
+         }",
+        "impl Problem = {\
+           let kind(this) {\
+             return match (this) { | Problem.Missing missing => { 1 } | Problem.Empty => { 2 } };\
+           }\
+           let code(move this) {\
+             return match (this) { | Problem.Missing m => { m.code } | Problem.Empty => { 0 } };\
+           }\
+         }\
+         let main(): usize {\
+           let p = Problem.Missing { code: 7 };\
+           let e = Problem.Empty;\
+           let kinds = p.kind() * 10 + e.kind();\
+           return kinds * 100 + p.code() + e.code();\
+         }",
+        "1207",
+    );
+}
