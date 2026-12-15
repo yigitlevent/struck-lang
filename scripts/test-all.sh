@@ -13,7 +13,9 @@
 # again alone; one still over the limit fails the run, named with its time.
 # Fix it (a sweep goes through `test_support::for_each_fixture`) or report it
 # as a bug. The check guards the suite's speed, not the compiler, so it runs
-# on its own, not before every commit.
+# on its own, not before every commit. `--slow` also times each stage of
+# `compiler/` against this compiler's, on release builds (the `within_time`
+# tests).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -87,3 +89,10 @@ if ((over)); then
   exit 1
 fi
 echo "ok: no test over ${limit} s alone"
+
+cargo build -q --release --bin struck
+if ! cargo test -q --release --lib within_time -- --ignored; then
+  echo "FAILED: a stage of compiler/ over 1.5 times this compiler's time" >&2
+  exit 1
+fi
+echo "ok: every stage of compiler/ within 1.5 times this compiler's time"

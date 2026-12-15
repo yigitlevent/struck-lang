@@ -7,6 +7,7 @@
 pub use crate::diagnostic::sort_diagnostics;
 
 mod index;
+pub mod stage;
 use crate::diagnostic::Diagnostic;
 use crate::project::Project;
 use crate::resolver::{resolve_project, ResolvedProject};
@@ -298,6 +299,8 @@ fn same_sources(left: &Project, right: &Project) -> bool {
             })
 }
 
+#[cfg(test)]
+pub(crate) mod stage_compare;
 #[cfg(test)]
 pub(crate) mod test_helpers;
 #[cfg(test)]

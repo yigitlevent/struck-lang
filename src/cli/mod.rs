@@ -213,6 +213,15 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Print the text of the stages up to NAME on each file, after a
+    /// `== <file>` line, as `compiler/`'s `stage` command does (tests only)
+    #[command(hide = true)]
+    Stage {
+        /// The last stage: `lex`
+        name: String,
+        /// The input files
+        files: Vec<PathBuf>,
+    },
 }
 
 /// Runs the command line and returns the process's exit code.
@@ -277,6 +286,7 @@ pub fn main() -> ExitCode {
         Some(Command::Inspect { what }) => inspect::run(what),
         Some(Command::Package { what }) => package::run(what),
         Some(Command::Run { script, arguments }) => run::run(&script, &arguments),
+        Some(Command::Stage { name, files }) => stage(&name, &files),
         Some(Command::Test {
             root,
             path,
@@ -296,6 +306,28 @@ pub fn main() -> ExitCode {
         ),
         None => ExitCode::SUCCESS,
     }
+}
+
+/// `struck stage`: the text of the stages up to `name` on each file, as
+/// `compiler/` prints it (04 §11.01.01).
+fn stage(name: &str, files: &[PathBuf]) -> ExitCode {
+    for file in files {
+        let path = file.display().to_string();
+        let Ok(text) = std::fs::read_to_string(file) else {
+            eprintln!("struck stage: can't read `{path}`");
+            return ExitCode::from(USAGE_ERROR);
+        };
+        let Ok(source) = crate::source::SourceFile::new(path.clone(), text) else {
+            eprintln!("struck stage: `{path}` is 4 GiB or more");
+            return ExitCode::from(USAGE_ERROR);
+        };
+        let Some(printed) = crate::driver::stage::stage_text(name, &source) else {
+            eprintln!("struck stage: no stage `{name}`");
+            return ExitCode::from(USAGE_ERROR);
+        };
+        write_stdout(format_args!("== {path}\n{printed}\n"));
+    }
+    ExitCode::SUCCESS
 }
 
 /// The project root a command works on: `--root`, or the working directory.
