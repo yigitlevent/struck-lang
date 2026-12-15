@@ -838,6 +838,21 @@ impl<'a> Interpreter<'a> {
                     IntType::of(&Type::Usize).expect("usize"),
                 ))
             }
+            // `String.byteAt(s, at)`: the byte at `at`, or an abort past
+            // the end, as an index (02 §07.06.05).
+            ("String", "byteAt") => {
+                let text = self.text_of(&next()?)?;
+                let at = index_of(&next()?)?;
+                self.check_bounds(at, text.len(), &range)?;
+                Ok(Value::Int(
+                    i128::from(text.as_bytes()[at]),
+                    IntType::of(&Type::Integer {
+                        signed: false,
+                        bits: 8,
+                    })
+                    .expect("u8"),
+                ))
+            }
             ("String", "fromUtf8") => {
                 let Ok((items, buffer)) = into_elements(next()?) else {
                     return fault("`String.fromUtf8` of another value");

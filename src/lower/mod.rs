@@ -1102,7 +1102,7 @@ fn expands_in_place(ty: &SymbolKey, name: &str) -> bool {
         || (is("Box") && matches!(name, "new" | "newIn" | "tryNew" | "tryNewIn"))
         || crate::project::primitive(&ty.name, name).is_some()
         || (is("Table") && matches!(name, "row" | "rowMut"))
-        || (is("String") && matches!(name, "fromUtf8" | "fromUtf8Lossy" | "len"))
+        || (is("String") && matches!(name, "fromUtf8" | "fromUtf8Lossy" | "len" | "byteAt"))
         || (is("Row") && name == "toOwned")
         || (is("Array") && matches!(name, "filled" | "len"))
         || (is("Vec") && name == "from")

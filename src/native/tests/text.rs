@@ -42,6 +42,29 @@ fn accepts_str_methods_on_a_string_natively() {
     returns_pinned("string-receiver");
 }
 
+// A byte of a text in constant time, which `slice` checks its ends with
+// (02 §07.06.05).
+#[test]
+fn accepts_the_byte_at_an_offset_natively() {
+    returns_project(
+        "",
+        "let main(): u32 { let t = \"aé\"; \
+         return u32.from(String.byteAt(t, 0)) * 65536 + u32.from(String.byteAt(t, 1)) * 256 \
+         + u32.from(String.byteAt(t, 2)); }",
+        &(97 * 65536 + 0xC3 * 256 + 0xA9).to_string(),
+    );
+}
+
+#[test]
+fn rejects_a_byte_past_the_end_natively() {
+    if let Some((did, _)) = super::compare("let main(): u8 { return String.byteAt(\"ab\", 2); }") {
+        assert!(
+            matches!(&did, super::Did::Aborted(text) if text.contains("index") && text.contains("1:")),
+            "{did:?}"
+        );
+    }
+}
+
 #[test]
 fn rejects_an_empty_separator_natively() {
     aborts(

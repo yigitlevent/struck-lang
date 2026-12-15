@@ -498,6 +498,7 @@ const PLACEHOLDER_SAMPLES: &[(&str, &str, &str)] = &[
     ("Slice", "groupBy", "let m = Slice.groupBy(v, (x: i64) => { return x / 2; }) |> Sequence.count();"),
     ("Slice", "chunksMut", "for (let c in Slice.chunksMut(mut v, 2)) { c[0] = 0; }"),
     ("String", "len", "let m = String.len(\"abc\");"),
+    ("String", "byteAt", "let m = String.byteAt(\"abc\", 1);"),
     ("String", "fromUtf8Lossy", "let m = String.fromUtf8Lossy(b);"),
     ("String", "bytes", "let m = String.bytes(\"ab\") |> Sequence.count();"),
     ("String", "chars", "let m = String.chars(\"ab\") |> Sequence.count();"),

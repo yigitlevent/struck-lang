@@ -562,7 +562,7 @@ impl<'a> FnLowerer<'_, 'a> {
         if !(array
             || vec_from
             || (is("Slice") && (name == "len" || split || swap))
-            || (is("String") && name == "len"))
+            || (is("String") && matches!(name, "len" | "byteAt")))
         {
             return Ok(None);
         }
@@ -583,6 +583,11 @@ impl<'a> FnLowerer<'_, 'a> {
         let pointer_type = types[0].clone();
         if swap {
             return self.slice_swap(call, &values, pointer_type).map(Some);
+        }
+        if name == "byteAt" {
+            return self
+                .text_byte(call, &values, pointer, pointer_type)
+                .map(Some);
         }
         if !split {
             return Ok(Some(Some(self.view_length(pointer, pointer_type, loc))));
@@ -739,6 +744,33 @@ impl<'a> FnLowerer<'_, 'a> {
     ) -> Operand {
         let place = self.operand_place(pointer, pointer_type, loc);
         self.temp(USIZE, Rvalue::Length(Operand::Copy(place)), loc)
+    }
+
+    /// `String.byteAt(s, at)`: the byte at `at` of the text's bytes, checked
+    /// as an index is (02 §07.06.05).
+    fn text_byte(
+        &mut self,
+        call: &'a Expression,
+        values: &[Operand],
+        text: Operand,
+        text_type: IrType,
+    ) -> Lowered<Value> {
+        let loc = self.loc(call.span);
+        let Some(at) = values.get(1).cloned() else {
+            return Err(self.error(call.span, "`String.byteAt` without its offset"));
+        };
+        let at = self.usize_local(at, call.span);
+        let place = self.operand_place(text, text_type, loc);
+        let length = self.temp(USIZE, Rvalue::Length(Operand::Copy(place.clone())), loc);
+        self.check_bounds(at, length, true, call.span);
+        let mut byte = place;
+        byte.projections.push(Projection::Deref);
+        byte.projections.push(Projection::Index(at));
+        Ok(Some(self.temp(
+            IrType::Int(IntKind::U8),
+            Rvalue::Use(Operand::Copy(byte)),
+            loc,
+        )))
     }
 
     /// `Array.filled(x)`, `N` copies of `x`, and `Array.len(a)`, `N`.
