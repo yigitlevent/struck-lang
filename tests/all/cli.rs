@@ -1589,3 +1589,26 @@ fn accepts_context_of_what_changed_since_a_git_revision() {
         "// src/main.sr\nexport let g(): i32 { return 2; }\n"
     );
 }
+
+/// The compiler written in Struck, `compiler/`, checks with no error and
+/// its tests pass, so the folder can't break unseen.
+#[test]
+fn accepts_the_struck_compiler_checked_and_tested() {
+    let root = fixture_root("compiler");
+    let checked = struck(&["check", "--root", &root]);
+    assert_eq!(
+        checked.status.code(),
+        Some(0),
+        "compiler/ checks: {}{}",
+        text(&checked.stdout),
+        text(&checked.stderr)
+    );
+    let tested = struck(&["test", "--root", &root]);
+    assert_eq!(
+        tested.status.code(),
+        Some(0),
+        "compiler/'s tests pass: {}{}",
+        text(&tested.stdout),
+        text(&tested.stderr)
+    );
+}

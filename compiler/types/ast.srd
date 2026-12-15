@@ -1,2 +1,592 @@
-// The syntax tree of one module (04 §11.01.01, stage 2).
-type SyntaxTree = {}
+// The syntax tree of one module (04 §11.01.01, stage 2): what the parser
+// gives and every later stage reads.
+
+// One syntax node within its module. The parser numbers nodes from zero;
+// analyses key their facts by node id, never by span.
+type NodeId = nominal u32;
+
+type Module = {
+  pub declarations: Vec<Declaration>;
+  // One past the largest node id in the module.
+  pub nodeCount: u32;
+}
+
+type Declaration = {
+  pub attributes: Vec<Attribute>;
+  pub exported: bool;
+  pub kind: DeclarationKind;
+  pub span: Span;
+}
+
+type DeclarationKind =
+  | Type { declaration: TypeDeclaration }
+  | Function { function: Function }
+  | Binding { binding: Binding }
+  | Impl { declaration: ImplDeclaration }
+  | Trait { declaration: TraitDeclaration }
+  | Import { declaration: ImportDeclaration }
+  | Extern { declaration: ExternDeclaration }
+
+type Attribute = {
+  pub name: String;
+  pub arguments: Vec<AttributeArgument>;
+  // The span of each argument, in step with `arguments`.
+  pub argumentSpans: Vec<Span>;
+  pub span: Span;
+}
+
+type AttributeArgument =
+  | Identifier { name: String }
+  | Literal { literal: Literal }
+
+type TypeDeclaration = {
+  pub name: String;
+  // `<T, U = i32>`; empty for a type that is not generic.
+  pub typeParameters: Vec<TypeParameter>;
+  pub definition: TypeDefinition;
+  // Some for a `table` declaration, whose definition is its row record
+  // (02 §07.01).
+  pub tableOptions: Option<TableOptions>;
+  pub span: Span;
+}
+
+// The storage options a `table` declaration takes (02 §07.01).
+type TableOptions = {
+  // `@handles`: rows have stable generational handles.
+  pub handles: bool;
+  // `@sorted(column, …)`: the key columns, in order; empty for a table
+  // that is not sorted (02 §07.02.06).
+  pub sorted: Vec<SortColumn>;
+  // The span of the `@sorted` attribute, when there is one.
+  pub sortedSpan: Option<Span>;
+}
+
+// A key column of a sorted table (02 §07.02.06).
+type SortColumn = {
+  pub name: String;
+  pub span: Span;
+}
+
+type TypeDefinition =
+  | Record { fields: Vec<FieldDeclaration> }
+  | Union { variants: Vec<VariantDeclaration> }
+  | Schema { fields: Vec<FieldDeclaration> }
+  // `type X = nominal T;`: `T`'s representation with its own identity
+  // (01 §05.07).
+  | Nominal { ty: TypeExpression }
+  // `type X = T;`: another name for `T` (01 §05.08).
+  | Alias { ty: TypeExpression }
+
+type FieldDeclaration = {
+  pub name: String;
+  pub ty: TypeExpression;
+  pub span: Span;
+  pub isPub: bool;
+  // `@flatten`, only on a field of a `table` declaration: one column per
+  // subfield (02 §07.01).
+  pub flatten: bool;
+}
+
+// One `| ...` case of a union (01 §05.03): a unit, numeric-code, named
+// record or adopted schema variant (`Named`), an anonymous record variant
+// named by its field names, or a literal variant named by its source form.
+type VariantDeclaration = {
+  pub name: String;
+  pub form: VariantForm;
+  pub fields: Option<Vec<FieldDeclaration>>;
+  pub constant: Option<Literal>;
+  pub span: Span;
+}
+
+type VariantForm =
+  | Named
+  | AnonymousRecord
+  // `| 42`: named by the literal's source form.
+  | LiteralValue;
+
+// The thread capabilities a `dyn` type states, `+ Send + Sync`
+// (03 §10.01).
+type Capabilities = {
+  pub send: bool;
+  pub sync: bool;
+}
+
+type TypeExpression = {
+  pub id: NodeId;
+  // Empty for a callable or tuple type.
+  pub path: Vec<String>;
+  // The dependency a qualified type names, `physics2d` in `physics2d:Body`
+  // (06 §15.12 "Names from other packages").
+  pub package: Option<String>;
+  // The generic arguments, `Option<i32>`, or a tuple's elements.
+  pub arguments: Vec<TypeExpression>;
+  // Associated-type arguments after the others, `Sequence<Item = f32>`.
+  pub associated: Vec<AssociatedTypeArgument>;
+  pub references: Vec<ReferenceKind>;
+  // `dyn Fn(A) -> R @effects(...)`; `path` is then empty.
+  pub callable: Option<Box<CallableType>>;
+  // `dyn Trait<A, Item = T>` (01 §05.04).
+  pub dynamic: bool;
+  // `dyn Show @effects(io)`: the effects dropping a `dyn Trait` may have
+  // (03 §09.03); empty for every other type.
+  pub effects: EffectSet;
+  // `+ Send + Sync` after a `dyn` type (03 §10.01).
+  pub capabilities: Capabilities;
+  // A constant argument, `4` in `Array<f32, 4>` (02 §07.03).
+  pub constant: Option<u64>;
+  // `(A, B)` (06 §15.16 `tuple_type`): the elements are `arguments`.
+  pub tuple: bool;
+  pub pathSpan: Span;
+  pub span: Span;
+}
+
+// `Item = f32` in `Sequence<Item = f32>`.
+type AssociatedTypeArgument = {
+  pub name: String;
+  pub ty: TypeExpression;
+  pub span: Span;
+}
+
+// `dyn Fn(A, B) -> R @effects(io)` (03 §09.01).
+type CallableType = {
+  // The type each parameter has: `Fn(mut T)` is `&mut T` here (02 §06.01.06
+  // "Modes").
+  pub parameters: Vec<TypeExpression>;
+  // Each parameter's mode as written.
+  pub modes: Vec<ParameterMode>;
+  pub result: TypeExpression;
+  pub effects: EffectSet;
+  // Whether `@effects(...)` is written (03 §09.03.03).
+  pub effectsStated: bool;
+}
+
+type ReferenceKind =
+  | Shared
+  | Mutable;
+
+// `T: Copy + Ord = i32` (06 §15.16 `type_param`), identified by its node
+// (01 §05.05).
+type TypeParameter = {
+  pub id: NodeId;
+  pub name: String;
+  pub bounds: Vec<TypeExpression>;
+  pub default: Option<TypeExpression>;
+  pub span: Span;
+}
+
+// One `where` predicate, `T: Copy + Ord`.
+type WherePredicate = {
+  pub ty: TypeExpression;
+  pub bounds: Vec<TypeExpression>;
+  pub span: Span;
+}
+
+type Function = {
+  // The node that declares the function's name as a local.
+  pub id: NodeId;
+  pub recursive: bool;
+  pub name: String;
+  pub typeParameters: Vec<TypeParameter>;
+  pub parameters: Vec<Parameter>;
+  pub result: Option<TypeExpression>;
+  pub whereClause: Vec<WherePredicate>;
+  pub body: Option<Block>;
+  // `@effects(...)`. A method body takes its `.srd` signature's.
+  pub effects: Option<Effects>;
+  // Where an `@effects(...)` would be inserted.
+  pub attributeStart: u32;
+  // The `.srd` signature this body was matched with.
+  pub signature: Option<SignatureSite>;
+  // A `test "name" { … }` declaration (05 §13.08): the written name and
+  // its range.
+  pub testName: Option<(String, Span)>;
+  pub span: Span;
+}
+
+// Where a method body's `.srd` signature is written.
+type SignatureSite = {
+  // The schema file.
+  pub path: String;
+  // The signature's result type, which a `from` clause follows.
+  pub result: Option<Span>;
+  // The span of each of the signature's parameters, in `path`.
+  pub parameters: Vec<Span>;
+  // Each type node the body copied from the signature, with the span of
+  // the type it copies.
+  pub copiedTypes: Vec<(NodeId, Span)>;
+  // The signature comes from a `when` section's trait (01 §05.04.06).
+  pub derived: bool;
+  // The signature with its attributes, in `path`.
+  pub span: Span;
+  // For a signature a `when` section writes as its one member: the
+  // section's span and its trait as written.
+  pub aloneIn: Option<(Span, String)>;
+}
+
+// `@effects(io, unsafe)` on a function, method signature or extern item.
+type Effects = {
+  // The effects it names; a name that is no effect is P0012 and not here.
+  pub set: EffectSet;
+  // The whole attribute, `@` to `)`.
+  pub span: Span;
+}
+
+type Parameter = {
+  pub id: NodeId;
+  pub name: String;
+  // The type the parameter has: `mut x: T` is `&mut T` here (02 §06.01.06).
+  pub ty: Option<TypeExpression>;
+  // The mode as written.
+  pub mode: ParameterMode;
+  // `move mut v: T`: the body may change its owned value.
+  pub mutable: bool;
+  pub span: Span;
+}
+
+// How a parameter takes its argument (02 §06.01.06 "Modes").
+type ParameterMode =
+  | Read
+  | Mut
+  | Move;
+
+// How a method receiver borrows or consumes the receiver value.
+type ReceiverMode =
+  | Shared
+  | Mutable
+  | Consume;
+
+type Binding = {
+  pub id: NodeId;
+  pub mutable: bool;
+  pub mode: BindingMode;
+  pub name: String;
+  pub annotation: Option<TypeExpression>;
+  pub value: Expression;
+  pub span: Span;
+}
+
+type BindingMode =
+  | Value
+  | SharedBorrow
+  | MutableBorrow;
+
+type ImplDeclaration = {
+  // `impl<T: Show> Show for Pair<T>`: the impl's own type parameters.
+  pub typeParameters: Vec<TypeParameter>;
+  // The trait in `impl Trait for Type`; None for inherent methods.
+  pub traitRef: Option<TypeExpression>;
+  pub target: TypeExpression;
+  // `type Item = i32;`: the trait's associated types, in `.srd` only.
+  pub associatedTypes: Vec<AssociatedTypeBinding>;
+  pub methods: Vec<Function>;
+  // `unsafe when Send`, only for `Send` and `Sync` (03 §10.01).
+  pub isUnsafe: bool;
+  // Written as a `when Trait` section of the type's own block (01 §05.04).
+  pub section: bool;
+  // A block that holds `when` sections and nothing else (01 §05.04).
+  pub onlySections: bool;
+  pub span: Span;
+}
+
+// `type Item = i32;` in an `impl Trait for Type` block.
+type AssociatedTypeBinding = {
+  pub id: NodeId;
+  pub name: String;
+  pub ty: TypeExpression;
+  pub span: Span;
+}
+
+// `trait Name<T> = { ... };` (01 §05.04), declared in `.srd` only.
+type TraitDeclaration = {
+  pub id: NodeId;
+  pub name: String;
+  pub typeParameters: Vec<TypeParameter>;
+  pub associatedTypes: Vec<AssociatedType>;
+  // A method with a body has a default.
+  pub methods: Vec<Function>;
+  pub span: Span;
+}
+
+// `type Item: Bound;` in a trait.
+type AssociatedType = {
+  pub id: NodeId;
+  pub name: String;
+  pub bounds: Vec<TypeExpression>;
+  pub span: Span;
+}
+
+type ImportDeclaration = {
+  pub module: Vec<String>;
+  pub items: Vec<ImportItem>;
+  pub span: Span;
+}
+
+type ImportItem = {
+  pub name: String;
+  pub alias: Option<String>;
+  pub span: Span;
+}
+
+type ExternDeclaration = {
+  // The ABI string, such as `C`.
+  pub abi: String;
+  pub items: Vec<ExternItem>;
+  pub span: Span;
+}
+
+type ExternDirection =
+  | Import
+  | Export;
+
+type ExternItem =
+  | Function { function: ExternFunction }
+  | Data { data: ExternData }
+
+type ExternFunction = {
+  pub direction: ExternDirection;
+  pub name: String;
+  pub parameters: Vec<Parameter>;
+  pub result: TypeExpression;
+  // The C symbol name from `@link_name("...")`, and the attribute's span.
+  pub linkName: Option<String>;
+  pub linkNameSpan: Option<Span>;
+  // `@effects(...)`; without one, the item has every effect.
+  pub effects: Option<Effects>;
+  // From `import` or `export` on (06 §15.14).
+  pub span: Span;
+}
+
+type ExternData = {
+  pub direction: ExternDirection;
+  pub mutable: bool;
+  pub name: String;
+  pub ty: TypeExpression;
+  // The C symbol name from `@link_name("...")`, and the attribute's span.
+  pub linkName: Option<String>;
+  pub linkNameSpan: Option<Span>;
+  // From `import` or `export` on (06 §15.14).
+  pub span: Span;
+}
+
+type Block = {
+  pub statements: Vec<Statement>;
+  pub tail: Option<Box<Expression>>;
+  pub span: Span;
+}
+
+type Statement =
+  | Binding { binding: Box<Binding> }
+  | Function { function: Box<Function> }
+  | Return { value: Option<Box<Expression>>; span: Span }
+  | Assignment { target: Box<Expression>; value: Box<Expression>; span: Span }
+  | CompoundAssignment { operator: BinaryOperator; target: Box<Expression>; value: Box<Expression>; span: Span }
+  // `discarded`: written `let _ = expression;` (06 §15.03 "`_` ignores").
+  | Expression { expression: Box<Expression>; discarded: bool; span: Span }
+  | Unsafe { block: Box<Block>; span: Span }
+  | If { condition: Box<Expression>; thenBlock: Box<Block>; elseBlock: Option<Box<Block>>; span: Span }
+  // `isParallel`: a `parallel for` (03 §10.02).
+  | ForEach { bindingId: NodeId; binding: String; bindingSpan: Span; mutable: bool; iterable: Box<Expression>; body: Box<Block>; isParallel: bool; span: Span }
+  | ForC { statement: Box<ForCStatement> }
+  // `let (a, (b, _)) = value;`: a tuple pattern bound by value.
+  | Destructure { pattern: Pattern; value: Box<Expression>; span: Span }
+  | While { condition: Box<Expression>; body: Box<Block>; span: Span }
+
+type ForCStatement = {
+  pub binding: Binding;
+  pub condition: Expression;
+  pub updateTarget: Expression;
+  // Some for a compound step such as `i += 1`; None for `i = ...`.
+  pub updateOperator: Option<BinaryOperator>;
+  pub updateValue: Expression;
+  pub body: Block;
+  pub span: Span;
+}
+
+type Expression = {
+  pub id: NodeId;
+  pub kind: ExpressionKind;
+  pub span: Span;
+}
+
+type ExpressionKind =
+  | Literal { literal: Literal }
+  // `[a, b, c]`, an `Array<T, 3>` (02 §07.03.01).
+  | ArrayLiteral { elements: Vec<Expression> }
+  | Name { name: String }
+  | Unary { operator: UnaryOperator; operand: Box<Expression> }
+  | Binary { operator: BinaryOperator; left: Box<Expression>; right: Box<Expression> }
+  | Call { callee: Box<Expression>; arguments: Vec<Expression> }
+  | Field { value: Box<Expression>; name: String }
+  | Index { value: Box<Expression>; index: Box<Expression> }
+  // `a..b`, half-open over `usize` (06 §15.10).
+  | Range { start: Box<Expression>; end: Box<Expression> }
+  // `(a, b, …)`: two or more elements (06 §15.16 `tuple_expression`).
+  | Tuple { elements: Vec<Expression> }
+  | Record { typePath: Option<Vec<String>>; fields: Vec<RecordInitializer> }
+  // `move (...) => { ... }`: captures move into the closure.
+  | Lambda { isMove: bool; parameters: Vec<Parameter>; body: Block; parameterSpans: Span }
+  | If { condition: Box<Expression>; thenBlock: Block; elseBlock: Block }
+  | Match { scrutinee: Box<Expression>; arms: Vec<MatchArm> }
+  // `$` as a call argument: a partial application (03 §09.01).
+  | Placeholder
+  // Explicit generic arguments, `sizeOf::<Vec3>` (06 §15.08 "Function
+  // calls").
+  | Turbofish { value: Box<Expression>; arguments: Vec<TypeExpression> }
+  // `.None`, `.Some(n)`: a variant of the union the context expects
+  // (01 §05.03 "Cheap variants").
+  | Variant { name: String; payload: VariantArguments }
+  // `value is pattern` (01 §05.03 "`is` expressions").
+  | Is { value: Box<Expression>; pattern: Pattern }
+
+// What follows a variant's name where it is built.
+type VariantArguments =
+  | None
+  // `.Some(n)`: the one field, by position.
+  | Positional { arguments: Vec<Expression> }
+  // `.Overflow { at: at }`.
+  | Record { fields: Vec<RecordInitializer> }
+
+type MatchArm = {
+  // One pattern, or an `Or` of several.
+  pub pattern: Pattern;
+  // `if (condition)`: the arm is taken only when it holds (06 §15.05
+  // "Guards").
+  pub guard: Option<Expression>;
+  pub block: Block;
+  pub span: Span;
+  // Written as `let <pattern> = <value> else <block>;` (06 §15.10
+  // "Let-else").
+  pub fromLetElse: bool;
+}
+
+type Pattern = {
+  pub id: NodeId;
+  pub kind: PatternKind;
+  pub span: Span;
+}
+
+type PatternKind =
+  // `Circle`, `Circle c`, `Circle { radius }`, `Shape.Circle`.
+  | Variant { path: Vec<String>; payload: VariantPayload }
+  // An unqualified name that is not a variant (decided by the resolver).
+  | Binding { name: String }
+  // `42`, `"GET"`.
+  | Literal { literal: Literal }
+  // `(a, b)`.
+  | Tuple { elements: Vec<Pattern> }
+  // An anonymous record variant: `{ side }`.
+  | Record { fields: Vec<FieldPattern> }
+  // `_`, only inside a field or element.
+  | Ignore
+  | Reference { mutable: bool; name: String }
+  | Move { pattern: Box<Pattern> }
+  | Copy { pattern: Box<Pattern> }
+  // `A | B { x } | C`, each tried in order.
+  | Or { patterns: Vec<Pattern> }
+
+type VariantPayload =
+  | None
+  // `Circle c`: the binding's name, node and span.
+  | Binding { name: String; id: NodeId; span: Span }
+  | Record { fields: Vec<FieldPattern> }
+  // `Some(n)`: the variant's one field, by position.
+  | Positional { patterns: Vec<Pattern> }
+
+// One field of a record pattern: `radius` (binds `radius`) or `radius: p`.
+type FieldPattern = {
+  // The node that declares the shorthand binding when `pattern` is None.
+  pub id: NodeId;
+  pub name: String;
+  pub pattern: Option<Pattern>;
+  pub span: Span;
+}
+
+type RecordInitializer =
+  // `nameSpan` is empty where the checker built the field.
+  | Field { name: String; nameSpan: Span; value: Expression }
+  | Update { value: Expression }
+
+type Literal =
+  | Integer { text: String }
+  | Float { text: String }
+  | String { text: String }
+  | Character { text: String }
+  | Boolean { value: bool }
+  // `()`, the one value of `unit` (06 §15.16).
+  | Unit;
+
+type UnaryOperator =
+  | Not
+  | Positive
+  | Negative
+  | BorrowShared
+  | BorrowMutable
+  | Dereference
+  // Prefix `try` (03 §09.05).
+  | Try
+  // The `mut` and `move` marks on an argument (02 §06.01.06).
+  | Mut
+  | Move;
+
+type BinaryOperator =
+  | Pipeline
+  | Or
+  | And
+  | Equal
+  | NotEqual
+  | Less
+  | LessEqual
+  | Greater
+  | GreaterEqual
+  | Add
+  | Subtract
+  | Multiply
+  | Divide
+  | Remainder
+  // `&`, `|` and `^` on integers (06 §15.11).
+  | BitAnd
+  | BitOr
+  | BitXor
+  // `<<` and `>>` (06 §15.11).
+  | ShiftLeft
+  | ShiftRight;
+
+impl NodeId = {
+  when Copy;
+}
+
+impl Capabilities = {
+  when Copy;
+}
+
+impl VariantForm = {
+  when Copy;
+}
+
+impl ReferenceKind = {
+  when Copy;
+}
+
+impl ParameterMode = {
+  when Copy;
+}
+
+impl ReceiverMode = {
+  when Copy;
+}
+
+impl BindingMode = {
+  when Copy;
+}
+
+impl ExternDirection = {
+  when Copy;
+}
+
+impl UnaryOperator = {
+  when Copy;
+}
+
+impl BinaryOperator = {
+  when Copy;
+}
