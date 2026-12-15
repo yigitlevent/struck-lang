@@ -5,3 +5,492 @@ type TypeOutput = {
   pub typing: Typing;
   pub diagnostics: Vec<Diagnostic>;
 }
+
+// A type as the checker sees it.
+type Type =
+  | Unit
+  // The result of a call that never returns, such as `panic(message)`
+  // (03 §09.05). It meets every type, so it can stand where any value is
+  // expected.
+  | Never
+  | Bool
+  | Char
+  | Str
+  | Integer { signed: bool; bits: u16 }
+  | Isize
+  | Usize
+  | Float { bits: u8 }
+  // A declared type with its generic arguments, empty when it has none
+  // (01 §05.05). A variant's arguments are its union's.
+  | Named { key: SymbolKey; arguments: Vec<Type> }
+  // A type parameter inside its generic declaration, identified by its
+  // declaring node (01 §05.05). It is rigid: it equals only itself.
+  // `bounds` are the prelude bounds it declares (`Copy`), sorted.
+  | Parameter { node: NodeKey; name: String; bounds: Vec<String> }
+  | Reference { mutable: bool; target: Box<Type> }
+  | Function { parameters: Vec<Type>; result: Box<Type> }
+  // `(A, B, …)`: two or more elements.
+  | Tuple { elements: Vec<Type> }
+  // A lambda's own concrete type: two lambdas never share one, even with
+  // the same signature (03 §09.02). A partial application `f($, 1)` is a
+  // closure too (03 §09.01). `lambda` is the lambda, or the partially
+  // applied call, that makes it. `generics` are the type arguments of the
+  // generic bodies around the lambda, outermost first: the same lambda in
+  // `make::<i32>` and `make::<bool>` makes two types.
+  | Closure { lambda: NodeKey; parameters: Vec<Type>; result: Box<Type>; generics: Vec<Type> }
+  // `dyn Fn(A) -> R @effects(...)`: any callable with this signature,
+  // called by dynamic dispatch (03 §09.01). It has no size of its own, so
+  // it appears behind a reference. A closure or function value coerces to
+  // it. `effects` is sorted; the effects stage checks it. `capabilities`
+  // are the `+ Send`, `+ Sync` it states (03 §10.01).
+  | DynamicFunction { parameters: Vec<Type>; result: Box<Type>; effects: EffectSet; capabilities: Capabilities }
+  // `dyn Trait<A, Item = T>` (01 §05.04): any type that implements an
+  // `@dyn` trait, its methods called by dynamic dispatch. Like `dyn Fn` it
+  // has no size of its own. `associated` names every associated type of
+  // the trait, sorted by name. `effects` is what dropping it may do,
+  // sorted (03 §09.03): a value coerced to it has a destructor with no
+  // others (O0019).
+  | DynamicTrait { traitKey: SymbolKey; arguments: Vec<Type>; associated: Vec<(String, Type)>; effects: EffectSet; capabilities: Capabilities }
+  // `S.Item` (01 §05.06): the associated type `associated` that the impl
+  // of `traitKey<arguments>` for `base` binds. With a type parameter for
+  // `base` it is rigid: it equals only the same projection of the same
+  // parameter. Once `base` is known it is the type the matching impl
+  // binds; the checker replaces it then, so the stages after it never see
+  // one with a known base.
+  | Projection { base: Box<Type>; traitKey: SymbolKey; arguments: Vec<Type>; associated: String }
+  // The constant length of `Array<T, N>` (02 §07.03), its only use: a
+  // constant argument stands nowhere else.
+  | Length { value: u64 }
+  | Variable { id: u32 }
+  | Error;
+
+type TypedExpression = {
+  pub node: NodeKey;
+  pub range: SourceRange;
+  pub ty: Type;
+}
+
+// A change to the tree that a call's modes decide (02 §06.01.06).
+type Elaboration =
+  // The argument is borrowed: a `mut` mark becomes `&mut`, and an unmarked
+  // place given to a `&T` parameter is wrapped in `&`.
+  | Borrow { mutable: bool }
+  // A `Box<T>` given to a `&T` parameter: wrapped in `*`, then in `&` or
+  // `&mut`.
+  | BorrowThrough { mutable: bool }
+  // The value is read through its reference: wrapped in `*`.
+  | Read
+  // The value is read through that many references (`&&T` as `T`):
+  // wrapped in `*` that many times.
+  | ReadThrough { count: u32 }
+  // A `&mut T` place lent on (02 §06.01.06 "Lending at a call"): wrapped
+  // in `*`, then in `&` or `&mut`. `through` reads a `&Box<T>` as a `&T`:
+  // wrapped in `*` twice.
+  | Reborrow { mutable: bool; through: bool }
+  // The mark is dropped and its operand takes its place.
+  | Unmark
+  // A `let` from a place behind a reference views it: the binding becomes
+  // `let ref`. A pattern binding that views its part becomes `ref name`.
+  | ViewBinding
+  // A `mut name` pattern that meets a `&mut T` binds it as it is.
+  | BindAsIs;
+
+impl Elaboration = {
+  when Copy;
+}
+
+// A value coerced to `dyn Fn(...) @effects(...)` or to
+// `dyn Trait @effects(...)`.
+type DynamicCoercion = {
+  // The expression coerced.
+  pub node: NodeKey;
+  // Its range, for the diagnostics.
+  pub range: SourceRange;
+  // A `Type.Closure` or `Type.Function` for a `dyn Fn`; any type that
+  // implements the trait for a `dyn Trait`.
+  pub source: Type;
+  // The `dyn Fn(...)` or `dyn Trait` it becomes.
+  pub target: Type;
+  pub effects: EffectSet;
+  // Whether the target is a `dyn Fn`, whose effects are also its calls'
+  // (O0017), rather than a `dyn Trait`.
+  pub callable: bool;
+  // Whether the value is owned through the `dyn` (`Box<dyn Show>`), not
+  // borrowed (`&dyn Show`): only then does dropping the `dyn` run its
+  // destructor, whose effects must be stated (O0019).
+  pub owned: bool;
+}
+
+// The methods of a `@dyn` trait some value is coerced to, in declaration
+// order, which is the order of a vtable's slots (04 §11.02).
+type DynamicTraitMethods = {
+  // The trait's type parameters, as the method types name them; a `dyn`
+  // type's arguments stand for them, in order.
+  pub parameters: Vec<NodeKey>;
+  // The trait's associated types by name; a `dyn` type pins each.
+  pub associated: Vec<(String, NodeKey)>;
+  // Each method's name and type, without `this`.
+  pub methods: Vec<(String, Type)>;
+}
+
+// Where a method call's method comes from.
+type MethodVia =
+  // The type's own `impl Type`.
+  | Inherent
+  // An `impl Trait for Type`, a prelude trait's builtin impl included.
+  | Impl
+  // A type parameter's bound or a `where` predicate.
+  | Bound
+  // A `dyn Trait`'s vtable.
+  | Dynamic;
+
+impl MethodVia = {
+  when Copy;
+}
+
+// A variant written in a short form (01 §05.03 "Cheap variants").
+type WrittenVariant = {
+  // The variant's key, `Option.Some`.
+  pub variant: SymbolKey;
+  // The field a positional payload gives.
+  pub field: Option<String>;
+}
+
+// A pipeline stage written with an unqualified name that the checker found
+// in the namespace of the piped value's type (06 §15.08 "Pipeline-directed
+// names"): elaboration writes the stage as the call `Owner.name(...)` the
+// stages after the checker read.
+type PipelineName = {
+  // The stage's name, as written.
+  pub range: SourceRange;
+  // The type whose function the stage calls.
+  pub owner: SymbolKey;
+  // The node of the qualifier the source doesn't write.
+  pub qualifier: NodeId;
+  // For a stage written without parentheses (`v |> len`), the node of the
+  // call it becomes.
+  pub call: Option<NodeId>;
+}
+
+// One method call as the checker resolved it.
+type MethodCall = {
+  // The callee, `receiver.name`.
+  pub range: SourceRange;
+  pub name: String;
+  pub via: MethodVia;
+  // The trait as written (`Show`, `Sequence<Item = i32>`); none for an
+  // inherent method.
+  pub traitName: Option<String>;
+  // The trait's arguments, in the caller's type parameters: the impl or
+  // bound the call goes through. Empty for an inherent method or a trait
+  // without parameters.
+  pub traitArguments: Vec<Type>;
+}
+
+// One allocation site: a box constructor call.
+type Allocation = {
+  // The callee, `Box.new`.
+  pub range: SourceRange;
+  // The allocator type, `Global` or `Arena` (`Error` if unknown).
+  pub allocator: Type;
+  // `Box.tryNew`/`tryNewIn`: gives the value back instead of aborting.
+  pub fallible: bool;
+}
+
+// A declared type's body as checked types: its parameters' nodes in order,
+// then its fields or variants.
+type DeclaredShape = {
+  pub parameters: Vec<NodeKey>;
+  pub body: ShapeBody;
+}
+
+type ShapeBody =
+  // A record's or schema's fields, in declaration order.
+  | Record { fields: Vec<ShapeField> }
+  // Each variant's name and payload fields; none for a unit, code or
+  // literal variant.
+  | Union { variants: Vec<(String, Option<Vec<ShapeField>>)> }
+
+type ShapeField = {
+  pub name: String;
+  pub ty: Type;
+  pub flatten: bool;
+}
+
+// The choice a `let` from a place made (02 §06.01.04 "A `let` from a
+// place" rule 6).
+type LetChoice = {
+  // The binding's name.
+  pub name: String;
+  // The place as written: `entry.name`.
+  pub place: String;
+  // The `let` statement.
+  pub binding: SourceRange;
+  // The place the `let` reads.
+  pub value: SourceRange;
+  // Why the `let` moves the place; none when it views it.
+  pub movesBecause: Option<String>;
+}
+
+type FunctionEntry = {
+  moduleIndex: usize;
+  function: Function;
+  key: SymbolKey;
+  receiver: Option<Type>;
+  // Whether the `this` receiver local is mutable (`&mut Self` and `Self`
+  // receivers allow field assignment; omitted and `&Self` receivers
+  // don't).
+  receiverMutable: bool;
+  exported: bool;
+  // The type parameters of the impl a method is declared in.
+  implParameters: Vec<TypeParameter>;
+}
+
+type ReturnState = {
+  ty: Type;
+  valueCount: usize;
+}
+
+type InferenceSite = {
+  ty: Type;
+  range: SourceRange;
+  name: String;
+}
+
+type NumericConstraint = {
+  ty: Type;
+  range: SourceRange;
+  context: String;
+  // The operator needs an integer: a bit operator (01 §05.04.08).
+  integer: bool;
+}
+
+type FieldConstraint = {
+  moduleIndex: usize;
+  receiver: Type;
+  result: Type;
+  name: String;
+  span: Span;
+  typeQualifier: bool;
+  // Set when the access is a method call's callee: what a bound's method
+  // needs once the receiver turns out to be a type parameter.
+  call: Option<DeferredCall>;
+  // Set for a short pipeline stage whose piped value's type was still
+  // unknown: the stage, checked once the type is known (06 §15.08
+  // "Pipeline-directed names").
+  stage: Option<Box<DeferredStage>>;
+}
+
+// A method call on a receiver whose type was still unknown: the callee's
+// key and what `ReceiverFacts` says about the receiver.
+type DeferredCall = {
+  site: NodeKey;
+  receiver: ReceiverFacts;
+}
+
+// How a table-shaped value crosses to C (04 §12.06).
+type TableCrossing =
+  | Table
+  | Row
+  | RowMut;
+
+impl TableCrossing = {
+  when Copy;
+}
+
+type TypeCheckOutput = {
+  // The code the later passes skip (04 §11.01 "What an error switches
+  // off").
+  pub broken: Broken;
+  // The type each written alias names, keyed by its type expression,
+  // without the references the use writes (01 §05.08): a pass that reads
+  // a written type reads an alias's here.
+  pub aliasExpansions: OrderedMap<NodeKey, Type>;
+  pub symbolTypes: OrderedMap<SymbolKey, Type>;
+  // The type of each local, keyed by the node that declares it.
+  pub localTypes: OrderedMap<NodeKey, Type>;
+  // Each method body's signature, keyed by its function node: its
+  // parameters after a declared receiver, whose type is in `localTypes`,
+  // and its result (for lowering).
+  pub methodTypes: OrderedMap<NodeKey, Type>;
+  pub expressions: Vec<TypedExpression>;
+  // Each node's first record in `expressions`, by position, built on first
+  // use (a once cell in Rust): the semantic model finds a closure's lambda
+  // by it (04 §11.01.03 "What the numbers say").
+  pub expressionPositions: UnorderedMap<NodeKey, usize>;
+  // Each lambda's captures, with kinds from the captured types and uses.
+  pub captures: OrderedMap<NodeKey, Vec<Capture>>;
+  // Each generic declaration's uses with their type arguments.
+  pub instantiations: OrderedSet<GenericsInstantiation>;
+  // The type arguments of each use of a generic function, keyed by the
+  // name expression, each paired with its type parameter's node.
+  pub typeArguments: OrderedMap<NodeKey, Vec<(NodeKey, Type)>>;
+  // Each `impl Trait for Type` that names a trait, sorted.
+  pub implementations: OrderedSet<Implementation>;
+  // How each method called through a trait bound takes `this`, keyed by
+  // the receiver expression (`s` in `s.next()`).
+  pub boundReceivers: OrderedMap<NodeKey, ReceiverMode>;
+  // Each method call, keyed by its callee expression.
+  pub methodCalls: OrderedMap<NodeKey, MethodCall>;
+  // Each method call on a `String` receiver that runs a `this` method of
+  // `str`, the `String` read as its text, keyed by the receiver expression
+  // (02 §07.06.15).
+  pub textReceivers: OrderedSet<NodeKey>;
+  // Each operator on a type that takes operator traits (01 §05.04.02), by
+  // the operator's node (a compound assignment's by its target): the trait
+  // arguments of the impl or bound it calls, in the caller's type
+  // parameters.
+  pub operatorImpls: OrderedMap<NodeKey, Vec<Type>>;
+  // Each short pipeline stage, keyed by its name expression (06 §15.08
+  // "Pipeline-directed names").
+  pub pipelineNames: OrderedMap<NodeKey, PipelineName>;
+  // Each generic impl's target as a pattern over its type parameters
+  // (`Tagged<T, i32>`, `T` for a blanket impl), keyed by the target's type
+  // expression, with the parameters in order: a receiver's type binds
+  // them.
+  pub implPatterns: OrderedMap<NodeKey, (Type, Vec<NodeKey>)>;
+  // The arguments each impl of a generic trait gives the trait, keyed by
+  // the impl's target expression, in the impl's own parameters: a call's
+  // trait arguments pick between a type's impls.
+  pub implTraitArguments: OrderedMap<NodeKey, Vec<Type>>;
+  // Each allocation site, keyed by its callee expression.
+  pub allocations: OrderedMap<NodeKey, Allocation>;
+  // Each call that reads an asset the manifest lists, keyed by the call:
+  // the asset's name and the call's range (02 §08.02.03).
+  pub assetReads: OrderedMap<NodeKey, (String, SourceRange)>;
+  // The user types with a valid `impl Copy`, and their variants: their
+  // values are copied instead of moved.
+  pub copyTypes: CopyTypes;
+  // The numeric codes of each union whose variants carry no data.
+  pub unionCodes: OrderedMap<SymbolKey, UnionCodes>;
+  // Each declared type's fields or variants as checked types, for layout.
+  pub declaredShapes: OrderedMap<SymbolKey, DeclaredShape>;
+  // The call arguments passed for an `Fn`-bounded type parameter: a
+  // generic body may call them more than once.
+  pub fnBoundArguments: OrderedSet<NodeKey>;
+  // The call arguments given to a parameter that runs on another thread
+  // (03 §09.02 "Closures that leave their scope").
+  pub threadArguments: OrderedSet<NodeKey>;
+  // The `move` parameters that run on another thread: each function's key
+  // and the parameter's name.
+  pub threadParameters: OrderedSet<(SymbolKey, String)>;
+  // Each `Union.toText(value)` call, by its call expression: its `str` is
+  // static text, borrowing nothing (06 §15.05.01 "Text").
+  pub textCalls: OrderedSet<NodeKey>;
+  // Each place a closure or function value becomes a `dyn Fn`: the range
+  // checked, the coerced type and the `dyn Fn`'s effects (the effects
+  // stage checks them).
+  pub dynamicCoercions: Vec<DynamicCoercion>;
+  // Each place a borrowed `Vec` or `Array` passes as a `&Slice<T>`, or a
+  // `&String` as a `&str` (02 §07.03): native code converts it there.
+  pub viewCoercions: OrderedSet<NodeKey>;
+  // The type of a borrow the checker adds where it also coerces the value
+  // to a view, as a `&Slice<T>` or a `&str` (02 §07.03), by the borrowed
+  // node: the type the added `&` node has.
+  pub lentTypes: OrderedMap<NodeKey, Type>;
+  // Each named place given with no mark to a by-value parameter of a type
+  // that isn't `Copy`: the argument a `move` mark states (02 §06.01.06
+  // "Marks at a call").
+  pub movedPlaces: OrderedSet<NodeKey>;
+  // Each parameter written by value with no mode, of a type that isn't
+  // `Copy`: the parameter a `move` mode states (02 §06.01.06 "Modes").
+  pub movedParameters: OrderedSet<NodeKey>;
+  // Each parameter's mode as written, functions' and lambdas', by its node
+  // (02 §06.01.06 "Modes"), for the semantic model.
+  pub parameterModes: OrderedMap<NodeKey, ParameterMode>;
+  // The nodes `elaborate` added: a borrow or a read the source doesn't
+  // write (02 §06.01.06).
+  pub elaborated: OrderedSet<NodeKey>;
+  // The borrows, reads and marks the checker decided, by node: what
+  // `elaborate` changes in the tree (02 §06.01.06).
+  pub elaborations: OrderedMap<NodeKey, Elaboration>;
+  // Each variant written without its union, `.Some(n)`, or by position,
+  // `Option.Some(n)`, keyed by its expression: the variant, and the field a
+  // position names (01 §05.03 "Cheap variants").
+  pub writtenVariants: OrderedMap<NodeKey, WrittenVariant>;
+  // The field each positional pattern payload, `Some(n)`, names, keyed by
+  // its pattern.
+  pub positionalPatterns: OrderedMap<NodeKey, String>;
+  // The variant each pattern named without its union, `.Some(n)` or
+  // `Some(n)`, names, at the name's text: the resolver can't resolve it,
+  // since the union is the matched value's type (01 §05.03 "Cheap
+  // variants").
+  pub patternReferences: OrderedMap<NodeKey, ResolvedReference>;
+  // Each `let` from a place its function owns, with the local the place is
+  // rooted at (02 §06.01.04 "A `let` from a place").
+  pub ownedLets: OrderedMap<NodeKey, NodeKey>;
+  // What each `let` from a place chose, view or move, so an error that
+  // follows from the choice names it (02 §06.01.04 "A `let` from a place"
+  // rule 6).
+  pub letChoices: OrderedMap<NodeKey, LetChoice>;
+  // Each `let name = move place;` whose place, without `move`, could be
+  // viewed, with its root and the W0004 it gets when no use needs the
+  // `move` (02 §06.01.04 "A `let` from a place", rule 5).
+  pub statedMoves: OrderedMap<NodeKey, (NodeKey, Diagnostic)>;
+  // The methods of each `@dyn` trait a value is coerced to.
+  pub dynamicTraits: OrderedMap<SymbolKey, DynamicTraitMethods>;
+  // Each declared type's `Send` and `Sync` (03 §10.01), its type
+  // parameters with only their declared bounds.
+  pub threadSafety: OrderedMap<SymbolKey, ThreadSafety>;
+  // Each record's and union's derived traits (01 §05.04.07): those no impl
+  // writes.
+  pub derivedTraits: OrderedMap<SymbolKey, Vec<DerivedTrait>>;
+  // Each `@sorted` table row type's key columns, in order (02 §07.02.06).
+  pub sortKeys: OrderedMap<SymbolKey, Vec<String>>;
+  // Each lambda's `Send` and `Sync`, from its final captures.
+  pub closureThreadSafety: OrderedMap<NodeKey, ThreadSafety>;
+  // Each method an impl inherits from its trait's default, keyed by the
+  // impl's target type expression and the method's name: the impl's type
+  // for each parameter of the default body (`Self`, the trait's own, its
+  // associated types), in terms of the impl's own.
+  pub inherited: OrderedMap<(NodeKey, String), Vec<(NodeKey, Type)>>;
+  // Each call a nominal type answers (01 §05.07), keyed by the call:
+  // `elaborate` turns it into a record form.
+  pub nominalCalls: OrderedMap<NodeKey, NominalCall>;
+  pub diagnostics: Vec<Diagnostic>;
+}
+
+// The resolver's references, and the type each short pipeline stage was
+// found in (06 §15.08 "Pipeline-directed names"). Rust borrows the
+// resolver's written references; here `get` takes them as a parameter
+// (`written: OrderedMap<NodeKey, ReferenceTarget>`).
+type References = {
+  qualifiers: OrderedMap<NodeKey, ReferenceTarget>;
+}
+
+// The checker of a project. Rust borrows the resolved project; here the
+// methods take it as a parameter (`project: ResolvedProject`). The Rust
+// once-cell of inherited defaults is an `Option` filled on first use, and
+// its `RefCell` memos are plain fields: the methods that fill them take
+// `mut this`.
+type TypeChecker = {
+  references: References;
+  declarations: Declarations;
+  state: InferenceState;
+  deferred: Deferred;
+  output: Output;
+  // The trait defaults each schema impl inherits, keyed by the impl's
+  // declaration node (Rust keys by the impl's address in the tree and
+  // borrows the functions; here they are owned copies), computed once per
+  // check (01 §05.04).
+  inheritedDefaults: Option<UnorderedMap<NodeKey, Vec<Function>>>;
+  // Each named type's thread capabilities, once decided (03 §10.01).
+  capabilityMemo: CapabilityMemo;
+  // Each type's derived traits, once decided (01 §05.04.07).
+  derivedMemo: DerivedMemo;
+}
+
+// How a type is written as text. The one place a type becomes text; a new
+// way to write one is a field here, not a second printer. Rust holds a
+// `closure_at` callback (where a closure's lambda is, `3:14`); here the
+// printing function takes it as a parameter
+// (`closureAt: fn(NodeKey): Option<String>`).
+type TypeText = {
+  // Write a named type with its module path (`geometry:Point`).
+  modules: bool;
+  // Write functions, closures, `dyn` types and unknowns out. Without it
+  // each is `?`: layout has no name for them.
+  callables: bool;
+  // Write a reference as a view type (`View<T>`, `ViewMut<T>`, `str`).
+  views: bool;
+}

@@ -1,0 +1,141 @@
+// Which layout guarantee a type declaration carries.
+type Representation =
+  // The default Struck layout; inspectable and stable, not frozen for C.
+  | Struck
+  // An explicit `@repr(C)` request: the computed layout is a C ABI
+  // guarantee on the supported target.
+  | C;
+
+impl Representation = {
+  when Copy;
+}
+
+// One record field's slot in the packed layout.
+type LayoutField = {
+  pub name: String;
+  // Byte offset of the field from the start of the record.
+  pub offset: u64;
+  // Size of the field value itself.
+  pub size: u64;
+  // Padding inserted before this field to satisfy its alignment.
+  pub padding: u64;
+  pub alignment: u64;
+  // The declared field type as a simple name.
+  pub typeName: String;
+  // The field's type, with a generic instantiation's arguments in place,
+  // for the SAI to write as a `TypeExpr`.
+  pub fieldType: Option<Type>;
+}
+
+// The full deterministic layout facts of a type under the supported target.
+type LayoutFacts = {
+  pub target: String;
+  pub representation: Representation;
+  pub size: u64;
+  pub alignment: u64;
+  // Per-field slots for records, in declaration order; empty otherwise.
+  pub fields: Vec<LayoutField>;
+  // Internal plus trailing padding of the whole value.
+  pub padding: u64;
+  // For a union: its tag and payload.
+  pub unionFacts: Option<UnionFacts>;
+  // For `Table<T>`: its columns.
+  pub tableFacts: Option<TableFacts>;
+  // Whether some bit pattern of the value's size is never a value of the
+  // type (a null pointer, a handle's generation 0), so a union around it
+  // can use that pattern instead of a tag.
+  pub niche: bool;
+}
+
+// A union's tag and payload (02 §07.05).
+type UnionFacts = {
+  // Bytes of the tag; 0 when a niche replaces it or there is one variant.
+  pub tagSize: u64;
+  // Bytes of the largest variant payload.
+  pub payloadSize: u64;
+  // Where every payload starts.
+  pub payloadOffset: u64;
+  // Whether a niche of the payload stands for the payload-free variant.
+  pub niche: bool;
+}
+
+// A `Table<T>`'s storage (02 §07.01): one column per field, `@flatten`
+// fields split into one column per subfield. A table of a union keeps one
+// such table per variant.
+type TableFacts = {
+  // `"soa"`: each column is a contiguous array of its element type;
+  // `"soa-per-variant"`: one `"soa"` table per variant of a union.
+  pub storage: String;
+  pub hasHandles: bool;
+  // The row record's columns; empty for a table of a union.
+  pub columns: Vec<ColumnFacts>;
+  // A table of a union: each variant's sub-table, in declaration order.
+  pub variants: Vec<VariantTableFacts>;
+}
+
+// One variant's sub-table in a table of a union (02 §07.01).
+type VariantTableFacts = {
+  pub name: String;
+  // Its payload's columns; none for a unit variant.
+  pub columns: Vec<ColumnFacts>;
+}
+
+// One column: its element's size, alignment and padding. Elements are
+// stored `size` apart, so `padding` is paid once per row.
+type ColumnFacts = {
+  // The field name, `position.x` for a flattened subfield.
+  pub name: String;
+  pub size: u64;
+  pub alignment: u64;
+  // Internal plus trailing padding of one element.
+  pub padding: u64;
+  // Whether the column is a subfield of a `@flatten` field.
+  pub flattened: bool;
+  pub typeName: String;
+}
+
+// The resolved field types and declaration attributes of one record.
+type RecordEntry = {
+  pub fields: Vec<(String, Type)>;
+  pub attributes: Vec<Attribute>;
+  // The type parameters' nodes, in order; empty when not generic.
+  pub parameters: Vec<NodeKey>;
+  // The fields marked `@flatten`.
+  pub flattened: Vec<String>;
+  // Whether it is declared `@handles table`.
+  pub hasHandles: bool;
+}
+
+// A record's or variant's fields, by name, in declaration order.
+type Fields = Vec<(String, Type)>;
+
+// A structured rejection: the type has no deterministic layout under the
+// requested representation. `code` carries the catalog diagnostic code
+// (`A0002`, `B0001`, or `B0002`).
+type LayoutError = {
+  pub code: String;
+  pub reason: String;
+}
+
+// One union's variants and declaration attributes.
+type UnionEntry = {
+  // Each variant's name and payload fields; `None` without a payload.
+  pub variants: Vec<(String, Option<Fields>)>;
+  pub attributes: Vec<Attribute>;
+  pub parameters: Vec<NodeKey>;
+  // Its numeric codes, when its variants carry no data.
+  pub codes: Option<UnionCodes>;
+  // Each variant's fields marked `@flatten`, in a `table` union.
+  pub flattened: OrderedMap<String, Vec<String>>;
+}
+
+// Every declared type that has a layout, and the target it is laid out
+// for.
+type TypeTable = {
+  pub records: OrderedMap<SymbolKey, RecordEntry>;
+  pub unions: OrderedMap<SymbolKey, UnionEntry>;
+  pub target: TargetEntry;
+  // The project's trait impls: a field typed `S.Item` (01 §05.06) is the
+  // type the impl for the argument binds.
+  pub implementations: OrderedSet<Implementation>;
+}

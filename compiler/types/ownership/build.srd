@@ -1,0 +1,146 @@
+// Builds the control-flow graph from a type-checked function.
+
+type Sides = {
+  ownership: bool;
+  borrow: bool;
+}
+
+impl Sides = {
+  when Copy;
+}
+
+// A lexical scope: its owned locals, in initialization order, and the loans
+// its reference locals hold. Both end when the scope exits.
+type BuildScope = {
+  range: SourceRange;
+  locals: Vec<(Place, SourceRange, Option<Type>)>;
+  loans: Vec<LoanId>;
+}
+
+// How a pattern binding binds its value.
+type BindingKind =
+  // Moves the value, or copies a `Copy` one.
+  | Value
+  // Under `copy`: copies it.
+  | Copied
+  | Ref { mutable: bool }
+
+impl BindingKind = {
+  when Copy;
+}
+
+// A binding in a pattern: its declaring node, span and name, how it binds,
+// and the record or payload fields it is nested in, outermost first. A
+// binding inside a tuple has no path: it reaches the whole scrutinee.
+type PatternBinding = {
+  node: NodeId;
+  span: Span;
+  name: String;
+  mode: BindingKind;
+  path: Option<Vec<String>>;
+}
+
+// A local a `return` gives back: what it may hold is checked against
+// `returnable`, the parameters the result may borrow from where it is
+// returned (a lambda's own, inside a lambda).
+type ReturnedLocal = {
+  local: NodeKey;
+  range: SourceRange;
+  returnable: OrderedSet<NodeKey>;
+  // A reference must hold a borrow of one; a container may hold none.
+  reference: bool;
+}
+
+// A lambda whose body is being lowered.
+type LambdaFrame = {
+  // How it captures each variable, by declaration.
+  captures: OrderedMap<NodeKey, CaptureKind>;
+  // Whether its body moves a capture.
+  consumes: bool;
+}
+
+// What building one function's graph gives. Rust holds the functions
+// declared inside the body as borrows (`Vec<&'a Function>`); here each is
+// named by its node (`NodeId`), which the caller finds in the function it
+// built from.
+type Built = {
+  pub graph: Graph;
+  pub diagnostics: Vec<Diagnostic>;
+  // Functions declared inside the body, checked on their own.
+  pub nested: Vec<NodeId>;
+  // The lambdas whose body moves a capture out, so a call consumes them
+  // (03 §09.02), and the calls of a partial that hold an owned argument.
+  pub calledOnce: OrderedSet<NodeKey>;
+  // The parameters a returned view may view, by declaration: what the
+  // body's returns use (02 §06.01.01 rule 1).
+  pub usedSources: OrderedSet<NodeKey>;
+}
+
+// The builder of one function's control-flow graph. Rust borrows the
+// context, the file path and the module path (`&'c Context<'a>`, `&'a str`,
+// `&'a [String]`); here `buildFunction` and its methods take the context
+// (`context: OwnershipContext`) and the module (`module: ResolvedModule`,
+// which has both paths) as parameters.
+type CfgBuilder = {
+  module: ModuleId;
+  graph: Graph;
+  body: BodyId;
+  block: BlockId;
+  // The current body's exit block, where `return` goes.
+  exit: BlockId;
+  scopes: Vec<BuildScope>;
+  // The place each reference local borrows, for `*r`.
+  references: OrderedMap<NodeKey, Place>;
+  // The loans each reference local holds.
+  loansOf: OrderedMap<NodeKey, Vec<LoanId>>;
+  // The body and scope depth that declare each local: a loan a reassigned
+  // reference takes lasts until that scope ends.
+  declaredIn: OrderedMap<NodeKey, (BodyId, usize)>;
+  // While `r = value` is lowered: `r`, and the loans it now holds.
+  rebinding: Option<(NodeKey, Vec<LoanId>)>;
+  // A value made for a call whose result views it, found while the result's
+  // loans are bound: destroyed at the end of its statement (02 §06.05
+  // rule 3), so a name can't keep the result.
+  viewedTemporary: Option<(SourceRange, Option<Type>)>;
+  // Each `(alias, source)` copy of a reference's loans: closed over at the
+  // end, since a loop can reassign `source` after the copy.
+  aliases: Vec<(NodeKey, NodeKey)>;
+  // The method receiver: `(place, method range, movable)`; only a consuming
+  // (`this: Self`) receiver is movable.
+  receiver: Option<(Place, SourceRange, bool)>;
+  // The borrowed parameters a function may return a borrow of (its result's
+  // sources), each with its lifetime region index.
+  returnable: OrderedMap<NodeKey, u32>;
+  // The `let s = "text";` locals: references to static text only, as they
+  // are never reassigned (02 §07.03).
+  staticText: OrderedSet<NodeKey>;
+  // The function's borrowed parameters, by name: what a returned
+  // `Box<dyn Fn>` may capture when its result is declared `from` them.
+  borrowedParameters: OrderedMap<NodeKey, String>;
+  // Lambdas passed straight to a standard collection operation: the
+  // references they are given are valid only for that call (02 §07.03
+  // "Callbacks"), so they may not return them.
+  callbacks: OrderedSet<NodeKey>;
+  // The borrowed parameters a closure or box local captures.
+  capturedParameters: OrderedMap<NodeKey, OrderedSet<NodeKey>>;
+  // Locals returned by the body, checked once it is lowered.
+  returnedLocals: Vec<ReturnedLocal>;
+  // The field accesses already checked for visibility (R0004).
+  privateChecked: OrderedSet<NodeKey>;
+  diagnostics: Vec<Diagnostic>;
+  // Functions declared inside the body, by node (Rust holds `&'a Function`).
+  nested: Vec<NodeId>;
+  // The lambdas whose bodies are being lowered, innermost last.
+  lambdas: Vec<LambdaFrame>;
+  // The receivers of this body that keep what was stored into them (`s` of
+  // `s.spawn(f)`): their loans last to the body's end.
+  heldToEnd: Vec<NodeKey>;
+  // The `move` lambdas whose bodies move a capture: calling one moves the
+  // closure, so it can be called once.
+  consuming: OrderedSet<NodeKey>;
+  // The parameters the returns use, as `Built.usedSources`.
+  usedSources: OrderedSet<NodeKey>;
+  // While a match arm's guard is lowered: the arm's value bindings, which
+  // the guard may only read (06 §15.05 "Guards").
+  guarded: OrderedSet<NodeKey>;
+}

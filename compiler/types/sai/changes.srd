@@ -1,0 +1,119 @@
+// `change.analyze`: what a change means, symbol by symbol, between a base
+// state of the project and the current one (05 §13.07).
+type ChangeAnalyzeParams = {
+  // The state the current project is compared with; with none, only
+  // `symbols`' impact is given.
+  pub base: Option<ChangeBase>;
+  // Symbols whose impact is wanted as if they changed, besides the
+  // changed ones.
+  pub symbols: Option<Vec<SymbolRef>>;
+  // Text that replaces the current project's files on disk.
+  pub sources: Option<Vec<SourceOverlay>>;
+  // The target whose layouts are compared; the default target when absent.
+  pub target: Option<String>;
+  pub outputBudget: Option<OutputBudgetRequest>;
+  pub continuation: Option<String>;
+  // Fails with `snapshot.mismatch` unless the current project is in this
+  // state.
+  pub expectedSnapshot: Option<String>;
+}
+
+// The base state: the project at `root` (the session's root when absent)
+// with `sources` in place of its files.
+type ChangeBase = {
+  pub root: Option<String>;
+  pub sources: Option<Vec<SourceOverlay>>;
+}
+
+type ChangeKind =
+  | Added
+  | Removed
+  | Visibility
+  | Signature
+  | Ownership
+  | Effects
+  | Allocations
+  | Definition
+  | Fields
+  | Variants
+  | Traits
+  | DerivedImpls
+  | Layout;
+
+impl ChangeKind = {
+  when Copy;
+}
+
+// One change of one symbol, `before` and `after` in the forms
+// `symbol.inspect`, `type.inspect` and `layout.inspect` give.
+type SymbolChange = {
+  pub symbol: SymbolRef;
+  pub change: ChangeKind;
+  pub before: Json;
+  pub after: Json;
+  // Whether code of another package that compiled against the base may
+  // break (05 §13.07 "Compatibility").
+  pub breaking: bool;
+  // The rule of 05 §13.07's table that decides `breaking`.
+  pub rule: String;
+}
+
+type ChangeAnalyzeResult = {
+  // The base's errors: what they hide is not compared.
+  pub baseDiagnostics: Vec<Diagnostic>;
+  // The current project's errors.
+  pub diagnostics: Vec<Diagnostic>;
+  // Whether no change breaks: every page gives the whole answer.
+  pub apiCompatible: bool;
+  // Sorted by module, name, symbol kind, then change kind.
+  pub changes: Vec<SymbolChange>;
+  // What depends on each changed symbol and each of `symbols`, sorted by
+  // module, name and symbol kind.
+  pub impact: Vec<SymbolImpact>;
+  pub meta: ResultMeta;
+}
+
+// What depends on one symbol, through the edges of `symbol.graph`.
+type SymbolImpact = {
+  pub symbol: SymbolRef;
+  // The places outside its declaration that name it, as
+  // `symbol.references` finds them.
+  pub callSites: Vec<SourceRange>;
+  // The symbols that depend on it, directly or through others.
+  pub symbols: Vec<SymbolRef>;
+  // The tests that reach it.
+  pub tests: Vec<TestRef>;
+  // The modules of `symbols` and `tests`.
+  pub modules: Vec<String>;
+  // The exported symbols of `symbols` whose signature, fields or variants
+  // name it or a type of `symbols`.
+  pub interfaces: Vec<SymbolRef>;
+  // Its instantiations, as written: `first<i32>`.
+  pub instantiations: Vec<String>;
+}
+
+type TestRef = {
+  pub module: String;
+  pub name: String;
+}
+
+// A symbol's key, in the order changes are sorted by: module, name and
+// symbol kind.
+type ChangesKey = (String, String, u8);
+
+// What one state says of one symbol. Rust borrows the symbol's and the
+// type's info; here the functions take the model (`model: SemanticModel`)
+// and find them by the symbol's `ChangesKey`.
+type ChangesFacts = {
+  allocations: usize;
+  layout: Option<Json>;
+  // The type's fields and variants in the order they are written, which
+  // derived `Ord` and `show` follow (01 §05.04.07).
+  fields: Vec<FieldInfo>;
+  variants: Vec<VariantInfo>;
+  // Part of the package's interface: an exported function or value, or a
+  // type, trait, variant or method outside the tests (06 §15.12).
+  public: bool;
+  // For a trait's method, whether it has a default body.
+  defaultBody: Option<bool>;
+}

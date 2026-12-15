@@ -1,0 +1,102 @@
+// A function value a step or consumer calls: the local holding it, and
+// its checked type.
+type Callable = {
+  pub local: u32;
+  pub ty: Type;
+}
+
+// One call of a chain operation, written `Ns.op(source, ...)` or piped as
+// `source |> Ns.op(...)`. Rust borrows the expressions and the operation
+// name; here each expression is named by its node (`NodeId`), and the
+// namespace and operation are owned copies.
+type LowerChainsLink = {
+  // The call, or the pipeline that pipes into it: its checked type is the
+  // stage's.
+  expression: NodeId;
+  namespace: String;
+  operation: String;
+  source: NodeId;
+  arguments: Vec<NodeId>;
+}
+
+// `Slice.groupBy`'s key function, with its result's checked type, for its
+// `eq`, and IR type.
+type GroupKey = {
+  function: Callable;
+  ty: Type;
+  ir: IrType;
+}
+
+// Where a chain's elements come from.
+type LowerChainsSource =
+  // References to the elements of a `&[T]`/`&mut [T]` local.
+  | Refs { view: u32; mutable: bool }
+  // The elements of a `Vec` moved into `vec`, which the chain consumes:
+  // those it never reaches are destroyed, then its buffer freed.
+  | Owned { vec: u32 }
+  // The elements a `Vec.drain` moved out of the `Vec` behind `vec`, whose
+  // count is now 0 and which keeps its buffer.
+  | Drained { vec: u32; count: u32 }
+  // Sub-slices of `size` elements of a slice, the last one shorter; or, for
+  // `windows`, one of `size` neighbours at each index (02 §07.06.04).
+  | Chunks { view: u32; size: u32; mutable: bool; windows: bool }
+  // `Slice.groupBy`: each run of neighbours of the slice in `view` whose
+  // keys equal the run's first one, as a sub-slice (02 §07.06.04).
+  | Groups { view: u32; key: Box<GroupKey>; span: Span }
+  // The bytes of a `&str`, or its characters, each decoded by the prelude
+  // function named in `decode` (04 §11.02.21).
+  | Text { text: u32; decode: Option<String> }
+  // The parts of a `&str` between each `separator`, or its lines with no
+  // separator, each a `&str` of it (02 §07.06.15). The runtime finds each
+  // part and moves the index past it; for `split` the length is one more
+  // than the text's, so the part after the last separator comes out, empty
+  // or not.
+  | Parts { text: u32; separator: Option<u32> }
+  // Row views of the table behind `tableArgument`; `view` is the view's record type,
+  // not a local.
+  | Rows { tableArgument: u32; view: u32 }
+  // A sequence made elsewhere: the `Box<dyn>` in `seq`, whose method gives
+  // the next element or `None`.
+  | Dynamic { seq: u32 }
+  // `(a..b)`: the `usize` values from `first` up to `last`, the cursor
+  // itself being each element.
+  | Count { first: u32; last: u32 }
+
+  // `Sequence.unfold`: `step` called with the source behind the pointer in
+  // `source` and the state in `state`, lent mutably, until it gives `None`
+  // (02 §07.06.04).
+  | Unfold { source: u32; state: u32; step: Box<Callable>;
+    // The step's `Option` result.
+    option: Box<IrType>;
+    // Whether the step takes the source's value, not the pointer.
+    byValue: bool }
+
+type LowerChainsStep =
+  | Map { function: Callable; result: IrType }
+  // The predicate, and whether it gets the element itself (a `Slice.filter`,
+  // whose elements are references) or a reference to it.
+  | Filter { predicate: Callable; byElement: bool }
+  // `Slice.zip`/`zipMut`: references to the other slice's elements.
+  | ZipRefs { view: u32 }
+  // `Vec.zip`: the other `Vec`'s elements, taken as they pair.
+  | ZipOwned { vec: u32; at: u32 }
+  // `Sequence.zip`: the other sequence, pulled as they pair.
+  | ZipChain { other: Box<LowerChainsPlan> }
+  // The count of elements that reached it.
+  | Enumerate
+  // `Sequence.takeWhile`: the predicate, which gets a reference to the
+  // element; the first element it rejects ends the chain (03 §09.04.03).
+  | TakeWhile { predicate: Callable }
+
+// A chain with its source and step arguments evaluated: a sequence, or a
+// fused chain about to run.
+type LowerChainsPlan = {
+  source: LowerChainsSource;
+  // The source's element type.
+  element: IrType;
+  // Each step, with how many elements have reached it (a `usize` local made
+  // when the loop is built).
+  steps: Vec<(LowerChainsStep, Option<u32>)>;
+  // The source's next index and its length, made when the loop is built.
+  cursor: Option<(u32, u32)>;
+}

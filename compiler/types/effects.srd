@@ -2,3 +2,210 @@
 type EffectsOutput = {
   pub diagnostics: Vec<Diagnostic>;
 }
+
+// A generic call's module, span, function name and type arguments.
+type EffectsInstantiation = (ModuleId, Span, String, Vec<(NodeKey, Type)>);
+
+// Where a function's body gets one of its effects: the first call, drop or
+// use in it that brings the effect (03 §09.03.02).
+type EffectCause = {
+  pub effect: Effect;
+  // `calls \`print\``, `drops a \`File\``.
+  pub what: String;
+  pub range: SourceRange;
+}
+
+// What dropping a value runs: the types whose destructor runs, and the type
+// parameters whose drop depends on the type passed for them.
+type DropSet = {
+  destructors: OrderedSet<SymbolKey>;
+  parameters: OrderedSet<NodeKey>;
+  // The associated types of type parameters it drops, as `S.Item`
+  // (01 §05.06): what that runs is the instantiated type's drop.
+  projections: OrderedSet<Type>;
+  // The drop effects the `dyn` types it holds state (03 §09.03).
+  effects: EffectSet;
+  // The named types already walked into this set: walking one again adds
+  // nothing, so a part shared by many fields is walked once.
+  walked: OrderedSet<Type>;
+}
+
+// The effects analysis's results: its diagnostics, and each function's known
+// effects for `symbol.inspect` (absent when they aren't known).
+type EffectsResult = {
+  pub diagnostics: Vec<Diagnostic>;
+  pub known: OrderedMap<SymbolKey, EffectSet>;
+  // For each function in `known` whose set a body computed, the cause of each
+  // of its effects.
+  pub causes: OrderedMap<SymbolKey, Vec<EffectCause>>;
+  // The functions in `known` whose set the pass computed from a body; the
+  // rest have the set an `@effects` states (03 §09.03.01).
+  pub computed: OrderedSet<SymbolKey>;
+  // Each lambda's and partial application's effects, where known;
+  // `symbol.inspect` shows the lambdas'.
+  pub closures: OrderedMap<NodeKey, EffectSet>;
+  // Every transformation chain and whether it fuses (03 §09.04).
+  pub pipelines: Vec<Pipeline>;
+  // The calls that start a thread or take a lock (03 §10.01).
+  pub threadSites: Vec<ThreadSiteCall>;
+}
+
+// What the types a generic makes owned `dyn`s of may do when dropped: its
+// type parameters' and their associated types'.
+type DynLimits = {
+  parameters: OrderedMap<NodeKey, EffectSet>;
+  projections: OrderedMap<Type, EffectSet>;
+}
+
+// Where some of a body's effects come from.
+type EffectsSource = {
+  span: Span;
+  // `calls \`log\``, `uses foreign data \`errno\``.
+  what: String;
+  // The source's link in a chain of calls: `log`, `Bin.drop`.
+  name: String;
+  // The function it calls, if it names one.
+  callee: Option<SymbolKey>;
+  // The closure it calls, if its type says which.
+  closure: Option<NodeKey>;
+  effects: EffectSet;
+  // The enclosing generic's type parameters whose drop it runs.
+  parameters: OrderedSet<NodeKey>;
+  // The associated types of those parameters whose drop it runs.
+  projections: OrderedSet<Type>;
+  // The enclosing generic's type parameters it calls through a bound, so
+  // whether it panics depends on the types passed for them.
+  called: OrderedSet<NodeKey>;
+  // The closures a call passes for `Fn` bounds: a callback is a link of the
+  // chain an error names (03 §09.03.05).
+  passed: Vec<NodeKey>;
+}
+
+// A function or method with its key, and whether it is generic. Rust borrows
+// the function (`&'a Function`); here it is named by its node in the module
+// the key names (`NodeId`).
+type EffectsMember = {
+  key: SymbolKey;
+  function: NodeId;
+  generic: bool;
+  // The trait an `impl Trait for Type` method implements.
+  traitKey: Option<SymbolKey>;
+  // A trait's default body, keyed as the trait's member.
+  default: bool;
+}
+
+// A closure whose effects happen where it is called: a lambda, or a partial
+// application `f($, 1)`. Rust borrows the expression; here it is named by
+// its node in the module `moduleId`.
+type Closure = {
+  moduleId: ModuleId;
+  expression: NodeId;
+}
+
+// What the analysis knows about declarations and computed bodies. Rust
+// borrows the ownership context, the drops and the syntax it keeps by
+// reference (`&'c Context<'a>`, `&'c BTreeMap<..>`, `&'a Function`,
+// `&'a Expression`); here the methods take the context
+// (`context: OwnershipContext`), the drops (`drops: Drops`) and the
+// project's modules (`resolved: ResolvedProject`) as parameters, and each
+// borrowed function or expression is named by its node (`NodeId`) in the
+// module kept beside it.
+type EffectsAnalysis = {
+  nested: OrderedSet<NodeKey>;
+  declared: OrderedMap<SymbolKey, EffectSet>;
+  foreign: OrderedSet<SymbolKey>;
+  // Generic functions and methods, from their bodies.
+  computed: OrderedMap<SymbolKey, EffectSet>;
+  // Non-generic functions and methods whose body may panic. `panic` is never
+  // required, so no declaration states it; a call adds it from here, or a
+  // caller of a panicking function would be reported pure.
+  panics: OrderedSet<SymbolKey>;
+  // Lambdas and partial applications, keyed by the expression.
+  closures: OrderedMap<NodeKey, EffectSet>;
+  // The `@effects` of each type parameter's `Fn` bound, `None` where the
+  // bound states none and so takes any function.
+  fnBounds: OrderedMap<NodeKey, Option<EffectSet>>;
+  // The traits each type parameter is bounded by.
+  traitBounds: OrderedMap<NodeKey, Vec<SymbolKey>>;
+  // Each trait's methods with their declared effects.
+  traitMethods: OrderedMap<SymbolKey, OrderedMap<String, EffectSet>>;
+  // Each member's body, to name the chain of calls in O0008.
+  bodies: OrderedMap<SymbolKey, (ModuleId, NodeId)>;
+  // The declaration of each member that writes its parameter types (a
+  // method's `.srd` signature), with its module and whether every parameter
+  // is typed. Filled once: the signature is asked at every call that passes
+  // a `dyn` value.
+  signatures: OrderedMap<SymbolKey, (ModuleId, NodeId, bool)>;
+  // Immutable `let` bindings with their initializers (the expression's
+  // node), so a function value stored in a local keeps its effects.
+  bindings: OrderedMap<NodeKey, (ModuleId, NodeId)>;
+  // Each lambda and partial application (by the expression's node), for
+  // chains and for the drops inside a lambda's body.
+  lambdas: OrderedMap<NodeKey, (ModuleId, NodeId)>;
+  // The drops inside each lambda's body, by the innermost lambda around
+  // each: a lambda's drops count where it is called. Rust holds references
+  // into the drops; here each entry is an owned copy.
+  lambdaDrops: OrderedMap<NodeKey, Vec<(Dropped, SourceRange)>>;
+  // Each function's drops that are in no lambda (owned copies, as above).
+  outsideDrops: OrderedMap<NodeKey, Vec<(Dropped, SourceRange)>>;
+  // Each record and union: its type parameters and the types of its fields,
+  // every variant's included, to find what dropping one runs.
+  contents: OrderedMap<SymbolKey, Contents>;
+  // The type parameters each generic function or method may drop a value of:
+  // a call adds the drops of the types passed for them.
+  parameterDrops: OrderedMap<SymbolKey, OrderedSet<NodeKey>>;
+  // The derived methods already gathered by the outermost derived-effects
+  // call, so a part shared by many fields is gathered once (01 §05.04.07).
+  // Emptied when that call returns: a written method's effects may grow on
+  // the solver's next round. Rust keeps it in a `RefCell`; here it is the
+  // map itself, and the analysis is a `mut` parameter.
+  derivedGathered: OrderedMap<SymbolKey, EffectSet>;
+  // The same for each lambda and partial application.
+  closureParameterDrops: OrderedMap<NodeKey, OrderedSet<NodeKey>>;
+  // The associated types of type parameters, as `S.Item`, each generic
+  // function or method may drop a value of (01 §05.06).
+  projectionDrops: OrderedMap<SymbolKey, OrderedSet<Type>>;
+  // The same for each lambda and partial application.
+  closureProjectionDrops: OrderedMap<NodeKey, OrderedSet<Type>>;
+  // The type parameters each generic function or method calls through an
+  // `Fn` or trait bound. A bound's stated set never holds `panic`, so a call
+  // adds `panic` when the type passed for one may panic.
+  parameterCalls: OrderedMap<SymbolKey, OrderedSet<NodeKey>>;
+  closureParameterCalls: OrderedMap<NodeKey, OrderedSet<NodeKey>>;
+  // The drop effects a type parameter's type may have, because one of its
+  // values becomes an owned `dyn` stating them: a call checks the type passed
+  // for it.
+  parameterDynEffects: OrderedMap<NodeKey, EffectSet>;
+  // The same for an associated type of a type parameter, `S.Item`
+  // (01 §05.06), checked where `S` is instantiated.
+  projectionDynEffects: OrderedMap<Type, EffectSet>;
+  // The step calls of fused chains, by module and span: they build no
+  // collection, so they don't allocate (03 §09.04).
+  fusedCalls: OrderedSet<(ModuleId, u32, u32)>;
+}
+
+// Every lambda and partial application in a body, nested ones included. Rust
+// appends to two `&mut Vec` outputs (`found: Vec<Closure>` and the immutable
+// by-value `let` bindings, `(ModuleId, NodeId, NodeId)`: module, binding
+// node, initializer's node); here the walk returns them.
+type Closures = {
+  moduleId: ModuleId;
+}
+
+// Function values taken and foreign data used in a body, outside its
+// lambdas. A function named as a callee is a call, not a value. Rust borrows
+// the analysis (`&'s Analysis`); here the walk takes it as a parameter
+// (`analysis: EffectsAnalysis`).
+type Values = {
+  moduleId: ModuleId;
+  found: Vec<EffectsSource>;
+}
+
+// The generic functions a body names as values rather than calls: each name
+// with type arguments that isn't a call's callee. Rust borrows the analysis
+// and the callee set and appends to a `&mut Vec<Instantiation>`; here the
+// walk takes `analysis: EffectsAnalysis` and `callees: OrderedSet<NodeId>`
+// as parameters and returns the instantiations.
+type GenericValues = {
+  moduleId: ModuleId;
+}

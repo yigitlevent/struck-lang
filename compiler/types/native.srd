@@ -1,0 +1,121 @@
+// Building and running a program natively (04 §12): lowering, LLVM text and
+// `clang`.
+
+// What running a native program did.
+type NativeRun = {
+  // The exit status; `None` when a signal stopped the program.
+  pub status: Option<i32>;
+  pub stdout: String;
+  pub stderr: String;
+  // Each file of the folder it ran in that it made or changed, with its
+  // text, by path (04 §11.01.06 "Run inputs").
+  pub changedFiles: Vec<(String, String)>;
+}
+
+// Why a program didn't build or run.
+type NativeError =
+  | Lower { error: LowerError }
+  // The lowered IR failed the verifier: a lowering bug.
+  | Verify { message: String }
+  // The emitter can't emit a construct yet.
+  | Emit { message: String }
+  // `clang` or the program couldn't run, or `clang` failed.
+  | Tool { message: String }
+  // The link left C symbols undefined or didn't find a library (04 §12.05).
+  | Link { error: LinkError }
+
+// What a build links besides the program and the runtime (04 §12.05): C
+// sources or objects, and libraries by name (`m` for `-lm`).
+type Link = {
+  pub files: Vec<String>;
+  pub libraries: Vec<String>;
+}
+
+// A link that failed for symbols or libraries it couldn't find.
+type LinkError = {
+  // Each undefined symbol, with the `extern` item that imports it when the
+  // program declares one.
+  pub missing: Vec<(String, Option<SourceRange>)>;
+  // Each library the linker didn't find.
+  pub libraries: Vec<String>;
+  // The linker's own report.
+  pub output: String;
+}
+
+// What `build_for` writes.
+type Output =
+  // A program: the runtime's `main` runs the entry function.
+  | Executable
+  // A relocatable object holding the program and the runtime but no `main`,
+  // for a C program to link; it needs no entry function.
+  | Object;
+
+impl Output = {
+  when Copy;
+}
+
+// A build mode (04 §11.04.09): it changes optimization and debug
+// information, never what a program does.
+type NativeMode =
+  // No optimization, with DWARF.
+  | Debug
+  // Optimized for speed, without DWARF.
+  | Release
+  // Optimized for size, without DWARF.
+  | Small;
+
+impl NativeMode = {
+  when Copy;
+}
+
+// What building for and running a target that isn't this machine's needs
+// besides `clang` (04 §12.04): its C library, and its emulator to run.
+type Foreign = {
+  // The folder of the target's C library and headers.
+  pub sysroot: String;
+  // The user-mode emulator that runs its programs.
+  pub emulator: String;
+}
+
+type Scratch = {
+  path: String;
+}
+
+// How a build goes. `target` is the target's table entry, which Rust
+// borrows as `&'static`; here it is an owned `TargetEntry`.
+type BuildOptions = {
+  // `-O0`, `-O2` or `-Oz`; it picks the IR passes too.
+  pub optimize: String;
+  // Whether the output keeps its DWARF (04 §11.02.04); without it the link
+  // strips it.
+  pub debugInfo: bool;
+  pub target: TargetEntry;
+  pub output: Output;
+  pub link: Link;
+  // A program for people, not the comparison harness: the runtime's writers
+  // are silent, `print` writes lines and `main`'s integer value is the exit
+  // status (`struck build`).
+  pub standalone: bool;
+  // Built with clang's thread sanitizer, which reports data races at run
+  // time (tests only).
+  pub threadSanitizer: bool;
+}
+
+// What a test gives a native run (04 §11.01.06 "Run inputs"): its standard
+// input, the files of the folder it runs in, its arguments and its
+// environment, the only variables it sees. `target` is an owned
+// `TargetEntry` where Rust borrows it as `&'static`.
+type ProcessInputs = {
+  pub stdin: String;
+  // Each file's path, relative to the folder the program runs in, and its
+  // text.
+  pub files: Vec<(String, String)>;
+  pub arguments: Vec<String>;
+  pub environment: Vec<(String, String)>;
+  // The program's name, its first argument (02 §07.06.10); the executable's
+  // path when `None`.
+  pub program: Option<String>;
+  // The target the program is built for, which runs under its emulator when
+  // it isn't this machine's; this machine's when `None`.
+  pub target: Option<TargetEntry>;
+}

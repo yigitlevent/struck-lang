@@ -1,2 +1,197 @@
 // Stage 7 (04 §11.01.01): the typed IR.
 type Ir = {}
+
+// Why a program can't be lowered: a construct no lowering handles, or an
+// entry function that can't be run.
+type LowerError = {
+  pub range: Option<SourceRange>;
+  pub message: String;
+}
+
+type Lowered<T> = Result<T, LowerError>;
+
+// A global's symbol, and the function that initializes it on first use
+// when its initializer isn't a constant.
+type GlobalRef = {
+  pub symbol: String;
+  pub init: Option<String>;
+}
+
+// A lowered program: its module and the symbol of its entry function, if it
+// has one (an object file for C code needs none).
+type Program = {
+  pub module: IrModule;
+  pub entry: Option<String>;
+  // A test program's tests (05 §13.08), by symbol: the one the run asks for
+  // runs in place of an entry.
+  pub tests: Vec<String>;
+  // Where each C symbol the program imports is declared (04 §12.05).
+  pub imports: OrderedMap<String, SourceRange>;
+  // Each named local at each of its drops, as drop elaboration found it, for
+  // the comparison with the ownership pass (04 §11.02).
+  pub localDrops: Vec<LowerLocalDrop>;
+}
+
+// A named local of a lowered function at one of its drops.
+type LowerLocalDrop = {
+  pub name: String;
+  // The function that declares it: its file and byte range.
+  pub function: SourceRange;
+  // Whether the function is an instantiation of generic code: a move of a
+  // `T` there is a copy when `T` is `i32`.
+  pub generic: bool;
+  // Whether a call consumed it as a closure called once: generic code calls
+  // an `F` without moving it, and moves one that is (03 §09.02).
+  pub calledOnce: bool;
+  pub state: DropState;
+}
+
+// What a generic body's type parameters stand for in one instantiation, by
+// the parameter's declaring node; empty outside generic code. Shared by the
+// bodies lowered under it.
+type Subst = UnorderedMap<NodeKey, Type>;
+
+// A call's arguments with their types, and its result type.
+type PipedArguments = (Vec<(Operand, IrType)>, IrType);
+
+// A block being built: its statements, and its terminator once it ends.
+type Building = {
+  statements: Vec<IrStatement>;
+  terminator: Option<IrTerminator>;
+}
+
+// What a queued function lowers: a declared function, or a lambda. Rust
+// borrows the function (`&'a Function`); here it is named by its node in
+// the queued entry's module (`NodeId`).
+type LowerBody =
+  | Function { function: NodeId }
+  | Lambda { lambda: LambdaBody }
+  // A derived method (01 §05.04.07).
+  | Derived { derived: DerivedBody }
+
+// A function body to lower: its symbol, declaration, the instantiation it
+// lowers, and the generic it instantiates.
+type Queued = {
+  symbol: String;
+  module: ModuleId;
+  body: LowerBody;
+  subst: Subst;
+  // The generic it instantiates, with its type arguments; their IR types are
+  // found when it is lowered, once every closure type it names has been
+  // made.
+  instance: Option<(String, Vec<Type>)>;
+}
+
+// A nested function seen so far, under the instantiation of the bodies
+// around it. Rust borrows the function (`&'a Function`); here it is named
+// by its node in `module` (`NodeId`).
+type Nested = {
+  module: ModuleId;
+  function: NodeId;
+  symbol: String;
+  // The symbol of the function it is declared in.
+  parent: String;
+  subst: Subst;
+  // Its parent's generic and type arguments, when the parent is an
+  // instantiation: the nested function instantiates `<parent's generic>.<name>`
+  // with them (and its own).
+  instance: Option<(String, Vec<Type>)>;
+}
+
+// What lowering knows about the whole project. Rust borrows the checked
+// project and the function and binding declarations its queues name
+// (`&'a CheckedProject`, `&'a Function`, `&'a Binding`); here the methods
+// take `checked: CheckedProject` as a parameter, and each declaration is
+// named by its node (`NodeId`). `queue` is a `VecDeque` in Rust; here it is
+// a `Vec` read from the front.
+type Lowerer = {
+  // Where each function, global and method is, and each expression's type.
+  index: ProgramIndex;
+  // Where each C symbol the program imports is declared, for a link that
+  // can't find it.
+  imports: OrderedMap<String, SourceRange>;
+  localDrops: Vec<LowerLocalDrop>;
+  // The locals, by function symbol, that a call consumed as a closure called
+  // once (03 §09.02).
+  calledOnce: UnorderedSet<(String, u32)>;
+  // Each nested function seen so far, by its declaring node, once per
+  // instantiation of the bodies around it.
+  nested: UnorderedMap<NodeKey, Vec<Nested>>;
+  // The symbol of each function queued or lowered.
+  queued: UnorderedSet<String>;
+  globalSymbols: OrderedMap<SymbolKey, GlobalRef>;
+  // Each asset's global and its length, by the asset's name (02 §08.02.03).
+  assetGlobals: OrderedMap<String, (String, u64)>;
+  // The generic and type arguments of each queued instantiation, by symbol.
+  instances: UnorderedMap<String, (String, Vec<Type>)>;
+  queue: Vec<Queued>;
+  // Each global initializer to lower: its function's symbol, module,
+  // binding's node, and the global's and its flag's symbols.
+  globalQueue: Vec<(String, ModuleId, NodeId, String, String)>;
+  module: IrModule;
+  files: UnorderedMap<String, u32>;
+  // The IR type of each checker type added so far.
+  typeIds: OrderedMap<Type, u32>;
+  // The IR types whose values are copied, not moved.
+  copyTypes: UnorderedSet<u32>;
+  // How many named types are being lowered, one inside another.
+  typesInProgress: usize;
+  statements: Vec<IrStatement>;
+  terminator: Option<IrTerminator>;
+}
+
+// Lowers one function body, or one global's initializer. Rust borrows the
+// lowerer mutably and the declarations it lowers (`&'l mut Lowerer<'a>`,
+// `&'a Function`, `&'a Binding`); here the methods take `mut lowerer:
+// Lowerer` as a parameter and return it, and the function and binding are
+// named by their nodes in `module` (`NodeId`).
+type FnLowerer = {
+  module: ModuleId;
+  function: Option<NodeId>;
+  // A global initializer's binding, and the global's and its flag's symbols.
+  initializer: Option<(NodeId, String, String)>;
+  symbol: String;
+  params: u32;
+  locals: Vec<Local>;
+  blocks: Vec<Building>;
+  current: u32;
+  vars: UnorderedMap<NodeKey, u32>;
+  result: IrType;
+  // The locals that own a value with a destructor, in the order they took
+  // it: `true` for a binding or a parameter, which lives until its scope
+  // closes, `false` for a temporary, which lives until its statement ends.
+  stack: Vec<(u32, bool)>;
+  // What the type parameters of the generic bodies being lowered stand for.
+  subst: Subst;
+  // A lambda's body, and where each variable it captures lives: in its
+  // environment, or behind a reference there.
+  lambda: Option<LambdaBody>;
+  captured: UnorderedMap<NodeKey, IrPlace>;
+  // The sides of the comparison an `assert` is lowering, evaluated before it
+  // (05 §13.08): their places stand in for them.
+  evaluated: UnorderedMap<NodeKey, (IrPlace, IrType)>;
+  // A pipeline's value, waiting for its stage's call (by node): it goes
+  // first, or into the stage's `$`. The type is the pipeline's, which the
+  // checker types instead of the stage's call; then the value's own type.
+  piped: Option<(NodeKey, Operand, IrType, IrType)>;
+  // In the function of an operation named as a value (04 §11.02.11
+  // "Function values"): the node that named it, the function's own
+  // parameters with the result's IR type, and the result's checked type. The
+  // call lowerings take them in place of a call's.
+  preset: Option<(NodeKey, PipedArguments, Type)>;
+  // Each sequence binding's chain, waiting for its consumer.
+  plans: UnorderedMap<NodeKey, LowerChainsPlan>;
+  // The chain loops over owned elements the code is inside, innermost last,
+  // each with the scope stack's length where it opened: a `return` destroys
+  // what each hasn't reached after the locals above that mark.
+  chains: Vec<(usize, LowerChainsPlan)>;
+  // While a pattern binds for a guard or one pattern of an or-pattern: each
+  // binding's node, its local and the place a value binding copied
+  // (06 §15.05 "Guards").
+  bindLog: Option<Vec<(NodeKey, u32, Option<IrPlace>)>>;
+  // The derived method being lowered, if this is one.
+  derived: Option<DerivedBody>;
+  // While the place an assignment writes is lowered: an index on its path
+  // into a user type calls `indexMut`, not `index` (01 §05.04).
+  writing: bool;
+}
