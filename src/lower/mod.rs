@@ -981,8 +981,9 @@ impl<'a> Lowerer<'a> {
                 Constant::Float(round(value, bits), float_kind(bits))
             }
             Literal::String(text) => Constant::Str(text.clone()),
+            // The lexer decoded the literal's one character (06 §15.16).
             Literal::Character(text) => {
-                Constant::Char(unescape(text).ok_or_else(|| bad("a character"))?)
+                Constant::Char(text.chars().next().ok_or_else(|| bad("a character"))?)
             }
             Literal::Boolean(value) => Constant::Bool(*value),
             Literal::Unit => Constant::Unit,
@@ -1151,27 +1152,6 @@ fn int_kind(ty: &Type) -> Option<IntKind> {
         Type::Isize => IntKind::Isize,
         Type::Usize => IntKind::Usize,
         _ => return None,
-    })
-}
-
-/// A character literal's character, escapes decoded as the lexer reads
-/// them.
-fn unescape(text: &str) -> Option<char> {
-    let mut chars = text.chars();
-    let first = chars.next()?;
-    if first != '\\' {
-        return Some(first);
-    }
-    Some(match chars.next()? {
-        'n' => '\n',
-        't' => '\t',
-        'r' => '\r',
-        '0' => '\0',
-        'u' => {
-            let hex: String = chars.filter(char::is_ascii_hexdigit).collect();
-            char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?
-        }
-        other => other,
     })
 }
 

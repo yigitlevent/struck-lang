@@ -960,3 +960,32 @@ mod sweep {
         assert!(compared > 20, "only {compared} fixtures were compared");
     }
 }
+
+// `String.len` of a `mut String` parameter reads the length of the view
+// the parameter lends (02 §07.03).
+#[test]
+fn accepts_the_length_of_a_mut_string_parameter() {
+    let program = lower_source(
+        "let grow(mut text: String): usize { return String.len(text); }\n\
+         let main(): usize { let mut text = String.from(\"ab\"); return grow(mut text); }",
+        "main",
+    )
+    .unwrap();
+    let verified = crate::ir::verify(&program.module);
+    assert!(
+        verified.is_ok(),
+        "why {verified:?}\n{}",
+        crate::ir::print_module(&program.module)
+    );
+}
+
+// A character literal reaches lowering decoded (06 §15.16): `'\\'` is one
+// backslash, not the start of an escape.
+#[test]
+fn accepts_a_backslash_character_literal() {
+    let program = lower_source(
+        "let main(): bool { let c = 'a'; return c == '\\\\' || c == '\\'' || c == '\\n'; }",
+        "main",
+    );
+    assert!(program.is_ok(), "why {:?}", program.err());
+}
