@@ -757,22 +757,31 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// The type a bare variant `| Rectangle` adopts: a schema or record named
-    /// like the variant.
+    /// like the variant in the union's own module (06 §15.05.01). A type of
+    /// another module with that name leaves the variant a unit variant.
     fn adopted_schema(&self, variant: &VariantDeclaration) -> Option<SymbolKey> {
         if !variant.is_named() || variant.fields.is_some() || variant.constant.is_some() {
             return None;
         }
-        self.declarations
-            .type_definitions
-            .iter()
-            .find(|(_, (_, declaration))| {
-                declaration.name == variant.name
-                    && matches!(
-                        declaration.definition,
-                        TypeDefinition::Schema(_) | TypeDefinition::Record(_)
-                    )
-            })
-            .map(|(key, _)| key.clone())
+        let (union, _) =
+            self.declarations
+                .type_definitions
+                .iter()
+                .find(|(_, (_, declaration))| match &declaration.definition {
+                    TypeDefinition::Union(variants) => variants.contains(variant),
+                    _ => false,
+                })?;
+        let key = SymbolKey {
+            module: union.module.clone(),
+            name: variant.name.clone(),
+            kind: SymbolKind::Type,
+        };
+        let (_, declaration) = self.declarations.type_definitions.get(&key)?;
+        matches!(
+            declaration.definition,
+            TypeDefinition::Schema(_) | TypeDefinition::Record(_)
+        )
+        .then_some(key)
     }
 
     /// The type a destructuring `let` pattern asks for: a tuple of its

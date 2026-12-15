@@ -1419,3 +1419,29 @@ fn accepts_a_typed_argument_picking_a_generic_trait_impl_by_its_read_parameter()
     );
     assert!(codes.is_empty(), "each call picks its impl {codes:?}");
 }
+
+/// A unit variant named like a record of another module is a unit
+/// variant: only a schema of the union's own module is adopted
+/// (06 §15.05.01), so the union may be `Copy`.
+#[test]
+fn accepts_a_copy_union_whose_unit_variant_names_another_modules_record() {
+    let project = TempProject::new("typecheck");
+    project.write(
+        "types/main.srd",
+        "type Effect =\n  | Block\n  | Io;\n\nimpl Effect = {\n  when Copy;\n}",
+    );
+    project.write("types/other.srd", "type Block = { statements: Vec<i32>; }");
+    project.write("src/other.sr", "");
+    project.write(
+        "src/main.sr",
+        "let main(): i32 { let e = Effect.Block; let f = e; let g = e; return 0; }",
+    );
+    let checked = project.check();
+    let codes: Vec<&str> = checked
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == crate::diagnostic::Severity::Error)
+        .map(|diagnostic| diagnostic.code.as_str())
+        .collect();
+    assert!(codes.is_empty(), "{:?}", checked.diagnostics);
+}
