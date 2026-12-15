@@ -155,8 +155,9 @@ enum Source {
         key: Box<GroupKey>,
         span: Span,
     },
-    /// The bytes or characters of a `&str`.
-    Text { text: u32, chars: bool },
+    /// The bytes of a `&str`, or its characters, each decoded by the
+    /// prelude function named in `decode` (04 §11.02.21).
+    Text { text: u32, decode: Option<String> },
     /// The parts of a `&str` between each `separator`, or its lines with
     /// no separator, each a `&str` of it (02 §07.06.15). The runtime finds
     /// each part and moves the index past it; for `split` the length is
@@ -884,16 +885,24 @@ impl<'a> FnLowerer<'_, 'a> {
                 )
             }
             ("String", "bytes" | "chars") => {
-                let chars = stage.operation == "chars";
-                let element = if chars {
-                    IrType::Char
+                let (decode, element) = if stage.operation == "chars" {
+                    let key = crate::resolver::SymbolKey {
+                        module: vec![crate::project::PRELUDE_MODULE.to_owned()],
+                        name: "utf8CharNext".to_owned(),
+                        kind: crate::resolver::SymbolKind::Function,
+                    };
+                    let symbol = self
+                        .cx
+                        .function_symbol(&key, &[])
+                        .map_err(|error| self.at(span, error))?;
+                    (Some(symbol), IrType::Char)
                 } else {
-                    IrType::Int(IntKind::U8)
+                    (None, IrType::Int(IntKind::U8))
                 };
                 (
                     Source::Text {
                         text: holder,
-                        chars,
+                        decode,
                     },
                     element,
                 )
@@ -1394,10 +1403,14 @@ impl<'a> FnLowerer<'_, 'a> {
         let value = self.local(ty.clone(), None);
         let item = self.source_item(source, index, length, ty, loc);
         self.assign(Place::local(value), item, loc);
-        // The runtime moves the index past a character or a part itself.
+        // The decoder or the runtime moves the index past a character or a
+        // part itself.
         if !matches!(
             source,
-            Source::Text { chars: true, .. } | Source::Parts { .. }
+            Source::Text {
+                decode: Some(_),
+                ..
+            } | Source::Parts { .. }
         ) {
             self.increment(index, loc);
         }
@@ -1758,15 +1771,43 @@ impl<'a> FnLowerer<'_, 'a> {
                 at.projections.push(Projection::Index(index));
                 Rvalue::Use(Operand::Move(at))
             }
-            Source::Text { text, chars: false } => {
+            Source::Text { text, decode: None } => {
                 let mut at = Place::local(*text);
                 at.projections.push(Projection::Deref);
                 at.projections.push(Projection::Index(index));
                 Rvalue::Use(Operand::Copy(at))
             }
-            Source::Text { text, chars: true } => {
-                // The runtime decodes the character at the byte `index`
-                // and moves the index past it.
+            Source::Text {
+                text,
+                decode: Some(decode),
+            } => {
+                // `utf8CharNext` decodes the character at the byte `index`
+                // of the text's bytes and moves the index past it.
+                let zero = self.local(USIZE, None);
+                self.assign(
+                    Place::local(zero),
+                    Rvalue::Use(Operand::Const(Constant::Int(0, IntKind::Usize))),
+                    loc,
+                );
+                let mut start = Place::local(*text);
+                start.projections.push(Projection::Deref);
+                start.projections.push(Projection::Index(zero));
+                let count = self.temp(
+                    USIZE,
+                    Rvalue::Length(Operand::Copy(Place::local(*text))),
+                    loc,
+                );
+                let bytes_type =
+                    IrType::ptr(false, IrType::Slice(Box::new(IrType::Int(IntKind::U8))));
+                let bytes = self.temp(
+                    bytes_type,
+                    Rvalue::MakeSlice {
+                        kind: SliceKind::Shared,
+                        start,
+                        length: count,
+                    },
+                    loc,
+                );
                 let at = self.temp(
                     IrType::ptr(true, USIZE),
                     Rvalue::Ref {
@@ -1775,19 +1816,23 @@ impl<'a> FnLowerer<'_, 'a> {
                     },
                     loc,
                 );
-                let char = self.runtime_call(
-                    "struck_char_next",
-                    vec![
-                        (
-                            Operand::Copy(Place::local(*text)),
-                            IrType::ptr(false, IrType::Str),
-                        ),
-                        (at, IrType::ptr(true, USIZE)),
-                    ],
-                    ty.clone(),
+                let code = self.local(IrType::Int(IntKind::U32), None);
+                let next = self.new_block();
+                self.terminate(
+                    TerminatorKind::Call {
+                        callee: Callee::Direct(decode.clone()),
+                        args: vec![bytes, at],
+                        destination: Some(Place::local(code)),
+                        next: Some(next),
+                    },
                     loc,
                 );
-                Rvalue::Use(char)
+                self.switch_to(next);
+                Rvalue::Cast(
+                    ir::CastKind::IntToInt,
+                    Operand::Copy(Place::local(code)),
+                    ty.clone(),
+                )
             }
             Source::Parts { text, separator } => {
                 // The runtime gives the part's length from the byte `index`

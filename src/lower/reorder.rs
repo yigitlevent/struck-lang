@@ -21,6 +21,11 @@ fn field(mut place: Place, index: u32) -> Place {
     place
 }
 
+/// `&[u8]`, or `&mut [u8]`.
+fn byte_slice(mutable: bool) -> IrType {
+    IrType::ptr(mutable, IrType::Slice(Box::new(IrType::Int(IntKind::U8))))
+}
+
 fn at(mut place: Place, index: u32) -> Place {
     place.projections.push(Projection::Index(index));
     place
@@ -151,15 +156,17 @@ impl<'a> FnLowerer<'_, 'a> {
         if name == "fromUtf8" {
             let vec = self.local(ty.clone(), None);
             self.assign(Place::local(vec), Rvalue::Use(value), loc);
-            let valid = self.runtime_call(
-                "struck_utf8_valid",
-                vec![
-                    (Operand::Copy(field(Place::local(vec), 0)), bytes.clone()),
-                    (Operand::Copy(field(Place::local(vec), 1)), USIZE),
-                ],
-                IrType::Bool,
+            let start = self.slot(&field(Place::local(vec), 0), zero(), loc);
+            let view = self.temp(
+                byte_slice(false),
+                Rvalue::MakeSlice {
+                    kind: ir::SliceKind::Shared,
+                    start,
+                    length: Operand::Copy(field(Place::local(vec), 1)),
+                },
                 loc,
             );
+            let valid = self.prelude_call("utf8Valid", vec![view], IrType::Bool, call.span, loc)?;
             let IrType::Named(union) = result else {
                 return Err(self.error(call.span, "`String.fromUtf8` that isn't a `Result`"));
             };
@@ -223,12 +230,13 @@ impl<'a> FnLowerer<'_, 'a> {
         }
         let view = self.local(ty.clone(), None);
         self.assign(Place::local(view), Rvalue::Use(value), loc);
-        let length = self.runtime_call(
-            "struck_utf8_lossy_len",
-            vec![(Operand::Copy(Place::local(view)), ty.clone())],
+        let length = self.prelude_call(
+            "utf8LossyLength",
+            vec![Operand::Copy(Place::local(view))],
             USIZE,
+            call.span,
             loc,
-        );
+        )?;
         let length = self.usize_local(length, call.span);
         let IrType::Named(string) = result else {
             return Err(self.error(call.span, "`String.fromUtf8Lossy` that isn't a string"));
@@ -273,15 +281,23 @@ impl<'a> FnLowerer<'_, 'a> {
             },
             loc,
         );
-        self.runtime_call(
-            "struck_utf8_lossy_write",
-            vec![
-                (Operand::Copy(Place::local(view)), ty),
-                (Operand::Copy(field(Place::local(out), 0)), bytes),
-            ],
-            IrType::Unit,
+        let start = self.slot(&field(Place::local(out), 0), zero(), loc);
+        let room = self.temp(
+            byte_slice(true),
+            Rvalue::MakeSlice {
+                kind: ir::SliceKind::Mutable,
+                start,
+                length: Operand::Copy(Place::local(length)),
+            },
             loc,
         );
+        self.prelude_call(
+            "utf8LossyWrite",
+            vec![Operand::Copy(Place::local(view)), room],
+            IrType::Unit,
+            call.span,
+            loc,
+        )?;
         for index in [1, 2] {
             self.assign(
                 field(Place::local(out), index),

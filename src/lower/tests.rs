@@ -286,13 +286,46 @@ fn accepts_a_fused_chain_that_allocates_nothing() {
     }
 }
 
+/// UTF-8 is decoded by prelude bodies, not by the C runtime (04 §11.02.15).
+#[test]
+fn accepts_utf8_decoding_lowered_to_prelude_bodies() {
+    let program = lower_source(
+        "let main(): usize {\
+           let mut b: Vec<u8> = Vec.new(); Vec.push(mut b, 104u8);\
+           let lossy = String.fromUtf8Lossy(b);\
+           let count = String.chars(lossy) |> Sequence.count();\
+           return match (String.fromUtf8(move b)) { Ok { value: s } => { count } Err { error: e } => { 0usize } };\
+         }",
+        "main",
+    )
+    .unwrap();
+    let text = crate::ir::print_module(&program.module);
+    for runtime in ["struck_char_next", "struck_utf8_"] {
+        assert!(
+            !text.contains(runtime),
+            "lowering calls `{runtime}`: {text}"
+        );
+    }
+    for body in [
+        "@_S.core.utf8CharNext(",
+        "@_S.core.utf8Valid(",
+        "@_S.core.utf8LossyLength(",
+        "@_S.core.utf8LossyWrite(",
+    ] {
+        assert!(
+            text.contains(body),
+            "lowering doesn't call `{body}`: {text}"
+        );
+    }
+}
+
 /// The goldens between them lower every construct listed here.
 #[test]
 fn accepts_goldens_that_cover_every_slice_4_5_construct() {
     let text = std::fs::read_to_string(golden_dir().join("chains.ir")).unwrap();
     for construct in [
-        "@struck_char_next(",
-        "@struck_utf8_valid(",
+        "@_S.core.utf8CharNext(",
+        "@_S.core.utf8Valid(",
         "box dyn",
         "_S.core.drop",
     ] {

@@ -969,6 +969,7 @@ impl<'a> Verifier<'a> {
                         IrType::Int(_) | IrType::Bool | IrType::Char,
                         IrType::Int(_),
                     ) => true,
+                    (CastKind::IntToInt, IrType::Int(IntKind::U32), IrType::Char) => true,
                     (CastKind::IntToFloat, IrType::Int(_), IrType::Float(_)) => true,
                     (CastKind::FloatToInt, IrType::Float(_), IrType::Int(_)) => true,
                     (CastKind::FloatToFloat, IrType::Float(_), IrType::Float(_)) => true,

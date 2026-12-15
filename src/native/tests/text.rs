@@ -110,3 +110,8 @@ fn accepts_a_float_round_trip_of_ten_thousand_patterns_natively() {
         "every pattern reads back {returned:?}"
     );
 }
+
+#[test]
+fn accepts_utf8_decoding_of_valid_invalid_and_truncated_bytes_natively() {
+    returns_pinned("utf8-decoding");
+}

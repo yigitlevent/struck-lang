@@ -2338,6 +2338,170 @@ let textAsciiCase(s: str, upper: bool): String {
   return out;
 }
 
+// UTF-8 decoding for lowering (04 §11.02.15, §11.02.21); the interpreter
+// decodes in Rust, with the same results.
+
+// The code of the character at byte `index` of `text`, moving `index` past
+// it. The bytes are UTF-8 and `index` is on a character's first byte.
+let utf8CharNext(text: Slice<u8>, mut index: usize): u32 {
+  let at = index;
+  let first = u32.from(text[at]);
+
+  if (first < 0x80) {
+    index = at + 1;
+    return first;
+  }
+
+  if (first < 0xE0) {
+    index = at + 2;
+    return (first & 0x1F) << 6 | utf8Low(text, at + 1);
+  }
+
+  if (first < 0xF0) {
+    index = at + 3;
+    return (first & 0x0F) << 12 | utf8Low(text, at + 1) << 6 | utf8Low(text, at + 2);
+  }
+
+  index = at + 4;
+  return (first & 0x07) << 18
+    | utf8Low(text, at + 1) << 12
+    | utf8Low(text, at + 2) << 6
+    | utf8Low(text, at + 3);
+}
+
+// The six bits a continuation byte carries.
+let utf8Low(text: Slice<u8>, at: usize): u32 {
+  return u32.from(text[at]) & 0x3F;
+}
+
+// The byte at `at`, or 0 past the end.
+let utf8ByteAt(bytes: Slice<u8>, at: usize): u8 {
+  if (at < Slice.len(bytes)) {
+    return bytes[at];
+  }
+
+  return 0;
+}
+
+let utf8Continues(b: u8): bool {
+  return b >= 0x80 && b <= 0xBF;
+}
+
+// The sequence that starts at `start`: its length in bytes and whether it
+// is valid. An invalid one is the longest prefix that could start a valid
+// sequence, or one byte, as Rust's `String::from_utf8_lossy` counts it.
+let utf8Sequence(bytes: Slice<u8>, start: usize): (usize, bool) {
+  let first = bytes[start];
+
+  if (first < 0x80) {
+    return (1, true);
+  }
+
+  let second = utf8ByteAt(bytes, start + 1);
+
+  if (first >= 0xC2 && first <= 0xDF) {
+    return (if (utf8Continues(second)) { 2 } else { 1 }, utf8Continues(second));
+  }
+
+  if (first >= 0xE0 && first <= 0xEF) {
+    let ok = (first == 0xE0 && second >= 0xA0 && second <= 0xBF)
+      || (first >= 0xE1 && first <= 0xEC && utf8Continues(second))
+      || (first == 0xED && second >= 0x80 && second <= 0x9F)
+      || (first >= 0xEE && utf8Continues(second));
+
+    if (!ok) {
+      return (1, false);
+    }
+
+    if (!utf8Continues(utf8ByteAt(bytes, start + 2))) {
+      return (2, false);
+    }
+
+    return (3, true);
+  }
+
+  if (first >= 0xF0 && first <= 0xF4) {
+    let ok = (first == 0xF0 && second >= 0x90 && second <= 0xBF)
+      || (first >= 0xF1 && first <= 0xF3 && utf8Continues(second))
+      || (first == 0xF4 && second >= 0x80 && second <= 0x8F);
+
+    if (!ok) {
+      return (1, false);
+    }
+
+    if (!utf8Continues(utf8ByteAt(bytes, start + 2))) {
+      return (2, false);
+    }
+
+    if (!utf8Continues(utf8ByteAt(bytes, start + 3))) {
+      return (3, false);
+    }
+
+    return (4, true);
+  }
+
+  return (1, false);
+}
+
+// Whether every sequence of `bytes` is valid: `String.fromUtf8`.
+let utf8Valid(bytes: Slice<u8>): bool {
+  let mut at: usize = 0;
+
+  while (at < Slice.len(bytes)) {
+    let (width, valid) = utf8Sequence(bytes, at);
+
+    if (!valid) {
+      return false;
+    }
+
+    at = at + width;
+  }
+
+  return true;
+}
+
+// The length of `String.fromUtf8Lossy(bytes)`: an invalid sequence takes
+// the three bytes of U+FFFD.
+let utf8LossyLength(bytes: Slice<u8>): usize {
+  let mut at: usize = 0;
+  let mut length: usize = 0;
+
+  while (at < Slice.len(bytes)) {
+    let (width, valid) = utf8Sequence(bytes, at);
+    length = length + if (valid) { width } else { 3 };
+    at = at + width;
+  }
+
+  return length;
+}
+
+// Writes `String.fromUtf8Lossy(bytes)` into `out`, which has room for
+// `utf8LossyLength(bytes)` bytes.
+let utf8LossyWrite(bytes: Slice<u8>, mut out: Slice<u8>): unit {
+  let mut at: usize = 0;
+  let mut written: usize = 0;
+
+  while (at < Slice.len(bytes)) {
+    let (width, valid) = utf8Sequence(bytes, at);
+
+    if (valid) {
+      for (let mut k: usize = 0; k < width; k = k + 1) {
+        out[written + k] = bytes[at + k];
+      }
+
+      written = written + width;
+    }
+    else {
+      out[written] = 0xEF;
+      out[written + 1] = 0xBF;
+      out[written + 2] = 0xBD;
+      written = written + 3;
+    }
+
+    at = at + width;
+  }
+}
+
 // Maps and sets (02 §07.03.05, §07.06.17). A slot word holds the top 32
 // bits of its key's hash above the entry's index plus one, so a probe
 // compares hashes before keys, and growing re-places every word from its

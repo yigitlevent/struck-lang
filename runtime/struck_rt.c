@@ -283,33 +283,6 @@ void struck_free(void *memory, uint64_t size, uint64_t align)
     free(memory);
 }
 
-/* The character of the UTF-8 text at byte `*index`, moving the index past
- * it. The text is valid UTF-8 and `*index` on a boundary. */
-uint32_t struck_char_next(const uint8_t *text, int64_t length, uint64_t *index)
-{
-  (void)length;
-  uint64_t at = *index;
-  uint32_t first = text[at];
-  if (first < 0x80)
-  {
-    *index = at + 1;
-    return first;
-  }
-  if (first < 0xE0)
-  {
-    *index = at + 2;
-    return (first & 0x1F) << 6 | (text[at + 1] & 0x3F);
-  }
-  if (first < 0xF0)
-  {
-    *index = at + 3;
-    return (first & 0x0F) << 12 | (text[at + 1] & 0x3F) << 6 | (text[at + 2] & 0x3F);
-  }
-  *index = at + 4;
-  return (first & 0x07) << 18 | (text[at + 1] & 0x3F) << 12 | (text[at + 2] & 0x3F) << 6 |
-         (text[at + 3] & 0x3F);
-}
-
 /* The length of the part of `text` from byte `*index` up to the next
  * `separator`, moving the index past that separator; with none left, the
  * part runs to the end and the index moves one past it (02 §07.06.15). The
@@ -351,101 +324,6 @@ uint64_t struck_text_line(const uint8_t *text, int64_t length, uint64_t *index)
   }
   *index = end;
   return end - start;
-}
-
-/* UTF-8 decoding as Rust's `String::from_utf8_lossy` does it, which the
- * interpreter uses: each maximal invalid prefix of a sequence becomes one
- * U+FFFD. Writes into `out` when it isn't NULL; gives the length and
- * whether every byte was valid. */
-static uint64_t utf8_lossy(const uint8_t *bytes, uint64_t length, uint8_t *out, int *valid)
-{
-  uint64_t i = 0, written = 0;
-  *valid = 1;
-#define NEXT (i < length ? bytes[i] : 0)
-  while (i < length)
-  {
-    uint64_t start = i;
-    uint8_t first = bytes[i++];
-    uint64_t bad = 0;
-    if (first < 0x80)
-    {
-    }
-    else if (first >= 0xC2 && first <= 0xDF)
-    {
-      if ((NEXT & 0xC0) != 0x80)
-        bad = 1;
-      else
-        i++;
-    }
-    else if (first >= 0xE0 && first <= 0xEF)
-    {
-      uint8_t second = NEXT;
-      int ok = (first == 0xE0 && second >= 0xA0 && second <= 0xBF) ||
-               (first >= 0xE1 && first <= 0xEC && second >= 0x80 && second <= 0xBF) ||
-               (first == 0xED && second >= 0x80 && second <= 0x9F) ||
-               (first >= 0xEE && second >= 0x80 && second <= 0xBF);
-      if (!ok)
-        bad = 1;
-      else if (i++, (NEXT & 0xC0) != 0x80)
-        bad = 2;
-      else
-        i++;
-    }
-    else if (first >= 0xF0 && first <= 0xF4)
-    {
-      uint8_t second = NEXT;
-      int ok = (first == 0xF0 && second >= 0x90 && second <= 0xBF) ||
-               (first >= 0xF1 && first <= 0xF3 && second >= 0x80 && second <= 0xBF) ||
-               (first == 0xF4 && second >= 0x80 && second <= 0x8F);
-      if (!ok)
-        bad = 1;
-      else if (i++, (NEXT & 0xC0) != 0x80)
-        bad = 2;
-      else if (i++, (NEXT & 0xC0) != 0x80)
-        bad = 3;
-      else
-        i++;
-    }
-    else
-      bad = 1;
-    if (bad != 0)
-    {
-      *valid = 0;
-      i = start + bad;
-      if (out != NULL)
-      {
-        out[written] = 0xEF;
-        out[written + 1] = 0xBF;
-        out[written + 2] = 0xBD;
-      }
-      written += 3;
-      continue;
-    }
-    if (out != NULL)
-      memcpy(out + written, bytes + start, i - start);
-    written += i - start;
-  }
-#undef NEXT
-  return written;
-}
-
-int8_t struck_utf8_valid(const uint8_t *bytes, uint64_t length)
-{
-  int valid;
-  utf8_lossy(bytes, length, NULL, &valid);
-  return (int8_t)valid;
-}
-
-uint64_t struck_utf8_lossy_len(const uint8_t *bytes, int64_t length)
-{
-  int valid;
-  return utf8_lossy(bytes, (uint64_t)length, NULL, &valid);
-}
-
-void struck_utf8_lossy_write(const uint8_t *bytes, int64_t length, uint8_t *out)
-{
-  int valid;
-  utf8_lossy(bytes, (uint64_t)length, out, &valid);
 }
 
 /* Whether `scientific`, a `%e` text, reads back as `x`, a float of `bits`

@@ -817,8 +817,9 @@ pub enum CmpOp {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CastKind {
-    /// Between integer types (wrapping or extending), or from `bool` or
-    /// `char` to an integer.
+    /// Between integer types (wrapping or extending), from `bool` or
+    /// `char` to an integer, or from a `u32` that is a Unicode scalar value
+    /// to `char`.
     IntToInt,
     IntToFloat,
     /// Toward zero, saturating at the bounds, NaN as 0 (06 §15.09).

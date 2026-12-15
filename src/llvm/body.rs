@@ -558,6 +558,8 @@ impl FnEmitter<'_, '_> {
                         let how = if kind.signed() { "sitofp" } else { "uitofp" };
                         self.value(format!("{how} {from} {value} to {to}"))
                     }
+                    // Both are `i32`; the code is a scalar value.
+                    (CastKind::IntToInt, _, IrType::Char) => value,
                     // Truncates toward zero and saturates; NaN is zero.
                     (CastKind::FloatToInt, _, IrType::Int(kind)) => {
                         let how = if kind.signed() { "fptosi" } else { "fptoui" };
