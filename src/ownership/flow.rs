@@ -224,6 +224,8 @@ pub(crate) struct Analyzer<'c, 'a> {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct LocalDrop {
     pub(crate) name: String,
+    /// The node that declares it: two bindings of one name are two locals.
+    pub(crate) declaration: crate::resolver::NodeKey,
     /// Where the local is declared: `(path, start_byte)`.
     pub(crate) declared_at: (String, u32),
     pub(crate) state: crate::safety::DropState,
@@ -694,6 +696,7 @@ impl<'c, 'a> Analyzer<'c, 'a> {
         }
         self.local_drops.push(LocalDrop {
             name: place.name.clone(),
+            declaration: place.declaration,
             declared_at: place.declared_at.clone(),
             state: found,
         });
