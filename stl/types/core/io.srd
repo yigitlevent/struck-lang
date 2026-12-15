@@ -430,6 +430,87 @@ impl Process = {
   let args(): Vec<String>;
   // Ends the process with `code`, running no destructors.
   let exit(code: i32): never;
+  // The running program's own path, as the system reports it.
+  let executable(): Result<Path, IoError>;
+}
+
+// A program to run (02 §07.06.24): its arguments, the variables added to
+// the inherited ones and its working folder. Each builder method takes the
+// command and gives it back.
+type Command = {
+  program: String;
+  arguments: Vec<String>;
+  variables: Vec<(String, String)>;
+  folder: Option<String>;
+}
+
+impl Command = {
+  // `program` is found on `PATH` when it has no `/`.
+  let new(program: str): Command;
+  let arg(move this, value: str): Command;
+  // Sets `name` for the child, over the inherited one.
+  let env(move this, name: str, value: str): Command;
+  // The child's working folder.
+  let folder(move this, path: str): Command;
+  // Runs it with the parent's console and waits.
+  let status(this): Result<ExitStatus, IoError>;
+  // Runs it, waits, and collects what it wrote to standard output and
+  // standard error; its standard input is empty.
+  let output(this): Result<Output, IoError>;
+  // Starts it with all three streams piped.
+  let spawn(this): Result<Child, IoError>;
+}
+
+// How a child ended: with an exit code, or by a signal.
+type ExitStatus =
+  | Exited { code: i32 }
+  | Signaled { signal: i32 }
+
+impl ExitStatus = {
+  // `Exited` with code 0.
+  let success(this): bool;
+}
+
+// What `Command.output` collected.
+type Output = {
+  pub status: ExitStatus;
+  pub stdout: Vec<u8>;
+  pub stderr: Vec<u8>;
+}
+
+// An end of a pipe to or from a child: a `Reader` for a child's output, a
+// `Writer` for its input. It is closed when it is destroyed.
+type Pipe = {
+  handle: i64;
+}
+
+impl Pipe = {
+  let drop(mut this): unit;
+  when Reader;
+  when Writer;
+}
+
+// A running child and the ends of its pipes. A pipe is taken out with
+// `takeInput`, `takeOutput` or `takeErrors`. Destroying the child closes
+// the pipes still in it and does not wait.
+type Child = {
+  id: i64;
+  input: Pipe;
+  output: Pipe;
+  errors: Pipe;
+}
+
+impl Child = {
+  // Moves a pipe out of the child, leaving a closed one; `None` when the
+  // pipe is gone already.
+  let takeInput(mut this): Option<Pipe>;
+  let takeOutput(mut this): Option<Pipe>;
+  let takeErrors(mut this): Option<Pipe>;
+  // Closes `input` if it is still there, then waits for the child to end.
+  let wait(mut this): Result<ExitStatus, IoError>;
+  // Ends the child with `SIGKILL`.
+  let kill(mut this): Result<unit, IoError>;
+  let drop(mut this): unit;
 }
 
 type Env = {}
@@ -460,6 +541,55 @@ impl RawProcess = {
   let entropy(): u64;
   @effects(io)
   let end(code: i32): never;
+  // Keeps the program of the next child for the thread, and then its
+  // arguments, variables and working folder, one call each.
+  @effects(io)
+  let commandBegin(program: str): unit;
+  @effects(io)
+  let commandArgument(value: str): unit;
+  @effects(io)
+  let commandVariable(name: str, value: str): unit;
+  @effects(io)
+  let commandFolder(path: str): unit;
+  // Starts the kept command, with its three streams piped or the parent's,
+  // and gives the child's id, or -1 and a kind for `RawFile.lastError`.
+  @effects(io, block)
+  let start(piped: bool): i64;
+  // The handle of the child's `which`th pipe (0 input, 1 output, 2
+  // errors), or -1 when it has none.
+  @effects(io)
+  let pipe(child: i64, which: u32): i64;
+  // A pipe's next byte, -1 at the end and -2 when the read failed.
+  @effects(io, block)
+  let pipeRead(handle: i64): i32;
+  // How many bytes a pipe holds that a read takes without waiting.
+  @effects(io)
+  let pipeBuffered(handle: i64): usize;
+  @effects(io, block)
+  let pipeWrite(handle: i64, b: u8): i32;
+  @effects(io)
+  let pipeClose(handle: i64): i32;
+  // Moves what a pipe holds to a new handle, which it gives (-1 when it
+  // failed), and leaves the old one empty.
+  @effects(io)
+  let pipeMove(handle: i64): i64;
+  // Reads the child's output and errors pipes to their ends, so a later
+  // read doesn't wait.
+  @effects(io, block)
+  let drain(child: i64): i32;
+  // Waits for the child: its exit code (0 to 255), or -1 more than the
+  // negative of the signal that ended it; -1 when it failed.
+  @effects(io, block)
+  let wait(child: i64): i64;
+  @effects(io)
+  let kill(child: i64): i32;
+  // Forgets a child that was not waited for.
+  @effects(io)
+  let release(child: i64): unit;
+  // Keeps the program's own path as a one-name list, which `RawFile.nameLength` and
+  // `nameByte` read; 1, or -1 when it failed.
+  @effects(io)
+  let executable(): i64;
 }
 
 // A generator seeded from the system's entropy (02 §07.06.13): its

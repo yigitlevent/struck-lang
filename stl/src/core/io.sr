@@ -898,6 +898,271 @@ impl Process = {
   }
 
   let exit(code) { return RawProcess.end(code); }
+
+  let executable() {
+    if (RawProcess.executable() < 0) {
+      return Result.Err { error: fileError() };
+    }
+
+    return Result.Ok { value: Path { text: nameText(0) } };
+  }
+}
+
+// How a child ended, from `RawProcess.wait`'s code.
+let exitStatus(code: i64): ExitStatus {
+  if (code >= 0) {
+    return ExitStatus.Exited { code: i32.fromLossy(code) };
+  }
+
+  return ExitStatus.Signaled { signal: i32.fromLossy(-code - 1) };
+}
+
+// Hands the kept command to the runtime and starts it.
+let startCommand(command: Command, piped: bool): Result<i64, IoError> {
+  RawProcess.commandBegin(command.program);
+
+  for (let argument in command.arguments) {
+    RawProcess.commandArgument(argument);
+  }
+
+  for (let variable in command.variables) {
+    let (name, value) = variable.clone();
+    RawProcess.commandVariable(name, value);
+  }
+
+  match (command.folder.clone()) {
+    | Option.Some some => { RawProcess.commandFolder(some.value); }
+    | Option.None => {}
+  };
+
+  let id = RawProcess.start(piped);
+
+  if (id < 0) {
+    return Result.Err { error: fileError() };
+  }
+
+  return Result.Ok { value: id };
+}
+
+// Waits for `id` and gives how it ended.
+let waitFor(id: i64): Result<ExitStatus, IoError> {
+  let code = RawProcess.wait(id);
+
+  if (code == -1) {
+    RawProcess.release(id);
+    return Result.Err { error: fileError() };
+  }
+
+  return Result.Ok { value: exitStatus(code) };
+}
+
+// Everything the pipe `handle` holds, then closes it.
+let pipeBytes(handle: i64): Result<Vec<u8>, IoError> {
+  let mut bytes: Vec<u8> = Vec.new();
+  let mut more = true;
+
+  while (more) {
+    let b = RawProcess.pipeRead(handle);
+
+    if (b == -1) {
+      more = false;
+    }
+    else if (b < -1) {
+      let error = fileError();
+
+      if (error != IoError.Interrupted) {
+        RawProcess.pipeClose(handle);
+        return Result.Err { error: error };
+      }
+    }
+    else {
+      Vec.push(mut bytes, u8.fromLossy(b));
+    }
+  }
+
+  RawProcess.pipeClose(handle);
+  return Result.Ok { value: bytes };
+}
+
+// The handle a pipe's end moves to, -1 when `handle` is none.
+let pipeMoved(handle: i64): i64 {
+  if (handle < 0) {
+    return -1;
+  }
+
+  return RawProcess.pipeMove(handle);
+}
+
+let handleToPipe(handle: i64): Option<Pipe> {
+  if (handle < 0) {
+    return Option.None;
+  }
+
+  return Option.Some { value: Pipe { handle: handle } };
+}
+
+impl Command = {
+  let new(program) {
+    return Command { program: String.from(program); arguments: Vec.new(); variables: Vec.new(); folder: Option.None };
+  }
+
+  let arg(this, value) {
+    let mut command = this;
+    Vec.push(mut command.arguments, String.from(value));
+    return command;
+  }
+
+  let env(this, name, value) {
+    let mut command = this;
+    Vec.push(mut command.variables, (String.from(name), String.from(value)));
+    return command;
+  }
+
+  let folder(this, path) {
+    let mut command = this;
+    command.folder = Option.Some { value: String.from(path) };
+    return command;
+  }
+
+  let status(this) {
+    let id = startCommand(this, false) |> try;
+    return waitFor(id);
+  }
+
+  let output(this) {
+    let id = startCommand(this, true) |> try;
+    RawProcess.pipeClose(RawProcess.pipe(id, 0));
+    RawProcess.drain(id);
+    let stdout = pipeBytes(RawProcess.pipe(id, 1));
+    let stderr = pipeBytes(RawProcess.pipe(id, 2));
+    let status = waitFor(id);
+    let out = stdout |> try;
+    let errors = stderr |> try;
+    let ended = status |> try;
+    return Result.Ok { value: Output { status: ended; stdout: out; stderr: errors } };
+  }
+
+  let spawn(this) {
+    let id = startCommand(this, true) |> try;
+
+    return Result.Ok {
+      value: Child { id: id; input: Pipe { handle: RawProcess.pipe(id, 0u32) }; output: Pipe { handle: RawProcess.pipe(id, 1u32) }; errors: Pipe { handle: RawProcess.pipe(id, 2u32) } }
+    };
+  }
+}
+
+impl ExitStatus = {
+  let success(this) {
+    return this == ExitStatus.Exited { code: 0 };
+  }
+}
+
+impl Pipe = {
+  let drop(this) {
+    if (this.handle >= 0) {
+      RawProcess.pipeClose(this.handle);
+    }
+  }
+
+  when Reader {
+    let read(this, into) {
+      let mut n: usize = 0;
+
+      while (n < Slice.len(into)) {
+        if (n > 0 && RawProcess.pipeBuffered(this.handle) == 0) {
+          return Result.Ok { value: n };
+        }
+
+        let b = RawProcess.pipeRead(this.handle);
+
+        if (b == -1) {
+          return Result.Ok { value: n };
+        }
+
+        if (b < -1) {
+          if (n > 0) {
+            return Result.Ok { value: n };
+          }
+
+          return Result.Err { error: fileError() };
+        }
+
+        into[n] = u8.fromLossy(b);
+        n = n + 1;
+      }
+
+      return Result.Ok { value: n };
+    }
+  }
+
+  when Writer {
+    let write(this, bytes) {
+      let mut n: usize = 0;
+
+      for (let b in bytes) {
+        if (RawProcess.pipeWrite(this.handle, b) < 0) {
+          if (n > 0) {
+            return Result.Ok { value: n };
+          }
+
+          return Result.Err { error: fileError() };
+        }
+
+        n = n + 1;
+      }
+
+      return Result.Ok { value: n };
+    }
+
+    let flush(this) { return Result.Ok { value: () }; }
+  }
+}
+
+impl Child = {
+  let takeInput(this) {
+    let handle = pipeMoved(this.input.handle);
+    this.input = Pipe { handle: -1 };
+    return handleToPipe(handle);
+  }
+
+  let takeOutput(this) {
+    let handle = pipeMoved(this.output.handle);
+    this.output = Pipe { handle: -1 };
+    return handleToPipe(handle);
+  }
+
+  let takeErrors(this) {
+    let handle = pipeMoved(this.errors.handle);
+    this.errors = Pipe { handle: -1 };
+    return handleToPipe(handle);
+  }
+
+  let wait(this) {
+    this.input = Pipe { handle: -1 };
+
+    if (this.id < 0) {
+      // `ECHILD`: the system's error number, as `Other` holds it.
+      return Result.Err { error: IoError.Other { code: 10 } };
+    }
+
+    let status = waitFor(this.id) |> try;
+    this.id = -1;
+    return Result.Ok { value: status };
+  }
+
+  let kill(this) {
+    if (this.id < 0) {
+      return Result.Ok { value: () };
+    }
+
+    return fileStatus(RawProcess.kill(this.id));
+  }
+
+  let drop(this) {
+    if (this.id >= 0) {
+      RawProcess.release(this.id);
+    }
+  }
 }
 
 impl Env = {
@@ -928,6 +1193,22 @@ impl RawProcess = {
   let varByte(name, at) { return RawProcess.varByte(name, at); }
   let entropy() { return RawProcess.entropy(); }
   let end(code) { return RawProcess.end(code); }
+  let commandBegin(program) { return RawProcess.commandBegin(program); }
+  let commandArgument(value) { return RawProcess.commandArgument(value); }
+  let commandVariable(name, value) { return RawProcess.commandVariable(name, value); }
+  let commandFolder(path) { return RawProcess.commandFolder(path); }
+  let start(piped) { return RawProcess.start(piped); }
+  let pipe(child, which) { return RawProcess.pipe(child, which); }
+  let pipeRead(handle) { return RawProcess.pipeRead(handle); }
+  let pipeBuffered(handle) { return RawProcess.pipeBuffered(handle); }
+  let pipeWrite(handle, b) { return RawProcess.pipeWrite(handle, b); }
+  let pipeClose(handle) { return RawProcess.pipeClose(handle); }
+  let pipeMove(handle) { return RawProcess.pipeMove(handle); }
+  let drain(child) { return RawProcess.drain(child); }
+  let wait(child) { return RawProcess.wait(child); }
+  let kill(child) { return RawProcess.kill(child); }
+  let release(child) { return RawProcess.release(child); }
+  let executable() { return RawProcess.executable(); }
 }
 
 impl Instant = {

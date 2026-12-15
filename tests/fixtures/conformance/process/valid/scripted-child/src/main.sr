@@ -1,0 +1,89 @@
+// 02 §07.06.24: a run's scripted programs answer `output`, `spawn` and
+// `wait`; a program the run doesn't script is `NotFound`.
+let text(move bytes: Vec<u8>): String {
+  return String.fromUtf8Lossy(bytes);
+}
+
+// 1 when `output` of the scripted `echo` gave `hi` and success.
+let echoed(): usize {
+  return match (Command.new("echo").arg("hi").output()) {
+    | Result.Ok ok => {
+        if (ok.value.status.success() && text(move ok.value.stdout) == "hi\n" && Vec.len(ok.value.stderr) == 0) {
+          1
+        }
+        else {
+          0
+        }
+      }
+    | Result.Err err => { 0 }
+  };
+}
+
+// The length of what a spawned child wrote to its output, plus 10 when it
+// exited with 3.
+let spawned(): usize {
+  let mut child = match (Command.new("worker").arg("a").arg("b").spawn()) {
+    | Result.Ok ok => { ok.value }
+    | Result.Err err => { return 0; }
+  };
+  let mut total: usize = 0;
+
+  match (child.takeOutput()) {
+    | Option.Some some => {
+        let mut pipe = some.value;
+        let mut bytes: Vec<u8> = Vec.new();
+        let _ = pipe.readAll(mut bytes);
+        total = Vec.len(bytes);
+      }
+    | Option.None => {}
+  };
+
+  match (child.wait()) {
+    | Result.Ok ended => {
+        if (ended.value == ExitStatus.Exited { code: 3 }) {
+          total = total + 10;
+        }
+      }
+    | Result.Err err => {}
+  };
+
+  return total;
+}
+
+// 1 when the scripted child was ended by signal 9.
+let signaled(): usize {
+  return match (Command.new("sleeper").arg("10").status()) {
+    | Result.Ok ok => {
+        if (ok.value == ExitStatus.Signaled { signal: 9 }) {
+          1
+        }
+        else {
+          0
+        }
+      }
+    | Result.Err err => { 0 }
+  };
+}
+
+// 1 when a program the run doesn't script is `NotFound`, and so is the
+// scripted `echo` once it has been taken.
+let missing(): usize {
+  let first = match (Command.new("nothing").output()) {
+    | Result.Ok ok => { false }
+    | Result.Err err => { err.error == IoError.NotFound }
+  };
+  let again = match (Command.new("echo").arg("hi").status()) {
+    | Result.Ok ok => { false }
+    | Result.Err err => { err.error == IoError.NotFound }
+  };
+
+  if (first && again) {
+    return 1;
+  }
+
+  return 0;
+}
+
+let main(): usize {
+  return echoed() * 10000 + spawned() * 100 + signaled() * 10 + missing();
+}

@@ -286,3 +286,130 @@ fn accepts_a_folder_renamed_with_what_it_holds() {
     assert_eq!(inputs.list_folder("moved"), 3);
     assert_eq!(kept_names(&inputs), ["a", "b.txt", "empty"]);
 }
+
+/// Starts the command `program` with `arguments` the way the runtime's
+/// calls do, and gives the child's id.
+fn start_child(inputs: &mut Inputs, program: &str, arguments: &[&str], piped: bool) -> i64 {
+    inputs.process_begin(program);
+    for argument in arguments {
+        inputs.process_argument(argument);
+    }
+    inputs.process_start(piped)
+}
+
+/// Everything a scripted pipe holds.
+fn read_pipe(inputs: &mut Inputs, handle: i64) -> String {
+    let bytes: Vec<u8> =
+        std::iter::from_fn(|| u8::try_from(inputs.pipe_read(handle)).ok()).collect();
+    String::from_utf8(bytes).expect("text")
+}
+
+#[test]
+fn accepts_no_processes_by_default_as_not_found() {
+    let mut inputs = Inputs::new(RunInputs::default());
+    assert_eq!(start_child(&mut inputs, "echo", &["hi"], true), -1);
+    assert_eq!(inputs.last_file_error(), 1, "not found");
+}
+
+// A start takes the first unused entry with its program and arguments, and
+// gives its output, its error and how it ends (04 §11.01.06 "Run inputs").
+#[test]
+fn accepts_a_scripted_program_started_with_its_output_error_and_exit() {
+    let given: RunInputs = serde_json::from_str(
+        r#"{ "processes": [
+            { "program": "echo", "arguments": ["hi"], "stdout": "hi\n", "stderr": "warn\n", "exit": 3 }
+        ] }"#,
+    )
+    .expect("inputs");
+    let mut inputs = Inputs::new(given);
+    let child = start_child(&mut inputs, "echo", &["hi"], true);
+    assert!(child >= 0, "{child}");
+    let (output, errors) = (inputs.process_pipe(child, 1), inputs.process_pipe(child, 2));
+    assert_eq!(read_pipe(&mut inputs, output), "hi\n");
+    assert_eq!(read_pipe(&mut inputs, errors), "warn\n");
+    assert_eq!(inputs.pipe_read(output), -1, "the end");
+    assert_eq!(inputs.process_wait(child), 3);
+}
+
+#[test]
+fn accepts_a_signal_that_ends_a_scripted_program_as_minus_one_less() {
+    let given: RunInputs = serde_json::from_str(
+        r#"{ "processes": [{ "program": "sleep", "arguments": ["10"], "signal": 9 }] }"#,
+    )
+    .expect("inputs");
+    let mut inputs = Inputs::new(given);
+    let child = start_child(&mut inputs, "sleep", &["10"], false);
+    assert_eq!(
+        inputs.process_pipe(child, 1),
+        -1,
+        "a start with the console has no pipes"
+    );
+    assert_eq!(inputs.process_kill(child), 0, "a kill changes nothing");
+    assert_eq!(inputs.process_wait(child), -10);
+}
+
+// Entries are taken in order: two starts of the same program and arguments
+// take two entries, and a third finds none.
+#[test]
+fn accepts_each_scripted_entry_taken_once_in_order() {
+    let given: RunInputs = serde_json::from_str(
+        r#"{ "processes": [
+            { "program": "echo", "arguments": ["a"], "stdout": "first" },
+            { "program": "echo", "arguments": ["b"], "stdout": "other" },
+            { "program": "echo", "arguments": ["a"], "stdout": "second" }
+        ] }"#,
+    )
+    .expect("inputs");
+    let mut inputs = Inputs::new(given);
+    let first = start_child(&mut inputs, "echo", &["a"], true);
+    let second = start_child(&mut inputs, "echo", &["a"], true);
+    assert_eq!(start_child(&mut inputs, "echo", &["a"], true), -1);
+    assert_eq!(
+        start_child(&mut inputs, "echo", &[], true),
+        -1,
+        "other arguments"
+    );
+    let (one, two) = (
+        inputs.process_pipe(first, 1),
+        inputs.process_pipe(second, 1),
+    );
+    assert_eq!(read_pipe(&mut inputs, one), "first");
+    assert_eq!(read_pipe(&mut inputs, two), "second");
+}
+
+// What the program writes to a scripted child's input is dropped, and the
+// output can't be written to.
+#[test]
+fn accepts_bytes_written_to_a_scripted_input_dropped() {
+    let given: RunInputs =
+        serde_json::from_str(r#"{ "processes": [{ "program": "cat" }] }"#).expect("inputs");
+    let mut inputs = Inputs::new(given);
+    let child = start_child(&mut inputs, "cat", &[], true);
+    let (input, output) = (inputs.process_pipe(child, 0), inputs.process_pipe(child, 1));
+    assert_eq!(inputs.pipe_write(input), 0);
+    assert_eq!(inputs.pipe_read(input), -2, "an input can't be read");
+    assert_eq!(inputs.pipe_write(output), -1, "an output can't be written");
+    assert_eq!(inputs.pipe_close(input), 0);
+    assert_eq!(inputs.pipe_read(output), -1, "no output");
+    assert_eq!(inputs.process_wait(child), 0);
+    assert_eq!(inputs.process_wait(child), -1, "a child is waited for once");
+}
+
+#[test]
+fn accepts_the_programs_own_path_below_run() {
+    let mut inputs = Inputs::new(RunInputs::default());
+    assert_eq!(inputs.executable("orbits"), 1);
+    assert_eq!(kept_names(&inputs), ["/run/orbits"]);
+}
+
+#[test]
+fn rejects_an_unknown_field_in_a_scripted_process() {
+    let parsed = serde_json::from_value::<RunInputs>(
+        serde_json::json!({ "processes": [{ "program": "echo", "output": "x" }] }),
+    );
+    let error = parsed
+        .err()
+        .map(|error| error.to_string())
+        .unwrap_or_default();
+    assert!(error.contains("unknown field `output`"), "{error:?}");
+}
