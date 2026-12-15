@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use super::changes::{load_base, reaching_tests, wanted_symbols, ChangeBase};
 use super::*;
 use crate::driver::CheckedProject;
-use crate::verify::run::{TestReport, TestResult};
+use crate::verify::run::{RunOptions, TestReport, TestResult};
 use crate::verify::Test;
 
 /// Which tests: every one when nothing is given, else those every given
@@ -44,6 +44,15 @@ pub struct TestRunParams {
     pub continuation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_snapshot: Option<String>,
+    /// Run every selected test natively (05 §14.01.03).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub native: bool,
+    /// C sources or objects a native run links, relative to the root.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub link: Vec<String>,
+    /// Libraries a native run links, such as `m` for `-lm`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub libraries: Vec<String>,
 }
 
 /// `struck test --json`'s report, with the paging meta.
@@ -98,7 +107,18 @@ pub(crate) fn test_run(
     let original = serde_json::to_value(&params).map_err(super::helpers::internal_error)?;
     let (checked, snapshot) = checked(session, &params)?;
     let keep = selection(session, &checked, &params.selection)?;
-    let report = TestReport::of(&checked, keep);
+    let options = RunOptions {
+        native: params.native,
+        link: crate::native::Link {
+            files: params
+                .link
+                .iter()
+                .map(|file| checked.project.root.join(file))
+                .collect(),
+            libraries: params.libraries.clone(),
+        },
+    };
+    let report = TestReport::of(&checked, keep, &options);
     let data = serde_json::to_value(&report).map_err(super::helpers::internal_error)?;
     super::helpers::output_options(
         "test.run",

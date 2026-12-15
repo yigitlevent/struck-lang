@@ -175,6 +175,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             derived: None,
             writing: false,
             captured: std::collections::HashMap::new(),
+            evaluated: std::collections::HashMap::new(),
         };
         let env = this.local(
             IrType::ptr(lambda.mutable, lambda.env.clone()),

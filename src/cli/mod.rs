@@ -184,6 +184,15 @@ enum Command {
         /// Print one JSON object: diagnostics, each test's result, the counts
         #[arg(long)]
         json: bool,
+        /// Build the tests and run every one natively, not in the interpreter
+        #[arg(long)]
+        native: bool,
+        /// A C source or object a native run links (repeatable)
+        #[arg(long = "link", value_name = "FILE")]
+        link: Vec<PathBuf>,
+        /// A library a native run links, such as `m` for `-lm` (repeatable)
+        #[arg(short = 'l', value_name = "LIBRARY")]
+        libraries: Vec<String>,
     },
     /// Explain a diagnostic code from the catalog (SAI `code.explain`),
     /// or a symbol with `symbol NAME` (SAI `symbol.inspect`)
@@ -268,7 +277,23 @@ pub fn main() -> ExitCode {
         Some(Command::Inspect { what }) => inspect::run(what),
         Some(Command::Package { what }) => package::run(what),
         Some(Command::Run { script, arguments }) => run::run(&script, &arguments),
-        Some(Command::Test { root, path, json }) => test::run(root, path.as_deref(), json),
+        Some(Command::Test {
+            root,
+            path,
+            json,
+            native,
+            link,
+            libraries,
+        }) => test::run(
+            root,
+            path.as_deref(),
+            json,
+            &test::Options {
+                native,
+                link,
+                libraries,
+            },
+        ),
         None => ExitCode::SUCCESS,
     }
 }

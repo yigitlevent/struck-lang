@@ -624,6 +624,9 @@ pub enum AbortKind {
     Boundary(Operand),
     /// A path the frontend proved is never taken.
     Unreachable,
+    /// A false `assert` (05 §13.08), with a comparison's two sides, which
+    /// the report shows as the interpreter renders them.
+    Assert(Option<(Operand, Operand)>),
 }
 
 #[derive(Clone, Debug, PartialEq)]

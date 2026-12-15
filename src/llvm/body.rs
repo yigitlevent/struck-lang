@@ -3,8 +3,8 @@
 
 use super::{
     c_extension, c_result, c_word, int_text, is_memory, is_text, llvm_type, param_type, quote,
-    return_type, FnEmitter, ABORT_BOUNDARY, ABORT_BOUNDS, ABORT_DIVIDE_BY_ZERO, ABORT_OVERFLOW,
-    ABORT_PANIC, ABORT_UNREACHABLE,
+    return_type, FnEmitter, Glue, ABORT_ASSERT, ABORT_BOUNDARY, ABORT_BOUNDS, ABORT_DIVIDE_BY_ZERO,
+    ABORT_OVERFLOW, ABORT_PANIC, ABORT_UNREACHABLE, ENTRY_ASSERT_LEFT, ENTRY_ASSERT_RIGHT,
 };
 use crate::ir::layout;
 use crate::ir::{
@@ -252,6 +252,22 @@ impl FnEmitter<'_, '_> {
             }
             Operand::Const(_) => Ok(self.operand(operand)?.0),
         }
+    }
+
+    /// Writes a false `assert`'s side as an entry of `kind`, rendered as
+    /// the interpreter renders values (05 §13.08).
+    fn assert_side(&mut self, kind: u8, side: &Operand) -> Result<(), String> {
+        let ty = self.operand_type(side)?;
+        let layout = self.emitter.layout(&ty)?;
+        let slot = self.body.alloca(&layout);
+        if layout.size > 0 {
+            self.write(side, &slot, &ty)?;
+        }
+        let show = self.emitter.glue_symbol(Glue::Show, &ty);
+        self.line(format!("call void @struck_w_begin(i32 {kind})"));
+        self.line(format!("call void @{}(ptr {slot})", quote(&show)));
+        self.line("call void @struck_w_end()".to_owned());
+        Ok(())
     }
 
     /// Writes an operand of type `ty` at `address`.
@@ -910,6 +926,13 @@ impl FnEmitter<'_, '_> {
                     AbortKind::Panic(message) => (ABORT_PANIC, Some(message), None, None),
                     AbortKind::Boundary(offset) => (ABORT_BOUNDARY, None, Some(offset), None),
                     AbortKind::Unreachable => (ABORT_UNREACHABLE, None, None, None),
+                    AbortKind::Assert(sides) => {
+                        if let Some((left, right)) = sides {
+                            self.assert_side(ENTRY_ASSERT_LEFT, left)?;
+                            self.assert_side(ENTRY_ASSERT_RIGHT, right)?;
+                        }
+                        (ABORT_ASSERT, None, None, None)
+                    }
                 };
                 let (pointer, size) = match message {
                     Some(message) => {

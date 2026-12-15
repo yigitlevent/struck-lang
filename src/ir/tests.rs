@@ -103,6 +103,7 @@ const CONSTRUCTS: &[&str] = &[
     "abort_panic",
     "abort_boundary",
     "abort_unreachable",
+    "abort_assert",
     "copy",
     "move",
     "const_unit",
@@ -378,6 +379,7 @@ fn constructs(module: &Module) -> BTreeSet<&'static str> {
                     AbortKind::Panic(_) => "abort_panic",
                     AbortKind::Boundary(_) => "abort_boundary",
                     AbortKind::Unreachable => "abort_unreachable",
+                    AbortKind::Assert(_) => "abort_assert",
                 }),
             }
         }

@@ -90,6 +90,9 @@ pub const ABORT_UNREACHABLE: u32 = 4;
 pub const ABORT_OUT_OF_MEMORY: u32 = 5;
 /// A panic whose message the runtime writes: the offset is `index`.
 pub const ABORT_BOUNDARY: u32 = 6;
+/// A false `assert` (05 §13.08); the program writes its sides first, as
+/// [`ENTRY_ASSERT_LEFT`] and [`ENTRY_ASSERT_RIGHT`] entries.
+pub const ABORT_ASSERT: u32 = 7;
 
 /// What the runtime's writer starts an entry with: a result or a
 /// destroyed value (see `runtime/struck_rt.c`).
@@ -101,3 +104,6 @@ pub const ENTRY_PRINT: u8 = b'P';
 pub const ENTRY_OUTPUT: u8 = b'O';
 /// The kind byte of a line written to standard error (02 §07.06.09).
 pub const ENTRY_ERROR: u8 = b'E';
+/// The kind bytes of a false `assert`'s two sides (05 §13.08).
+pub const ENTRY_ASSERT_LEFT: u8 = b'L';
+pub const ENTRY_ASSERT_RIGHT: u8 = b'G';

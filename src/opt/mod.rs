@@ -215,7 +215,14 @@ fn terminator_operands(kind: &mut TerminatorKind, visit: &mut dyn FnMut(&mut Ope
             }
             AbortKind::Panic(message) => visit(message),
             AbortKind::Boundary(offset) => visit(offset),
-            AbortKind::Overflow | AbortKind::DivideByZero | AbortKind::Unreachable => {}
+            AbortKind::Assert(Some((left, right))) => {
+                visit(left);
+                visit(right);
+            }
+            AbortKind::Overflow
+            | AbortKind::DivideByZero
+            | AbortKind::Unreachable
+            | AbortKind::Assert(None) => {}
         },
         TerminatorKind::Goto(_) => {}
     }

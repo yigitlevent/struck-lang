@@ -574,6 +574,12 @@ impl Printer<'_> {
                 AbortKind::Overflow => "abort overflow".into(),
                 AbortKind::DivideByZero => "abort divide_by_zero".into(),
                 AbortKind::Unreachable => "abort unreachable".into(),
+                AbortKind::Assert(None) => "abort assert".into(),
+                AbortKind::Assert(Some((left, right))) => format!(
+                    "abort assert_sides {}, {}",
+                    self.operand(left),
+                    self.operand(right)
+                ),
                 AbortKind::Panic(message) => format!("abort panic {}", self.operand(message)),
                 AbortKind::Boundary(offset) => format!("abort boundary {}", self.operand(offset)),
                 AbortKind::Bounds { index, length } => format!(

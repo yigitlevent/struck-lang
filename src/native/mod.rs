@@ -9,6 +9,7 @@ mod program_cache;
 mod runtime_object;
 #[cfg(test)]
 mod test_helpers;
+mod test_program;
 #[cfg(test)]
 mod tests;
 
@@ -28,6 +29,8 @@ use crate::ir::Loc;
 use crate::lower::LowerError;
 use crate::opt::Passes;
 use crate::source::SourceRange;
+
+pub use test_program::TestProgram;
 
 /// The runtime's C source, compiled into every program.
 pub use crate::runtime::RUNTIME;
@@ -107,6 +110,22 @@ impl NativeRun {
             .filter(|(kind, _)| *kind == crate::runtime::ENTRY_ERROR)
             .map(|(_, text)| text)
             .collect()
+    }
+
+    /// A false `assert`'s two sides, rendered, when it wrote them
+    /// (05 §13.08).
+    pub fn assert_sides(&self) -> Option<(String, String)> {
+        let entries = entries(&self.stdout);
+        let side = |kind: u8| {
+            entries
+                .iter()
+                .find(|(found, _)| *found == kind)
+                .map(|(_, text)| text.clone())
+        };
+        Some((
+            side(crate::runtime::ENTRY_ASSERT_LEFT)?,
+            side(crate::runtime::ENTRY_ASSERT_RIGHT)?,
+        ))
     }
 
     pub fn report(&self) -> Option<&str> {
@@ -329,6 +348,25 @@ fn prepare_from(
         verify(&program.module, "after the optimization passes: ")?;
     }
     Ok((program, remarks))
+}
+
+/// The verified IR of a program of `tests` (05 §13.08), unoptimized: the
+/// passes find little in code that runs once.
+fn prepare_tests(
+    checked: &CheckedProject,
+    tests: &[crate::resolver::SymbolKey],
+) -> Result<crate::lower::Program, NativeError> {
+    let program = crate::lower::lower_tests(checked, tests).map_err(NativeError::Lower)?;
+    crate::ir::verify(&program.module).map_err(|errors| {
+        NativeError::Verify(
+            errors
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; "),
+        )
+    })?;
+    Ok(program)
 }
 
 /// Names a location `path:line:column`, or by its file alone.

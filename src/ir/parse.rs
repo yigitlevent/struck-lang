@@ -539,6 +539,12 @@ impl Parser {
                 "overflow" => AbortKind::Overflow,
                 "divide_by_zero" => AbortKind::DivideByZero,
                 "unreachable" => AbortKind::Unreachable,
+                "assert" => AbortKind::Assert(None),
+                "assert_sides" => {
+                    let left = self.operand()?;
+                    self.expect(",")?;
+                    AbortKind::Assert(Some((left, self.operand()?)))
+                }
                 "panic" => AbortKind::Panic(self.operand()?),
                 "boundary" => AbortKind::Boundary(self.operand()?),
                 "bounds" => {

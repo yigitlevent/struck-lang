@@ -202,12 +202,14 @@ ran 1 · failed 1 · not run 0
 | --- | --- |
 | `PATH` | Runs only the tests in this file or folder. |
 | `--json` | The SAI `test.run` result. |
+| `--native` | Runs every test natively. |
+| `--link FILE`, `-l LIB` | What native tests link, as for `struck build`. |
 
 ```json
 {"diagnostics":[],"tests":[{"name":"totalPages adds the pages","path":"tests/main.tests.sr","line":1,"outcome":"passed"}],"ran":1,"failed":0,"not_run":0}
 ```
 
-A test that calls C is listed as `not run`, with the reason `needs a native run`. Exit status 0 when every test that ran passed, 1 after a check error or a failed test. `struck test` does not list tests without running them: that is the SAI operation `test.list`. Chapter 14 is about tests, and [05 §14.01.03](../design/05-tooling/14.01-command-line-interface/14.01.03-struck-test.md) has the full output rules.
+A test that calls C runs natively: `struck test` builds the tests with `clang`, links the files of `--link` and the libraries of `-l`, and runs each test in a process of its own. `--native` runs every test that way, at full speed and without the interpreter's limit of 10,000 nested calls. Exit status 0 when every test that ran passed, 1 after a check error or a failed test. `struck test` does not list tests without running them: that is the SAI operation `test.list`. Chapter 14 is about tests, and [05 §14.01.03](../design/05-tooling/14.01-command-line-interface/14.01.03-struck-test.md) has the full output rules.
 
 ## `struck build`
 

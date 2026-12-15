@@ -37,6 +37,9 @@ impl<'a> FnLowerer<'_, 'a> {
     /// anything but a global's initializer: a local, a global, a field of
     /// a place (through references), or a dereference of a place.
     pub(super) fn place(&mut self, expression: &'a Expression) -> Lowered<Option<(Place, IrType)>> {
+        if let Some(found) = self.evaluated.get(&self.key(expression.id)) {
+            return Ok(Some(found.clone()));
+        }
         match &expression.kind {
             ExpressionKind::Name(_) => {
                 match self.cx.index.references.get(&self.key(expression.id)) {

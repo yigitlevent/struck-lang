@@ -45,8 +45,9 @@ use types::{
 pub use types::{is_memory, llvm_type};
 
 pub use crate::runtime::{
-    ABORT_BOUNDARY, ABORT_BOUNDS, ABORT_DIVIDE_BY_ZERO, ABORT_OUT_OF_MEMORY, ABORT_OVERFLOW,
-    ABORT_PANIC, ABORT_UNREACHABLE, ENTRY_DROP, ENTRY_PRINT, ENTRY_RESULT,
+    ABORT_ASSERT, ABORT_BOUNDARY, ABORT_BOUNDS, ABORT_DIVIDE_BY_ZERO, ABORT_OUT_OF_MEMORY,
+    ABORT_OVERFLOW, ABORT_PANIC, ABORT_UNREACHABLE, ENTRY_ASSERT_LEFT, ENTRY_ASSERT_RIGHT,
+    ENTRY_DROP, ENTRY_PRINT, ENTRY_RESULT,
 };
 
 /// The LLVM text of `module`, with a `struck_entry` that runs `entry` and
@@ -66,6 +67,28 @@ pub fn emit(
 pub fn emit_for(
     module: &Module,
     entry: Option<&str>,
+    locate: &dyn Fn(Loc) -> String,
+    target: &crate::layout::Target,
+) -> Result<String, String> {
+    emit_roots(module, entry, &[], locate, target)
+}
+
+/// [`emit_for`] of a test program (05 §13.08): its `struck_entry` runs
+/// the test whose index the environment variable `STRUCK_TEST` holds,
+/// and writes its result.
+pub fn emit_tests(
+    module: &Module,
+    tests: &[String],
+    locate: &dyn Fn(Loc) -> String,
+    target: &crate::layout::Target,
+) -> Result<String, String> {
+    emit_roots(module, None, tests, locate, target)
+}
+
+fn emit_roots(
+    module: &Module,
+    entry: Option<&str>,
+    tests: &[String],
     locate: &dyn Fn(Loc) -> String,
     target: &crate::layout::Target,
 ) -> Result<String, String> {
@@ -197,7 +220,10 @@ pub fn emit_for(
     }
     body.push('\n');
     if let Some(entry) = entry {
-        emitter.entry(entry, &mut body)?;
+        emitter.entry(entry, "struck_entry", &mut body)?;
+    }
+    if !tests.is_empty() {
+        emitter.tests(tests, &mut body)?;
     }
     while let Some((kind, ty, symbol)) = emitter.pending.pop_front() {
         body.push('\n');
@@ -672,7 +698,7 @@ impl<'m> Emitter<'m> {
 
     /// `struck_entry`: runs the entry, writes its result and returns its
     /// exit status.
-    fn entry(&mut self, entry: &str, out: &mut String) -> Result<(), String> {
+    fn entry(&mut self, entry: &str, name: &str, out: &mut String) -> Result<(), String> {
         let signature = self
             .signatures
             .get(entry)
@@ -717,11 +743,41 @@ impl<'m> Emitter<'m> {
             body.line("call void @struck_w_end()");
             body.line(format!("ret i32 {status}"));
         }
-        let _ = writeln!(out, "define i32 @struck_entry() {{\nstart:");
+        let _ = writeln!(out, "define i32 @{name}() {{\nstart:");
         for alloca in &body.allocas {
             let _ = writeln!(out, "  {alloca}");
         }
         out.push_str(&body.out);
+        out.push_str("}\n");
+        Ok(())
+    }
+}
+
+impl Emitter<'_> {
+    /// A test program's `struck_entry` (05 §13.08): a wrapper per test,
+    /// as [`Emitter::entry`] makes, and a switch on the index the runtime
+    /// reads from `STRUCK_TEST`. An index of no test returns at once,
+    /// with no result.
+    fn tests(&mut self, tests: &[String], out: &mut String) -> Result<(), String> {
+        for (index, test) in tests.iter().enumerate() {
+            self.entry(test, &quote(&format!("struck.test.{index}")), out)?;
+            out.push('\n');
+        }
+        out.push_str("declare i64 @struck_test_index()\n\n");
+        out.push_str("define i32 @struck_entry() {\nstart:\n");
+        out.push_str(
+            "  %index = call i64 @struck_test_index()\n  switch i64 %index, label %none [",
+        );
+        for index in 0..tests.len() {
+            let _ = write!(out, "\n    i64 {index}, label %test{index}");
+        }
+        out.push_str("\n  ]\nnone:\n  ret i32 0\n");
+        for index in 0..tests.len() {
+            let _ = writeln!(
+                out,
+                "test{index}:\n  %status{index} = call i32 @\"struck.test.{index}\"()\n  ret i32 %status{index}"
+            );
+        }
         out.push_str("}\n");
         Ok(())
     }

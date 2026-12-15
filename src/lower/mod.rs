@@ -16,6 +16,7 @@
 //! removes the drops of what was moved and guards with a flag the drops
 //! of what was moved on some paths only.
 
+mod assert;
 mod assets;
 mod bits;
 mod cell;
@@ -75,6 +76,9 @@ use crate::typecheck::Type;
 pub struct Program {
     pub module: ir::Module,
     pub entry: Option<String>,
+    /// A test program's tests (05 §13.08), by symbol: the one the run asks
+    /// for runs in place of an entry.
+    pub tests: Vec<String>,
     /// Where each C symbol the program imports is declared (04 §12.05).
     pub imports: BTreeMap<String, SourceRange>,
     /// Each named local at each of its drops, as drop elaboration found
@@ -129,7 +133,25 @@ pub fn lower(checked: &CheckedProject, entry: &str) -> Lowered<Program> {
 
 /// [`lower`], or without an entry the exported items alone (an object file that C code calls into).
 pub fn lower_from(checked: &CheckedProject, entry: Option<&str>) -> Lowered<Program> {
+    lower_roots(checked, entry, &[])
+}
+
+/// The program of `tests` (05 §13.08), which runs the one it is asked
+/// for.
+pub fn lower_tests(checked: &CheckedProject, tests: &[SymbolKey]) -> Lowered<Program> {
+    lower_roots(checked, None, tests)
+}
+
+fn lower_roots(
+    checked: &CheckedProject,
+    entry: Option<&str>,
+    tests: &[SymbolKey],
+) -> Lowered<Program> {
     let mut cx = Lowerer::new(checked);
+    let tests = tests
+        .iter()
+        .map(|key| cx.function_symbol(key, &[]))
+        .collect::<Lowered<Vec<String>>>()?;
     let entry = match entry {
         Some(entry) => {
             let Some(key) = cx.entry(entry) else {
@@ -207,6 +229,7 @@ pub fn lower_from(checked: &CheckedProject, entry: Option<&str>) -> Lowered<Prog
     Ok(Program {
         module: cx.module,
         entry,
+        tests,
         imports: cx.imports,
         local_drops: cx.local_drops,
     })
@@ -1185,6 +1208,9 @@ struct FnLowerer<'l, 'a> {
     /// environment, or behind a reference there.
     lambda: Option<closures::LambdaBody<'a>>,
     captured: HashMap<NodeKey, Place>,
+    /// The sides of the comparison an `assert` is lowering, evaluated
+    /// before it (05 §13.08): their places stand in for them.
+    evaluated: HashMap<NodeKey, (Place, IrType)>,
     /// A pipeline's value, waiting for its stage's call (by node): it
     /// goes first, or into the stage's `$`. The type is the pipeline's,
     /// which the checker types instead of the stage's call; then the
@@ -1244,6 +1270,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             subst,
             lambda: None,
             captured: HashMap::new(),
+            evaluated: HashMap::new(),
             piped: None,
             preset: None,
             plans: HashMap::new(),
@@ -1353,6 +1380,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             subst: Subst::default(),
             lambda: None,
             captured: HashMap::new(),
+            evaluated: HashMap::new(),
             piped: None,
             preset: None,
             plans: HashMap::new(),
@@ -2379,6 +2407,9 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
     /// `expression`'s value as its own type, before a `dyn` coercion.
     fn uncoerced(&mut self, expression: &'a Expression) -> Lowered<Value> {
         let loc = self.loc(expression.span);
+        if let Some((place, ty)) = self.evaluated.get(&self.key(expression.id)).cloned() {
+            return Ok(Some(self.read(place, ty, loc)));
+        }
         if let Some(value) = self.chain_value(expression)? {
             return Ok(value);
         }
@@ -3048,6 +3079,9 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
                     }
                     if symbol.name == "print" {
                         return self.print(arguments, loc);
+                    }
+                    if symbol.name == "assert" {
+                        return self.assert(call, arguments, loc);
                     }
                 }
                 self.cx

@@ -169,6 +169,7 @@ impl<'a> FnLowerer<'_, 'a> {
                 subst: super::Subst::clone(&self.subst),
                 lambda: None,
                 captured: std::collections::HashMap::new(),
+                evaluated: std::collections::HashMap::new(),
                 piped: None,
                 preset: None,
                 plans: std::collections::HashMap::new(),

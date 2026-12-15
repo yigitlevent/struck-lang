@@ -46,6 +46,8 @@ pub struct Test {
     pub name: String,
     /// The written name's range, quotes included.
     pub range: crate::source::SourceRange,
+    /// The whole declaration's range.
+    pub extent: crate::source::SourceRange,
     /// Its computed effects; a test with none but `panic` is pure
     /// (05 §13.08).
     pub effects: crate::effect::EffectSet,
@@ -73,6 +75,7 @@ pub fn tests(checked: &CheckedProject) -> Vec<Test> {
                 },
                 name: name.clone(),
                 range: module.source.range(*span),
+                extent: module.source.range(declaration.span),
                 // A test whose effects aren't known is never pure.
                 effects: checked
                     .analysis

@@ -37,6 +37,7 @@ static const char *const abort_names[] = {
     "unreachable",
     "out of memory",
     "panic",
+    "assert failed",
 };
 
 /* With `STRUCK_BACKTRACE` set (and not `0`), writes the calls that led to
@@ -81,7 +82,7 @@ _Noreturn void struck_abort(int32_t kind, const char *at, const char *message,
     for (;;)
       pause();
   fflush(stdout);
-  const char *what = kind >= 0 && kind < 7 ? abort_names[kind] : "abort";
+  const char *what = kind >= 0 && kind < 8 ? abort_names[kind] : "abort";
   fprintf(stderr, "%s at %s", what, at);
   if (kind == 3)
   {
@@ -743,7 +744,7 @@ int8_t struck_table_try_resize(void **columns, struck_arena *arena, uint64_t cou
 
 /* The writers. The program's output for the harness is a stream of
  * entries: 0x02, a kind byte ('R' a result, 'D' a value being destroyed,
- * 'P' a printed message),
+ * 'P' a printed message, 'L' and 'G' a false assert's two sides),
  * the value's text, then 0x03. Text the Rust side must render the way the
  * interpreter does is escaped with 0x01 and a letter: 'd' and 16 hex
  * digits (an f64's bits), 'f' and 8 (an f32's), 'c', a decimal code point
@@ -1640,6 +1641,14 @@ void struck_parallel_for(struck_parallel_body body, void *env, size_t n)
   pthread_mutex_unlock(&parallel_lock);
   in_parallel = 0;
   pthread_mutex_unlock(&parallel_busy);
+}
+
+/* The index of the test a test program runs (05 §13.08), from
+   `STRUCK_TEST`; -1 when it isn't set. */
+int64_t struck_test_index(void)
+{
+  const char *index = getenv("STRUCK_TEST");
+  return index == NULL ? -1 : strtoll(index, NULL, 10);
 }
 
 /* An object file for a C program (`struck build --emit obj`) is built with

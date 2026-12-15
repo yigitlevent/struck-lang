@@ -1354,7 +1354,10 @@ impl<'a> Verifier<'a> {
                         }
                     }
                 }
-                AbortKind::Overflow | AbortKind::DivideByZero | AbortKind::Unreachable => {}
+                AbortKind::Overflow
+                | AbortKind::DivideByZero
+                | AbortKind::Unreachable
+                | AbortKind::Assert(_) => {}
             },
         }
     }
@@ -1839,7 +1842,14 @@ impl State {
                     self.operand(index, problems);
                     self.operand(length, problems);
                 }
-                AbortKind::Overflow | AbortKind::DivideByZero | AbortKind::Unreachable => {}
+                AbortKind::Assert(Some((left, right))) => {
+                    self.operand(left, problems);
+                    self.operand(right, problems);
+                }
+                AbortKind::Overflow
+                | AbortKind::DivideByZero
+                | AbortKind::Unreachable
+                | AbortKind::Assert(None) => {}
             },
         }
     }
