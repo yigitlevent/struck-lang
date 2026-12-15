@@ -239,12 +239,12 @@ const FRAGMENTS: &[&str] = &[
 ];
 
 /// One fixture or seed: its schema source and its code source.
-struct Corpus {
-    types: String,
-    code: String,
+pub(crate) struct Corpus {
+    pub(crate) types: String,
+    pub(crate) code: String,
 }
 
-fn corpus() -> Vec<Corpus> {
+pub(crate) fn corpus() -> Vec<Corpus> {
     let mut corpus: Vec<Corpus> = SEEDS
         .iter()
         .map(|(types, code)| Corpus {
@@ -356,7 +356,7 @@ fn mutate_tokens(rng: &mut Rng, text: &str, donor: &str) -> String {
 
 /// Mutates `text`: usually token swaps that keep it parsing, sometimes raw
 /// byte edits that reach error recovery.
-fn mutate(rng: &mut Rng, text: &str, donor: &str) -> String {
+pub(crate) fn mutate(rng: &mut Rng, text: &str, donor: &str) -> String {
     if rng.below(3) != 0 {
         mutate_tokens(rng, text, donor)
     } else {

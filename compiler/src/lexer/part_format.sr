@@ -1,0 +1,141 @@
+import lexer(lexSpan);
+import lexer:helpers(isDigit);
+
+
+// A part's format, `{value:>9.2}` (06 §15.09.05): the text after the part's
+// last colon outside brackets, or `None` when the part has no colon of its
+// own. A colon of a `::`, as in `Math.e::<f64>()`, is no format's.
+export let partFormat(source: SourceFile, part: Span): Option<PartFormat> {
+  let lexed = lexSpan(source, part);
+  let mut depth: usize = 0;
+  let mut colon: Option<Span> = Option.None;
+
+  for (let token in lexed.tokens) {
+    if (token.kind is .Symbol { symbol }) {
+      if (symbol == Symbol.LeftParen || symbol == Symbol.LeftBracket || symbol == Symbol.LeftBrace) {
+        depth = depth + 1;
+      }
+      else if (symbol == Symbol.RightParen || symbol == Symbol.RightBracket || symbol == Symbol.RightBrace) {
+        depth = if (depth > 0) {
+          depth - 1
+        }
+        else {
+          0
+        };
+      }
+      else if (symbol == Symbol.Colon && depth == 0) {
+        colon = Option.Some { value: token.span };
+      }
+    }
+  }
+
+  let .Some(found) = colon else { return Option.None; };
+
+  if (pairedColon(lexed, found, found.start) || pairedColon(lexed, found, found.end)) {
+    return Option.None;
+  }
+
+  let format = Span { start: found.end; end: part.end };
+  let mut spec: Option<FormatSpec> = Option.None;
+
+  if (source.slice(format) is .Some(text)) {
+    spec = formatSpec(text);
+  }
+
+  return Option.Some {
+    value: PartFormat {
+      expression: Span { start: part.start; end: found.start };
+      format: format;
+      spec: spec;
+    };
+  };
+}
+
+// Whether another colon than `colon` touches `at`: the two make a `::`.
+let pairedColon(lexed: LexOutput, colon: Span, at: u32): bool {
+  for (let token in lexed.tokens) {
+    if (token.kind == TokenKind.Symbol {
+      symbol: Symbol.Colon;
+    } && (token.span.end == at || token.span.start == at) && token.span != colon) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// `[<>]? digits? (. digits)?`, with a width or decimals, and a width after
+// an alignment.
+let formatSpec(text: str): Option<FormatSpec> {
+  let length = String.len(text);
+  let mut first: usize = 0;
+  let mut align: Option<bool> = Option.None;
+
+  if (text.startsWith("<")) {
+    align = Option.Some { value: true };
+    first = 1;
+  }
+  else if (text.startsWith(">")) {
+    align = Option.Some { value: false };
+    first = 1;
+  }
+
+  let rest = Option.expect(text.slice(first, length), "past one ASCII byte");
+  let mut width = rest;
+  let mut decimals: Option<str> = Option.None;
+
+  if (rest.find(".") is .Some(dot)) {
+    width = Option.expect(rest.slice(0, dot), "before the dot");
+    decimals = rest.slice(dot + 1, String.len(rest));
+  }
+
+  let hasWidth = String.len(width) > 0;
+
+  if (hasWidth && !allDigits(width)) {
+    return Option.None;
+  }
+
+  if (decimals is .Some(places)) {
+    if (!allDigits(places)) {
+      return Option.None;
+    }
+  }
+
+  if ((!hasWidth && Option.isNone(decimals)) || (Option.isSome(align) && !hasWidth)) {
+    return Option.None;
+  }
+
+  let mut widthText: Option<String> = Option.None;
+
+  if (hasWidth) {
+    widthText = Option.Some { value: String.from(width) };
+  }
+
+  let mut decimalsText: Option<String> = Option.None;
+
+  if (decimals is .Some(places)) {
+    decimalsText = Option.Some { value: String.from(places) };
+  }
+
+  return Option.Some {
+    value: FormatSpec {
+      left: align == Option.Some { value: true };
+      width: widthText;
+      decimals: decimalsText;
+    };
+  };
+}
+
+let allDigits(text: str): bool {
+  if (String.len(text) == 0) {
+    return false;
+  }
+
+  for (let byte in String.bytes(text)) {
+    if (!isDigit(byte)) {
+      return false;
+    }
+  }
+
+  return true;
+}

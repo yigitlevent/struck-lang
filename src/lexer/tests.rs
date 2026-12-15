@@ -682,3 +682,165 @@ fn accepts_a_part_with_no_colon_of_its_own_as_having_no_format() {
         assert!(got.is_none(), "why {text}: {got:?}");
     }
 }
+
+mod sweep {
+    use super::super::test_helpers::stage_text;
+    use super::lex;
+    use crate::source::SourceFile;
+    use crate::test_support::{for_each_fixture, Rng, TempProject};
+    use std::path::{Path, PathBuf};
+
+    /// Fuzz mutants compared, unless `STRUCK_FUZZ_CASES` says otherwise.
+    const MUTANTS: usize = 400;
+    /// Inputs per run of the Struck program.
+    const BATCH: usize = 64;
+
+    /// Every `.sr` and `.srd` file under `directory`, in path order.
+    fn sources(directory: &Path, out: &mut Vec<PathBuf>) {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                sources(&path, out);
+            } else if matches!(
+                path.extension().and_then(|e| e.to_str()),
+                Some("sr" | "srd")
+            ) {
+                out.push(path);
+            }
+        }
+    }
+
+    /// The Struck lexer of `compiler/` (04 §11.01.01), built natively,
+    /// gives the tokens, comments and diagnostics of this one on every
+    /// fixture file and on fuzz mutants of them.
+    #[test]
+    fn accepts_the_struck_lexer_equal_to_this_one() {
+        if !crate::native::clang_available() {
+            return;
+        }
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let scratch = TempProject::new("lexer-compare");
+        let exe = scratch.path().join("compiler");
+        let loaded = crate::project::load_project(manifest.join("compiler")).unwrap();
+        let built = crate::driver::on_large_stack({
+            let exe = exe.clone();
+            move || {
+                let checked = crate::driver::check_project(loaded);
+                crate::native::build_for(
+                    &checked,
+                    Some("main"),
+                    &crate::native::BuildOptions {
+                        standalone: true,
+                        ..crate::native::BuildOptions::default()
+                    },
+                    &exe,
+                )
+            }
+        });
+        assert!(built.is_ok(), "compiler/ builds natively: {built:?}");
+
+        let mut inputs: Vec<(String, String)> = Vec::new();
+        let mut files = Vec::new();
+        sources(&manifest.join("tests/fixtures"), &mut files);
+        for file in &files {
+            let text = std::fs::read_to_string(file).unwrap();
+            let name = file.strip_prefix(manifest).unwrap().display().to_string();
+            inputs.push((name, text));
+        }
+        let corpus = crate::sai::fuzz_tests::corpus();
+        let mutants = std::env::var("STRUCK_FUZZ_CASES")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(MUTANTS);
+        let mut rng = Rng::from_env(0x5eed_1e8e);
+        for case in 0..mutants {
+            let original = &corpus[rng.below(corpus.len())];
+            let donor = &corpus[rng.below(corpus.len())].code;
+            let text = crate::sai::fuzz_tests::mutate(&mut rng, &original.code, donor);
+            inputs.push((format!("mutant {case}"), text));
+        }
+        for (index, (_, text)) in inputs.iter().enumerate() {
+            scratch.write(&format!("inputs/{index}.sr"), text);
+        }
+
+        let batches: Vec<Vec<usize>> = (0..inputs.len())
+            .collect::<Vec<_>>()
+            .chunks(BATCH)
+            .map(<[usize]>::to_vec)
+            .collect();
+        let failures: Vec<String> = for_each_fixture(
+            &batches,
+            |batch| format!("inputs {} to {}", batch[0], batch[batch.len() - 1]),
+            |batch| {
+                let paths: Vec<PathBuf> = batch
+                    .iter()
+                    .map(|index| scratch.path().join(format!("inputs/{index}.sr")))
+                    .collect();
+                let run = std::process::Command::new(&exe)
+                    .args(["stage", "lex"])
+                    .args(&paths)
+                    .output()
+                    .unwrap();
+                let printed = String::from_utf8_lossy(&run.stdout).into_owned();
+                if !run.status.success() {
+                    return vec![format!(
+                        "{}: the Struck lexer ended with {:?}: {}",
+                        inputs[batch[0]].0,
+                        run.status,
+                        String::from_utf8_lossy(&run.stderr)
+                    )];
+                }
+                // Each input's text runs from its `== <path>` line to the
+                // next input's.
+                let headers: Vec<String> = paths
+                    .iter()
+                    .map(|path| format!("== {}\n", path.display()))
+                    .collect();
+                let mut differences = Vec::new();
+                for (at, index) in batch.iter().enumerate() {
+                    let (name, text) = &inputs[*index];
+                    let path = &paths[at];
+                    let start = printed
+                        .find(&headers[at])
+                        .map(|start| start + headers[at].len());
+                    let end = headers
+                        .get(at + 1)
+                        .and_then(|next| printed.find(next.as_str()))
+                        .unwrap_or(printed.len());
+                    let struck = start.map_or("", |start| &printed[start..end.max(start)]);
+                    let source = SourceFile::new(path.display().to_string(), text.clone());
+                    let rust = stage_text(&lex(&source.unwrap()));
+                    // `print` ends the text with one more line break.
+                    let struck = struck.strip_suffix('\n').unwrap_or(struck);
+                    if struck != rust {
+                        let line = struck
+                            .lines()
+                            .zip(rust.lines())
+                            .position(|(a, b)| a != b)
+                            .unwrap_or_else(|| struck.lines().count().min(rust.lines().count()));
+                        differences.push(format!(
+                            "{name}: line {}: Struck {:?}, Rust {:?}",
+                            line + 1,
+                            struck.lines().nth(line),
+                            rust.lines().nth(line)
+                        ));
+                    }
+                }
+                differences
+            },
+        )
+        .into_iter()
+        .flatten()
+        .collect();
+        assert!(
+            failures.is_empty(),
+            "the Struck lexer differs on {} inputs:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+}

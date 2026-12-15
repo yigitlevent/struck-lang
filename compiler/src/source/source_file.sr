@@ -1,0 +1,54 @@
+impl SourceFile = {
+  let new(move path: String, move text: String): Result<SourceFile, SourceTooLarge> {
+    if (Option.isNone(u32.tryFrom(String.len(text)))) {
+      return Result.Err { error: SourceTooLarge {} };
+    }
+
+    let mut lineStarts: Vec<u32> = Vec.new();
+    Vec.push(mut lineStarts, 0);
+    let mut index: u32 = 0;
+
+    for (let byte in String.bytes(text)) {
+      index = index + 1;
+
+      if (byte == 10) {
+        Vec.push(mut lineStarts, index);
+      }
+    }
+
+    return Result.Ok { value: SourceFile { path: path; text: text; lineStarts: lineStarts } };
+  }
+
+  let path(this): str { return this.path; }
+  let text(this): str { return this.text; }
+  let lenBytes(this): u32 { return u32.fromLossy(String.len(this.text)); }
+
+  let range(this, span: Span): SourceRange {
+    return SourceRange { path: this.path.clone(); startByte: span.start; endByte: span.end };
+  }
+
+  let slice(this, span: Span): Option<str> {
+    return this.text.slice(usize.fromLossy(span.start), usize.fromLossy(span.end));
+  }
+
+  let lineColumn(this, byteOffset: u32): Option<LineColumn> {
+    // The line is the last one that starts at or before the offset.
+    let line = match (Slice.binarySearch(this.lineStarts, byteOffset)) {
+      | Ok { value }  => { value }
+      | Err { error } => { error - 1 }
+    };
+
+    let lineStart = usize.fromLossy(this.lineStarts[line]);
+    let before = this.text.slice(lineStart, usize.fromLossy(byteOffset)) |> try;
+    let column = Sequence.count(String.chars(before)) + 1;
+    let lineNumber = u32.tryFrom(line + 1) |> try;
+    let columnNumber = u32.tryFrom(column) |> try;
+    return Option.Some { value: LineColumn { line: lineNumber; column: columnNumber } };
+  }
+}
+
+impl SourceTooLarge = {
+  let message(this): String {
+    return String.from("source file exceeds the 4 GiB source-range limit");
+  }
+}

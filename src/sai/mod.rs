@@ -783,7 +783,7 @@ mod context;
 mod describe;
 mod format;
 #[cfg(test)]
-mod fuzz_tests;
+pub(crate) mod fuzz_tests;
 mod graph;
 mod handlers;
 mod helpers;

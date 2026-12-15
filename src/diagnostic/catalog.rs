@@ -1,6 +1,6 @@
 use super::{DiagnosticCode, DiagnosticExplanation};
 
-const CODE_CATALOG: &[DiagnosticCode] = &[
+pub(super) const CODE_CATALOG: &[DiagnosticCode] = &[
     DiagnosticCode {
         code: "L0001",
         summary: "Unexpected character",

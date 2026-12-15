@@ -1,0 +1,65 @@
+import diagnostic:catalog(ruleOf);
+
+
+impl Diagnostic = {
+  let error(code: str, move message: String, move primary: SourceRange): Diagnostic {
+    let rule = Option.expect(ruleOf(code), "the code is in the catalog");
+
+    return Diagnostic {
+      code: String.from(code);
+      severity: Severity.Error;
+      message: message;
+      rule: rule;
+      primary: primary;
+      related: Vec.new();
+      repairs: Vec.new();
+    };
+  }
+}
+
+impl DiagnosticRenderError = {
+  let message(this): String {
+    return match (this) {
+      | MissingSource { path } => {
+          "source `{path}` is unavailable"
+        }
+      | InvalidRange { range } => {
+          "range {range.startByte}..{range.endByte} is invalid for source `{range.path}`"
+        }
+    };
+  }
+}
+
+// Whether `diagnostic` is a lexer or parse error.
+let isSyntax(diagnostic: Diagnostic): bool {
+  return
+    diagnostic.severity == Severity.Error
+    && (diagnostic.code.startsWith("L") || diagnostic.code.startsWith("P"));
+}
+
+// Keeps only the lexer and parse errors of a file that has any: the rest of
+// its diagnostics come from a recovered tree, where a dropped statement
+// leaves names unresolved, and would bury the one real mistake. Other files
+// keep theirs.
+export let dropFollowOnErrors(mut diagnostics: Vec<Diagnostic>): unit {
+  let mut broken: OrderedSet<String> = OrderedSet.new();
+
+  for (let diagnostic in diagnostics) {
+    if (isSyntax(diagnostic)) {
+      OrderedSet.insert(mut broken, diagnostic.primary.path.clone());
+    }
+  }
+
+  if (OrderedSet.len(broken) == 0) {
+    return;
+  }
+
+  Vec.retain(mut diagnostics, (diagnostic) => isSyntax(diagnostic)
+    || !OrderedSet.contains(broken, diagnostic.primary.path.clone()));
+}
+
+// Puts diagnostics in the one order every pass and the driver use: by path,
+// start, code, rule, then message.
+export let sortDiagnostics(mut diagnostics: Vec<Diagnostic>): unit {
+  Vec.sortBy(mut diagnostics, (diagnostic) => (diagnostic.primary.path.clone(), diagnostic.primary.startByte, diagnostic.code.clone(), diagnostic.rule.clone(), diagnostic.message.clone()));
+}

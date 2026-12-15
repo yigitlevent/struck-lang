@@ -1,0 +1,997 @@
+import lexer:helpers(charLength, digitValue, isAlpha, isAlphanumeric, isDigit, isDigitOf, isWhitespace, keywordOf);
+
+
+export let scannerOf(source: SourceFile, first: usize, end: usize): Scanner {
+  return Scanner {
+    path: String.from(source.path());
+    text: String.from(source.text());
+    bytes: Sequence.collect(String.bytes(source.text()));
+    pos: first;
+    end: end;
+    tokens: Vec.new();
+    comments: Vec.new();
+    diagnostics: Vec.new();
+  };
+}
+
+export let run(move scanner: Scanner): LexOutput {
+  let mut s = scanner;
+
+  while (s.pos < s.end) {
+    if (isWhitespace(scalarAt(s, s.pos))) {
+      bumpChar(mut s);
+    }
+    else if (startsWith(s, "//")) {
+      skipLineComment(mut s);
+    }
+    else if (startsWith(s, "/*")) {
+      skipBlockComment(mut s);
+    }
+    else {
+      scanToken(mut s);
+    }
+  }
+
+  let end = s.pos;
+  Vec.push(mut s.tokens, Token { kind: TokenKind.Eof; span: spanOf(end, end) });
+  return LexOutput { tokens: s.tokens; comments: s.comments; diagnostics: s.diagnostics };
+}
+
+let scanToken(mut s: Scanner): unit {
+  let start = s.pos;
+  let byte = s.bytes[start];
+
+  if (byte == b'.' && fileHasDigit(s, start + 1)) {
+    s.pos = s.pos + 1;
+    error(mut s, "L0012", String.from("a floating-point literal must have digits before the decimal point"), start, s.pos);
+  }
+  else if (byte == b'b' && hasByte(s, start + 1, b'\'')) {
+    scanByte(mut s, start);
+  }
+  else if (isAlpha(byte) || byte == b'_') {
+    scanIdentifier(mut s, start);
+  }
+  else if (isDigit(byte)) {
+    scanNumber(mut s, start);
+  }
+  else if (byte == b'"' || byte == b'\'') {
+    scanQuoted(mut s, start, byte);
+  }
+  else if (!scanSymbol(mut s, start)) {
+    bumpChar(mut s);
+    error(mut s, "L0001", String.from("unexpected character"), start, s.pos);
+  }
+}
+
+let hasByte(s: Scanner, at: usize, byte: u8): bool { return at < s.end && s.bytes[at] == byte; }
+
+// A digit at `at` of the file, past the scanned text's end too.
+let fileHasDigit(s: Scanner, at: usize): bool {
+  return at < Vec.len(s.bytes) && isDigit(s.bytes[at]);
+}
+
+// The Unicode scalar of the character at `at`.
+let scalarAt(s: Scanner, at: usize): u32 {
+  let lead = s.bytes[at];
+  let length = charLength(lead);
+
+  if (length == 1) {
+    return u32.from(lead);
+  }
+
+  let mut value = u32.from(lead) % 64;
+
+  if (length == 3) {
+    value = value % 16;
+  }
+  else if (length == 4) {
+    value = value % 8;
+  }
+
+  let mut index: usize = 1;
+
+  while (index < length) {
+    value = value * 64 + u32.from(s.bytes[at + index]) % 64;
+    index = index + 1;
+  }
+
+  return value;
+}
+
+let bumpChar(mut s: Scanner): unit {
+  s.pos = s.pos + charLength(s.bytes[s.pos]);
+}
+
+let startsWith(s: Scanner, text: str): bool {
+  let mut at = s.pos;
+
+  for (let byte in String.bytes(text)) {
+    if (!hasByte(s, at, byte)) {
+      return false;
+    }
+
+    at = at + 1;
+  }
+
+  return true;
+}
+
+let textOf(s: Scanner, first: usize, end: usize): String {
+  return String.from(Option.expect(s.text.slice(first, end), "a scanned piece is whole characters"));
+}
+
+// The text of a Unicode scalar.
+let scalarText(c: u32): String {
+  let mut bytes: Vec<u8> = Vec.new();
+
+  if (c < 0x80) {
+    Vec.push(mut bytes, u8.fromLossy(c));
+  }
+  else if (c < 0x800) {
+    Vec.push(mut bytes, u8.fromLossy(0xC0 + c / 64));
+    Vec.push(mut bytes, u8.fromLossy(0x80 + c % 64));
+  }
+  else if (c < 0x10000) {
+    Vec.push(mut bytes, u8.fromLossy(0xE0 + c / 4096));
+    Vec.push(mut bytes, u8.fromLossy(0x80 + c / 64 % 64));
+    Vec.push(mut bytes, u8.fromLossy(0x80 + c % 64));
+  }
+  else {
+    Vec.push(mut bytes, u8.fromLossy(0xF0 + c / 262144));
+    Vec.push(mut bytes, u8.fromLossy(0x80 + c / 4096 % 64));
+    Vec.push(mut bytes, u8.fromLossy(0x80 + c / 64 % 64));
+    Vec.push(mut bytes, u8.fromLossy(0x80 + c % 64));
+  }
+
+  return String.fromUtf8Lossy(bytes);
+}
+
+let spanOf(start: usize, end: usize): Span {
+  return Span { start: u32.fromLossy(start); end: u32.fromLossy(end) };
+}
+
+let range(s: Scanner, start: usize, end: usize): SourceRange {
+  return SourceRange {
+    path: s.path.clone();
+    startByte: u32.fromLossy(start);
+    endByte: u32.fromLossy(end);
+  };
+}
+
+let emit(mut s: Scanner, move kind: TokenKind, start: usize): unit {
+  let end = s.pos;
+  Vec.push(mut s.tokens, Token { kind: kind; span: spanOf(start, end) });
+}
+
+let error(mut s: Scanner, code: str, move message: String, start: usize, end: usize): unit {
+  let place = range(s, start, end);
+  Vec.push(mut s.diagnostics, Diagnostic.error(code, move message, move place));
+}
+
+// A repair that writes `replacement` over `start` to `end`.
+let suggested(s: Scanner, move label: String, start: usize, end: usize, move replacement: String): Repair {
+  let mut edits: Vec<TextEdit> = Vec.new();
+  Vec.push(mut edits, TextEdit { range: range(s, start, end); replacement: replacement });
+  return Repair { label: label; certainty: RepairCertainty.Suggested; edits: edits };
+}
+
+let skipLineComment(mut s: Scanner): unit {
+  let start = s.pos;
+  s.pos = s.pos + 2;
+
+  while (s.pos < s.end && s.bytes[s.pos] != b'\n' && s.bytes[s.pos] != b'\r') {
+    bumpChar(mut s);
+  }
+
+  let end = s.pos;
+  Vec.push(mut s.comments, Comment { span: spanOf(start, end); block: false });
+}
+
+let skipBlockComment(mut s: Scanner): unit {
+  let start = s.pos;
+  s.pos = s.pos + 2;
+  let mut depth: u32 = 1;
+
+  while (s.pos < s.end) {
+    if (startsWith(s, "/*")) {
+      depth = depth + 1;
+      s.pos = s.pos + 2;
+    }
+    else if (startsWith(s, "*/")) {
+      depth = depth - 1;
+      s.pos = s.pos + 2;
+
+      if (depth == 0) {
+        let end = s.pos;
+        Vec.push(mut s.comments, Comment { span: spanOf(start, end); block: true });
+        return;
+      }
+    }
+    else {
+      bumpChar(mut s);
+    }
+  }
+
+  let end = s.pos;
+  error(mut s, "L0002", String.from("unterminated block comment"), start, end);
+}
+
+let scanIdentifier(mut s: Scanner, start: usize): unit {
+  s.pos = s.pos + 1;
+
+  while (s.pos < s.end && (isAlphanumeric(s.bytes[s.pos]) || s.bytes[s.pos] == b'_')) {
+    s.pos = s.pos + 1;
+  }
+
+  let text = textOf(s, start, s.pos);
+
+  if (String.len(text) > 1 && s.bytes[start] == b'_') {
+    rejectUnderscoreIdentifier(mut s, text, start);
+  }
+
+  let kind = if (text == "_") {
+    TokenKind.Symbol { symbol: Symbol.Underscore }
+  }
+  else if (text == "true") {
+    TokenKind.BooleanLiteral { value: true }
+  }
+  else if (text == "false") {
+    TokenKind.BooleanLiteral { value: false }
+  }
+  else {
+    match (keywordOf(text)) {
+      | Some { value } => { TokenKind.Keyword { keyword: value } }
+      | None           => { TokenKind.Identifier }
+    }
+  };
+
+  emit(mut s, move kind, start);
+}
+
+// `_name` is not a name (06 §15.03 "`_` ignores"): `_` alone ignores a
+// value, and an unused binding is removed or replaced with `_`.
+let rejectUnderscoreIdentifier(mut s: Scanner, text: str, start: usize): unit {
+  let end = s.pos;
+  let mut diagnostic = Diagnostic.error("L0013", "identifiers can't start with `_`: `{text}`", range(s, start, end));
+  let mut first = start;
+
+  while (s.bytes[first] == b'_') {
+    first = first + 1;
+  }
+
+  if (first < end && isAlpha(s.bytes[first])) {
+    let name = textOf(s, first, end);
+
+    if (Option.isNone(keywordOf(name))) {
+      let label = "rename to `{name}`, or replace an unused binding with `_`";
+      Vec.push(mut diagnostic.repairs, suggested(s, move label, start, end, move name));
+    }
+  }
+
+  Vec.push(mut s.diagnostics, move diagnostic);
+}
+
+let scanNumber(mut s: Scanner, start: usize): unit {
+  let mut radix: u32 = 10;
+
+  if (s.bytes[s.pos] == b'0' && s.pos + 1 < s.end) {
+    let marker = s.bytes[s.pos + 1];
+
+    if (marker == b'b' || marker == b'B') {
+      radix = 2;
+    }
+    else if (marker == b'o' || marker == b'O') {
+      radix = 8;
+    }
+    else if (marker == b'x' || marker == b'X') {
+      radix = 16;
+    }
+  }
+
+  let mut isFloat = false;
+  let mut digitsFound = true;
+
+  if (radix != 10) {
+    s.pos = s.pos + 2;
+    digitsFound = scanDigitSequence(mut s, radix);
+
+    if (!digitsFound) {
+      let end = s.pos;
+      error(mut s, "L0003", String.from("expected digits after integer base prefix"), start, end);
+    }
+  }
+  else {
+    scanDigitSequence(mut s, 10);
+
+    // `0..n`: the integer ends before a range.
+    if (hasByte(s, s.pos, b'.') && !hasByte(s, s.pos + 1, b'.')) {
+      let dotStart = s.pos;
+      s.pos = s.pos + 1;
+
+      if (fileHasDigit(s, s.pos)) {
+        isFloat = true;
+        scanDigitSequence(mut s, 10);
+      }
+      else {
+        let end = s.pos;
+        error(mut s, "L0012", String.from("a floating-point literal must have digits after the decimal point"), dotStart, end);
+      }
+    }
+
+    if (hasByte(s, s.pos, b'e') || hasByte(s, s.pos, b'E')) {
+      isFloat = true;
+      let exponentStart = s.pos;
+      s.pos = s.pos + 1;
+
+      if (hasByte(s, s.pos, b'+') || hasByte(s, s.pos, b'-')) {
+        s.pos = s.pos + 1;
+      }
+
+      if (!scanDigitSequence(mut s, 10)) {
+        let end = s.pos;
+        error(mut s, "L0004", String.from("expected digits in floating-point exponent"), exponentStart, end);
+      }
+    }
+  }
+
+  let suffixStart = s.pos;
+
+  while (s.pos < s.end && isAlphanumeric(s.bytes[s.pos])) {
+    s.pos = s.pos + 1;
+  }
+
+  let mut suffix: Option<String> = Option.None;
+
+  if (suffixStart < s.pos) {
+    let suffixText = textOf(s, suffixStart, s.pos);
+
+    if (!isFloat && radix == 10 && (suffixText == "f32" || suffixText == "f64")) {
+      isFloat = true;
+    }
+
+    let valid = if (isFloat) {
+      suffixText == "f32" || suffixText == "f64"
+    }
+    else {
+      isIntegerSuffix(suffixText)
+    };
+
+    let end = s.pos;
+
+    // An `f16` has no literal (06 §15.09.06).
+    if (suffixText == "f16") {
+      error(mut s, "L0005", String.from("an `f16` has no literal: write `f16.fromLossy(1.5)`"), suffixStart, end);
+    }
+    else if (!valid) {
+      error(mut s, "L0005", String.from("invalid numeric literal suffix"), suffixStart, end);
+    }
+
+    suffix = Option.Some { value: suffixText };
+  }
+
+  if (!digitsFound) {
+    return;
+  }
+
+  if (isFloat) {
+    emit(mut s, TokenKind.FloatLiteral { suffix: suffix }, start);
+  }
+  else {
+    emit(mut s, TokenKind.IntegerLiteral { suffix: suffix; text: Option.None }, start);
+  }
+}
+
+let isIntegerSuffix(text: str): bool {
+  return
+    text == "i8"
+    || text == "i16"
+    || text == "i32"
+    || text == "i64"
+    || text == "i128"
+    || text == "u8"
+    || text == "u16"
+    || text == "u32"
+    || text == "u64"
+    || text == "u128"
+    || text == "isize"
+    || text == "usize";
+}
+
+let scanDigitSequence(mut s: Scanner, radix: u32): bool {
+  let mut found = false;
+  let mut previousWasDigit = false;
+  let mut scanning = true;
+
+  while (scanning && s.pos < s.end) {
+    let byte = s.bytes[s.pos];
+
+    if (isDigitOf(byte, radix)) {
+      found = true;
+      previousWasDigit = true;
+      s.pos = s.pos + 1;
+    }
+    else if (byte == b'_') {
+      let separatorStart = s.pos;
+
+      while (hasByte(s, s.pos, b'_')) {
+        s.pos = s.pos + 1;
+      }
+
+      let nextIsDigit = s.pos < s.end && isDigitOf(s.bytes[s.pos], radix);
+
+      if (!previousWasDigit || !nextIsDigit || s.pos - separatorStart != 1) {
+        let end = s.pos;
+        error(mut s, "L0006", String.from("numeric separators must occur between digits"), separatorStart, end);
+      }
+
+      previousWasDigit = false;
+    }
+    else {
+      scanning = false;
+    }
+  }
+
+  return found;
+}
+
+// After a literal left open at a line break: a `quote` that is the first
+// thing on the next line, before `;`, `,`, `)` or the line's end, closes it
+// late. It joins the literal's token with no second error, so the tokens
+// after it are read as code.
+let skipLateClose(mut s: Scanner, quote: u8): unit {
+  let mut at = s.pos + 1;
+
+  if (startsWith(s, "\r\n")) {
+    at = s.pos + 2;
+  }
+
+  while (hasByte(s, at, b' ') || hasByte(s, at, b'\t')) {
+    at = at + 1;
+  }
+
+  if (!hasByte(s, at, quote)) {
+    return;
+  }
+
+  let next = at + 1;
+
+  if (next >= s.end || hasByte(s, next, b';') || hasByte(s, next, b',') || hasByte(s, next, b')') || hasByte(s, next, b'\n') || hasByte(s, next, b'\r')) {
+    s.pos = next;
+  }
+}
+
+let scanQuoted(mut s: Scanner, start: usize, quote: u8): unit {
+  s.pos = s.pos + 1;
+  let mut decoded = String.new();
+  let mut pieces: Vec<StringPiece> = Vec.new();
+  let mut closed = false;
+  // A line-break or escape error already explains a malformed literal.
+  let mut reported = false;
+  let mut scanning = true;
+
+  while (scanning && s.pos < s.end) {
+    let byte = s.bytes[s.pos];
+
+    if (byte == quote) {
+      s.pos = s.pos + 1;
+      closed = true;
+      scanning = false;
+    }
+    else if (byte == b'\n' || byte == b'\r') {
+      // The literal ends at the line break; reporting it as unterminated
+      // too would say the same thing twice.
+      let end = s.pos;
+      error(mut s, "L0007", String.from("unescaped line break in literal"), start, end);
+      closed = true;
+      reported = true;
+      skipLateClose(mut s, quote);
+      scanning = false;
+    }
+    else if (byte == b'\\') {
+      if (!scanEscape(mut s, mut decoded)) {
+        reported = true;
+      }
+    }
+    else if (byte == b'{' && quote == b'"') {
+      let found = scanPart(mut s);
+
+      if (found is .Some(part)) {
+        pushPart(mut pieces, mut decoded, part);
+      }
+    }
+    else {
+      let first = s.pos;
+      bumpChar(mut s);
+      String.push(mut decoded, textOf(s, first, s.pos));
+    }
+  }
+
+  if (!closed) {
+    let end = s.pos;
+    error(mut s, "L0008", String.from("unterminated literal"), start, end);
+    return;
+  }
+
+  if (quote == b'\'' && !reported && Sequence.count(String.chars(decoded)) != 1) {
+    let end = s.pos;
+    error(mut s, "L0009", String.from("character literal must contain exactly one Unicode scalar"), start, end);
+  }
+
+  if (quote == b'"' && Vec.len(pieces) > 0) {
+    if (String.len(decoded) > 0) {
+      Vec.push(mut pieces, StringPiece.Text { text: decoded });
+    }
+
+    emit(mut s, TokenKind.InterpolatedString { pieces: pieces }, start);
+  }
+  else if (quote == b'"') {
+    emit(mut s, TokenKind.StringLiteral { value: decoded }, start);
+  }
+  else {
+    emit(mut s, TokenKind.CharacterLiteral { value: decoded }, start);
+  }
+}
+
+// The text before a part, then the part.
+let pushPart(mut pieces: Vec<StringPiece>, mut decoded: String, part: Span): unit {
+  if (String.len(decoded) > 0) {
+    Vec.push(mut pieces, StringPiece.Text { text: decoded.clone() });
+    decoded = String.new();
+  }
+
+  Vec.push(mut pieces, StringPiece.Part { span: part });
+}
+
+// A byte literal at the `b` of `b'x'` (06 §15.16 "Byte literals"): the `u8`
+// code of one ASCII character, read as the integer literal `<code>u8`.
+let scanByte(mut s: Scanner, start: usize): unit {
+  s.pos = s.pos + 1;
+  let errors = Vec.len(s.diagnostics);
+  let tokens = Vec.len(s.tokens);
+  scanQuoted(mut s, start, b'\'');
+
+  if (Vec.len(s.tokens) == tokens) {
+    return;
+  }
+
+  let mut code: u32 = 0;
+
+  if (s.tokens[tokens].kind is .CharacterLiteral { value }) {
+    code = firstScalar(value);
+  }
+
+  if (code > 127) {
+    if (Vec.len(s.diagnostics) == errors) {
+      let end = s.pos;
+      error(mut s, "L0016", String.from("a byte literal holds one ASCII character: write a `u8` code for any other byte"), start, end);
+    }
+
+    code = 0;
+  }
+
+  s.tokens[tokens].kind = TokenKind.IntegerLiteral {
+    suffix: Option.Some { value: String.from("u8") };
+    text: Option.Some { value: "{code}u8" };
+  };
+}
+
+let firstScalar(text: str): u32 {
+  let mut first: u32 = 0;
+  let mut seen = false;
+
+  for (let c in String.chars(text)) {
+    if (!seen) {
+      first = u32.from(c);
+      seen = true;
+    }
+  }
+
+  return first;
+}
+
+// A part of a string literal at the `{` under the cursor (06 §15.16 "String
+// literals"): the span of the expression inside the braces, with the cursor
+// after the `}` that matches the `{`. `None` after an error: a `{` with no
+// `}` before the literal ends is kept as text.
+let scanPart(mut s: Scanner): Option<Span> {
+  let open = s.pos;
+  let end = partEnd(s, open + 1);
+
+  if (!hasByte(s, end, b'}')) {
+    let message = String.from("this `\{` starts a part of the string, but no `}` closes it before the literal ends; write `\\\{` for a brace");
+    let mut diagnostic = Diagnostic.error("L0014", move message, range(s, open, end));
+
+    let repair = suggested(s, String.from("write the brace as `\\\{`"), open, open
+      + 1, String.from("\\\{"));
+
+    Vec.push(mut diagnostic.repairs, move repair);
+    Vec.push(mut s.diagnostics, move diagnostic);
+    s.pos = open + 1;
+    return Option.None;
+  }
+
+  s.pos = end + 1;
+  return Option.Some { value: spanOf(open + 1, end) };
+}
+
+// Where the part whose text starts at `first` ends: the `}` that matches its
+// `{`, or the `"` or line break that ends the literal first. A character
+// literal's brace (`'}'`) counts for nothing.
+let partEnd(s: Scanner, first: usize): usize {
+  let mut depth: usize = 0;
+  let mut at = first;
+
+  while (at < s.end) {
+    let byte = s.bytes[at];
+
+    if (byte == b'"' || byte == b'\n' || byte == b'\r') {
+      return at;
+    }
+
+    if (byte == b'{') {
+      depth = depth + 1;
+    }
+    else if (byte == b'}') {
+      if (depth == 0) {
+        return at;
+      }
+
+      depth = depth - 1;
+    }
+    else if (byte == b'\'') {
+      at = characterLiteralEnd(s, at);
+    }
+
+    at = at + 1;
+  }
+
+  return s.end;
+}
+
+// Past a character literal that starts at the `'` at `at`: the closing
+// quote when it is at most 12 bytes on, else `at` itself.
+let characterLiteralEnd(s: Scanner, at: usize): usize {
+  let mut index: usize = 1;
+
+  while (at + 1 + index < s.end) {
+    if (s.bytes[at + 1 + index] == b'\'' && s.bytes[at + index] != b'\\') {
+      if (index <= 11) {
+        return at + index + 1;
+      }
+
+      return at;
+    }
+
+    index = index + 1;
+  }
+
+  return at;
+}
+
+// An escape at the `\` under the cursor, its character pushed to `decoded`;
+// `false` after an error.
+let scanEscape(mut s: Scanner, mut decoded: String): bool {
+  let escapeStart = s.pos;
+  s.pos = s.pos + 1;
+
+  if (s.pos >= s.end) {
+    error(mut s, "L0010", String.from("invalid escape sequence"), escapeStart, s.pos);
+    return false;
+  }
+
+  let kind = s.bytes[s.pos];
+  bumpChar(mut s);
+
+  if (kind == b'u') {
+    return scanUnicodeEscape(mut s, escapeStart, mut decoded);
+  }
+
+  let text = if (kind == b'\\') {
+    "\\"
+  }
+  else if (kind == b'"') {
+    "\""
+  }
+  else if (kind == b'\'') {
+    "'"
+  }
+  else if (kind == b'n') {
+    "\n"
+  }
+  else if (kind == b'r') {
+    "\r"
+  }
+  else if (kind == b't') {
+    "\t"
+  }
+  else if (kind == b'0') {
+    "\0"
+  }
+  else if (kind == b'{') {
+    "\{"
+  }
+  else {
+    ""
+  };
+
+  if (text == "") {
+    let end = s.pos;
+    error(mut s, "L0010", String.from("invalid escape sequence"), escapeStart, end);
+    return false;
+  }
+
+  String.push(mut decoded, text);
+  return true;
+}
+
+let scanUnicodeEscape(mut s: Scanner, escapeStart: usize, mut decoded: String): bool {
+  if (!hasByte(s, s.pos, b'{')) {
+    let end = s.pos;
+    error(mut s, "L0011", String.from("expected `\{` after Unicode escape marker"), escapeStart, end);
+    return false;
+  }
+
+  s.pos = s.pos + 1;
+  let mut value: u64 = 0;
+  let mut digitCount: usize = 0;
+
+  while (s.pos < s.end && isDigitOf(s.bytes[s.pos], 16)) {
+    let digit = Option.expect(digitValue(s.bytes[s.pos]), "a hexadecimal digit");
+    value = value * 16 + u64.from(digit);
+    s.pos = s.pos + 1;
+
+    if (value > 4294967295) {
+      let end = s.pos;
+      error(mut s, "L0011", String.from("Unicode escape is outside the supported scalar range"), escapeStart, end);
+      return false;
+    }
+
+    digitCount = digitCount + 1;
+  }
+
+  if (digitCount == 0 || !hasByte(s, s.pos, b'}')) {
+    if (hasByte(s, s.pos, b'}')) {
+      s.pos = s.pos + 1;
+    }
+
+    let end = s.pos;
+    error(mut s, "L0011", String.from("Unicode escape must contain hexadecimal digits and a closing brace"), escapeStart, end);
+    return false;
+  }
+
+  s.pos = s.pos + 1;
+
+  if (value > 0x10FFFF || (value >= 0xD800 && value <= 0xDFFF)) {
+    let end = s.pos;
+    error(mut s, "L0011", String.from("Unicode escape does not denote a Unicode scalar"), escapeStart, end);
+    return false;
+  }
+
+  String.push(mut decoded, scalarText(u32.fromLossy(value)));
+  return true;
+}
+
+let scanSymbol(mut s: Scanner, start: usize): bool {
+  let byte = s.bytes[start];
+
+  let next: u8 = if (start + 1 < s.end) {
+    s.bytes[start + 1]
+  }
+  else {
+    0
+  };
+
+  let third: u8 = if (start + 2 < s.end) {
+    s.bytes[start + 2]
+  }
+  else {
+    0
+  };
+
+  let mut length: usize = 1;
+  let mut found: Option<Symbol> = Option.None;
+
+  if (byte == b'.') {
+    if (next == b'.' && third == b'.') {
+      found = Option.Some { value: Symbol.Ellipsis };
+      length = 3;
+    }
+    else if (next == b'.') {
+      found = Option.Some { value: Symbol.DotDot };
+      length = 2;
+    }
+    else {
+      found = Option.Some { value: Symbol.Dot };
+    }
+  }
+  else if (byte == b'|') {
+    if (next == b'>') {
+      found = Option.Some { value: Symbol.Pipeline };
+      length = 2;
+    }
+    else if (next == b'=') {
+      found = Option.Some { value: Symbol.PipeEqual };
+      length = 2;
+    }
+    else if (next == b'|') {
+      found = Option.Some { value: Symbol.OrOr };
+      length = 2;
+    }
+    else {
+      found = Option.Some { value: Symbol.Pipe };
+    }
+  }
+  else if (byte == b'=') {
+    if (next == b'>') {
+      found = Option.Some { value: Symbol.FatArrow };
+      length = 2;
+    }
+    else if (next == b'=') {
+      found = Option.Some { value: Symbol.Equal };
+      length = 2;
+    }
+    else {
+      found = Option.Some { value: Symbol.Assign };
+    }
+  }
+  else if (byte == b'-') {
+    if (next == b'>') {
+      found = Option.Some { value: Symbol.Arrow };
+      length = 2;
+    }
+    else if (next == b'=') {
+      found = Option.Some { value: Symbol.MinusEqual };
+      length = 2;
+    }
+    else {
+      found = Option.Some { value: Symbol.Minus };
+    }
+  }
+  else if (byte == b'&') {
+    if (next == b'=') {
+      found = Option.Some { value: Symbol.AmpersandEqual };
+      length = 2;
+    }
+    else if (next == b'&') {
+      found = Option.Some { value: Symbol.AndAnd };
+      length = 2;
+    }
+    else {
+      found = Option.Some { value: Symbol.Ampersand };
+    }
+  }
+  else if (next == b'=' && Option.isSome(withEqual(byte))) {
+    found = withEqual(byte);
+    length = 2;
+  }
+  else {
+    found = single(byte);
+  }
+
+  let .Some(symbol) = found else { return false; };
+  s.pos = s.pos + length;
+  emit(mut s, TokenKind.Symbol { symbol: symbol }, start);
+  return true;
+}
+
+// The symbol `byte` followed by `=` spells.
+let withEqual(byte: u8): Option<Symbol> {
+  if (byte == b'!') {
+    return Option.Some { value: Symbol.NotEqual };
+  }
+
+  if (byte == b'<') {
+    return Option.Some { value: Symbol.LessEqual };
+  }
+
+  if (byte == b'>') {
+    return Option.Some { value: Symbol.GreaterEqual };
+  }
+
+  if (byte == b'+') {
+    return Option.Some { value: Symbol.PlusEqual };
+  }
+
+  if (byte == b'*') {
+    return Option.Some { value: Symbol.StarEqual };
+  }
+
+  if (byte == b'/') {
+    return Option.Some { value: Symbol.SlashEqual };
+  }
+
+  if (byte == b'%') {
+    return Option.Some { value: Symbol.PercentEqual };
+  }
+
+  if (byte == b'^') {
+    return Option.Some { value: Symbol.CaretEqual };
+  }
+
+  return Option.None;
+}
+
+// The symbol `byte` spells alone.
+let single(byte: u8): Option<Symbol> {
+  if (byte == b'@') {
+    return Option.Some { value: Symbol.At };
+  }
+
+  if (byte == b'$') {
+    return Option.Some { value: Symbol.Dollar };
+  }
+
+  if (byte == b':') {
+    return Option.Some { value: Symbol.Colon };
+  }
+
+  if (byte == b';') {
+    return Option.Some { value: Symbol.Semicolon };
+  }
+
+  if (byte == b',') {
+    return Option.Some { value: Symbol.Comma };
+  }
+
+  if (byte == b'(') {
+    return Option.Some { value: Symbol.LeftParen };
+  }
+
+  if (byte == b')') {
+    return Option.Some { value: Symbol.RightParen };
+  }
+
+  if (byte == b'{') {
+    return Option.Some { value: Symbol.LeftBrace };
+  }
+
+  if (byte == b'}') {
+    return Option.Some { value: Symbol.RightBrace };
+  }
+
+  if (byte == b'[') {
+    return Option.Some { value: Symbol.LeftBracket };
+  }
+
+  if (byte == b']') {
+    return Option.Some { value: Symbol.RightBracket };
+  }
+
+  if (byte == b'?') {
+    return Option.Some { value: Symbol.Question };
+  }
+
+  if (byte == b'<') {
+    return Option.Some { value: Symbol.Less };
+  }
+
+  if (byte == b'>') {
+    return Option.Some { value: Symbol.Greater };
+  }
+
+  if (byte == b'+') {
+    return Option.Some { value: Symbol.Plus };
+  }
+
+  if (byte == b'*') {
+    return Option.Some { value: Symbol.Star };
+  }
+
+  if (byte == b'/') {
+    return Option.Some { value: Symbol.Slash };
+  }
+
+  if (byte == b'%') {
+    return Option.Some { value: Symbol.Percent };
+  }
+
+  if (byte == b'!') {
+    return Option.Some { value: Symbol.Bang };
+  }
+
+  if (byte == b'^') {
+    return Option.Some { value: Symbol.Caret };
+  }
+
+  return Option.None;
+}

@@ -1591,7 +1591,7 @@ fn accepts_context_of_what_changed_since_a_git_revision() {
 }
 
 /// The compiler written in Struck, `compiler/`, checks with no error and
-/// its tests pass, so the folder can't break unseen.
+/// its tests pass, interpreted and native, so the folder can't break unseen.
 #[test]
 fn accepts_the_struck_compiler_checked_and_tested() {
     let root = fixture_root("compiler");
@@ -1603,12 +1603,17 @@ fn accepts_the_struck_compiler_checked_and_tested() {
         text(&checked.stdout),
         text(&checked.stderr)
     );
-    let tested = struck(&["test", "--root", &root]);
-    assert_eq!(
-        tested.status.code(),
-        Some(0),
-        "compiler/'s tests pass: {}{}",
-        text(&tested.stdout),
-        text(&tested.stderr)
-    );
+    for mode in [
+        &["test", "--root", &root][..],
+        &["test", "--native", "--root", &root],
+    ] {
+        let tested = struck(mode);
+        assert_eq!(
+            tested.status.code(),
+            Some(0),
+            "compiler/'s tests pass ({mode:?}): {}{}",
+            text(&tested.stdout),
+            text(&tested.stderr)
+        );
+    }
 }

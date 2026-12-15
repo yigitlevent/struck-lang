@@ -1,0 +1,129 @@
+import lexer(lex);
+
+
+// The text of the stages up to `stage` on `source`, which the Rust
+// compiler's tests compare with its own, line by line; `None` for a stage
+// with no text.
+export let stageText(stage: str, source: SourceFile): Option<String> {
+  if (stage == "lex") {
+    return Option.Some { value: lexText(lex(source)) };
+  }
+
+  return Option.None;
+}
+
+// A line per token, comment, diagnostic, repair and edit, every range in
+// bytes.
+let lexText(output: LexOutput): String {
+  let mut text = String.new();
+
+  for (let token in output.tokens) {
+    String.push(mut text, "token {token.span.start} {token.span.end} ");
+    String.push(mut text, kindText(token.kind));
+    String.push(mut text, "\n");
+  }
+
+  for (let comment in output.comments) {
+    let form = if (comment.block) {
+      "block"
+    }
+    else {
+      "line"
+    };
+
+    String.push(mut text, "comment {comment.span.start} {comment.span.end} {form}\n");
+  }
+
+  for (let diagnostic in output.diagnostics) {
+    diagnosticText(mut text, diagnostic);
+  }
+
+  return text;
+}
+
+let diagnosticText(mut text: String, diagnostic: Diagnostic): unit {
+  let place = diagnostic.primary;
+  String.push(mut text, "diagnostic {diagnostic.code} {place.startByte} {place.endByte} ");
+  String.push(mut text, quoted(diagnostic.message));
+  String.push(mut text, "\n");
+
+  for (let repair in diagnostic.repairs) {
+    let certainty = match (repair.certainty) {
+      | Proven    => { "proven" }
+      | Suggested => { "suggested" }
+    };
+
+    String.push(mut text, "repair {certainty} ");
+    String.push(mut text, quoted(repair.label));
+    String.push(mut text, "\n");
+
+    for (let edit in repair.edits) {
+      String.push(mut text, "edit {edit.range.startByte} {edit.range.endByte} ");
+      String.push(mut text, quoted(edit.replacement));
+      String.push(mut text, "\n");
+    }
+  }
+}
+
+let kindText(kind: TokenKind): String {
+  return match (kind) {
+    | Identifier                      => { String.from("Identifier") }
+    | Keyword { keyword }             => { "Keyword {keyword}" }
+    | IntegerLiteral { suffix, text } => { "Integer {optional(suffix)} {optional(text)}" }
+    | FloatLiteral { suffix }         => { "Float {optional(suffix)}" }
+    | StringLiteral { value }         => { "String {quoted(value)}" }
+    | InterpolatedString { pieces }   => { "Interpolated{piecesText(pieces)}" }
+    | CharacterLiteral { value }      => { "Character {quoted(value)}" }
+    | BooleanLiteral { value }        => { "Boolean {value}" }
+    | Symbol { symbol }               => { "Symbol {symbol}" }
+    | Eof                             => { String.from("Eof") }
+  };
+}
+
+let piecesText(pieces: Vec<StringPiece>): String {
+  let mut text = String.new();
+
+  for (let piece in pieces) {
+    match (piece) {
+      | Text { text: written } => {
+          String.push(mut text, " text ");
+          String.push(mut text, quoted(written));
+        }
+      | Part { span } => {
+          String.push(mut text, " part {span.start} {span.end}");
+        }
+    };
+  }
+
+  return text;
+}
+
+let optional(value: Option<String>): String {
+  return match (value) {
+    | Some { value: text } => { text.clone() }
+    | None                 => { String.from("-") }
+  };
+}
+
+// `value` in quotes: a `\` or `"` after a `\`, and a control character as
+// `\u` with its decimal code and a `;`.
+let quoted(value: str): String {
+  let mut text = String.from("\"");
+
+  for (let c in String.chars(value)) {
+    let code = u32.from(c);
+
+    if (c == '\\' || c == '"') {
+      String.push(mut text, "\\{c}");
+    }
+    else if (code < 32 || code == 127) {
+      String.push(mut text, "\\u{code};");
+    }
+    else {
+      String.push(mut text, "{c}");
+    }
+  }
+
+  String.push(mut text, "\"");
+  return text;
+}
