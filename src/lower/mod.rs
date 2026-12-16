@@ -2064,8 +2064,18 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
                     true => return Ok(true),
                     false => value,
                 };
-                let place = self.target(target)?;
+                let mut place = self.target(target)?;
                 let loc = self.loc(*span);
+                // A whole `mut this` is the value its reference points at.
+                if let IrType::Ptr {
+                    mutable: true,
+                    target: pointee,
+                } = self.place_type(&place)
+                {
+                    if *pointee == self.type_of(target)? {
+                        place.projections.push(Projection::Deref);
+                    }
+                }
                 if self.cx.module.needs_drop(&self.place_type(&place)) {
                     self.push_drop(place.clone(), loc);
                 }

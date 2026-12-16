@@ -55,14 +55,19 @@ fn stl_of(root: &Path) -> Option<&Path> {
 }
 
 /// Whether `root` is the `stl/types/core` of the compiler: the `core`
-/// layer's two files are there, and no Struck project holds them.
+/// layer's two files are there, and no Struck project holds them but the
+/// one whose `assets/` folder they are in, as `compiler/` holds them.
 pub fn is_prelude_folder(root: &Path) -> bool {
     stl_of(root).is_some_and(|stl| {
+        let holder = stl
+            .parent()
+            .filter(|folder| folder.file_name().is_some_and(|name| name == "assets"))
+            .and_then(Path::parent);
         stl.join("types/core/core.srd").is_file()
             && stl.join("src/core/core.sr").is_file()
             && !stl
                 .ancestors()
-                .any(|folder| folder.join("struck.json").is_file())
+                .any(|folder| folder.join("struck.json").is_file() && Some(folder) != holder)
     })
 }
 

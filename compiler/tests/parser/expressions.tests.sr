@@ -1,0 +1,799 @@
+import parser(parse);
+import lexer(lex);
+import driver:tree_text(quoted, treeText);
+
+let parseText(path: str, text: str): ParseOutput {
+  let source = Result.unwrap(SourceFile.new(String.from(path), String.from(text)));
+  return parse(source, lex(source));
+}
+
+let parseCode(text: str): ParseOutput { return parseText("test.sr", text); }
+
+let parseSchema(text: str): ParseOutput { return parseText("test.srd", text); }
+
+// The codes of `output`'s diagnostics, joined with commas.
+let codes(output: ParseOutput): String {
+  let mut joined = String.new();
+
+  for (let diagnostic in output.diagnostics) {
+    if (String.len(joined) > 0) {
+      String.push(mut joined, ",");
+    }
+
+    String.push(mut joined, diagnostic.code);
+  }
+
+  return joined;
+}
+
+let hasCode(output: ParseOutput, code: str): bool {
+  for (let diagnostic in output.diagnostics) {
+    if (diagnostic.code == code) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// The lines of the module's printed tree.
+let treeLines(output: ParseOutput): Vec<String> {
+  let text = treeText(output.tree);
+  let mut lines: Vec<String> = Vec.new();
+
+  for (let line in String.lines(text)) {
+    Vec.push(mut lines, String.from(line));
+  }
+
+  return lines;
+}
+
+let indentOf(line: str): usize { return String.len(line) - String.len(line.trimStart()); }
+
+// The index of the `nth` line (from 0) that has `needle`, or the number of
+// lines when there is none.
+let lineIndex(lines: Vec<String>, needle: str, nth: usize): usize {
+  let mut index: usize = 0;
+  let mut seen: usize = 0;
+  let mut found = Vec.len(lines);
+
+  while (index < Vec.len(lines)) {
+    if (found == Vec.len(lines) && lines[index].contains(needle)) {
+      if (seen == nth) {
+        found = index;
+      }
+
+      seen = seen + 1;
+    }
+
+    index = index + 1;
+  }
+
+  return found;
+}
+
+let countLines(lines: Vec<String>, needle: str): usize {
+  let mut total: usize = 0;
+
+  for (let line in lines) {
+    if (line.contains(needle)) {
+      total = total + 1;
+    }
+  }
+
+  return total;
+}
+
+// The first word of a line: the kind of the node it prints.
+let kindOf(line: str): String {
+  let trimmed = line.trimStart();
+
+  return match (trimmed.find(" ")) {
+    | Some { value } => { String.from(Option.unwrap(trimmed.slice(0, value))) }
+    | None           => { String.from(trimmed) }
+  };
+}
+
+// The kinds of the direct children of the node on line `index`, joined with
+// commas.
+let childKinds(lines: Vec<String>, index: usize): String {
+  let indent = indentOf(lines[index]);
+  let mut joined = String.new();
+  let mut at = index + 1;
+  let mut inside = true;
+
+  while (inside && at < Vec.len(lines)) {
+    let depth = indentOf(lines[at]);
+
+    if (depth <= indent) {
+      inside = false;
+    }
+    else if (depth == indent + 2) {
+      if (String.len(joined) > 0) {
+        String.push(mut joined, ",");
+      }
+
+      String.push(mut joined, kindOf(lines[at]));
+    }
+
+    at = at + 1;
+  }
+
+  return joined;
+}
+
+// The number of declarations of the module.
+let declarationCount(output: ParseOutput): usize { return Vec.len(output.tree.declarations); }
+
+// The indentation of the first line that has `needle`.
+let indentAt(lines: Vec<String>, needle: str): usize {
+  return indentOf(lines[lineIndex(lines, needle, 0)]);
+}
+
+// The start byte of the first diagnostic.
+let firstStart(output: ParseOutput): u32 { return output.diagnostics[0].primary.startByte; }
+
+// A diagnostic with `code` whose message has `part`.
+let hasMessage(output: ParseOutput, code: str, part: str): bool {
+  for (let diagnostic in output.diagnostics) {
+    if (diagnostic.code == code && diagnostic.message.contains(part)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// The line of the block that is the body of the function `name`.
+let bodyOf(lines: Vec<String>, name: str): usize {
+  let mut at = lineIndex(lines, "name=\"{name}\" recursive", 0);
+
+  while (at < Vec.len(lines) && lines[at].trimStart() != "Body") {
+    at = at + 1;
+  }
+
+  return at + 1;
+}
+
+// ---- effects ----
+
+test "rejectsAnUnknownEffectName" {
+  let first = parseCode("let main() \{ } @effects(network) let send() \{ }");
+  assert(codes(first) == "P0012");
+  let second = parseCode("let call(f: dyn Fn(i32) -> i32 @effects(netwrk)) \{ }");
+  assert(codes(second) == "P0012");
+}
+
+test "rejectsEffectsOnExternData" {
+  let output = parseCode("extern \"C\" \{ @effects(io) import let counter: i32; }");
+  assert(codes(output) == "P0001");
+}
+
+test "rejectsASecondEffectsAttributeAndEffectsOnAnExternExport" {
+  let first = parseCode("@effects(io) @effects(alloc) let send() \{ }");
+  assert(codes(first) == "P0001");
+  let second = parseCode("extern \"C\" \{ @effects(io) export let send(n: i32): i32; }");
+  assert(codes(second) == "P0001");
+}
+
+test "rejectsEffectsOnACodeModuleMethod" {
+  let output = parseCode("impl Logger = \{ @effects(io) let write(this) \{ } }");
+  assert(hasMessage(output, "P0001", ".srd"));
+}
+
+// ---- expressions ----
+
+test "acceptsExpressionPrecedenceAndAssociativityArePreserved" {
+  let output = parseCode("let value = 1 + 2 * 3 - 4;");
+  assert(Vec.len(output.diagnostics) == 0);
+  let lines = treeLines(output);
+  let subtract = lineIndex(lines, "operator=Subtract", 0);
+  let add = lineIndex(lines, "operator=Add", 0);
+  let multiply = lineIndex(lines, "operator=Multiply", 0);
+  assert(subtract < add && add < multiply);
+  assert(indentOf(lines[add]) == indentOf(lines[subtract]) + 2);
+  assert(indentOf(lines[multiply]) == indentOf(lines[add]) + 2);
+  assert(countLines(lines, "Binary ") == 3);
+}
+
+test "acceptsParsingIfExpressionsAndBothLoopForms" {
+  let output = parseCode("let choose(flag: bool): i32 \{ return if (flag) \{ 1 } else \{ 2 }; } let run() \{ for (let item in items) \{ use(item); } for (let mut i = 0; i < 10; i = i + 1) \{ use(i); } while (ready) \{ tick(); } }");
+  assert(Vec.len(output.diagnostics) == 0);
+  assert(declarationCount(output) == 2);
+  let lines = treeLines(output);
+  assert(countLines(lines, "If ") == 1);
+  let each = lineIndex(lines, "ForEach ", 0);
+  let counted = lineIndex(lines, "ForC ", 0);
+  let looped = lineIndex(lines, "While ", 0);
+  assert(each < counted && counted < looped);
+  assert(countLines(lines, "ForEach ") == 1 && countLines(lines, "ForC ") == 1 && countLines(lines, "While ") == 1);
+  assert(indentOf(lines[each]) == indentOf(lines[counted]) && indentOf(lines[counted]) == indentOf(lines[looped]));
+  // The three loops are the whole body of `run`.
+  assert(childKinds(lines, bodyOf(lines, "run")) == "ForEach,ForC,While");
+}
+
+test "acceptsParsingPhaseOneBindingsUpdatesCallsAccessesAndRecursion" {
+  let types = parseSchema("type Point = \{ x: i32; y: i32; }");
+  assert(Vec.len(types.diagnostics) == 0);
+  let output = parseCode("let rec count(n: i32): i32 \{ if (n == 0) \{ return 0; } else \{ return count(n - 1); } } let main() \{ let mut point: Point = Point \{ x: 1; y: 2; }; point.x = point.x + 1; let updated = Point \{ x: 3; ...point; }; let doubled = updated.x + updated.x; let indexed = items[0]; let called = calculate(doubled); }");
+  assert(Vec.len(output.diagnostics) == 0);
+  assert(declarationCount(types) + declarationCount(output) == 3);
+  let lines = treeLines(output);
+  let body = bodyOf(lines, "main");
+  assert(childKinds(lines, body) == "Binding,Assignment,Binding,Binding,Binding,Binding");
+  assert(lines[body + 1].contains("mutable=true"));
+  assert(lines[lineIndex(lines, "recursive=true", 0)].contains("name=\"count\""));
+}
+
+// Reserved keywords (this, Self, pub)
+test "acceptsParsingThisAsParameterAndExpressionName" {
+  let output = parseSchema("impl Vec = \{ let push(mut this, value: i32) \{ this.len += value; } }");
+  // May have diagnostics about compound assignments/ownership but should parse
+  let lines = treeLines(output);
+  assert(countLines(lines, "Impl ") == 1);
+}
+
+test "acceptsParsingThisAsExpressionName" {
+  let output = parseCode("let foo(this: i32): i32 \{ return this + 1; }");
+  assert(Vec.len(output.diagnostics) == 0);
+}
+
+/// `Self` heads a path in an expression as a type name does: a name with
+/// the keyword's span, and a record's type path (01 §05.04.01).
+test "acceptsSelfAsTheHeadOfAnExpressionPath" {
+  let text = "let a = Self.from(0);\nlet b = Self.Circle \{ radius: 1.0 };\nlet c = Self \{ value: 0.0 };\nlet d = Self;";
+  let output = parseCode(text);
+  assert(Vec.len(output.diagnostics) == 0);
+  assert(declarationCount(output) == 4);
+  let lines = treeLines(output);
+  let first = Option.unwrap(text.find("Self.from"));
+  let last = Option.unwrap(text.find("Self;"));
+  let selfName = "Name {first} {first + 4} ";
+  // `Self.from(0)`: a call of the field `from` of the name `Self`.
+  let call = lineIndex(lines, "Call ", 0);
+  assert(kindOf(lines[call + 1]) == "Field" && lines[call + 1].contains("name=\"from\""));
+  assert(lines[call + 2].trimStart().startsWith(selfName) && lines[call + 2].contains("name=\"Self\""));
+  assert(lines[lineIndex(lines, "typePath=\"Self.Circle\"", 0)].trimStart().startsWith("Record "));
+  assert(lines[lineIndex(lines, "typePath=\"Self\"", 0)].trimStart().startsWith("Record "));
+  let bare = lines[lineIndex(lines, "Name {last} {last + 4} ", 0)].clone();
+  assert(bare.contains("name=\"Self\""));
+}
+
+// Lambda detection stops at the parameter list, so a
+// parenthesized expression is never mistaken for one.
+test "acceptsTellingLambdasFromParenthesizedExpressions" {
+  let output = parseCode("let f(a: i32): i32 \{ let g = (mut x: T, y: A.B) => \{ 1 }; return ((a) + (a)) * (a); }");
+  assert(Vec.len(output.diagnostics) == 0);
+}
+
+// The tree reaches every expression: a call in every position.
+// Replaces: the Rust visitor (`walk_expression`); the printed tree is the walk.
+test "acceptsTheVisitorReachesACallInEveryPosition" {
+  let output = parseCode("let f() \{ let a = c1(); a = c2(); a += c3(); c4(); unsafe \{ c5(); } if (c6()) \{ c7(); } else \{ c8(); } for (let x in c9()) \{ c10(); } for (let mut i = c11(); c12(); v[c13()] = c14()) \{ c15(); } while (c16()) \{ c17(); } let g() \{ return c18(); } let h = () => \{ c19() }; let r = R \{ x: c20(); ...c21(); }; let m = match (c22()) \{ A => \{ c23() } }; let t = c24(c25()).y[c26()] + -c27(); }");
+  assert(Vec.len(output.diagnostics) == 0);
+  let lines = treeLines(output);
+  // Every `cN` is the callee of a call.
+  let mut found: usize = 0;
+  let mut number: usize = 1;
+
+  while (number <= 27) {
+    let at = lineIndex(lines, "name=\"c{number}\"", 0);
+    assert(at < Vec.len(lines));
+    assert(kindOf(lines[at - 1]) == "Call");
+    assert(indentOf(lines[at - 1]) + 2 == indentOf(lines[at]));
+    found = found + 1;
+    number = number + 1;
+  }
+
+  assert(found == 27);
+  assert(countLines(lines, "Call ") == 27);
+}
+
+let repeat(text: str, times: usize): String {
+  let mut joined = String.new();
+
+  for (let step in 0..times) {
+    String.push(mut joined, text);
+  }
+
+  return joined;
+}
+
+let deepShapes(): usize { return 17; }
+
+let deepName(index: usize): String {
+  let names: Array<str, 17> = ["parens", "negation", "not", "tries", "sum", "pipeline", "loops", "ifs", "reference_type", "fields", "calls", "indexes", "lambdas", "matches", "records", "patterns", "unclosed"];
+  return String.from(names[index]);
+}
+
+// `head`, `open` n times, `middle`, `close` n times, `tail`.
+let wrap(head: str, open: str, middle: str, close: str, tail: str, n: usize): String {
+  let mut joined = String.from(head);
+  String.push(mut joined, repeat(open, n));
+  String.push(mut joined, middle);
+  String.push(mut joined, repeat(close, n));
+  String.push(mut joined, tail);
+  return joined;
+}
+
+// The deeply nested source of `n` levels for the shape `index`.
+let deepSource(index: usize, n: usize): String {
+  if (index == 0) {
+    return wrap("let f(): i32 \{ return ", "(", "1", ")", "; }", n);
+  }
+
+  if (index == 1) {
+    return wrap("let f(): i32 \{ return ", "-", "1; }", "", "", n);
+  }
+
+  if (index == 2) {
+    return wrap("let f(): bool \{ return ", "!", "true; }", "", "", n);
+  }
+
+  if (index == 3) {
+    return wrap("let f(x: i32) \{ let r = ", "try ", "x; }", "", "", n);
+  }
+
+  if (index == 4) {
+    return wrap("let f(): i32 \{ return 1", " + 1", "", "", "; }", n);
+  }
+
+  if (index == 5) {
+    return wrap("let f(x: i32): i32 \{ return x", " |> g", "", "", "; }", n);
+  }
+
+  if (index == 6) {
+    return wrap("let f(b: bool) \{ ", "while (b) \{ ", "", "}", " }", n);
+  }
+
+  if (index == 7) {
+    return wrap("let f(b: bool) \{ ", "if (b) \{ ", "", "}", " }", n);
+  }
+
+  if (index == 8) {
+    return wrap("let f(x: ", "&", "i32) \{ }", "", "", n);
+  }
+
+  if (index == 9) {
+    return wrap("let f(x: i32): i32 \{ return x", ".a", "", "", "; }", n);
+  }
+
+  if (index == 10) {
+    return wrap("let f(): i32 \{ return g", "()", "", "", "; }", n);
+  }
+
+  if (index == 11) {
+    return wrap("let f(x: i32): i32 \{ return x", "[0]", "", "", "; }", n);
+  }
+
+  if (index == 12) {
+    return wrap("let f() \{ let g = ", "(x: i32) => \{ ", "1", " }", "; }", n);
+  }
+
+  if (index == 13) {
+    return wrap("let f(b: bool): i32 \{ return ", "match (b) \{ true => \{ ", "1", " }; false => \{ 0 }; }", "; }", n);
+  }
+
+  if (index == 14) {
+    return wrap("let f() \{ let b = ", "Box \{ v: ", "1", "; }", "; }", n);
+  }
+
+  if (index == 15) {
+    return wrap("let f(w: W): i32 \{ return match (w) \{ W \{ inner: ", "W.W \{ inner: ", "x", " }", " } => \{ 1 } }; }", n);
+  }
+
+  if (index == 16) {
+    return wrap("let f() \{ ", "(", "", "", "", n);
+  }
+
+  return String.new();
+}
+
+// For each shape that `depth` levels give `want` P0010, "name:count".
+let deepMisses(n: usize, exactlyOne: bool): String {
+  let mut misses = String.new();
+
+  for (let index in 0..deepShapes()) {
+    let output = parseCode(deepSource(index, n));
+    let mut count: usize = 0;
+
+    for (let diagnostic in output.diagnostics) {
+      if (diagnostic.code == "P0010") {
+        count = count + 1;
+      }
+    }
+
+    let ok = if (exactlyOne) { count == 1 } else { count == 0 };
+
+    if (!ok) {
+      String.push(mut misses, "{deepName(index)}:{count} ");
+    }
+  }
+
+  return misses;
+}
+
+// Found by fuzzing SAI: deeply nested code overflowed the stack and killed
+// the server. Past the nesting limit the parser reports P0010 and stops.
+test "rejectsNestingDeeperThanTheLimit" {
+  // Reaching the limit takes a large stack.
+  let worker = Thread.spawnWithStack(move () => {
+    return deepMisses(10000, true);
+  }, 1024 * 1024 * 1024);
+
+  let misses = JoinHandle.join(move worker);
+  assert(misses == "");
+}
+
+test "acceptsNestingWithinTheLimit" {
+  // A shape costs up to three levels per repetition (a lambda is an
+  // expression, a block and a statement), so 80 stays within the limit.
+  let worker = Thread.spawnWithStack(move () => {
+    return deepMisses(80, false);
+  }, 1024 * 1024 * 1024);
+
+  let misses = JoinHandle.join(move worker);
+  assert(misses == "");
+}
+
+test "acceptsDollarPlaceholdersAsCallArguments" {
+  let output = parseCode("let main() \{ let later = combine($, 5, $); }");
+  assert(Vec.len(output.diagnostics) == 0);
+  let lines = treeLines(output);
+  let call = lineIndex(lines, "Call ", 0);
+  assert(childKinds(lines, call) == "Name,Placeholder,Literal,Placeholder");
+}
+
+test "rejectsAPlaceholderOutsideCallArguments" {
+  let output = parseCode("let main() \{ let value = $; }");
+  assert(hasCode(output, "P0001"));
+}
+
+test "acceptsTurbofishInExpressions" {
+  let output = parseCode("let main() \{ let size = sizeOf::<Pair<i32, u8>>(); let other = Vec.empty::<i32>; }");
+  assert(Vec.len(output.diagnostics) == 0);
+  let lines = treeLines(output);
+  let call = lineIndex(lines, "Call ", 0);
+  assert(childKinds(lines, call) == "Turbofish");
+  let first = lineIndex(lines, "Turbofish ", 0);
+  assert(lines[first + 1].contains("name=\"sizeOf\""));
+  assert(lines[first + 2].contains("path=\"Pair\""));
+  let second = lineIndex(lines, "Turbofish ", 1);
+  assert(kindOf(lines[second + 1]) == "Field");
+  assert(countLines(lines, "Turbofish ") == 2);
+}
+
+test "acceptsParallelForOverARange" {
+  let output = parseCode("let run(n: usize) \{ parallel for (let i in 0..n) \{ use(i); } for (let i in 0..n) \{ use(i); } }");
+  assert(Vec.len(output.diagnostics) == 0);
+  let lines = treeLines(output);
+  assert(childKinds(lines, bodyOf(lines, "run")) == "ForEach,ForEach");
+  // The loop's span starts at `parallel`.
+  let first = lines[lineIndex(lines, "ForEach ", 0)].clone();
+  assert(first.trimStart().startsWith("ForEach 20 ") && first.contains("parallel=true"));
+  assert(lines[lineIndex(lines, "ForEach ", 1)].contains("parallel=false"));
+}
+
+test "rejectsParallelBeforeAThreePartFor" {
+  let output = parseCode("let run() \{ parallel for (let mut i = 0; i < 10; i = i + 1) \{ use(i); } }");
+  assert(codes(output) == "P0023");
+  assert(firstStart(output) == 12);
+}
+
+test "rejectsParallelBeforeAStatementThatIsNotFor" {
+  let first = parseCode("let run() \{ parallel while (ready) \{ tick(); } }");
+  assert(codes(first) == "P0023");
+  let second = parseCode("let run() \{ parallel tick(); }");
+  assert(codes(second) == "P0023");
+}
+
+let sliceOf(text: str, span: Span): str {
+  return Option.unwrap(text.slice(usize.fromLossy(span.start), usize.fromLossy(span.end)));
+}
+
+// The tree of an interpolated literal's chain. A borrow, a field and a
+// name are followed by `@` and the source their span covers; a call and a
+// text piece must cover the whole literal, `whole`.
+let shape(expression: Expression, text: str, whole: Span): String {
+  let at = sliceOf(text, expression.span);
+  let covers = expression.span.start == whole.start && expression.span.end == whole.end;
+  let kind: View<ExpressionKind> = expression.kind;
+
+  return match (kind) {
+    | Call { callee, arguments } => {
+        let calleeKind: View<ExpressionKind> = callee.kind;
+
+        let name = match (calleeKind) {
+          | Field { value: _, name: written } => { written.clone() }
+          | Name { name: written }            => { "?{written}" }
+          | Literal { literal: _ }            => { String.from("?") }
+          | ArrayLiteral { elements: _ }      => { String.from("?") }
+          | Unary { operator: _, operand: _ } => { String.from("?") }
+          | Binary { operator: _, left: _, right: _ } => { String.from("?") }
+          | Call { callee: _, arguments: _ }  => { String.from("?") }
+          | Index { value: _, index: _ }      => { String.from("?") }
+          | Range { start: _, end: _ }        => { String.from("?") }
+          | Tuple { elements: _ }             => { String.from("?") }
+          | Record { typePath: _, fields: _ } => { String.from("?") }
+          | Lambda { isMove: _, parameters: _, body: _, parameterSpans: _ } => { String.from("?") }
+          | If { condition: _, thenBlock: _, elseBlock: _ } => { String.from("?") }
+          | Match { scrutinee: _, arms: _ }   => { String.from("?") }
+          | Placeholder                       => { String.from("?") }
+          | Turbofish { value: _, arguments: _ } => { String.from("?") }
+          | Variant { name: _, payload: _ }   => { String.from("?") }
+          | Is { value: _, pattern: _ }       => { String.from("?") }
+        };
+
+        let mut joined = String.new();
+
+        for (let argument in arguments) {
+          if (String.len(joined) > 0) {
+            String.push(mut joined, ", ");
+          }
+
+          String.push(mut joined, shape(argument, text, whole));
+        }
+
+        if (covers) {
+          "{name}({joined})"
+        }
+        else {
+          "BAD call covers {at}"
+        }
+      }
+    | Literal { literal } => {
+        match (literal) {
+          | String { text: value } => {
+              if (covers) {
+                quoted(value)
+              }
+              else {
+                "BAD text covers {at}"
+              }
+            }
+          | Integer { text: _ }   => { String.from("?") }
+          | Float { text: _ }     => { String.from("?") }
+          | Character { text: _ } => { String.from("?") }
+          | Boolean { value: _ }  => { String.from("?") }
+          | Unit                  => { String.from("?") }
+        }
+      }
+    | Unary { operator, operand } => {
+        if (operator == UnaryOperator.BorrowShared) {
+          "&{shape(operand, text, whole)}@{at}"
+        }
+        else {
+          String.from("?")
+        }
+      }
+    | Field { value, name } => { "{shape(value, text, whole)}.{name}@{at}" }
+    | Name { name } => { "{name}@{at}" }
+    | ArrayLiteral { elements: _ }      => { String.from("?") }
+    | Binary { operator: _, left: _, right: _ } => { String.from("?") }
+    | Index { value: _, index: _ }      => { String.from("?") }
+    | Range { start: _, end: _ }        => { String.from("?") }
+    | Tuple { elements: _ }             => { String.from("?") }
+    | Record { typePath: _, fields: _ } => { String.from("?") }
+    | Lambda { isMove: _, parameters: _, body: _, parameterSpans: _ } => { String.from("?") }
+    | If { condition: _, thenBlock: _, elseBlock: _ } => { String.from("?") }
+    | Match { scrutinee: _, arms: _ }   => { String.from("?") }
+    | Placeholder                       => { String.from("?") }
+    | Turbofish { value: _, arguments: _ } => { String.from("?") }
+    | Variant { name: _, payload: _ }   => { String.from("?") }
+    | Is { value: _, pattern: _ }       => { String.from("?") }
+  };
+}
+
+// The chain a binding's literal parses to.
+let chainOf(text: str): String {
+  let output = parseCode(text);
+  assert(Vec.len(output.diagnostics) == 0);
+  let start = u32.fromLossy(Option.unwrap(text.find("\"")));
+  let whole = Span { start: start; end: u32.fromLossy(String.len(text) - 1) };
+  let kind: View<DeclarationKind> = output.tree.declarations[0].kind;
+
+  return match (kind) {
+    | Binding { binding } => { shape(binding.value, text, whole) }
+    | Type { declaration: _ }    => { panic("expected a binding") }
+    | Function { function: _ }   => { panic("expected a binding") }
+    | Impl { declaration: _ }    => { panic("expected a binding") }
+    | Trait { declaration: _ }   => { panic("expected a binding") }
+    | Import { declaration: _ }  => { panic("expected a binding") }
+    | Extern { declaration: _ }  => { panic("expected a binding") }
+  };
+}
+
+// A literal with parts is the chain of `String.new`, `String.with` and
+// `String.withText` calls (06 §15.09). A call has the range
+// of the whole literal, and the names and fields the text inside the
+// braces.
+test "acceptsAnInterpolatedStringAsAChainOfCalls" {
+  let got = chainOf("let s = \"\{abc} is \{row.name}!\";");
+  assert(got == "withText(with(withText(with(new(), abc@abc), \" is \"), row@row.name@row.name), \"!\")");
+}
+
+// Empty text pieces add no `withText`.
+test "acceptsAdjacentPartsWithoutTextBetween" {
+  assert(chainOf("let s = \"\{a}\{b}\";") == "with(with(new(), a@a), b@b)");
+}
+
+// Whether `text` gives one P0026 whose range is `literal`.
+let rejectsPart(text: str, literal: str): bool {
+  let output = parseText("test.sr", text);
+  let start = Option.unwrap(text.find(literal));
+  return codes(output) == "P0026"
+    && usize.fromLossy(output.diagnostics[0].primary.startByte) == start
+    && usize.fromLossy(output.diagnostics[0].primary.endByte) == start + String.len(literal);
+}
+
+// A test's name, an `extern` ABI, an attribute's argument, a match pattern
+// and a literal variant take only a plain string literal (06 "Explicit
+// conversions"): a literal with parts there is P0026 at the literal.
+test "rejectsPartsWhereOnlyAPlainLiteralIsAllowed" {
+  assert(rejectsPart("test \"a\{x}\" \{\n}", "\"a\{x}\""));
+  assert(rejectsPart("extern \"C\{x}\" \{ import let f(): i32; }", "\"C\{x}\""));
+  assert(rejectsPart("@link_name(\"\{x}\")\nlet f(): unit \{\n}", "\"\{x}\""));
+  assert(rejectsPart("let f(s: str): i32 \{ return match (s) \{ \"\{x}\" => \{ 1 } \"b\" => \{ 0 } }; }", "\"\{x}\""));
+  let types = parseSchema("type Word = | \"\{x}\" | \"b\";");
+  assert(codes(types) == "P0026");
+}
+
+// The code and start of the only diagnostic, as `code@start`.
+let foundAt(text: str): String {
+  let output = parseCode(text);
+
+  if (Vec.len(output.diagnostics) != 1) {
+    return codes(output);
+  }
+
+  return "{output.diagnostics[0].code}@{output.diagnostics[0].primary.startByte}";
+}
+
+// Struck has no `?:`: a written one is P0034 at the `?`, once (06 §15.11).
+test "rejectsATernary" {
+  assert(foundAt("let v = c ? a : b;") == "P0034@10");
+  assert(foundAt("let v = c ? a : d ? e : f;") == "P0034@10");
+  assert(foundAt("let v = x |> f ? a : b |> g;") == "P0034@15");
+}
+
+// Whether the binding `text` is the `unit` value over `start` to `end`.
+let isUnitAt(text: str, start: u32, end: u32): bool {
+  let output = parseCode(text);
+  let lines = treeLines(output);
+  let at = lineIndex(lines, "Literal {start} {end} ", 0);
+  return Vec.len(output.diagnostics) == 0 && at < Vec.len(lines) && lines[at].contains(" unit");
+}
+
+// `()` is the `unit` value, with or without white space inside (06 §15.16).
+test "acceptsAUnitLiteral" {
+  assert(isUnitAt("let value = ();", 12, 14));
+  assert(isUnitAt("let value = ( );", 12, 15));
+}
+
+test "acceptsEmptyArgumentAndParameterListsAsBefore" {
+  let output = parseCode("let f = () => \{ return g(); };");
+  assert(Vec.len(output.diagnostics) == 0);
+  let lines = treeLines(output);
+  let lambda = lineIndex(lines, "Lambda ", 0);
+  assert(lambda < Vec.len(lines));
+  assert(countLines(lines, "Parameter ") == 0);
+  assert(childKinds(lines, lambda) == "Block");
+}
+
+// 06 §15.16 `array_literal`: `[` where an expression starts builds an
+// array; after an expression it stays indexing.
+test "acceptsArrayLiteralsAndIndexingAfterThem" {
+  let output = parseCode("let a = [3, 1, 4];\nlet b = [[1, 2], [3, 4,]];\nlet c = [];\nlet d = [7, 8][0];");
+  assert(Vec.len(output.diagnostics) == 0);
+  let lines = treeLines(output);
+  let first = lineIndex(lines, "Binding ", 0);
+  let second = lineIndex(lines, "Binding ", 1);
+  let third = lineIndex(lines, "Binding ", 2);
+  let fourth = lineIndex(lines, "Binding ", 3);
+  assert(childKinds(lines, first + 1) == "Literal,Literal,Literal");
+  assert(kindOf(lines[first + 1]) == "ArrayLiteral");
+  // A trailing `,` is allowed.
+  assert(kindOf(lines[second + 1]) == "ArrayLiteral");
+  assert(childKinds(lines, second + 1) == "ArrayLiteral,ArrayLiteral");
+  assert(childKinds(lines, second + 2) == "Literal,Literal");
+  assert(childKinds(lines, second + 5) == "Literal,Literal");
+  // An empty literal.
+  assert(kindOf(lines[third + 1]) == "ArrayLiteral" && childKinds(lines, third + 1) == "");
+  // Indexing into a literal.
+  assert(kindOf(lines[fourth + 1]) == "Index");
+  assert(childKinds(lines, fourth + 1) == "ArrayLiteral,Literal");
+}
+
+test "acceptsIndexingAfterANameAsIndexing" {
+  let output = parseCode("let d = a[0];\nlet e = f()[1];");
+  assert(Vec.len(output.diagnostics) == 0);
+  let lines = treeLines(output);
+  assert(kindOf(lines[lineIndex(lines, "Binding ", 0) + 1]) == "Index");
+  assert(kindOf(lines[lineIndex(lines, "Binding ", 1) + 1]) == "Index");
+  assert(countLines(lines, "Index ") == 2);
+}
+
+let operatorName(operator: BinaryOperator): str {
+  return match (operator) {
+    | Pipeline     => { "Pipeline" }
+    | Or           => { "Or" }
+    | And          => { "And" }
+    | Equal        => { "Equal" }
+    | NotEqual     => { "NotEqual" }
+    | Less         => { "Less" }
+    | LessEqual    => { "LessEqual" }
+    | Greater      => { "Greater" }
+    | GreaterEqual => { "GreaterEqual" }
+    | Add          => { "Add" }
+    | Subtract     => { "Subtract" }
+    | Multiply     => { "Multiply" }
+    | Divide       => { "Divide" }
+    | Remainder    => { "Remainder" }
+    | BitAnd       => { "BitAnd" }
+    | BitOr        => { "BitOr" }
+    | BitXor       => { "BitXor" }
+    | ShiftLeft    => { "ShiftLeft" }
+    | ShiftRight   => { "ShiftRight" }
+  };
+}
+
+// The expression with every binary operator in parentheses, and names and
+// literals as written: `((a | b) == c)`.
+let show(expression: Expression, source: str): String {
+  let kind: View<ExpressionKind> = expression.kind;
+
+  if (kind is Binary { operator, left, right }) {
+    return "({show(left, source)} {operatorName(operator)} {show(right, source)})";
+  }
+
+  return String.from(sliceOf(source, expression.span));
+}
+
+// The binding's value with every binary operator in parentheses.
+let nestingOf(source: str): String {
+  let output = parseCode(source);
+  assert(Vec.len(output.diagnostics) == 0);
+  let kind: View<DeclarationKind> = output.tree.declarations[0].kind;
+
+  return match (kind) {
+    | Binding { binding } => { show(binding.value, source) }
+    | Type { declaration: _ }    => { panic("expected a binding") }
+    | Function { function: _ }   => { panic("expected a binding") }
+    | Impl { declaration: _ }    => { panic("expected a binding") }
+    | Trait { declaration: _ }   => { panic("expected a binding") }
+    | Import { declaration: _ }  => { panic("expected a binding") }
+    | Extern { declaration: _ }  => { panic("expected a binding") }
+  };
+}
+
+test "acceptsBitOperatorsBetweenArithmeticAndComparisons" {
+  assert(nestingOf("let v = a | b ^ c & d << e + f;") == "(a BitOr (b BitXor (c BitAnd (d ShiftLeft (e Add f)))))");
+  assert(nestingOf("let v = x & 1 == 0;") == "((x BitAnd 1) Equal 0)");
+  assert(nestingOf("let v = a >> 2 >> 1 < b;") == "(((a ShiftRight 2) ShiftRight 1) Less b)");
+}
+
+test "acceptsNestedGenericArgumentsBesideShifts" {
+  let output = parseCode("let run() \{ let v: Vec<Vec<i32>> = Vec.new(); let w: Vec<Vec<i32>>= Vec.new(); let x = id::<Vec<Vec<i32>>>(v) ; x <<= 2; x >>= 1; x ^= 3; x &= 4; x |= 5; }");
+  assert(Vec.len(output.diagnostics) == 0);
+  let lines = treeLines(output);
+  let mut operators = String.new();
+
+  for (let line in lines) {
+    if (line.trimStart().startsWith("CompoundAssignment ")) {
+      let at = Option.unwrap(line.find("operator="));
+
+      if (String.len(operators) > 0) {
+        String.push(mut operators, ",");
+      }
+
+      String.push(mut operators, Option.unwrap(line.slice(at + 9, String.len(line))));
+    }
+  }
+
+  assert(operators == "ShiftLeft,ShiftRight,BitXor,BitAnd,BitOr");
+}
+
+test "rejectsAShiftWrittenWithASpace" {
+  let output = parseCode("let v = a > > b;");
+  assert(Vec.len(output.diagnostics) > 0);
+}

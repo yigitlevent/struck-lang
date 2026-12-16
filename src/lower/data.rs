@@ -241,6 +241,13 @@ impl<'a> FnLowerer<'_, 'a> {
         if let Some(found) = self.place(expression)? {
             return Ok(Some(found));
         }
+        // A field of a temporary is read where it is, not moved out of a
+        // view the temporary may be.
+        if let ExpressionKind::Field { value, name } = &expression.kind {
+            if self.named_type(value).is_none() && self.parameter_type(value).is_none() {
+                return self.temporary_field_place(expression, value, name, loc);
+            }
+        }
         let Some(value) = self.expression(expression)? else {
             return Ok(None);
         };
@@ -271,18 +278,36 @@ impl<'a> FnLowerer<'_, 'a> {
         if let Some((place, ty)) = self.place(expression)? {
             return Ok(Some(self.read(place, ty, loc)));
         }
+        let Some((place, ty)) = self.temporary_field_place(expression, value, name, loc)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.read(place, ty, loc)))
+    }
+
+    /// The place of `value.name` where `value` is a temporary, which lives
+    /// until the statement ends.
+    fn temporary_field_place(
+        &mut self,
+        expression: &'a Expression,
+        value: &'a Expression,
+        name: &str,
+        loc: Loc,
+    ) -> Lowered<Option<(Place, IrType)>> {
         let Some((place, ty)) = self.place_or_temporary(value, loc)? else {
             return Ok(None);
         };
         let (place, ty) = self.deref_all(place, ty);
         // A row view's field (`Table.row(&t, 0).x`): its slot in its column.
-        if let Some((place, ty)) =
-            self.table_field_place(&place, &ty, name, false, expression.span)?
-        {
-            return Ok(Some(self.read(place, ty, loc)));
+        if let Some(found) = self.table_field_place(&place, &ty, name, false, expression.span)? {
+            return Ok(Some(found));
         }
-        let (place, ty) = self.field_place(place, &ty, value, name, expression.span)?;
-        Ok(Some(self.read(place, ty, loc)))
+        Ok(Some(self.field_place(
+            place,
+            &ty,
+            value,
+            name,
+            expression.span,
+        )?))
     }
 
     /// A union's unit variant, typed as the checker typed `expression`.
@@ -551,6 +576,20 @@ impl<'a> FnLowerer<'_, 'a> {
                 Some(Type::Reference { .. }) | None => false,
                 Some(checked) => self.ir_type(&checked, operand.span)? == **target,
             };
+            // A shared borrow of a `mut this` reads through it.
+            if by_reference && !mutable && matches!(pointer, IrType::Ptr { mutable: true, .. }) {
+                let target = (**target).clone();
+                let mut place = place;
+                place.projections.push(Projection::Deref);
+                return Ok(Some(self.temp(
+                    IrType::ptr(false, target),
+                    Rvalue::Ref {
+                        mutable: false,
+                        place,
+                    },
+                    loc,
+                )));
+            }
             if by_reference {
                 return Ok(Some(self.temp(
                     pointer.clone(),
@@ -1415,6 +1454,11 @@ impl<'a> FnLowerer<'_, 'a> {
         }
         let entry = (ty.clone(), name.to_owned());
         let Some(Method { body, .. }) = self.cx.index.methods.get(&entry).copied() else {
+            // `eq` on a type with no method of that name, a `String` in a
+            // generic body: it compares as `==` does (01 §05.04.07).
+            if let ("eq", [other]) = (name, arguments) {
+                return self.compare_values(BinaryOperator::Equal, receiver, other, call, loc);
+            }
             return Err(self.unsupported(call.span, &format!("the method `{}.{name}`", ty.name)));
         };
         // The method's arguments: the receiver type's (which bind its

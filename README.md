@@ -98,8 +98,8 @@ The tutorial and the design documents are also a website: [yigitlevent.github.io
 | Folder | Holds |
 | --- | --- |
 | [`src/`](./src/) | The compiler, written in Rust: one folder per stage. |
-| [`stl/`](./stl/) | The standard library, written in Struck. |
-| [`runtime/`](./runtime/) | The small C runtime that built programs link. |
+| [`compiler/assets/stl/`](./compiler/assets/stl/) | The standard library, written in Struck. |
+| [`compiler/assets/runtime/`](./compiler/assets/runtime/) | The small C runtime that built programs link. |
 | [`docs/design/`](./docs/design/) | The language reference. |
 | [`docs/learn/`](./docs/learn/) | The tutorial. |
 | [`examples/`](./examples/) | The two example projects. |

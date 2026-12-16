@@ -217,9 +217,10 @@ enum Command {
     /// `== <file>` line, as `compiler/`'s `stage` command does (tests only)
     #[command(hide = true)]
     Stage {
-        /// The last stage: `lex`
+        /// The last stage: `lex`, `parse`, or `project`, which reads
+        /// project folders
         name: String,
-        /// The input files
+        /// The input files, or project folders
         files: Vec<PathBuf>,
     },
 }
@@ -313,6 +314,12 @@ pub fn main() -> ExitCode {
 fn stage(name: &str, files: &[PathBuf]) -> ExitCode {
     for file in files {
         let path = file.display().to_string();
+        // The project loader's stage reads a project's folder.
+        if name == "project" {
+            let printed = crate::driver::stage::project_text(file);
+            write_stdout(format_args!("== {path}\n{printed}\n"));
+            continue;
+        }
         let Ok(text) = std::fs::read_to_string(file) else {
             eprintln!("struck stage: can't read `{path}`");
             return ExitCode::from(USAGE_ERROR);

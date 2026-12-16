@@ -1,0 +1,271 @@
+// `struck-lock.json`, the record of the package graph (05 §14.01.10 "The
+// lock file").
+
+impl Lock = {
+  // A lock with no package.
+  let empty(): Lock {
+    return Lock { packages: Vec.new() };
+  }
+
+  // Reads a lock's text; `None` when it isn't a lock.
+  let parse(text: str): Option<Lock> {
+    let .Ok(json) = Json.parseUnique(text) else { return Option.None; };
+    let mut lock = lockOfJson(json) |> try;
+    lock.normalize();
+    return Option.Some { value: lock };
+  }
+
+  // The text to write: two-space indentation and a final newline.
+  let toText(this): String {
+    let mut lock = this.clone();
+    lock.normalize();
+
+    if (Vec.len(lock.packages) == 0) {
+      return String.from("\{}\n");
+    }
+
+    let mut items: Vec<Json> = Vec.new();
+
+    for (let package in lock.packages) {
+      Vec.push(mut items, packageJson(package));
+    }
+
+    let mut fields: Vec<JsonField> = Vec.new();
+    Vec.push(mut fields, JsonField { key: String.from("packages"); value: Json.Array { items: items } });
+    let json = Json.Object { fields: fields };
+    let mut text = Result.expect(json.writeIndented(2), "a lock serializes");
+    String.push(mut text, "\n");
+    return text;
+  }
+
+  // Packages sorted by name, each one's dependencies sorted.
+  let normalize(mut this): unit {
+    let mut normalized: Vec<LockedPackage> = Vec.new();
+
+    for (let entry in Vec.drain(mut this.packages)) {
+      let mut package = entry;
+      Vec.sort(mut package.dependencies);
+      Vec.dedup(mut package.dependencies);
+      Vec.push(mut normalized, move package);
+    }
+
+    Vec.sortBy(mut normalized, (package) => package.name.clone());
+    this.packages = normalized;
+  }
+
+  let package(this, name: str): Option<View<LockedPackage>> {
+    let mut index: usize = 0;
+
+    while (index < Vec.len(this.packages)) {
+      if (this.packages[index].name == name) {
+        return Vec.get(this.packages, index);
+      }
+
+      index = index + 1;
+    }
+
+    return Option.None;
+  }
+}
+
+impl LockedPackage = {
+  // A package of this name with nothing else recorded.
+  let new(move name: String): LockedPackage {
+    return LockedPackage {
+      name: name;
+      path: Option.None;
+      url: Option.None;
+      folder: Option.None;
+      version: Option.None;
+      commit: Option.None;
+      hash: Option.None;
+      dependencies: Vec.new();
+    };
+  }
+
+  // The source as a person reads it: `path ../shapes`, or the URL and
+  // folder.
+  let sourceText(this): String {
+    let path: View<Option<String>> = this.path;
+    let url: View<Option<String>> = this.url;
+    let folder: View<Option<String>> = this.folder;
+
+    if (path is .Some(found)) {
+      return "path {found}";
+    }
+
+    if (url is .Some(address)) {
+      if (folder is .Some(inner)) {
+        return "{address} ({inner})";
+      }
+
+      return address.clone();
+    }
+
+    return String.new();
+  }
+
+  // The version as a person reads it: `1.2.0`, `commit 1a2b3c4`, or the
+  // path.
+  let versionText(this): String {
+    let version: View<Option<String>> = this.version;
+    let commit: View<Option<String>> = this.commit;
+    let path: View<Option<String>> = this.path;
+
+    if (version is .Some(found)) {
+      return found.clone();
+    }
+
+    if (commit is .Some(id)) {
+      let short = Option.unwrap(id.slice(0, Math.min(7, String.len(id))));
+      return "commit {short}";
+    }
+
+    if (path is .Some(found)) {
+      return "(path {found})";
+    }
+
+    return String.new();
+  }
+}
+
+// The lock a JSON value holds: an object with `packages` alone.
+let lockOfJson(json: Json): Option<Lock> {
+  let mut lock = Lock.empty();
+  let .Object { fields } = json else { return Option.None; };
+
+  for (let field in fields) {
+    if (field.key != "packages") {
+      return Option.None;
+    }
+
+    let value: View<Json> = field.value;
+    let .Array { items } = value else { return Option.None; };
+
+    for (let item in items) {
+      let .Some(entry) = lockedOfJson(item) else { return Option.None; };
+      Vec.push(mut lock.packages, move entry);
+    }
+  }
+
+  return Option.Some { value: lock };
+}
+
+// One package of the lock: `name` and the known fields, nothing else.
+let lockedOfJson(item: Json): Option<LockedPackage> {
+  let .Object { fields } = item else { return Option.None; };
+  let mut package = LockedPackage.new(String.new());
+  let mut named = false;
+
+  for (let field in fields) {
+    if (!setField(mut package, field.key, field.value)) {
+      return Option.None;
+    }
+
+    if (field.key == "name") {
+      named = true;
+    }
+  }
+
+  if (!named) {
+    return Option.None;
+  }
+
+  return Option.Some { value: package };
+}
+
+// Sets the package's field `key` from its JSON; `false` for a field the
+// lock doesn't have or a value of the wrong type.
+let setField(mut package: LockedPackage, key: str, value: Json): bool {
+  if (key == "name") {
+    let .Text { value: text } = value else { return false; };
+    package.name = text.clone();
+    return true;
+  }
+
+  if (key == "dependencies") {
+    let .Array { items } = value else { return false; };
+
+    for (let name in items) {
+      let .Text { value: text } = name else { return false; };
+      Vec.push(mut package.dependencies, text.clone());
+    }
+
+    return true;
+  }
+
+  let .Some(text) = optionalText(value) else { return false; };
+
+  if (key == "path") {
+    package.path = text;
+    return true;
+  }
+
+  if (key == "url") {
+    package.url = text;
+    return true;
+  }
+
+  if (key == "folder") {
+    package.folder = text;
+    return true;
+  }
+
+  if (key == "version") {
+    package.version = text;
+    return true;
+  }
+
+  if (key == "commit") {
+    package.commit = text;
+    return true;
+  }
+
+  if (key == "hash") {
+    package.hash = text;
+    return true;
+  }
+
+  return false;
+}
+
+// A field that is a text or `null`; `None` for any other value.
+let optionalText(value: Json): Option<Option<String>> {
+  return match (value) {
+    | Null => { Option.Some { value: Option.None } }
+    | Text { value: text } => { Option.Some { value: Option.Some { value: text.clone() } } }
+    | Bool { value: _ } => { Option.None }
+    | Int { value: _ } => { Option.None }
+    | UInt { value: _ } => { Option.None }
+    | Float { value: _ } => { Option.None }
+    | Array { items: _ } => { Option.None }
+    | Object { fields: _ } => { Option.None }
+  };
+}
+
+// The object of one package: its fields in order, those with no value left
+// out except `dependencies`.
+let packageJson(package: LockedPackage): Json {
+  let mut fields: Vec<JsonField> = Vec.new();
+  Vec.push(mut fields, JsonField { key: String.from("name"); value: Json.Text { value: package.name.clone() } });
+  pushText(mut fields, "path", package.path);
+  pushText(mut fields, "url", package.url);
+  pushText(mut fields, "folder", package.folder);
+  pushText(mut fields, "version", package.version);
+  pushText(mut fields, "commit", package.commit);
+  pushText(mut fields, "hash", package.hash);
+  let mut names: Vec<Json> = Vec.new();
+
+  for (let name in package.dependencies) {
+    Vec.push(mut names, Json.Text { value: name.clone() });
+  }
+
+  Vec.push(mut fields, JsonField { key: String.from("dependencies"); value: Json.Array { items: names } });
+  return Json.Object { fields: fields };
+}
+
+let pushText(mut fields: Vec<JsonField>, key: str, value: Option<String>): unit {
+  if (value is .Some(text)) {
+    Vec.push(mut fields, JsonField { key: String.from(key); value: Json.Text { value: text.clone() } });
+  }
+}

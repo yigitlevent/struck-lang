@@ -200,47 +200,47 @@ pub const PRELUDE_LAYERS: [&str; LAYER_COUNT] = [
 /// The prelude's declarations: the layer files of `stl/types/core/`, joined
 /// in the order of [`PRELUDE_LAYERS`].
 const PRELUDE_SOURCE: &str = concat!(
-    include_str!("../../stl/types/core/core.srd"),
-    include_str!("../../stl/types/core/alloc.srd"),
-    include_str!("../../stl/types/core/collections.srd"),
-    include_str!("../../stl/types/core/io.srd"),
-    include_str!("../../stl/types/core/concurrent.srd"),
-    include_str!("../../stl/types/core/net.srd"),
-    include_str!("../../stl/types/core/json.srd"),
+    include_str!("../../compiler/assets/stl/types/core/core.srd"),
+    include_str!("../../compiler/assets/stl/types/core/alloc.srd"),
+    include_str!("../../compiler/assets/stl/types/core/collections.srd"),
+    include_str!("../../compiler/assets/stl/types/core/io.srd"),
+    include_str!("../../compiler/assets/stl/types/core/concurrent.srd"),
+    include_str!("../../compiler/assets/stl/types/core/net.srd"),
+    include_str!("../../compiler/assets/stl/types/core/json.srd"),
 );
 
 /// The prelude's method bodies: the layer files of `stl/src/core/`, joined
 /// in the same order.
 const PRELUDE_CODE: &str = concat!(
-    include_str!("../../stl/src/core/core.sr"),
-    include_str!("../../stl/src/core/alloc.sr"),
-    include_str!("../../stl/src/core/collections.sr"),
-    include_str!("../../stl/src/core/io.sr"),
-    include_str!("../../stl/src/core/concurrent.sr"),
-    include_str!("../../stl/src/core/net.sr"),
-    include_str!("../../stl/src/core/json.sr"),
+    include_str!("../../compiler/assets/stl/src/core/core.sr"),
+    include_str!("../../compiler/assets/stl/src/core/alloc.sr"),
+    include_str!("../../compiler/assets/stl/src/core/collections.sr"),
+    include_str!("../../compiler/assets/stl/src/core/io.sr"),
+    include_str!("../../compiler/assets/stl/src/core/concurrent.sr"),
+    include_str!("../../compiler/assets/stl/src/core/net.sr"),
+    include_str!("../../compiler/assets/stl/src/core/json.sr"),
 );
 
 /// Each layer's declarations, in the order of [`PRELUDE_LAYERS`].
 pub(super) const SCHEMA_LAYERS: [&str; LAYER_COUNT] = [
-    include_str!("../../stl/types/core/core.srd"),
-    include_str!("../../stl/types/core/alloc.srd"),
-    include_str!("../../stl/types/core/collections.srd"),
-    include_str!("../../stl/types/core/io.srd"),
-    include_str!("../../stl/types/core/concurrent.srd"),
-    include_str!("../../stl/types/core/net.srd"),
-    include_str!("../../stl/types/core/json.srd"),
+    include_str!("../../compiler/assets/stl/types/core/core.srd"),
+    include_str!("../../compiler/assets/stl/types/core/alloc.srd"),
+    include_str!("../../compiler/assets/stl/types/core/collections.srd"),
+    include_str!("../../compiler/assets/stl/types/core/io.srd"),
+    include_str!("../../compiler/assets/stl/types/core/concurrent.srd"),
+    include_str!("../../compiler/assets/stl/types/core/net.srd"),
+    include_str!("../../compiler/assets/stl/types/core/json.srd"),
 ];
 
 /// Each layer's method bodies, in the order of [`PRELUDE_LAYERS`].
 const CODE_LAYERS: [&str; LAYER_COUNT] = [
-    include_str!("../../stl/src/core/core.sr"),
-    include_str!("../../stl/src/core/alloc.sr"),
-    include_str!("../../stl/src/core/collections.sr"),
-    include_str!("../../stl/src/core/io.sr"),
-    include_str!("../../stl/src/core/concurrent.sr"),
-    include_str!("../../stl/src/core/net.sr"),
-    include_str!("../../stl/src/core/json.sr"),
+    include_str!("../../compiler/assets/stl/src/core/core.sr"),
+    include_str!("../../compiler/assets/stl/src/core/alloc.sr"),
+    include_str!("../../compiler/assets/stl/src/core/collections.sr"),
+    include_str!("../../compiler/assets/stl/src/core/io.sr"),
+    include_str!("../../compiler/assets/stl/src/core/concurrent.sr"),
+    include_str!("../../compiler/assets/stl/src/core/net.sr"),
+    include_str!("../../compiler/assets/stl/src/core/json.sr"),
 ];
 
 /// The layers each layer's text names, so that loading it loads them too

@@ -362,7 +362,7 @@ fn accepts_every_design_link() {
 fn accepts_every_cited_section() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
-    for folder in ["src", "stl", "runtime", "tests", "editors"] {
+    for folder in ["src", "compiler/assets", "tests", "editors"] {
         files_with(
             &root.join(folder),
             &["rs", "sr", "srd", "c", "h", "ts", "md"],

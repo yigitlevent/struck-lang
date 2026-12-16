@@ -866,13 +866,15 @@ fn rejects_a_cargo_crate_without_a_manifest_as_a_project() {
 }
 
 /// A copy of the compiler's crate, as far as the server looks: a
-/// `Cargo.toml` and the prelude's layer files, with `schema` and `code`
+/// `Cargo.toml`, the project `compiler/` and the prelude's layer files in
+/// its `assets/stl/`, with `schema` and `code`
 /// added to the `alloc` layer's two, which are in the middle of the
 /// prelude's text. Gives those two files' text.
 fn compiler_crate(label: &str, schema: &str, code: &str) -> (TempProject, String, String) {
     let folder = TempProject::new(label);
     folder.write("Cargo.toml", "[package]\nname = \"compiler\"\n");
-    let stl = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("stl");
+    folder.write("compiler/struck.json", "{}");
+    let stl = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("compiler/assets/stl");
     let mut alloc = (String::new(), String::new());
     for layer in crate::project::PRELUDE_LAYERS {
         for (file, added, kept) in [
@@ -886,14 +888,14 @@ fn compiler_crate(label: &str, schema: &str, code: &str) -> (TempProject, String
                 text.push_str(added);
                 kept.clone_from(&text);
             }
-            folder.write(&format!("stl/{file}"), &text);
+            folder.write(&format!("compiler/assets/stl/{file}"), &text);
         }
     }
     (folder, alloc.0, alloc.1)
 }
 
 fn layer_uri(folder: &TempProject, file: &str) -> String {
-    super::uri::file_uri(&folder.path().join("stl").join(file))
+    super::uri::file_uri(&folder.path().join("compiler/assets/stl").join(file))
 }
 
 // The compiler's own prelude is checked as the prelude, from the editor's

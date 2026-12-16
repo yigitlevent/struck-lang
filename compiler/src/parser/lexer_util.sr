@@ -1,0 +1,558 @@
+impl Parser = {
+  let error(mut this, code: str, move message: String, move range: SourceRange): unit {
+    Vec.push(mut this.diagnostics, Diagnostic.error(code, move message, move range));
+  }
+
+  let binary(mut this, operator: BinaryOperator, move left: Expression, move right: Expression): Expression {
+    let id = this.nodeId();
+    let span = Span { start: left.span.start; end: right.span.end };
+
+    return Expression {
+      id: id;
+      span: span;
+      kind: ExpressionKind.Binary {
+        operator: operator;
+        left: Box.new(move left);
+        right: Box.new(move right);
+      };
+    };
+  }
+
+  let takeIdentifier(mut this): Option<String> {
+    if (!(this.current().kind == TokenKind.Identifier)) {
+      return Option.None;
+    }
+
+    let name = this.bump().span;
+    let text = this.source.slice(name) |> try;
+    return Option.Some { value: String.from(text) };
+  }
+
+  let expectIdentifier(mut this, message: str): Option<(String, Span)> {
+    let span = this.current().span;
+    let name = this.takeIdentifier();
+
+    let .Some { value } = name else {
+      this.unexpectedName(message);
+      return Option.None;
+    };
+
+    return Option.Some { value: (value, span) };
+  }
+
+  let expectMemberName(mut this, message: str): Option<(String, Span)> {
+    if (this.atKeyword(Keyword.From)) {
+      let span = this.bump().span;
+      return Option.Some { value: (String.from("from"), span) };
+    }
+
+    return this.expectIdentifier(message);
+  }
+
+  let takeParameterMode(mut this): (ParameterMode, bool) {
+    if (this.takeKeyword(Keyword.Mut)) {
+      return (ParameterMode.Mut, false);
+    }
+
+    if (this.takeKeyword(Keyword.Move)) {
+      let mutable = this.takeKeyword(Keyword.Mut);
+      return (ParameterMode.Move, mutable);
+    }
+
+    return (ParameterMode.Read, false);
+  }
+
+  let parameterType(mut this, mode: ParameterMode, name: str, nameSpan: Span, move ty: Option<TypeExpression>): Option<TypeExpression> {
+    let mut result = ty;
+
+    if (Option.isNone(result) && name == "this" && mode != ParameterMode.Read) {
+      let mut path: Vec<String> = Vec.new();
+      Vec.push(mut path, String.from("Self"));
+
+      result = Option.Some {
+        value: TypeExpression {
+          package: Option.None;
+          id: this.nodeId();
+          path: path;
+          arguments: Vec.new();
+          associated: Vec.new();
+          references: Vec.new();
+          callable: Option.None;
+          dynamic: false;
+          effects: EffectSet.empty();
+          capabilities: Capabilities { send: false; sync: false };
+          constant: Option.None;
+          tuple: false;
+          pathSpan: nameSpan;
+          span: nameSpan;
+        };
+      };
+    }
+
+    if (result is Some { value: inner }) {
+      this.referenceInParameter(mode, Option.Some { value: nameSpan }, inner);
+    }
+
+    let .Some { value: made } = result else { return Option.None; };
+    let mut done = made;
+
+    if (mode == ParameterMode.Mut) {
+      Vec.insert(mut done.references, 0, ReferenceKind.Mutable);
+    }
+
+    return Option.Some { value: done };
+  }
+
+  let viewInParameter(mut this, mode: ParameterMode, nameSpan: Option<Span>, ty: TypeExpression, first: ReferenceKind): bool {
+    let text = this.source.slice(ty.span) |> Option.unwrapOr("");
+    let mut open = 0;
+    let mut found = false;
+
+    let prefixes: Array<str, 3> = ["View<", "ViewMut<", "SliceMut<"];
+
+    for (let prefix in prefixes) {
+      if (!found && text.startsWith(prefix)) {
+        open = String.len(prefix);
+        found = true;
+      }
+    }
+
+    if (!found) {
+      return false;
+    }
+
+    // `s: SliceMut<T>` becomes `mut s: Slice<T>`.
+    let slice = text.startsWith("SliceMut<");
+    let range = this.source.range(ty.span);
+    let mut diagnostic = Diagnostic.error("T0084", String.from("a view type is a result, never a parameter: a parameter reads its argument, and `mut` before its name lets it write"), range.clone());
+
+    if (mode == ParameterMode.Read && text.endsWith(">")) {
+      let inside = text.slice(open, String.len(text) - 1) |> Option.unwrapOr("");
+      let inner = inside.trim();
+
+      let replacement = if (slice) {
+        "Slice<{inner}>"
+      }
+      else {
+        String.from(inner)
+      };
+
+      let mut edits: Vec<TextEdit> = Vec.new();
+      Vec.push(mut edits, TextEdit { range: range.clone(); replacement: replacement });
+
+      if (first == ReferenceKind.Mutable) {
+        if (nameSpan is Some { value: name }) {
+          Vec.push(mut edits, TextEdit {
+            range: this.source.range(Span { start: name.start; end: name.start });
+            replacement: String.from("mut ");
+          });
+        }
+        else {
+          let mut prefixed = String.from("mut ");
+          String.push(mut prefixed, edits[0].replacement);
+          edits[0].replacement = prefixed;
+        }
+      }
+
+      let label = if (slice) {
+        String.from("write `mut` and `Slice`")
+      }
+      else {
+        String.from("remove `View`")
+      };
+
+      Vec.push(mut diagnostic.repairs, Repair {
+        label: label;
+        certainty: RepairCertainty.Proven;
+        edits: edits;
+      });
+    }
+
+    Vec.push(mut this.diagnostics, move diagnostic);
+    return true;
+  }
+
+  let viewMutOfSlice(mut this, span: Span, viewed: TypeExpression): unit {
+    let isSlice =
+      Vec.len(viewed.references) == 0
+      && !viewed.dynamic
+      && Vec.len(viewed.arguments) == 1
+      && Vec.len(viewed.path) == 1
+      && viewed.path[0] == "Slice";
+
+    if (!isSlice) {
+      return;
+    }
+
+    let element = this.source.slice(viewed.arguments[0].span) |> Option.unwrapOr("");
+    let range = this.source.range(span);
+    let mut diagnostic = Diagnostic.error("T0097", "a writable view of a slice is `SliceMut<{element}>`, not `ViewMut<Slice<{element}>>`", range.clone());
+
+    let mut edits: Vec<TextEdit> = Vec.new();
+    Vec.push(mut edits, TextEdit { range: range; replacement: "SliceMut<{element}>" });
+
+    Vec.push(mut diagnostic.repairs, Repair {
+      label: "write `SliceMut<{element}>`";
+      certainty: RepairCertainty.Proven;
+      edits: edits;
+    });
+
+    Vec.push(mut this.diagnostics, move diagnostic);
+  }
+
+  let referenceInParameter(mut this, mode: ParameterMode, nameSpan: Option<Span>, ty: TypeExpression): unit {
+    if (Vec.len(ty.references) == 0) {
+      return;
+    }
+
+    let first = ty.references[0];
+
+    if (this.viewInParameter(mode, nameSpan, ty, first)) {
+      return;
+    }
+
+    let ampersand = Span { start: ty.span.start; end: ty.span.start + 1 };
+    this.oldForm(ampersand, "a type", "&");
+  }
+
+  let referenceInType(mut this, span: Span): unit {
+    let .Some(text) = this.source.slice(span) else { return; };
+
+    if (!text.startsWith("&")) {
+      return;
+    }
+
+    let ampersand = Span { start: span.start; end: span.start + 1 };
+    this.oldForm(ampersand, "a type", "&");
+  }
+
+  let oldForm(mut this, written: Span, expected: str, found: str): unit {
+    let range = this.source.range(written);
+    this.error("P0001", "expected {expected}, found `{found}`", move range);
+  }
+
+  let removedRef(mut this, pattern: bool): unit {
+    let span = this.bump().span;
+
+    let expected = if (pattern) {
+      "a pattern"
+    }
+    else {
+      "a name"
+    };
+
+    this.oldForm(span, expected, "ref");
+  }
+
+  let takeThisOrParamName(mut this): Option<(String, Span)> {
+    let token = this.current().clone();
+
+    if (token.kind == TokenKind.Keyword { keyword: Keyword.This }) {
+      this.bump();
+      return Option.Some { value: (String.from("this"), token.span) };
+    }
+
+    if (token.kind == TokenKind.Identifier) {
+      this.bump();
+      let name = this.source.slice(token.span) |> try;
+      return Option.Some { value: (String.from(name), token.span) };
+    }
+
+    this.unexpectedName("expected a parameter name");
+    return Option.None;
+  }
+
+  let takeSelfOrTypeName(mut this): Option<(String, Span)> {
+    let token = this.current().clone();
+
+    if (token.kind == TokenKind.Keyword { keyword: Keyword.SelfType }) {
+      this.bump();
+      return Option.Some { value: (String.from("Self"), token.span) };
+    }
+
+    if (token.kind == TokenKind.Identifier) {
+      let name = this.takeIdentifier() |> try;
+      return Option.Some { value: (name, token.span) };
+    }
+
+    this.unexpectedName("expected a type name");
+    return Option.None;
+  }
+
+  let atEof(this): bool { return this.current().kind is .Eof; }
+
+  let atKeyword(this, keyword: Keyword): bool {
+    return this.current().kind is .Keyword { keyword: found } && found == keyword;
+  }
+
+  let takeKeyword(mut this, keyword: Keyword): bool {
+    if (this.atKeyword(keyword)) {
+      this.bump();
+      return true;
+    }
+
+    return false;
+  }
+
+  let atSymbol(this, symbol: Symbol): bool {
+    return this.current().kind is .Symbol { symbol: found } && found == symbol;
+  }
+
+  let currentSymbol(this): Option<Symbol> {
+    let kind = this.current().kind.clone();
+    let .Symbol { symbol } = kind else { return Option.None; };
+    return Option.Some { value: symbol };
+  }
+
+  let takeSymbol(mut this, symbol: Symbol): Option<Token> {
+    if (this.atSymbol(symbol)) {
+      return Option.Some { value: this.bump() };
+    }
+
+    return Option.None;
+  }
+
+  let endDeclaration(mut this, message: str): unit {
+    if (this.previous().kind == TokenKind.Symbol { symbol: Symbol.RightBrace }) {
+      this.noSemicolonAfterBrace();
+    }
+    else {
+      this.expectSymbol(Symbol.Semicolon, message);
+    }
+  }
+
+  let noSemicolonAfterBrace(mut this): unit {
+    let taken = this.takeSymbol(Symbol.Semicolon);
+    let .Some { value: semicolon } = taken else { return; };
+    let range = this.source.range(semicolon.span);
+    let mut diagnostic = Diagnostic.error("P0024", String.from("no `;` after the `}` that ends a declaration or a match arm"), range.clone());
+
+    let mut edits: Vec<TextEdit> = Vec.new();
+    Vec.push(mut edits, TextEdit { range: range; replacement: String.new() });
+
+    Vec.push(mut diagnostic.repairs, Repair {
+      label: String.from("delete the `;`");
+      certainty: RepairCertainty.Proven;
+      edits: edits;
+    });
+
+    Vec.push(mut this.diagnostics, move diagnostic);
+  }
+
+  let expectSymbol(mut this, symbol: Symbol, message: str): bool {
+    if (Option.isSome(this.takeSymbol(symbol))) {
+      return true;
+    }
+
+    this.unexpected(message);
+    return false;
+  }
+
+  let expectClosingAngle(mut this, message: str): bool {
+    if (this.atSymbol(Symbol.GreaterEqual)) {
+      let span = this.current().span;
+      let split = span.start + 1;
+
+      this.tokens[this.position] = Token {
+        kind: TokenKind.Symbol { symbol: Symbol.Assign };
+        span: Span { start: split; end: span.end };
+      };
+
+      Vec.insert(mut this.tokens, this.position, Token {
+        kind: TokenKind.Symbol { symbol: Symbol.Greater };
+        span: Span { start: span.start; end: split };
+      });
+    }
+
+    return this.expectSymbol(Symbol.Greater, message);
+  }
+
+  let current(this): View<Token> {
+    let last = Vec.len(this.tokens) - 1;
+
+    if (this.position < last) {
+      return this.tokens[this.position];
+    }
+
+    return this.tokens[last];
+  }
+
+  // The token before the position: the current one at the first token of the
+  // file or of a part.
+  let previous(this): View<Token> {
+    if (this.position <= this.base) {
+      return this.current();
+    }
+
+    return this.tokens[this.position - 1];
+  }
+
+  let peekN(this, offset: usize): View<Token> {
+    let last = Vec.len(this.tokens) - 1;
+    let at = this.position + offset;
+
+    if (at < last) {
+      return this.tokens[at];
+    }
+
+    return this.tokens[last];
+  }
+
+  let bump(mut this): Token {
+    let token = this.current().clone();
+
+    if (!(token.kind == TokenKind.Eof)) {
+      this.position = this.position + 1;
+    }
+
+    return token;
+  }
+
+  let plainLiteralOnly(mut this, place: str): unit {
+    let token = this.current().clone();
+    let .InterpolatedString { pieces } = token.kind else { return; };
+    let range = this.source.range(token.span);
+    this.error("P0026", "{place} is a plain string literal and can't have parts; write `\\\{` for a brace", move range);
+
+    let mut text = String.new();
+
+    for (let piece in pieces) {
+      match (piece) {
+        | Text { text: written } => {
+            String.push(mut text, written);
+          }
+        | Part { span } => {
+            String.push(mut text, "\{");
+            String.push(mut text, this.source.slice(span) |> Option.unwrapOr(""));
+            String.push(mut text, "}");
+          }
+      };
+    }
+
+    this.tokens[this.position].kind = TokenKind.StringLiteral { value: text };
+  }
+
+  let unexpected(mut this, message: str): unit {
+    let range = this.source.range(this.current().span);
+    this.error("P0001", String.from(message), move range);
+  }
+
+  let unexpectedName(mut this, message: str): unit {
+    let token = this.current().clone();
+
+    if (!(token.kind is Keyword { keyword: _ })) {
+      this.unexpected(message);
+      return;
+    }
+
+    let word = this.source.slice(token.span) |> Option.unwrapOr("");
+    let range = this.source.range(token.span);
+    this.error("P0013", "`{word}` is a reserved keyword and cannot be used as a name; {message}", move range);
+    this.bump();
+  }
+
+  let unsupported(mut this, message: str): unit {
+    let range = this.source.range(this.current().span);
+    this.error("P0002", String.from(message), move range);
+  }
+
+  let synchronizeField(mut this): unit {
+    while (!this.atEof() && !this.atSymbol(Symbol.Semicolon) && !this.atSymbol(Symbol.RightBrace)) {
+      this.bump();
+    }
+
+    this.takeSymbol(Symbol.Semicolon);
+  }
+
+  let synchronizeDeclaration(mut this): unit {
+    let mut braces: usize = 0;
+
+    while (!this.atEof()) {
+      if (braces == 0 && this.atSymbol(Symbol.Semicolon)) {
+        this.bump();
+        return;
+      }
+
+      if (this.atSymbol(Symbol.LeftBrace)) {
+        braces = braces + 1;
+      }
+      else if (this.atSymbol(Symbol.RightBrace)) {
+        if (braces == 0) {
+          return;
+        }
+
+        braces = braces - 1;
+      }
+
+      this.bump();
+    }
+  }
+
+  let atStatementKeyword(this): bool {
+    return
+      this.atKeyword(Keyword.Let)
+      || this.atKeyword(Keyword.Return)
+      || this.atKeyword(Keyword.If)
+      || this.atKeyword(Keyword.For)
+      || this.atKeyword(Keyword.While);
+  }
+
+  let newlineBeforeCurrent(this): bool {
+    if (this.position == this.base) {
+      return false;
+    }
+
+    let gapStart = this.previous().span.end;
+    let gapEnd = this.current().span.start;
+    let between = this.source.slice(Span { start: gapStart; end: gapEnd });
+
+    if (between is Some { value: text }) {
+      return text.contains("\n");
+    }
+
+    return false;
+  }
+
+  let atDeclarationStart(this): bool {
+    return
+      this.atSymbol(Symbol.At)
+      || this.atKeyword(Keyword.Export)
+      || this.atKeyword(Keyword.Type)
+      || this.atKeyword(Keyword.Let)
+      || this.atKeyword(Keyword.Impl)
+      || this.atKeyword(Keyword.Import)
+      || this.atKeyword(Keyword.Extern)
+      || this.atKeyword(Keyword.Trait)
+      || this.atKeyword(Keyword.Const)
+      || this.atKeyword(Keyword.Table);
+  }
+
+  let synchronizeStatement(mut this): unit {
+    let mut braces: usize = 0;
+
+    while (!this.atEof()) {
+      if (braces == 0) {
+        if (Option.isSome(this.takeSymbol(Symbol.Semicolon))) {
+          return;
+        }
+
+        if (this.atSymbol(Symbol.RightBrace)) {
+          return;
+        }
+
+        if (this.atStatementKeyword() && this.newlineBeforeCurrent()) {
+          return;
+        }
+      }
+
+      if (this.atSymbol(Symbol.LeftBrace)) {
+        braces = braces + 1;
+      }
+      else if (this.atSymbol(Symbol.RightBrace) && braces > 0) {
+        braces = braces - 1;
+      }
+
+      this.bump();
+    }
+  }
+}

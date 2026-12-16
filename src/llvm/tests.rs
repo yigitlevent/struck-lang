@@ -182,3 +182,25 @@ fn accepts_atomic_forms_as_one_llvm_instruction_each() {
         assert!(text.contains(needed), "missing `{needed}` in:\n{text}");
     }
 }
+
+#[test]
+fn accepts_the_tag_as_the_discriminant_when_codes_count_from_zero() {
+    let module = crate::ir::parse_module(
+        "type %m.E = union repr(i32) { A = 0, B = 1, C = 2 }\n\
+         fn @g() -> u32 {\n\
+         \x20 let _0: %m.E\n\
+         \x20 let _1: u32\n\
+         bb0:\n\
+         \x20 _0 = variant %m.E B()\n\
+         \x20 _1 = discriminant _0\n\
+         \x20 return copy _1\n\
+         }\n",
+    )
+    .unwrap();
+    let text = emit(&module, "g", &|loc| format!("src/main.sr:{}:1", loc.start)).unwrap();
+    let body = text
+        .split("define")
+        .find(|part| part.contains("@\"g\"()"))
+        .unwrap();
+    assert!(!body.contains("select"), "no select chain in:\n{body}");
+}

@@ -196,3 +196,33 @@ fn accepts_a_sub_slice_argument_and_a_literal_compared_with_a_reference() {
     );
     assert_eq!(got, "1", "{got:?}");
 }
+
+// A field of the view a call returns is read in place: an `is` on it
+// leaves the value where it is, so a second call finds it (02 §06.01.06).
+#[test]
+fn accepts_testing_a_field_of_a_returned_view_twice() {
+    let got = returns(
+        "type K = | Word { text: String } | End;\n\
+         type T = { kind: K; }",
+        "let first(v: Vec<T>): View<T> { return v[0]; }\n\
+         let isWord(v: Vec<T>): bool { return first(v).kind is .Word { text: found } && String.len(found) > 0; }\n\
+         let main(): bool {\n\
+           let v: Vec<T> = Vec.from([T { kind: K.Word { text: String.from(\"a\") } }]);\n\
+           let once = isWord(v);\n\
+           return once && isWord(v);\n\
+         }",
+    );
+    assert!(got == "true", "both tests see the word: {got}");
+}
+
+// A method that takes `mut this` and assigns the whole of `this` writes
+// through the view, so the caller's value changes (02 §06.01.06).
+#[test]
+fn accepts_assigning_the_whole_of_a_mut_receiver() {
+    let got = returns(
+        "type Bits = nominal u8;\nimpl Bits = { when Copy; let add(mut this, bit: u8): unit; }",
+        "impl Bits = { let add(mut this, bit: u8): unit { this = Bits.from(u8.from(this) | bit); } }\n\
+         let main(): u8 { let mut b = Bits.from(1u8); b.add(4u8); return u8.from(b); }",
+    );
+    assert!(got == "5", "the caller sees both bits: {got}");
+}

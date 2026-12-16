@@ -1,0 +1,517 @@
+import lexer:helpers(digitValue, isDigit);
+
+
+// A small JSON parser that keeps each value's byte range, so manifest
+// diagnostics can point at the key or value at fault. A general JSON reader
+// gives only the position of syntax errors.
+
+// How deep arrays and objects may nest; a manifest needs three levels.
+let maxDepth(): usize { return 64; }
+
+impl ManifestJson = {
+  let kind(this): str {
+    return match (this) {
+      | Null               => { "null" }
+      | Bool { value: _ }  => { "a boolean" }
+      | Number             => { "a number" }
+      | String { value: _ } => { "a string" }
+      | Array { items: _ } => { "an array" }
+      | Object { members: _ } => { "an object" }
+    };
+  }
+}
+
+export let parseJson(text: str): Result<JsonNode, SyntaxError> {
+  let mut parser = JsonParser { text: String.from(text); at: 0 };
+  skipSpace(mut parser);
+  let node = readValue(mut parser, 0) |> try;
+  skipSpace(mut parser);
+
+  if (parser.at < String.len(parser.text)) {
+    return Result.Err { error: errorHere(parser, "expected the end of the file after the value") };
+  }
+
+  return Result.Ok { value: node };
+}
+
+let errorAt(p: JsonParser, at: usize, message: str): SyntaxError {
+  let length = String.len(p.text);
+  let mut start = at;
+
+  if (start > length) {
+    start = length;
+  }
+
+  let mut end = start;
+
+  if (start < length) {
+    end = start + 1;
+  }
+
+  return SyntaxError { start: u32.fromLossy(start); end: u32.fromLossy(end); message: String.from(message) };
+}
+
+let errorHere(p: JsonParser, message: str): SyntaxError {
+  return errorAt(p, p.at, message);
+}
+
+let peek(p: JsonParser): Option<u8> {
+  if (p.at < String.len(p.text)) {
+    return Option.Some { value: String.byteAt(p.text, p.at) };
+  }
+
+  return Option.None;
+}
+
+let hasByte(p: JsonParser, byte: u8): bool {
+  return p.at < String.len(p.text) && String.byteAt(p.text, p.at) == byte;
+}
+
+// Whether the text at the position starts with `word`.
+let startsWithAt(p: JsonParser, word: str): bool {
+  let mut at = p.at;
+
+  for (let byte in String.bytes(word)) {
+    if (at >= String.len(p.text) || String.byteAt(p.text, at) != byte) {
+      return false;
+    }
+
+    at = at + 1;
+  }
+
+  return true;
+}
+
+let skipSpace(mut p: JsonParser): unit {
+  let mut more = true;
+
+  while (more) {
+    let spaced = match (peek(p)) {
+      | Some { value: byte } => { byte == b' ' || byte == b'\t' || byte == b'\n' || byte == b'\r' }
+      | None                 => { false }
+    };
+
+    if (spaced) {
+      p.at = p.at + 1;
+    }
+    else {
+      more = false;
+    }
+  }
+}
+
+let nodeOf(p: JsonParser, start: usize, move value: ManifestJson): JsonNode {
+  return JsonNode { start: u32.fromLossy(start); end: u32.fromLossy(p.at); value: value };
+}
+
+let readValue(mut p: JsonParser, depth: usize): Result<JsonNode, SyntaxError> {
+  let start = p.at;
+  let .Some { value: byte } = peek(p) else {
+    return Result.Err { error: errorHere(p, "expected a value") };
+  };
+
+  if (byte == b'{') {
+    return object(mut p, depth + 1);
+  }
+
+  if (byte == b'[') {
+    return array(mut p, depth + 1);
+  }
+
+  if (byte == b'"') {
+    let text = string(mut p) |> try;
+    return Result.Ok { value: nodeOf(p, start, ManifestJson.String { value: text }) };
+  }
+
+  if (byte == b't') {
+    return literal(mut p, "true", ManifestJson.Bool { value: true });
+  }
+
+  if (byte == b'f') {
+    return literal(mut p, "false", ManifestJson.Bool { value: false });
+  }
+
+  if (byte == b'n') {
+    return literal(mut p, "null", ManifestJson.Null);
+  }
+
+  if (byte == b'-' || isDigit(byte)) {
+    return number(mut p);
+  }
+
+  return Result.Err { error: errorHere(p, "expected a value") };
+}
+
+let literal(mut p: JsonParser, word: str, move value: ManifestJson): Result<JsonNode, SyntaxError> {
+  let start = p.at;
+
+  if (!startsWithAt(p, word)) {
+    return Result.Err { error: errorHere(p, "expected a value") };
+  }
+
+  p.at = p.at + String.len(word);
+  return Result.Ok { value: nodeOf(p, start, move value) };
+}
+
+let digits(mut p: JsonParser): usize {
+  let start = p.at;
+  let mut more = true;
+
+  while (more) {
+    let digit = match (peek(p)) {
+      | Some { value: byte } => { isDigit(byte) }
+      | None                 => { false }
+    };
+
+    if (digit) {
+      p.at = p.at + 1;
+    }
+    else {
+      more = false;
+    }
+  }
+
+  return p.at - start;
+}
+
+let number(mut p: JsonParser): Result<JsonNode, SyntaxError> {
+  let start = p.at;
+
+  if (hasByte(p, b'-')) {
+    p.at = p.at + 1;
+  }
+
+  let first = p.at;
+  let integer = digits(mut p);
+
+  if (integer == 0) {
+    return Result.Err { error: errorHere(p, "expected a digit") };
+  }
+
+  if (integer > 1 && String.byteAt(p.text, first) == b'0') {
+    return Result.Err { error: errorAt(p, first, "a number can't start with 0") };
+  }
+
+  if (hasByte(p, b'.')) {
+    p.at = p.at + 1;
+    let fraction = digits(mut p);
+
+    if (fraction == 0) {
+      return Result.Err { error: errorHere(p, "expected a digit after `.`") };
+    }
+  }
+
+  if (hasByte(p, b'e') || hasByte(p, b'E')) {
+    p.at = p.at + 1;
+
+    if (hasByte(p, b'+') || hasByte(p, b'-')) {
+      p.at = p.at + 1;
+    }
+
+    let exponent = digits(mut p);
+
+    if (exponent == 0) {
+      return Result.Err { error: errorHere(p, "expected a digit in the exponent") };
+    }
+  }
+
+  return Result.Ok { value: nodeOf(p, start, ManifestJson.Number) };
+}
+
+// Four hex digits at the position, as their value.
+let hex4(mut p: JsonParser): Result<u32, SyntaxError> {
+  let mut code: u32 = 0;
+  let mut index: usize = 0;
+
+  while (index < 4) {
+    let at = p.at + index;
+    let digit: Option<u32> = if (at < String.len(p.text)) {
+      digitValue(String.byteAt(p.text, at))
+    }
+    else {
+      Option.None
+    };
+
+    let .Some { value: found } = digit else {
+      return Result.Err { error: errorHere(p, "expected four hex digits after `\\u`") };
+    };
+
+    code = code * 16 + found;
+    index = index + 1;
+  }
+
+  p.at = p.at + 4;
+  return Result.Ok { value: code };
+}
+
+// The UTF-8 bytes of the Unicode scalar `c`.
+let pushScalar(mut bytes: Vec<u8>, c: u32): unit {
+  if (c < 0x80) {
+    Vec.push(mut bytes, u8.fromLossy(c));
+  }
+  else if (c < 0x800) {
+    Vec.push(mut bytes, u8.fromLossy(0xC0 + c / 64));
+    Vec.push(mut bytes, u8.fromLossy(0x80 + c % 64));
+  }
+  else if (c < 0x10000) {
+    Vec.push(mut bytes, u8.fromLossy(0xE0 + c / 4096));
+    Vec.push(mut bytes, u8.fromLossy(0x80 + c / 64 % 64));
+    Vec.push(mut bytes, u8.fromLossy(0x80 + c % 64));
+  }
+  else {
+    Vec.push(mut bytes, u8.fromLossy(0xF0 + c / 262144));
+    Vec.push(mut bytes, u8.fromLossy(0x80 + c / 4096 % 64));
+    Vec.push(mut bytes, u8.fromLossy(0x80 + c / 64 % 64));
+    Vec.push(mut bytes, u8.fromLossy(0x80 + c % 64));
+  }
+}
+
+// The character an escape's letter stands for.
+let simpleEscape(byte: u8): Option<u32> {
+  if (byte == b'"') {
+    return Option.Some { value: 0x22 };
+  }
+
+  if (byte == b'\\') {
+    return Option.Some { value: 0x5C };
+  }
+
+  if (byte == b'/') {
+    return Option.Some { value: 0x2F };
+  }
+
+  if (byte == b'b') {
+    return Option.Some { value: 8 };
+  }
+
+  if (byte == b'f') {
+    return Option.Some { value: 12 };
+  }
+
+  if (byte == b'n') {
+    return Option.Some { value: 10 };
+  }
+
+  if (byte == b'r') {
+    return Option.Some { value: 13 };
+  }
+
+  if (byte == b't') {
+    return Option.Some { value: 9 };
+  }
+
+  return Option.None;
+}
+
+// A string, with the cursor on its opening quote.
+let string(mut p: JsonParser): Result<String, SyntaxError> {
+  let open = p.at;
+  p.at = p.at + 1;
+  let mut bytes: Vec<u8> = Vec.new();
+  let mut closed = false;
+
+  while (!closed) {
+    closed = stringStep(mut p, mut bytes, open) |> try;
+  }
+
+  return Result.Ok { value: String.fromUtf8Lossy(bytes) };
+}
+
+// One character or escape of a string; whether the closing quote came.
+let stringStep(mut p: JsonParser, mut bytes: Vec<u8>, open: usize): Result<bool, SyntaxError> {
+  let .Some { value: byte } = peek(p) else {
+    return Result.Err { error: errorAt(p, open, "this string has no closing `\"`") };
+  };
+
+  if (byte == b'"') {
+    p.at = p.at + 1;
+    return Result.Ok { value: true };
+  }
+
+  if (byte < 0x20) {
+    return Result.Err { error: errorHere(p, "a string can't hold a control character; escape it") };
+  }
+
+  if (byte == b'\\') {
+    escape(mut p, mut bytes) |> try;
+    return Result.Ok { value: false };
+  }
+
+  Vec.push(mut bytes, byte);
+  p.at = p.at + 1;
+  return Result.Ok { value: false };
+}
+
+// An escape, with the cursor on its backslash.
+let escape(mut p: JsonParser, mut bytes: Vec<u8>): Result<unit, SyntaxError> {
+  let at = p.at;
+  p.at = p.at + 1;
+
+  let .Some { value: byte } = peek(p) else {
+    return Result.Err { error: errorAt(p, at, "unknown escape") };
+  };
+
+  if (byte == b'u') {
+    p.at = p.at + 1;
+    let code = unicodeEscape(mut p, at) |> try;
+    pushScalar(mut bytes, code);
+    return Result.Ok { value: () };
+  }
+
+  let .Some { value: decoded } = simpleEscape(byte) else {
+    return Result.Err { error: errorAt(p, at, "unknown escape") };
+  };
+
+  p.at = p.at + 1;
+  pushScalar(mut bytes, decoded);
+  return Result.Ok { value: () };
+}
+
+// The scalar of a `\u` escape, with the cursor after the `u`; `at` is the
+// escape's backslash.
+let unicodeEscape(mut p: JsonParser, at: usize): Result<u32, SyntaxError> {
+  let high = hex4(mut p) |> try;
+  let mut code = high;
+
+  if (high >= 0xD800 && high < 0xDC00) {
+    if (!startsWithAt(p, "\\u")) {
+      return Result.Err { error: errorAt(p, at, "a surrogate `\\u` escape needs its pair") };
+    }
+
+    p.at = p.at + 2;
+    let low = hex4(mut p) |> try;
+
+    if (low < 0xDC00 || low >= 0xE000) {
+      return Result.Err { error: errorAt(p, at, "a surrogate `\\u` escape needs its pair") };
+    }
+
+    code = 0x10000 + (high - 0xD800) * 1024 + (low - 0xDC00);
+  }
+
+  if (code >= 0xD800 && code < 0xE000) {
+    return Result.Err { error: errorAt(p, at, "this `\\u` escape isn't a character") };
+  }
+
+  return Result.Ok { value: code };
+}
+
+let array(mut p: JsonParser, depth: usize): Result<JsonNode, SyntaxError> {
+  let start = p.at;
+
+  if (depth > maxDepth()) {
+    return Result.Err { error: errorHere(p, "the values nest too deeply") };
+  }
+
+  p.at = p.at + 1;
+  let mut items: Vec<JsonNode> = Vec.new();
+  skipSpace(mut p);
+
+  if (hasByte(p, b']')) {
+    p.at = p.at + 1;
+    return Result.Ok { value: nodeOf(p, start, ManifestJson.Array { items: items }) };
+  }
+
+  let mut more = true;
+
+  while (more) {
+    skipSpace(mut p);
+    let item = readValue(mut p, depth) |> try;
+    Vec.push(mut items, move item);
+    skipSpace(mut p);
+    more = separator(mut p, b']', "expected `,` or `]`") |> try;
+  }
+
+  return Result.Ok { value: nodeOf(p, start, ManifestJson.Array { items: items }) };
+}
+
+// After an item: whether a `,` came and another follows; `close` ends the
+// list, anything else is `message`.
+let separator(mut p: JsonParser, close: u8, message: str): Result<bool, SyntaxError> {
+  if (hasByte(p, b',')) {
+    p.at = p.at + 1;
+    return Result.Ok { value: true };
+  }
+
+  if (hasByte(p, close)) {
+    p.at = p.at + 1;
+    return Result.Ok { value: false };
+  }
+
+  return Result.Err { error: errorHere(p, message) };
+}
+
+let hasKey(members: Vec<JsonMember>, key: String): bool {
+  for (let member in members) {
+    if (member.key == key) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+let object(mut p: JsonParser, depth: usize): Result<JsonNode, SyntaxError> {
+  let start = p.at;
+
+  if (depth > maxDepth()) {
+    return Result.Err { error: errorHere(p, "the values nest too deeply") };
+  }
+
+  p.at = p.at + 1;
+  let mut members: Vec<JsonMember> = Vec.new();
+  skipSpace(mut p);
+
+  if (hasByte(p, b'}')) {
+    p.at = p.at + 1;
+    return Result.Ok { value: nodeOf(p, start, ManifestJson.Object { members: members }) };
+  }
+
+  let mut more = true;
+
+  while (more) {
+    let member = memberOf(mut p, depth, members) |> try;
+    Vec.push(mut members, move member);
+    skipSpace(mut p);
+    more = separator(mut p, b'}', "expected `,` or `}`") |> try;
+  }
+
+  return Result.Ok { value: nodeOf(p, start, ManifestJson.Object { members: members }) };
+}
+
+// One `"key": value` of an object, after the members already read.
+let memberOf(mut p: JsonParser, depth: usize, members: Vec<JsonMember>): Result<JsonMember, SyntaxError> {
+  skipSpace(mut p);
+
+  if (!hasByte(p, b'"')) {
+    return Result.Err { error: errorHere(p, "expected a key in quotes") };
+  }
+
+  let keyStart = p.at;
+  let key = string(mut p) |> try;
+  let keyEnd = p.at;
+
+  if (hasKey(members, key)) {
+    return Result.Err { error: SyntaxError {
+      start: u32.fromLossy(keyStart);
+      end: u32.fromLossy(keyEnd);
+      message: "`{key}` appears twice in this object";
+    } };
+  }
+
+  skipSpace(mut p);
+
+  if (!hasByte(p, b':')) {
+    return Result.Err { error: errorHere(p, "expected `:` after the key") };
+  }
+
+  p.at = p.at + 1;
+  skipSpace(mut p);
+  let member = readValue(mut p, depth) |> try;
+
+  return Result.Ok { value: JsonMember {
+    key: key;
+    keyStart: u32.fromLossy(keyStart);
+    keyEnd: u32.fromLossy(keyEnd);
+    value: member;
+  } };
+}

@@ -1,0 +1,605 @@
+import lexer(lex);
+
+
+// Blessing the conformance manifest: rewriting a fixture's pinned
+// `diagnostics`, `safety_fact_pairs`, `extern_items`, `effects` and `run`
+// from the real output, so nobody derives them by hand.
+//
+// `bless` is a pure function on text: it takes the manifest as written and
+// the freshly derived pins, and returns the manifest to write, in a stable
+// form (2-space indent, trailing newline, fixtures in their existing
+// order). Everything it is not asked to rewrite (`id`, `concern`, `mode`,
+// `source`, `layout_checks`) is carried over unchanged. It applies the same
+// shape rules as `assert_diagnostic_shape` in the conformance suite, so
+// blessing can never turn a valid fixture into one with diagnostics, or
+// leave an invalid fixture without any.
+//
+// Callers: the conformance suite with `STRUCK_BLESS=1` rewrites the checker
+// pins; the interpreter's run-pin test fills in the `run` pins of fixtures
+// that have a `run` key.
+
+// The concern folders whose fixtures must pin the declared effects of every
+// top-level function and impl method of their `src/main.sr`.
+export let effectPinConcerns(): Vec<String> {
+  let mut names: Vec<String> = Vec.new();
+  Vec.push(mut names, String.from("closure"));
+  Vec.push(mut names, String.from("generic"));
+  Vec.push(mut names, String.from("trait"));
+  Vec.push(mut names, String.from("pattern"));
+  Vec.push(mut names, String.from("effects"));
+  Vec.push(mut names, String.from("try"));
+  Vec.push(mut names, String.from("parallel"));
+  return names;
+}
+
+// The effects pins a fixture's `src/main.sr` needs, as manifest keys
+// `<module>.<name>`: every `let <name>(` or `let <name><` (a generic
+// parameter list) that declares a top-level function, and every one
+// directly inside an `impl` block, an impl method, whose name carries its
+// owner as `symbol.inspect` names it (`main.Bin.drop`). The source goes
+// through the lexer, so comments and strings declare nothing, and brace
+// depth tells a declaration from a function nested in a body, which is not
+// pinned. `let` bindings and `let mut` are not declarations.
+export let declaredEffectsPins(module: str, source: str): Vec<String> {
+  let .Ok { value: file } = SourceFile.new(String.from("src/main.sr"), String.from(source)) else {
+    return Vec.new();
+  };
+
+  let lexed = lex(file);
+
+  let mut scan = PinScan {
+    module: String.from(module);
+    source: String.from(source);
+    tokens: lexed.tokens;
+    pins: Vec.new();
+    depth: 0;
+    pendingOwner: Option.None;
+    implBody: Option.None;
+    pendingSection: false;
+    sectionBody: Option.None;
+  };
+
+  let mut at: usize = 0;
+
+  while (at < Vec.len(scan.tokens)) {
+    scanToken(mut scan, at);
+    at = at + 1;
+  }
+
+  return scan.pins;
+}
+
+let symbolAt(tokens: Vec<Token>, at: usize, symbol: Symbol): bool {
+  return at < Vec.len(tokens) && tokens[at].kind == TokenKind.Symbol { symbol: symbol };
+}
+
+let keywordAt(tokens: Vec<Token>, at: usize, keyword: Keyword): bool {
+  return at < Vec.len(tokens) && tokens[at].kind == TokenKind.Keyword { keyword: keyword };
+}
+
+// Whether the open `impl` block's body is at brace depth `depth`.
+let implBodyAt(scan: PinScan, depth: usize): bool {
+  return match (scan.implBody) {
+    | Some { value: (body, _) } => { body == depth }
+    | None                      => { false }
+  };
+}
+
+let sectionAt(scan: PinScan, depth: usize): bool {
+  return match (scan.sectionBody) {
+    | Some { value: body } => { body == depth }
+    | None                 => { false }
+  };
+}
+
+let scanToken(mut scan: PinScan, at: usize): unit {
+  if (symbolAt(scan.tokens, at, Symbol.LeftBrace)) {
+    openBrace(mut scan);
+  }
+  else if (symbolAt(scan.tokens, at, Symbol.RightBrace)) {
+    closeBrace(mut scan);
+  }
+  else if (keywordAt(scan.tokens, at, Keyword.When) && implBodyAt(scan, scan.depth)) {
+    scan.pendingSection = true;
+  }
+  else if (symbolAt(scan.tokens, at, Symbol.Semicolon)) {
+    scan.pendingSection = false;
+  }
+  else if (keywordAt(scan.tokens, at, Keyword.Impl) && scan.depth == 0) {
+    scan.pendingOwner = implOwner(scan.tokens, at + 1, scan.source);
+  }
+  else if (keywordAt(scan.tokens, at, Keyword.Let)) {
+    letPin(mut scan, at);
+  }
+}
+
+let openBrace(mut scan: PinScan): unit {
+  scan.depth = scan.depth + 1;
+  let mut pending: Option<String> = Option.None;
+
+  if (scan.pendingOwner is .Some(owner)) {
+    pending = Option.Some { value: owner.clone() };
+  }
+
+  scan.pendingOwner = Option.None;
+
+  if (Option.isSome(pending)) {
+    scan.implBody = Option.Some { value: (scan.depth, Option.unwrap(move pending)) };
+  }
+  else if (scan.pendingSection) {
+    scan.pendingSection = false;
+    scan.sectionBody = Option.Some { value: scan.depth };
+  }
+}
+
+let closeBrace(mut scan: PinScan): unit {
+  if (implBodyAt(scan, scan.depth)) {
+    scan.implBody = Option.None;
+  }
+
+  if (sectionAt(scan, scan.depth)) {
+    scan.sectionBody = Option.None;
+  }
+
+  if (scan.depth > 0) {
+    scan.depth = scan.depth - 1;
+  }
+}
+
+// A `let` that declares a function: its name and a `(` or `<` after it.
+let letPin(mut scan: PinScan, at: usize): unit {
+  if (at + 2 >= Vec.len(scan.tokens)) {
+    return;
+  }
+
+  if (scan.tokens[at + 1].kind != TokenKind.Identifier) {
+    return;
+  }
+
+  if (!symbolAt(scan.tokens, at + 2, Symbol.LeftParen) && !symbolAt(scan.tokens, at + 2, Symbol.Less)) {
+    return;
+  }
+
+  let name = tokenText(scan.source, scan.tokens[at + 1]);
+  let pin = pinOf(scan, name);
+
+  if (Option.isNone(pin)) {
+    return;
+  }
+
+  let text = Option.unwrap(move pin);
+
+  if (!listed(scan.pins, text)) {
+    Vec.push(mut scan.pins, move text);
+  }
+}
+
+// The pin of the function `name` at the scan's place, or `None` where it
+// is nested in a body.
+let pinOf(scan: PinScan, name: str): Option<String> {
+  if (scan.implBody is .Some { value: (body, owner) }) {
+    if (body == scan.depth || sectionAt(scan, scan.depth)) {
+      return Option.Some { value: "{scan.module}.{owner}.{name}" };
+    }
+
+    return Option.None;
+  }
+
+  if (scan.depth == 0) {
+    return Option.Some { value: "{scan.module}.{name}" };
+  }
+
+  return Option.None;
+}
+
+let listed(names: Vec<String>, name: str): bool {
+  for (let known in names) {
+    if (known == name) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+let tokenText(source: str, token: Token): String {
+  let text = source.slice(usize.fromLossy(token.span.start), usize.fromLossy(token.span.end));
+  return String.from(Option.expect(text, "a token is whole characters"));
+}
+
+// The target type of an `impl` head (the tokens from `begin` on, after
+// `impl`), without its generic arguments: `Bin` in `impl Bin`, `Pair` in
+// `impl<T> Pair<T>`, and the `for` target of a trait implementation,
+// `Circle` in `impl Shape for Circle`. The head ends at its `=`, `{` or
+// `where`.
+let implOwner(tokens: Vec<Token>, begin: usize, source: str): Option<String> {
+  let mut scan = OwnerScan { angle: 0; first: Option.None; afterFor: false; owner: Option.None; done: false };
+  let mut at = begin;
+
+  while (!scan.done && at < Vec.len(tokens)) {
+    ownerStep(mut scan, tokens, at, source);
+    at = at + 1;
+  }
+
+  if (Option.isSome(scan.owner)) {
+    return scan.owner;
+  }
+
+  return scan.first;
+}
+
+let ownerStep(mut scan: OwnerScan, tokens: Vec<Token>, at: usize, source: str): unit {
+  if (symbolAt(tokens, at, Symbol.Less)) {
+    scan.angle = scan.angle + 1;
+  }
+  else if (symbolAt(tokens, at, Symbol.Greater)) {
+    if (scan.angle > 0) {
+      scan.angle = scan.angle - 1;
+    }
+  }
+  else if (scan.angle > 0) {
+    return;
+  }
+  else if (symbolAt(tokens, at, Symbol.Assign) || symbolAt(tokens, at, Symbol.LeftBrace) || keywordAt(tokens, at, Keyword.Where)) {
+    scan.done = true;
+  }
+  else if (keywordAt(tokens, at, Keyword.For)) {
+    scan.afterFor = true;
+  }
+  else if (tokens[at].kind == TokenKind.Identifier && scan.afterFor) {
+    scan.owner = Option.Some { value: tokenText(source, tokens[at]) };
+    scan.done = true;
+  }
+  else if (tokens[at].kind == TokenKind.Identifier && Option.isNone(scan.first)) {
+    scan.first = Option.Some { value: tokenText(source, tokens[at]) };
+  }
+}
+
+// The effects pins a fixture's source needs but its manifest does not pin.
+// If the fixture misses one, the names are in it, in scan order.
+export let missingEffectsPins(effects: Option<Json>, module: str, source: str): Vec<String> {
+  let mut pinned: Vec<String> = Vec.new();
+
+  if (effects is .Some(value)) {
+    if (value is Object { fields: fields }) {
+      for (let field in fields) {
+        Vec.push(mut pinned, field.key.clone());
+      }
+    }
+  }
+
+  let mut missing: Vec<String> = Vec.new();
+
+  let declared = declaredEffectsPins(module, source);
+
+  for (let pin in declared) {
+    if (!listed(pinned, pin)) {
+      Vec.push(mut missing, pin.clone());
+    }
+  }
+
+  return missing;
+}
+
+// The index of the first `.` of `text`.
+let firstDot(text: str): Option<usize> {
+  let mut at: usize = 0;
+
+  while (at < String.len(text)) {
+    if (String.byteAt(text, at) == b'.') {
+      return Option.Some { value: at };
+    }
+
+    at = at + 1;
+  }
+
+  return Option.None;
+}
+
+// A manifest effects key `<module>.<name>` as the target of a
+// `symbol.inspect` request: the module, the name, and the kind. A method's
+// name carries a `.` after its owner, so its kind is `method`; anything else
+// is a `function`.
+export let effectsPinTarget(key: str): Option<(String, String, String)> {
+  let dot = firstDot(key) |> try;
+  let module = String.from(Option.expect(key.slice(0, dot), "a piece before an ASCII dot is whole characters"));
+  let name = String.from(Option.expect(key.slice(dot + 1, String.len(key)), "a piece after an ASCII dot is whole characters"));
+  let kind = if (Option.isSome(firstDot(name))) {
+    String.from("method")
+  }
+  else {
+    String.from("function")
+  };
+
+  return Option.Some { value: (module, name, kind) };
+}
+
+// Whether the fixture `id` is one this run checks: every fixture, or with
+// `STRUCK_CONFORMANCE_ONLY` set, those whose id starts with one of its
+// comma-separated prefixes (`pipelines-valid-try,views-`).
+export let selected(id: str): bool {
+  let .Some { value: only } = Env.get("STRUCK_CONFORMANCE_ONLY") else {
+    return true;
+  };
+
+  if (String.len(only.trim()) == 0) {
+    return true;
+  }
+
+  for (let part in String.split(only, ",")) {
+    let prefix = String.from(part.trim());
+
+    if (String.len(prefix) > 0 && id.startsWith(prefix)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// The fields of a JSON object; `message` is the panic when it is not one.
+let objectFields(move json: Json, message: str): Vec<JsonField> {
+  return match (json) {
+    | Object { fields }  => { fields }
+    | Null               => { panic(message) }
+    | Bool { value: _ }  => { panic(message) }
+    | Int { value: _ }   => { panic(message) }
+    | UInt { value: _ }  => { panic(message) }
+    | Float { value: _ } => { panic(message) }
+    | Text { value: _ }  => { panic(message) }
+    | Array { items: _ } => { panic(message) }
+  };
+}
+
+// The items of a JSON array; `message` is the panic when it is not one.
+let arrayItems(move json: Json, message: str): Vec<Json> {
+  return match (json) {
+    | Array { items }      => { items }
+    | Null                 => { panic(message) }
+    | Bool { value: _ }    => { panic(message) }
+    | Int { value: _ }     => { panic(message) }
+    | UInt { value: _ }    => { panic(message) }
+    | Float { value: _ }   => { panic(message) }
+    | Text { value: _ }    => { panic(message) }
+    | Object { fields: _ } => { panic(message) }
+  };
+}
+
+// `project` with its field `key` set to `value`: replaced where it is, or
+// added at the end.
+let setField(move project: Json, key: str, move value: Json): Json {
+  let mut fields = objectFields(move project, "a fixture of the manifest is a JSON object");
+  let mut at: Option<usize> = Option.None;
+  let mut index: usize = 0;
+
+  while (index < Vec.len(fields)) {
+    if (Option.isNone(at) && fields[index].key == key) {
+      at = Option.Some { value: index };
+    }
+
+    index = index + 1;
+  }
+
+  if (at is .Some(position)) {
+    let old = Vec.remove(mut fields, position);
+    Vec.insert(mut fields, position, JsonField { key: old.key; value: value });
+  }
+  else {
+    Vec.push(mut fields, JsonField { key: String.from(key); value: value });
+  }
+
+  return Json.Object { fields: fields };
+}
+
+// `project` with the field `key` set to the pin, when there is one.
+let setPin(move project: Json, key: str, move pin: Option<Json>): Json {
+  let .Some { value: value } = pin else {
+    return project;
+  };
+
+  return setField(move project, key, move value);
+}
+
+let applyPins(move project: Json, move entry: FixtureActual): Json {
+  let mut updated = project;
+  updated = setPin(move updated, "diagnostics", move entry.diagnostics);
+  updated = setPin(move updated, "safety_fact_pairs", move entry.safetyFactPairs);
+  updated = setPin(move updated, "extern_items", move entry.externItems);
+  updated = setPin(move updated, "run", move entry.run);
+  updated = setPin(move updated, "effects", move entry.effects);
+  return updated;
+}
+
+// The text of the field `key`, or an empty text.
+let textField(project: Json, key: str): String {
+  if (project.get(key) is .Some(found)) {
+    if (found.asText() is .Some(text)) {
+      return String.from(text);
+    }
+  }
+
+  return String.new();
+}
+
+let blessProject(move project: Json, mut actual: OrderedMap<String, FixtureActual>, mut seen: usize): Json {
+  let id = textField(project, "id");
+  let mut updated = project;
+  let entry = OrderedMap.remove(mut actual, id.clone());
+
+  if (Option.isSome(entry)) {
+    seen = seen + 1;
+    updated = applyPins(move updated, Option.unwrap(move entry));
+  }
+
+  assertShape(id, updated);
+  return updated;
+}
+
+// Rewrites the manifest's pins from `actual` and returns the text to write.
+// Rust borrows `actual` and clones the pins; here the function owns it and
+// takes each fixture's pins out. Panics when the result would violate the
+// suite's shape rules, or when an actual entry names a fixture the manifest
+// does not list.
+export let bless(manifestText: str, move mut actual: OrderedMap<String, FixtureActual>): String {
+  let parsed = Json.parse(manifestText);
+
+  if (parsed is .Err(error)) {
+    panic("invalid manifest: {error}");
+  }
+
+  let listedCount = OrderedMap.len(actual);
+  let mut source = objectFields(Result.unwrap(move parsed), "the manifest must list projects");
+  let mut fields: Vec<JsonField> = Vec.new();
+  let mut found = false;
+  let mut seen: usize = 0;
+
+  for (let field in Vec.drain(mut source)) {
+    if (field.key == "projects") {
+      found = true;
+      let items = arrayItems(move field.value, "the manifest must list projects");
+      let mut blessed: Vec<Json> = Vec.new();
+
+      let mut pending = items;
+
+      for (let project in Vec.drain(mut pending)) {
+        Vec.push(mut blessed, blessProject(move project, mut actual, mut seen));
+      }
+
+      Vec.push(mut fields, JsonField { key: field.key; value: Json.Array { items: blessed } });
+    }
+    else {
+      Vec.push(mut fields, move field);
+    }
+  }
+
+  if (!found) {
+    panic("the manifest must list projects");
+  }
+
+  if (seen != listedCount) {
+    panic("every actual entry must name a fixture in the manifest");
+  }
+
+  let written = Json.Object { fields: fields };
+  let mut text = Result.expect(written.writeIndented(2), "the manifest serializes");
+  String.push(mut text, "\n");
+  return text;
+}
+
+// Which fixtures a blessing changed, by id, in manifest order: a fixture
+// changed when any of its pins did. An up-to-date manifest yields none.
+export let changedFixtures(oldText: str, newText: str): Vec<String> {
+  let before = parseProjects(oldText);
+  let after = parseProjects(newText);
+  let mut changed: Vec<String> = Vec.new();
+  let mut index: usize = 0;
+
+  while (index < Vec.len(before) && index < Vec.len(after)) {
+    let old = Result.expect(before[index].writeCanonical(), "a fixture writes");
+    let new = Result.expect(after[index].writeCanonical(), "a fixture writes");
+
+    if (old != new) {
+      Vec.push(mut changed, textField(before[index], "id"));
+    }
+
+    index = index + 1;
+  }
+
+  return changed;
+}
+
+let parseProjects(text: str): Vec<Json> {
+  let parsed = Json.parse(text);
+
+  if (parsed is .Err(error)) {
+    panic("the manifest text must stay parsable: {error}");
+  }
+
+  let mut source = objectFields(Result.unwrap(move parsed), "the manifest must list projects");
+
+  for (let field in Vec.drain(mut source)) {
+    if (field.key == "projects") {
+      return arrayItems(move field.value, "the manifest must list projects");
+    }
+  }
+
+  panic("the manifest must list projects");
+}
+
+// The number of diagnostics a fixture pins.
+let pinCount(project: Json): usize {
+  if (project.get("diagnostics") is .Some(found)) {
+    if (found is Array { items: items }) {
+      return Vec.len(items);
+    }
+  }
+
+  return 0;
+}
+
+let hasErrorObject(check: Json): bool {
+  if (check.get("error") is .Some(found)) {
+    return found is Object { fields: _ };
+  }
+
+  return false;
+}
+
+// What the fixture's `layout_checks` say: whether any check expects an
+// error, whether every one does, and whether each one's expecting an error
+// agrees with `invalid`. A fixture with none has all three as the empty
+// list gives them.
+let layoutChecks(project: Json, invalid: bool): (bool, bool, bool) {
+  let mut any = false;
+  let mut all = true;
+  let mut agrees = true;
+
+  if (project.get("layout_checks") is .Some(found)) {
+    if (found is Array { items: items }) {
+      for (let check in items) {
+        let errors = hasErrorObject(check);
+        any = any || errors;
+        all = all && errors;
+        agrees = agrees && errors == invalid;
+      }
+    }
+  }
+
+  return (any, all, agrees);
+}
+
+// The same shape rules as `assert_diagnostic_shape` in the conformance
+// suite, applied to a manifest fixture as raw JSON.
+let assertShape(id: str, project: Json): unit {
+  let mode = textField(project, "mode");
+  let valid = mode == "valid";
+  let pins = pinCount(project);
+  let (hasLayoutError, allLayoutErrors, layoutAgrees) = layoutChecks(project, mode == "invalid");
+
+  if (Option.isSome(project.get("run")) && !valid) {
+    panic("blessing fixture `{id}`: only a valid fixture can pin a run");
+  }
+
+  if (valid) {
+    if (pins != 0) {
+      panic("blessing fixture `{id}`: a valid fixture cannot gain diagnostics");
+    }
+
+    if (hasLayoutError) {
+      panic("blessing fixture `{id}`: a valid fixture cannot pin layout errors");
+    }
+  }
+  else {
+    if (pins == 0 && !hasLayoutError) {
+      panic("blessing fixture `{id}`: an invalid fixture cannot lose its last violation");
+    }
+
+    if (!allLayoutErrors) {
+      panic("blessing fixture `{id}`: every pinned layout check must expect an error");
+    }
+  }
+
+  if (!layoutAgrees) {
+    panic("blessing fixture `{id}`: layout error expectations must agree with the mode");
+  }
+}

@@ -1,0 +1,188 @@
+import project:packages:strings(joinPath);
+
+
+// The content hash of a package's folder (05 §14.01.10 "The cache and the
+// network"): SHA-256 over each file's path and bytes, in path order.
+
+// SHA-256 (FIPS 180-4) of `bytes`.
+export let sha256(bytes: Slice<u8>): Array<u8, 32> {
+  let k: Array<u32, 64> = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1,
+    0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
+    0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
+    0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
+    0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+    0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+    0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
+    0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+    0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ];
+  let mut state: Array<u32, 8> = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+  ];
+  let mut message: Vec<u8> = Vec.new();
+
+  for (let byte in bytes) {
+    Vec.push(mut message, byte);
+  }
+
+  let bits = u64.fromLossy(Slice.len(bytes)).wrappingMul(8);
+  Vec.push(mut message, 0x80);
+
+  while (Vec.len(message) % 64 != 56) {
+    Vec.push(mut message, 0);
+  }
+
+  let mut shift: u32 = 0;
+
+  while (shift < 8) {
+    Vec.push(mut message, u8.fromLossy((bits >> (56 - shift * 8)) & 0xff));
+    shift = shift + 1;
+  }
+
+  let blocks = Vec.len(message) / 64;
+  let mut block: usize = 0;
+
+  while (block < blocks) {
+    let mut words: Array<u32, 64> = Array.filled(0);
+    let base = block * 64;
+    let mut index: usize = 0;
+
+    while (index < 16) {
+      let at = base + index * 4;
+      words[index] = (u32.from(message[at]) << 24)
+        | (u32.from(message[at + 1]) << 16)
+        | (u32.from(message[at + 2]) << 8)
+        | u32.from(message[at + 3]);
+      index = index + 1;
+    }
+
+    index = 16;
+
+    while (index < 64) {
+      let s0 = (words[index - 15].rotateRight(7) ^ words[index - 15].rotateRight(18)) ^ (words[index - 15] >> 3);
+      let s1 = (words[index - 2].rotateRight(17) ^ words[index - 2].rotateRight(19)) ^ (words[index - 2] >> 10);
+      words[index] = words[index - 16].wrappingAdd(s0).wrappingAdd(words[index - 7]).wrappingAdd(s1);
+      index = index + 1;
+    }
+
+    let mut a = state[0];
+    let mut b = state[1];
+    let mut c = state[2];
+    let mut d = state[3];
+    let mut e = state[4];
+    let mut f = state[5];
+    let mut g = state[6];
+    let mut h = state[7];
+    index = 0;
+
+    while (index < 64) {
+      let s1 = (e.rotateRight(6) ^ e.rotateRight(11)) ^ e.rotateRight(25);
+      let choose = (e & f) ^ (!e & g);
+      let first = h.wrappingAdd(s1).wrappingAdd(choose).wrappingAdd(k[index]).wrappingAdd(words[index]);
+      let s0 = (a.rotateRight(2) ^ a.rotateRight(13)) ^ a.rotateRight(22);
+      let majority = ((a & b) ^ (a & c)) ^ (b & c);
+      let second = s0.wrappingAdd(majority);
+      h = g;
+      g = f;
+      f = e;
+      e = d.wrappingAdd(first);
+      d = c;
+      c = b;
+      b = a;
+      a = first.wrappingAdd(second);
+      index = index + 1;
+    }
+
+    state[0] = state[0].wrappingAdd(a);
+    state[1] = state[1].wrappingAdd(b);
+    state[2] = state[2].wrappingAdd(c);
+    state[3] = state[3].wrappingAdd(d);
+    state[4] = state[4].wrappingAdd(e);
+    state[5] = state[5].wrappingAdd(f);
+    state[6] = state[6].wrappingAdd(g);
+    state[7] = state[7].wrappingAdd(h);
+    block = block + 1;
+  }
+
+  let mut digest: Array<u8, 32> = Array.filled(0);
+  let mut position: usize = 0;
+
+  while (position < 32) {
+    let word = state[position / 4];
+    digest[position] = u8.fromLossy((word >> u32.fromLossy(24 - position % 4 * 8)) & 0xff);
+    position = position + 1;
+  }
+
+  return digest;
+}
+
+// The hash of every file below `folder`, as `sha256-<hex>`. Each file adds
+// its path relative to the folder (with `/`), a zero byte, its length as
+// eight bytes, and its bytes, in path order. `None` when the folder can't
+// be read.
+export let folderHash(folder: str): Option<String> {
+  let mut files: Vec<String> = Vec.new();
+
+  if (!collect(folder, "", mut files)) {
+    return Option.None;
+  }
+
+  Vec.sort(mut files);
+  let mut input: Vec<u8> = Vec.new();
+
+  for (let relative in files) {
+    let .Ok(bytes) = File.readBytes(joinPath(folder, relative)) else {
+      return Option.None;
+    };
+    let length = u64.fromLossy(Vec.len(bytes));
+
+    for (let byte in String.bytes(relative)) {
+      Vec.push(mut input, byte);
+    }
+
+    Vec.push(mut input, 0);
+    let mut shift: u32 = 0;
+
+    while (shift < 8) {
+      Vec.push(mut input, u8.fromLossy((length >> (shift * 8)) & 0xff));
+      shift = shift + 1;
+    }
+
+    Vec.extend(mut input, move bytes);
+  }
+
+  return Option.Some { value: "sha256-{Hex.encode(sha256(input))}" };
+}
+
+// Adds the files below `folder`, as paths relative to the root: `relative`
+// is the folder's own, empty for the root. `false` when a folder can't be
+// read.
+let collect(root: str, relative: str, mut files: Vec<String>): bool {
+  let .Ok(entries) = Directory.list(joinPath(root, relative)) else {
+    return false;
+  };
+  let mut readable = true;
+
+  for (let entry in entries) {
+    let shown = if (String.len(relative) == 0) {
+      entry.name.clone()
+    }
+    else {
+      "{relative}/{entry.name}"
+    };
+
+    if (entry.kind == EntryKind.Folder) {
+      if (entry.name != ".git" && !collect(root, shown, mut files)) {
+        readable = false;
+      }
+    }
+    else if (entry.kind == EntryKind.Regular) {
+      Vec.push(mut files, move shown);
+    }
+  }
+
+  return readable;
+}

@@ -1,4 +1,4 @@
-//! Comments and messages in `src/`, `stl/` and `runtime/` cite a design section or
+//! Comments and messages in `src/` and `compiler/assets/` cite a design section or
 //! nothing: plans are deleted when their row is done, so a reference to
 //! one, to its steps or to a development phase leads nowhere.
 
@@ -35,8 +35,8 @@ fn rejects_references_to_plans_steps_and_phases() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
     source_files(&root.join("src"), &mut files);
-    source_files(&root.join("runtime"), &mut files);
-    source_files(&root.join("stl"), &mut files);
+    source_files(&root.join("compiler/assets/runtime"), &mut files);
+    source_files(&root.join("compiler/assets/stl"), &mut files);
     let words = ["Plan", "plan", "Step", "Steps", "Phase", "Slice", "slice"];
     let mut found = Vec::new();
     for file in files {

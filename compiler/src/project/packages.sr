@@ -1,0 +1,681 @@
+// The packages a project depends on (05 §14.01.09): the graph its manifest's
+// requirements name, read from folders on disk and from the per-user cache
+// as the lock file records them. Reading the graph never uses the network
+// (05 §14.01.10 "The cache and the network").
+//
+// A package's modules join the project under its name: `src/bodies.sr` of
+// `physics2d` is the module `physics2d:bodies`, at the source path
+// `physics2d:src/bodies.sr`.
+import project(mirroredModule);
+import project:manifest(manifestFile, parseManifest, releaseLine);
+import project:packages:hash(folderHash, sha256);
+import project:packages:strings(afterLastSeparator, hasFileName, joinPath, joinStrings, parentPath, readableName, stripPrefix, textBytes, trimEndMatches);
+import project:path(collectSourcePaths);
+import project:prelude(preludeModule);
+
+
+impl Packages = {
+  // A graph with no package and no problem.
+  let default(): Packages {
+    return Packages {
+      packages: Vec.new();
+      diagnostics: Vec.new();
+      direct: Vec.new();
+      directDev: Vec.new();
+      lock: Lock.empty();
+    };
+  }
+
+  // The package a module of the build belongs to, by its module path;
+  // `None` for the project's own modules and the prelude.
+  let packageOf(this, modulePath: Vec<String>): Option<View<Package>> {
+    let .Some(first) = Vec.get(modulePath, 0) else { return Option.None; };
+    let mut index: usize = 0;
+
+    while (index < Vec.len(this.packages)) {
+      if (this.packages[index].name == first) {
+        return Vec.get(this.packages, index);
+      }
+
+      index = index + 1;
+    }
+
+    return Option.None;
+  }
+
+  // The packages a module may name: its package's dependencies, or for the
+  // project's modules its `dependencies`, and in `tests/` its
+  // `devDependencies` too.
+  let visibleFrom(this, modulePath: Vec<String>): Vec<String> {
+    if (this.packageOf(modulePath) is .Some(package)) {
+      return package.dependencies.clone();
+    }
+
+    let isTest = Option.isSome(mirroredModule(modulePath));
+    let mut names = this.direct.clone();
+
+    if (isTest) {
+      for (let name in this.directDev) {
+        Vec.push(mut names, name.clone());
+      }
+    }
+
+    return names;
+  }
+
+  // Whether the build has a package of this name.
+  let has(this, name: str): bool {
+    for (let package in this.packages) {
+      if (package.name == name) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+}
+
+// The lock file's name, at the project root.
+// The compiler's own version (05 §14.01.10).
+export let compilerVersion(): str { return "0.5.1"; }
+
+export let lockFile(): str { return "struck-lock.json"; }
+
+// The folder of the per-user package cache (05 §14.01.10): the
+// `STRUCK_PACKAGE_CACHE` environment variable when it is set, else the
+// `packages` folder of `userCache`.
+export let defaultCache(): String {
+  if (variable("STRUCK_PACKAGE_CACHE") is .Some(folder)) {
+    return folder.clone();
+  }
+
+  return joinPath(userCache(), "packages");
+}
+
+// The per-user cache folder of the compiler: `$XDG_CACHE_HOME/struck` or
+// `~/.cache/struck` on Linux, `~/Library/Caches/struck` on macOS and
+// `%LOCALAPPDATA%\struck` on Windows.
+export let userCache(): String {
+  if (variable("LOCALAPPDATA") is .Some(folder)) {
+    return joinPath(folder, "struck");
+  }
+
+  return match (Directory.userCache("struck")) {
+    | Ok { value } => { value.text }
+    | Err { error } => { String.from(".cache/struck") }
+  };
+}
+
+// The value of an environment variable that is set and not empty.
+let variable(name: str): Option<String> {
+  if (Env.get(name) is .Some(value)) {
+    if (String.len(value) > 0) {
+      return Option.Some { value: value.clone() };
+    }
+  }
+
+  return Option.None;
+}
+
+// The cache folder of one package at one commit: keyed by repository,
+// folder and commit.
+export let cacheFolder(cache: str, url: str, folder: Option<String>, commit: str): String {
+  let readable = readableName(afterLastSeparator(trimEndMatches(url, ".git")));
+  let digest = sha256(textBytes(url));
+  let mut prefix: Vec<u8> = Vec.new();
+  let mut index: usize = 0;
+
+  while (index < 6) {
+    Vec.push(mut prefix, digest[index]);
+    index = index + 1;
+  }
+
+  let key = Hex.encode(prefix);
+  let mut path = joinPath(cache, "{readable}-{key}");
+
+  if (folder is .Some(inner)) {
+    path = joinPath(path, inner);
+  }
+
+  return joinPath(path, commit);
+}
+
+// The name of the version this compiler is of, as a manifest's `struck`
+// field states it.
+export let compilerLine(): String {
+  return releaseLine(compilerVersion());
+}
+
+// Whether `name` is one no package may take: the prelude's module, the
+// builtin types' and the test modules' first segment.
+let isReservedName(name: str): bool {
+  return name == preludeModule() || name == "builtin" || name == "test";
+}
+
+// Whether `path` is a file of a dependency, `physics2d:src/bodies.sr`: a
+// project's own paths and the prelude's have no package before a `:`.
+export let isPackagePath(path: str): bool {
+  let .Some(colon) = path.find(":") else { return false; };
+  let package = Option.unwrap(path.slice(0, colon));
+
+  return String.len(package) > 0
+    && !package.contains("/")
+    && !package.contains("\\")
+    && !package.contains("<");
+}
+
+// Reads the graph the manifest names, from folders and the cache. The
+// project's own top-level module names are given so that a package named
+// like one is refused (M0015).
+export let readGraph(root: str, manifest: Manifest, lockText: Option<String>, projectModules: OrderedSet<String>, cache: str): Packages {
+  let mut lock: Option<Lock> = Option.None;
+
+  if (lockText is .Some(text)) {
+    lock = Lock.parse(text);
+  }
+
+  let mut known = Lock.empty();
+
+  if (lock is .Some(found)) {
+    known = found.clone();
+  }
+
+  let mut modules: OrderedSet<String> = OrderedSet.new();
+
+  for (let module in OrderedSet.items(projectModules)) {
+    OrderedSet.insert(mut modules, module.clone());
+  }
+
+  let mut reader = PackagesReader {
+    root: String.from(root);
+    stl: manifest.stl.clone();
+    lock: known;
+    cache: String.from(cache);
+    projectModules: modules;
+    loaded: OrderedMap.new();
+    order: Vec.new();
+    stack: Vec.new();
+    diagnostics: Vec.new();
+    locked: Vec.new();
+  };
+  let mut seen: OrderedSet<String> = OrderedSet.new();
+
+  for (let dependency in manifest.dependencies) {
+    reader.readRequirement(mut seen, dependency, root);
+  }
+
+  for (let dependency in manifest.devDependencies) {
+    reader.readRequirement(mut seen, dependency, root);
+  }
+
+  let mut result = Packages.default();
+
+  for (let dependency in manifest.dependencies) {
+    Vec.push(mut result.direct, dependency.name.clone());
+  }
+
+  for (let dependency in manifest.devDependencies) {
+    Vec.push(mut result.directDev, dependency.name.clone());
+  }
+
+  let mut expected = Lock.empty();
+
+  for (let entry in Vec.drain(mut reader.locked)) {
+    Vec.push(mut expected.packages, move entry);
+  }
+
+  expected.normalize();
+  let errors = Vec.len(reader.diagnostics) > 0;
+  // The lock is compared only when the graph has no error: that error is
+  // the problem to report, and `install` refuses until it is fixed.
+  let mut matches = false;
+
+  if (lock is .Some(found)) {
+    matches = found == expected;
+  }
+  else {
+    matches = Vec.len(expected.packages) == 0;
+  }
+
+  if (!errors && !matches) {
+    let mut range = SourceRange { path: String.from(manifestFile()); startByte: 0; endByte: 1 };
+
+    if (Vec.len(manifest.dependencies) > 0) {
+      range = manifest.dependencies[0].keyRange.clone();
+    }
+    else if (Vec.len(manifest.devDependencies) > 0) {
+      range = manifest.devDependencies[0].keyRange.clone();
+    }
+
+    let file = lockFile();
+    let problem = if (Option.isNone(lockText)) {
+      "the project has no `{file}`"
+    }
+    else if (Option.isNone(lock)) {
+      "`{file}` isn't a lock file"
+    }
+    else {
+      "`{file}` doesn't match the manifest's requirements"
+    };
+    reader.error("M0016", "{problem}; run `struck package install` to write it", move range);
+  }
+
+  result.lock = expected;
+
+  for (let diagnostic in Vec.drain(mut reader.diagnostics)) {
+    Vec.push(mut result.diagnostics, move diagnostic);
+  }
+
+  for (let name in reader.order) {
+    let removed = OrderedMap.remove(mut reader.loaded, name.clone());
+
+    if (Option.isSome(removed)) {
+      let loaded = Option.unwrap(move removed);
+      let package = loaded.package;
+
+      if (Option.isSome(package)) {
+        Vec.push(mut result.packages, Option.unwrap(move package));
+      }
+    }
+  }
+
+  return result;
+}
+
+impl PackagesReader = {
+  let error(mut this, code: str, move message: String, move range: SourceRange): unit {
+    Vec.push(mut this.diagnostics, Diagnostic.error(code, move message, move range));
+  }
+
+  // Reads one requirement of the project's own manifest, once per name.
+  let readRequirement(mut this, mut seen: OrderedSet<String>, dependency: Dependency, root: str): unit {
+    let name = dependency.name.clone();
+
+    if (!OrderedSet.insert(mut seen, name.clone())) {
+      this.error("M0013", "`{name}` is in `dependencies` and in `dev_dependencies`; keep one", dependency.keyRange.clone());
+      return;
+    }
+
+    if (OrderedSet.contains(this.projectModules, name.clone())) {
+      this.error("M0015", "the dependency `{name}` is named like the project's module `{name}`, so `{name}:…` would have two meanings; rename the module", dependency.keyRange.clone());
+      return;
+    }
+
+    this.visit(dependency, root, dependency.range.clone());
+  }
+
+  // Reads one requirement's package and, first, its own dependencies.
+  // `base` is the folder of the package that states it; `via` the range of
+  // the project's requirement that leads to it.
+  let visit(mut this, dependency: Dependency, base: str, via: SourceRange): unit {
+    let name = dependency.name.clone();
+
+    if (Slice.contains(this.stack, name.clone())) {
+      let mut cycle = this.stack.clone();
+      Vec.push(mut cycle, name.clone());
+      let circle = joinStrings(cycle, " -> ");
+      this.error("M0021", "the packages depend on each other in a circle: {circle}", via.clone());
+      return;
+    }
+
+    let .Some(located) = this.locate(dependency, base, via) else { return; };
+    let folder = located.folder.clone();
+    let identity = located.identity.clone();
+    let mut locked = located.locked.clone();
+    let mut seen = false;
+    let mut previous: Option<String> = Option.None;
+
+    if (OrderedMap.get(this.loaded, name.clone()) is .Some(loaded)) {
+      seen = true;
+
+      if (loaded.identity != identity) {
+        previous = Option.Some { value: loaded.identity.clone() };
+      }
+    }
+
+    if (seen) {
+      if (previous is .Some(other)) {
+        this.error("M0013", "two packages named `{name}` come from different sources, `{other}` and `{identity}`; a build has one package of each name", via.clone());
+      }
+
+      return;
+    }
+
+    if (isReservedName(name) || (Vec.len(this.stack) > 0 && OrderedSet.contains(this.projectModules, name.clone()))) {
+      this.error("M0015", "a package of the graph is named `{name}`, like a module of the project or the toolchain; a package's name is its namespace, so it can't be one of these", via.clone());
+      return;
+    }
+
+    let file = manifestFile();
+    let manifestPath = joinPath(folder, file);
+    let .Ok(text) = File.readText(manifestPath) else {
+      this.error("M0011", "`{name}` names `{folder}`, which holds no `{file}`, so it is no package", via.clone());
+      return;
+    };
+    let mut parsed: Option<Manifest> = Option.None;
+
+    match (parseManifest(text)) {
+      | Ok { value } => { parsed = Option.Some { value: value }; }
+      | Err { error } => {
+          let mut problems = error;
+
+          for (let found in Vec.drain(mut problems)) {
+            let mut diagnostic = found;
+            diagnostic.primary.path = "{name}:{file}";
+            Vec.push(mut this.diagnostics, move diagnostic);
+          }
+        }
+    };
+
+    let .Some(manifest) = parsed else { return; };
+
+    if (manifest.name != name) {
+      let range = if (Vec.len(this.stack) == 0) {
+        dependency.keyRange.clone()
+      }
+      else {
+        via.clone()
+      };
+      this.error("M0013", "the requirement is named `{name}`, but its package's `{file}` names it `{manifest.name}`; the key is the package's name", move range);
+      return;
+    }
+
+    if (manifest.kind != ProjectKind.Library) {
+      this.error("M0012", "`{name}` is a `binary`, not a package: a package's `{file}` has `\"kind\": \"library\"`", via.clone());
+      return;
+    }
+
+    let struckLine = manifest.struckLine.clone();
+
+    if (Option.isSome(struckLine)) {
+      let (line, _) = Option.unwrap(move struckLine);
+      let compiler = compilerLine();
+
+      if (line != compiler) {
+        this.error("M0009", "`{name}` is written for the compiler release line {line}, and this compiler ({compilerVersion()}) is of the line {compiler}", via.clone());
+      }
+    }
+
+    for (let layer in manifest.stl) {
+      if (!Slice.contains(this.stl, layer)) {
+        this.error("M0018", "`{name}` needs the standard-library layer `{layer.name()}`, which the project's `stl` leaves out; add it", via.clone());
+      }
+    }
+
+    OrderedMap.insert(mut this.loaded, name.clone(), Loaded { identity: identity; package: Option.None });
+    Vec.push(mut this.stack, name.clone());
+
+    for (let inner in manifest.dependencies) {
+      this.visit(inner, folder, via);
+    }
+
+    Vec.remove(mut this.stack, Vec.len(this.stack) - 1);
+    let mut names: Vec<String> = Vec.new();
+
+    for (let inner in manifest.dependencies) {
+      Vec.push(mut names, inner.name.clone());
+    }
+
+    locked.dependencies = names.clone();
+    Vec.push(mut this.locked, move locked);
+    let mut modules: Vec<ModuleSource> = Vec.new();
+
+    match (packageModules(name, folder)) {
+      | Ok { value } => { modules = value; }
+      | Err { error } => {
+          this.error("M0011", "`{name}` can't be read: {error}", via.clone());
+        }
+    };
+
+    let package = Package {
+      name: name.clone();
+      folder: folder;
+      manifest: manifest;
+      dependencies: names;
+      modules: modules;
+    };
+
+    if (OrderedMap.getMut(mut this.loaded, name.clone()) is .Some(entry)) {
+      entry.package = Option.Some { value: package };
+    }
+
+    Vec.push(mut this.order, move name);
+  }
+
+  // The folder of a requirement's package, its identity and its lock entry;
+  // `None` after reporting why there is none.
+  let locate(mut this, dependency: Dependency, base: str, via: SourceRange): Option<Located> {
+    let source: View<Source> = dependency.source;
+
+    return match (source) {
+      | Path { path } => { this.locatePath(dependency.name, path, base, via) }
+      | Git { url, folder, pin } => { this.locateGit(dependency.name, url, folder, pin, via) }
+    };
+  }
+
+  // A path requirement's folder, which must exist.
+  let locatePath(mut this, name: str, path: str, base: str, via: SourceRange): Option<Located> {
+    let mut folder = joinPath(base, path);
+
+    if (hasFileName(folder, manifestFile())) {
+      folder = parentPath(folder);
+    }
+
+    let canonical = Path.canonical(Path.of(folder));
+
+    let .Ok(resolved) = canonical else {
+      this.error("M0011", "`{name}` names the folder `{path}`, which doesn't exist", via.clone());
+      return Option.None;
+    };
+
+    let found = stripVerbatim(resolved.text);
+    let mut locked = LockedPackage.new(String.from(name));
+    locked.path = Option.Some { value: relativePath(found, this.root) };
+    return Option.Some { value: Located { folder: found.clone(); identity: found; locked: locked } };
+  }
+
+  // A git requirement's folder in the cache, as the lock records it.
+  let locateGit(mut this, name: str, url: str, folder: Option<String>, pin: Pin, via: SourceRange): Option<Located> {
+    let mut identity = String.from(url);
+
+    if (folder is .Some(inner)) {
+      identity = "{url} ({inner})";
+    }
+
+    let file = lockFile();
+    let .Some(found) = Lock.package(this.lock, name) else {
+      return this.stale("`{file}` has no package `{name}`", via);
+    };
+    let entry = found.clone();
+
+    if (entry.url != Option.Some { value: String.from(url) } || entry.folder != folder) {
+      return this.stale("`{file}` records `{name}` from another source", via);
+    }
+
+    let .Some(commit) = entry.commit.clone() else {
+      return this.stale("`{file}` records no commit of `{name}`", via);
+    };
+    let entryVersion: View<Option<String>> = entry.version;
+    let mut meets = false;
+
+    match (pin) {
+      | Commit { commit: wanted } => { meets = wanted == commit; }
+      | Version { version: minimum } => {
+          let mut lockedVersion: Option<Version> = Option.None;
+
+          if (entryVersion is .Some(text)) {
+            lockedVersion = Version.parse(text);
+          }
+
+          let minimumVersion = Version.parse(minimum);
+
+          if (lockedVersion is .Some(left)) {
+            if (minimumVersion is .Some(right)) {
+              meets = left.satisfies(right);
+            }
+          }
+        }
+    };
+
+    if (!meets) {
+      return this.stale("`{file}` records `{name}` at {entry.versionText()}, which the requirement doesn't accept", via);
+    }
+
+    let cached = cacheFolder(this.cache, url, folder, commit);
+
+    if (!File.exists(joinPath(cached, manifestFile()))) {
+      this.error("M0017", "`{name}` {entry.versionText()} isn't in the package cache; run `struck package install`", via.clone());
+      return Option.None;
+    }
+
+    if (Option.isSome(entry.hash) && folderHash(cached) != entry.hash) {
+      this.error("M0017", "the cached files of `{name}` {entry.versionText()} don't match the lock's content hash; run `struck package install`", via.clone());
+      return Option.None;
+    }
+
+    let mut locked = entry.clone();
+    locked.dependencies = Vec.new();
+    return Option.Some { value: Located { folder: cached; identity: identity; locked: locked } };
+  }
+
+  // The lock doesn't fit the requirement: reports it, and there is no
+  // folder.
+  let stale(mut this, why: String, via: SourceRange): Option<Located> {
+    this.error("M0016", "{why}; run `struck package install` to update `{lockFile()}`", via.clone());
+    return Option.None;
+  }
+}
+
+// A package's `types/` and `src/` modules, under its name.
+export let packageModules(name: str, folder: str): Result<Vec<ModuleSource>, String> {
+  let mut paths: Vec<String> = Vec.new();
+  let typesFolder = joinPath(folder, "types");
+  let sourceFolder = joinPath(folder, "src");
+
+  if (Directory.exists(typesFolder)) {
+    let collected = collectSourcePaths(typesFolder, "srd", mut paths);
+
+    if (Result.isErr(collected)) {
+      return Result.Err { error: Option.unwrap(Result.err(move collected)).message() };
+    }
+  }
+
+  if (Directory.exists(sourceFolder)) {
+    let collected = collectSourcePaths(sourceFolder, "sr", mut paths);
+
+    if (Result.isErr(collected)) {
+      return Result.Err { error: Option.unwrap(Result.err(move collected)).message() };
+    }
+  }
+
+  Vec.sort(mut paths);
+  let mut modules: Vec<ModuleSource> = Vec.new();
+
+  for (let path in paths) {
+    let mut relative = String.from(Option.unwrap(stripPrefix(path, folder)));
+
+    if (relative.startsWith("/")) {
+      relative = String.from(Option.unwrap(relative.slice(1, String.len(relative))));
+    }
+
+    let text = match (File.readText(path)) {
+      | Ok { value } => { value }
+      | Err { error } => { return Result.Err { error: String.of(error) }; }
+    };
+    let module = match (ModuleSource.new(relative.clone(), move text)) {
+      | Ok { value } => { value }
+      | Err { error } => { return Result.Err { error: error.message() }; }
+    };
+    let sourcePath = "{name}:{relative}";
+    let moduleText = String.from(module.source.text());
+    let source = match (SourceFile.new(sourcePath.clone(), move moduleText)) {
+      | Ok { value } => { value }
+      | Err { error } => { return Result.Err { error: "`{relative}` is too large" }; }
+    };
+    let mut modulePath: Vec<String> = Vec.new();
+    Vec.push(mut modulePath, String.from(name));
+
+    for (let part in module.modulePath) {
+      Vec.push(mut modulePath, part.clone());
+    }
+
+    Vec.push(mut modules, ModuleSource { sourcePath: sourcePath; modulePath: modulePath; source: source; kind: module.kind });
+  }
+
+  return Result.Ok { value: modules };
+}
+
+// The top-level module names of a project's own `src/` and `types/`.
+export let topLevelModules(modules: Vec<ModuleSource>): OrderedSet<String> {
+  let mut names: OrderedSet<String> = OrderedSet.new();
+
+  for (let module in modules) {
+    if (Option.isNone(mirroredModule(module.modulePath))) {
+      if (Vec.get(module.modulePath, 0) is .Some(first)) {
+        OrderedSet.insert(mut names, first.clone());
+      }
+    }
+  }
+
+  return names;
+}
+
+// `target` relative to `base`, with `/`: `../shapes`.
+export let relativePath(target: str, base: str): String {
+  let mut real = String.from(base);
+
+  if (Path.canonical(Path.of(base)) is .Ok(resolved)) {
+    real = stripVerbatim(resolved.text);
+  }
+
+  let targetParts = components(target);
+  let baseParts = components(real);
+  let mut common: usize = 0;
+
+  while (common < Vec.len(targetParts) && common < Vec.len(baseParts) && targetParts[common] == baseParts[common]) {
+    common = common + 1;
+  }
+
+  let mut parts: Vec<String> = Vec.new();
+  let mut up = common;
+
+  while (up < Vec.len(baseParts)) {
+    Vec.push(mut parts, String.from(".."));
+    up = up + 1;
+  }
+
+  let mut index = common;
+
+  while (index < Vec.len(targetParts)) {
+    Vec.push(mut parts, targetParts[index].clone());
+    index = index + 1;
+  }
+
+  if (Vec.len(parts) == 0) {
+    return String.from(".");
+  }
+
+  return joinStrings(parts, "/");
+}
+
+// The parts of a path between its `/`.
+let components(path: str): Vec<String> {
+  let mut parts: Vec<String> = Vec.new();
+
+  for (let part in path.split("/")) {
+    if (String.len(part) > 0 && part != ".") {
+      Vec.push(mut parts, String.from(part));
+    }
+  }
+
+  return parts;
+}
+
+// A canonical Windows path without its `\\?\` prefix.
+let stripVerbatim(path: str): String {
+  if (stripPrefix(path, "\\\\?\\") is .Some(rest)) {
+    return String.from(rest);
+  }
+
+  return String.from(path);
+}

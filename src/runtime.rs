@@ -5,7 +5,7 @@
 //! build can all read it.
 
 /// The C runtime every native program links.
-pub const RUNTIME: &str = include_str!("../runtime/struck_rt.c");
+pub const RUNTIME: &str = include_str!("../compiler/assets/runtime/struck_rt.c");
 
 /// The function `panic` used as a value lowers to (a backend records
 /// call sites when a module has it).

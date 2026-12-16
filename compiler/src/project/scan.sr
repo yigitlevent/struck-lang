@@ -1,0 +1,151 @@
+import project(maxSourceBytes);
+import project:manifest(manifestFile, parseManifest);
+import project:packages(defaultCache, lockFile, readGraph, topLevelModules);
+import project:path(collectSourcePaths, ioError, stripPrefix);
+
+
+// Discovers and reads every `src/**/*.sr`, `types/**/*.srd` and
+// `tests/**/*.tests.sr` file.
+//
+// Loading only fails when the files can't be found or read. Problems in their
+// content, including syntax errors, duplicate types and missing mirror
+// modules, are diagnostics reported by the resolver.
+export let loadProject(root: str): Result<Project, ProjectError> {
+  return loadProjectWithCache(root, defaultCache());
+}
+
+// `loadProject`, with the packages of its graph read from `cache`.
+export let loadProjectWithCache(requestedRoot: str, cache: str): Result<Project, ProjectError> {
+  let mut resolved = String.new();
+
+  match (Path.of(requestedRoot).canonical()) {
+    | Ok { value } => {
+        resolved = value.text;
+      }
+    | Err { error } => {
+        return Result.Err { error: ioError("resolve project root", requestedRoot, error) };
+      }
+  };
+
+  let root = resolved;
+
+  if (!Directory.exists(root)) {
+    return Result.Err { error: ProjectError.NotDirectory { path: root } };
+  }
+
+  let base = Path.of(root);
+  let mut sourcePaths: Vec<String> = Vec.new();
+
+  // The paths come in the order of their sorted names: `src`, `tests`, then
+  // `types`, each folder walked in sorted order.
+  let srcDir = base.join("src").text;
+
+  if (Directory.exists(srcDir)) {
+    collectSourcePaths(srcDir, "sr", mut sourcePaths) |> try;
+  }
+
+  let testsDir = base.join("tests").text;
+
+  if (Directory.exists(testsDir)) {
+    let mut tests: Vec<String> = Vec.new();
+    collectSourcePaths(testsDir, "sr", mut tests) |> try;
+
+    for (let path in Vec.drain(mut tests)) {
+      if (path.endsWith(".tests.sr")) {
+        Vec.push(mut sourcePaths, move path);
+      }
+    }
+  }
+
+  let typesDir = base.join("types").text;
+
+  if (Directory.exists(typesDir)) {
+    collectSourcePaths(typesDir, "srd", mut sourcePaths) |> try;
+  }
+
+  let mut modules: Vec<ModuleSource> = Vec.new();
+  let mut prefix = root.clone();
+
+  if (!prefix.endsWith("/")) {
+    String.push(mut prefix, "/");
+  }
+
+  for (let path in sourcePaths) {
+    let sourcePath = Option.expect(stripPrefix(path, prefix), "walked source path is beneath the root directory");
+    let size = Result.unwrapOr(File.size(path), 0);
+
+    if (size > u64.fromLossy(maxSourceBytes())) {
+      return Result.Err { error: ProjectError.SourceTooLarge { path: sourcePath } };
+    }
+
+    let mut text = String.new();
+
+    match (File.readText(path)) {
+      | Ok { value } => {
+          text = value;
+        }
+      | Err { error } => {
+          return Result.Err { error: ioError("read source file", path, error) };
+        }
+    };
+
+    Vec.push(mut modules, ModuleSource.new(sourcePath, move text) |> try);
+  }
+
+  let manifestPath = base.join(manifestFile()).text;
+  let mut manifest: Option<SourceFile> = Option.None;
+
+  if (File.exists(manifestPath)) {
+    let manifestSize = Result.unwrapOr(File.size(manifestPath), 0);
+
+    if (manifestSize > u64.fromLossy(maxSourceBytes())) {
+      return Result.Err { error: ProjectError.SourceTooLarge { path: String.from(manifestFile()) } };
+    }
+
+    let mut manifestText = String.new();
+
+    match (File.readText(manifestPath)) {
+      | Ok { value } => {
+          manifestText = value;
+        }
+      | Err { error } => {
+          return Result.Err { error: ioError("read the manifest", manifestPath, error) };
+        }
+    };
+
+    let .Ok { value: file } = SourceFile.new(String.from(manifestFile()), move manifestText) else {
+      return Result.Err { error: ProjectError.SourceTooLarge { path: String.from(manifestFile()) } };
+    };
+
+    manifest = Option.Some { value: file };
+  }
+
+  let mut project = Project {
+    root: root;
+    modules: modules;
+    manifest: manifest;
+    prelude: PreludeOverride.default();
+    packages: Packages.default();
+  };
+
+  let packages = readPackages(project, cache);
+  project.packages = packages;
+  return Result.Ok { value: project };
+}
+
+// The packages a project's manifest names, read from folders and from `cache`
+// as its lock file records them (05 §14.01.09). A project whose manifest
+// doesn't parse has none: the manifest's errors are reported.
+export let readPackages(project: Project, cache: str): Packages {
+  let manifestField: View<Option<SourceFile>> = project.manifest;
+  let .Some { value: file } = manifestField else { return Packages.default(); };
+  let .Ok { value: manifest } = parseManifest(file.text()) else { return Packages.default(); };
+
+  if (Vec.len(manifest.dependencies) == 0 && Vec.len(manifest.devDependencies) == 0) {
+    return Packages.default();
+  }
+
+  let lockPath = Path.of(project.root).join(lockFile()).text;
+  let lock = Result.ok(File.readText(lockPath));
+  return readGraph(project.root, manifest, lock, topLevelModules(project.modules), cache);
+}

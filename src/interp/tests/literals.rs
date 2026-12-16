@@ -217,3 +217,11 @@ fn accepts_str_methods_on_a_parameter_given_a_string() {
     );
     assert_eq!(got, "true", "{got:?}");
 }
+
+// The lexer decodes a character literal, so a backslash is one character
+// when it is run (06 §15.16).
+#[test]
+fn accepts_a_backslash_character_literal() {
+    let got = returns("", "let main(): u32 { return u32.from('\\\\'); }");
+    assert!(got == "92", "the backslash's code: {got}");
+}

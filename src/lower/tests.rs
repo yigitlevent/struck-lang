@@ -1056,3 +1056,78 @@ fn accepts_a_backslash_character_literal() {
     );
     assert!(program.is_ok(), "why {:?}", program.err());
 }
+
+/// Assigning a whole `mut` parameter or `mut this` of a record stores
+/// through its reference (02 §06.01.06): the IR verifies.
+#[test]
+fn accepts_assigning_a_whole_mut_parameter() {
+    let project = TempProject::with_files(
+        "lower",
+        "type Pair = { pub a: u8; }\nimpl Pair = { let set(mut this, n: u8): unit; }",
+        "impl Pair = { let set(mut this, n: u8): unit { this = Pair { a: n }; } }\n\
+         let reset(mut p: Pair): unit { p = Pair { a: 7u8 }; }\n\
+         let main(): u8 { let mut p = Pair { a: 1u8 }; p.set(2u8); reset(mut p); return p.a; }",
+    );
+    let program = lower_project(&project, "main").unwrap();
+    let errors = crate::ir::verify(&program.module).err().unwrap_or_default();
+    assert!(errors.is_empty(), "the IR must verify: {errors:?}");
+}
+
+#[test]
+fn accepts_comparing_a_field_of_a_returned_view() {
+    let project = TempProject::with_files(
+        "lower",
+        "type Kind =\n  | Eof\n  | Word { text: String }\n\
+         type Token = { kind: Kind; }\n\
+         type Holder = { tokens: Vec<Token>; }\n\
+         impl Holder = { let current(this): View<Token>; let atEof(this): bool; }",
+        "impl Holder = {\n\
+           let current(this): View<Token> { return this.tokens[0]; }\n\
+           let atEof(this): bool { return this.current().kind == Kind.Eof; }\n\
+         }\n\
+         let main(): i32 {\n\
+           let mut tokens: Vec<Token> = Vec.new();\n\
+           Vec.push(mut tokens, Token { kind: Kind.Eof });\n\
+           let h = Holder { tokens: tokens };\n\
+           if (h.atEof()) { return 1; }\n\
+           return 0;\n\
+         }",
+    );
+    let program = lower_project(&project, "main").unwrap();
+    let errors = crate::ir::verify(&program.module).err().unwrap_or_default();
+    assert!(errors.is_empty(), "the IR must verify: {errors:?}");
+}
+
+#[test]
+fn accepts_passing_a_mut_receiver_to_a_read_parameter() {
+    let project = TempProject::with_files(
+        "lower",
+        "type Holder = { pub count: u8; }\nimpl Holder = { let bump(mut this): u8; }",
+        "impl Holder = { let bump(mut this): u8 { return peek(this); } }\n\
+         let peek(h: Holder): u8 { return h.count; }\n\
+         let main(): u8 { let mut h = Holder { count: 3u8 }; return h.bump(); }",
+    );
+    let program = lower_project(&project, "main").unwrap();
+    let errors = crate::ir::verify(&program.module).err().unwrap_or_default();
+    assert!(errors.is_empty(), "the IR must verify: {errors:?}");
+}
+
+// A generic body calls `eq` on a `String`, which has no `eq` method of its
+// own: the call compares as `==` does (01 §05.04.07).
+#[test]
+fn accepts_calling_eq_on_a_string_in_a_generic_body() {
+    let project = TempProject::with_source(
+        "lower",
+        "let main(): usize {\n\
+           let mut names: Vec<String> = Vec.from([String.from(\"a\"), String.from(\"a\"), String.from(\"b\")]);\n\
+           Vec.dedup(mut names);\n\
+           return Vec.len(names);\n\
+         }",
+    );
+    let program = lower_project(&project, "main");
+    assert!(program.is_ok(), "it lowers: {:?}", program.err());
+    let errors = crate::ir::verify(&program.unwrap().module)
+        .err()
+        .unwrap_or_default();
+    assert!(errors.is_empty(), "the IR must verify: {errors:?}");
+}

@@ -1939,9 +1939,20 @@ impl<'a> Interpreter<'a> {
             }
             Statement::Assignment { target, value, .. } => {
                 let value = self.expression(value)?;
-                let Some(place) = self.place_for(target, true)? else {
+                let Some(mut place) = self.place_for(target, true)? else {
                     return fault("assignment to a temporary");
                 };
+                // A `mut` parameter is a writable view whose type is the
+                // value's: assigning it writes through (02 §06.01.06).
+                let view = matches!(
+                    self.index.types.get(&self.key(target.id)),
+                    Some(Type::Reference { .. })
+                );
+                if !view && matches!(target.kind, ExpressionKind::Name(_)) {
+                    while let Value::Ref(behind) = peek(&place)? {
+                        place = behind;
+                    }
+                }
                 let old = with_place(&place, |slot| std::mem::replace(slot, value))?;
                 self.release(old)?;
             }
@@ -2139,8 +2150,11 @@ impl<'a> Interpreter<'a> {
         if self.named_type(value).is_some() {
             return Ok(None);
         }
-        let Some(mut base) = self.place_for(value, write)? else {
-            return Ok(None);
+        // A value that is no place, such as the view a call returns, is
+        // held in a temporary, so its field is read where it is.
+        let mut base = match self.place_for(value, write)? {
+            Some(place) => place,
+            None => self.temporary(value)?,
         };
         // A flattened column's subfield (02 §07.02).
         if matches!(base.path.last(), Some(Step::Column(_))) {
@@ -2618,9 +2632,12 @@ impl<'a> Interpreter<'a> {
                 Value::Float(round(value, bits), bits)
             }
             Literal::String(text) => Value::Str(Rc::from(text.as_str())),
-            Literal::Character(text) => {
-                Value::Char(unescape(text).map_or_else(|| fault("character literal"), Ok)?)
-            }
+            // The lexer decoded the literal's one character (06 §15.16).
+            Literal::Character(text) => Value::Char(
+                text.chars()
+                    .next()
+                    .map_or_else(|| fault("character literal"), Ok)?,
+            ),
             Literal::Boolean(value) => Value::Bool(*value),
             Literal::Unit => Value::Unit,
         })
@@ -3470,26 +3487,6 @@ fn round(value: f64, bits: u8) -> f64 {
     } else {
         value
     }
-}
-
-/// The character a literal's text denotes (`a`, `\n`, `\u{41}`).
-fn unescape(text: &str) -> Option<char> {
-    let mut chars = text.chars();
-    let first = chars.next()?;
-    if first != '\\' {
-        return Some(first);
-    }
-    Some(match chars.next()? {
-        'n' => '\n',
-        't' => '\t',
-        'r' => '\r',
-        '0' => '\0',
-        'u' => {
-            let hex: String = chars.filter(char::is_ascii_hexdigit).collect();
-            char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?
-        }
-        other => other,
-    })
 }
 
 /// The key the checker gives a builtin type's impls (`impl Shape for

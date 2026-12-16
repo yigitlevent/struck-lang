@@ -1,0 +1,88 @@
+// Versions of packages: a release `MAJOR.MINOR.PATCH`, the major version a
+// requirement stays within, and the version a git tag names (05 §14.01.09
+// "Versions").
+import project:manifest(isRelease);
+import project:packages:strings(stripPrefix);
+
+
+impl Version = {
+  // `1.2.0`; `None` for anything else, a pre-release included.
+  let parse(text: str): Option<Version> {
+    if (!isRelease(text)) {
+      return Option.None;
+    }
+
+    let mut numbers: Vec<u64> = Vec.new();
+    let mut valid = true;
+
+    for (let part in text.split(".")) {
+      match (u64.parse(part)) {
+        | Ok { value } => { Vec.push(mut numbers, value); }
+        | Err { error } => { valid = false; }
+      };
+    }
+
+    if (!valid || Vec.len(numbers) < 3) {
+      return Option.None;
+    }
+
+    return Option.Some { value: Version { major: numbers[0]; minor: numbers[1]; patch: numbers[2] } };
+  }
+
+  // The major version a requirement stays within: below 1.0 the minor
+  // counts as the major, so `0.4.1` and `0.4.9` share one and `0.5.0`
+  // starts another.
+  let line(this): (u64, u64) {
+    if (this.major == 0) {
+      return (0, this.minor);
+    }
+
+    return (this.major, 0);
+  }
+
+  // Whether this version meets the minimum `required`: the same major
+  // version, and not older.
+  let satisfies(this, required: Version): bool {
+    return this.line() == required.line() && this >= required;
+  }
+
+  // The major version as people write it: `1` for 1.4.2, `0.4` for 0.4.1.
+  let lineName(this): String {
+    if (this.major == 0) {
+      return "0.{this.minor}";
+    }
+
+    return String.of(this.major);
+  }
+
+  // `1.2.0`.
+  let text(this): String {
+    return "{this.major}.{this.minor}.{this.patch}";
+  }
+}
+
+// The version a tag names for a package: `1.2.0` or `v1.2.0` for a package
+// at the repository's root, `<name>-v1.2.0` for one in a folder. A
+// pre-release tag and any other tag name none.
+export let tagVersion(tag: str, name: str, inFolder: bool): Option<Version> {
+  if (inFolder) {
+    let .Some(afterName) = stripPrefix(tag, name) else { return Option.None; };
+    let .Some(text) = stripPrefix(afterName, "-v") else { return Option.None; };
+    return Version.parse(text);
+  }
+
+  if (tag.startsWith("v")) {
+    return Version.parse(Option.unwrap(tag.slice(1, String.len(tag))));
+  }
+
+  return Version.parse(tag);
+}
+
+// The tag `struck package` looks for first when it reads a version.
+export let tagName(version: Version, name: str, inFolder: bool): String {
+  if (inFolder) {
+    return "{name}-v{version.text()}";
+  }
+
+  return "v{version.text()}";
+}

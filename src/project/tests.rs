@@ -1015,3 +1015,76 @@ let main(): i32 {
         "{found:?}"
     );
 }
+
+mod sweep {
+    /// Every Rust test of the project loader, the manifests and the
+    /// targets has a Struck counterpart in `compiler/tests/` (04 §11.01.01).
+    #[test]
+    fn accepts_a_struck_counterpart_of_every_project_loader_test() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let read = |path: std::path::PathBuf| std::fs::read_to_string(&path).unwrap();
+        let rust: Vec<String> = [
+            "src/project/tests.rs",
+            "src/project/manifest/tests.rs",
+            "src/manifest/tests.rs",
+            "src/project/packages/tests.rs",
+            "src/project/packages/commands/tests.rs",
+            "src/project/packages/hash.rs",
+            "src/project/packages/version.rs",
+        ]
+        .iter()
+        .map(|path| read(root.join(path)))
+        .collect();
+        let mut files = Vec::new();
+        for folder in ["compiler/tests/project", "compiler/tests"] {
+            for entry in std::fs::read_dir(root.join(folder)).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                if name.ends_with(".tests.sr")
+                    && (folder.ends_with("project")
+                        || name == "project.tests.sr"
+                        || name == "manifest.tests.sr")
+                {
+                    files.push(path);
+                }
+            }
+        }
+        let packages = root.join("compiler/tests/project/packages");
+        if packages.is_dir() {
+            for entry in std::fs::read_dir(packages).unwrap() {
+                files.push(entry.unwrap().path());
+            }
+        }
+        let struck: Vec<String> = files.into_iter().map(read).collect();
+        let rust: Vec<&str> = rust.iter().map(String::as_str).collect();
+        let struck: Vec<&str> = struck.iter().map(String::as_str).collect();
+        let missing = crate::driver::stage_compare::missing_counterparts(&rust, &struck);
+        assert!(
+            missing.is_empty(),
+            "tests with no Struck counterpart: {missing:?}"
+        );
+    }
+
+    use crate::driver::stage::project_text;
+    use crate::driver::stage_compare::{compare_projects, project_inputs, struck_compiler};
+
+    /// The Struck project loader of `compiler/` (04 §11.01.01), built
+    /// natively, gives the modules, manifest, packages and lock entries of
+    /// this one on every conformance fixture, package and example and on
+    /// `compiler/`.
+    #[test]
+    fn accepts_the_struck_project_loader_equal_to_this_one() {
+        let Some(compiler) = struck_compiler("-O0") else {
+            return;
+        };
+        let roots = project_inputs();
+        let failures = compare_projects(&compiler.path, "project", &roots, project_text);
+        assert!(
+            failures.is_empty(),
+            "the Struck project loader differs on {} of {} projects:\n{}",
+            failures.len(),
+            roots.len(),
+            failures.join("\n")
+        );
+    }
+}

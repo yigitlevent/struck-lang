@@ -1,6 +1,40 @@
-export let parse(tokens: LexOutput): ParseOutput {
-  return ParseOutput {
-    tree: Module { declarations: Vec.new(); nodeCount: 0 };
-    diagnostics: Vec.new();
-  };
+import lexer(lex);
+
+
+// Stage 2 (04 §11.01.01): the syntax tree of `source` and the diagnostics of
+// parsing it, which start with the lexer's. `lexical` is what `lex` gave for
+// `source`.
+export let parse(source: SourceFile, move lexical: LexOutput): ParseOutput {
+  let parser = Parser.new(source, move lexical);
+  return parser.parseModule();
 }
+
+// Parses `text` as exactly one type expression, as a request names a type
+// (`layout.inspect`'s `"Pair<i32, f64>"`); `None` if it is not one.
+export let parseTypeText(text: str): Option<TypeExpression> {
+  let .Ok { value: source } = SourceFile.new(String.from("<type>"), String.from(text)) else { return Option.None; };
+  let lexical = lex(source);
+
+  if (Vec.len(lexical.diagnostics) > 0) {
+    return Option.None;
+  }
+
+  let mut parser = Parser.new(source, move lexical);
+  parser.unsizedHead = true;
+  let ty = parser.parseTypeExpression() |> try;
+
+  if (parser.atEof() && Vec.len(parser.diagnostics) == 0) {
+    return Option.Some { value: ty };
+  }
+
+  return Option.None;
+}
+
+// The parameter of a field shorthand's lambda: a name no source can write.
+export let shorthandParameter(): str { return "$"; }
+
+// How deeply code may nest. Every pass walks the syntax tree recursively, so
+// the limit keeps any source from exhausting the stack. Each expression,
+// block, pattern, prefix operator and each operator or postfix in a chain
+// counts one level, as does each `&` in a type.
+export let maxNesting(): usize { return 256; }

@@ -1,0 +1,123 @@
+import lexer(lex);
+import parser(parse);
+
+
+let sourceOf(text: str): SourceFile {
+  return Result.unwrap(SourceFile.new(String.from("test.sr"), String.from(text)));
+}
+
+// The nesting diagnostics (W0003, P0027) of `text`.
+let nesting(text: str): Vec<Diagnostic> {
+  let source = sourceOf(text);
+  let output = parse(source, lex(source));
+  return nestingDiagnostics(output.tree, source);
+}
+
+let codesOf(found: Vec<Diagnostic>): String {
+  let mut joined = String.new();
+
+  for (let diagnostic in found) {
+    if (String.len(joined) > 0) {
+      String.push(mut joined, ",");
+    }
+
+    String.push(mut joined, diagnostic.code);
+  }
+
+  return joined;
+}
+
+// `if (c) { … }` nested `levels` deep around `body`.
+let nestedIfs(levels: usize, body: str): String {
+  let mut text = String.from(body);
+
+  for (let level in 0..levels) {
+    text = "if (c) \{ {text} }";
+  }
+
+  return "let main(c: bool): i32 \{ let mut n: i32 = 0; {text} return n; }";
+}
+
+test "acceptsThreeLevelsWithoutAWarning" {
+  let found = nesting(nestedIfs(3, "n = 1;"));
+  assert(Vec.len(found) == 0);
+}
+
+test "acceptsFourLevelsWithANestingWarning" {
+  let source = nestedIfs(4, "n = 1;");
+  let found = nesting(source);
+  assert(Vec.len(found) == 1);
+  assert(found[0].code == "W0003");
+  assert(found[0].severity == Severity.Warning);
+  // At the deepest block, the innermost `{ n = 1; }`.
+  let start = Option.unwrap(source.find("\{ n = 1; }"));
+  assert(found[0].primary.startByte == u32.fromLossy(start));
+  assert(found[0].primary.endByte == u32.fromLossy(start + 10));
+}
+
+test "rejectsSixLevels" {
+  let found = nesting(nestedIfs(6, "n = 1;"));
+  assert(Vec.len(found) == 1);
+  assert(found[0].code == "P0027");
+  assert(found[0].severity == Severity.Error);
+}
+
+test "acceptsFiveLevelsWithAWarningOnly" {
+  let found = nesting(nestedIfs(5, "n = 1;"));
+  assert(Vec.len(found) == 1);
+  assert(found[0].code == "W0003");
+}
+
+test "acceptsAMatchArmBlockAsOneLevel" {
+  // `if` > `if` > arm block > `if`: four levels.
+  let found = nesting("let main(c: bool, o: Option<i32>): i32 \{ let mut n: i32 = 0; if (c) \{ if (c) \{ match (o) \{ Some \{ value: x } => \{ if (c) \{ n = x; } } None => \{ n = 1; } }; } } return n; }");
+  assert(codesOf(found) == "W0003");
+}
+
+test "acceptsALambdaBodyAsOneLevel" {
+  // `if` > `if` > lambda body > `if`: four levels.
+  let found = nesting("let main(c: bool): i32 \{ if (c) \{ if (c) \{ let f = (x: i32) => \{ if (c) \{ return 1; } return x; }; } } return 0; }");
+  assert(codesOf(found) == "W0003");
+}
+
+test "acceptsAnElseBlockAsOneLevel" {
+  // `if` > `else` > `if` > `if`: four levels.
+  let found = nesting("let main(c: bool): i32 \{ let mut n: i32 = 0; if (c) \{ n = 1; } else \{ n = 3; if (c) \{ if (c) \{ if (c) \{ n = 2; } } } } return n; }");
+  assert(codesOf(found) == "W0003");
+}
+
+test "acceptsEachLoopBodyAsOneLevel" {
+  let found = nesting("let main(c: bool): i32 \{ let mut n: i32 = 0; for (let i in 0..3) \{ while (c) \{ if (c) \{ if (c) \{ n = 1; } } } } return n; }");
+  assert(codesOf(found) == "W0003");
+}
+
+// The tree is whole, so the file's other diagnostics stay.
+test "rejectsSixLevelsAlongsideTheFilesOtherErrors" {
+  // Replaces: the type error `n = true` comes from the checker, which these
+  // tests do not run; the parse's own diagnostics stay beside P0027.
+  let source = sourceOf(nestedIfs(6, "n = true; let = ;"));
+  let output = parse(source, lex(source));
+  let found = nestingDiagnostics(output.tree, source);
+  assert(codesOf(found) == "P0027");
+  assert(Vec.len(output.diagnostics) > 0);
+}
+
+// A block that holds only a value, as a `match` arm's usually does, adds no
+// level.
+test "acceptsAValueOnlyBlockAsNoLevel" {
+  let found = nesting("let main(o: Option<i64>): i64 \{ let mut total: i64 = 0; for (let s in 0..2) \{ for (let k in 0..2) \{ for (let j in 0..2) \{ total = total + match (o) \{ Some \{ value: v } => \{ v * v } None => \{ 1 } }; } } } return total; }");
+  assert(Vec.len(found) == 0);
+}
+
+// A chain of `else if`s adds no level per test (06 §15.17 rule 2).
+test "acceptsALongElseIfChainInALoop" {
+  let mut chain = String.from("if (n == 0) \{ n = 1; }");
+
+  for (let k in 1..9) {
+    String.push(mut chain, " else if (n == {k}) \{ n = {k + 1}; }");
+  }
+
+  let source = "let main(c: bool): i32 \{ let mut n: i32 = 0; while (c) \{ {chain} } return n; }";
+  let found = nesting(source);
+  assert(Vec.len(found) == 0);
+}

@@ -1,0 +1,1123 @@
+import lexer(lex);
+import parser(parse);
+import project:prelude(preludeLayers, preludePath, schemaLayers);
+
+
+// The prelude operations the compiler knows by name: one table of what each
+// does that its signature doesn't say. The checker reads it for the `alloc`
+// effect, the effect pass for the destructors a call may run, and the chain
+// code of every stage for sources, steps and consumers.
+//
+// A test checks the table against the prelude's declarations, so an entry
+// can't name an operation the prelude doesn't declare, and a chain operation
+// the prelude declares can't be left out.
+
+// An entry with every fact off but `declared`.
+let operation(ty: str, name: str): ProjectKnown {
+  return ProjectKnown {
+    ty: String.from(ty);
+    name: String.from(name);
+    allocates: false;
+    blocks: false;
+    isUnsafe: false;
+    onAThread: false;
+    callsOnce: false;
+    storesIntoReceiver: false;
+    dropsElements: false;
+    callsBack: false;
+    stopsEarly: false;
+    site: ThreadSite.None;
+    parallelSource: false;
+    chain: Chain.None;
+    index: IndexCheck.None;
+    declared: true;
+    wholeUnion: false;
+    sorted: SortedRole.Any;
+    readsAsset: false;
+  };
+}
+
+let withAlloc(move mut item: ProjectKnown): ProjectKnown {
+  item.allocates = true;
+  return item;
+}
+
+let withThread(move mut item: ProjectKnown): ProjectKnown {
+  item.onAThread = true;
+  item.callsOnce = true;
+  item.site = ThreadSite.Spawn;
+  return item;
+}
+
+let withOnce(move mut item: ProjectKnown): ProjectKnown {
+  item.callsOnce = true;
+  return item;
+}
+
+// A scoped thread's start: called once, kept in the scope.
+let withScoped(move mut item: ProjectKnown): ProjectKnown {
+  item.callsOnce = true;
+  item.storesIntoReceiver = true;
+  item.site = ThreadSite.Spawn;
+  return item;
+}
+
+// A lock's acquisition; `block` unless it is a `try` form.
+let withLocks(move mut item: ProjectKnown, waits: bool): ProjectKnown {
+  item.blocks = waits;
+  item.site = ThreadSite.Lock;
+  return item;
+}
+
+let withParallel(move mut item: ProjectKnown): ProjectKnown {
+  item.parallelSource = true;
+  return item;
+}
+
+let withUnsafe(move mut item: ProjectKnown): ProjectKnown {
+  item.isUnsafe = true;
+  return item;
+}
+
+let withBlock(move mut item: ProjectKnown): ProjectKnown {
+  item.blocks = true;
+  return item;
+}
+
+let withCallback(move mut item: ProjectKnown): ProjectKnown {
+  item.callsBack = true;
+  return item;
+}
+
+let withStops(move mut item: ProjectKnown): ProjectKnown {
+  item.stopsEarly = true;
+  return item;
+}
+
+let withDrops(move mut item: ProjectKnown): ProjectKnown {
+  item.dropsElements = true;
+  return item;
+}
+
+let withAsset(move mut item: ProjectKnown): ProjectKnown {
+  item.readsAsset = true;
+  return item;
+}
+
+let asSource(move mut item: ProjectKnown): ProjectKnown {
+  item.chain = Chain.Source;
+  return item;
+}
+
+let asStep(move mut item: ProjectKnown): ProjectKnown {
+  item.chain = Chain.Step;
+  return item;
+}
+
+let asConsumer(move mut item: ProjectKnown): ProjectKnown {
+  item.chain = Chain.Consumer;
+  return item;
+}
+
+let withIndexAtMost(move mut item: ProjectKnown): ProjectKnown {
+  item.index = IndexCheck.AtMostLength;
+  return item;
+}
+
+let withIndexBelow(move mut item: ProjectKnown): ProjectKnown {
+  item.index = IndexCheck.BelowLength;
+  return item;
+}
+
+let withBuiltIn(move mut item: ProjectKnown): ProjectKnown {
+  item.declared = false;
+  return item;
+}
+
+let withWholeUnion(move mut item: ProjectKnown): ProjectKnown {
+  item.wholeUnion = true;
+  return item;
+}
+
+let withUnsorts(move mut item: ProjectKnown): ProjectKnown {
+  item.sorted = SortedRole.Unsorts;
+  return item;
+}
+
+let withKeyed(move mut item: ProjectKnown): ProjectKnown {
+  item.sorted = SortedRole.Keyed;
+  return item;
+}
+
+let withLookup(move mut item: ProjectKnown): ProjectKnown {
+  item.sorted = SortedRole.Lookup;
+  return item;
+}
+
+// Every operation the compiler knows something about, by type.
+//
+// A step of `Slice` or `Vec` allocates because it builds a collection; a
+// fused chain's steps don't (03 §09.04). `Vec.filter` keeps its elements in
+// place. A `Sequence` step is lazy.
+export let knownTable(): Vec<ProjectKnown> {
+  let mut all: Vec<ProjectKnown> = Vec.new();
+  // The only ways to build a box.
+  Vec.push(mut all, withBuiltIn(withAlloc(operation("Box", "new"))));
+  Vec.push(mut all, withBuiltIn(withAlloc(operation("Box", "newIn"))));
+  Vec.push(mut all, withBuiltIn(withAlloc(operation("Box", "tryNew"))));
+  Vec.push(mut all, withBuiltIn(withAlloc(operation("Box", "tryNewIn"))));
+  // The standard library's own memory.
+  Vec.push(mut all, withAlloc(operation("RawBuffer", "resize")));
+  Vec.push(mut all, withAlloc(operation("RawShared", "new")));
+  Vec.push(mut all, withAlloc(operation("Rc", "new")));
+  Vec.push(mut all, withAlloc(operation("Arc", "new")));
+  Vec.push(mut all, withAlloc(operation("RawShared", "tryAllocate")));
+  Vec.push(mut all, withAlloc(operation("Rc", "tryNew")));
+  Vec.push(mut all, withAlloc(operation("Arc", "tryNew")));
+  Vec.push(mut all, withThread(operation("Thread", "spawn")));
+  Vec.push(mut all, withThread(operation("Thread", "spawnWithStack")));
+  Vec.push(mut all, withOnce(operation("Thread", "scope")));
+  Vec.push(mut all, withScoped(operation("Scope", "spawn")));
+  Vec.push(mut all, withScoped(operation("Scope", "spawnWithStack")));
+  Vec.push(mut all, withAlloc(operation("RawThread", "new")));
+  Vec.push(mut all, withBlock(operation("RawThread", "join")));
+  Vec.push(mut all, withBlock(operation("RawCell", "wait")));
+  // The raw pointer operations the checker can't vouch for.
+  Vec.push(mut all, withUnsafe(operation("Pointer", "read")));
+  Vec.push(mut all, withUnsafe(operation("Pointer", "offset")));
+  Vec.push(mut all, withUnsafe(operation("Pointer", "cast")));
+  Vec.push(mut all, withUnsafe(operation("PointerMut", "read")));
+  Vec.push(mut all, withUnsafe(operation("PointerMut", "write")));
+  Vec.push(mut all, withUnsafe(operation("PointerMut", "offset")));
+  Vec.push(mut all, withUnsafe(operation("PointerMut", "cast")));
+  Vec.push(mut all, withLocks(operation("Mutex", "lock"), true));
+  Vec.push(mut all, withLocks(operation("Mutex", "tryLock"), false));
+  Vec.push(mut all, withLocks(operation("RwLock", "read"), true));
+  Vec.push(mut all, withLocks(operation("RwLock", "write"), true));
+  Vec.push(mut all, withLocks(operation("RwLock", "tryRead"), false));
+  Vec.push(mut all, withLocks(operation("RwLock", "tryWrite"), false));
+  Vec.push(mut all, withDrops(operation("RawShared", "destroy")));
+  Vec.push(mut all, withCallback(asStep(withAlloc(operation("Slice", "map")))));
+  Vec.push(mut all, withCallback(asStep(withAlloc(operation("Slice", "filter")))));
+  Vec.push(mut all, asStep(withAlloc(operation("Slice", "zip"))));
+  Vec.push(mut all, asStep(withAlloc(operation("Slice", "zipMut"))));
+  Vec.push(mut all, asStep(withAlloc(operation("Slice", "enumerate"))));
+  Vec.push(mut all, withCallback(asConsumer(operation("Slice", "fold"))));
+  Vec.push(mut all, withStops(withCallback(asConsumer(operation("Slice", "tryFold")))));
+  Vec.push(mut all, withStops(withCallback(asConsumer(operation("Slice", "tryForEach")))));
+  Vec.push(mut all, withStops(withCallback(asConsumer(operation("Slice", "find")))));
+  Vec.push(mut all, withStops(withCallback(asConsumer(operation("Slice", "any")))));
+  Vec.push(mut all, withStops(withCallback(asConsumer(operation("Slice", "all")))));
+  Vec.push(mut all, asConsumer(operation("Slice", "count")));
+  Vec.push(mut all, asConsumer(operation("Slice", "sum")));
+  Vec.push(mut all, withParallel(asSource(operation("Slice", "sequence"))));
+  Vec.push(mut all, asSource(operation("Sequence", "unfold")));
+  Vec.push(mut all, withParallel(asSource(operation("Slice", "sequenceMut"))));
+  Vec.push(mut all, withParallel(asSource(operation("Slice", "chunks"))));
+  Vec.push(mut all, withParallel(asSource(operation("Slice", "chunksMut"))));
+  Vec.push(mut all, asSource(operation("Slice", "windows")));
+  Vec.push(mut all, asSource(operation("Slice", "groupBy")));
+  Vec.push(mut all, withAlloc(operation("Vec", "withCapacity")));
+  Vec.push(mut all, withAlloc(operation("Vec", "from")));
+  Vec.push(mut all, withAlloc(operation("Vec", "push")));
+  Vec.push(mut all, withAlloc(operation("Vec", "tryPush")));
+  Vec.push(mut all, withIndexAtMost(withAlloc(operation("Vec", "insert"))));
+  Vec.push(mut all, withIndexAtMost(withAlloc(operation("Vec", "tryInsert"))));
+  Vec.push(mut all, withIndexBelow(operation("Vec", "remove")));
+  Vec.push(mut all, withIndexBelow(operation("Vec", "swapRemove")));
+  Vec.push(mut all, withAlloc(operation("Vec", "reserve")));
+  Vec.push(mut all, withAlloc(operation("Vec", "tryReserve")));
+  Vec.push(mut all, withAlloc(operation("Vec", "extend")));
+  Vec.push(mut all, withAlloc(operation("Vec", "tryExtend")));
+  Vec.push(mut all, withDrops(operation("Vec", "clear")));
+  Vec.push(mut all, withCallback(withDrops(operation("Vec", "retain"))));
+  Vec.push(mut all, withCallback(operation("Vec", "sortBy")));
+  Vec.push(mut all, withCallback(asStep(withAlloc(operation("Vec", "map")))));
+  Vec.push(mut all, withCallback(asStep(withDrops(operation("Vec", "filter")))));
+  Vec.push(mut all, asStep(withDrops(withAlloc(operation("Vec", "zip")))));
+  Vec.push(mut all, asStep(withAlloc(operation("Vec", "enumerate"))));
+  Vec.push(mut all, withCallback(asConsumer(operation("Vec", "fold"))));
+  Vec.push(mut all, withStops(withCallback(asConsumer(withDrops(operation("Vec", "tryFold"))))));
+  Vec.push(mut all, withStops(withCallback(asConsumer(withDrops(operation("Vec", "tryForEach"))))));
+  Vec.push(mut all, withStops(withCallback(asConsumer(withDrops(operation("Vec", "find"))))));
+  Vec.push(mut all, withStops(withCallback(asConsumer(withDrops(operation("Vec", "any"))))));
+  Vec.push(mut all, withStops(withCallback(asConsumer(withDrops(operation("Vec", "all"))))));
+  Vec.push(mut all, asConsumer(withDrops(operation("Vec", "count"))));
+  Vec.push(mut all, asConsumer(operation("Vec", "sum")));
+  Vec.push(mut all, asConsumer(withAlloc(operation("Vec", "collect"))));
+  Vec.push(mut all, asSource(operation("Vec", "drain")));
+  // 02 §07.06.16: the operations that grow a deque, a heap or a bit set,
+  // and the ones that destroy their elements.
+  Vec.push(mut all, withAlloc(operation("Deque", "withCapacity")));
+  Vec.push(mut all, withAlloc(operation("Deque", "pushBack")));
+  Vec.push(mut all, withAlloc(operation("Deque", "pushFront")));
+  Vec.push(mut all, withDrops(operation("Deque", "clear")));
+  Vec.push(mut all, withAlloc(operation("PriorityQueue", "withCapacity")));
+  Vec.push(mut all, withAlloc(operation("PriorityQueue", "push")));
+  Vec.push(mut all, withDrops(operation("PriorityQueue", "clear")));
+  Vec.push(mut all, withAlloc(operation("BitSet", "insert")));
+  Vec.push(mut all, withAlloc(operation("BitSet", "union")));
+  Vec.push(mut all, withAlloc(operation("String", "from")));
+  Vec.push(mut all, withAlloc(operation("String", "push")));
+  Vec.push(mut all, withAlloc(operation("String", "tryPush")));
+  Vec.push(mut all, withAlloc(operation("String", "fromUtf8Lossy")));
+  Vec.push(mut all, withAsset(operation("Asset", "bytes")));
+  Vec.push(mut all, asSource(operation("String", "bytes")));
+  Vec.push(mut all, asSource(operation("String", "chars")));
+  Vec.push(mut all, asSource(operation("String", "split")));
+  Vec.push(mut all, asSource(operation("String", "lines")));
+  Vec.push(mut all, withWholeUnion(operation("Table", "new")));
+  Vec.push(mut all, withWholeUnion(operation("Table", "len")));
+  Vec.push(mut all, withWholeUnion(operation("Table", "clear")));
+  Vec.push(mut all, withUnsorts(withWholeUnion(withAlloc(operation("Table", "push")))));
+  Vec.push(mut all, withUnsorts(withAlloc(operation("Table", "pushHandle"))));
+  Vec.push(mut all, withUnsorts(withWholeUnion(withAlloc(operation("Table", "tryPush")))));
+  Vec.push(mut all, withUnsorts(withAlloc(operation("Table", "tryPushHandle"))));
+  Vec.push(mut all, withUnsorts(withIndexAtMost(withAlloc(operation("Table", "insert")))));
+  Vec.push(mut all, withUnsorts(withIndexAtMost(withAlloc(operation("Table", "tryInsert")))));
+  Vec.push(mut all, withIndexBelow(operation("Table", "remove")));
+  Vec.push(mut all, withUnsorts(withIndexBelow(operation("Table", "swapRemove"))));
+  Vec.push(mut all, withCallback(withUnsorts(operation("Table", "sortBy"))));
+  Vec.push(mut all, withCallback(operation("Table", "retain")));
+  Vec.push(mut all, withAlloc(operation("Table", "reserve")));
+  Vec.push(mut all, withAlloc(operation("Table", "tryReserve")));
+  Vec.push(mut all, withUnsorts(withAlloc(operation("Table", "extend"))));
+  Vec.push(mut all, withUnsorts(withAlloc(operation("Table", "tryExtend"))));
+  Vec.push(mut all, withUnsorts(withAlloc(operation("Table", "extendRows"))));
+  Vec.push(mut all, withUnsorts(withAlloc(operation("Table", "tryExtendRows"))));
+  Vec.push(mut all, withKeyed(withAlloc(operation("Table", "add"))));
+  Vec.push(mut all, withKeyed(withAlloc(operation("Table", "tryAdd"))));
+  Vec.push(mut all, withKeyed(withAlloc(operation("Table", "addHandle"))));
+  Vec.push(mut all, withKeyed(withAlloc(operation("Table", "tryAddHandle"))));
+  Vec.push(mut all, withLookup(operation("Table", "find")));
+  Vec.push(mut all, withLookup(operation("Table", "range")));
+  Vec.push(mut all, withParallel(asSource(operation("Table", "rows"))));
+  Vec.push(mut all, withParallel(asSource(operation("Table", "rowsMut"))));
+  Vec.push(mut all, asStep(operation("Sequence", "map")));
+  Vec.push(mut all, asStep(withDrops(operation("Sequence", "filter"))));
+  Vec.push(mut all, asStep(withDrops(operation("Sequence", "zip"))));
+  Vec.push(mut all, asStep(operation("Sequence", "enumerate")));
+  Vec.push(mut all, asStep(withDrops(operation("Sequence", "takeWhile"))));
+  Vec.push(mut all, asConsumer(operation("Sequence", "fold")));
+  Vec.push(mut all, withStops(asConsumer(withDrops(operation("Sequence", "tryFold")))));
+  Vec.push(mut all, withStops(asConsumer(withDrops(operation("Sequence", "tryForEach")))));
+  Vec.push(mut all, asConsumer(operation("Sequence", "forEach")));
+  Vec.push(mut all, withStops(asConsumer(withDrops(operation("Sequence", "find")))));
+  Vec.push(mut all, withStops(asConsumer(withDrops(operation("Sequence", "any")))));
+  Vec.push(mut all, withStops(asConsumer(withDrops(operation("Sequence", "all")))));
+  Vec.push(mut all, asConsumer(withDrops(operation("Sequence", "count"))));
+  Vec.push(mut all, asConsumer(operation("Sequence", "sum")));
+  Vec.push(mut all, asConsumer(operation("Sequence", "collect")));
+  Vec.push(mut all, withStops(asConsumer(withDrops(operation("Sequence", "first")))));
+  Vec.push(mut all, asConsumer(withDrops(operation("Sequence", "last"))));
+  Vec.push(mut all, withStops(asConsumer(withDrops(operation("Sequence", "contains")))));
+  Vec.push(mut all, asConsumer(withDrops(operation("Sequence", "min"))));
+  Vec.push(mut all, asConsumer(withDrops(operation("Sequence", "max"))));
+  return all;
+}
+
+// The entry of `ty.name` in `table`, if the compiler knows the operation.
+export let known(catalog: Vec<ProjectKnown>, ty: str, name: str): Option<View<ProjectKnown>> {
+  let mut found: Option<View<ProjectKnown>> = Option.None;
+  let mut index: usize = 0;
+
+  while (Option.isNone(found) && index < Vec.len(catalog)) {
+    let entry = Vec.get(catalog, index);
+
+    if (entry is .Some { value: candidate }) {
+      if (candidate.ty == ty && candidate.name == name) {
+        found = entry;
+      }
+    }
+
+    index = index + 1;
+  }
+
+  return found;
+}
+
+// The entry of an operation written `Vec.push`, as a method's symbol is.
+export let knownQualified(catalog: Vec<ProjectKnown>, qualified: str): Option<View<ProjectKnown>> {
+  let dot = qualified.find(".") |> try;
+  let ty = qualified.slice(0, dot) |> try;
+  let name = qualified.slice(dot + 1, String.len(qualified)) |> try;
+  return known(catalog, ty, name);
+}
+
+// Whether `Table.name` acts on a whole table of a union (02 §07.01).
+export let actsOnWholeUnionTable(catalog: Vec<ProjectKnown>, name: str): bool {
+  let entry = known(catalog, "Table", name);
+
+  if (entry is .Some { value: found }) {
+    return found.wholeUnion;
+  }
+
+  return false;
+}
+
+// What `Table.name` is to a sorted table (02 §07.02.06).
+export let sortedRole(catalog: Vec<ProjectKnown>, name: str): SortedRole {
+  let entry = known(catalog, "Table", name);
+
+  if (entry is .Some { value: found }) {
+    return found.sorted;
+  }
+
+  return SortedRole.Any;
+}
+
+// Whether `ty.name` reads an asset (02 §08.02.03).
+export let readsAsset(catalog: Vec<ProjectKnown>, ty: str, name: str): bool {
+  let entry = known(catalog, ty, name);
+
+  if (entry is .Some { value: found }) {
+    return found.readsAsset;
+  }
+
+  return false;
+}
+
+// The place of `ty.name` in a chain; `Chain.None` for any other name.
+export let chainRole(catalog: Vec<ProjectKnown>, ty: str, name: str): Chain {
+  let entry = known(catalog, ty, name);
+
+  if (entry is .Some { value: found }) {
+    return found.chain;
+  }
+
+  return Chain.None;
+}
+
+// What a call of `ty.name` checks of its index before the body runs.
+export let indexCheck(catalog: Vec<ProjectKnown>, ty: str, name: str): IndexCheck {
+  let entry = known(catalog, ty, name);
+
+  if (entry is .Some { value: found }) {
+    return found.index;
+  }
+
+  return IndexCheck.None;
+}
+
+impl MathOp = {
+  // The C library's function for a float of `bits` bits, for an operation
+  // that calls one.
+  let cFunction(this, bits: u8): Option<String> {
+    let base: str = match (this) {
+      | Sqrt  => { "sqrt" }
+      | Floor => { "floor" }
+      | Ceil  => { "ceil" }
+      | Round => { "round" }
+      | Trunc => { "trunc" }
+      | Abs   => { "fabs" }
+      | Pow   => { "pow" }
+      | Exp   => { "exp" }
+      | Log   => { "log" }
+      | Log2  => { "log2" }
+      | Log10 => { "log10" }
+      | Sin   => { "sin" }
+      | Cos   => { "cos" }
+      | Tan   => { "tan" }
+      | Asin  => { "asin" }
+      | Acos  => { "acos" }
+      | Atan  => { "atan" }
+      | Atan2 => { "atan2" }
+      | Hypot => { "hypot" }
+      | Pi    => { "" }
+      | E     => { "" }
+      | Tau   => { "" }
+    };
+
+    if (this == MathOp.Pi || this == MathOp.E || this == MathOp.Tau) {
+      return Option.None;
+    }
+
+    if (bits == 32) {
+      return Option.Some { value: String.withText(String.from(base), "f") };
+    }
+
+    return Option.Some { value: String.from(base) };
+  }
+
+  // The operands it takes: two for `pow`, `atan2` and `hypot`, none for a
+  // constant.
+  let arity(this): usize {
+    if (this == MathOp.Pow || this == MathOp.Atan2 || this == MathOp.Hypot) {
+      return 2;
+    }
+
+    if (this == MathOp.Pi || this == MathOp.E || this == MathOp.Tau) {
+      return 0;
+    }
+
+    return 1;
+  }
+}
+
+let primitiveEntry(ty: str, name: str, value: Primitive): PrimitiveEntry {
+  return PrimitiveEntry { ty: String.from(ty); name: String.from(name); primitive: value };
+}
+
+// Every primitive, with the type and the name the prelude declares it by.
+export let primitives(): Vec<PrimitiveEntry> {
+  let mut all: Vec<PrimitiveEntry> = Vec.new();
+  Vec.push(mut all, primitiveEntry("RawBuffer", "empty", Primitive.Buffer { op: BufferOp.Empty }));
+  Vec.push(mut all, primitiveEntry("RawBuffer", "emptyIn", Primitive.Buffer { op: BufferOp.EmptyIn }));
+  Vec.push(mut all, primitiveEntry("RawBuffer", "emptyLike", Primitive.Buffer { op: BufferOp.EmptyLike }));
+  Vec.push(mut all, primitiveEntry("RawBuffer", "scratch", Primitive.Buffer { op: BufferOp.Scratch }));
+  Vec.push(mut all, primitiveEntry("RawBuffer", "freeScratch", Primitive.Buffer { op: BufferOp.FreeScratch }));
+  Vec.push(mut all, primitiveEntry("RawBuffer", "resize", Primitive.Buffer { op: BufferOp.Resize }));
+  Vec.push(mut all, primitiveEntry("RawBuffer", "tryResize", Primitive.Buffer { op: BufferOp.TryResize }));
+  Vec.push(mut all, primitiveEntry("RawBuffer", "free", Primitive.Buffer { op: BufferOp.Free }));
+  Vec.push(mut all, primitiveEntry("RawBuffer", "read", Primitive.Buffer { op: BufferOp.Read }));
+  Vec.push(mut all, primitiveEntry("RawBuffer", "write", Primitive.Buffer { op: BufferOp.Write }));
+  Vec.push(mut all, primitiveEntry("RawBuffer", "writeText", Primitive.Buffer { op: BufferOp.WriteText }));
+  Vec.push(mut all, primitiveEntry("RawBuffer", "writeFloat", Primitive.Buffer { op: BufferOp.WriteFloat }));
+  Vec.push(mut all, primitiveEntry("RawBuffer", "writeFixed", Primitive.Buffer { op: BufferOp.WriteFixed }));
+  Vec.push(mut all, primitiveEntry("RawBuffer", "shift", Primitive.Buffer { op: BufferOp.Shift }));
+  Vec.push(mut all, primitiveEntry("RawBuffer", "at", Primitive.Buffer { op: BufferOp.At }));
+  Vec.push(mut all, primitiveEntry("RawBuffer", "atMut", Primitive.Buffer { op: BufferOp.AtMut }));
+  Vec.push(mut all, primitiveEntry("RawBuffer", "slice", Primitive.Buffer { op: BufferOp.Slice }));
+  Vec.push(mut all, primitiveEntry("RawBuffer", "sliceMut", Primitive.Buffer { op: BufferOp.SliceMut }));
+  Vec.push(mut all, primitiveEntry("RawTable", "read", Primitive.Table { op: TableOp.Read }));
+  Vec.push(mut all, primitiveEntry("RawTable", "write", Primitive.Table { op: TableOp.Write }));
+  Vec.push(mut all, primitiveEntry("RawTable", "shift", Primitive.Table { op: TableOp.Shift }));
+  Vec.push(mut all, primitiveEntry("RawTable", "resize", Primitive.Table { op: TableOp.Resize }));
+  Vec.push(mut all, primitiveEntry("RawTable", "tryResize", Primitive.Table { op: TableOp.TryResize }));
+  Vec.push(mut all, primitiveEntry("RawTable", "destroy", Primitive.Table { op: TableOp.Destroy }));
+  Vec.push(mut all, primitiveEntry("RawTable", "compareKey", Primitive.Table { op: TableOp.CompareKey }));
+  Vec.push(mut all, primitiveEntry("RawTable", "compareRow", Primitive.Table { op: TableOp.CompareRow }));
+  Vec.push(mut all, primitiveEntry("RawTable", "isSorted", Primitive.Table { op: TableOp.IsSorted }));
+  Vec.push(mut all, primitiveEntry("RawHandles", "empty", Primitive.Handles { op: HandlesOp.Empty }));
+  Vec.push(mut all, primitiveEntry("RawHandles", "push", Primitive.Handles { op: HandlesOp.Push }));
+  Vec.push(mut all, primitiveEntry("RawHandles", "issue", Primitive.Handles { op: HandlesOp.Issue }));
+  Vec.push(mut all, primitiveEntry("RawHandles", "find", Primitive.Handles { op: HandlesOp.Find }));
+  Vec.push(mut all, primitiveEntry("RawHandles", "insertAt", Primitive.Handles { op: HandlesOp.InsertAt }));
+  Vec.push(mut all, primitiveEntry("RawHandles", "removeAt", Primitive.Handles { op: HandlesOp.RemoveAt }));
+  Vec.push(mut all, primitiveEntry("RawHandles", "swapRemoveAt", Primitive.Handles { op: HandlesOp.SwapRemoveAt }));
+  Vec.push(mut all, primitiveEntry("RawHandles", "permute", Primitive.Handles { op: HandlesOp.Permute }));
+  Vec.push(mut all, primitiveEntry("RawHandles", "clear", Primitive.Handles { op: HandlesOp.Clear }));
+  Vec.push(mut all, primitiveEntry("RawShared", "new", Primitive.Shared { op: SharedOp.New }));
+  Vec.push(mut all, primitiveEntry("RawShared", "get", Primitive.Shared { op: SharedOp.Get }));
+  Vec.push(mut all, primitiveEntry("RawShared", "getMut", Primitive.Shared { op: SharedOp.GetMut }));
+  Vec.push(mut all, primitiveEntry("RawShared", "strong", Primitive.Shared { op: SharedOp.Strong }));
+  Vec.push(mut all, primitiveEntry("RawShared", "weak", Primitive.Shared { op: SharedOp.Weak }));
+  Vec.push(mut all, primitiveEntry("RawShared", "setStrong", Primitive.Shared { op: SharedOp.SetStrong }));
+  Vec.push(mut all, primitiveEntry("RawShared", "setWeak", Primitive.Shared { op: SharedOp.SetWeak }));
+  Vec.push(mut all, primitiveEntry("RawShared", "addStrong", Primitive.Shared { op: SharedOp.AddStrong }));
+  Vec.push(mut all, primitiveEntry("RawShared", "subStrong", Primitive.Shared { op: SharedOp.SubStrong }));
+  Vec.push(mut all, primitiveEntry("RawShared", "addWeak", Primitive.Shared { op: SharedOp.AddWeak }));
+  Vec.push(mut all, primitiveEntry("RawShared", "subWeak", Primitive.Shared { op: SharedOp.SubWeak }));
+  Vec.push(mut all, primitiveEntry("RawShared", "compareStrong", Primitive.Shared { op: SharedOp.CompareStrong }));
+  Vec.push(mut all, primitiveEntry("RawShared", "take", Primitive.Shared { op: SharedOp.Take }));
+  Vec.push(mut all, primitiveEntry("RawShared", "destroy", Primitive.Shared { op: SharedOp.Destroy }));
+  Vec.push(mut all, primitiveEntry("RawShared", "free", Primitive.Shared { op: SharedOp.Free }));
+  Vec.push(mut all, primitiveEntry("RawShared", "empty", Primitive.Shared { op: SharedOp.Empty }));
+  Vec.push(mut all, primitiveEntry("RawShared", "tryAllocate", Primitive.Shared { op: SharedOp.TryAllocate }));
+  Vec.push(mut all, primitiveEntry("RawShared", "init", Primitive.Shared { op: SharedOp.Init }));
+  Vec.push(mut all, primitiveEntry("RawThread", "new", Primitive.Thread { op: ThreadOp.New }));
+  Vec.push(mut all, primitiveEntry("RawThread", "start", Primitive.Thread { op: ThreadOp.Start }));
+  Vec.push(mut all, primitiveEntry("RawThread", "put", Primitive.Thread { op: ThreadOp.Put }));
+  Vec.push(mut all, primitiveEntry("RawThread", "join", Primitive.Thread { op: ThreadOp.Join }));
+  Vec.push(mut all, primitiveEntry("RawThread", "cores", Primitive.Thread { op: ThreadOp.Cores }));
+  Vec.push(mut all, primitiveEntry("RawProcess", "argCount", Primitive.Process { op: ProcessOp.ArgCount }));
+  Vec.push(mut all, primitiveEntry("RawProcess", "argLength", Primitive.Process { op: ProcessOp.ArgLength }));
+  Vec.push(mut all, primitiveEntry("RawProcess", "argByte", Primitive.Process { op: ProcessOp.ArgByte }));
+  Vec.push(mut all, primitiveEntry("RawProcess", "hasVar", Primitive.Process { op: ProcessOp.HasVar }));
+  Vec.push(mut all, primitiveEntry("RawProcess", "varLength", Primitive.Process { op: ProcessOp.VarLength }));
+  Vec.push(mut all, primitiveEntry("RawProcess", "varByte", Primitive.Process { op: ProcessOp.VarByte }));
+  Vec.push(mut all, primitiveEntry("RawProcess", "entropy", Primitive.Process { op: ProcessOp.Entropy }));
+  Vec.push(mut all, primitiveEntry("RawProcess", "end", Primitive.Process { op: ProcessOp.End }));
+  Vec.push(mut all, primitiveEntry("RawProcess", "commandBegin", Primitive.Process { op: ProcessOp.CommandBegin }));
+  Vec.push(mut all, primitiveEntry("RawProcess", "commandArgument", Primitive.Process { op: ProcessOp.CommandArgument }));
+  Vec.push(mut all, primitiveEntry("RawProcess", "commandVariable", Primitive.Process { op: ProcessOp.CommandVariable }));
+  Vec.push(mut all, primitiveEntry("RawProcess", "commandFolder", Primitive.Process { op: ProcessOp.CommandFolder }));
+  Vec.push(mut all, primitiveEntry("RawProcess", "start", Primitive.Process { op: ProcessOp.Start }));
+  Vec.push(mut all, primitiveEntry("RawProcess", "pipe", Primitive.Process { op: ProcessOp.Pipe }));
+  Vec.push(mut all, primitiveEntry("RawProcess", "pipeRead", Primitive.Process { op: ProcessOp.PipeRead }));
+  Vec.push(mut all, primitiveEntry("RawProcess", "pipeBuffered", Primitive.Process { op: ProcessOp.PipeBuffered }));
+  Vec.push(mut all, primitiveEntry("RawProcess", "pipeWrite", Primitive.Process { op: ProcessOp.PipeWrite }));
+  Vec.push(mut all, primitiveEntry("RawProcess", "pipeClose", Primitive.Process { op: ProcessOp.PipeClose }));
+  Vec.push(mut all, primitiveEntry("RawProcess", "pipeMove", Primitive.Process { op: ProcessOp.PipeMove }));
+  Vec.push(mut all, primitiveEntry("RawProcess", "drain", Primitive.Process { op: ProcessOp.Drain }));
+  Vec.push(mut all, primitiveEntry("RawProcess", "wait", Primitive.Process { op: ProcessOp.Wait }));
+  Vec.push(mut all, primitiveEntry("RawProcess", "kill", Primitive.Process { op: ProcessOp.Kill }));
+  Vec.push(mut all, primitiveEntry("RawProcess", "release", Primitive.Process { op: ProcessOp.Release }));
+  Vec.push(mut all, primitiveEntry("RawProcess", "executable", Primitive.Process { op: ProcessOp.Executable }));
+  Vec.push(mut all, primitiveEntry("RawConsole", "readByte", Primitive.Console { op: ConsoleOp.ReadByte }));
+  Vec.push(mut all, primitiveEntry("RawConsole", "buffered", Primitive.Console { op: ConsoleOp.Buffered }));
+  Vec.push(mut all, primitiveEntry("RawConsole", "writeByte", Primitive.Console { op: ConsoleOp.WriteByte }));
+  Vec.push(mut all, primitiveEntry("RawConsole", "flush", Primitive.Console { op: ConsoleOp.Flush }));
+  Vec.push(mut all, primitiveEntry("RawConsole", "error", Primitive.Console { op: ConsoleOp.Error }));
+  Vec.push(mut all, primitiveEntry("RawFile", "open", Primitive.File { op: FileOp.Open }));
+  Vec.push(mut all, primitiveEntry("RawFile", "readByte", Primitive.File { op: FileOp.ReadByte }));
+  Vec.push(mut all, primitiveEntry("RawFile", "writeByte", Primitive.File { op: FileOp.WriteByte }));
+  Vec.push(mut all, primitiveEntry("RawFile", "seek", Primitive.File { op: FileOp.Seek }));
+  Vec.push(mut all, primitiveEntry("RawFile", "position", Primitive.File { op: FileOp.Position }));
+  Vec.push(mut all, primitiveEntry("RawFile", "flush", Primitive.File { op: FileOp.Flush }));
+  Vec.push(mut all, primitiveEntry("RawFile", "sync", Primitive.File { op: FileOp.Sync }));
+  Vec.push(mut all, primitiveEntry("RawFile", "close", Primitive.File { op: FileOp.Close }));
+  Vec.push(mut all, primitiveEntry("RawFile", "rename", Primitive.File { op: FileOp.Rename }));
+  Vec.push(mut all, primitiveEntry("RawFile", "remove", Primitive.File { op: FileOp.Remove }));
+  Vec.push(mut all, primitiveEntry("RawFile", "lastError", Primitive.File { op: FileOp.LastError }));
+  Vec.push(mut all, primitiveEntry("RawFile", "kind", Primitive.File { op: FileOp.Kind }));
+  Vec.push(mut all, primitiveEntry("RawFile", "size", Primitive.File { op: FileOp.Size }));
+  Vec.push(mut all, primitiveEntry("RawFile", "modified", Primitive.File { op: FileOp.Modified }));
+  Vec.push(mut all, primitiveEntry("RawFile", "makeFolder", Primitive.File { op: FileOp.MakeFolder }));
+  Vec.push(mut all, primitiveEntry("RawFile", "removeFolder", Primitive.File { op: FileOp.RemoveFolder }));
+  Vec.push(mut all, primitiveEntry("RawFile", "setPermissions", Primitive.File { op: FileOp.SetPermissions }));
+  Vec.push(mut all, primitiveEntry("RawFile", "list", Primitive.File { op: FileOp.List }));
+  Vec.push(mut all, primitiveEntry("RawFile", "current", Primitive.File { op: FileOp.Current }));
+  Vec.push(mut all, primitiveEntry("RawFile", "canonical", Primitive.File { op: FileOp.Canonical }));
+  Vec.push(mut all, primitiveEntry("RawFile", "nameLength", Primitive.File { op: FileOp.NameLength }));
+  Vec.push(mut all, primitiveEntry("RawFile", "nameByte", Primitive.File { op: FileOp.NameByte }));
+  Vec.push(mut all, primitiveEntry("RawClock", "monotonic", Primitive.Clock { op: ClockOp.Monotonic }));
+  Vec.push(mut all, primitiveEntry("RawClock", "system", Primitive.Clock { op: ClockOp.System }));
+  Vec.push(mut all, primitiveEntry("RawClock", "sleep", Primitive.Clock { op: ClockOp.Sleep }));
+  Vec.push(mut all, primitiveEntry("RawNet", "lookup", Primitive.Net { op: NetOp.Lookup }));
+  Vec.push(mut all, primitiveEntry("RawNet", "count", Primitive.Net { op: NetOp.Count }));
+  Vec.push(mut all, primitiveEntry("RawNet", "addressLength", Primitive.Net { op: NetOp.AddressLength }));
+  Vec.push(mut all, primitiveEntry("RawNet", "addressByte", Primitive.Net { op: NetOp.AddressByte }));
+  Vec.push(mut all, primitiveEntry("Math", "sqrt", Primitive.Math { op: MathOp.Sqrt }));
+  Vec.push(mut all, primitiveEntry("Math", "floor", Primitive.Math { op: MathOp.Floor }));
+  Vec.push(mut all, primitiveEntry("Math", "ceil", Primitive.Math { op: MathOp.Ceil }));
+  Vec.push(mut all, primitiveEntry("Math", "round", Primitive.Math { op: MathOp.Round }));
+  Vec.push(mut all, primitiveEntry("Math", "trunc", Primitive.Math { op: MathOp.Trunc }));
+  Vec.push(mut all, primitiveEntry("Math", "abs", Primitive.Math { op: MathOp.Abs }));
+  Vec.push(mut all, primitiveEntry("Math", "pow", Primitive.Math { op: MathOp.Pow }));
+  Vec.push(mut all, primitiveEntry("Math", "exp", Primitive.Math { op: MathOp.Exp }));
+  Vec.push(mut all, primitiveEntry("Math", "log", Primitive.Math { op: MathOp.Log }));
+  Vec.push(mut all, primitiveEntry("Math", "log2", Primitive.Math { op: MathOp.Log2 }));
+  Vec.push(mut all, primitiveEntry("Math", "log10", Primitive.Math { op: MathOp.Log10 }));
+  Vec.push(mut all, primitiveEntry("Math", "sin", Primitive.Math { op: MathOp.Sin }));
+  Vec.push(mut all, primitiveEntry("Math", "cos", Primitive.Math { op: MathOp.Cos }));
+  Vec.push(mut all, primitiveEntry("Math", "tan", Primitive.Math { op: MathOp.Tan }));
+  Vec.push(mut all, primitiveEntry("Math", "asin", Primitive.Math { op: MathOp.Asin }));
+  Vec.push(mut all, primitiveEntry("Math", "acos", Primitive.Math { op: MathOp.Acos }));
+  Vec.push(mut all, primitiveEntry("Math", "atan", Primitive.Math { op: MathOp.Atan }));
+  Vec.push(mut all, primitiveEntry("Math", "atan2", Primitive.Math { op: MathOp.Atan2 }));
+  Vec.push(mut all, primitiveEntry("Math", "hypot", Primitive.Math { op: MathOp.Hypot }));
+  Vec.push(mut all, primitiveEntry("Math", "pi", Primitive.Math { op: MathOp.Pi }));
+  Vec.push(mut all, primitiveEntry("Math", "e", Primitive.Math { op: MathOp.E }));
+  Vec.push(mut all, primitiveEntry("Math", "tau", Primitive.Math { op: MathOp.Tau }));
+  Vec.push(mut all, primitiveEntry("RawCell", "new", Primitive.Cell { op: CellOp.New }));
+  Vec.push(mut all, primitiveEntry("RawCell", "get", Primitive.Cell { op: CellOp.Get }));
+  Vec.push(mut all, primitiveEntry("RawCell", "getMut", Primitive.Cell { op: CellOp.GetMut }));
+  Vec.push(mut all, primitiveEntry("RawCell", "getMutThrough", Primitive.Cell { op: CellOp.GetMutThrough }));
+  Vec.push(mut all, primitiveEntry("RawCell", "through", Primitive.Cell { op: CellOp.Through }));
+  Vec.push(mut all, primitiveEntry("RawCell", "replace", Primitive.Cell { op: CellOp.Replace }));
+  Vec.push(mut all, primitiveEntry("RawCell", "load", Primitive.Cell { op: CellOp.Load }));
+  Vec.push(mut all, primitiveEntry("RawCell", "store", Primitive.Cell { op: CellOp.Store }));
+  Vec.push(mut all, primitiveEntry("RawCell", "swap", Primitive.Cell { op: CellOp.Swap }));
+  Vec.push(mut all, primitiveEntry("RawCell", "compareSwap", Primitive.Cell { op: CellOp.CompareSwap }));
+  Vec.push(mut all, primitiveEntry("RawCell", "fetchAdd", Primitive.Cell { op: CellOp.FetchAdd }));
+  Vec.push(mut all, primitiveEntry("RawCell", "fetchSub", Primitive.Cell { op: CellOp.FetchSub }));
+  Vec.push(mut all, primitiveEntry("RawCell", "fetchAnd", Primitive.Cell { op: CellOp.FetchAnd }));
+  Vec.push(mut all, primitiveEntry("RawCell", "fetchOr", Primitive.Cell { op: CellOp.FetchOr }));
+  Vec.push(mut all, primitiveEntry("RawCell", "wait", Primitive.Cell { op: CellOp.Wait }));
+  Vec.push(mut all, primitiveEntry("RawCell", "wake", Primitive.Cell { op: CellOp.Wake }));
+  Vec.push(mut all, primitiveEntry("Pointer", "of", Primitive.Pointer { op: PointerOp.Of }));
+  Vec.push(mut all, primitiveEntry("Pointer", "read", Primitive.Pointer { op: PointerOp.Read }));
+  Vec.push(mut all, primitiveEntry("Pointer", "offset", Primitive.Pointer { op: PointerOp.Offset }));
+  Vec.push(mut all, primitiveEntry("Pointer", "cast", Primitive.Pointer { op: PointerOp.Cast }));
+  Vec.push(mut all, primitiveEntry("PointerMut", "of", Primitive.Pointer { op: PointerOp.Of }));
+  Vec.push(mut all, primitiveEntry("PointerMut", "read", Primitive.Pointer { op: PointerOp.Read }));
+  Vec.push(mut all, primitiveEntry("PointerMut", "write", Primitive.Pointer { op: PointerOp.Write }));
+  Vec.push(mut all, primitiveEntry("PointerMut", "offset", Primitive.Pointer { op: PointerOp.Offset }));
+  Vec.push(mut all, primitiveEntry("PointerMut", "cast", Primitive.Pointer { op: PointerOp.Cast }));
+  return all;
+}
+
+// The primitive `ty.name` of the prelude, if it is one.
+export let primitive(catalog: Vec<PrimitiveEntry>, ty: str, name: str): Option<Primitive> {
+  let mut found: Option<Primitive> = Option.None;
+
+  for (let candidate in catalog) {
+    if (Option.isNone(found) && candidate.ty == ty && candidate.name == name) {
+      found = Option.Some { value: candidate.primitive };
+    }
+  }
+
+  return found;
+}
+
+let fact(ty: str, send: Grant, sync: Grant, why: str): ThreadFact {
+  return ThreadFact { ty: String.from(ty); send: send; sync: sync; why: String.from(why) };
+}
+
+// The prelude types the thread rules take from this table instead of their
+// fields (03 §10.01).
+export let threadFacts(): Vec<ThreadFact> {
+  let mut all: Vec<ThreadFact> = Vec.new();
+  Vec.push(mut all, fact("Arena", Grant.Yes, Grant.No, "allocating from an arena changes it through a read of it"));
+  Vec.push(mut all, fact("Global", Grant.Yes, Grant.Yes, ""));
+  Vec.push(mut all, fact("Rc", Grant.No, Grant.No, "its owners count without atomics; share across threads with `Arc`"));
+  Vec.push(mut all, fact("Arc", Grant.IfArgs { send: true; sync: true }, Grant.IfArgs { send: true; sync: true }, ""));
+  Vec.push(mut all, fact("WeakArc", Grant.IfArgs { send: true; sync: true }, Grant.IfArgs { send: true; sync: true }, ""));
+  Vec.push(mut all, fact("AtomicBool", Grant.Yes, Grant.Yes, ""));
+  Vec.push(mut all, fact("AtomicI32", Grant.Yes, Grant.Yes, ""));
+  Vec.push(mut all, fact("AtomicU32", Grant.Yes, Grant.Yes, ""));
+  Vec.push(mut all, fact("AtomicI64", Grant.Yes, Grant.Yes, ""));
+  Vec.push(mut all, fact("AtomicU64", Grant.Yes, Grant.Yes, ""));
+  Vec.push(mut all, fact("AtomicUsize", Grant.Yes, Grant.Yes, ""));
+  Vec.push(mut all, fact("AtomicPtr", Grant.Yes, Grant.Yes, ""));
+  Vec.push(mut all, fact("RawCell", Grant.IfArgs { send: true; sync: false }, Grant.No, "it changes its value through a read of it without a lock"));
+  Vec.push(mut all, fact("Cell", Grant.IfArgs { send: true; sync: false }, Grant.No, "it changes its value through a read of the `Cell` without a lock; share it across threads in a `Mutex` or as an atomic"));
+  Vec.push(mut all, fact("RefCell", Grant.IfArgs { send: true; sync: false }, Grant.No, "its borrow flag changes without atomics; share it across threads in a `Mutex` or `RwLock`"));
+  Vec.push(mut all, fact("Ref", Grant.No, Grant.No, "it changes its `RefCell`'s borrow flag without atomics when it is dropped"));
+  Vec.push(mut all, fact("RefMut", Grant.No, Grant.No, "it changes its `RefCell`'s borrow flag without atomics when it is dropped"));
+  Vec.push(mut all, fact("Mutex", Grant.IfArgs { send: true; sync: false }, Grant.IfArgs { send: true; sync: false }, "it holds a value that is not `Send`"));
+  Vec.push(mut all, fact("RwLock", Grant.IfArgs { send: true; sync: false }, Grant.IfArgs { send: true; sync: true }, "its readers share the value, which must be `Send` and `Sync`"));
+  Vec.push(mut all, fact("MutexGuard", Grant.No, Grant.No, "it unlocks its lock when it is dropped, on the thread that locked it"));
+  Vec.push(mut all, fact("ReadGuard", Grant.No, Grant.No, "it unlocks its lock when it is dropped, on the thread that locked it"));
+  Vec.push(mut all, fact("WriteGuard", Grant.No, Grant.No, "it unlocks its lock when it is dropped, on the thread that locked it"));
+  Vec.push(mut all, fact("Weak", Grant.No, Grant.No, "its owners count without atomics; share across threads with `WeakArc`"));
+  return all;
+}
+
+// The prelude types that have `Clone`, `Eq`, `Ord` and `Show` from their
+// parts, as a project's types do (01 §05.04.07). The other prelude types'
+// fields are the compiler's representation, so they have only the impls the
+// prelude writes or builds in.
+export let derivingPreludeTypes(): Vec<String> {
+  let mut all: Vec<String> = Vec.new();
+  Vec.push(mut all, String.from("Option"));
+  Vec.push(mut all, String.from("Result"));
+  Vec.push(mut all, String.from("Ordering"));
+  Vec.push(mut all, String.from("IoError"));
+  Vec.push(mut all, String.from("ByteOrder"));
+  Vec.push(mut all, String.from("DecodeError"));
+  Vec.push(mut all, String.from("ParseError"));
+  Vec.push(mut all, String.from("Base64Alphabet"));
+  Vec.push(mut all, String.from("Base32Alphabet"));
+  Vec.push(mut all, String.from("IpAddress"));
+  Vec.push(mut all, String.from("SocketAddress"));
+  Vec.push(mut all, String.from("NetError"));
+  Vec.push(mut all, String.from("JsonErrorKind"));
+  Vec.push(mut all, String.from("JsonError"));
+  Vec.push(mut all, String.from("Duration"));
+  Vec.push(mut all, String.from("Date"));
+  Vec.push(mut all, String.from("Time"));
+  Vec.push(mut all, String.from("DateTime"));
+  Vec.push(mut all, String.from("Path"));
+  Vec.push(mut all, String.from("EntryKind"));
+  Vec.push(mut all, String.from("DirectoryEntry"));
+  Vec.push(mut all, String.from("ExitStatus"));
+  Vec.push(mut all, String.from("Output"));
+  return all;
+}
+
+// The names a `@derive(…)` written from habit may give that a type has with
+// nothing written (01 §05.04.07): such an attribute is W0005, and `struck
+// format` removes it.
+export let derivedAttributeNames(): Vec<String> {
+  let mut all: Vec<String> = Vec.new();
+  Vec.push(mut all, String.from("clone"));
+  Vec.push(mut all, String.from("eq"));
+  Vec.push(mut all, String.from("hash"));
+  Vec.push(mut all, String.from("ord"));
+  Vec.push(mut all, String.from("show"));
+  return all;
+}
+
+// Whether `attribute` is a `@derive` naming only traits a type has from its
+// parts (W0005).
+export let isRedundantDerive(attribute: Attribute): bool {
+  if (attribute.name != "derive") {
+    return false;
+  }
+
+  let derived = derivedAttributeNames();
+  let mut redundant = true;
+
+  for (let argument in attribute.arguments) {
+    match (argument) {
+      | Identifier { name } => {
+          if (!listsName(derived, name)) {
+            redundant = false;
+          }
+        }
+      | Literal { literal: _ } => {
+          redundant = false;
+        }
+    };
+  }
+
+  return redundant;
+}
+
+let listsName(names: Vec<String>, name: str): bool {
+  let mut found = false;
+
+  for (let candidate in names) {
+    if (candidate == name) {
+      found = true;
+    }
+  }
+
+  return found;
+}
+
+// The prelude types only the standard library may name (R0023): its own way
+// to reach memory (04 §11.01).
+export let privateTypes(): Vec<String> {
+  let mut all: Vec<String> = Vec.new();
+  Vec.push(mut all, String.from("RawBuffer"));
+  Vec.push(mut all, String.from("RawTable"));
+  Vec.push(mut all, String.from("RawHandles"));
+  Vec.push(mut all, String.from("HandleBook"));
+  Vec.push(mut all, String.from("HandleSlot"));
+  Vec.push(mut all, String.from("RawShared"));
+  Vec.push(mut all, String.from("RawCell"));
+  Vec.push(mut all, String.from("RawThread"));
+  Vec.push(mut all, String.from("ThreadJob"));
+  Vec.push(mut all, String.from("RawProcess"));
+  Vec.push(mut all, String.from("RawConsole"));
+  Vec.push(mut all, String.from("RawFile"));
+  Vec.push(mut all, String.from("RawNet"));
+  Vec.push(mut all, String.from("RawClock"));
+  return all;
+}
+
+let layerEntry(name: str, layer: StlLayer): LayerEntry {
+  return LayerEntry { name: String.from(name); layer: layer };
+}
+
+// The standard-library layer of each prelude name outside `core` (02 §08.02).
+export let layers(): Vec<LayerEntry> {
+  let mut all: Vec<LayerEntry> = Vec.new();
+  Vec.push(mut all, layerEntry("Box", StlLayer.Alloc));
+  Vec.push(mut all, layerEntry("Arena", StlLayer.Alloc));
+  Vec.push(mut all, layerEntry("Allocator", StlLayer.Alloc));
+  Vec.push(mut all, layerEntry("Global", StlLayer.Alloc));
+  Vec.push(mut all, layerEntry("AllocError", StlLayer.Alloc));
+  Vec.push(mut all, layerEntry("RawShared", StlLayer.Alloc));
+  Vec.push(mut all, layerEntry("Rc", StlLayer.Alloc));
+  Vec.push(mut all, layerEntry("Arc", StlLayer.Alloc));
+  Vec.push(mut all, layerEntry("WeakArc", StlLayer.Alloc));
+  Vec.push(mut all, layerEntry("RefCell", StlLayer.Alloc));
+  Vec.push(mut all, layerEntry("Ref", StlLayer.Alloc));
+  Vec.push(mut all, layerEntry("RefMut", StlLayer.Alloc));
+  Vec.push(mut all, layerEntry("Weak", StlLayer.Alloc));
+  Vec.push(mut all, layerEntry("Vec", StlLayer.Collections));
+  Vec.push(mut all, layerEntry("String", StlLayer.Collections));
+  Vec.push(mut all, layerEntry("Array", StlLayer.Collections));
+  Vec.push(mut all, layerEntry("Table", StlLayer.Collections));
+  Vec.push(mut all, layerEntry("Row", StlLayer.Collections));
+  Vec.push(mut all, layerEntry("RowMut", StlLayer.Collections));
+  Vec.push(mut all, layerEntry("Handle", StlLayer.Collections));
+  Vec.push(mut all, layerEntry("RawBuffer", StlLayer.Collections));
+  Vec.push(mut all, layerEntry("RawTable", StlLayer.Collections));
+  Vec.push(mut all, layerEntry("RawHandles", StlLayer.Collections));
+  Vec.push(mut all, layerEntry("DecodeError", StlLayer.Collections));
+  Vec.push(mut all, layerEntry("Base64Alphabet", StlLayer.Collections));
+  Vec.push(mut all, layerEntry("Base32Alphabet", StlLayer.Collections));
+  Vec.push(mut all, layerEntry("Hex", StlLayer.Collections));
+  Vec.push(mut all, layerEntry("Base64", StlLayer.Collections));
+  Vec.push(mut all, layerEntry("Base32", StlLayer.Collections));
+  Vec.push(mut all, layerEntry("Sha256", StlLayer.Collections));
+  Vec.push(mut all, layerEntry("Deque", StlLayer.Collections));
+  Vec.push(mut all, layerEntry("PriorityQueue", StlLayer.Collections));
+  Vec.push(mut all, layerEntry("BitSet", StlLayer.Collections));
+  Vec.push(mut all, layerEntry("MapEntry", StlLayer.Collections));
+  Vec.push(mut all, layerEntry("UnorderedMap", StlLayer.Collections));
+  Vec.push(mut all, layerEntry("UnorderedSet", StlLayer.Collections));
+  Vec.push(mut all, layerEntry("OrderedMap", StlLayer.Collections));
+  Vec.push(mut all, layerEntry("OrderedSet", StlLayer.Collections));
+  Vec.push(mut all, layerEntry("print", StlLayer.Io));
+  Vec.push(mut all, layerEntry("IoError", StlLayer.Io));
+  Vec.push(mut all, layerEntry("Reader", StlLayer.Io));
+  Vec.push(mut all, layerEntry("Writer", StlLayer.Io));
+  Vec.push(mut all, layerEntry("ByteReader", StlLayer.Io));
+  Vec.push(mut all, layerEntry("BufferedReader", StlLayer.Io));
+  Vec.push(mut all, layerEntry("BufferedWriter", StlLayer.Io));
+  Vec.push(mut all, layerEntry("Process", StlLayer.Io));
+  Vec.push(mut all, layerEntry("Env", StlLayer.Io));
+  Vec.push(mut all, layerEntry("RawProcess", StlLayer.Io));
+  Vec.push(mut all, layerEntry("Console", StlLayer.Io));
+  Vec.push(mut all, layerEntry("StandardInput", StlLayer.Io));
+  Vec.push(mut all, layerEntry("StandardOutput", StlLayer.Io));
+  Vec.push(mut all, layerEntry("RawConsole", StlLayer.Io));
+  Vec.push(mut all, layerEntry("FileMode", StlLayer.Io));
+  Vec.push(mut all, layerEntry("File", StlLayer.Io));
+  Vec.push(mut all, layerEntry("RawFile", StlLayer.Io));
+  Vec.push(mut all, layerEntry("Path", StlLayer.Io));
+  Vec.push(mut all, layerEntry("EntryKind", StlLayer.Io));
+  Vec.push(mut all, layerEntry("DirectoryEntry", StlLayer.Io));
+  Vec.push(mut all, layerEntry("Directory", StlLayer.Io));
+  Vec.push(mut all, layerEntry("Command", StlLayer.Io));
+  Vec.push(mut all, layerEntry("ExitStatus", StlLayer.Io));
+  Vec.push(mut all, layerEntry("Output", StlLayer.Io));
+  Vec.push(mut all, layerEntry("Pipe", StlLayer.Io));
+  Vec.push(mut all, layerEntry("Child", StlLayer.Io));
+  Vec.push(mut all, layerEntry("AtomicBool", StlLayer.Concurrent));
+  Vec.push(mut all, layerEntry("AtomicI32", StlLayer.Concurrent));
+  Vec.push(mut all, layerEntry("AtomicU32", StlLayer.Concurrent));
+  Vec.push(mut all, layerEntry("AtomicI64", StlLayer.Concurrent));
+  Vec.push(mut all, layerEntry("AtomicU64", StlLayer.Concurrent));
+  Vec.push(mut all, layerEntry("AtomicUsize", StlLayer.Concurrent));
+  Vec.push(mut all, layerEntry("AtomicPtr", StlLayer.Concurrent));
+  Vec.push(mut all, layerEntry("Thread", StlLayer.Concurrent));
+  Vec.push(mut all, layerEntry("JoinHandle", StlLayer.Concurrent));
+  Vec.push(mut all, layerEntry("Scope", StlLayer.Concurrent));
+  Vec.push(mut all, layerEntry("Mutex", StlLayer.Concurrent));
+  Vec.push(mut all, layerEntry("MutexGuard", StlLayer.Concurrent));
+  Vec.push(mut all, layerEntry("RwLock", StlLayer.Concurrent));
+  Vec.push(mut all, layerEntry("ReadGuard", StlLayer.Concurrent));
+  Vec.push(mut all, layerEntry("WriteGuard", StlLayer.Concurrent));
+  Vec.push(mut all, layerEntry("IpAddress", StlLayer.Net));
+  Vec.push(mut all, layerEntry("SocketAddress", StlLayer.Net));
+  Vec.push(mut all, layerEntry("NetError", StlLayer.Net));
+  Vec.push(mut all, layerEntry("Net", StlLayer.Net));
+  Vec.push(mut all, layerEntry("RawNet", StlLayer.Net));
+  Vec.push(mut all, layerEntry("Json", StlLayer.Json));
+  Vec.push(mut all, layerEntry("JsonField", StlLayer.Json));
+  Vec.push(mut all, layerEntry("JsonErrorKind", StlLayer.Json));
+  Vec.push(mut all, layerEntry("JsonError", StlLayer.Json));
+  return all;
+}
+
+// The layer of a prelude name; `None` for `core`, which is always on.
+export let layerOf(name: str): Option<StlLayer> {
+  let mut found: Option<StlLayer> = Option.None;
+
+  let all = layers();
+
+  for (let entry in all) {
+    if (Option.isNone(found) && entry.name == name) {
+      found = Option.Some { value: entry.layer };
+    }
+  }
+
+  return found;
+}
+
+// The layer outside `core` whose file declares the method `member` of the
+// prelude type `owner` (`Random.fromEntropy` is `io`); `None` for a method
+// `core` declares. `members` is what `laterLayerMembers` read from the layer
+// files, so a method moved between them needs no edit here (02 §08.02.01).
+export let memberLayer(members: Vec<LayerMember>, owner: str, member: str): Option<StlLayer> {
+  let mut found: Option<StlLayer> = Option.None;
+
+  for (let entry in members) {
+    if (Option.isNone(found) && entry.ty == owner && entry.name == member) {
+      found = Option.Some { value: entry.layer };
+    }
+  }
+
+  return found;
+}
+
+// Each method the layer files after `core` declare, with its type and its
+// layer.
+export let laterLayerMembers(): Vec<LayerMember> {
+  let mut members: Vec<LayerMember> = Vec.new();
+  let names = preludeLayers();
+  let texts = schemaLayers();
+  let all = StlLayer.all();
+  let mut index: usize = 1;
+
+  while (index < Vec.len(names)) {
+    let mut layer: Option<StlLayer> = Option.None;
+
+    for (let candidate in all) {
+      if (candidate.name() == names[index]) {
+        layer = Option.Some { value: candidate };
+      }
+    }
+
+    if (Option.isSome(layer)) {
+      addLayerMembers(mut members, texts[index].clone(), Option.unwrap(move layer));
+    }
+
+    index = index + 1;
+  }
+
+  return members;
+}
+
+// The methods the impl blocks of the layer file `text` declare.
+let addLayerMembers(mut members: Vec<LayerMember>, move text: String, layer: StlLayer): unit {
+  let .Ok { value: source } = SourceFile.new(String.from(preludePath()), move text) else { return; };
+  let parsed = parse(source, lex(source));
+
+  for (let declaration in parsed.tree.declarations) {
+    let kind: View<DeclarationKind> = declaration.kind;
+
+    if (kind is .Impl { declaration: block }) {
+      addMembers(mut members, block, layer);
+    }
+  }
+}
+
+// The methods of `block`, each with the name of its type.
+let addMembers(mut members: Vec<LayerMember>, block: ImplDeclaration, layer: StlLayer): unit {
+  let mut ty = String.new();
+  let last = Vec.len(block.target.path);
+
+  if (last > 0) {
+    ty = block.target.path[last - 1].clone();
+  }
+
+  for (let method in block.methods) {
+    Vec.push(mut members, LayerMember { ty: ty.clone(); name: method.name.clone(); layer: layer });
+  }
+}
+
+// The M0007 message for `name`, of `layer` (02 §08.02.01).
+export let layerMessage(name: str, layer: StlLayer): String {
+  return "`{name}` is in the standard library's `{layer.name()}` layer, which `struck.json` doesn't enable; add \"{layer.name()}\" to its `stl`";
+}
+
+// The prelude types that read through to the value they reach (02 §06.04,
+// 02 §07.06): `*p`, `p.field` and a method call on `p` reach the value,
+// unless the type has a field or method of that name itself.
+export let readThroughTable(): Vec<ReadThrough> {
+  let mut all: Vec<ReadThrough> = Vec.new();
+  Vec.push(mut all, ReadThrough { ty: String.from("Box"); writable: true; owns: true });
+  Vec.push(mut all, ReadThrough { ty: String.from("Rc"); writable: false; owns: false });
+  Vec.push(mut all, ReadThrough { ty: String.from("Arc"); writable: false; owns: false });
+  Vec.push(mut all, ReadThrough { ty: String.from("Ref"); writable: false; owns: false });
+  Vec.push(mut all, ReadThrough { ty: String.from("RefMut"); writable: true; owns: false });
+  Vec.push(mut all, ReadThrough { ty: String.from("MutexGuard"); writable: true; owns: false });
+  Vec.push(mut all, ReadThrough { ty: String.from("ReadGuard"); writable: false; owns: false });
+  Vec.push(mut all, ReadThrough { ty: String.from("WriteGuard"); writable: true; owns: false });
+  return all;
+}
+
+// The prelude type `name`'s read-through entry in `table`.
+export let readThrough(catalog: Vec<ReadThrough>, name: str): Option<View<ReadThrough>> {
+  let mut found: Option<View<ReadThrough>> = Option.None;
+  let mut index: usize = 0;
+
+  while (Option.isNone(found) && index < Vec.len(catalog)) {
+    let entry = Vec.get(catalog, index);
+
+    if (entry is .Some { value: candidate }) {
+      if (candidate.ty == name) {
+        found = entry;
+      }
+    }
+
+    index = index + 1;
+  }
+
+  return found;
+}
+
+// Whether the prelude function `name` is in scope only in a test module
+// (05 §13.08): `assert`.
+export let testOnly(name: str): bool {
+  return name == "assert";
+}
+
+// The trait whose implementors a type holds by reference: a collection or
+// box in an allocator `A` holds `&A` (03 §10.01).
+export let heldByReference(): str { return "Allocator"; }
+
+// Whether a prelude body only calls itself (`let map(v, f) { return
+// Vec.map(v, f); };`, `let panic(message) { return panic(message); }`): a
+// placeholder, written so the declaration checks. The compiler implements
+// the operation: the interpreter runs it in Rust, and lowering builds it at
+// the call. Any other prelude body runs in both (04 §11.02).
+export let isPlaceholderBody(function: Function): bool {
+  let bodyField: View<Option<Block>> = function.body;
+  let .Some { value: body } = bodyField else { return false; };
+  let count = Vec.len(body.statements);
+
+  if (count == 0) {
+    return tailForwards(function, body.tail);
+  }
+
+  if (count == 1 && Option.isNone(body.tail)) {
+    return returnForwards(function, body.statements[0]);
+  }
+
+  return false;
+}
+
+// A body of a tail expression alone.
+let tailForwards(function: Function, tail: Option<Box<Expression>>): bool {
+  if (tail is .Some { value: expression }) {
+    return forwardsCall(function, expression);
+  }
+
+  return false;
+}
+
+// A body of a `return` alone.
+let returnForwards(function: Function, statement: Statement): bool {
+  if (statement is .Return { value: returned, span: _ }) {
+    if (returned is .Some { value: expression }) {
+      return forwardsCall(function, expression);
+    }
+  }
+
+  return false;
+}
+
+// `Slice.len(s)`: the type by name, not a field's method of the same name
+// (`this.value.cmp(&other.value)`), and the parameters passed on unchanged,
+// not a call of another type's operation of the same name
+// (`RawCell.load(&this.cell)`).
+let forwardsCall(function: Function, value: Expression): bool {
+  let kind: View<ExpressionKind> = value.kind;
+  let .Call { callee: callee, arguments: arguments } = kind else { return false; };
+
+  // A mark (`mut v`, `move f`) still passes the parameter on.
+  let mut forwards = Vec.len(arguments) == Vec.len(function.parameters);
+  let mut index: usize = 0;
+
+  while (forwards && index < Vec.len(arguments)) {
+    forwards = markedNameIs(arguments[index], function.parameters[index].name);
+    index = index + 1;
+  }
+
+  if (!forwards) {
+    return false;
+  }
+
+  let calleeKind: View<ExpressionKind> = callee.kind;
+
+  if (calleeKind is .Field { value: owner, name: called }) {
+    return called == function.name && nameOf(owner);
+  }
+
+  if (calleeKind is .Name { name: called }) {
+    return called == function.name;
+  }
+
+  return false;
+}
+
+// Whether `expression` is a name.
+let nameOf(expression: Expression): bool {
+  let kind: View<ExpressionKind> = expression.kind;
+  return kind is .Name { name: _ };
+}
+
+// Whether `argument`, without the mark (`mut v`, `move f`) it may carry, is
+// the name `name`.
+let markedNameIs(argument: Expression, name: str): bool {
+  let kind: View<ExpressionKind> = argument.kind;
+
+  if (kind is .Unary { operator: operator, operand: operand }) {
+    if (operator == UnaryOperator.Mut || operator == UnaryOperator.Move) {
+      return plainNameIs(operand, name);
+    }
+
+    return false;
+  }
+
+  return plainNameIs(argument, name);
+}
+
+let plainNameIs(expression: Expression, name: str): bool {
+  let kind: View<ExpressionKind> = expression.kind;
+
+  if (kind is .Name { name: found }) {
+    return found == name;
+  }
+
+  return false;
+}

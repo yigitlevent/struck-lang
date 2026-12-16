@@ -31,12 +31,12 @@
 - `docs/plan/NN-name.md`: the plan of the rows it names (`01-self-hosting.md`), deleted when they are done. Not on the site.
 - `editors/`: editor support, one folder per editor (`vscode/`).
 - `branding/`: the Struck icon (`struck.svg`, `struck.png`), its one copy in git. The docs build copies it to `docs/theme/favicon.*` and the extension's `vscode:prepublish` to `editors/vscode/icon.png`; both copies are in `.gitignore`.
-- `stl/types/core/<layer>.srd` + `stl/src/core/<layer>.sr`: the standard library's sources (02 §08.02), one file per layer (`core`, `alloc`, `collections`, `io`, `concurrent`), laid out as a Struck package with no manifest. `src/project/prelude.rs` joins them in that order into the two prelude texts, `<core>/prelude.srd` and `<core>/prelude.sr`, which are the one module `core`. Put a declaration in its layer's file. Every library name is ambient: no `import` names one. The manifest field that picks layers is `stl`. The lowering goldens (`tests/fixtures/ir/source/*.ir`) print no position in these files, so a change to them moves no golden unless it changes the IR.
+- `compiler/assets/stl/types/core/<layer>.srd` + `compiler/assets/stl/src/core/<layer>.sr`: the standard library's sources (02 §08.02), one file per layer (`core`, `alloc`, `collections`, `io`, `concurrent`), laid out as a Struck package with no manifest. `src/project/prelude.rs` joins them in that order into the two prelude texts, `<core>/prelude.srd` and `<core>/prelude.sr`, which are the one module `core`. Put a declaration in its layer's file. Every library name is ambient: no `import` names one. The manifest field that picks layers is `stl`. The lowering goldens (`tests/fixtures/ir/source/*.ir`) print no position in these files, so a change to them moves no golden unless it changes the IR.
 - `src/project/known.rs`: the one table of what the compiler knows about prelude operations by name (allocates, destroys elements, chain role). Add an operation's facts there, never as a name list in a stage.
 - `tests/fixtures/conformance/<concern>/{valid,invalid}/` + `manifest.json`: add concern folders.
 - `src/ir/`: the typed IR (text form, parser, printer, verifier); `tests/fixtures/ir/*.ir` are its goldens, `tests/fixtures/ir/source/` holds lowering goldens (`.sr` → `.ir`, re-pin with `STRUCK_BLESS=1`).
 - `src/target/` (target table), `src/effect/` (`Effect` and `EffectSet`), `src/ir/layout.rs` (the bytes of IR values) and `src/runtime.rs` (the interface to the C runtime) depend on no stage. `tests/all/layering.rs` fails when two top-level modules depend on each other: put shared items in a module below both.
-- `src/lower/` → `src/llvm/` → `src/native/`: lowering to IR, LLVM text, `clang` build and run; `runtime/struck_rt.c` is the C runtime. `native::tests` compares native runs with the interpreter (needs `clang`).
+- `src/lower/` → `src/llvm/` → `src/native/`: lowering to IR, LLVM text, `clang` build and run; `compiler/assets/runtime/struck_rt.c` is the C runtime. Both are assets of `compiler/` (its `struck.json` lists them), so both compilers build in the same files. `native::tests` compares native runs with the interpreter (needs `clang`).
 - `src/format/`: the formatter (06 §15.15): prints the lexer's tokens, the tree decides breaks, and the output is checked to parse to the same tree. `tests/fixtures/format/<name>/{input,expected}.{sr,srd}` are its goldens. Conformance fixtures are not formatted: their pins depend on their text.
 - `packages/<name>/`: the packages of 05 §14.01.09 kept in this repository, each a library project with a README. One names another by `url` and `version`, as a project outside the repository would, so a new feature of one is released before another uses it. CI checks and tests each with the compiler it built. `examples/swatch/` depends on both by path.
 - `tests/fixtures/benchmarks/<workload>/`: the programs for 07's Struck-versus-Rust suite, each with a pinned checksum.
@@ -53,7 +53,7 @@
 - **Test-first:** every new rule starts as a failing test.
 - **Diagnostics:** `Diagnostic::error(code, message, range)`; the catalog gives the rule, so a code has one rule. In a checker, `self.error(code, message, range)` pushes it. Codes are `XNNNN` (L lexer, P parse, R resolution, T type, O ownership, U unsafe, A ABI, B layout, F FFI, M manifest, V verification: a test that failed, W lint warning). Rules use dot form (`ownership.destructor_effect`). Every emitted code must be registered in `src/diagnostic/catalog.rs` (a test checks this). Tests assert pinned codes. No conformance golden may break unless the change intends it.
 - **Names as values:** an effect is an `effect::Effect`, never a string: compare `Effect::Panic`, and turn a set into names only in a message or the semantic model. Build a method's or variant's key with `SymbolKey::member` and split it with `split_member`, never with `format!` or `split`.
-- **Comments:** a comment, doc comment or message cites a design section (`04 §11.02`) or nothing. Never a plan, a plan's step or slice, or a phase: plans are deleted when their row is done. `tests/all/comments.rs` checks `src/` and `runtime/`.
+- **Comments:** a comment, doc comment or message cites a design section (`04 §11.02`) or nothing. Never a plan, a plan's step or slice, or a phase: plans are deleted when their row is done. `tests/all/comments.rs` checks `src/` and `compiler/assets/`.
 - **Design pages:** `tests/all/docs.rs` checks them.
   - Names: a section is `NN.MM`, both parts two digits, in the file name and the title (`06.03-allocation.md`, `# §06.03 Allocation`); the file name is the title in lower case with hyphens. A page of a section folder adds a third number.
   - Form: one sentence that says what the page is about, an example, the rules as a list or table, the diagnostics the rules give, then "See also". About 1,200 words at most; a longer section becomes a folder.
@@ -80,6 +80,47 @@
 - Folder `mod.rs` is the entry point. Tests go in `tests.rs` (`#[cfg(test)] mod tests;`), or in a `tests/` folder with one file per concern, named like the conformance folders, when they pass 1,500 lines. Helpers go in `test_helpers.rs`.
 - Test names: `accepts_…` / `rejects_…`. Asserts: `assert!(cond, "why {got:?}")`.
 - Full-pipeline tests use `crate::test_support::TempProject` (`::new(name)` + `.write(path, text)`, `::with_source(name, src)` for `src/main.sr` alone, or `::with_files(name, types, src)` to add `types/main.srd`). Don't add another temp-project helper. For source in and diagnostics out, use `driver::test_helpers::check_source(types, source)` with `codes` or `has_code`, or `check_codes(types, source)` for the codes alone.
+
+## Writing Struck
+
+The mistakes that cost the most when porting Rust to `compiler/`. Check with `target/debug/struck check --root compiler`, not the `struck` on PATH. The editor reformats a file when it is saved, so read it again before an edit. A `continuation.stale` result means a file changed while the check ran: run it again.
+
+- **Early exits.** There is no `break`, `continue`, `loop`, `?` or prefix `*`.
+  - A `let … else` block must leave, with `return` or a `panic`.
+  - Inside a loop, use a flag (`let mut more = true; while (more && …) { …; more = Option.isSome(this.takeSymbol(Symbol.Comma)); }`) or a test in the condition (`while (Option.isSome(f())) { let x = Option.unwrap(f()); … }`).
+  - In place of `continue`, use an `else` branch. In place of a deep `break`, use a helper method that returns `Option`.
+  - `|> try` works only in a function that returns an `Option` or a `Result`.
+- **Views and moves.**
+  - An `is` binding is a read view (02 §06.01.06).
+  - To take the value: `if (Option.isSome(x)) { let v = Option.unwrap(move x); … }`, a `match` on an owned value, or a `let … else` on an owned place.
+  - A `mut` binding in a pattern is a writable view, never an owned value. Bind plainly, then `let mut v = x;`.
+  - A `match`, `let … else` or `is` on a field of a read value moves its bindings (O0010). Bind the field first: `let kind: View<ExpressionKind> = expression.kind;`, then `match (kind)`.
+  - Out of a view, a `String` moves with `.clone()`. The syntax-tree types implement no `Clone`: read them in place, or rebuild the node from its `Copy` fields.
+- **Marks.**
+  - An argument to a `move` parameter is written `move x` (`this.error(code, message, move range)`, `Vec.push(mut v, move x)`), except a temporary, which takes no mark.
+  - `match (move x)` and `return move x` are no forms: write `match (x)` and `return x`.
+  - A parameter that is drained is `move mut`.
+- **Types.**
+  - A string literal is `str`: a `String` parameter takes `String.from("…")`.
+  - A local that holds a `str` from a call is a view (O0004): make it a `String`.
+  - A variant value types as its own variant, so give the type when a local is assigned another variant later, or when a literal lists several variants: `let mut form: VariantForm = VariantForm.Named;`, `let operators: Vec<(Symbol, BinaryOperator)> = Vec.from([…]);`.
+  - A `for` over an array literal needs the literal bound first: `let prefixes: Array<str, 3> = […];`. So does a `for` over a call's result (T0015): `let names = privateTypes(); for (let name in names)`.
+  - A nominal type is built with `.from` (`NodeId.from(n)`).
+  - A `dyn Fn` states its effects: `dyn Fn(mut Parser) -> Option<T> @effects(alloc)`.
+  - A free function passed to a `dyn Fn` parameter is bound to a local first (`let classify = orOperator; f(classify)`): a bare name gives O0004 (row 355). A method path (`Parser.parseUnary`) passes as it is.
+  - A `Box<T>` reads as its `T`, and there is no way to take the `T` out.
+- **Library gaps.** There is no `Vec.truncate`, `Vec.pop` or `Option.take`: use `Vec.remove`. Consume a `Vec` with `for (let x in Vec.drain(mut v))`. There is no `Result.unwrapErr`: `match` on the result.
+- **Tables.** There is no `static`: a Rust `const` table becomes a function that returns it (`manifestFields()`), and an `include_str!` an `Asset.bytes("stl/…")` of a file the manifest's `assets` lists.
+- **Tests.** `struck test` starts no process, so a test can't run `git` (`Command` gives `NotFound`), and it can't catch a panic: name what replaces such a test in a comment line that starts with the Rust test's camel-case name (`// rejectsAPanic: not ported, …`).
+- **Modules.**
+  - Every method in `src/<path>.sr` needs its signature in an `impl` block of `types/<path>.srd` (R0014).
+  - A submodule (`parser:records`) can't read a private field of its parent's type (R0024): make the field `pub`.
+  - A function from another module is imported: `import lexer:part_format(partFormat);`, `import parser(maxNesting);`.
+- **Syntax.**
+  - A statement `match` ends with `};`.
+  - `{` in a string literal is `\{`.
+  - Words such as `table`, `copy`, `loop`, `clone` and `export` are keywords and can't name a local or a method.
+  - `_` is no pattern, so a `match` has no catch-all arm: use `is` and `if`/`else`.
 
 ## Docs to update with code
 

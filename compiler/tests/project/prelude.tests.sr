@@ -1,0 +1,281 @@
+import lexer(lex);
+import parser(parse);
+import project:known(laterLayerMembers, layerMessage, layerOf, memberLayer);
+import project:manifest(parseManifest);
+
+
+// A project whose manifest is `manifest`; `None` for one with no manifest.
+let projectWith(move manifest: Option<String>): Project {
+  let mut file: Option<SourceFile> = Option.None;
+
+  if (Option.isSome(manifest)) {
+    let text = Option.unwrap(move manifest);
+    file = Option.Some { value: Result.unwrap(SourceFile.new(String.from("struck.json"), move text)) };
+  }
+
+  return Project {
+    root: String.from("demo");
+    modules: Vec.new();
+    manifest: file;
+    prelude: PreludeOverride.default();
+    packages: Packages.default();
+  };
+}
+
+// A project whose `stl` lists `layers`, written as JSON.
+let listing(layers: str): Project {
+  return projectWith(Option.Some { value: "\{ \"name\": \"demo\", \"version\": \"0.1.0\", \"stl\": {layers} }" });
+}
+
+// The name of the layer of the prelude name `name`; empty for `core`.
+let layerNameOf(name: str): String {
+  let layer = layerOf(name);
+
+  if (layer is .Some { value: found }) {
+    return String.from(found.name());
+  }
+
+  return String.new();
+}
+
+// Whether the manifest of `project` lists `layer`; a project with no valid
+// manifest has every layer.
+let enabled(project: Project, layer: StlLayer): bool {
+  let field: View<Option<SourceFile>> = project.manifest;
+  let .Some { value: file } = field else { return true; };
+  let .Ok { value: manifest } = parseManifest(file.text()) else { return true; };
+  let mut listed = false;
+
+  for (let candidate in manifest.stl) {
+    if (candidate.name() == layer.name()) {
+      listed = true;
+    }
+  }
+
+  return listed;
+}
+
+// Whether a use of the prelude name `name` is M0007 in `project`: its layer
+// is outside `core` and the manifest's `stl` leaves it out (02 §08.02.01).
+let rejected(project: Project, name: str): bool {
+  let layer = layerOf(name);
+
+  if (layer is .Some { value: found }) {
+    return !enabled(project, found);
+  }
+
+  return false;
+}
+
+let rejectsAll(project: Project, names: Vec<String>): bool {
+  let mut all = true;
+
+  for (let name in names) {
+    all = all && rejected(project, name);
+  }
+
+  return all;
+}
+
+let rejectsNone(project: Project, names: Vec<String>): bool {
+  let mut none = true;
+
+  for (let name in names) {
+    none = none && !rejected(project, name);
+  }
+
+  return none;
+}
+
+let namesOf(text: str): Vec<String> {
+  let mut all: Vec<String> = Vec.new();
+
+  for (let name in text.split(" ")) {
+    Vec.push(mut all, String.from(name));
+  }
+
+  return all;
+}
+
+test "rejectsEachUseOfAStandardLibraryLayerTheManifestDoesNotEnable" {
+  let project = listing("[\"core\"]");
+  assert(rejected(project, "Box") && layerNameOf("Box") == "alloc");
+  assert(rejected(project, "Vec") && layerNameOf("Vec") == "collections");
+  assert(rejected(project, "print") && layerNameOf("print") == "io");
+  assert(!rejected(project, "Option"));
+
+  let message = layerMessage("Vec", StlLayer.Collections);
+  assert(message.contains("`Vec`") && message.contains("`collections`"));
+}
+
+test "acceptsTheLayersTheManifestEnablesOrNoManifest" {
+  let names = namesOf("Box Vec print Option String");
+  assert(rejectsNone(listing("[\"alloc\", \"collections\", \"io\"]"), names));
+  assert(rejectsNone(listing("\"default\""), names));
+  assert(rejectsNone(projectWith(Option.None), names));
+  assert(allLoaded(projectLayers(projectWith(Option.None))));
+}
+
+test "rejectsThreadSpawnWithoutTheConcurrentLayer" {
+  let names = namesOf("Thread Mutex JoinHandle");
+  assert(rejectsAll(listing("[\"alloc\"]"), names));
+  assert(layerNameOf("Thread") == "concurrent" && layerNameOf("Mutex") == "concurrent" && layerNameOf("JoinHandle") == "concurrent");
+  assert(rejectsNone(listing("[\"concurrent\"]"), names));
+}
+
+// 02 §08.02.01: the address types are the `net` layer's, so a project
+// that leaves it out sees none of them.
+test "rejectsAddressesWithoutTheNetLayer" {
+  let names = namesOf("SocketAddress IpAddress NetError");
+  assert(rejectsAll(listing("[\"alloc\", \"collections\", \"io\"]"), names));
+
+  for (let name in names) {
+    assert(layerNameOf(name) == "net");
+  }
+
+  assert(rejectsNone(listing("[\"net\"]"), names));
+}
+
+// 02 §08.02.01: the JSON types are the `json` layer's, so a project that
+// leaves it out sees none of them.
+test "rejectsJsonWithoutTheJsonLayer" {
+  let names = namesOf("Json JsonField JsonErrorKind");
+  assert(rejectsAll(listing("[\"alloc\", \"collections\", \"io\"]"), names));
+
+  for (let name in names) {
+    assert(layerNameOf(name) == "json");
+  }
+
+  assert(rejectsNone(listing("[\"collections\", \"json\"]"), names));
+}
+
+// `IoError` is a name of the `io` layer (02 §08.02): a project without
+// `io` in `stl` gets M0007 where it names it.
+test "rejectsIoErrorWithoutTheIoLayer" {
+  let names = namesOf("IoError");
+  assert(rejectsAll(listing("[\"alloc\", \"collections\"]"), names));
+  assert(layerNameOf("IoError") == "io");
+  assert(rejectsNone(listing("[\"alloc\", \"collections\", \"io\"]"), names));
+}
+
+// 02 §08.02 "Layer needs": each layer with the layers it needs loads
+// whole, and its text still parses.
+test "acceptsEachLayerWithTheLayersItNeeds" {
+  let layers = preludeLayers();
+  let needs = layerNeeds();
+  let mut index: usize = 0;
+
+  while (index < Vec.len(layers)) {
+    let loaded = loadedLayers(namesOf(layers[index]));
+    assert(loaded[0]);
+    assert(loaded[index]);
+
+    for (let need in needs[index].needs) {
+      let at = Option.unwrap(layerIndex(layers, need));
+      assert(loaded[at]);
+    }
+
+    let (declared, code) = layeredPrelude(loaded);
+    let schemaSource = Result.unwrap(SourceFile.new(String.from(preludePath()), move declared));
+    let schemaTree = parse(schemaSource, lex(schemaSource));
+    assert(Vec.len(schemaTree.diagnostics) == 0);
+    let codeSource = Result.unwrap(SourceFile.new(String.from(preludeCodePath()), move code));
+    let codeTree = parse(codeSource, lex(codeSource));
+    assert(Vec.len(codeTree.diagnostics) == 0);
+    index = index + 1;
+  }
+}
+
+// 02 §08.02: a layer `stl` leaves out, and no loaded layer needs, is
+// blank in the prelude's text, which keeps every position.
+test "acceptsAPreludeWithoutTheLayersStlLeavesOut" {
+  let project = listing("[\"alloc\", \"collections\"]");
+  let modules = preludeModules(project);
+  assert(Vec.len(modules) == 2);
+  let mut full: Vec<String> = Vec.new();
+  Vec.push(mut full, preludeSource());
+  Vec.push(mut full, preludeCode());
+  let mut index: usize = 0;
+
+  while (index < 2) {
+    let text = modules[index].source.text();
+    let whole = full[index].clone();
+    assert(String.len(text) == String.len(whole));
+    assert(!text.contains("Mutex"));
+    assert(!text.contains("IoError"));
+    let start = Option.unwrap(whole.find("Vec"));
+    assert(Option.unwrap(text.find("Vec")) == start);
+    assert(lineBreaks(text) == lineBreaks(whole));
+    index = index + 1;
+  }
+}
+
+let lineBreaks(text: str): usize {
+  let mut count: usize = 0;
+
+  for (let byte in String.bytes(text)) {
+    if (byte == b'\n') {
+      count = count + 1;
+    }
+  }
+
+  return count;
+}
+
+// 02 §08.02: a project without a manifest, or that lists every layer,
+// loads the whole prelude.
+test "acceptsEveryLayerWithoutAManifest" {
+  let project = projectWith(Option.None);
+  let modules = preludeModules(project);
+  assert(Vec.len(modules) == 2);
+  assert(modules[0].source.text() == Option.unwrap(preludeText(preludePath())));
+  assert(modules[1].source.text() == Option.unwrap(preludeText(preludeCodePath())));
+}
+
+// 02 §08.02: a name of a layer that isn't loaded is M0007 at the name,
+// not an unknown name.
+test "rejectsANameOfALayerNotLoadedAsM0007Alone" {
+  let project = listing("[\"alloc\", \"collections\"]");
+  assert(rejected(project, "Mutex"));
+  // The name is a known prelude name, so the resolver has no unknown name to report.
+  assert(Option.isSome(layerOf("Mutex")));
+  let message = layerMessage("Mutex", StlLayer.Concurrent);
+  assert(message.contains("`Mutex`") && message.contains("`concurrent`"));
+}
+
+/// 02 §07.06.12: `Crc32` and `Hash64` are `core`, so a project with
+/// `core` alone hashes; `Sha256` holds arrays and is `collections`.
+test "rejectsSha256WithoutTheCollectionsLayer" {
+  let project = listing("[\"core\"]");
+  assert(rejected(project, "Sha256") && layerNameOf("Sha256") == "collections");
+  assert(!rejected(project, "Crc32"));
+  assert(!rejected(project, "Hash64"));
+}
+
+/// 02 §07.03.06: `Deque`, `PriorityQueue` and `BitSet` are `collections`;
+/// `Reverse` is `core`.
+test "rejectsTheQueuesAndBitSetWithoutTheCollectionsLayer" {
+  let project = listing("[\"core\"]");
+  let names = namesOf("Deque PriorityQueue BitSet");
+  assert(rejectsAll(project, names));
+
+  for (let name in names) {
+    assert(layerNameOf(name) == "collections");
+  }
+
+  assert(!rejected(project, "Reverse"));
+}
+
+/// 02 §08.02.01: a method declared in a later layer on a type of an
+/// earlier one is M0007 when its layer is left out, called by its type or
+/// on a value.
+test "rejectsAMethodOfALayerLeftOutAsM0007" {
+  let members = laterLayerMembers();
+  let layer = memberLayer(members, "Random", "fromEntropy");
+  let .Some { value: found } = layer else { panic("`Random.fromEntropy` is declared in a later layer"); };
+  assert(found.name() == "io");
+
+  let project = listing("[\"core\", \"alloc\", \"collections\"]");
+  assert(!enabled(project, found));
+  assert(Option.isNone(memberLayer(members, "Option", "map")));
+}

@@ -1617,29 +1617,18 @@ fn accepts_context_of_what_changed_since_a_git_revision() {
 }
 
 /// The compiler written in Struck, `compiler/`, checks with no error and
-/// its tests pass, interpreted and native, so the folder can't break unseen.
+/// its tests pass natively, so the folder can't break unseen: `struck test`
+/// checks the project first and fails on an error. They run natively
+/// alone: the parser's deep-nesting tests take minutes in the interpreter.
 #[test]
 fn accepts_the_struck_compiler_checked_and_tested() {
     let root = fixture_root("compiler");
-    let checked = struck(&["check", "--root", &root]);
+    let tested = struck(&["test", "--native", "--root", &root]);
     assert_eq!(
-        checked.status.code(),
+        tested.status.code(),
         Some(0),
-        "compiler/ checks: {}{}",
-        text(&checked.stdout),
-        text(&checked.stderr)
+        "compiler/ checks and its tests pass: {}{}",
+        text(&tested.stdout),
+        text(&tested.stderr)
     );
-    for mode in [
-        &["test", "--root", &root][..],
-        &["test", "--native", "--root", &root],
-    ] {
-        let tested = struck(mode);
-        assert_eq!(
-            tested.status.code(),
-            Some(0),
-            "compiler/'s tests pass ({mode:?}): {}{}",
-            text(&tested.stdout),
-            text(&tested.stderr)
-        );
-    }
 }

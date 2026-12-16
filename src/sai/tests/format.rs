@@ -153,7 +153,7 @@ fn rejects_formatting_a_path_that_is_no_module_and_no_overlay() {
 // 02 §08.02: every layer file of the prelude lays out alone.
 #[test]
 fn accepts_formatting_every_prelude_layer_file_alone() {
-    let stl = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("stl");
+    let stl = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("compiler/assets/stl");
     for layer in crate::project::PRELUDE_LAYERS {
         for file in [
             format!("types/core/{layer}.srd"),

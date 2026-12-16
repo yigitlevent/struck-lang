@@ -30,6 +30,59 @@ pub(crate) struct StageInput {
     pub schema: bool,
 }
 
+/// The Rust tests among `rust` (the texts of test files) with no test of
+/// the same name in camel case among `struck` (the texts of `.tests.sr`
+/// files): every test of a ported stage has a counterpart, or a comment
+/// line that starts with its name and says what replaces it (04 §11.01.01).
+/// The tests of a `mod sweep` compare the two compilers and have none.
+pub(crate) fn missing_counterparts(rust: &[&str], struck: &[&str]) -> Vec<String> {
+    let named: std::collections::BTreeSet<&str> = struck
+        .iter()
+        .flat_map(|text| text.lines())
+        .filter_map(|line| {
+            // A test, or a comment that names a replacement:
+            // `// acceptsAB: not ported, …`.
+            match (line.strip_prefix("test \""), line.strip_prefix("// ")) {
+                (Some(rest), _) => rest.split('"').next(),
+                (None, Some(rest)) => rest.split_once(':').map(|(name, _)| name),
+                (None, None) => None,
+            }
+        })
+        .collect();
+    let mut missing = Vec::new();
+    for text in rust {
+        let text = text.split("mod sweep").next().unwrap_or_default();
+        let mut after_test = false;
+        for line in text.lines().map(str::trim) {
+            if line == "#[test]" {
+                after_test = true;
+            } else if let (true, Some(rest)) = (after_test, line.strip_prefix("fn ")) {
+                after_test = false;
+                let name = rest.split('(').next().unwrap_or_default();
+                if !named.contains(camel_case(name).as_str()) {
+                    missing.push(name.to_owned());
+                }
+            }
+        }
+    }
+    missing
+}
+
+/// `accepts_two_words` as `acceptsTwoWords`.
+fn camel_case(name: &str) -> String {
+    let mut out = String::new();
+    for (index, word) in name.split('_').enumerate() {
+        let mut chars = word.chars();
+        match (index, chars.next()) {
+            (0, Some(first)) => out.push(first),
+            (_, Some(first)) => out.extend(first.to_uppercase()),
+            (_, None) => {}
+        }
+        out.push_str(chars.as_str());
+    }
+    out
+}
+
 /// A native program built from a Struck project, in a directory removed
 /// with it.
 pub(crate) struct StageProgram {
@@ -77,12 +130,12 @@ pub(crate) fn build_program(root: &Path, optimize: &str) -> Option<StageProgram>
 }
 
 /// The inputs every stage is compared on: each `.sr` and `.srd` file of the
-/// fixtures, the standard library and `compiler/`, each Struck block of the
+/// fixtures, and `compiler/` (with the standard library), each Struck block of the
 /// docs, and fuzz mutants.
 pub(crate) fn stage_inputs() -> Vec<StageInput> {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut inputs = Vec::new();
-    for folder in ["tests/fixtures", "stl", "compiler"] {
+    for folder in ["tests/fixtures", "compiler"] {
         let mut files = Vec::new();
         sources(&manifest.join(folder), &mut files);
         for file in files {
@@ -255,6 +308,70 @@ pub(crate) fn compare_stage(
     .collect()
 }
 
+/// The project folders the project loader's stage runs on: every
+/// conformance fixture, every package and example of the repository, and
+/// `compiler/`.
+pub(crate) fn project_inputs() -> Vec<PathBuf> {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut roots = Vec::new();
+    for concern in entries(&manifest.join("tests/fixtures/conformance")) {
+        for side in ["valid", "invalid"].map(|side| concern.join(side)) {
+            if !side.is_dir() {
+                continue;
+            }
+            roots.extend(entries(&side).into_iter().filter(|path| path.is_dir()));
+        }
+    }
+    for folder in ["packages", "examples"] {
+        roots.extend(
+            entries(&manifest.join(folder))
+                .into_iter()
+                .filter(|path| path.is_dir()),
+        );
+    }
+    roots.push(manifest.join("compiler"));
+    roots
+}
+
+/// [`compare_stage`] for a stage that reads project folders: each of
+/// `roots` is given to the Struck program as it is.
+pub(crate) fn compare_projects(
+    program: &Path,
+    stage: &str,
+    roots: &[PathBuf],
+    rust: impl Fn(&Path) -> String + Sync,
+) -> Vec<String> {
+    let batches: Vec<Vec<usize>> = (0..roots.len())
+        .collect::<Vec<_>>()
+        .chunks(BATCH)
+        .map(<[usize]>::to_vec)
+        .collect();
+    for_each_fixture(
+        &batches,
+        |batch| format!("projects {} to {}", batch[0], batch[batch.len() - 1]),
+        |batch| {
+            let (printed, finished) = run(program, stage, batch, roots);
+            batch
+                .iter()
+                .enumerate()
+                .filter_map(|(at, &index)| {
+                    let name = roots[index].display().to_string();
+                    match &printed[at] {
+                        Some(text) => difference(&name, text, &rust(&roots[index])),
+                        None if finished => difference(&name, "", &rust(&roots[index])),
+                        None => Some(format!(
+                            "{name}: the Struck program ended without finishing it"
+                        )),
+                    }
+                })
+                .collect::<Vec<_>>()
+        },
+    )
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
 /// Runs `program stage <stage>` on the inputs of `batch`: the text it
 /// printed for each input it finished, and whether it ended well. An
 /// input's text runs from its `== <file>` line to the next input's, so one
@@ -341,6 +458,10 @@ pub(crate) fn assert_stage_within_time(stage: &str) {
     sources(project.path(), &mut files);
     let struck = stage_time(&compiler.path, stage, &files);
     let rust = stage_time(&rust, stage, &files);
+    eprintln!(
+        "stage {stage}, {} files: compiler/ {struck:?}, this compiler {rust:?}",
+        files.len()
+    );
     assert!(
         struck.as_secs_f64() <= rust.as_secs_f64() * 1.5,
         "`compiler/` takes {struck:?} for `stage {stage}` on {} files, this compiler {rust:?}",

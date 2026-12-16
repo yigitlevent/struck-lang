@@ -154,6 +154,19 @@ impl<'m> Emitter<'m> {
                 match codes {
                     None if bits == 32 => tag,
                     None => body.value(format!("zext i{bits} {tag} to i32")),
+                    // Codes that count from zero are the indices.
+                    Some(codes)
+                        if codes
+                            .iter()
+                            .enumerate()
+                            .all(|(at, &code)| code == at as i128) =>
+                    {
+                        if bits == 32 {
+                            tag
+                        } else {
+                            body.value(format!("zext i{bits} {tag} to i32"))
+                        }
+                    }
                     Some(codes) => {
                         let mut index = "0".to_owned();
                         for (at, code) in codes.iter().enumerate() {

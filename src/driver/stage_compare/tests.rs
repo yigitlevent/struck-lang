@@ -77,3 +77,23 @@ fn rejects_a_planted_panic_only_on_its_input() {
         "the crash fails its own input, and the inputs after it still run {failures:?}"
     );
 }
+
+#[test]
+fn accepts_a_rust_test_whose_counterpart_has_its_name_in_camel_case() {
+    let rust =
+        "#[test]\nfn accepts_two_words() {}\n#[test]\n#[ignore = \"slow\"]\nfn rejects_a_b() {}\n\
+                mod sweep {\n    #[test]\n    fn accepts_the_harness() {}\n}\n";
+    let struck = "test \"acceptsTwoWords\" {\n}\n";
+    let missing = missing_counterparts(&[rust], &[struck]);
+    assert!(missing == ["rejects_a_b"], "why {missing:?}");
+}
+
+// A Rust test that can't be ported as it is names its replacement in a
+// comment line of the Struck tests that starts with its name (04 §11.01).
+#[test]
+fn accepts_a_rust_test_whose_replacement_is_named_in_a_comment() {
+    let rust = "#[test]\nfn rejects_a_panic() {}\n#[test]\nfn accepts_a_b() {}\n";
+    let struck = "// rejectsAPanic: not ported, a test can't catch a panic.\n";
+    let missing = missing_counterparts(&[rust], &[struck]);
+    assert!(missing == ["accepts_a_b"], "why {missing:?}");
+}
