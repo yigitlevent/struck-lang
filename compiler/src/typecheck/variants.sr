@@ -1,0 +1,452 @@
+import typecheck(displayType, readThrough);
+
+// The parts joined by `separator`.
+let joinWith(parts: Vec<String>, separator: str): String {
+  let mut text = String.new();
+
+  for (let index in 0..Vec.len(parts)) {
+    if (index > 0) {
+      String.push(mut text, separator);
+    }
+
+    String.push(mut text, parts[index]);
+  }
+
+  return text;
+}
+
+// Whether the first letter of `name` is an uppercase one.
+let startsUppercase(name: str): bool {
+  if (String.len(name) == 0) {
+    return false;
+  }
+
+  let byte = String.byteAt(name, 0);
+  return byte >= b'A' && byte <= b'Z';
+}
+
+// The text of the value an `is` test at the start of `condition` tests,
+// through the `&&`s before it.
+let testedValue(module: ResolvedModule, condition: Expression): Option<String> {
+  let kind: View<ExpressionKind> = condition.kind;
+
+  if (kind is .Binary { operator: operator, left: left, right: _ }) {
+    if (operator == BinaryOperator.And) {
+      return testedValue(module, left);
+    }
+  }
+
+  if (kind is .Is { value: value, pattern: _ }) {
+    if (module.source.slice(value.span) is .Some { value: text }) {
+      return Option.Some { value: String.from(text) };
+    }
+  }
+
+  return Option.None;
+}
+
+// Follows the `if`s of a chain that test one value with `is`, each in the
+// `else` of the one before: the start of each goes to `chain`.
+let walkIsChain(module: ResolvedModule, statement: Statement, mut value: Option<String>, mut chain: Vec<Span>): unit {
+  if (statement is .If { condition: condition, thenBlock: _, elseBlock: elseBlock, span: span }) {
+    let shown = testedValue(module, condition);
+
+    if (shown is .Some { value: found }) {
+      let mut same = true;
+
+      if (value is .Some { value: previous }) {
+        same = previous == found;
+      }
+
+      if (same) {
+        value = Option.Some { value: found.clone() };
+        Vec.push(mut chain, span);
+
+        if (elseBlock is .Some { value: block }) {
+          if (Option.isNone(block.tail) && Vec.len(block.statements) == 1) {
+            walkIsChain(module, block.statements[0], mut value, mut chain);
+          }
+        }
+      }
+    }
+  }
+}
+
+impl TypeChecker = {
+  // `.None`, `.Some(n)` or `.Overflow { at: at }`: a variant of the
+  // expected union, typed as that union.
+  let inferDotVariant(mut this, project: ResolvedProject, moduleIndex: usize, expression: Expression, name: str, payload: VariantArguments, expected: Option<Type>): Type {
+    let module = project.modules[moduleIndex];
+    let range = module.source.range(expression.span);
+    let mut expectedType: Option<Type> = Option.None;
+
+    if (expected is .Some { value: given }) {
+      expectedType = Option.Some { value: this.lookedThrough(project, given) };
+    }
+
+    let mut found: Option<Union> = Option.None;
+
+    if (expectedType is .Some { value: ty }) {
+      found = this.unionOf(this.variantUnion(project, ty));
+    }
+
+    let .Some(union) = found else {
+      let mut shown = String.new();
+
+      if (expectedType is .Some { value: ty }) {
+        let resolved = this.resolveType(project, ty);
+
+        if (!(resolved is .Variable { id: _ })) {
+          shown = " (`{displayType(resolved)}` is expected here)";
+        }
+      }
+
+      let mut first = String.new();
+
+      if (this.state.unguidedBranch is .Some { value: guided }) {
+        if (guided == module.key(expression.id)) {
+          first = String.from(", or put a branch whose type is known before this one");
+        }
+      }
+
+      this.error("T0092", "`.{name}` needs a union where it stands{shown}: name it, as in `Union.{name}`{first}", move range);
+      this.checkVariantArguments(project, moduleIndex, payload);
+      return Type.Error;
+    };
+
+    let mut position: Option<usize> = Option.None;
+
+    for (let index in 0..Vec.len(union.variants)) {
+      if (Option.isNone(position) && union.variants[index].isNamed() && union.variants[index].name == name) {
+        position = Option.Some { value: index };
+      }
+    }
+
+    let .Some(index) = position else {
+      let mut names: Vec<String> = Vec.new();
+
+      for (let variant in union.variants) {
+        if (variant.isNamed()) {
+          Vec.push(mut names, "`.{variant.name}`");
+        }
+      }
+
+      let shown1 = joinWith(names, ", ");
+      this.error("T0094", "`{union.key.name}` has no variant `{name}`; its variants are {shown1}", move range);
+      this.checkVariantArguments(project, moduleIndex, payload);
+      return Type.Error;
+    };
+
+    let variant = union.key.member(name, SymbolKind.Variant);
+    let unionType = Type.Named { key: union.key.clone(); arguments: union.arguments.clone() };
+    let mut ty: Type = Type.Error;
+    let mut field: Option<String> = Option.None;
+
+    if (payload is .None) {
+      let fields = this.variantFieldTypes(project, union, index);
+
+      if (Vec.len(fields) > 0) {
+        let mut names: Vec<String> = Vec.new();
+
+        for (let entry in fields) {
+          let (fieldName, _) = entry.clone();
+          Vec.push(mut names, fieldName.clone());
+        }
+
+        let listed = joinWith(names, "; ");
+        this.error("T0023", "variant `{union.key.name}.{name}` requires a record payload: `.{name} \{ {listed} }`", move range);
+        return Type.Error;
+      }
+
+      ty = unionType;
+    }
+    else if (payload is .Record { fields: fields }) {
+      ty = this.inferRecordOf(project, moduleIndex, expression, Option.Some { value: variant.clone() }, fields, Option.Some { value: unionType });
+    }
+    else if (payload is .Positional { arguments: arguments }) {
+      let positional = this.positionalField(project, moduleIndex, expression, union, index, Vec.len(arguments));
+
+      if (positional is .Some { value: fieldName }) {
+        ty = this.inferPositionalRecord(project, moduleIndex, expression, variant.clone(), fieldName.clone(), arguments[0], Option.Some { value: unionType });
+        field = this.singleFieldName(project, union, index);
+      }
+      else {
+        this.checkVariantArguments(project, moduleIndex, payload);
+        return Type.Error;
+      }
+    }
+
+    OrderedMap.insert(mut this.output.writtenVariants, module.key(expression.id), WrittenVariant { variant: variant; field: field });
+    return ty;
+  }
+
+  // The variant `Path.Name` names, when `callee` is one: the callee of a
+  // variant built by position, `Option.Some(n)`.
+  let variantCallee(this, project: ResolvedProject, moduleIndex: usize, callee: Expression): Option<SymbolKey> {
+    let module = project.modules[moduleIndex];
+    let kind: View<ExpressionKind> = callee.kind;
+
+    if (kind is .Field { value: value, name: name }) {
+      if (startsUppercase(name)) {
+        if (this.references.get(project.referenceIndex, module.key(value.id)) is .Some { value: target }) {
+          if (target is .Global { key: key }) {
+            return this.namedVariantKey(key, name);
+          }
+        }
+      }
+    }
+
+    return Option.None;
+  }
+
+  // The variant `name` of the union type `key`, when `key` names one that has
+  // a named variant of that name.
+  let namedVariantKey(this, key: SymbolKey, name: String): Option<SymbolKey> {
+    if (key.kind != SymbolKind.Type) {
+      return Option.None;
+    }
+
+    if (OrderedMap.get(this.declarations.typeDefinitions, key.clone()) is .Some { value: found }) {
+      let (_, declaration) = found.clone();
+      let definition: View<TypeDefinition> = declaration.definition;
+
+      if (definition is .Union { variants: variants }) {
+        for (let variant in variants) {
+          if (variant.isNamed() && variant.name == name) {
+            return Option.Some { value: key.member(name, SymbolKind.Variant) };
+          }
+        }
+      }
+    }
+
+    return Option.None;
+  }
+
+  // The union `variant` belongs to and the variant's position in it.
+  let variantPosition(this, variant: SymbolKey): Option<(Union, usize)> {
+    let .Some(parent) = this.variantParentKey(variant) else {
+      return Option.None;
+    };
+    // Only the variant's field names are read here; the record built by the
+    // caller infers the union's type arguments.
+    let .Some(union) = this.unionOf(Type.Named { key: parent; arguments: Vec.new() }) else {
+      return Option.None;
+    };
+    let .Some(split) = variant.splitMember() else {
+      return Option.None;
+    };
+    let (_, name) = split;
+    let mut position: Option<usize> = Option.None;
+
+    for (let index in 0..Vec.len(union.variants)) {
+      if (Option.isNone(position) && union.variants[index].name == name) {
+        position = Option.Some { value: index };
+      }
+    }
+
+    let .Some(index) = position else {
+      return Option.None;
+    };
+
+    return Option.Some { value: (union, index) };
+  }
+
+  // `Option.Some(n)`: the variant's one field, by position, typed as the
+  // union where one is expected, as a record of the variant would be.
+  let inferPositionalVariant(mut this, project: ResolvedProject, moduleIndex: usize, call: Expression, variant: SymbolKey, arguments: Vec<Expression>, expected: Option<Type>): Type {
+    let module = project.modules[moduleIndex];
+    let .Some(located) = this.variantPosition(variant) else {
+      return Type.Error;
+    };
+    let (union, index) = located;
+    let .Some(field) = this.positionalField(project, moduleIndex, call, union, index, Vec.len(arguments)) else {
+      for (let argument in arguments) {
+        this.inferExpression(project, moduleIndex, argument, Option.None);
+      }
+
+      return Type.Error;
+    };
+    let mut guide: Option<Type> = Option.None;
+
+    if (expected is .Some { value: given }) {
+      guide = Option.Some { value: this.lookedThrough(project, given) };
+    }
+
+    let ty = this.inferPositionalRecord(project, moduleIndex, call, variant.clone(), field.clone(), arguments[0], guide);
+    OrderedMap.insert(mut this.output.writtenVariants, module.key(call.id), WrittenVariant { variant: variant.clone(); field: Option.Some { value: field } });
+    return ty;
+  }
+
+  // The one field of the variant at `index`, when `count` values are given
+  // by position: T0093 unless the variant has exactly one field and one
+  // value is given.
+  let positionalField(mut this, project: ResolvedProject, moduleIndex: usize, expression: Expression, union: Union, index: usize, count: usize): Option<String> {
+    let module = project.modules[moduleIndex];
+    let name = union.variants[index].name.clone();
+    let fields = this.variantFieldTypes(project, union, index);
+
+    if (Vec.len(fields) == 1 && count == 1) {
+      let (field, _) = fields[0].clone();
+      return Option.Some { value: field.clone() };
+    }
+
+    let mut message = String.new();
+
+    if (Vec.len(fields) == 0) {
+      message = "variant `{union.key.name}.{name}` has no fields: write `.{name}`";
+    }
+    else if (Vec.len(fields) == 1) {
+      message = "variant `{union.key.name}.{name}` has one field: give one value, as in `.{name}(value)`";
+    }
+    else {
+      let mut names: Vec<String> = Vec.new();
+
+      for (let entry in fields) {
+        let (field, _) = entry.clone();
+        Vec.push(mut names, "{field}: …");
+      }
+
+      let shown2 = joinWith(names, "; ");
+      message = "variant `{union.key.name}.{name}` has {Vec.len(fields)} fields, so it is built with their names: `.{name} \{ {shown2} }`";
+    }
+
+    this.error("T0093", move message, module.source.range(expression.span));
+    return Option.None;
+  }
+
+  // The type `ty` reads through: a read parameter's `View<T>` or a
+  // reference expects a `T`.
+  let lookedThrough(this, project: ResolvedProject, ty: Type): Type {
+    let mut current = this.resolveType(project, ty);
+    let mut more = true;
+
+    while (more) {
+      more = false;
+      let held = current.clone();
+
+      if (held is .Reference { mutable: _, target: target }) {
+        current = this.resolveType(project, target);
+        more = true;
+      }
+      else if (held is .Named { key: key, arguments: arguments }) {
+        if (Option.isSome(readThrough(key)) && Vec.len(arguments) > 0) {
+          current = this.resolveType(project, arguments[0]);
+          more = true;
+        }
+      }
+    }
+
+    return current;
+  }
+
+  // The name of the variant's field, when it has exactly one.
+  let singleFieldName(mut this, project: ResolvedProject, union: Union, index: usize): Option<String> {
+    let fields = this.variantFieldTypes(project, union, index);
+
+    if (Vec.len(fields) == 1) {
+      let (name, _) = fields[0].clone();
+      return Option.Some { value: name.clone() };
+    }
+
+    return Option.None;
+  }
+
+  // The record `Variant { field: value }` a positional payload stands for.
+  let inferPositionalRecord(mut this, project: ResolvedProject, moduleIndex: usize, expression: Expression, variant: SymbolKey, field: String, value: Expression, expected: Option<Type>): Type {
+    let initializers: Vec<RecordInitializer> = Vec.from([RecordInitializer.Field { name: field.clone(); nameSpan: Span { start: 0; end: 0 }; value: value.clone() }]);
+    return this.inferRecordOf(project, moduleIndex, expression, Option.Some { value: variant.clone() }, initializers, expected.clone());
+  }
+
+  // Checks the values of a variant that has no type, for their own errors.
+  let checkVariantArguments(mut this, project: ResolvedProject, moduleIndex: usize, payload: VariantArguments): unit {
+    if (payload is .Positional { arguments: arguments }) {
+      for (let argument in arguments) {
+        this.inferExpression(project, moduleIndex, argument, Option.None);
+      }
+    }
+    else if (payload is .Record { fields: fields }) {
+      for (let initializer in fields) {
+        if (initializer is .Field { name: _, nameSpan: _, value: value }) {
+          this.inferExpression(project, moduleIndex, value, Option.None);
+        }
+        else if (initializer is .Update { value: value }) {
+          this.inferExpression(project, moduleIndex, value, Option.None);
+        }
+      }
+    }
+  }
+
+  // W0008: an `if` whose `else` holds only another `if`, three or more
+  // deep, each testing one value with `is`, is a `match` written longhand
+  // (01 §05.03 "`is` expressions").
+  let lintIsChain(mut this, project: ResolvedProject, moduleIndex: usize, statement: Statement): unit {
+    let module = project.modules[moduleIndex];
+
+    if (statement is .If { condition: _, thenBlock: _, elseBlock: _, span: span }) {
+      if (OrderedSet.contains(this.state.isChainMembers, (moduleIndex, span.start))) {
+        return;
+      }
+    }
+
+    let mut chain: Vec<Span> = Vec.new();
+    let mut value: Option<String> = Option.None;
+    walkIsChain(module, statement, mut value, mut chain);
+
+    if (Vec.len(chain) < 3) {
+      return;
+    }
+
+    for (let span in chain) {
+      OrderedSet.insert(mut this.state.isChainMembers, (moduleIndex, span.start));
+    }
+
+    let mut shown = String.new();
+
+    if (value is .Some { value: text }) {
+      shown = text.clone();
+    }
+
+    let mut diagnostic = Diagnostic.error("W0008", "{Vec.len(chain)} `if`s test `{shown}` with `is` one after another: write `match ({shown}) \{ … }`, which also checks that every case is handled", module.source.range(chain[0]));
+    diagnostic.severity = Severity.Warning;
+    Vec.push(mut this.output.diagnostics, move diagnostic);
+  }
+
+  // The type a later `match` arm or `if` branch expects when no type
+  // outside guides it: the first earlier branch's whose type is known, as
+  // its union when it is a variant (01 §05.03 "Cheap variants"). None when
+  // every earlier branch is an error or never ends. A view of a `Copy`
+  // value guides as the value, which the choice reads, and a view of any
+  // other value doesn't guide (02 §06.01.07).
+  let earlierBranchType(this, project: ResolvedProject, earlier: Vec<Type>): Option<Type> {
+    let mut result: Option<Type> = Option.None;
+    let mut decided = false;
+
+    for (let ty in earlier) {
+      if (!decided) {
+        let resolved = this.resolveType(project, ty);
+        let skipped = resolved is .Error || resolved is .Never || resolved is .Variable { id: _ };
+
+        if (!skipped) {
+          decided = true;
+          let mut shared = false;
+
+          if (resolved is .Reference { mutable: mutable, target: _ }) {
+            shared = !mutable;
+          }
+
+          if (shared) {
+            if (this.readChain(project, resolved) is .Some { value: chain }) {
+              let (target, _) = chain.clone();
+              result = Option.Some { value: target.clone() };
+            }
+          }
+          else {
+            result = Option.Some { value: this.variantUnion(project, resolved) };
+          }
+        }
+      }
+    }
+
+    return result;
+  }
+}

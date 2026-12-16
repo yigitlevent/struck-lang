@@ -81,6 +81,86 @@ fn accepts_a_box_behind_a_reference_natively() {
     );
 }
 
+// A writable box given to a `mut T` parameter lends its value for writing,
+// as a box given to a read of `T` lends it for reading (02 §07.06.02).
+#[test]
+fn accepts_a_writable_box_given_for_its_value_natively() {
+    returns_project(
+        "type Node = { value: i32; }",
+        "let read(node: Node): i32 { return node.value; }\
+         let bump(mut node: Node): unit { node.value = node.value + 1; }\
+         let main(): i32 { let mut b = Box.new(Node { value: 1; }); bump(mut b); bump(mut b); return read(b); }",
+        "3",
+    );
+}
+
+// A writable binding of a box, given with `mut` for the boxed value, lends
+// the value (02 §07.06.02 rule 1).
+#[test]
+fn accepts_a_writable_box_binding_given_for_its_value_natively() {
+    returns_project(
+        "type Node = { value: i32; next: Option<Box<Node>>; }",
+        "let bump(mut node: Node): unit {\
+           node.value = node.value + 1;\
+           match (node.next) { | Some { value: mut inner } => { bump(mut inner); } | None => {} };\
+         }\
+         let main(): i32 {\
+           let mut n = Node { value: 1; next: Option.Some(Box.new(Node { value: 5; next: Option.None })) };\
+           bump(mut n);\
+           bump(mut n);\
+           let mut total = n.value;\
+           if (n.next is .Some { value: inner }) { total = total * 10 + inner.value; }\
+           return total;\
+         }",
+        "37",
+    );
+}
+
+// `Mem.replace` moves a value out of a writable place and leaves another in
+// its stead (02 §06.01.03).
+#[test]
+fn accepts_a_value_replaced_in_a_writable_place_natively() {
+    returns_project(
+        "type Tree = | Leaf { n: i32 } | Neg { inner: Box<Tree> }",
+        "let wrap(mut t: Tree) {\
+           let old = Mem.replace(mut t, Tree.Leaf { n: 0 });\
+           t = Tree.Neg { inner: Box.new(move old) };\
+         }\
+         let depth(t: Tree): i32 {\
+           match (t) { | Leaf { n } => { return n; } | Neg { inner } => { return 10 + depth(inner); } };\
+         }\
+         let main(): i32 {\
+           let mut t: Tree = Tree.Leaf { n: 5 };\
+           wrap(mut t);\
+           wrap(mut t);\
+           let mut o: Option<String> = Option.Some(String.from(\"ab\"));\
+           let taken = Mem.replace(mut o, Option.None);\
+           let mut more = 0;\
+           if (Option.isNone(o) && Option.isSome(taken)) { more = 100; }\
+           return depth(t) + more;\
+         }",
+        "125",
+    );
+}
+
+// A map's bare buffer may be null, so it gives no niche and `Option` of a
+// map keeps a tag (04 §11.03 "Layout rules").
+#[test]
+fn accepts_an_optional_map_natively() {
+    returns_project(
+        "",
+        "let main(): i32 {\
+           let mut m: Option<UnorderedMap<u32, Vec<String>>> = Option.None;\
+           let mut more = 0;\
+           if (Option.isNone(m)) { more = 10; }\
+           m = Option.Some(UnorderedMap.new());\
+           if (m is .Some(x)) { return more + 2 + i32.fromLossy(UnorderedMap.len(x)); }\
+           return more;\
+         }",
+        "12",
+    );
+}
+
 // A field moved out of a boxed record leaves the
 // box's other fields to its drop, which then frees it; on one branch only, a
 // flag decides. Before the fix the moved field was dropped twice.

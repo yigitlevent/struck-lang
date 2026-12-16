@@ -1,5 +1,6 @@
 import project:prelude(preludeCodePath, preludePath);
 import project:scan(loadProject);
+import driver:test_helpers(checkRoot);
 
 
 // A fresh, empty project folder for the test `name`.
@@ -468,12 +469,18 @@ test "acceptsTheSyntaxDocBodyExample" {
   assert(codeList(resolved) == "");
 }
 
-// acceptsABodyTypedByItsSchemaSignature: the type checker rejects the
-// assignment through `this`, so only the resolver's half is ported: no
-// resolver diagnostic. The type error is not ported until the type checker is.
-test "acceptsABodyTypedByItsSchemaSignatureWithoutResolverDiagnostics" {
-  let resolved = resolveFiles2("body-typed-by-signature", "types/main.srd", "type Bin = \{ v: i32; } impl Bin = \{ let set(this, v: i32): unit; }", "src/main.sr", "impl Bin = \{ let set(this, v) \{ this.v = v; } }");
-  assert(countPrefix(resolved, "R") == 0);
+// `this` is `&Self` in the signature, so the body cannot assign through it.
+test "acceptsABodyTypedByItsSchemaSignature" {
+  let root = fresh("body-typed-by-signature");
+  write(root, "types/main.srd", "type Bin = \{ v: i32; } impl Bin = \{ let set(this, v: i32): unit; }");
+  write(root, "src/main.sr", "impl Bin = \{ let set(this, v) \{ this.v = v; } }");
+  let (_, output) = checkRoot(root);
+  // The assignment through `&Self` fails, and no diagnostic is the resolver's.
+  assert(Vec.len(output.diagnostics) > 0);
+
+  for (let diagnostic in output.diagnostics) {
+    assert(!diagnostic.code.startsWith("R"));
+  }
 }
 
 test "rejectsASignatureWithoutABody" {

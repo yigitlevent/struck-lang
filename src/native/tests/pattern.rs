@@ -337,3 +337,30 @@ fn accepts_union_methods_called_on_a_variant_written_as_a_path() {
         "217",
     );
 }
+
+// A tuple pattern matches a view of a tuple through it, its bindings views
+// of the parts, so a pair read from a map or a parameter splits without a
+// copy (02 §06.01.06).
+#[test]
+fn accepts_a_tuple_pattern_through_a_view_natively() {
+    returns_project(
+        "",
+        "let size(pair: (i32, String)): i32 {\
+           if (pair is (n, text)) { return n + i32.fromLossy(String.len(text)); }\
+           return 0;\
+         }\
+         let first(pairs: Vec<(i32, String)>): i32 {\
+           let mut total = 0;\
+           for (let pair in pairs) {\
+             match (pair) { | (n, text) => { total = total + n * 10 + i32.fromLossy(String.len(text)); } };\
+           }\
+           return total;\
+         }\
+         let main(): i32 {\
+           let pair = (3, String.from(\"abcd\"));\
+           let pairs: Vec<(i32, String)> = Vec.from([(1, String.from(\"x\")), (2, String.from(\"yz\"))]);\
+           return size(pair) * 100 + first(pairs);\
+         }",
+        "733",
+    );
+}

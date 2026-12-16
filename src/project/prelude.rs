@@ -99,6 +99,7 @@ pub const PRELUDE_NAMES: &[&str] = &[
     "Process",
     "Env",
     "Math",
+    "Mem",
     "Vector2D",
     "Vector3D",
     "Vector4D",

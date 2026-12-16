@@ -1787,7 +1787,7 @@ mod sweep {
     /// conformance fixture, package and example and on `compiler/`.
     #[test]
     fn accepts_the_struck_resolver_equal_to_this_one() {
-        let Some(compiler) = struck_compiler("-O0") else {
+        let Some(compiler) = struck_compiler() else {
             return;
         };
         let roots = project_inputs();

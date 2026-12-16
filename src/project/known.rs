@@ -655,6 +655,13 @@ pub enum NetOp {
     AddressByte,
 }
 
+/// `Mem`'s operations on a writable place (02 §06.01.03).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MemOp {
+    /// Puts a value in the place and gives the old one back.
+    Replace,
+}
+
 /// `Math`'s float functions and `abs` (02 §07.06.11). `Floor` to `Abs`
 /// give the same bits on every target; the others are the C library's.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -752,6 +759,7 @@ pub enum Primitive {
     Net(NetOp),
     Clock(ClockOp),
     Math(MathOp),
+    Mem(MemOp),
 }
 
 /// Every primitive, with the type and the name the prelude declares it by.
@@ -1071,6 +1079,7 @@ pub const PRIMITIVES: &[(&str, &str, Primitive)] = &[
     ("Math", "pi", Primitive::Math(MathOp::Pi)),
     ("Math", "e", Primitive::Math(MathOp::E)),
     ("Math", "tau", Primitive::Math(MathOp::Tau)),
+    ("Mem", "replace", Primitive::Mem(MemOp::Replace)),
     ("RawCell", "new", Primitive::Cell(CellOp::New)),
     ("RawCell", "get", Primitive::Cell(CellOp::Get)),
     ("RawCell", "getMut", Primitive::Cell(CellOp::GetMut)),

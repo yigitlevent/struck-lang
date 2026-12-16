@@ -1,0 +1,288 @@
+import typecheck:generics(substitute);
+
+// What a default body is generic in: `Self`, the trait's type parameters,
+// then its associated types, as type parameters of the trait's module.
+export let defaultParameters(traitDecl: TraitDeclaration): Vec<TypeParameter> {
+  let mut parameters: Vec<TypeParameter> = Vec.new();
+  Vec.push(mut parameters, TypeParameter { id: traitDecl.id; name: String.from("Self"); bounds: Vec.new(); default: Option.None; span: traitDecl.span });
+
+  for (let parameter in traitDecl.typeParameters) {
+    Vec.push(mut parameters, parameter.clone());
+  }
+
+  for (let associated in traitDecl.associatedTypes) {
+    Vec.push(mut parameters, TypeParameter { id: associated.id; name: "Self.{associated.name}"; bounds: Vec.new(); default: Option.None; span: associated.span });
+  }
+
+  return parameters;
+}
+
+// The key a global reference at `node` names.
+export let globalKeyOf(references: References, project: ResolvedProject, node: NodeKey): Option<SymbolKey> {
+  if (references.get(project.referenceIndex, node) is .Some(target)) {
+    if (target is Global { key: key }) {
+      return Option.Some(key.clone());
+    }
+  }
+
+  return Option.None;
+}
+
+// Each impl's inherited trait defaults, keyed by the impl's target type
+// expression.
+let collectInheritedDefaults(project: ResolvedProject): UnorderedMap<NodeKey, Vec<Function>> {
+  let mut byImpl: UnorderedMap<NodeKey, Vec<Function>> = UnorderedMap.new();
+  let inheritedMethods = project.inheritedMethods();
+
+  for (let inherited in inheritedMethods) {
+    let module = project.modules[inherited.moduleIndex];
+    let declaration = module.ast.declarations[inherited.implIndex];
+    let kind: View<DeclarationKind> = declaration.kind;
+    let traitModule = project.modules[inherited.traitModuleIndex];
+    let traitDeclaration = traitModule.ast.declarations[inherited.traitIndex];
+    let traitKind: View<DeclarationKind> = traitDeclaration.kind;
+
+    if (kind is Impl { declaration: implementation }) {
+      if (traitKind is Trait { declaration: traitDecl }) {
+        let node = module.key(implementation.target.id);
+        let method = traitDecl.methods[inherited.methodIndex].clone();
+
+        if (UnorderedMap.getMut(mut byImpl, node) is .Some(existing)) {
+          Vec.push(mut existing, move method);
+        } else {
+          let mut methods: Vec<Function> = Vec.new();
+          Vec.push(mut methods, move method);
+          let _ = UnorderedMap.insert(mut byImpl, node, move methods);
+        }
+      }
+    }
+  }
+
+  return byImpl;
+}
+
+impl TypeChecker = {
+  let declareDefaultBodies(mut this, project: ResolvedProject): unit {
+    let mut traits: Vec<(SymbolKey, usize, TraitDeclaration)> = Vec.new();
+
+    for (let entry in OrderedMap.entries(this.declarations.traitDefinitions)) {
+      let (traitModule, traitDecl) = entry.value.clone();
+      let mut hasBody = false;
+
+      for (let method in traitDecl.methods) {
+        if (Option.isSome(method.body)) {
+          hasBody = true;
+        }
+      }
+
+      if (hasBody) {
+        Vec.push(mut traits, (entry.key.clone(), traitModule, traitDecl));
+      }
+    }
+
+    for (let found in Vec.drain(mut traits)) {
+      let (traitKey, traitModule, traitDecl) = found;
+      this.declareTraitDefaults(project, traitKey, traitModule, traitDecl);
+    }
+  }
+
+  // The default bodies of one trait.
+  let declareTraitDefaults(mut this, project: ResolvedProject, traitKey: SymbolKey, traitModule: usize, traitDecl: TraitDeclaration): unit {
+    let module = project.modules[traitModule];
+    let selfNode = module.key(traitDecl.id);
+    let mut arguments: Vec<Type> = Vec.new();
+
+    for (let parameter in traitDecl.typeParameters) {
+      Vec.push(mut arguments, this.parameterType(project, module.key(parameter.id)));
+    }
+
+    let mut associated: Vec<(String, Type)> = Vec.new();
+
+    for (let declared in traitDecl.associatedTypes) {
+      Vec.push(mut associated, (declared.name.clone(), this.parameterType(project, module.key(declared.id))));
+    }
+
+    let bound = Bound { traitKey: traitKey.clone(); arguments: arguments; associated: associated };
+
+    if (UnorderedMap.getMut(mut this.declarations.parameterBounds, selfNode) is .Some(existing)) {
+      Vec.push(mut existing, move bound);
+    } else {
+      let mut bounds: Vec<Bound> = Vec.new();
+      Vec.push(mut bounds, move bound);
+      let _ = UnorderedMap.insert(mut this.declarations.parameterBounds, selfNode, move bounds);
+    }
+
+    let parameters = defaultParameters(traitDecl);
+    let selfType = this.parameterType(project, selfNode);
+
+    for (let method in traitDecl.methods) {
+      if (Option.isSome(method.body)) {
+        let node = module.key(method.id);
+        let ty = this.traitMethodType(project, traitModule, method);
+        let _ = UnorderedMap.insert(mut this.declarations.methodNodeTypes, node, move ty);
+        let mut all: Vec<TypeParameter> = parameters.clone();
+
+        for (let own in method.typeParameters) {
+          Vec.push(mut all, own.clone());
+        }
+
+        let _ = OrderedMap.insert(mut this.declarations.genericFunctions, Generic.Method { node: node }, (traitModule, all));
+        let _ = OrderedMap.insert(mut this.declarations.genericNodes, Generic.Method { node: node }, node);
+        let receiver = method.declaredReceiver();
+        let mutable = receiver == Option.Some(ReceiverMode.Mutable) || receiver == Option.Some(ReceiverMode.Consume);
+        let entry = FunctionEntry {
+          moduleIndex: traitModule;
+          function: method.clone();
+          key: traitKey.member(method.name, SymbolKind.Method);
+          receiver: Option.Some(selfType.clone());
+          receiverMutable: mutable;
+          exported: true;
+          implParameters: parameters.clone()
+        };
+        Vec.push(mut this.declarations.functions, move entry);
+      }
+    }
+  }
+
+  let inheritedMethods(mut this, project: ResolvedProject, moduleIndex: usize, implementation: ImplDeclaration, selfType: Type): Vec<Inherited> {
+    let module = project.modules[moduleIndex];
+
+    if (module.kind != ModuleKind.Schema) {
+      return Vec.new();
+    }
+
+    let written: View<Option<TypeExpression>> = implementation.traitRef;
+
+    if (Option.isNone(written)) {
+      return Vec.new();
+    }
+
+    if (Option.isNone(this.inheritedDefaults)) {
+      this.inheritedDefaults = Option.Some(collectInheritedDefaults(project));
+    }
+
+    let mut defaults: Vec<Function> = Vec.new();
+
+    if (this.inheritedDefaults is .Some(byImpl)) {
+      if (UnorderedMap.get(byImpl, module.key(implementation.target.id)) is .Some(found)) {
+        defaults = found.clone();
+      }
+    }
+
+    if (written is .Some(traitRef)) {
+      if (globalKeyOf(this.references, project, module.key(traitRef.id)) is .Some(traitKey)) {
+        if (OrderedMap.get(this.declarations.traitDefinitions, traitKey.clone()) is .Some(definition)) {
+          let (traitModule, traitDecl) = definition.clone();
+
+          if (Vec.len(defaults) == 0) {
+            return Vec.new();
+          }
+
+          return this.inheritedFor(project, moduleIndex, implementation, selfType, traitModule, traitDecl, defaults);
+        }
+      }
+    }
+
+    return Vec.new();
+  }
+
+  // The inherited methods `defaults` of the trait `traitDecl`, each with the
+  // impl's types for the trait's parameters.
+  let inheritedFor(mut this, project: ResolvedProject, moduleIndex: usize, implementation: ImplDeclaration, selfType: Type, traitModule: usize, traitDecl: TraitDeclaration, defaults: Vec<Function>): Vec<Inherited> {
+    let declaring = project.modules[traitModule];
+    let selfNode = declaring.key(traitDecl.id);
+    let arguments = Option.unwrapOr(this.implTraitArguments(project, moduleIndex, implementation, selfType.clone()), Vec.new());
+    let mut map: Vec<(NodeKey, Type)> = Vec.new();
+    Vec.push(mut map, (selfNode, selfType.clone()));
+    let mut at: usize = 0;
+
+    while (at < Vec.len(traitDecl.typeParameters) && at < Vec.len(arguments)) {
+      Vec.push(mut map, (declaring.key(traitDecl.typeParameters[at].id), arguments[at].clone()));
+      at = at + 1;
+    }
+
+    for (let associated in traitDecl.associatedTypes) {
+      let mut ty: Type = Type.Error;
+
+      for (let binding in implementation.associatedTypes) {
+        if (binding.name == associated.name) {
+          ty = this.declaredType(project, moduleIndex, binding.ty);
+        }
+      }
+
+      Vec.push(mut map, (declaring.key(associated.id), ty));
+    }
+
+    let mut inherited: Vec<Inherited> = Vec.new();
+
+    for (let method in defaults) {
+      Vec.push(mut inherited, (traitModule, method.clone(), map.clone()));
+    }
+
+    return inherited;
+  }
+
+  let implTraitArguments(mut this, project: ResolvedProject, moduleIndex: usize, implementation: ImplDeclaration, selfType: Type): Option<Vec<Type>> {
+    let module = project.modules[moduleIndex];
+    let written: View<Option<TypeExpression>> = implementation.traitRef;
+
+    if (written is .Some(traitRef)) {
+      let found = globalKeyOf(this.references, project, module.key(traitRef.id));
+
+      if (Option.isNone(found)) {
+        return Option.None;
+      }
+
+      let traitKey = Option.unwrap(move found);
+      let definition = OrderedMap.get(this.declarations.traitDefinitions, traitKey);
+
+      if (Option.isNone(definition)) {
+        return Option.None;
+      }
+
+      let (traitModule, traitDecl) = Option.unwrap(move definition).clone();
+      let selfNode = project.modules[traitModule].key(traitDecl.id);
+      let before = Vec.len(this.output.diagnostics);
+      let mut types: Vec<Type> = Vec.new();
+
+      for (let argument in traitRef.arguments) {
+        Vec.push(mut types, this.typeFromExpression(project, module, argument));
+      }
+
+      let completed = this.completeArguments(project, traitModule, traitDecl.typeParameters, move types, Option.Some((selfNode, selfType.clone())));
+      let mut arguments: Vec<Type> = Vec.new();
+
+      if (Option.isSome(completed)) {
+        arguments = Option.unwrap(move completed);
+      } else {
+        let mut count: usize = 0;
+
+        while (count < Vec.len(traitDecl.typeParameters)) {
+          Vec.push(mut arguments, Type.Error);
+          count = count + 1;
+        }
+      }
+
+      while (Vec.len(this.output.diagnostics) > before) {
+        let _ = Vec.remove(mut this.output.diagnostics, Vec.len(this.output.diagnostics) - 1);
+      }
+
+      return Option.Some(arguments);
+    }
+
+    return Option.None;
+  }
+
+  let inheritedType(mut this, project: ResolvedProject, inherited: Inherited): Type {
+    let (traitModule, method, entries) = inherited.clone();
+    let declared = this.traitMethodType(project, traitModule, method);
+    let mut map: UnorderedMap<NodeKey, Type> = UnorderedMap.new();
+
+    for (let entry in entries) {
+      let (node, ty) = entry.clone();
+      let _ = UnorderedMap.insert(mut map, node, ty.clone());
+    }
+
+    return substitute(declared, map);
+  }
+}

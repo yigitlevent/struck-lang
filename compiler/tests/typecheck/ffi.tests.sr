@@ -1,0 +1,55 @@
+import driver:test_helpers(checkCodes, checkSource, hasCode);
+
+
+test "rejectsRequiringExplicitExportedSignaturesAndUnsafeCasts" {
+  let source = "export let identity(value) \{ return value; }let main() \{ return identity(1i32); }";
+  assert(hasCode(checkSource("", source), "T0001"));
+}
+
+test "rejectsInferringReturnTypesAndChecksRecordFields" {
+  let source = "let make(): Point \{ return Point \{ x: 1; y: 2; }; }let invalid(): Point \{ return Point \{ x: true; }; }";
+  let diagnostics = checkSource("type Point = \{ x: i32; y: i32; }", source);
+  assert(hasCode(diagnostics, "T0002"));
+  assert(hasCode(diagnostics, "T0009"));
+}
+
+test "rejectsBooleanConditionsAndCallArity" {
+  let source = "let one(value: i32): i32 \{ return value; }let main() \{ if (1) \{ one(); } }let incomplete(flag: bool): i32 \{ if (flag) \{ return 1; } }let complete(flag: bool): i32 \{ if (flag) \{ return 1; } else \{ return 2; } }";
+  let diagnostics = checkSource("", source);
+  let mut incomplete = 0;
+
+  for (let diagnostic in diagnostics) {
+    if (diagnostic.code == "T0011") {
+      incomplete = incomplete + 1;
+    }
+  }
+
+  assert(hasCode(diagnostics, "T0002"));
+  assert(hasCode(diagnostics, "T0005"));
+  assert(incomplete == 1);
+}
+
+test "rejectsInferringPrivateParametersFromCallsAndUnconstrainedParameters" {
+  let source = "let identity(value) \{ return value; }let main() \{ return identity(1); }let unconstrained(value) \{ return value; }";
+  let diagnostics = checkSource("", source);
+  let mut count = 0;
+
+  for (let diagnostic in diagnostics) {
+    if (diagnostic.code == "T0003") {
+      count = count + 1;
+    }
+  }
+
+  assert(count == 1);
+  assert(diagnostics[0].primary.startByte > 0);
+}
+
+// 02 §06.06: an `unsafe` block returns when the block it holds returns.
+test "acceptsAFunctionWhoseOnlyReturnIsInAnUnsafeBlock" {
+  assert(checkCodes("", "let first(p: Pointer<i32>): i32 \{ unsafe \{ return Pointer.read(p); } }") == "");
+}
+
+test "rejectsAnUnsafeBlockWithAPathThatDoesNotReturn" {
+  let source = "let first(p: Pointer<i32>, ready: bool): i32 \{ unsafe \{ if (ready) \{ return Pointer.read(p); } } }";
+  assert(checkCodes("", source) == "T0011");
+}

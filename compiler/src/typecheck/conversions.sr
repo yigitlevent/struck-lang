@@ -1,0 +1,577 @@
+import typecheck(displayType, floatSuffix, globalReference, half, integerSuffix, isFloat, isNumeric, primitiveType);
+import typecheck:closures(numberBounds);
+import typecheck:infer(isNumberLiteral, preludeType);
+import typecheck:operators(preludeTrait, takesOperatorTraits);
+
+// Numeric conversions (06 §15.09) and the operator-trait methods of builtin
+// types called by name.
+//
+// `T.from(x)` converts a number to the number type `T` without loss,
+// `T.fromLossy(x)` converts any number, and `T.tryFrom(x)` returns
+// `Option<T>` for an integer type `T`. `T.floor(x)` and the other roundings
+// take a float into an integer type `T`. They are static methods the
+// toolchain gives every number type, not prelude trait impls.
+
+// The conversion methods every number type has.
+export let conversionNames(): Array<str, 3> {
+  return ["from", "fromLossy", "tryFrom"];
+}
+
+// The roundings every integer type has (06 §15.09 "Float to integer"):
+// `i32.floor(x)` panics when the rounded float is no `i32`, and
+// `i32.tryFloor(x)` gives `None` instead.
+export let roundingNames(): Array<str, 8> {
+  return ["floor", "ceil", "round", "trunc", "tryFloor", "tryCeil", "tryRound", "tryTrunc"];
+}
+
+// The prelude traits a builtin type may have built in, whose methods it
+// takes by name: `a.cmp(&b)`, `n.clone()`, `a.wrappingAdd(b)`.
+let builtinTraits(): Array<str, 21> {
+  return ["Add", "Sub", "Mul", "Div", "Rem", "Neg", "Not", "AddAssign", "SubAssign", "MulAssign", "DivAssign", "RemAssign", "Eq", "Ord", "Clone", "Show", "Hash", "WrappingArithmetic", "SaturatingArithmetic", "CheckedArithmetic", "Rotate"];
+}
+
+// Whether `ty` is a type parameter bounded by `Number`, `Integer` or
+// `Float`: it converts as a number does, except by `from` (01 §05.04.09).
+export let isNumberParameter(ty: Type): bool {
+  if (ty is .Parameter { node: _, name: _, bounds: bounds }) {
+    let numbers = numberBounds();
+
+    for (let bound in bounds) {
+      if (Slice.contains(numbers, bound.clone())) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+// Whether `name` is a conversion or a rounding a number type has built in.
+export let isNumberConversion(name: str): bool {
+  let conversions = conversionNames();
+
+  for (let conversion in conversions) {
+    if (conversion == name) {
+      return true;
+    }
+  }
+
+  let roundings = roundingNames();
+
+  for (let rounded in roundings) {
+    if (rounded == name) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// The message of the panic `target.name(x)` gives when the rounded float
+// is no value of `target`, the same in every backend.
+export let roundingPanic(name: str, target: Type): String {
+  let shown = displayType(target);
+  return "`{shown}.{name}`: the float is NaN, infinite or past the range of `{shown}`";
+}
+
+// The rounding `name` does, as its plain name (`floor` for `tryFloor`), and
+// whether it is the `try` form; none for a name that is no rounding.
+export let rounding(name: str): Option<(String, bool)> {
+  let all = roundingNames();
+  let mut index: usize = 0;
+
+  while (index < 8) {
+    if (all[index] == name) {
+      return Option.Some { value: (String.from(all[index % 4]), index >= 4) };
+    }
+
+    index = index + 1;
+  }
+
+  return Option.None;
+}
+
+// Whether `ty` is an integer type.
+export let isInteger(ty: Type): bool {
+  return ty is .Integer { signed: _, bits: _ } || ty is .Isize || ty is .Usize;
+}
+
+// Whether every value of the number type `source` is exactly a value of
+// `target`. `isize` and `usize` are at least 16 bits and at most 64.
+export let widens(source: Type, target: Type): bool {
+  if (source == target) {
+    return true;
+  }
+
+  if (source is .Integer { signed: fromSigned, bits: fromBits }) {
+    if (target is .Integer { signed: signed, bits: bits }) {
+      return (fromSigned == signed && fromBits <= bits) || (!fromSigned && signed && fromBits < bits);
+    }
+
+    if (target is .Usize) {
+      return !fromSigned && fromBits <= 16;
+    }
+
+    if (target is .Isize) {
+      if (fromSigned) {
+        return fromBits <= 16;
+      }
+
+      return fromBits <= 8;
+    }
+
+    if (target is .Float { bits: floatBits }) {
+      if (floatBits == 32) {
+        return fromBits <= 16;
+      }
+
+      if (floatBits == 64) {
+        return fromBits <= 32;
+      }
+    }
+
+    return false;
+  }
+
+  if (source is .Usize) {
+    if (target is .Integer { signed: signed, bits: bits }) {
+      return bits >= 64 && (!signed || bits > 64);
+    }
+
+    return false;
+  }
+
+  if (source is .Isize) {
+    if (target is .Integer { signed: signed, bits: bits }) {
+      return signed && bits >= 64;
+    }
+
+    return false;
+  }
+
+  if (source is .Float { bits: fromBits }) {
+    if (target is .Float { bits: bits }) {
+      if (fromBits == 32 && bits == 64) {
+        return true;
+      }
+
+      if (fromBits == 16 && (bits == 32 || bits == 64)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+// Replaces the method name at the end of `callee`.
+let renameMethod(callee: SourceRange, old: str, replacement: str): Repair {
+  let label = "convert with `{replacement}`, which may lose precision or wrap";
+  let edit = TextEdit {
+    range: SourceRange { path: callee.path.clone(); startByte: callee.endByte - u32.fromLossy(String.len(old)); endByte: callee.endByte };
+    replacement: String.from(replacement);
+  };
+  let mut edits: Vec<TextEdit> = Vec.new();
+  Vec.push(mut edits, move edit);
+  return Repair { label: label; certainty: RepairCertainty.Suggested; edits: edits };
+}
+
+// Whether a number literal expression has a literal with a type suffix
+// (`7u8`, `0.1f32`).
+let hasSuffixedLiteral(expression: Expression): bool {
+  let kind: View<ExpressionKind> = expression.kind;
+
+  if (kind is .Literal { literal: literal }) {
+    if (literal is .Integer { text: raw }) {
+      return Option.isSome(integerSuffix(raw));
+    }
+
+    if (literal is .Float { text: raw }) {
+      return Option.isSome(floatSuffix(raw));
+    }
+
+    return false;
+  }
+
+  if (kind is .Unary { operator: _, operand: operand }) {
+    return hasSuffixedLiteral(operand);
+  }
+
+  if (kind is .Binary { operator: _, left: left, right: right }) {
+    return hasSuffixedLiteral(left) || hasSuffixedLiteral(right);
+  }
+
+  return false;
+}
+
+// `Option<target>` for `tryFrom` and the `try` roundings, else `target`.
+let resultOf(target: Type, tries: bool): Type {
+  if (tries) {
+    let mut arguments: Vec<Type> = Vec.new();
+    Vec.push(mut arguments, target.clone());
+    return preludeType("Option", arguments);
+  }
+
+  return target.clone();
+}
+
+impl TypeChecker = {
+  let namesNumberType(this, project: ResolvedProject, module: ResolvedModule, expression: Expression): Option<Type> {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    if (!(kind is .Name { name: _ })) {
+      return Option.None;
+    }
+
+    let .Some(target) = this.references.get(project.referenceIndex, module.key(expression.id)) else { return Option.None; };
+
+    // `T.fromLossy(n)` in a body generic over `T: Number`.
+    if (target is .Local { name: _, declaration: _, node: local }) {
+      let parameter = this.parameterType(project, local);
+
+      if (isNumberParameter(parameter)) {
+        return Option.Some { value: parameter };
+      }
+
+      return Option.None;
+    }
+
+    let .Some(key) = globalReference(target) else { return Option.None; };
+
+    if (Vec.len(key.module) != 1 || key.module[0] != "builtin" || key.kind != SymbolKind.Type) {
+      return Option.None;
+    }
+
+    if (primitiveType(key.name) is .Some { value: ty }) {
+      if (isNumeric(ty) || ty == half()) {
+        return Option.Some { value: ty.clone() };
+      }
+    }
+
+    return Option.None;
+  }
+
+  let inferConversion(mut this, project: ResolvedProject, moduleIndex: usize, call: Expression, callee: Expression, name: str, target: Type, arguments: Vec<Expression>): Type {
+    let range = project.modules[moduleIndex].source.range(callee.span);
+    let result = resultOf(target, name == "tryFrom");
+
+    if (Vec.len(arguments) != 1) {
+      this.error("T0005", "function expects 1 arguments, got {Vec.len(arguments)}", project.modules[moduleIndex].source.range(call.span));
+
+      for (let argument in arguments) {
+        this.inferExpression(project, moduleIndex, argument, Option.None);
+      }
+
+      return result;
+    }
+
+    let argument = arguments[0];
+    // `u8.from(200)`: the literal is a `u8`, and must fit it. A suffix
+    // gives the literal its own type (`i64.from(5i32)`).
+    let mut hint: Option<Type> = Option.None;
+
+    if (name == "from" && isNumberLiteral(argument) && !hasSuffixedLiteral(argument)) {
+      hint = Option.Some { value: target.clone() };
+    }
+
+    let source = this.inferExpression(project, moduleIndex, argument, hint);
+
+    if (name == "from" && Option.isSome(this.pendingLiteral(project, source))) {
+      this.unify(project, target.clone(), source.clone(), range.clone(), "conversion");
+    }
+
+    let mut resolvedSource = this.resolveType(project, source);
+
+    // A view of a number converts the number it views.
+    if (resolvedSource is .Reference { mutable: _, target: _ }) {
+      let chain = this.readChain(project, resolvedSource.clone());
+
+      if (chain is .Some { value: found }) {
+        let (chainType, chainElaboration) = found.clone();
+        OrderedMap.insert(mut this.output.elaborations, project.modules[moduleIndex].key(argument.id), chainElaboration);
+        resolvedSource = chainType;
+      }
+    }
+
+    this.checkConversion(project, name, resolvedSource, target, move range);
+    return result;
+  }
+
+  let inferConversionValue(mut this, project: ResolvedProject, moduleIndex: usize, expression: Expression, name: str, target: Type, expected: Option<Type>): Type {
+    let range = project.modules[moduleIndex].source.range(expression.span);
+    let result = resultOf(target, name == "tryFrom");
+    let mut source: Option<Type> = Option.None;
+
+    if (this.expectedFunction(project, expected) is .Some { value: function }) {
+      let (functionParameters, functionResult) = function.clone();
+
+      if (Vec.len(functionParameters) == 1) {
+        let parameter = this.resolveType(project, functionParameters[0].clone());
+
+        if (!(parameter is .Variable { id: _ })) {
+          source = Option.Some { value: parameter };
+        }
+      }
+    }
+
+    let .Some(sourceType) = source else {
+      let shown = displayType(target);
+      this.error("T0003", "nothing fixes the type `{shown}.{name}` converts from; pass it where an `Fn` bound gives it, or call it", move range);
+      return Type.Error;
+    };
+
+    // A view of a number converts the number it views, as a call's
+    // argument does.
+    let mut number = sourceType.clone();
+
+    if (sourceType is .Reference { mutable: _, target: _ }) {
+      if (this.readChain(project, sourceType.clone()) is .Some { value: found }) {
+        let (chainType, chainElaboration) = found.clone();
+        number = chainType;
+      }
+    }
+
+    this.checkConversion(project, name, number, target, move range);
+    let mut parameters: Vec<Type> = Vec.new();
+    Vec.push(mut parameters, sourceType.clone());
+    return Type.Function { parameters: parameters; result: Box.new(move result) };
+  }
+
+  let checkConversion(mut this, project: ResolvedProject, name: str, source: Type, target: Type, move range: SourceRange): unit {
+    // A `char` is a Unicode scalar value, below 2^21: `from` takes it
+    // into an integer type of at least 32 bits.
+    if (name == "from" && source == Type.Char) {
+      let mut wide = false;
+
+      if (target is .Integer { signed: _, bits: bits }) {
+        wide = bits >= 32;
+      }
+
+      if (!wide) {
+        let shown = displayType(target);
+        this.error("T0059", "`{shown}.from` converts a `char` only into an integer type of at least 32 bits, such as `u32`", move range);
+      }
+
+      return;
+    }
+
+    if (target == half() || source == half()) {
+      this.checkHalfConversion(project, name, source, target, move range);
+      return;
+    }
+
+    let numeric = isNumeric(source) || isNumberParameter(source) || Option.isSome(this.pendingLiteral(project, source));
+    let targetText = displayType(target);
+    let sourceText = displayType(source);
+    let mut problem: Option<String> = Option.None;
+
+    if (source != Type.Error) {
+      if (!numeric) {
+        problem = Option.Some { value: "`{targetText}.{name}` converts a number, not `{sourceText}`" };
+      }
+      else if (name == "tryFrom" && !isInteger(target) && !isNumberParameter(target)) {
+        problem = Option.Some { value: "`tryFrom` converts to an integer type; use `{targetText}.from` or `{targetText}.fromLossy` for `{targetText}`" };
+      }
+      else if (name == "from" && (isNumberParameter(source) || isNumberParameter(target))) {
+        // Whether it loses nothing depends on the instance (01 §05.04.09).
+        problem = Option.Some { value: "`{targetText}.from` converts only without loss, and a `{sourceText}` may not fit in `{targetText}` in every instance; use `{targetText}.fromLossy` or `{targetText}.tryFrom`" };
+      }
+      else if (name == "from" && isNumeric(source) && !widens(source, target)) {
+        problem = Option.Some { value: "`{targetText}.from` converts only without loss, and a `{sourceText}` may not fit in `{targetText}`; use `{targetText}.fromLossy` or `{targetText}.tryFrom`" };
+      }
+    }
+
+    if (problem is .Some { value: message }) {
+      let mut diagnostic = Diagnostic.error("T0059", message.clone(), range.clone());
+
+      if (name == "from" && numeric) {
+        Vec.push(mut diagnostic.repairs, renameMethod(range, name, "fromLossy"));
+      }
+
+      Vec.push(mut this.output.diagnostics, move diagnostic);
+    }
+  }
+
+  let checkHalfConversion(mut this, project: ResolvedProject, name: str, source: Type, target: Type, move range: SourceRange): unit {
+    if (source == Type.Error) {
+      return;
+    }
+
+    let mut floatSource = isFloat(source);
+
+    if (this.pendingLiteral(project, source) is .Some { value: pending }) {
+      let (pendingVariable, pendingIsFloat) = pending.clone();
+
+      if (pendingIsFloat) {
+        floatSource = true;
+      }
+    }
+
+    let targetText = displayType(target);
+    let sourceText = displayType(source);
+    let mut problem: Option<String> = Option.None;
+
+    if (target == half() && source == half()) {
+      if (name == "tryFrom") {
+        problem = Option.Some { value: String.from("`tryFrom` converts to an integer type; use `f16.from` for `f16`") };
+      }
+    }
+    else if (target == half()) {
+      if (!floatSource) {
+        problem = Option.Some { value: "`f16.{name}` converts an `f32` or an `f64`, not `{sourceText}`; convert through `f32`" };
+      }
+      else if (name != "fromLossy") {
+        problem = Option.Some { value: "`f16.{name}` may lose precision: an `f16` holds fewer values than a float; use `f16.fromLossy`" };
+      }
+    }
+    else if (!(isFloat(target) && name != "tryFrom")) {
+      problem = Option.Some { value: "an `f16` converts only into `f32` or `f64`, not `{targetText}`; convert through `f32`" };
+    }
+
+    if (problem is .Some { value: message }) {
+      let mut diagnostic = Diagnostic.error("T0059", message.clone(), range.clone());
+
+      if (target == half() && floatSource && name == "from") {
+        Vec.push(mut diagnostic.repairs, renameMethod(range, name, "fromLossy"));
+      }
+
+      Vec.push(mut this.output.diagnostics, move diagnostic);
+    }
+  }
+
+  let inferRounding(mut this, project: ResolvedProject, moduleIndex: usize, call: Expression, callee: Expression, name: str, target: Type, arguments: Vec<Expression>): Type {
+    let range = project.modules[moduleIndex].source.range(callee.span);
+    let mut tries = false;
+
+    if (rounding(name) is .Some { value: found }) {
+      let (roundingTarget, roundingTries) = found.clone();
+      tries = roundingTries;
+    }
+
+    let result = resultOf(target, tries);
+
+    if (Vec.len(arguments) != 1) {
+      this.error("T0005", "function expects 1 arguments, got {Vec.len(arguments)}", project.modules[moduleIndex].source.range(call.span));
+
+      for (let argument in arguments) {
+        this.inferExpression(project, moduleIndex, argument, Option.None);
+      }
+
+      return result;
+    }
+
+    let argument = arguments[0];
+    let source = this.inferExpression(project, moduleIndex, argument, Option.None);
+    let mut resolvedSource = this.resolveType(project, source);
+
+    // A view of a float rounds the float it views.
+    if (resolvedSource is .Reference { mutable: _, target: _ }) {
+      let chain = this.readChain(project, resolvedSource.clone());
+
+      if (chain is .Some { value: found }) {
+        let (chainType, chainElaboration) = found.clone();
+        OrderedMap.insert(mut this.output.elaborations, project.modules[moduleIndex].key(argument.id), chainElaboration);
+        resolvedSource = chainType;
+      }
+    }
+
+    let mut float = isFloat(resolvedSource);
+
+    if (this.pendingLiteral(project, resolvedSource) is .Some { value: pending }) {
+      let (pendingVariable, pendingIsFloat) = pending.clone();
+
+      if (pendingIsFloat) {
+        float = true;
+      }
+    }
+
+    let targetText = displayType(target);
+    let sourceText = displayType(resolvedSource);
+    let mut problem: Option<String> = Option.None;
+
+    if (!isInteger(target)) {
+      problem = Option.Some { value: "`{name}` rounds a float into an integer type, and `{targetText}` is a float; use `{targetText}.from` or `{targetText}.fromLossy`" };
+    }
+    else if (resolvedSource != Type.Error && !float) {
+      if (resolvedSource == half()) {
+        problem = Option.Some { value: "`{targetText}.{name}` rounds an `f32` or an `f64`, not an `f16`; convert it with `f32.from` first" };
+      }
+      else if (Option.isSome(this.pendingLiteral(project, resolvedSource))) {
+        problem = Option.Some { value: "`{targetText}.{name}` rounds a float, not an integer literal; write it as a float (`1.0`)" };
+      }
+      else {
+        problem = Option.Some { value: "`{targetText}.{name}` rounds a float, not `{sourceText}`; use `{targetText}.from`, `{targetText}.fromLossy` or `{targetText}.tryFrom`" };
+      }
+    }
+
+    if (problem is .Some { value: message }) {
+      this.error("T0059", message.clone(), move range);
+    }
+
+    return result;
+  }
+
+  let builtinTraitMethod(mut this, project: ResolvedProject, ty: Type, name: str, range: SourceRange, site: NodeKey): Option<Candidate> {
+    // A record or a union has only the traits it derives (01 §05.04.07).
+    let mut derivedOnly = false;
+
+    if (ty is .Named { key: key, arguments: _ }) {
+      derivedOnly = this.isDerivedNamed(key);
+    }
+
+    if (takesOperatorTraits(ty) && !derivedOnly) {
+      return Option.None;
+    }
+
+    // `let n = 1; n.addAssign(2);`: the literal takes its default type.
+    let mut current = ty.clone();
+
+    if (this.pendingLiteral(project, ty) is .Some { value: pending }) {
+      if (this.isBuiltinTraitMethod(name)) {
+        let (pendingVariable, pendingIsFloat) = pending.clone();
+        this.defaultLiteralVariable(pendingVariable, pendingIsFloat);
+        current = this.resolveType(project, ty);
+      }
+    }
+
+    let mut bounds: Vec<Bound> = Vec.new();
+    let names = builtinTraits();
+
+    for (let traitName in names) {
+      let traitKey = preludeTrait(traitName);
+
+      if (this.builtinImplementation(project, current, traitKey.clone()) is .Some { value: found }) {
+        let (foundArguments, foundAssociated) = found.clone();
+        Vec.push(mut bounds, Bound { traitKey: traitKey; arguments: foundArguments; associated: foundAssociated });
+      }
+    }
+
+    let mut candidates = this.methodsOfBounds(project, current, bounds, name, range, Option.None, 0, site);
+
+    // The builtin type implements the trait: an impl, not a bound.
+    if (Vec.len(candidates) == 1) {
+      let first = Vec.remove(mut candidates, 0);
+      return Option.Some { value: Candidate { origin: first.origin; ty: first.ty; receiver: first.receiver; via: MethodVia.Impl; arguments: first.arguments } };
+    }
+
+    return Option.None;
+  }
+
+  let isBuiltinTraitMethod(this, name: str): bool {
+    let names = builtinTraits();
+
+    for (let traitName in names) {
+      if (OrderedMap.get(this.declarations.traitDefinitions, preludeTrait(traitName)) is .Some { value: found }) {
+        let (foundKey, foundDefinition) = found.clone();
+
+        for (let method in foundDefinition.methods) {
+          if (method.name == name) {
+            return true;
+          }
+        }
+      }
+    }
+
+    return false;
+  }
+}

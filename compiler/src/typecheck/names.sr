@@ -1,0 +1,1474 @@
+import project:known(chainRole, knownTable, laterLayerMembers, layerMessage, memberLayer);
+import project:prelude(preludeModule);
+import typecheck(displayType, floatSuffix, integerSuffix, isBox, isFloat, isPreludeType, primitiveType, unwrapReferenceType);
+import typecheck:generic_impls(matchPattern);
+import typecheck:generics(genericArityMessage, substitute);
+import typecheck:tables(tableView);
+import typecheck:traits(compatible);
+
+
+// The names the checker finds in expressions and types: fields, methods,
+// type expressions and number literals (01 §05).
+
+// The parts of `parts` written one after another with `separator` between.
+export let joinText(parts: Vec<String>, separator: str): String {
+  let mut text = String.new();
+  let mut first = true;
+
+  for (let part in parts) {
+    if (!first) {
+      String.push(mut text, separator);
+    }
+
+    String.push(mut text, part);
+    first = false;
+  }
+
+  return text;
+}
+
+// Whether `path` is the prelude's module path.
+// The fields of the record or schema named `variant` that a module
+// declares, which a variant with no fields of its own adopts.
+let adoptedFields(module: ResolvedModule, variant: String): Option<Vec<FieldDeclaration>> {
+  for (let item in module.ast.declarations) {
+    let kind: View<DeclarationKind> = item.kind;
+
+    if (kind is .Type { declaration: record }) {
+      if (record.name == variant) {
+        let adopted: View<TypeDefinition> = record.definition;
+
+        if (adopted is .Record { fields: fields }) {
+          return Option.Some { value: fields.clone() };
+        }
+
+        if (adopted is .Schema { fields: fields }) {
+          return Option.Some { value: fields.clone() };
+        }
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// Whether a union declares a variant `name` with no fields and no constant.
+let hasBareVariant(variants: Vec<VariantDeclaration>, name: String): bool {
+  for (let variant in variants) {
+    if (variant.name == name && Option.isNone(variant.fields) && Option.isNone(variant.constant)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// The variant of a union named `name`.
+let findVariant(variants: Vec<VariantDeclaration>, name: String): Option<VariantDeclaration> {
+  let mut declared: Option<VariantDeclaration> = Option.None;
+
+  for (let candidate in variants) {
+    if (Option.isNone(declared) && candidate.name == name) {
+      declared = Option.Some { value: candidate.clone() };
+    }
+  }
+
+  return declared;
+}
+
+let inPrelude(path: Vec<String>): bool { return Vec.len(path) == 1 && path[0] == preludeModule(); }
+
+// The message for a part's decimals on a value that is not a float (06
+// §15.09.05): the parser writes them as `toFixed` with the part's range,
+// braces included, so the range's text starts with `{`.
+let partDecimalsMessage(module: ResolvedModule, ty: Type, name: str, span: Span): Option<String> {
+  if (name != "toFixed") {
+    return Option.None;
+  }
+
+  let .Some(text) = module.source.slice(span) else { return Option.None; };
+
+  if (!text.startsWith("\{")) {
+    return Option.None;
+  }
+
+  let written = displayType(ty);
+
+  return Option.Some {
+    value: "decimals in a part apply only to a float, and this part is `{written}`";
+  };
+}
+
+// Whether the union `key` declares a variant named `name`.
+let unionHasVariant(checker: TypeChecker, key: SymbolKey, name: str): bool {
+  let .Some(found) = OrderedMap.get(checker.declarations.typeDefinitions, key.clone()) else {
+    return false;
+  };
+
+  let (foundModule, foundDeclaration) = found.clone();
+  let definition: View<TypeDefinition> = foundDeclaration.definition;
+
+  if (definition is .Union { variants: variants }) {
+    for (let variant in variants) {
+      if (variant.name == name) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+// `ty` behind the references `expression` writes.
+let withReferences(move ty: Type, expression: TypeExpression): Type {
+  let mut wrapped = ty;
+  let mut index = Vec.len(expression.references);
+
+  while (index > 0) {
+    index = index - 1;
+    let reference = expression.references[index];
+    wrapped = Type.Reference { mutable: reference is .Mutable; target: Box.new(move wrapped) };
+  }
+
+  return wrapped;
+}
+
+// The type of `Type.method` named as a value, `ty` with each read
+// parameter's view taken off: a method that reads an `f32` fits where an
+// `Fn(f32)` is wanted (03 §09.01).
+let readParametersByValue(ty: Type): Type {
+  if (ty is .Function { parameters: parameters, result: result }) {
+    let mut taken: Vec<Type> = Vec.new();
+
+    for (let parameter in parameters) {
+      if (parameter is .Reference { mutable: mutable, target: target }) {
+        if (!mutable) {
+          Vec.push(mut taken, target.clone());
+        }
+        else {
+          Vec.push(mut taken, parameter.clone());
+        }
+      }
+      else {
+        Vec.push(mut taken, parameter.clone());
+      }
+    }
+
+    return Type.Function { parameters: taken; result: Box.new(result.clone()) };
+  }
+
+  return ty.clone();
+}
+
+// How a message writes `ty` if it has no size of its own and is not a
+// `dyn` type: a `Slice<T>` (02 §07.03).
+export let unsizedName(ty: Type): Option<String> {
+  if (ty is .Str) {
+    return Option.Some { value: String.from("str") };
+  }
+
+  if (ty is .Named { key: key, arguments: _ }) {
+    if (isPreludeType(key, "Slice")) {
+      return Option.Some { value: String.from("Slice<T>") };
+    }
+  }
+
+  return Option.None;
+}
+
+// A method's type with its receiver `owner` first, in the mode the method
+// takes `this`; a method without `this` is unchanged.
+export let withReceiver(move ty: Type, owner: Type, mode: Option<ReceiverMode>): Type {
+  let .Some(receiverMode) = mode else { return ty; };
+
+  if (ty is .Function { parameters: parameters, result: result }) {
+    let mut receiver: Type = owner.clone();
+
+    if (!(receiverMode is .Consume)) {
+      receiver = Type.Reference {
+        mutable: receiverMode is .Mutable;
+        target: Box.new(owner.clone());
+      };
+    }
+
+    let mut all: Vec<Type> = Vec.new();
+    Vec.push(mut all, move receiver);
+
+    for (let parameter in parameters) {
+      Vec.push(mut all, parameter.clone());
+    }
+
+    return Type.Function { parameters: all; result: Box.new(result.clone()) };
+  }
+
+  return ty;
+}
+
+// Why the prelude operation `owner.name` can't be a function value: its
+// result is a chain, whose loop is built where it is consumed (03 §09.04,
+// 04 §11.02). None for any other operation.
+let chainOperation(owner: SymbolKey, name: str): Option<String> {
+  if (!inPrelude(owner.module)) {
+    return Option.None;
+  }
+
+  let role = chainRole(knownTable(), owner.name, name);
+
+  if (role is .Source) {
+    return Option.Some { value: String.from("starts a chain") };
+  }
+
+  if (role is .Step && owner.name == "Sequence") {
+    return Option.Some { value: String.from("is a step of a chain") };
+  }
+
+  return Option.None;
+}
+
+// The origins of the candidates at `indices`, each in backticks.
+let originsText(candidates: Vec<Candidate>, indices: Vec<usize>): String {
+  let mut parts: Vec<String> = Vec.new();
+
+  for (let index in indices) {
+    let origin = candidates[index].origin.clone();
+    Vec.push(mut parts, "`{origin}`");
+  }
+
+  return joinText(parts, ", ");
+}
+
+// M0007 in place of T0006 when `name` is a method of the prelude type
+// `resolved` that a layer the manifest leaves out declares, so the error
+// names the layer to add (02 §08.02.01). False otherwise.
+let memberOfLayerLeftOut(mut checker: TypeChecker, project: ResolvedProject, resolved: Type, name: str, range: SourceRange): bool {
+  let manifestField: View<Option<Manifest>> = project.manifest;
+  let .Some(manifest) = manifestField else { return false; };
+  let mut owner: String = displayType(resolved);
+
+  if (resolved is .Named { key: key, arguments: _ }) {
+    if (inPrelude(key.module)) {
+      owner = key.name.clone();
+    }
+  }
+
+  let .Some(layer) = memberLayer(laterLayerMembers(), owner, name) else { return false; };
+
+  if (Slice.contains(manifest.stl, layer)) {
+    return false;
+  }
+
+  let message = layerMessage(SymbolKey.memberName(owner, name), layer);
+  checker.error("M0007", move message, range.clone());
+  return true;
+}
+
+// T0061: an unsized type used as a value (02 §07.03).
+let reportUnsized(mut checker: TypeChecker, module: ResolvedModule, expression: TypeExpression, name: str): unit {
+  checker.error("T0061", "`{name}` has no size of its own; it is a value only as a view (02 §07.03)", module.source.range(expression.span));
+}
+
+// Whether `union.name` is a variant that is a value as written: one with no
+// payload and no adopted schema (`Problem.Empty`, `Level.High`).
+let namesValueVariant(checker: TypeChecker, project: ResolvedProject, module: ResolvedModule, union: Expression, name: str): bool {
+  let kind: View<ExpressionKind> = union.kind;
+
+  if (!(kind is .Name { name: _ })) {
+    return false;
+  }
+
+  let .Some(reference) = checker.references.get(project.referenceIndex, module.key(union.id)) else {
+    return false;
+  };
+
+  let .Global { key: key } = reference else { return false; };
+
+  let .Some(found) = OrderedMap.get(checker.declarations.typeDefinitions, key.clone()) else {
+    return false;
+  };
+
+  let (foundModule, foundDeclaration) = found.clone();
+  let definition: View<TypeDefinition> = foundDeclaration.definition;
+
+  let .Union { variants: variants } = definition else { return false; };
+  return hasValueVariant(checker, variants, name);
+}
+
+// Whether `variants` holds `name` with no payload and no adopted schema.
+let hasValueVariant(checker: TypeChecker, variants: Vec<VariantDeclaration>, name: str): bool {
+  for (let variant in variants) {
+    if (variant.name == name && Option.isNone(variant.fields) && Option.isNone(checker.adoptedSchema(variant))) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// The type of `ty` once it names a global: `key`, as `expression` writes
+// it, with its builtin, alias, payload and named-type rules.
+let globalTypeFromExpression(mut checker: TypeChecker, project: ResolvedProject, module: ResolvedModule, expression: TypeExpression, key: SymbolKey, implTarget: bool): Type {
+  let node = module.key(expression.id);
+  let mut ty: Type = Type.Error;
+
+  if (Vec.len(key.module) == 1 && key.module[0] == "builtin") {
+    let mut isResult = false;
+
+    if (checker.state.resultType is .Some { value: current }) {
+      isResult = current == node;
+    }
+
+    if (key.name == "never" && !isResult) {
+      checker.error("T0060", String.from("`never` can only be written as a function's result type"), module.source.range(expression.span));
+    }
+    else if (Vec.len(expression.arguments) == 0) {
+      if (primitiveType(key.name) is .Some { value: primitive }) {
+        ty = primitive.clone();
+      }
+    }
+    else {
+      checker.error("T0035", "`{key.name}` takes no type arguments", module.source.range(expression.span));
+    }
+  }
+  else if (OrderedMap.contains(checker.declarations.aliases, key.clone())) {
+    ty = checker.aliasType(project, module, expression, key.clone());
+  }
+  else if (checker.isRecordBackedType(key)) {
+    checker.error("T0018", "record `{key.name}` is a union payload type; use its qualified variant type", module.source.range(expression.span));
+  }
+  else {
+    ty = checker.namedTypeFromExpression(project, module, expression, key.clone());
+    checker.noteRowType(module, key, ty, expression);
+  }
+
+  // An unsized type is a value only behind a reference (02 §07.03).
+  if (Vec.len(expression.references) == 0 && !implTarget) {
+    if (unsizedName(ty) is .Some { value: name }) {
+      reportUnsized(mut checker, module, expression, name);
+      return Type.Error;
+    }
+  }
+
+  return withReferences(move ty, expression);
+}
+
+// The rest of `dyn Trait<A, Item = T>` once the trait `traitKey` is found:
+// its arguments, its associated types and its size.
+let dynamicTraitTypeOf(mut checker: TypeChecker, project: ResolvedProject, module: ResolvedModule, expression: TypeExpression, byValue: bool, traitKey: SymbolKey, traitModule: usize, traitDecl: TraitDeclaration, written: String, range: SourceRange): Type {
+  let mut writtenArguments: Vec<Type> = Vec.new();
+
+  for (let argument in expression.arguments) {
+    Vec.push(mut writtenArguments, checker.typeFromExpression(project, module, argument));
+  }
+
+  let site = project.modules[traitModule].key(traitDecl.id);
+
+  let completed = checker.completeArguments(project, traitModule, traitDecl.typeParameters, move writtenArguments, Option.Some {
+    value: (site, Type.Error);
+  });
+
+  if (Option.isNone(completed)) {
+    let message = genericArityMessage(traitDecl.name, traitDecl.typeParameters, Vec.len(expression.arguments));
+    checker.error("T0035", move message, range.clone());
+    return Type.Error;
+  }
+
+  let arguments = Option.unwrap(move completed);
+
+  let mut failed = false;
+  let mut associated: Vec<(String, Type)> = Vec.new();
+
+  for (let argument in expression.associated) {
+    let mut declared = false;
+
+    for (let candidate in traitDecl.associatedTypes) {
+      if (candidate.name == argument.name) {
+        declared = true;
+      }
+    }
+
+    if (declared) {
+      let ty = checker.typeFromExpression(project, module, argument.ty);
+      Vec.push(mut associated, (argument.name.clone(), ty));
+    }
+    else {
+      failed = true;
+      checker.error("T0041", "trait `{traitDecl.name}` declares no associated type `{argument.name}`", module.source.range(argument.span));
+    }
+  }
+
+  let mut open: Vec<String> = Vec.new();
+
+  for (let declared in traitDecl.associatedTypes) {
+    let mut named = false;
+
+    for (let pair in associated) {
+      let (pairName, pairType) = pair.clone();
+
+      if (pairName == declared.name) {
+        named = true;
+      }
+    }
+
+    if (!named) {
+      Vec.push(mut open, declared.name.clone());
+    }
+  }
+
+  if (Vec.len(open) > 0) {
+    failed = true;
+    let mut pins: Vec<String> = Vec.new();
+
+    for (let argument in expression.arguments) {
+      Vec.push(mut pins, argument.written());
+    }
+
+    for (let argument in expression.associated) {
+      let text = argument.ty.written();
+      Vec.push(mut pins, "{argument.name} = {text}");
+    }
+
+    let mut names: Vec<String> = Vec.new();
+
+    for (let name in open) {
+      Vec.push(mut pins, "{name} = …");
+      Vec.push(mut names, "`{name}`");
+    }
+
+    let openText = joinText(names, ", ");
+    let pinText = joinText(pins, ", ");
+    checker.error("T0044", "`dyn {written}` leaves {openText} open; a `dyn` type names every associated type: `dyn {written}<{pinText}>`", range.clone());
+  }
+
+  if (Vec.len(expression.references) == 0 && !byValue) {
+    if (OrderedSet.insert(mut checker.state.unsizedCallables, module.key(expression.id))) {
+      checker.error("T0049", "a `dyn {written}` has no size of its own; take it as a read or `mut` parameter, or own it as `Box<dyn {written}>`", range.clone());
+    }
+
+    return Type.Error;
+  }
+
+  if (failed) {
+    return Type.Error;
+  }
+
+  // The associated types sorted by name.
+  let mut sorted: Vec<(String, Type)> = Vec.new();
+
+  for (let entry in Vec.drain(mut associated)) {
+    let (entryName, entryType) = entry;
+    let mut position = Vec.len(sorted);
+    let mut at: usize = 0;
+    let mut placed = false;
+
+    while (at < Vec.len(sorted) && !placed) {
+      let sortedEntry = sorted[at].clone();
+      let (sortedName, sortedType) = sortedEntry;
+
+      if (sortedName > entryName) {
+        position = at;
+        placed = true;
+      }
+
+      at = at + 1;
+    }
+
+    Vec.insert(mut sorted, position, (entryName, entryType));
+  }
+
+  let ty = Type.DynamicTrait {
+    traitKey: traitKey.clone();
+    arguments: arguments;
+    associated: sorted;
+    effects: expression.effects;
+    capabilities: expression.capabilities;
+  };
+
+  return withReferences(move ty, expression);
+}
+
+impl TypeChecker = {
+  // The type of the field `name` of `receiver`, or of the variant or method
+  // `name` of a type written as a qualifier (`Shape.Circle`). A receiver
+  // not yet known defers the access.
+  let fieldType(mut this, project: ResolvedProject, moduleIndex: usize, receiver: Type, name: str, span: Span, typeQualifier: bool): Type {
+    let module: View<ResolvedModule> = project.modules[moduleIndex];
+
+    let resolved = this.unwrapPointerTypeFor(project, this.resolveType(project, receiver), Keeps.Field {
+      name: String.from(name);
+    });
+
+    if (resolved is .Variable { id: _ }) {
+      let result = this.freshVariable();
+
+      Vec.push(mut this.deferred.fieldConstraints, FieldConstraint {
+        moduleIndex: moduleIndex;
+        receiver: receiver.clone();
+        result: result.clone();
+        name: String.from(name);
+        span: span;
+        typeQualifier: typeQualifier;
+        call: Option.None;
+        stage: Option.None;
+      });
+
+      return result;
+    }
+
+    if (typeQualifier) {
+      if (resolved is .Named { key: key, arguments: arguments }) {
+        if (key.kind is .Type && unionHasVariant(this, key, name)) {
+          let variantKey = key.member(name, SymbolKind.Variant);
+
+          if (Option.isSome(this.fieldsForType(project, Type.Named {
+            key: variantKey.clone();
+            arguments: Vec.new();
+          }))) {
+            this.error("T0023", "variant `{key.name}.{name}` requires a record payload", module.source.range(span));
+            return Type.Error;
+          }
+
+          return Type.Named { key: variantKey; arguments: arguments.clone() };
+        }
+      }
+
+      if (memberOfLayerLeftOut(mut this, project, resolved, name, module.source.range(span))) {
+        return Type.Error;
+      }
+
+      let note = this.derivedMethodNote(project, resolved, name);
+      let written = displayType(resolved);
+      this.error("T0006", "type `{written}` has no qualified variant or method `{name}`{note}", module.source.range(span));
+      return Type.Error;
+    }
+
+    // A table's column, or a row view's field (02 §07.02). In the prelude, a
+    // table's fields are its header.
+    let mut header = false;
+
+    if (inPrelude(module.modulePath)) {
+      if (tableView(resolved) is .Some { value: view }) {
+        let (viewKind, viewRow) = view.clone();
+        header = viewKind is .Table;
+      }
+    }
+
+    if (!header) {
+      if (this.tableFieldType(project, resolved, name) is .Some { value: found }) {
+        if (found is .Error) {
+          let written = displayType(resolved);
+          this.error("T0006", "type `{written}` has no field `{name}`", module.source.range(span));
+        }
+
+        return found.clone();
+      }
+    }
+
+    let .Some(fields) = this.fieldsForType(project, resolved) else {
+      if (!(resolved is .Variable { id: _ } || resolved is .Error)) {
+        let written = displayType(resolved);
+        let mut message = "type `{written}` has no field `{name}`";
+
+        if (partDecimalsMessage(module, resolved, name, span) is .Some { value: decimals }) {
+          message = decimals.clone();
+        }
+
+        this.error("T0006", move message, module.source.range(span));
+      }
+
+      return Type.Error;
+    };
+
+    for (let field in fields) {
+      if (field.name == name) {
+        return this.typeFromExpressionForField(project, resolved, field);
+      }
+    }
+
+    if (memberOfLayerLeftOut(mut this, project, resolved, name, module.source.range(span))) {
+      return Type.Error;
+    }
+
+    let note = this.derivedMethodNote(project, resolved, name);
+    let written = displayType(resolved);
+    let mut message = "type `{written}` has no field `{name}`{note}";
+
+    if (partDecimalsMessage(module, resolved, name, span) is .Some { value: decimals }) {
+      message = decimals.clone();
+    }
+
+    this.error("T0006", move message, module.source.range(span));
+    return Type.Error;
+  }
+
+  // The type of `field` of `ownerType`, with the owner's type arguments in
+  // place of its type parameters.
+  let typeFromExpressionForField(mut this, project: ResolvedProject, ownerType: Type, field: FieldDeclaration): Type {
+    let .Named { key: key, arguments: arguments } = ownerType else { return Type.Error; };
+
+    // A schema and its mirrored code module share a module path, so the
+    // declaring module is found through the type definition, not the path.
+    let .Some(generics) = this.typeGenerics(project, key.clone()) else { return Type.Error; };
+    let (genericsModule, genericsList) = generics.clone();
+    let ty = this.declaredType(project, genericsModule, field.ty);
+    let map = this.typeSubstitution(project, key.clone(), arguments.clone());
+    return substitute(ty, map);
+  }
+
+  // The fields of the variant `key` names: its own, or those of the record
+  // or schema its name adopts.
+  let fieldsForVariant(this, project: ResolvedProject, key: SymbolKey): Option<Vec<FieldDeclaration>> {
+    let .Some(split) = key.splitMember() else { return Option.None; };
+    let (parent, variant) = split;
+
+    let parentKey = SymbolKey {
+      module: key.module.clone();
+      name: parent.clone();
+      kind: SymbolKind.Type;
+    };
+
+    let .Some(entry) = OrderedMap.get(this.declarations.typeDefinitions, parentKey) else {
+      return Option.None;
+    };
+
+    let (moduleIndex, entryDeclaration) = entry.clone();
+    let definition: View<TypeDefinition> = entryDeclaration.definition;
+    let .Union { variants: variants } = definition else { return Option.None; };
+    let declared = findVariant(variants, variant);
+    let .Some(variantDeclaration) = declared else { return Option.None; };
+    let variantFields: View<Option<Vec<FieldDeclaration>>> = variantDeclaration.fields;
+
+    if (variantFields is .Some { value: own }) {
+      return Option.Some { value: own.clone() };
+    }
+
+    if (Option.isSome(variantDeclaration.constant)) {
+      return Option.None;
+    }
+
+    // A variant with no fields of its own adopts the record or schema of
+    // its name that the union's module declares.
+    let module: View<ResolvedModule> = project.modules[moduleIndex];
+
+    return adoptedFields(module, variant);
+  }
+
+  // The fields a record type or a variant declares, in order: the variant's
+  // own, or those of the record type its name adopts. None for any other
+  // type.
+  let fieldsForType(this, project: ResolvedProject, ty: Type): Option<Vec<FieldDeclaration>> {
+    let .Named { key: key, arguments: _ } = ty else { return Option.None; };
+
+    if (key.kind is .Type) {
+      let .Some(found) = OrderedMap.get(this.declarations.typeDefinitions, key.clone()) else {
+        return Option.None;
+      };
+
+      let (foundModule, foundDeclaration) = found.clone();
+      let definition: View<TypeDefinition> = foundDeclaration.definition;
+
+      if (definition is .Record { fields: fields }) {
+        return Option.Some { value: fields.clone() };
+      }
+
+      if (definition is .Schema { fields: fields }) {
+        return Option.Some { value: fields.clone() };
+      }
+
+      return Option.None;
+    }
+
+    if (key.kind is .Variant) {
+      return this.fieldsForVariant(project, key);
+    }
+
+    return Option.None;
+  }
+
+  // Whether a named type is a variant payload type: either a schema that
+  // can only be referenced from unions, or a non-schema record that is used
+  // as a bare variant in a union.
+  let isVariantPayloadType(this, key: SymbolKey): bool {
+    if (!(key.kind is .Type)) {
+      return false;
+    }
+
+    let .Some(found) = OrderedMap.get(this.declarations.typeDefinitions, key.clone()) else {
+      return false;
+    };
+
+    if (isSchemaEntry(found)) {
+      return true;
+    }
+
+    let .Some(moduleIndex) = recordModule(found) else { return false; };
+
+    for (let candidate in OrderedMap.values(this.declarations.typeDefinitions)) {
+      if (hasBareVariantIn(candidate, moduleIndex, key.name)) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  let isRecordBackedType(this, key: SymbolKey): bool { return this.isVariantPayloadType(key); }
+
+  // Where the method `name` of a concrete type comes from: one trait's
+  // impl, with the trait as written, or the type's own impl. None when
+  // several traits' impls give the name: which one is the call's choice. A
+  // type has one method namespace (R0009), so a trait method never shares
+  // its name with an inherent one.
+  let concreteMethod(this, project: ResolvedProject, receiver: Type, name: str): Option<(MethodVia, String)> {
+    let resolved = unwrapReferenceType(this.resolveType(project, receiver));
+    let .Some(owner) = this.methodOwnerFor(resolved, name) else { return Option.None; };
+    let methodKey = owner.intoMember(name, SymbolKind.Method);
+
+    if (!OrderedMap.contains(this.declarations.globalTypes, methodKey.clone())) {
+      return Option.None;
+    }
+
+    if (OrderedMap.get(this.declarations.methodOverloads, methodKey) is .Some { value: overloads }) {
+      if (Vec.len(overloads) == 1) {
+        let (overloadName, overloadNode, overloadMode, overloadParameters) = overloads[0].clone();
+        return Option.Some { value: (MethodVia.Impl, overloadName) };
+      }
+
+      if (Vec.len(overloads) > 1) {
+        return Option.None;
+      }
+    }
+
+    return Option.Some { value: (MethodVia.Inherent, String.new()) };
+  }
+
+  // An impl's target as a type: it may be unsized (`impl<T> Slice<T>`), and
+  // its defaulted arguments are filled (`impl String` is `String<Global>`).
+  let implTargetType(mut this, project: ResolvedProject, module: ResolvedModule, target: TypeExpression): Type {
+    let outer = this.state.namesUnsized;
+    this.state.namesUnsized = true;
+    let ty = this.typeFromExpression(project, module, target);
+    this.state.namesUnsized = outer;
+    return ty;
+  }
+
+  let methodType(this, project: ResolvedProject, receiver: Type, name: str): Option<Type> {
+    let resolved = this.unwrapPointerTypeFor(project, this.resolveType(project, receiver), Keeps.Method {
+      name: String.from(name);
+    });
+
+    let .Some(key) = this.methodOwnerFor(resolved, name) else { return Option.None; };
+    let methodKey = key.intoMember(name, SymbolKind.Method);
+
+    if (OrderedMap.get(this.declarations.globalTypes, methodKey) is .Some { value: found }) {
+      return Option.Some { value: found.clone() };
+    }
+
+    return Option.None;
+  }
+
+  // Whether the type `key` declares the method `name` itself.
+  let hasMethod(this, key: SymbolKey, name: str): bool {
+    return OrderedMap.contains(this.declarations.globalTypes, key.member(name, SymbolKind.Method));
+  }
+
+  // Whether the record type `key` declares the field `name` itself.
+  let hasField(this, project: ResolvedProject, key: SymbolKey, name: str): bool {
+    let .Some(fields) = this.fieldsForType(project, Type.Named {
+      key: key.clone();
+      arguments: Vec.new();
+    }) else { return false; };
+
+    for (let field in fields) {
+      if (field.name == name) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  // Whether `expression` is the name of the prelude's `Box`.
+  let namesBox(this, project: ResolvedProject, module: ResolvedModule, expression: Expression): bool {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    if (!(kind is .Name { name: _ })) {
+      return false;
+    }
+
+    let .Some(target) = this.references.get(project.referenceIndex, module.key(expression.id)) else {
+      return false;
+    };
+
+    if (target is .Global { key: key }) {
+      return isBox(key);
+    }
+
+    return false;
+  }
+
+  // Whether `expression` names `Pointer` or `PointerMut` (02 §06.06).
+  let namesRawPointer(this, project: ResolvedProject, module: ResolvedModule, expression: Expression): bool {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    if (!(kind is .Name { name: _ })) {
+      return false;
+    }
+
+    let .Some(target) = this.references.get(project.referenceIndex, module.key(expression.id)) else {
+      return false;
+    };
+
+    if (target is .Global { key: key }) {
+      return isPreludeType(key, "Pointer") || isPreludeType(key, "PointerMut");
+    }
+
+    return false;
+  }
+
+  let isTypeQualifier(this, project: ResolvedProject, module: ResolvedModule, expression: Expression): bool {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    if (kind is .Name { name: _ }) {
+      if (this.references.get(project.referenceIndex, module.key(expression.id)) is .Some { value: target }) {
+        if (target is .Global { key: key }) {
+          return key.kind is .Type;
+        }
+
+        if (target is .Local { name: _, declaration: _, node: node }) {
+          return OrderedMap.contains(project.typeParameters, node);
+        }
+      }
+
+      return false;
+    }
+
+    // `Problem.Empty` names a value, not a type: a variant with no payload
+    // and no adopted schema (06 §15.06).
+    if (kind is .Field { value: value, name: name }) {
+      return
+        this.isTypeQualifier(project, module, value)
+        && !namesValueVariant(this, project, module, value, name);
+    }
+
+    return false;
+  }
+
+  // The type of a name. A generic function or type is instantiated: with
+  // `explicit` type arguments (a turbofish) or fresh variables.
+  let nameType(mut this, project: ResolvedProject, moduleIndex: usize, node: NodeId, span: Span, explicit: Option<Vec<TypeExpression>>): Type {
+    let module: View<ResolvedModule> = project.modules[moduleIndex];
+    let range = module.source.range(span);
+    let site = module.key(node);
+
+    let .Some(target) = this.references.get(project.referenceIndex, site) else {
+      return Type.Error;
+    };
+
+    if (target is .Global { key: key }) {
+      if (key.kind is .Type || key.kind is .Variant) {
+        if (Option.isSome(explicit)) {
+          this.error("T0035", "`::<…>` gives type arguments to a function; write the type `{key.name}<…>` instead", move range);
+          return Type.Error;
+        }
+
+        if (OrderedMap.get(this.declarations.globalTypes, key.clone()) is .Some { value: declared }) {
+          let found: Type = declared.clone();
+
+          if (found is .Named { key: _, arguments: _ }) {
+            return this.instantiateNamed(project, key.clone(), range);
+          }
+
+          return found;
+        }
+
+        return Type.Error;
+      }
+
+      let mut ty: Type = Type.Error;
+
+      if (OrderedMap.get(this.declarations.globalTypes, key.clone()) is .Some { value: declared }) {
+        ty = declared.clone();
+      }
+
+      return this.instantiateFunction(project, Generic.Symbol {
+        key: key.clone();
+      }, ty, explicit, moduleIndex, range, site);
+    }
+
+    if (target is .Local { name: _, declaration: _, node: local }) {
+      // `T` in `T.make(x)`: the type parameter.
+      if (OrderedMap.contains(project.typeParameters, local)) {
+        return this.parameterType(project, local);
+      }
+
+      let mut ty: Type = Type.Error;
+
+      if (OrderedMap.get(this.state.localTypes, local) is .Some { value: declared }) {
+        ty = declared.clone();
+      }
+      else {
+        ty = this.freshVariable();
+      }
+
+      return this.instantiateFunction(project, Generic.Local {
+        node: local;
+      }, ty, explicit, moduleIndex, range, site);
+    }
+
+    return Type.Error;
+  }
+
+  let typeFromExpression(mut this, project: ResolvedProject, module: ResolvedModule, expression: TypeExpression): Type {
+    // Only the impl target itself may be unsized, not its arguments:
+    // `impl Show for Option<str>` is T0061.
+    let implTarget = this.state.namesUnsized;
+    this.state.namesUnsized = false;
+
+    // A read parameter reads a `dyn` type through `&` (02 §06.01.06 "Modes"),
+    // as `Box` owns one.
+    let callable: View<Option<Box<CallableType>>> = expression.callable;
+
+    if (callable is .Some { value: written }) {
+      return this.callableType(project, module, expression, written, implTarget);
+    }
+
+    if (expression.dynamic) {
+      return this.dynamicTraitType(project, module, expression, implTarget);
+    }
+
+    let constant: View<Option<u64>> = expression.constant;
+
+    if (Option.isSome(constant)) {
+      this.error("T0062", String.from("only `Array` takes a constant argument, its length: `Array<f32, 4>`"), module.source.range(expression.span));
+      return Type.Error;
+    }
+
+    // `(A, B)`: each element is a value, so none may be unsized.
+    if (expression.tuple) {
+      let mut elements: Vec<Type> = Vec.new();
+
+      for (let element in expression.arguments) {
+        Vec.push(mut elements, this.typeFromExpression(project, module, element));
+      }
+
+      return withReferences(Type.Tuple { elements: elements }, expression);
+    }
+
+    let node = module.key(expression.id);
+
+    // `S.Item` through the bounds of the type parameter `S` (01 §05.06).
+    if (OrderedMap.get(project.projections, node) is .Some { value: projection }) {
+      let (projectionIndex, projectionTrait) = projection.clone();
+      let ty = this.projectionType(project, module, expression, projectionIndex, projectionTrait);
+      return withReferences(move ty, expression);
+    }
+
+    // `Self.Item` in `impl Trait for Type` is the type the impl binds.
+    if (this.associatedTypeAt(project, node) is .Some { value: bound }) {
+      return withReferences(bound.clone(), expression);
+    }
+
+    // `Self` in `impl<T> Pair<T>` is `Pair<T>`.
+    if (OrderedMap.get(project.selfTypes, node) is .Some { value: targetNode }) {
+      let .Some(found) = UnorderedMap.get(this.declarations.implTargets, targetNode) else {
+        return Type.Error;
+      };
+
+      let (targetModule, target) = found.clone();
+      let ty = this.implTargetType(project, project.modules[targetModule], target);
+
+      if (Vec.len(expression.references) == 0 && !implTarget) {
+        if (unsizedName(ty) is .Some { value: name }) {
+          reportUnsized(mut this, module, expression, name);
+          return Type.Error;
+        }
+      }
+
+      return withReferences(move ty, expression);
+    }
+
+    if (Vec.len(expression.associated) > 0) {
+      let argument = expression.associated[0];
+      let path = joinText(expression.path, ".");
+      this.error("T0041", "`{argument.name} = …` pins a trait's associated type, in a bound such as `T: {path}<{argument.name} = …>`; a type takes none", module.source.range(argument.span));
+      return Type.Error;
+    }
+
+    let .Some(reference) = this.references.get(project.referenceIndex, node) else {
+      return Type.Error;
+    };
+
+    if (reference is .Global { key: key }) {
+      if (key.kind is .Trait) {
+        this.error("T0043", "`{key.name}` is a trait, not a type; use it as a bound, as in `<T: {key.name}>`", module.source.range(expression.span));
+        return Type.Error;
+      }
+
+      return globalTypeFromExpression(mut this, project, module, expression, key.clone(), implTarget);
+    }
+
+    // A type parameter (01 §05.05).
+    if (reference is .Local { name: name, declaration: _, node: parameter }) {
+      if (Vec.len(expression.arguments) > 0) {
+        this.error("T0035", "type parameter `{name}` takes no type arguments", module.source.range(expression.span));
+        return Type.Error;
+      }
+
+      return withReferences(this.parameterType(project, parameter), expression);
+    }
+
+    return Type.Error;
+  }
+
+  // A function's or callable's written result type, which may be `never`
+  // (T0060 elsewhere).
+  let resultTypeFromExpression(mut this, project: ResolvedProject, module: ResolvedModule, expression: TypeExpression): Type {
+    let previous = this.state.resultType;
+    this.state.resultType = Option.Some { value: module.key(expression.id) };
+    let ty = this.typeFromExpression(project, module, expression);
+    this.state.resultType = previous;
+    return ty;
+  }
+
+  // `dyn Fn(A) -> R @effects(...)`, behind its references. By value it has
+  // no size, so it is T0034, except as the argument of `Box` (`byValue`).
+  let callableType(mut this, project: ResolvedProject, module: ResolvedModule, expression: TypeExpression, callable: CallableType, byValue: bool): Type {
+    let parameters = this.callableParameterTypes(project, module, callable);
+    let result = this.resultTypeFromExpression(project, module, callable.result);
+
+    if (Vec.len(expression.references) == 0 && !byValue) {
+      if (OrderedSet.insert(mut this.state.unsizedCallables, module.key(expression.id))) {
+        this.error("T0034", String.from("a `dyn Fn` type has no size of its own; take it as a read or `mut` parameter, or own it as `Box<dyn Fn(...)>`"), module.source.range(expression.span));
+      }
+
+      return Type.Error;
+    }
+
+    let ty = Type.DynamicFunction {
+      parameters: parameters;
+      result: Box.new(move result);
+      effects: callable.effects;
+      capabilities: expression.capabilities;
+    };
+
+    return withReferences(move ty, expression);
+  }
+
+  // `dyn Trait<A, Item = T>`, behind its references (01 §05.04). The trait
+  // must be declared `@dyn trait` (T0048) and every associated type named
+  // (T0044). By value it has no size, so it is T0049, except as the argument
+  // of `Box` (`byValue`).
+  let dynamicTraitType(mut this, project: ResolvedProject, module: ResolvedModule, expression: TypeExpression, byValue: bool): Type {
+    let range = module.source.range(expression.span);
+    let written = joinText(expression.path, ".");
+
+    let .Some(reference) = this.references.get(project.referenceIndex, module.key(expression.id)) else {
+      return Type.Error;
+    };
+
+    let mut found: Option<SymbolKey> = Option.None;
+
+    if (reference is .Global { key: global }) {
+      if (global.kind is .Trait) {
+        found = Option.Some { value: global.clone() };
+      }
+    }
+
+    let .Some(traitKey) = found else {
+      this.error("T0048", "`{written}` is not a trait; `dyn` takes a trait declared `@dyn trait`", move range);
+      return Type.Error;
+    };
+
+    if (!OrderedSet.contains(this.declarations.dynTraits, traitKey.clone())) {
+      this.error("T0048", "trait `{written}` is not declared `@dyn trait`, so it can't be used as `dyn {written}`; declare it `@dyn trait {written}` or take a generic `T: {written}`", move range);
+      return Type.Error;
+    }
+
+    let .Some(definition) = OrderedMap.get(this.declarations.traitDefinitions, traitKey.clone()) else {
+      return Type.Error;
+    };
+
+    let (traitModule, traitDecl) = definition.clone();
+    return dynamicTraitTypeOf(mut this, project, module, expression, byValue, traitKey.clone(), traitModule, traitDecl, written, range);
+  }
+
+  // An unsuffixed number literal takes the expected type when it is a number
+  // of the same kind (06 §15.09): `200` is a `u8` in `let n: u8 = 200;`.
+  // Whether the value fits is checked after.
+  let literalTypeExpecting(this, project: ResolvedProject, literal: Literal, expected: Option<Type>): Type {
+    // `let i = 0;`: the literal is the binding's literal variable.
+    if (expected is .Some { value: hint }) {
+      if (this.pendingLiteral(project, hint) is .Some { value: pending }) {
+        let (variable, float) = pending;
+        let mut unsuffixed = false;
+
+        if (literal is .Integer { text: raw }) {
+          unsuffixed = !float && Option.isNone(integerSuffix(raw));
+        }
+        else if (literal is .Float { text: raw }) {
+          unsuffixed = float && Option.isNone(floatSuffix(raw));
+        }
+
+        if (unsuffixed) {
+          return Type.Variable { id: variable };
+        }
+      }
+    }
+
+    // A literal lent to a read of a number takes the number's type.
+    let mut wanted: Option<Type> = Option.None;
+
+    if (expected is .Some { value: given }) {
+      let written = this.writtenType(project, given);
+      let mut lent = false;
+
+      if (written is .Reference { mutable: mutable, target: target }) {
+        if (!mutable && !(literal is .String { text: _ })) {
+          wanted = Option.Some { value: this.resolveType(project, target) };
+          lent = true;
+        }
+      }
+
+      if (!lent) {
+        wanted = Option.Some { value: written };
+      }
+    }
+
+    if (wanted is .Some { value: ty }) {
+      if (literal is .Integer { text: raw }) {
+        if (Option.isNone(integerSuffix(raw))) {
+          if (ty is .Integer { signed: _, bits: _ } || ty is .Isize || ty is .Usize) {
+            return ty.clone();
+          }
+        }
+      }
+
+      if (literal is .Float { text: raw }) {
+        if (isFloat(ty) && Option.isNone(floatSuffix(raw))) {
+          return ty.clone();
+        }
+      }
+    }
+
+    if (literal is .Integer { text: raw }) {
+      if (integerSuffix(raw) is .Some { value: suffix }) {
+        return primitiveOrError(suffix);
+      }
+
+      return primitiveOrError("i32");
+    }
+
+    if (literal is .Float { text: raw }) {
+      if (floatSuffix(raw) is .Some { value: suffix }) {
+        return primitiveOrError(suffix);
+      }
+
+      return primitiveOrError("f32");
+    }
+
+    // A string literal borrows static text (02 §07.03).
+    if (literal is .String { text: _ }) {
+      return Type.Reference { mutable: false; target: Box.new(Type.Str) };
+    }
+
+    if (literal is .Character { text: _ }) {
+      return Type.Char;
+    }
+
+    if (literal is .Boolean { value: _ }) {
+      return Type.Bool;
+    }
+
+    return Type.Unit;
+  }
+
+  // The type of `Type.method` named as a value (03 §09.01): the method's
+  // function type, its receiver first in the mode the method declares.
+  // Several impls of one generic trait give one each; the expected type
+  // picks (T0045 for none, T0046 for several). None when `name` is no method
+  // of the type, which is then a variant or T0006.
+  let inferMethodValue(mut this, project: ResolvedProject, moduleIndex: usize, expression: Expression, receiver: Type, name: str, expected: Option<Type>, explicit: Option<Vec<TypeExpression>>): Option<Type> {
+    let module: View<ResolvedModule> = project.modules[moduleIndex];
+    let range = module.source.range(expression.span);
+
+    let resolved = this.unwrapPointerTypeFor(project, this.resolveType(project, receiver), Keeps.Method {
+      name: String.from(name);
+    });
+
+    let mut candidates: Vec<Candidate> = Vec.new();
+
+    if (resolved is .Parameter { node: node, name: _, bounds: _ }) {
+      candidates = this.boundMethods(project, node, name, range.clone(), explicit.clone(), moduleIndex, module.key(expression.id));
+    }
+    else if (resolved is .Named { key: key, arguments: arguments } && key.kind is .Type) {
+      let overloads = this.implOverloads(resolved, name);
+
+      if (Option.isSome(overloads)) {
+        candidates = Option.unwrap(move overloads);
+      }
+      else {
+        let generic = this.genericImplMethods(project, resolved, name);
+
+        if (Option.isSome(generic)) {
+          let methods = Option.unwrap(move generic);
+
+          if (chainOperation(key, name) is .Some { value: reason }) {
+            this.error("T0076", "`{key.name}.{name}` {reason}, so it can't be a function value; wrap it in a lambda that consumes the chain", range.clone());
+          }
+
+          if (isPreludeType(key, "Table")) {
+            this.noteTableValue(project, moduleIndex, expression);
+          }
+
+          if (Vec.len(methods) == 1) {
+            let method = methods[0].clone();
+            this.recordImplMethodValue(project, moduleIndex, expression, resolved, method);
+            let instantiated = this.instantiateImplMethod(project, method, resolved, explicit.clone(), moduleIndex, range.clone(), module.key(expression.id));
+            let ty = withReceiver(move instantiated, resolved, method.receiver);
+            // Type arguments, a length among them, come from the expected
+            // `Fn` type (03 §09.01 rule 7).
+            this.fillFromExpectedFunction(project, ty, expected, module.source.range(expression.span));
+            return Option.Some { value: ty };
+          }
+
+          candidates = this.implMethodCandidates(project, methods);
+        }
+        else if (Vec.len(arguments) > 0) {
+          return Option.None;
+        }
+        else {
+          if (Option.isSome(explicit)) {
+            this.error("T0035", "`::<…>` gives type arguments to a generic method, and `{name}` takes none", move range);
+            return Option.Some { value: Type.Error };
+          }
+
+          let .Some(ty) = this.methodType(project, resolved, name) else { return Option.None; };
+          let mode = this.implReceiverMode(resolved, name);
+          let withMode = withReceiver(move ty, resolved, mode);
+
+          if (this.concreteMethod(project, resolved, name) is .Some { value: found }) {
+            let (via, origin) = found.clone();
+
+            this.recordMethodCall(project, moduleIndex, expression, Candidate {
+              origin: origin;
+              ty: Type.Error;
+              receiver: Option.None;
+              via: via;
+              arguments: Vec.new();
+            });
+          }
+
+          return Option.Some { value: withMode };
+        }
+      }
+    }
+    else {
+      return Option.None;
+    }
+
+    let mut adjusted: Vec<Candidate> = Vec.new();
+
+    for (let candidate in Vec.drain(mut candidates)) {
+      let mut next = candidate;
+      next.ty = withReceiver(next.ty.clone(), resolved, next.receiver);
+      Vec.push(mut adjusted, move next);
+    }
+
+    let mut wanted: Option<Type> = Option.None;
+
+    if (expected is .Some { value: given }) {
+      wanted = Option.Some { value: this.expectedValueType(project, given) };
+    }
+
+    let mut fitting: Vec<usize> = Vec.new();
+    let mut index: usize = 0;
+
+    while (index < Vec.len(adjusted)) {
+      let mut fits = true;
+
+      if (wanted is .Some { value: target }) {
+        let ty = this.resolveType(project, adjusted[index].ty);
+        fits = compatible(target, ty) || compatible(target, readParametersByValue(ty));
+      }
+
+      if (fits) {
+        Vec.push(mut fitting, index);
+      }
+
+      index = index + 1;
+    }
+
+    if (Vec.len(fitting) == 0 && Vec.len(adjusted) == 0) {
+      return Option.None;
+    }
+
+    if (Vec.len(fitting) == 1) {
+      let candidate = adjusted[fitting[0]].clone();
+      this.recordMethodCall(project, moduleIndex, expression, candidate);
+      return Option.Some { value: candidate.ty.clone() };
+    }
+
+    if (Vec.len(fitting) == 0) {
+      let mut all: Vec<usize> = Vec.new();
+      let mut position: usize = 0;
+
+      while (position < Vec.len(adjusted)) {
+        Vec.push(mut all, position);
+        position = position + 1;
+      }
+
+      let origins = originsText(adjusted, all);
+      this.error("T0045", "no `{name}` has the expected type; it comes from {origins}", move range);
+      return Option.Some { value: Type.Error };
+    }
+
+    let origins = originsText(adjusted, fitting);
+    this.error("T0046", "`{name}` from {origins} could each be this value; pass it where an `Fn` bound gives its type", move range);
+    return Option.Some { value: Type.Error };
+  }
+
+  // The type a value named where `expected` is wanted must have: a generic's
+  // `F: Fn(A) -> R` for an argument passed for `F`.
+  let expectedValueType(mut this, project: ResolvedProject, expected: Type): Type {
+    let resolved = this.resolveType(project, expected);
+
+    if (resolved is .Variable { id: variable }) {
+      if (this.variableFnBound(project, variable) is .Some { value: bound }) {
+        let (parameters, result) = bound.clone();
+        return Type.Function { parameters: parameters; result: Box.new(move result) };
+      }
+
+      return Type.Variable { id: variable };
+    }
+
+    return resolved;
+  }
+
+  // Fills the open type arguments of the function value `ty` from the
+  // function type `expected` gives it: each parameter, the value a view
+  // parameter views, and the result (03 §09.01 rule 7).
+  let fillFromExpectedFunction(mut this, project: ResolvedProject, ty: Type, expected: Option<Type>, range: SourceRange): unit {
+    let .Function { parameters: parameters, result: result } = ty else { return; };
+    let .Some(function) = this.expectedFunction(project, expected) else { return; };
+    let (wantedParameters, wantedResult) = function;
+
+    if (Vec.len(wantedParameters) != Vec.len(parameters)) {
+      return;
+    }
+
+    let mut index: usize = 0;
+
+    while (index < Vec.len(parameters)) {
+      let wanted = wantedParameters[index].clone();
+      let mut parameter = this.resolveType(project, parameters[index]);
+      let resolvedWanted = this.resolveType(project, wanted);
+
+      // A parameter that views meets the value its view reads.
+      if (parameter is .Reference { mutable: _, target: target }) {
+        if (!(resolvedWanted is .Reference { mutable: _, target: _ } || resolvedWanted is .Variable { id: _ })) {
+          parameter = target.clone();
+        }
+      }
+
+      this.unifyIfCompatible(project, wantedParameters[index].clone(), parameter, range.clone());
+      index = index + 1;
+    }
+
+    let wantedType: View<Type> = wantedResult;
+    let resultType: View<Type> = result;
+    this.unifyIfCompatible(project, wantedType.clone(), resultType.clone(), range);
+  }
+
+  // Unifies `wanted` and `have` when they can agree; a mismatch is left for
+  // the check of the argument or the bound to report.
+  let unifyIfCompatible(mut this, project: ResolvedProject, wanted: Type, have: Type, range: SourceRange): unit {
+    let resolvedWanted = this.resolveType(project, wanted);
+    let resolvedHave = this.resolveType(project, have);
+
+    if (resolvedWanted != resolvedHave && compatible(resolvedWanted, resolvedHave)) {
+      this.unify(project, move resolvedWanted, move resolvedHave, range.clone(), "the function value");
+    }
+  }
+
+  // The parameters and result of the function type `expected` gives a value,
+  // directly or through an `Fn` bound.
+  let expectedFunction(mut this, project: ResolvedProject, expected: Option<Type>): Option<(Vec<Type>, Type)> {
+    let .Some(given) = expected else { return Option.None; };
+    let value = this.expectedValueType(project, given);
+
+    if (value is .Function { parameters: parameters, result: result }) {
+      return Option.Some { value: (parameters.clone(), result.clone()) };
+    }
+
+    return Option.None;
+  }
+
+  // Records the impl method a value `Type.method` names, as a call's callee
+  // records it.
+  let recordImplMethodValue(mut this, project: ResolvedProject, moduleIndex: usize, expression: Expression, receiver: Type, method: ImplMethod): unit {
+    let mut bindings: UnorderedMap<NodeKey, Type> = UnorderedMap.new();
+    matchPattern(method.selfType, unwrapReferenceType(this.resolveType(project, receiver)), method.implParameters, mut bindings);
+    let mut arguments: Vec<Type> = Vec.new();
+
+    for (let argument in method.traitArguments) {
+      Vec.push(mut arguments, substitute(argument, bindings));
+    }
+
+    let candidate = Candidate {
+      origin: method.origin.clone();
+      ty: Type.Error;
+      receiver: method.receiver;
+      via: method.via();
+      arguments: arguments;
+    };
+
+    this.recordMethodCall(project, moduleIndex, expression, candidate);
+  }
+}
+
+// The built-in type `name` names, or the error type.
+let primitiveOrError(name: str): Type {
+  if (primitiveType(name) is .Some { value: ty }) {
+    return ty.clone();
+  }
+
+  return Type.Error;
+}
+
+// Whether a declared type is a schema, which only unions name.
+let isSchemaEntry(found: (usize, TypeDeclaration)): bool {
+  if (found is (_, declaration)) {
+    let definition: View<TypeDefinition> = declaration.definition;
+    return definition is .Schema { fields: _ };
+  }
+
+  return false;
+}
+
+// The module of a declared record, which is a payload type when a union of
+// its module names it bare.
+let recordModule(found: (usize, TypeDeclaration)): Option<usize> {
+  if (found is (moduleIndex, declaration)) {
+    let definition: View<TypeDefinition> = declaration.definition;
+
+    if (definition is .Record { fields: _ }) {
+      return Option.Some(moduleIndex);
+    }
+  }
+
+  return Option.None;
+}
+
+// Whether `candidate` is a union of module `moduleIndex` with a bare
+// variant `name`.
+let hasBareVariantIn(candidate: (usize, TypeDeclaration), moduleIndex: usize, name: String): bool {
+  if (candidate is (candidateModule, declaration)) {
+    let definition: View<TypeDefinition> = declaration.definition;
+
+    if (candidateModule == moduleIndex && definition is .Union { variants: variants }) {
+      return hasBareVariant(variants, name);
+    }
+  }
+
+  return false;
+}

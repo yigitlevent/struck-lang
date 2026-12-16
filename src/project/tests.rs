@@ -338,6 +338,8 @@ fn accepts_the_operations_of_the_raw_types_as_the_primitives() {
                 || ty.starts_with("Pointer")
                 // `min`, `max` and `clamp` are Struck (02 §07.06.11).
                 || (ty == "Math" && !["min", "max", "clamp"].contains(&name.as_str()))
+                // `Mem.replace` moves a value in place (02 §06.01.03).
+                || ty == "Mem"
         })
         .collect();
     declared.sort();
@@ -1074,7 +1076,7 @@ mod sweep {
     /// `compiler/`.
     #[test]
     fn accepts_the_struck_project_loader_equal_to_this_one() {
-        let Some(compiler) = struck_compiler("-O0") else {
+        let Some(compiler) = struck_compiler() else {
             return;
         };
         let roots = project_inputs();

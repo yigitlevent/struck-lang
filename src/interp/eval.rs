@@ -912,6 +912,8 @@ impl<'a> Interpreter<'a> {
             // `impl Text for &str`: the impl's target is `str` behind a
             // reference, and the value is the text.
             Value::Str(_) => vec![builtin_key("str".to_owned())],
+            // A box's methods are the prelude's `impl … Box<T>` (02 §07.03).
+            Value::Box { .. } => self.type_named("Box").into_iter().collect(),
             _ => Vec::new(),
         };
         owners

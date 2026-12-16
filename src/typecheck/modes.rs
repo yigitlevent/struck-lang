@@ -162,7 +162,36 @@ impl<'a> TypeChecker<'a> {
             }
             // Already a `&mut T`: a place is lent on, anything else is
             // passed as it is.
-            Type::Reference { mutable: true, .. } => {
+            Type::Reference {
+                mutable: true,
+                target: ref held,
+            } => {
+                // A writable view of a box given for the boxed value lends
+                // the value (02 §07.06.02 rule 1).
+                if let (Some(Type::Reference { target, .. }), Type::Named(found, arguments)) =
+                    (&parameter, self.resolve_type(held))
+                {
+                    let target = self.resolve_type(target);
+                    if super::writes_through(&found)
+                        && !arguments.is_empty()
+                        && !matches!(&target, Type::Named(wanted, _) if *wanted == found)
+                        && !matches!(target, Type::Variable(_))
+                        && self.is_local_place(module, operand)
+                    {
+                        self.output.elaborations.insert(key, Elaboration::Unmark);
+                        self.output.elaborations.insert(
+                            module.key(operand.id),
+                            Elaboration::Reborrow {
+                                mutable: true,
+                                through: true,
+                            },
+                        );
+                        return Type::Reference {
+                            mutable: true,
+                            target: Box::new(arguments[0].clone()),
+                        };
+                    }
+                }
                 let elaboration = if self.is_local_place(module, operand) {
                     Elaboration::Reborrow {
                         mutable: true,
@@ -206,6 +235,27 @@ impl<'a> TypeChecker<'a> {
                         module.source.range(operand.span),
                     );
                     return Type::Error;
+                }
+                // A writable box given for its value lends the value
+                // (02 §07.06.02 rule 1).
+                if let (Some(Type::Reference { target, .. }), Type::Named(found, arguments)) =
+                    (&parameter, &resolved)
+                {
+                    let target = self.resolve_type(target);
+                    if super::writes_through(found)
+                        && !arguments.is_empty()
+                        && !matches!(&target, Type::Named(wanted, _) if wanted == found)
+                        && !matches!(target, Type::Variable(_))
+                    {
+                        self.output.elaborations.insert(
+                            module.key(operand.id),
+                            Elaboration::BorrowThrough { mutable: true },
+                        );
+                        return Type::Reference {
+                            mutable: true,
+                            target: Box::new(arguments[0].clone()),
+                        };
+                    }
                 }
                 self.output
                     .elaborations

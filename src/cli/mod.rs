@@ -217,8 +217,8 @@ enum Command {
     /// `== <file>` line, as `compiler/`'s `stage` command does (tests only)
     #[command(hide = true)]
     Stage {
-        /// The last stage: `lex`, `parse`, `format`, or `project` or
-        /// `resolve`, which read project folders
+        /// The last stage: `lex`, `parse`, `format`, or `project`,
+        /// `resolve` or `typecheck`, which read project folders
         name: String,
         /// The input files, or project folders
         files: Vec<PathBuf>,
@@ -314,13 +314,15 @@ pub fn main() -> ExitCode {
 fn stage(name: &str, files: &[PathBuf]) -> ExitCode {
     for file in files {
         let path = file.display().to_string();
-        // The project loader's and the resolver's stages read a project's
-        // folder.
-        if name == "project" || name == "resolve" {
-            let printed = if name == "project" {
-                crate::driver::stage::project_text(file)
-            } else {
-                crate::driver::on_large_stack(|| crate::driver::stage::resolve_text(file))
+        // The project loader's, the resolver's and the type checker's
+        // stages read a project's folder.
+        if name == "project" || name == "resolve" || name == "typecheck" {
+            let printed = match name {
+                "project" => crate::driver::stage::project_text(file),
+                "resolve" => {
+                    crate::driver::on_large_stack(|| crate::driver::stage::resolve_text(file))
+                }
+                _ => crate::driver::on_large_stack(|| crate::driver::stage::typecheck_text(file)),
             };
             write_stdout(format_args!("== {path}\n{printed}\n"));
             continue;

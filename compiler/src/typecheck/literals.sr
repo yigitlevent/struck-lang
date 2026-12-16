@@ -1,0 +1,269 @@
+import typecheck(displayType, floatSuffix, integerSuffix, isFloat, isNumeric, writesThrough);
+import typecheck:infer(hasFloatLiteral, isNumberLiteral);
+
+// Whether `ty` is a number of the kind a literal variable has.
+let isNumberOfKind(ty: Type, float: bool): bool {
+  if (float) {
+    return isFloat(ty);
+  }
+
+  return ty is .Integer { signed: _, bits: _ } || ty is .Isize || ty is .Usize;
+}
+
+// Whether `ty` is an unsigned integer.
+let isUnsigned(ty: Type): bool {
+  if (ty is .Integer { signed: signed, bits: _ }) {
+    return !signed;
+  }
+
+  return ty is .Usize;
+}
+
+let hasSuffixedLiteral(expression: Expression): bool {
+  let kind: View<ExpressionKind> = expression.kind;
+
+  if (kind is .Literal { literal: literal }) {
+    if (literal is .Integer { text: raw }) {
+      return Option.isSome(integerSuffix(raw));
+    }
+
+    if (literal is .Float { text: raw }) {
+      return Option.isSome(floatSuffix(raw));
+    }
+
+    return false;
+  }
+
+  if (kind is .Unary { operator: _, operand: operand }) {
+    return hasSuffixedLiteral(operand);
+  }
+
+  if (kind is .Binary { operator: _, left: left, right: right }) {
+    return hasSuffixedLiteral(left) || hasSuffixedLiteral(right);
+  }
+
+  return false;
+}
+
+impl TypeChecker = {
+  // The type a binding's value is checked against when it is an
+  // unannotated number made of unsuffixed literals: a fresh literal
+  // variable. None for any other binding.
+  let literalBindingType(mut this, binding: Binding): Option<Type> {
+    if (Option.isSome(binding.annotation) || binding.mode != BindingMode.Value || !isNumberLiteral(binding.value) || hasSuffixedLiteral(binding.value)) {
+      return Option.None;
+    }
+
+    let ty = this.freshVariable();
+
+    if (ty is .Variable { id: variable }) {
+      OrderedMap.insert(mut this.deferred.literalVariables, variable, hasFloatLiteral(binding.value));
+    }
+
+    return Option.Some { value: ty };
+  }
+
+  // The literal variable `ty` resolves to, with whether it is a float.
+  let pendingLiteral(this, project: ResolvedProject, ty: Type): Option<(u32, bool)> {
+    let resolved = this.resolveType(project, ty);
+
+    if (resolved is .Variable { id: variable }) {
+      if (OrderedMap.get(this.deferred.literalVariables, variable) is .Some { value: float }) {
+        return Option.Some { value: (variable, float) };
+      }
+    }
+
+    return Option.None;
+  }
+
+  // The type a number literal may take from `ty`: a number, or a literal
+  // variable that has not met one yet.
+  let numberHint(this, project: ResolvedProject, ty: Option<Type>): Option<Type> {
+    if (ty is .Some { value: given }) {
+      let written = this.writtenType(project, given);
+      let mut hint = written.clone();
+
+      // A number lent to a read takes the number's type, as a bare literal
+      // does (06 §15.09).
+      if (written is .Reference { mutable: mutable, target: target }) {
+        if (!mutable) {
+          hint = this.resolveType(project, target);
+        }
+      }
+
+      if (isNumeric(hint) || Option.isSome(this.pendingLiteral(project, hint))) {
+        return Option.Some { value: hint };
+      }
+    }
+
+    return Option.None;
+  }
+
+  // `ty` resolved, and read through when it is the `ViewMut<T>` an
+  // assignment writes through: `flag = -1` with `flag: ViewMut<isize>`
+  // writes an `isize` (02 §06.01.07).
+  let writtenType(this, project: ResolvedProject, ty: Type): Type {
+    let resolved = this.resolveType(project, ty);
+
+    if (Option.isSome(this.state.writeThrough)) {
+      if (resolved is .Reference { mutable: mutable, target: target }) {
+        if (mutable) {
+          return this.resolveType(project, target);
+        }
+      }
+
+      if (resolved is .Named { key: key, arguments: arguments }) {
+        if (writesThrough(key) && Vec.len(arguments) > 0) {
+          return this.resolveType(project, arguments[0]);
+        }
+      }
+    }
+
+    return resolved;
+  }
+
+  // Whether a number hint is a float type or a float literal variable.
+  let isFloatHint(this, project: ResolvedProject, ty: Type): bool {
+    if (this.pendingLiteral(project, ty) is .Some { value: found }) {
+      let (_, float) = found;
+      return float;
+    }
+
+    return isFloat(this.resolveType(project, ty));
+  }
+
+  // Unifies when either side is a literal variable; none leaves the pair to
+  // `unify`. A variable meeting a number of its kind becomes it. Meeting
+  // anything else, it first becomes its default, so the mismatch reads
+  // `expected u8, found str` rather than naming a variable.
+  let meetLiteralVariable(mut this, project: ResolvedProject, left: Type, right: Type): Option<Type> {
+    let leftPending = this.pendingLiteral(project, left);
+    let rightPending = this.pendingLiteral(project, right);
+
+    if (leftPending is .Some { value: leftFound }) {
+      let (leftVariable, leftFloat) = leftFound;
+
+      if (rightPending is .Some { value: rightFound }) {
+        let (rightVariable, rightFloat) = rightFound;
+
+        if (leftVariable == rightVariable) {
+          return Option.Some { value: left.clone() };
+        }
+
+        if (leftFloat == rightFloat) {
+          UnorderedMap.insert(mut this.state.substitutions, rightVariable, Type.Variable { id: leftVariable });
+          return Option.Some { value: Type.Variable { id: leftVariable } };
+        }
+
+        this.defaultLiteralVariable(leftVariable, leftFloat);
+        return Option.None;
+      }
+
+      return this.meetLiteralWith(project, leftVariable, leftFloat, right);
+    }
+
+    if (rightPending is .Some { value: rightFound }) {
+      let (variable, float) = rightFound;
+      return this.meetLiteralWith(project, variable, float, left);
+    }
+
+    return Option.None;
+  }
+
+  // The literal variable `variable` of kind `float` meets `other`.
+  let meetLiteralWith(mut this, project: ResolvedProject, variable: u32, float: bool, other: Type): Option<Type> {
+    let resolved = this.resolveType(project, other);
+
+    if (resolved is .Error) {
+      return Option.None;
+    }
+
+    // A plain unknown waits with the literal variable.
+    if (resolved is .Variable { id: unknown }) {
+      this.bindVariable(unknown, Type.Variable { id: variable });
+      return Option.Some { value: Type.Variable { id: variable } };
+    }
+
+    if (isNumberOfKind(resolved, float)) {
+      this.bindVariable(variable, resolved.clone());
+      return Option.Some { value: resolved };
+    }
+
+    this.defaultLiteralVariable(variable, float);
+    return Option.None;
+  }
+
+  let defaultLiteralVariable(mut this, variable: u32, float: bool): unit {
+    let ty = if (float) {
+      Type.Float { bits: 32 }
+    }
+    else {
+      Type.Integer { signed: true; bits: 32 }
+    };
+
+    this.bindVariable(variable, move ty);
+  }
+
+  // Gives every literal variable no use has fixed its default, then runs
+  // the checks that waited for the final types.
+  let defaultLiteralVariables(mut this, project: ResolvedProject): unit {
+    let mut open: Vec<(u32, bool)> = Vec.new();
+
+    for (let entry in OrderedMap.entries(this.deferred.literalVariables)) {
+      let resolved = this.resolveType(project, Type.Variable { id: entry.key });
+
+      if (resolved is .Variable { id: _ }) {
+        Vec.push(mut open, (entry.key, entry.value));
+      }
+    }
+
+    for (let item in Vec.drain(mut open)) {
+      let (variable, float) = item;
+      let resolved = this.resolveType(project, Type.Variable { id: variable });
+
+      if (resolved is .Variable { id: root }) {
+        this.defaultLiteralVariable(root, float);
+      }
+    }
+
+    let mut checks: Vec<PendingLiteralCheck> = Vec.new();
+
+    for (let check in Vec.drain(mut this.deferred.pendingLiteralChecks)) {
+      Vec.push(mut checks, move check);
+    }
+
+    for (let check in Vec.drain(mut checks)) {
+      match (check) {
+        | Integer { moduleIndex, raw, negative, ty, span } => {
+          let resolved = this.resolveType(project, ty);
+          this.checkIntegerLiteral(project, moduleIndex, raw, negative, resolved, span);
+        }
+        | Float { moduleIndex, raw, ty, span } => {
+          let resolved = this.resolveType(project, ty);
+          this.checkFloatLiteral(project, moduleIndex, raw, resolved, span);
+        }
+        | Signed { moduleIndex, ty, span } => {
+          this.requireSigned(project, moduleIndex, ty, span);
+        }
+      };
+    }
+  }
+
+  // `-x` needs a signed type: T0019 for an unsigned one. A literal variable
+  // is checked once its type is known.
+  let requireSigned(mut this, project: ResolvedProject, moduleIndex: usize, ty: Type, span: Span): unit {
+    if (Option.isSome(this.pendingLiteral(project, ty))) {
+      Vec.push(mut this.deferred.pendingLiteralChecks, PendingLiteralCheck.Signed { moduleIndex: moduleIndex; ty: ty.clone(); span: span });
+      return;
+    }
+
+    let resolved = this.resolveType(project, ty);
+
+    if (!isUnsigned(resolved)) {
+      return;
+    }
+
+    let module = project.modules[moduleIndex];
+    this.error("T0019", "negation requires a signed type, found `{displayType(resolved)}`", module.source.range(span));
+  }
+}

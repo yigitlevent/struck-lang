@@ -1,5 +1,6 @@
 import project:scan(loadProject);
 import resolver(resolveProject);
+import driver:test_helpers(checkCodes, checkRoot);
 
 
 // A fresh, empty project folder for the test `name`.
@@ -48,6 +49,52 @@ let codesOf(diagnostics: Vec<Diagnostic>): String {
   return joined;
 }
 
+// The resolver's and the type checker's diagnostics for a project of
+// `types/main.srd` and `src/main.sr`.
+let checkedProject(name: str, types: str, code: str): Vec<Diagnostic> {
+  let root = fresh(name);
+  write(root, "types/main.srd", types);
+  write(root, "src/main.sr", code);
+  let (_, output) = checkRoot(root);
+  return output.diagnostics;
+}
+
+// The byte offset of the last `needle` in `text`.
+let lastOffset(text: str, needle: str): u32 {
+  let mut at = String.len(text) - String.len(needle);
+  let mut found = false;
+
+  while (!found) {
+    if (text.slice(at, at + String.len(needle)) is .Some { value: part }) {
+      found = part == needle;
+    }
+
+    if (!found) {
+      at = at - 1;
+    }
+  }
+
+  return u32.fromLossy(at);
+}
+
+// The byte offset of the first `needle` in `text`.
+let firstOffset(text: str, needle: str): u32 {
+  let mut at: usize = 0;
+  let mut found = false;
+
+  while (!found) {
+    if (text.slice(at, at + String.len(needle)) is .Some { value: part }) {
+      found = part == needle;
+    }
+
+    if (!found) {
+      at = at + 1;
+    }
+  }
+
+  return u32.fromLossy(at);
+}
+
 let size(): String {
   return String.from("type Point = \{ x: i64; } trait Size = \{ let size(this): i64; }");
 }
@@ -61,9 +108,16 @@ test "acceptsASectionWhoseSignaturesComeFromTheTrait" {
   assert(codesOf(diagnostics) == "");
 }
 
-// acceptsASectionBodyThatRenamesAndWritesWhatTheTraitGives: not ported, the
-// Rust test pins the two W0009 of the written types, the type checker's; the
-// resolver half (no R0015) holds in the test below.
+test "acceptsASectionBodyThatRenamesAndWritesWhatTheTraitGives" {
+  let diagnostics = checkedProject(
+    "acceptsASectionBodyThatRenamesAndWritesWhatTheTraitGives",
+    "trait Scale = \{ let scale(this, move by: Self): Self; } impl i64 = \{ when Scale; }",
+    "impl i64 = \{ when Scale \{ let scale(this, factor: i64): i64 \{ return this * factor; } } }"
+  );
+  // The written types are W0009; nothing is R0015.
+  assert(codesOf(diagnostics) == "W0009,W0009");
+}
+
 test "acceptsASectionBodyThatRenamesAndWritesWhatTheTraitGivesWithoutR0015" {
   let diagnostics = mainProject(
     "acceptsASectionBodyThatRenamesAndWritesWhatTheTraitGivesWithoutR0015",
@@ -81,8 +135,10 @@ test "acceptsASectionOfATraitAnotherModuleDeclares" {
   assert(codesOf(resolveRoot(root)) == "");
 }
 
-// rejectsASectionWithoutARequiredBody: not ported, T0040 is the type
-// checker's, which is not in `compiler/`.
+test "rejectsASectionWithoutARequiredBody" {
+  let types = "{size()} impl Point = \{ when Size; }";
+  assert(checkCodes(types, "impl Point = \{ when Size; } let main(): i32 \{ return 0; }") == "T0040");
+}
 
 test "rejectsACodeSectionTheSchemaDoesNotDeclareWithARepairThatAddsIt" {
   let diagnostics = mainProject(
@@ -105,11 +161,40 @@ test "acceptsASchemaSectionAloneWhenTheTraitNeedsNoBody" {
   assert(codesOf(diagnostics) == "");
 }
 
-// rejectsASignatureTheTraitGivesWithARepairThatRemovesIt: not ported, W0007
-// is decided where the type checker compares a section's signatures with
-// the trait's (01 §05.04.06).
+test "rejectsASignatureTheTraitGivesWithARepairThatRemovesIt" {
+  let declared = "{size()} impl Point = \{ when Size \{ let size(this): i64; } }";
+  let diagnostics = checkedProject(
+    "rejectsASignatureTheTraitGivesWithARepairThatRemovesIt",
+    declared,
+    "impl Point = \{ when Size \{ let size(this) \{ return this.x; } } }"
+  );
+  assert(codesOf(diagnostics) == "W0007");
+  assert(diagnostics[0].primary.startByte == lastOffset(declared, "let size"));
+  // The section's one member: the repair leaves `when Size;`.
+  assert(diagnostics[0].repairs[0].edits[0].replacement == "when Size;");
+  assert(diagnostics[0].repairs[0].edits[0].range.startByte == lastOffset(declared, "when Size"));
+}
 
-// rejectsASignatureTheTraitGivesInOtherWords: not ported, W0007 as above.
+test "rejectsASignatureTheTraitGivesInOtherWords" {
+  let declared = "type Point = \{ x: i64; } trait Pair = \{ let first(this, move other: Self): i64; let second(this, other: Self): i64; } impl Point = \{ when Copy; when Pair \{ let first(this, other: Self): i64; @effects() let second(this, other: Point): i64; } }";
+  let diagnostics = checkedProject(
+    "rejectsASignatureTheTraitGivesInOtherWords",
+    declared,
+    "impl Point = \{ when Pair \{ let first(this, other) \{ return this.x; } let second(this, other) \{ return other.x; } } }"
+  );
+  let mut restated: Vec<Diagnostic> = Vec.new();
+
+  for (let diagnostic in diagnostics) {
+    if (diagnostic.code == "W0007") {
+      Vec.push(mut restated, diagnostic.clone());
+    }
+  }
+
+  assert(Vec.len(restated) == 2);
+  // Two members: each repair removes its signature, attributes and all.
+  assert(restated[1].repairs[0].edits[0].replacement == "");
+  assert(restated[1].repairs[0].edits[0].range.startByte == firstOffset(declared, "@effects()"));
+}
 
 test "acceptsAGenericTraitWithTheSectionArguments" {
   let diagnostics = mainProject(

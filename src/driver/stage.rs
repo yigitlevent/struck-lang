@@ -370,6 +370,159 @@ pub fn resolve_text(root: &std::path::Path) -> String {
     text
 }
 
+/// The text of the type checker's output for the project at `root`
+/// (04 §11.01.01), after its elaboration of the tree (02 §06.01.06): each
+/// module's tree by length and checksum, then each entry of
+/// `TypeCheckOutput` as one line, `field` and the entry in Rust's debug
+/// form, then the diagnostics. The entries that name none of the
+/// project's modules are the same in every project: they are their line
+/// count and checksum.
+pub fn typecheck_text(root: &std::path::Path) -> String {
+    use crate::resolver::resolve_project;
+    use std::fmt::Write;
+    let project = match crate::project::load_project(root) {
+        Ok(project) => project,
+        Err(error) => return format!("error {} {}\n", error.code(), quoted(&error.to_string())),
+    };
+    let mut resolved = resolve_project(&project);
+    let mut types = crate::typecheck::check_types(&resolved);
+    crate::typecheck::elaborate::elaborate(&mut resolved, &mut types);
+    // An entry is the project's own when it names one of the project's
+    // modules, by id or by path; the rest is the same in every project.
+    let own_ids: std::collections::BTreeSet<String> = resolved
+        .modules
+        .iter()
+        .filter(|module| !module.source_path.starts_with("<core>/"))
+        .map(|module| module.id.0.to_string())
+        .collect();
+    let own_paths: std::collections::BTreeSet<String> = resolved
+        .modules
+        .iter()
+        .filter(|module| !module.source_path.starts_with("<core>/"))
+        .map(|module| format!("{:?}", module.module_path))
+        .collect();
+    let names_own = |entry: &str| {
+        let ids = entry.match_indices("ModuleId(").any(|(at, marker)| {
+            let rest = &entry[at + marker.len()..];
+            rest.find(')')
+                .is_some_and(|end| own_ids.contains(&rest[..end]))
+        });
+        let paths = entry.match_indices("module: [").any(|(at, _)| {
+            let rest = &entry[at + "module: ".len()..];
+            rest.find(']')
+                .is_some_and(|end| own_paths.contains(&rest[..=end]))
+        });
+        ids || paths
+    };
+    let mut own = String::new();
+    let mut core = String::new();
+    let mut line = |field: &str, entry: String| {
+        let section = if names_own(&entry) {
+            &mut own
+        } else {
+            &mut core
+        };
+        writeln!(section, "{field} {entry}").unwrap();
+    };
+    macro_rules! by_key {
+        ($field:ident) => {
+            for (key, value) in &types.$field {
+                line(stringify!($field), format!("{key:?} {value:?}"));
+            }
+        };
+    }
+    macro_rules! each {
+        ($field:ident) => {
+            for item in &types.$field {
+                line(stringify!($field), format!("{item:?}"));
+            }
+        };
+    }
+    line("broken", format!("{:?}", types.broken));
+    by_key!(alias_expansions);
+    by_key!(symbol_types);
+    by_key!(local_types);
+    by_key!(method_types);
+    for expression in &types.expressions {
+        line(
+            "expressions",
+            format!(
+                "{:?} {:?} {:?}",
+                expression.node, expression.range, expression.ty
+            ),
+        );
+    }
+    by_key!(captures);
+    for instantiation in &types.instantiations {
+        line("instantiations", format!("{instantiation:?}"));
+    }
+    by_key!(type_arguments);
+    for implementation in &types.implementations {
+        line("implementations", format!("{implementation:?}"));
+    }
+    by_key!(bound_receivers);
+    by_key!(method_calls);
+    each!(text_receivers);
+    by_key!(operator_impls);
+    by_key!(pipeline_names);
+    by_key!(impl_patterns);
+    by_key!(impl_trait_arguments);
+    by_key!(allocations);
+    by_key!(asset_reads);
+    line("copy_types", format!("{:?}", types.copy_types));
+    by_key!(union_codes);
+    by_key!(declared_shapes);
+    each!(fn_bound_arguments);
+    each!(thread_arguments);
+    for (key, name) in &types.thread_parameters {
+        line("thread_parameters", format!("{key:?} {name:?}"));
+    }
+    each!(text_calls);
+    for coercion in &types.dynamic_coercions {
+        line("dynamic_coercions", format!("{coercion:?}"));
+    }
+    each!(view_coercions);
+    by_key!(lent_types);
+    each!(moved_places);
+    each!(moved_parameters);
+    by_key!(parameter_modes);
+    each!(elaborated);
+    by_key!(elaborations);
+    by_key!(written_variants);
+    by_key!(positional_patterns);
+    by_key!(pattern_references);
+    by_key!(owned_lets);
+    by_key!(let_choices);
+    by_key!(stated_moves);
+    by_key!(dynamic_traits);
+    by_key!(thread_safety);
+    by_key!(derived_traits);
+    by_key!(sort_keys);
+    by_key!(closure_thread_safety);
+    for ((node, name), value) in &types.inherited {
+        line("inherited", format!("{node:?} {name:?} {value:?}"));
+    }
+    by_key!(nominal_calls);
+    let mut text = String::new();
+    for module in &resolved.modules {
+        let tree = super::tree_text::tree_text(&module.ast);
+        writeln!(
+            text,
+            "module {} {} {}",
+            quoted(&module.source_path),
+            tree.len(),
+            checksum(&tree)
+        )
+        .unwrap();
+    }
+    text.push_str(&own);
+    writeln!(text, "prelude {} {}", core.lines().count(), checksum(&core)).unwrap();
+    for diagnostic in &types.diagnostics {
+        diagnostic_text(&mut text, diagnostic);
+    }
+    text
+}
+
 /// The text of the project loader's output for the project at `root`
 /// (04 §11.01.01): its modules, the manifest's diagnostics, the packages of
 /// its graph and what reading them found, and the prelude it loads, each

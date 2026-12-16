@@ -143,15 +143,28 @@ impl<'a> FnLowerer<'_, 'a> {
         &mut self,
         operator: BinaryOperator,
         (a, b, ty): (Place, Place, IrType),
-        mut checked: Option<Type>,
+        checked: Option<Type>,
         span: Span,
         loc: Loc,
     ) -> Lowered<Value> {
+        let mut checked = checked;
         let equality = matches!(operator, BinaryOperator::Equal | BinaryOperator::NotEqual);
         let name = if equality { "eq" } else { "cmp" };
-        while let Some(Type::Reference { target, .. }) = checked {
-            checked = Some(*target);
-        }
+        // References and boxes compare what they reach, as `deref_all`
+        // reaches it.
+        let checked = loop {
+            match checked {
+                Some(Type::Reference { target, .. }) => checked = Some(*target),
+                Some(Type::Named(key, mut arguments))
+                    if crate::typecheck::read_through_entry(&key)
+                        .is_some_and(|entry| entry.owns)
+                        && !arguments.is_empty() =>
+                {
+                    checked = Some(arguments.swap_remove(0));
+                }
+                other => break other,
+            }
+        };
         if let Some(Type::Named(key, arguments)) = &checked {
             let key = Lowerer::union_of(key);
             if self
@@ -166,7 +179,10 @@ impl<'a> FnLowerer<'_, 'a> {
         }
         // A record's, a union's or a tuple's derived `eq` or `cmp` (01
         // §05.04.07).
-        if let Some(checked) = checked.filter(|checked| self.cx.derives(checked, name)) {
+        if let Some(checked) = checked
+            .clone()
+            .filter(|checked| self.cx.derives(checked, name))
+        {
             let symbol = self.cx.derived_symbol(&checked, name, self.module, span)?;
             return self.compare_with(
                 operator,
@@ -180,7 +196,18 @@ impl<'a> FnLowerer<'_, 'a> {
         }
         let order = self.local(IrType::Int(IntKind::U8), None);
         let done = self.new_block();
-        self.order_fields(a, b, ty, order, done, (DEPTH, equality), span, loc)?;
+        // A `Vec` compares each element through the element's own `eq` or
+        // `cmp`, so its elements may hold `Vec`s of their own type.
+        let element = match &checked {
+            Some(checked) => self.list_element(checked, span)?,
+            None => None,
+        };
+        match element {
+            Some(element) => {
+                self.order_list((a, b), &element, (order, done), equality, span, loc)?
+            }
+            None => self.order_fields(a, b, ty, order, done, (DEPTH, equality), span, loc)?,
+        }
         self.set_order(order, EQUAL, loc);
         self.terminate(TerminatorKind::Goto(done), loc);
         self.switch_to(done);

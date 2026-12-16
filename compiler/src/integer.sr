@@ -1,0 +1,483 @@
+// Integer values as the interpreter and the typed IR hold them (04
+// §11.02.06): one `i128` for a value of every integer type. A `u128` from
+// 2^127 doesn't fit an `i128`, so a `u128` is held as its 128 bits, and the
+// operations here read them as unsigned: `u128::MAX` is held as `-1`.
+// Every other type's values fit an `i128` as they are.
+
+// The smallest `i128`.
+let i128Min(): i128 {
+  return 1i128 << 127;
+}
+
+// The largest `i128`.
+let i128Max(): i128 {
+  return !(1i128 << 127);
+}
+
+// `value` as an unsigned 128-bit integer with the same bits.
+let bitsOf(value: i128): u128 {
+  return u128.fromLossy(value);
+}
+
+// The `i128` that holds the 128 bits `bits`.
+let heldBits(bits: u128): i128 {
+  return i128.fromLossy(bits);
+}
+
+// `amount` as a shift amount of a type `bits` wide, or `None` when it is
+// the width or more.
+let shiftAmount(bits: u16, amount: i128): Option<u32> {
+  let .Some { value: converted } = u32.tryFrom(amount) else { return Option.None; };
+
+  if (converted < u32.from(bits)) {
+    return Option.Some { value: converted };
+  }
+
+  return Option.None;
+}
+
+// The exact result of `a op b` on unsigned 128-bit values.
+let checkedUnsigned(op: Arithmetic, a: u128, b: u128): Option<u128> {
+  if (op == Arithmetic.Add) {
+    return a.checkedAdd(b);
+  }
+
+  if (op == Arithmetic.Subtract) {
+    return a.checkedSub(b);
+  }
+
+  if (op == Arithmetic.Multiply) {
+    return a.checkedMul(b);
+  }
+
+  if (op == Arithmetic.Divide) {
+    return a.checkedDiv(b);
+  }
+
+  return a.checkedRem(b);
+}
+
+// The exact result of `a op b` on 128-bit signed values.
+let checkedSigned(op: Arithmetic, a: i128, b: i128): Option<i128> {
+  if (op == Arithmetic.Add) {
+    return a.checkedAdd(b);
+  }
+
+  if (op == Arithmetic.Subtract) {
+    return a.checkedSub(b);
+  }
+
+  if (op == Arithmetic.Multiply) {
+    return a.checkedMul(b);
+  }
+
+  if (op == Arithmetic.Divide) {
+    return a.checkedDiv(b);
+  }
+
+  return a.checkedRem(b);
+}
+
+// Whether `value` is a finite float.
+let isFinite(value: f64): bool {
+  return value == value && value - value == 0.0;
+}
+
+impl Width = {
+  let bitOp(this, op: Bits, a: i128, b: i128): Option<i128> {
+    if (op == Bits.And) {
+      return Option.Some { value: a & b };
+    }
+
+    if (op == Bits.Or) {
+      return Option.Some { value: a | b };
+    }
+
+    if (op == Bits.Xor) {
+      return Option.Some { value: a ^ b };
+    }
+
+    let .Some { value: amount } = shiftAmount(this.bits, b) else { return Option.None; };
+
+    if (op == Bits.ShiftLeft) {
+      return Option.Some { value: this.wrap(a << amount) };
+    }
+
+    if (this.heldAsBits()) {
+      return Option.Some { value: heldBits(bitsOf(a) >> amount) };
+    }
+
+    return Option.Some { value: a >> amount };
+  }
+
+  let not(this, a: i128): i128 {
+    return this.wrap(!a);
+  }
+
+  let rotate(this, a: i128, n: i128, left: bool): i128 {
+    let bits = u32.from(this.bits);
+    let width = i128.from(bits);
+    let mut remainder = n % width;
+
+    if (remainder < 0) {
+      remainder = remainder + width;
+    }
+
+    let reduced = u32.fromLossy(remainder);
+    let mut amount = reduced;
+
+    if (!left) {
+      amount = (bits - reduced) % bits;
+    }
+
+    if (bits >= 128) {
+      let whole = bitsOf(a);
+      return heldBits(whole.rotateLeft(amount));
+    }
+
+    let mask = (1u128 << bits) - 1;
+    let value = bitsOf(a) & mask;
+    let mut rotated = value;
+
+    if (amount != 0) {
+      rotated = ((value << amount) | (value >> (bits - amount))) & mask;
+    }
+
+    return this.wrap(heldBits(rotated));
+  }
+
+  let heldAsBits(this): bool {
+    return !this.signed && this.bits >= 128;
+  }
+
+  let fits(this, value: i128): bool {
+    if (this.bits >= 128) {
+      return this.signed || value >= 0;
+    }
+
+    if (this.signed) {
+      let half = 1i128 << (u32.from(this.bits) - 1);
+      return value >= 0 - half && value < half;
+    }
+
+    let limit = 1i128 << u32.from(this.bits);
+    return value >= 0 && value < limit;
+  }
+
+  let min(this): i128 {
+    if (!this.signed) {
+      return 0;
+    }
+
+    if (this.bits >= 128) {
+      return i128Min();
+    }
+
+    return 0 - (1i128 << (u32.from(this.bits) - 1));
+  }
+
+  let max(this): i128 {
+    if (this.bits >= 128) {
+      if (this.signed) {
+        return i128Max();
+      }
+
+      // `u128::MAX`, held as its bits.
+      return 0 - 1;
+    }
+
+    if (this.signed) {
+      return (1i128 << (u32.from(this.bits) - 1)) - 1;
+    }
+
+    return (1i128 << u32.from(this.bits)) - 1;
+  }
+
+  let wrap(this, value: i128): i128 {
+    if (this.bits >= 128) {
+      return value;
+    }
+
+    let modulus = 1i128 << u32.from(this.bits);
+    let mut wrapped = value % modulus;
+
+    if (wrapped < 0) {
+      wrapped = wrapped + modulus;
+    }
+
+    if (this.signed && wrapped > this.max()) {
+      wrapped = wrapped - modulus;
+    }
+
+    return wrapped;
+  }
+
+  let compare(this, a: i128, b: i128): Ordering {
+    if (this.heldAsBits()) {
+      let left = bitsOf(a);
+      return left.cmp(bitsOf(b));
+    }
+
+    return a.cmp(b);
+  }
+
+  let checked(this, op: Arithmetic, a: i128, b: i128): Option<i128> {
+    if (this.heldAsBits()) {
+      let .Some { value: exact } = checkedUnsigned(op, bitsOf(a), bitsOf(b)) else { return Option.None; };
+      return Option.Some { value: heldBits(exact) };
+    }
+
+    // `MIN % -1` overflows as `MIN / -1` does.
+    if (op == Arithmetic.Remainder && this.signed && a == this.min() && b == 0 - 1) {
+      return Option.None;
+    }
+
+    let .Some { value: exact } = checkedSigned(op, a, b) else { return Option.None; };
+
+    if (this.fits(exact)) {
+      return Option.Some { value: exact };
+    }
+
+    return Option.None;
+  }
+
+  let saturating(this, op: Arithmetic, a: i128, b: i128): i128 {
+    if (this.checked(op, a, b) is .Some { value: exact }) {
+      return exact;
+    }
+
+    if (this.heldAsBits()) {
+      // An unsigned result leaves the type upward, except a `-`.
+      if (op == Arithmetic.Subtract) {
+        return 0;
+      }
+
+      return this.max();
+    }
+
+    let mut upward = (a < 0) == (b < 0);
+
+    if (op == Arithmetic.Add) {
+      upward = b > 0;
+    }
+    else if (op == Arithmetic.Subtract) {
+      upward = b < 0;
+    }
+
+    if (upward) {
+      return this.max();
+    }
+
+    return this.min();
+  }
+
+  let negate(this, value: i128): Option<i128> {
+    if (this.heldAsBits()) {
+      if (value == 0) {
+        return Option.Some { value: 0 };
+      }
+
+      return Option.None;
+    }
+
+    let .Some { value: negated } = value.checkedNeg() else { return Option.None; };
+
+    if (this.fits(negated)) {
+      return Option.Some { value: negated };
+    }
+
+    return Option.None;
+  }
+
+  let convert(this, value: i128, to: Width): Option<i128> {
+    if (this.heldAsBits() && value < 0) {
+      if (to.heldAsBits()) {
+        return Option.Some { value: value };
+      }
+
+      return Option.None;
+    }
+
+    if (to.fits(value)) {
+      return Option.Some { value: value };
+    }
+
+    return Option.None;
+  }
+
+  let toF64(this, value: i128): f64 {
+    if (this.heldAsBits()) {
+      return f64.fromLossy(bitsOf(value));
+    }
+
+    return f64.fromLossy(value);
+  }
+
+  let saturatingFromF64(this, value: f64): i128 {
+    if (value != value) {
+      return 0;
+    }
+
+    let whole = Math.trunc(value);
+
+    if (this.heldAsBits()) {
+      // The conversion saturates at the bounds.
+      return heldBits(u128.fromLossy(whole));
+    }
+
+    if (whole <= f64.fromLossy(this.min())) {
+      return this.min();
+    }
+
+    if (whole >= f64.fromLossy(this.max())) {
+      return this.max();
+    }
+
+    return i128.fromLossy(whole);
+  }
+
+  let exactFromF64(this, value: f64): Option<i128> {
+    if (!isFinite(value)) {
+      return Option.None;
+    }
+
+    let whole = Math.trunc(value);
+
+    if (this.heldAsBits()) {
+      let ceiling = f64.fromLossy(!0u128);
+
+      if (whole >= 0.0 && whole < ceiling) {
+        return Option.Some { value: heldBits(u128.fromLossy(whole)) };
+      }
+
+      return Option.None;
+    }
+
+    if (whole >= f64.fromLossy(this.min()) && whole <= f64.fromLossy(this.max())) {
+      let held = i128.fromLossy(whole);
+
+      if (this.fits(held)) {
+        return Option.Some { value: held };
+      }
+    }
+
+    return Option.None;
+  }
+
+  let text(this, value: i128): String {
+    if (this.heldAsBits()) {
+      let unsigned = bitsOf(value);
+      return "{unsigned}";
+    }
+
+    return "{value}";
+  }
+}
+
+// The value of the digit with character code `code` in `radix`, or `None`
+// when it is no digit of that base.
+let digitValue(code: u32, radix: u32): Option<u32> {
+  let mut value: Option<u32> = Option.None;
+
+  if (code >= 48 && code <= 57) {
+    value = Option.Some { value: code - 48 };
+  }
+  else if (code >= 97 && code <= 102) {
+    value = Option.Some { value: code - 87 };
+  }
+  else if (code >= 65 && code <= 70) {
+    value = Option.Some { value: code - 55 };
+  }
+
+  if (value is .Some { value: digit }) {
+    if (digit < radix) {
+      return Option.Some { value: digit };
+    }
+  }
+
+  return Option.None;
+}
+
+// The value of an integer literal's digits, ignoring separators and the
+// type suffix, or `None` when it does not fit in 128 bits.
+export let literalValue(raw: str): Option<u128> {
+  // The character codes of the literal without its separators.
+  let mut codes: Vec<u32> = Vec.new();
+
+  for (let c in String.chars(raw)) {
+    if (c != '_') {
+      Vec.push(mut codes, u32.from(c));
+    }
+  }
+
+  let mut start: usize = 0;
+  let mut radix: u32 = 10;
+
+  if (Vec.len(codes) >= 2 && codes[0] == 48) {
+    let marker = codes[1];
+
+    if (marker == 120 || marker == 88) {
+      radix = 16;
+      start = 2;
+    }
+    else if (marker == 111 || marker == 79) {
+      radix = 8;
+      start = 2;
+    }
+    else if (marker == 98 || marker == 66) {
+      radix = 2;
+      start = 2;
+    }
+  }
+
+  // A suffix starts at its `i` or `u`; neither is a hexadecimal digit.
+  let mut end = Vec.len(codes);
+  let mut at = start;
+  let mut found = false;
+
+  while (!found && at < Vec.len(codes)) {
+    if (codes[at] == 105 || codes[at] == 117) {
+      end = at;
+      found = true;
+    }
+
+    at = at + 1;
+  }
+
+  let mut total: u128 = 0;
+  let mut valid = start < end;
+  at = start;
+
+  while (valid && at < end) {
+    let digit = digitValue(codes[at], radix);
+
+    if (digit is .Some { value: part }) {
+      let scaled = total.checkedMul(u128.from(radix));
+
+      if (scaled is .Some { value: product }) {
+        let sum = product.checkedAdd(u128.from(part));
+
+        if (sum is .Some { value: next }) {
+          total = next;
+        }
+        else {
+          valid = false;
+        }
+      }
+      else {
+        valid = false;
+      }
+    }
+    else {
+      valid = false;
+    }
+
+    at = at + 1;
+  }
+
+  if (valid) {
+    return Option.Some { value: total };
+  }
+
+  return Option.None;
+}

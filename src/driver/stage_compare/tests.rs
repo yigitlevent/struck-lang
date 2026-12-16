@@ -31,7 +31,7 @@ const ECHO: &str = r#"let main() {
 
 #[test]
 fn rejects_a_planted_difference_naming_its_input() {
-    let Some(compiler) = struck_compiler("-O0") else {
+    let Some(compiler) = struck_compiler() else {
         return;
     };
     let inputs = [

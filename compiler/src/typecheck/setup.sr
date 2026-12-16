@@ -1,0 +1,679 @@
+// Declared types: their collection, their validation and their shapes
+// (01 §05.01, 06 §15.05).
+import project:prelude(preludeModule);
+import typecheck(globalReference, nominalField);
+import typecheck:codes(literalCode);
+
+// The types a declaration stores: its fields, its variants' fields, or
+// its base, each with the span of the field.
+let fieldsOf(declaration: TypeDeclaration): Vec<(TypeExpression, Span)> {
+  let mut found: Vec<(TypeExpression, Span)> = Vec.new();
+  let definition: View<TypeDefinition> = declaration.definition;
+
+  match (definition) {
+    | Record { fields } => {
+        for (let field in fields) {
+          Vec.push(mut found, (field.ty.clone(), field.span));
+        }
+      }
+    | Schema { fields } => {
+        for (let field in fields) {
+          Vec.push(mut found, (field.ty.clone(), field.span));
+        }
+      }
+    | Union { variants } => {
+        for (let variant in variants) {
+          let fields: View<Option<Vec<FieldDeclaration>>> = variant.fields;
+
+          if (fields is .Some(written)) {
+            for (let field in written) {
+              Vec.push(mut found, (field.ty.clone(), field.span));
+            }
+          }
+        }
+      }
+    | Nominal { ty } => {
+        Vec.push(mut found, (ty.clone(), declaration.span));
+      }
+    | Alias { ty: _ } => {}
+  };
+
+  return found;
+}
+
+// The declared types reachable from `start` through `edges`.
+let reachableFrom(edges: OrderedMap<SymbolKey, Vec<(SymbolKey, Span)>>, start: SymbolKey): OrderedSet<SymbolKey> {
+  let mut seen: OrderedSet<SymbolKey> = OrderedSet.new();
+  let mut stack: Vec<SymbolKey> = Vec.new();
+
+  if (OrderedMap.get(edges, start.clone()) is .Some(first)) {
+    for (let edge in first) {
+      let (target, edgeSpan) = edge.clone();
+      Vec.push(mut stack, move target);
+    }
+  }
+
+  while (Vec.len(stack) > 0) {
+    let next = Vec.remove(mut stack, Vec.len(stack) - 1);
+
+    if (OrderedSet.insert(mut seen, next.clone())) {
+      if (OrderedMap.get(edges, next.clone()) is .Some(reached)) {
+        for (let edge in reached) {
+          let (target, edgeSpan) = edge.clone();
+          Vec.push(mut stack, move target);
+        }
+      }
+    }
+  }
+
+  return seen;
+}
+
+let appendKeys(mut found: Vec<SymbolKey>, more: Vec<SymbolKey>): unit {
+  for (let item in more) {
+    Vec.push(mut found, item.clone());
+  }
+}
+
+let appendNames(mut found: Vec<String>, more: Vec<String>): unit {
+  for (let item in more) {
+    Vec.push(mut found, item.clone());
+  }
+}
+
+// The type parameters of `declaration` that `names` mention are held by
+// value.
+let holdParameters(declaration: TypeDeclaration, names: Vec<String>, mut held: OrderedSet<usize>): unit {
+  for (let name in names) {
+    for (let index in 0..Vec.len(declaration.typeParameters)) {
+      if (declaration.typeParameters[index].name == name) {
+        let _ = OrderedSet.insert(mut held, index);
+      }
+    }
+  }
+}
+
+// A union's variants with the payload of `name` set to `filled`.
+let withPayload(variants: Vec<(String, Option<Vec<ShapeField>>)>, name: String, filled: Vec<ShapeField>): Vec<(String, Option<Vec<ShapeField>>)> {
+  let mut updated: Vec<(String, Option<Vec<ShapeField>>)> = Vec.new();
+
+  for (let variant in variants) {
+    let (variantName, variantPayload) = variant.clone();
+
+    if (variantName == name) {
+      Vec.push(mut updated, (variantName, Option.Some { value: filled.clone() }));
+    } else {
+      Vec.push(mut updated, variant.clone());
+    }
+  }
+
+  return updated;
+}
+
+impl TypeChecker = {
+  let collectTypeDefinitions(mut this, project: ResolvedProject): unit {
+    for (let moduleIndex in 0..Vec.len(project.modules)) {
+      let module = project.modules[moduleIndex];
+
+      for (let declaration in module.ast.declarations) {
+        let kind: View<DeclarationKind> = declaration.kind;
+
+        if (kind is Type { declaration: typeDecl }) {
+          let key = SymbolKey { module: module.modulePath.clone(); name: typeDecl.name.clone(); kind: SymbolKind.Type };
+          let definition: View<TypeDefinition> = typeDecl.definition;
+
+          // An alias names another type and has no shape of its own
+          // (01 §05.08).
+          if (definition is Alias { ty: _ }) {
+            OrderedMap.insert(mut this.declarations.aliases, move key, (moduleIndex, typeDecl.clone()));
+          } else {
+            OrderedMap.insert(mut this.declarations.typeDefinitions, move key, (moduleIndex, typeDecl.clone()));
+          }
+        }
+      }
+    }
+
+    this.validateTypeDeclarations(project);
+    this.collectUnionCodes(project);
+    this.checkInfiniteSize(project);
+    this.checkFieldTypes(project);
+  }
+
+  let convertFields(mut this, project: ResolvedProject, moduleIndex: usize, fields: Vec<FieldDeclaration>): Vec<ShapeField> {
+    let mut converted: Vec<ShapeField> = Vec.new();
+
+    for (let field in fields) {
+      let ty = this.declaredType(project, moduleIndex, field.ty.clone());
+
+      Vec.push(mut converted, ShapeField { name: field.name.clone(); ty: ty; flatten: field.flatten });
+    }
+
+    return converted;
+  }
+
+  // A variant `| Name` that names a schema adopts it: records the link, and
+  // the record that is no schema (T0100). False when no type has the name.
+  let adoptSchemaVariant(mut this, moduleIndex: usize, variant: VariantDeclaration, key: SymbolKey, schemaModule: SymbolKey, mut adopted: Vec<(SymbolKey, String, SymbolKey)>, mut notSchemas: Vec<(usize, Span, String, Option<(usize, Span)>)>): bool {
+    let .Some(adoptee) = OrderedMap.get(this.declarations.typeDefinitions, schemaModule.clone()) else { return false; };
+    let (adopteeModule, adopteeDeclaration) = adoptee.clone();
+    let adopteeSpan = adopteeDeclaration.span;
+    let adopteeDefinition: View<TypeDefinition> = adopteeDeclaration.definition;
+    let isSchema = adopteeDefinition is Schema { fields: _ };
+    let isRecord = adopteeDefinition is Record { fields: _ };
+
+    if (!isSchema) {
+      // An ordinary record can become a schema.
+      let mut record: Option<(usize, Span)> = Option.None;
+
+      if (isRecord) {
+        record = Option.Some { value: (adopteeModule, adopteeSpan) };
+      }
+
+      Vec.push(mut notSchemas, (moduleIndex, variant.span, variant.name.clone(), record));
+    }
+
+    Vec.push(mut adopted, (key.clone(), variant.name.clone(), schemaModule.clone()));
+    return true;
+  }
+
+  let checkFieldTypes(mut this, project: ResolvedProject): unit {
+    let mut definitions: Vec<(SymbolKey, usize, TypeDeclaration)> = Vec.new();
+
+    for (let entry in OrderedMap.entries(this.declarations.typeDefinitions)) {
+      let (entryModule, entryDeclaration) = entry.value.clone();
+      Vec.push(mut definitions, (entry.key.clone(), entryModule, entryDeclaration));
+    }
+
+    // (union, variant, schema)
+    let mut adopted: Vec<(SymbolKey, String, SymbolKey)> = Vec.new();
+    // (module, variant span, name, the record that could become a schema)
+    let mut notSchemas: Vec<(usize, Span, String, Option<(usize, Span)>)> = Vec.new();
+
+    for (let definition in definitions) {
+      let (key, moduleIndex, declaration) = definition.clone();
+      let module = project.modules[moduleIndex];
+
+      // The fields are the type's generic body: `Pair<T>` in `Wrap<T>` is
+      // instantiated with each `Wrap`'s argument.
+      let generic = this.enterGeneric(project, Generic.Symbol { key: key.clone() }, moduleIndex, declaration.typeParameters.clone(), false);
+
+      let mut body: ShapeBody = ShapeBody.Record { fields: Vec.new() };
+      let written: View<TypeDefinition> = declaration.definition;
+
+      match (written) {
+        | Record { fields } => {
+            body = ShapeBody.Record { fields: this.convertFields(project, moduleIndex, fields.clone()) };
+          }
+        | Schema { fields } => {
+            body = ShapeBody.Record { fields: this.convertFields(project, moduleIndex, fields.clone()) };
+          }
+        | Alias { ty: _ } => {
+            body = ShapeBody.Record { fields: Vec.new() };
+          }
+        // After the check, a nominal value is a record of one field, its
+        // base (01 §05.07): its layout is the base's.
+        | Nominal { ty } => {
+            let base = this.declaredType(project, moduleIndex, ty.clone());
+            let mut parameters: Vec<NodeKey> = Vec.new();
+
+            for (let parameter in declaration.typeParameters) {
+              Vec.push(mut parameters, module.key(parameter.id));
+            }
+
+            OrderedMap.insert(mut this.declarations.nominalBases, key.clone(), (parameters, base.clone()));
+
+            let field = ShapeField { name: String.from(nominalField()); ty: base; flatten: false };
+            let mut fields: Vec<ShapeField> = Vec.new();
+
+            Vec.push(mut fields, move field);
+            body = ShapeBody.Record { fields: fields };
+          }
+        | Union { variants } => {
+            let mut shaped: Vec<(String, Option<Vec<ShapeField>>)> = Vec.new();
+
+            for (let variant in variants) {
+              let fields: View<Option<Vec<FieldDeclaration>>> = variant.fields;
+              let constant: View<Option<Literal>> = variant.constant;
+              let mut payload: Option<Vec<ShapeField>> = Option.None;
+
+              if (fields is .Some(declared)) {
+                payload = Option.Some { value: this.convertFields(project, moduleIndex, declared.clone()) };
+              }
+              // `| Rectangle` adopts a schema's fields, filled in below
+              // from the schema's shape.
+              else if (variant.isNamed() && Option.isNone(constant)) {
+                let schemaModule = SymbolKey { module: key.module.clone(); name: variant.name.clone(); kind: SymbolKind.Type };
+
+                if (this.adoptSchemaVariant(moduleIndex, variant, key.clone(), schemaModule, mut adopted, mut notSchemas)) {
+                  payload = Option.Some { value: Vec.new() };
+                }
+              }
+
+              Vec.push(mut shaped, (variant.name.clone(), payload));
+            }
+
+            body = ShapeBody.Union { variants: shaped };
+          }
+      };
+
+      this.leaveGeneric(generic);
+
+      let mut parameters: Vec<NodeKey> = Vec.new();
+
+      for (let parameter in declaration.typeParameters) {
+        Vec.push(mut parameters, module.key(parameter.id));
+      }
+
+      OrderedMap.insert(mut this.declarations.declaredShapes, move key, DeclaredShape { parameters: parameters; body: body });
+    }
+
+    // Only a `type schema` is adopted (06 §15.05.01 "Adopted schema
+    // variants"): an ordinary record is wrapped as a payload.
+    for (let entry in notSchemas) {
+      let (entryModule, entrySpan, name, entryRecord) = entry.clone();
+      let module = project.modules[entryModule];
+      let mut diagnostic = Diagnostic.error("T0100", "`{name}` is not a `type schema`, so no union adopts it: declare `type schema {name}`, or wrap it as a payload, `| {name} \{ value: {name} }`", module.source.range(entrySpan));
+
+      // Suggested: the record's other uses as a bare type would then be
+      // T0018.
+      if (entryRecord is .Some(found)) {
+        let (foundModule, foundSpan) = found.clone();
+        let source = project.modules[foundModule].source;
+        let start = foundSpan.start;
+        let head = source.slice(Span { start: start; end: start + 5 });
+
+        if (head is .Some(text)) {
+          if (text == "type ") {
+            let after = Span { start: start + 5; end: start + 5 };
+            let mut edits: Vec<TextEdit> = Vec.new();
+
+            Vec.push(mut edits, TextEdit { range: source.range(after); replacement: String.from("schema ") });
+            Vec.push(mut diagnostic.repairs, Repair { label: "declare `type schema {name}`"; certainty: RepairCertainty.Suggested; edits: edits });
+          }
+        }
+      }
+
+      Vec.push(mut this.output.diagnostics, move diagnostic);
+    }
+
+    for (let link in adopted) {
+      let (linkUnion, linkVariant, linkSchema) = link.clone();
+      let mut fields: Option<Vec<ShapeField>> = Option.None;
+
+      if (OrderedMap.get(this.declarations.declaredShapes, linkSchema.clone()) is .Some(shape)) {
+        let shapeBody: View<ShapeBody> = shape.body;
+
+        if (shapeBody is Record { fields: schemaFields }) {
+          fields = Option.Some { value: schemaFields.clone() };
+        }
+      }
+
+      if (fields is .Some(filled)) {
+        if (OrderedMap.getMut(mut this.declarations.declaredShapes, linkUnion.clone()) is .Some(unionShape)) {
+          let mut rebuilt: Option<Vec<(String, Option<Vec<ShapeField>>)>> = Option.None;
+          let unionBody: View<ShapeBody> = unionShape.body;
+
+          if (unionBody is Union { variants }) {
+            rebuilt = Option.Some { value: withPayload(variants, linkVariant, filled) };
+          }
+
+          if (rebuilt is .Some(updated)) {
+            unionShape.body = ShapeBody.Union { variants: updated.clone() };
+          }
+        }
+      }
+    }
+  }
+
+  let checkInfiniteSize(mut this, project: ResolvedProject): unit {
+    let mut definitions: Vec<(SymbolKey, usize, TypeDeclaration)> = Vec.new();
+
+    for (let entry in OrderedMap.entries(this.declarations.typeDefinitions)) {
+      let (entryModule, entryDeclaration) = entry.value.clone();
+      Vec.push(mut definitions, (entry.key.clone(), entryModule, entryDeclaration));
+    }
+
+    // The type parameters each generic type stores by value, by position:
+    // `Option<T>` stores `T`, `Box<T>` doesn't. `Array` and `RawCell`
+    // declare no fields and hold their element inline.
+    let mut holds: OrderedMap<SymbolKey, OrderedSet<usize>> = OrderedMap.new();
+
+    for (let definition in definitions) {
+      let (key, definitionModule, definitionDeclaration) = definition.clone();
+      let inline = Vec.len(key.module) == 1 && key.module[0] == preludeModule() && (key.name == "Array" || key.name == "RawCell");
+
+      if (inline) {
+        let mut first: OrderedSet<usize> = OrderedSet.new();
+        let _ = OrderedSet.insert(mut first, 0);
+        OrderedMap.insert(mut holds, move key, move first);
+      }
+    }
+
+    let mut changed = true;
+
+    while (changed) {
+      changed = false;
+
+      for (let definition in definitions) {
+        let (key, definitionModule, declaration) = definition.clone();
+
+        if (Vec.len(declaration.typeParameters) > 0) {
+          let mut held: OrderedSet<usize> = OrderedSet.new();
+          let mut before = 0;
+
+          if (OrderedMap.get(holds, key.clone()) is .Some(old)) {
+            held = old.clone();
+            before = OrderedSet.len(old);
+          }
+
+          let fields = fieldsOf(declaration);
+
+          for (let field in fields) {
+            let (fieldType, fieldSpan) = field.clone();
+            let names = this.byValueNames(project, definitionModule, fieldType, holds.clone());
+
+            holdParameters(declaration, names, mut held);
+          }
+
+          if (OrderedSet.len(held) > before) {
+            OrderedMap.insert(mut holds, move key, move held);
+            changed = true;
+          }
+        }
+      }
+    }
+
+    let mut edges: OrderedMap<SymbolKey, Vec<(SymbolKey, Span)>> = OrderedMap.new();
+
+    for (let definition in definitions) {
+      let (definitionKey, definitionModule, definitionDeclaration) = definition.clone();
+      let mut targets: Vec<(SymbolKey, Span)> = Vec.new();
+      let fields = fieldsOf(definitionDeclaration);
+
+      for (let field in fields) {
+        let (fieldType, fieldSpan) = field.clone();
+        let found = this.byValueTypes(project, definitionModule, fieldType, holds.clone());
+
+        for (let target in found) {
+          Vec.push(mut targets, (target.clone(), fieldSpan));
+        }
+      }
+
+      OrderedMap.insert(mut edges, move definitionKey, move targets);
+    }
+
+    let mut reach: OrderedMap<SymbolKey, OrderedSet<SymbolKey>> = OrderedMap.new();
+
+    for (let definition in definitions) {
+      let (definitionKey, definitionModule, definitionDeclaration) = definition.clone();
+      OrderedMap.insert(mut reach, definitionKey.clone(), reachableFrom(edges.clone(), definitionKey));
+    }
+
+    for (let definition in definitions) {
+      let (key, definitionModule, declaration) = definition.clone();
+      let mut cyclic = false;
+
+      if (OrderedMap.get(reach, key.clone()) is .Some(own)) {
+        cyclic = OrderedSet.contains(own, key.clone());
+      }
+
+      if (cyclic) {
+        let module = project.modules[definitionModule];
+        let name = declaration.name.clone();
+        let mut diagnostic = Diagnostic.error("T0030", "type `{name}` contains itself by value, so it has no finite size", module.source.range(declaration.span));
+
+        if (OrderedMap.get(edges, key.clone()) is .Some(targets)) {
+          for (let edge in targets) {
+            let (edgeTarget, edgeSpan) = edge.clone();
+            let mut back = false;
+
+            if (OrderedMap.get(reach, edgeTarget.clone()) is .Some(beyond)) {
+              back = OrderedSet.contains(beyond, key.clone());
+            }
+
+            if (back) {
+              let targetName = edgeTarget.name.clone();
+
+              Vec.push(mut diagnostic.related, RelatedLocation { message: "this field stores `{targetName}` by value"; range: module.source.range(edgeSpan) });
+            }
+          }
+        }
+
+        Vec.push(mut this.output.diagnostics, move diagnostic);
+      }
+    }
+  }
+
+  let byValueTypes(this, project: ResolvedProject, moduleIndex: usize, ty: TypeExpression, holds: OrderedMap<SymbolKey, OrderedSet<usize>>): Vec<SymbolKey> {
+    let mut found: Vec<SymbolKey> = Vec.new();
+
+    if (Vec.len(ty.references) > 0 || Option.isSome(ty.callable)) {
+      return found;
+    }
+
+    if (ty.tuple) {
+      for (let element in ty.arguments) {
+        let targetItems = this.byValueTypes(project, moduleIndex, element.clone(), holds.clone());
+
+        for (let target in targetItems) {
+          Vec.push(mut found, target.clone());
+        }
+      }
+
+      return found;
+    }
+
+    let module = project.modules[moduleIndex];
+    let reference = this.references.get(project.referenceIndex, module.key(ty.id.clone()));
+
+    let .Some { value: resolved } = reference else {
+      return found;
+    };
+    let .Some { value: target } = globalReference(resolved) else {
+      return found;
+    };
+
+    if (!OrderedMap.contains(this.declarations.typeDefinitions, target.clone())) {
+      return found;
+    }
+
+    Vec.push(mut found, target.clone());
+
+    let .Some(indexes) = OrderedMap.get(holds, target.clone()) else {
+      return found;
+    };
+
+    for (let index in OrderedSet.items(indexes)) {
+      if (index < Vec.len(ty.arguments)) {
+        let more = this.byValueTypes(project, moduleIndex, ty.arguments[index].clone(), holds.clone());
+        appendKeys(mut found, more);
+      }
+    }
+
+    return found;
+  }
+
+  let byValueNames(this, project: ResolvedProject, moduleIndex: usize, ty: TypeExpression, holds: OrderedMap<SymbolKey, OrderedSet<usize>>): Vec<String> {
+    let mut found: Vec<String> = Vec.new();
+
+    if (Vec.len(ty.references) > 0 || Option.isSome(ty.callable)) {
+      return found;
+    }
+
+    if (ty.tuple) {
+      for (let element in ty.arguments) {
+        let nameItems = this.byValueNames(project, moduleIndex, element.clone(), holds.clone());
+
+        for (let name in nameItems) {
+          Vec.push(mut found, name.clone());
+        }
+      }
+
+      return found;
+    }
+
+    if (Vec.len(ty.path) == 1 && Vec.len(ty.arguments) == 0) {
+      Vec.push(mut found, ty.path[0].clone());
+
+      return found;
+    }
+
+    let module = project.modules[moduleIndex];
+    let reference = this.references.get(project.referenceIndex, module.key(ty.id.clone()));
+
+    let .Some { value: resolved } = reference else {
+      return found;
+    };
+    let .Some { value: target } = globalReference(resolved) else {
+      return found;
+    };
+
+    let .Some(indexes) = OrderedMap.get(holds, target.clone()) else {
+      return found;
+    };
+
+    for (let index in OrderedSet.items(indexes)) {
+      if (index < Vec.len(ty.arguments)) {
+        let more = this.byValueNames(project, moduleIndex, ty.arguments[index].clone(), holds.clone());
+        appendNames(mut found, more);
+      }
+    }
+
+    return found;
+  }
+
+  let validateTypeDeclarations(mut this, project: ResolvedProject): unit {
+    let mut definitions: Vec<(usize, TypeDeclaration)> = Vec.new();
+
+    for (let entry in OrderedMap.values(this.declarations.typeDefinitions)) {
+      let (entryModule, entryDeclaration) = entry.clone();
+      Vec.push(mut definitions, (entryModule, entryDeclaration));
+    }
+
+    for (let definition in definitions) {
+      let (moduleIndex, declaration) = definition.clone();
+      let module = project.modules[moduleIndex];
+      let written: View<TypeDefinition> = declaration.definition;
+
+      match (written) {
+        | Record { fields } => {
+            this.validateFieldDeclarations(project, moduleIndex, fields.clone());
+          }
+        | Schema { fields } => {
+            this.validateFieldDeclarations(project, moduleIndex, fields.clone());
+          }
+        | Union { variants } => {
+            this.rejectDuplicateVariants(project, moduleIndex, variants.clone());
+
+            for (let variant in variants) {
+              let fields: View<Option<Vec<FieldDeclaration>>> = variant.fields;
+
+              if (fields is .Some(declared)) {
+                this.validateFieldDeclarations(project, moduleIndex, declared.clone());
+              }
+
+              let constant: View<Option<Literal>> = variant.constant;
+
+              if (variant.isNamed() && constant is .Some(literal)) {
+                if (!(literal is Integer { text: _ })) {
+                  let name = variant.name.clone();
+
+                  this.error("T0017", "constant variant `{name}` must have an integer literal value", module.source.range(variant.span));
+                }
+              }
+            }
+          }
+        | Nominal { ty: _ } => {}
+        | Alias { ty: _ } => {}
+      };
+    }
+  }
+
+  // Reports a variant that can't be told apart from an earlier one: two
+  // anonymous record variants with the same field names, two literal
+  // variants with the same value, or two named variants with the same
+  // numeric code (`| A = 1 | B = 0x1`). A pattern, or a code read back from
+  // C, must select exactly one.
+  let rejectDuplicateVariants(mut this, project: ResolvedProject, moduleIndex: usize, variants: Vec<VariantDeclaration>): unit {
+    let module = project.modules[moduleIndex];
+    // Keyed by (kind, value or sorted field names).
+    let mut seen: OrderedMap<(u32, Vec<String>), Span> = OrderedMap.new();
+
+    for (let variant in variants) {
+      let mut identity: Option<(u32, Vec<String>)> = Option.None;
+
+      // Codes of named variants are checked with the union's other codes.
+      if (variant.form == VariantForm.LiteralValue) {
+        let constant: View<Option<Literal>> = variant.constant;
+        let mut names: Vec<String> = Vec.new();
+
+        Vec.push(mut names, variant.name.clone());
+
+        if (constant is .Some(literal)) {
+          if (literal is Integer { text: raw }) {
+            if (literalCode(raw) is .Some(code)) {
+              names = Vec.new();
+              Vec.push(mut names, "{code}");
+            }
+          }
+        }
+
+        identity = Option.Some { value: (1, names) };
+      }
+      else if (variant.form == VariantForm.AnonymousRecord) {
+        let mut names: Vec<String> = Vec.new();
+        let fields: View<Option<Vec<FieldDeclaration>>> = variant.fields;
+
+        if (fields is .Some(declared)) {
+          for (let field in declared) {
+            Vec.push(mut names, field.name.clone());
+          }
+        }
+
+        Vec.sort(mut names);
+        identity = Option.Some { value: (0, names) };
+      }
+
+      if (identity is .Some(known)) {
+        let previous = OrderedMap.get(seen, known.clone());
+
+        if (previous is .Some(first)) {
+          let name = variant.name.clone();
+          let mut message = String.from("duplicate literal variant: `{name}`");
+
+          if (variant.form == VariantForm.AnonymousRecord) {
+            message = String.from("duplicate anonymous record variant with these field names: `{name}`");
+          }
+
+          let mut diagnostic = Diagnostic.error("T0032", move message, module.source.range(variant.span));
+
+          Vec.push(mut diagnostic.related, RelatedLocation { message: String.from("first declared here"); range: module.source.range(first) });
+          Vec.push(mut this.output.diagnostics, move diagnostic);
+        }
+
+        OrderedMap.insert(mut seen, known.clone(), variant.span);
+      }
+    }
+  }
+
+  let validateFieldDeclarations(mut this, project: ResolvedProject, moduleIndex: usize, fields: Vec<FieldDeclaration>): unit {
+    let module = project.modules[moduleIndex];
+    let mut names: OrderedSet<String> = OrderedSet.new();
+
+    for (let field in fields) {
+      if (!OrderedSet.insert(mut names, field.name.clone())) {
+        let name = field.name.clone();
+
+        this.error("T0016", "field `{name}` is declared more than once", module.source.range(field.span));
+      }
+
+      // The prelude's guards hold the borrow they were made from
+      // (02 §06.04); they are views, as `Row` is.
+      let prelude = Vec.len(module.modulePath) == 1 && module.modulePath[0] == preludeModule();
+
+      if (Vec.len(field.ty.references) > 0 && !prelude) {
+        this.error("T0024", String.from("a record field or a table column cannot hold a view; only a local, a result and a container hold one (02 §06.01.07)"), module.source.range(field.ty.span));
+      }
+    }
+  }
+}

@@ -166,7 +166,7 @@ pub(crate) use known::prelude_methods;
 pub use known::{
     acts_on_whole_union_table, chain_role, index_check, is_placeholder_body, known,
     known_qualified, primitive, reads_asset, BufferOp, CellOp, Chain, ClockOp, ConsoleOp, FileOp,
-    HandlesOp, IndexCheck, Known, MathOp, NetOp, PointerOp, Primitive, ProcessOp, SharedOp,
+    HandlesOp, IndexCheck, Known, MathOp, MemOp, NetOp, PointerOp, Primitive, ProcessOp, SharedOp,
     TableOp, ThreadOp, ThreadSite, KNOWN, PRIMITIVES,
 };
 pub use known::{

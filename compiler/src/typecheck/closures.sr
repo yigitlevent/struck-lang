@@ -1,0 +1,781 @@
+// Lambdas: their closure types and how they capture (03 §09.02).
+import typecheck(blockAlwaysReturnsIn, displayType, displayTypeWith, unwrapReferenceType);
+import typecheck:generic_impls(matchPattern);
+import typecheck:generics(substitute);
+
+// The prelude's `Integer`, as a type parameter's bounds list it
+// (01 §05.04.09).
+export let integerBound(): str {
+  return "Integer";
+}
+
+// The prelude's number bounds, as a type parameter's bounds list them: a
+// `T` with one is `Copy`, `Send` and `Sync`, as every number is
+// (01 §05.04.09).
+export let numberBounds(): Array<str, 3> {
+  return ["Number", "Integer", "Float"];
+}
+
+// Whether a bound of a type parameter is a number bound.
+let isNumberBound(bound: String): bool {
+  let names = numberBounds();
+
+  for (let name in names) {
+    if (name == bound) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// Everything in `items`, taken out: the field is left empty.
+let takeEntries<T>(mut items: Vec<T>): Vec<T> {
+  let mut taken: Vec<T> = Vec.new();
+
+  for (let item in Vec.drain(mut items)) {
+    Vec.push(mut taken, move item);
+  }
+
+  return taken;
+}
+
+impl CopyTypes = {
+  // Whether the type `key` has a valid `impl Copy`, at some arguments.
+  let contains(this, key: SymbolKey): bool {
+    return OrderedSet.contains(this.keys, key.clone()) || OrderedMap.contains(this.generic, key.clone());
+  }
+}
+
+// Whether values of `ty` are copied rather than moved: a copy builtin, a
+// type parameter bounded by `Copy`, a user type (or one of its variants) in
+// `copyTypes`, the types with a valid `impl Copy`, or a type a `where … :
+// Copy` predicate names.
+export let isCopyType(ty: Type, copyTypes: CopyTypes): bool {
+  let mut nominals: Vec<SymbolKey> = Vec.new();
+  return copyWithin(ty, copyTypes, mut nominals);
+}
+
+// `isCopyType`, inside the nominal types `nominals`: one that is its own
+// base, directly or not, is T0030 and not `Copy` (01 §05.07).
+let copyWithin(ty: Type, copyTypes: CopyTypes, mut nominals: Vec<SymbolKey>): bool {
+  if (Slice.contains(copyTypes.predicates, ty.clone())) {
+    return true;
+  }
+
+  if (ty is Parameter { node: _, name: _, bounds: bounds }) {
+    for (let bound in bounds) {
+      if (bound == "Copy" || isNumberBound(bound.clone())) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  if (ty is Projection { base: _, traitKey: traitKey, arguments: _, associated: associated }) {
+    return OrderedSet.contains(copyTypes.associated, (traitKey.clone(), associated.clone()));
+  }
+
+  // A tuple is `Copy` when every element is.
+  if (ty is Tuple { elements: elements }) {
+    for (let element in elements) {
+      if (!copyWithin(element.clone(), copyTypes, mut nominals)) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  if (ty is Named { key: key, arguments: arguments }) {
+    if (OrderedSet.contains(copyTypes.keys, key.clone())) {
+      return true;
+    }
+
+    let nominalKey = OrderedMap.get(copyTypes.nominalBases, key.clone());
+
+    if (nominalKey is .Some(entry)) {
+      if (Slice.contains(nominals, key.clone())) {
+        return false;
+      }
+
+      let (parameters, base) = entry.clone();
+      let mut map: UnorderedMap<NodeKey, Type> = UnorderedMap.new();
+      let mut at: usize = 0;
+
+      while (at < Vec.len(parameters) && at < Vec.len(arguments)) {
+        UnorderedMap.insert(mut map, parameters[at], arguments[at].clone());
+        at = at + 1;
+      }
+
+      Vec.push(mut nominals, key.clone());
+      let copied = copyWithin(substitute(base.clone(), map), copyTypes, mut nominals);
+      let last = Vec.len(nominals) - 1;
+      let _ = Vec.remove(mut nominals, last);
+      return copied;
+    }
+
+    let found = OrderedMap.get(copyTypes.generic, key.clone());
+
+    if (found is .Some(rule)) {
+      let mut bindings: UnorderedMap<NodeKey, Type> = UnorderedMap.new();
+      let pattern = Type.Named { key: key.clone(); arguments: rule.arguments.clone() };
+      let actual = Type.Named { key: key.clone(); arguments: arguments.clone() };
+
+      if (!matchPattern(pattern, actual, rule.parameters.clone(), mut bindings)) {
+        return false;
+      }
+
+      for (let parameter in rule.copied) {
+        if (UnorderedMap.get(bindings, parameter) is .Some(bound)) {
+          if (!copyWithin(bound.clone(), copyTypes, mut nominals)) {
+            return false;
+          }
+        }
+      }
+
+      return true;
+    }
+
+    return false;
+  }
+
+  if (ty is Reference { mutable: mutable, target: _ }) {
+    return !mutable;
+  }
+
+  return ty is .Unit || ty is .Never || ty is .Bool || ty is .Char || ty is Integer { signed: _, bits: _ } || ty is .Isize || ty is .Usize || ty is Float { bits: _ } || ty is Function { parameters: _, result: _ } || ty is .Error;
+}
+
+// The locals a lambda body writes, borrows mutably, or calls a `mut this`
+// method on, nested lambdas included except `move` ones. The walk is the
+// syntax tree's, with the checks of a write, a mutable borrow and a call
+// added.
+impl MutatedLocals = {
+  // Marks the local at the root of the place `expression`.
+  let mutate(mut this, checker: TypeChecker, project: ResolvedProject, expression: Expression): unit {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    if (kind is Field { value: value, name: _ }) {
+      this.mutate(checker, project, value);
+    } else if (kind is Index { value: value, index: _ }) {
+      this.mutate(checker, project, value);
+    } else if (kind is Unary { operator: operator, operand: operand }) {
+      if (operator is .Dereference) {
+        this.mutate(checker, project, operand);
+      }
+    } else if (kind is Name { name: _ }) {
+      let module: View<ResolvedModule> = project.modules[this.moduleIndex];
+      let target = checker.references.get(project.referenceIndex, module.key(expression.id));
+
+      if (target is .Some(reference)) {
+        if (reference is Local { name: _, declaration: _, node: node }) {
+          OrderedSet.insert(mut this.mutated, node);
+        }
+      }
+    }
+  }
+
+  let visitBlock(mut this, checker: TypeChecker, project: ResolvedProject, block: Block): unit {
+    for (let statement in block.statements) {
+      this.visitStatement(checker, project, statement);
+    }
+
+    if (block.tail is .Some(tail)) {
+      this.visitExpression(checker, project, tail);
+    }
+  }
+
+  let visitStatement(mut this, checker: TypeChecker, project: ResolvedProject, statement: Statement): unit {
+    if (statement is Assignment { target: target, value: _, span: _ }) {
+      this.mutate(checker, project, target);
+    } else if (statement is CompoundAssignment { operator: _, target: target, value: _, span: _ }) {
+      this.mutate(checker, project, target);
+    }
+
+    this.walkStatement(checker, project, statement);
+  }
+
+  let walkStatement(mut this, checker: TypeChecker, project: ResolvedProject, statement: Statement): unit {
+    match (statement) {
+      | Binding { binding } => {
+          this.visitExpression(checker, project, binding.value);
+        }
+      | Destructure { pattern: _, value, span: _ } => {
+          this.visitExpression(checker, project, value);
+        }
+      | Function { function } => {
+          if (function.body is .Some(body)) {
+            this.visitBlock(checker, project, body);
+          }
+        }
+      | Return { value, span: _ } => {
+          if (value is .Some(inner)) {
+            this.visitExpression(checker, project, inner);
+          }
+        }
+      | Assignment { target, value, span: _ } => {
+          this.visitExpression(checker, project, target);
+          this.visitExpression(checker, project, value);
+        }
+      | CompoundAssignment { operator: _, target, value, span: _ } => {
+          this.visitExpression(checker, project, target);
+          this.visitExpression(checker, project, value);
+        }
+      | Expression { expression, discarded: _, span: _ } => {
+          this.visitExpression(checker, project, expression);
+        }
+      | Unsafe { block, span: _ } => {
+          this.visitBlock(checker, project, block);
+        }
+      | If { condition, thenBlock, elseBlock, span: _ } => {
+          this.visitExpression(checker, project, condition);
+          this.visitBlock(checker, project, thenBlock);
+
+          if (elseBlock is .Some(otherwise)) {
+            this.visitBlock(checker, project, otherwise);
+          }
+        }
+      | ForEach { bindingId: _, binding: _, bindingSpan: _, mutable: _, iterable, body, isParallel: _, span: _ } => {
+          this.visitExpression(checker, project, iterable);
+          this.visitBlock(checker, project, body);
+        }
+      | ForC { statement: forLoop } => {
+          this.visitExpression(checker, project, forLoop.binding.value);
+          this.visitExpression(checker, project, forLoop.condition);
+          this.visitExpression(checker, project, forLoop.updateTarget);
+          this.visitExpression(checker, project, forLoop.updateValue);
+          this.visitBlock(checker, project, forLoop.body);
+        }
+      | While { condition, body, span: _ } => {
+          this.visitExpression(checker, project, condition);
+          this.visitBlock(checker, project, body);
+        }
+    };
+  }
+
+  let visitInitializers(mut this, checker: TypeChecker, project: ResolvedProject, fields: Vec<RecordInitializer>): unit {
+    for (let field in fields) {
+      match (field) {
+        | Field { name: _, nameSpan: _, value } => { this.visitExpression(checker, project, value); }
+        | Update { value }                      => { this.visitExpression(checker, project, value); }
+      };
+    }
+  }
+
+  let visitExpression(mut this, checker: TypeChecker, project: ResolvedProject, expression: Expression): unit {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    if (kind is Unary { operator: operator, operand: operand }) {
+      if (operator is .BorrowMutable || operator is .Mut) {
+        this.mutate(checker, project, operand);
+      }
+    } else if (kind is Call { callee: callee, arguments: _ }) {
+      let calleeKind: View<ExpressionKind> = callee.kind;
+
+      if (calleeKind is Field { value: value, name: name }) {
+        let module: View<ResolvedModule> = project.modules[this.moduleIndex];
+        let receiver = UnorderedMap.get(checker.output.expressionTypes, module.key(value.id));
+
+        if (receiver is .Some(ty)) {
+          if (checker.mutatesReceiver(project, ty.clone(), name.clone())) {
+            this.mutate(checker, project, value);
+          }
+        }
+      }
+    } else if (kind is Lambda { isMove: isMove, parameters: _, body: _, parameterSpans: _ }) {
+      // A nested `move` lambda mutates its own copy of a capture.
+      if (isMove) {
+        return;
+      }
+    }
+
+    this.walkExpression(checker, project, expression);
+  }
+
+  let walkExpression(mut this, checker: TypeChecker, project: ResolvedProject, expression: Expression): unit {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    match (kind) {
+      | Name { name: _ } => {}
+      | Literal { literal: _ } => {}
+      | Placeholder => {}
+      | Call { callee, arguments } => {
+          this.visitExpression(checker, project, callee);
+
+          for (let argument in arguments) {
+            this.visitExpression(checker, project, argument);
+          }
+        }
+      | Unary { operator: _, operand } => {
+          this.visitExpression(checker, project, operand);
+        }
+      | Field { value, name: _ } => {
+          this.visitExpression(checker, project, value);
+        }
+      | Turbofish { value, arguments: _ } => {
+          this.visitExpression(checker, project, value);
+        }
+      | Index { value, index } => {
+          this.visitExpression(checker, project, value);
+          this.visitExpression(checker, project, index);
+        }
+      | Range { start, end } => {
+          this.visitExpression(checker, project, start);
+          this.visitExpression(checker, project, end);
+        }
+      | Binary { operator: _, left, right } => {
+          this.visitExpression(checker, project, left);
+          this.visitExpression(checker, project, right);
+        }
+      | Tuple { elements } => {
+          for (let element in elements) {
+            this.visitExpression(checker, project, element);
+          }
+        }
+      | ArrayLiteral { elements } => {
+          for (let element in elements) {
+            this.visitExpression(checker, project, element);
+          }
+        }
+      | Record { typePath: _, fields } => {
+          this.visitInitializers(checker, project, fields);
+        }
+      | If { condition, thenBlock, elseBlock } => {
+          this.visitExpression(checker, project, condition);
+          this.visitBlock(checker, project, thenBlock);
+          this.visitBlock(checker, project, elseBlock);
+        }
+      | Match { scrutinee, arms } => {
+          this.visitExpression(checker, project, scrutinee);
+
+          for (let arm in arms) {
+            if (arm.guard is .Some(guard)) {
+              this.visitExpression(checker, project, guard);
+            }
+
+            this.visitBlock(checker, project, arm.block);
+          }
+        }
+      | Variant { name: _, payload } => {
+          match (payload) {
+            | None => {}
+            | Positional { arguments } => {
+                for (let argument in arguments) {
+                  this.visitExpression(checker, project, argument);
+                }
+              }
+            | Record { fields } => {
+                this.visitInitializers(checker, project, fields);
+              }
+          };
+        }
+      | Is { value, pattern: _ } => {
+          this.visitExpression(checker, project, value);
+        }
+      | Lambda { isMove: _, parameters: _, body, parameterSpans: _ } => {
+          this.visitBlock(checker, project, body);
+        }
+    };
+  }
+}
+
+impl TypeChecker = {
+  // The concrete closure type of `lambda`. Parameter types come from their
+  // annotations, or are inferred from the body; the result comes from the
+  // body's `return`s, or is `unit` without one.
+  let inferLambda(mut this, project: ResolvedProject, moduleIndex: usize, lambda: Expression, parameters: Vec<Parameter>, body: Block, expected: Option<Type>): Type {
+    let module: View<ResolvedModule> = project.modules[moduleIndex];
+    let key = module.key(lambda.id);
+    this.recordClosureSite(project, moduleIndex, key, lambda.span);
+
+    // An expected `dyn Fn` or function type with the same arity gives the
+    // unannotated parameters their types, and so does the `Fn` bound of a
+    // type parameter the lambda is passed for.
+    let mut expectedParameters: Option<Vec<Type>> = Option.None;
+
+    if (expected is .Some(given)) {
+      let resolved = this.resolveType(project, given.clone());
+      let mut candidates: Option<Vec<Type>> = Option.None;
+
+      if (resolved is DynamicFunction { parameters: listed, result: _, effects: _, capabilities: _ }) {
+        candidates = Option.Some(listed.clone());
+      } else if (resolved is Function { parameters: listed, result: _ }) {
+        candidates = Option.Some(listed.clone());
+      } else if (resolved is Variable { id: variable }) {
+        let bound = this.variableFnBound(project, variable);
+
+        if (bound is .Some(pair)) {
+          let (listed, pairPart1) = pair.clone();
+          candidates = Option.Some(listed.clone());
+        }
+      }
+
+      if (candidates is .Some(listed)) {
+        if (Vec.len(listed) == Vec.len(parameters)) {
+          expectedParameters = Option.Some(listed.clone());
+        }
+      }
+    }
+
+    let mut parameterTypes: Vec<Type> = Vec.new();
+    let mut index: usize = 0;
+
+    for (let parameter in parameters) {
+      let mut expectedType: Option<Type> = Option.None;
+
+      if (expectedParameters is .Some(listed)) {
+        if (index < Vec.len(listed)) {
+          expectedType = Option.Some(listed[index].clone());
+        }
+      }
+
+      let mut ty: Type = Type.Error;
+
+      if (parameter.ty is .Some(annotation)) {
+        ty = this.lambdaParameterType(project, module, parameter, annotation, expectedType);
+      } else if (expectedType is .Some(given)) {
+        ty = given.clone();
+      } else {
+        let variable = this.freshVariable();
+        Vec.push(mut this.deferred.inferenceSites, InferenceSite { ty: variable.clone(); range: module.source.range(parameter.span); name: parameter.name.clone() });
+        ty = variable;
+      }
+
+      let parameterKey = module.key(parameter.id);
+      OrderedMap.insert(mut this.output.parameterModes, parameterKey, parameter.mode);
+      OrderedMap.insert(mut this.state.localTypes, parameterKey, ty.clone());
+      OrderedMap.insert(mut this.state.localMutability, parameterKey, parameter.mutable);
+      Vec.push(mut parameterTypes, move ty);
+      index = index + 1;
+    }
+
+    let result = this.freshVariable();
+
+    // A result the expected type already fixes is the lambda's: a `return
+    // x` of a read parameter meets it as any return does.
+    let mut expectedResult: Option<Type> = Option.None;
+
+    if (expected is .Some(given)) {
+      let resolved = this.resolveType(project, given.clone());
+
+      if (resolved is DynamicFunction { parameters: _, result: fixed, effects: _, capabilities: _ }) {
+        expectedResult = Option.Some(fixed.clone());
+      } else if (resolved is Function { parameters: _, result: fixed }) {
+        expectedResult = Option.Some(fixed.clone());
+      } else if (resolved is Variable { id: variable }) {
+        let bound = this.variableFnBound(project, variable);
+
+        if (bound is .Some(pair)) {
+          let (pairPart0, fixed) = pair.clone();
+          expectedResult = Option.Some(fixed.clone());
+        }
+      }
+    }
+
+    if (expectedResult is .Some(fixed)) {
+      let known = this.resolveType(project, fixed.clone());
+
+      if (!(known is Variable { id: _ }) && !(known is .Error)) {
+        this.unify(project, result.clone(), move known, module.source.range(lambda.span), "lambda result");
+      }
+    }
+
+    let enclosing = this.state.returnState.clone();
+    this.state.returnState = Option.Some(ReturnState { ty: result.clone(); valueCount: 0 });
+
+    // The body owns its own values, whatever borrows the lambda.
+    let borrowed = this.state.unifyBorrowed;
+    this.state.unifyBorrowed = 0;
+    let _ = this.checkBlock(project, moduleIndex, body);
+    this.state.unifyBorrowed = borrowed;
+
+    let state = Option.unwrap(this.state.returnState.clone());
+    this.state.returnState = enclosing;
+    let range = module.source.range(lambda.span);
+
+    if (state.valueCount == 0) {
+      this.unify(project, state.ty.clone(), Type.Unit, range.clone(), "lambda with no return value");
+    } else if (!(this.resolveType(project, state.ty.clone()) is .Unit) && !blockAlwaysReturnsIn(body, this.output.diverging, module)) {
+      this.error("T0011", String.from("lambda may finish without returning a value"), move range);
+    }
+
+    this.recordCaptures(project, moduleIndex, key, body);
+
+    return Type.Closure {
+      lambda: key;
+      parameters: parameterTypes;
+      result: Box.new(move result);
+      generics: this.enclosingGenericArguments();
+    };
+  }
+
+  // The type of an annotated lambda parameter. With no mode written, the
+  // function type it meets gives it (02 §06.01.06 "Modes"): a by-value
+  // parameter there takes the value, a read one reads, even of a `Copy`
+  // type; with none, it reads.
+  let lambdaParameterType(mut this, project: ResolvedProject, module: ResolvedModule, parameter: Parameter, annotation: TypeExpression, expected: Option<Type>): Type {
+    let mut given: Option<Type> = Option.None;
+
+    if (expected is .Some(candidate)) {
+      given = Option.Some(this.resolveType(project, candidate.clone()));
+    }
+
+    let bare = parameter.mode is .Read && Vec.len(annotation.references) == 0;
+
+    if (bare && given is .Some(known)) {
+      let mut sharedRead = false;
+
+      if (known is Reference { mutable: mutable, target: _ }) {
+        sharedRead = !mutable;
+      }
+
+      if (sharedRead) {
+        let outer = this.state.namesUnsized;
+        this.state.namesUnsized = true;
+        let target = this.typeFromExpression(project, module, annotation);
+        this.state.namesUnsized = outer;
+
+        // A read of a read (`&&T` for `Fn(T)` with `T` a `&U`) is read as
+        // written: `U`.
+        let mut behind: Type = known.clone();
+        let mut more = true;
+
+        while (more) {
+          let current = behind.clone();
+
+          if (current is Reference { mutable: _, target: inner }) {
+            behind = this.resolveType(project, inner);
+          } else {
+            more = false;
+          }
+        }
+
+        if (behind == target) {
+          return known.clone();
+        }
+
+        return Type.Reference { mutable: false; target: Box.new(move target) };
+      }
+
+      if (!(known is Variable { id: _ })) {
+        return this.typeFromExpression(project, module, annotation);
+      }
+    }
+
+    return this.modeParameterType(project, module, parameter.mode, annotation);
+  }
+
+  // Keeps where the closure `key` is written, as `line:column`.
+  let recordClosureSite(mut this, project: ResolvedProject, moduleIndex: usize, key: NodeKey, span: Span): unit {
+    let module: View<ResolvedModule> = project.modules[moduleIndex];
+    let at = module.source.lineColumn(span.start);
+
+    if (at is .Some(position)) {
+      UnorderedMap.insert(mut this.state.closureSites, key, "{position.line}:{position.column}");
+    }
+  }
+
+  // The two sides of a mismatch as messages print them. When they print
+  // alike, closures are told apart by where their lambdas are.
+  let mismatchTexts(this, left: Type, right: Type): (String, String) {
+    let leftText = displayType(left.clone());
+    let rightText = displayType(right.clone());
+
+    if (leftText != rightText) {
+      return (leftText, rightText);
+    }
+
+    let sites = this.state.closureSites.clone();
+    let closureAt = (key: NodeKey) => {
+      let mut site: Option<String> = Option.None;
+
+      if (UnorderedMap.get(sites, key) is .Some(held)) {
+        site = Option.Some(held.clone());
+      }
+
+      return site;
+    };
+    let text = TypeText { modules: true; callables: true; views: true };
+    return (displayTypeWith(left, text.clone(), closureAt), displayTypeWith(right, text, closureAt));
+  }
+
+  // Copies the resolver's captures of `lambda` with the kinds its body's
+  // uses give: a `move` lambda moves; a capture the body mutates is a
+  // mutable borrow; the rest borrow, or copy once `finishCaptures` knows
+  // their types.
+  let recordCaptures(mut this, project: ResolvedProject, moduleIndex: usize, lambda: NodeKey, body: Block): unit {
+    let found = OrderedMap.get(project.captures, lambda);
+
+    // A lambda that captures nothing has an empty entry, so every lambda
+    // has capture facts (SAI `symbol.inspect`).
+    if (Option.isNone(found)) {
+      OrderedMap.insert(mut this.output.captures, lambda, Vec.new());
+      return;
+    }
+
+    let captures: View<Vec<Capture>> = Option.unwrap(move found);
+    let mut finder = MutatedLocals { moduleIndex: moduleIndex; mutated: OrderedSet.new() };
+    finder.visitBlock(this, project, body);
+    let mut updated: Vec<Capture> = Vec.new();
+
+    for (let capture in captures) {
+      let mut copied = capture.clone();
+
+      if (!(capture.kind is .Move)) {
+        if (OrderedSet.contains(finder.mutated, capture.declaration)) {
+          copied.kind = CaptureKind.BorrowMutable;
+        } else {
+          copied.kind = CaptureKind.Borrow;
+        }
+      }
+
+      Vec.push(mut updated, move copied);
+    }
+
+    OrderedMap.insert(mut this.output.captures, lambda, move updated);
+  }
+
+  // A user type's type argument may be a closure that holds no view
+  // (02 §06.01.01 rule 5). Runs once the capture kinds are final.
+  let checkClosureTypeArguments(mut this, project: ResolvedProject): unit {
+    let pending = takeEntries(mut this.deferred.closureTypeArguments);
+
+    for (let entry in pending) {
+      let (name, range, arguments) = entry.clone();
+      let mut seen: OrderedSet<NodeKey> = OrderedSet.new();
+      let mut holds = false;
+
+      for (let argument in arguments) {
+        if (!holds && this.holdsAView(project, argument.clone(), mut seen)) {
+          holds = true;
+        }
+      }
+
+      if (holds) {
+        this.error("T0024", "`{name}` is a user type, and user types can't hold references; only compiler-known types such as `Option` can", move range);
+      }
+    }
+  }
+
+  // Whether a value of type `ty` holds a view: a reference, or a closure
+  // that borrows a capture or keeps one that holds a view.
+  let holdsAView(this, project: ResolvedProject, ty: Type, mut seen: OrderedSet<NodeKey>): bool {
+    let resolved = this.resolveType(project, ty);
+
+    if (resolved is Reference { mutable: _, target: _ }) {
+      return true;
+    }
+
+    if (resolved is Closure { lambda: lambda, parameters: _, result: _, generics: _ }) {
+      if (!OrderedSet.insert(mut seen, lambda)) {
+        return false;
+      }
+
+      let captures = OrderedMap.get(this.output.captures, lambda);
+
+      if (captures is .Some(list)) {
+        for (let capture in list) {
+          if (capture.kind is .Borrow || capture.kind is .BorrowMutable) {
+            return true;
+          }
+
+          let local = OrderedMap.get(this.state.localTypes, capture.declaration);
+
+          if (local is .Some(captured)) {
+            if (this.holdsAView(project, captured.clone(), mut seen)) {
+              return true;
+            }
+          }
+        }
+      }
+
+      return false;
+    }
+
+    if (resolved is Named { key: _, arguments: arguments }) {
+      for (let argument in arguments) {
+        if (this.holdsAView(project, argument.clone(), mut seen)) {
+          return true;
+        }
+      }
+    }
+
+    if (resolved is Tuple { elements: elements }) {
+      for (let element in elements) {
+        if (this.holdsAView(project, element.clone(), mut seen)) {
+          return true;
+        }
+      }
+    }
+
+    return false;
+  }
+
+  // Shared captures of `Copy` values copy. Runs once every type is known.
+  let finishCaptures(mut this, project: ResolvedProject): unit {
+    let mut keys: Vec<NodeKey> = Vec.new();
+
+    for (let key in OrderedMap.keys(this.output.captures)) {
+      Vec.push(mut keys, key);
+    }
+
+    for (let key in keys) {
+      let copies = this.copiedCaptures(project, key);
+
+      if (OrderedMap.getMut(mut this.output.captures, key) is .Some(captured)) {
+        for (let at in copies) {
+          captured[at].kind = CaptureKind.Copy;
+        }
+      }
+    }
+  }
+
+  // The positions of the shared captures of `lambda` whose type is `Copy`.
+  let copiedCaptures(mut this, project: ResolvedProject, lambda: NodeKey): Vec<usize> {
+    let mut copies: Vec<usize> = Vec.new();
+    let captures = OrderedMap.get(this.output.captures, lambda);
+
+    if (captures is .Some(list)) {
+      let mut at: usize = 0;
+
+      for (let capture in list) {
+        if (capture.kind is .Borrow) {
+          let local = OrderedMap.get(this.state.localTypes, capture.declaration);
+
+          if (local is .Some(ty)) {
+            if (isCopyType(this.resolveType(project, ty.clone()), this.declarations.copyTypes)) {
+              Vec.push(mut copies, at);
+            }
+          }
+        }
+
+        at = at + 1;
+      }
+    }
+
+    return copies;
+  }
+
+  // Whether `name` on a value of type `receiver` is a `mut this` method.
+  let mutatesReceiver(this, project: ResolvedProject, receiver: Type, name: str): bool {
+    let through = unwrapReferenceType(this.resolveType(project, receiver));
+
+    if (through is Named { key: key, arguments: _ }) {
+      let method = key.member(name, SymbolKind.Method);
+
+      for (let entry in this.declarations.functions) {
+        if (entry.key == method) {
+          if (entry.function.declaredReceiver() is .Some(mode)) {
+            if (mode is .Mutable) {
+              return true;
+            }
+          }
+        }
+      }
+    }
+
+    return false;
+  }
+}

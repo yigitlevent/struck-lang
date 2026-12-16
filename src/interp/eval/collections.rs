@@ -34,6 +34,7 @@ pub(super) fn is_collection(ty: &SymbolKey) -> bool {
         "RawNet",
         "RawClock",
         "Math",
+        "Mem",
         "Pointer",
         "PointerMut",
     ]
@@ -727,6 +728,7 @@ impl<'a> Interpreter<'a> {
                 Primitive::File(op) => self.raw_file(op, values),
                 Primitive::Clock(op) => self.raw_clock(op, values),
                 Primitive::Math(op) => self.math(call, op, values, range),
+                Primitive::Mem(crate::project::MemOp::Replace) => self.mem_replace(values),
             };
         }
         if super::sequence::is_sequence_operation(ty, name) {

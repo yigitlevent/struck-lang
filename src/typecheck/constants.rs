@@ -15,6 +15,9 @@ impl<'a> TypeChecker<'a> {
         while let Type::Reference { target, .. } = resolved {
             resolved = self.resolve_type(&target);
         }
+        if resolved == Type::Bool {
+            return;
+        }
         if !operators::takes_operator_traits(&resolved) && !matches!(resolved, Type::Tuple(_)) {
             return self.require_numeric(&resolved, module, span, "ordered comparison");
         }

@@ -1,0 +1,124 @@
+import project:scan(loadProject);
+import resolver(resolveProject);
+import typecheck(checkTypes);
+
+
+// The check the stages' tests share: a project written to a fresh folder,
+// resolved and type-checked. Its diagnostics are the resolver's and the
+// type checker's: the later stages are not in `compiler/`.
+
+// A fresh, empty project folder named for `text`, the project's sources.
+export let freshRoot(text: str): String {
+  let root = Directory.temporary().join("struck-check-{hashText(text)}").text;
+  let _ = Directory.remove(root);
+  let _ = Directory.create(root);
+  return root;
+}
+
+// Writes `text` to `path` below `root`, making the folders on the way.
+export let writeFile(root: str, path: str, text: str): unit {
+  let full = Path.of(root).join(path);
+  let parent = Option.unwrap(full.parent());
+  let _ = Directory.create(parent.text);
+  let _ = File.writeText(full.text, text);
+}
+
+// The project of `types/main.srd` (left out when `types` is empty) and
+// `src/main.sr`, written to a fresh folder: its root.
+export let mainRoot(types: str, source: str): String {
+  let root = freshRoot("{types}\u{0}{source}");
+
+  if (String.len(types) > 0) {
+    writeFile(root, "types/main.srd", types);
+  }
+
+  writeFile(root, "src/main.sr", source);
+  return root;
+}
+
+// The project at `root`, resolved: loading never fails on source content.
+export let resolveRoot(root: str): ResolvedProject {
+  let project = Result.expect(loadProject(root), "the project loads");
+  return resolveProject(project);
+}
+
+// The resolved project at `root` and its type check, resolution
+// diagnostics included in the check's.
+export let checkRoot(root: str): (ResolvedProject, TypeCheckOutput) {
+  let resolved = resolveRoot(root);
+  let mut types = checkTypes(resolved);
+  let mut diagnostics = resolved.diagnostics.clone();
+
+  for (let diagnostic in Vec.drain(mut types.diagnostics)) {
+    Vec.push(mut diagnostics, move diagnostic);
+  }
+
+  types.diagnostics = diagnostics;
+  return (resolved, types);
+}
+
+// Every diagnostic of the project of `types` and `source`; the project must
+// resolve.
+export let checkSource(types: str, source: str): Vec<Diagnostic> {
+  return checkSourceAllowing(types, source, "");
+}
+
+// `checkSource` for a program whose resolution gives one expected
+// `allowed` code; the other resolution diagnostics still fail the test.
+export let checkSourceAllowing(types: str, source: str, allowed: str): Vec<Diagnostic> {
+  let resolved = resolveRoot(mainRoot(types, source));
+
+  for (let diagnostic in resolved.diagnostics) {
+    if (diagnostic.code != allowed) {
+      panic("the project does not resolve: {diagnostic.code} {diagnostic.message}");
+    }
+  }
+
+  return checkTypes(resolved).diagnostics;
+}
+
+// The codes `checkSource` gives, in order, joined by commas.
+export let checkCodes(types: str, source: str): String {
+  return codes(checkSource(types, source));
+}
+
+// The codes of `diagnostics`, in order, joined by commas.
+export let codes(diagnostics: Vec<Diagnostic>): String {
+  let mut joined = String.new();
+
+  for (let diagnostic in diagnostics) {
+    if (String.len(joined) > 0) {
+      String.push(mut joined, ",");
+    }
+
+    String.push(mut joined, diagnostic.code);
+  }
+
+  return joined;
+}
+
+// Whether `diagnostics` has one with `code`.
+export let hasCode(diagnostics: Vec<Diagnostic>, code: str): bool {
+  for (let diagnostic in diagnostics) {
+    if (diagnostic.code == code) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// The FNV-1a hash of `text`'s bytes in hexadecimal: a folder name that two
+// projects share only when their sources are the same.
+let hashText(text: str): String {
+  let mut hash: u64 = 14695981039346656037;
+  let mut index: usize = 0;
+
+  while (index < String.len(text)) {
+    hash = hash ^ u64.from(String.byteAt(text, index));
+    hash = hash.wrappingMul(1099511628211);
+    index = index + 1;
+  }
+
+  return "{hash}";
+}

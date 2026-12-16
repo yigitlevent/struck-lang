@@ -1446,7 +1446,8 @@ fn accepts_hover_shows_derived_traits() {
     open(&mut server, &uri, source);
     let ledger = hover_in(&mut server, &uri, source, "Ledger)");
     assert!(
-        ledger.contains("derived: `Clone`, `Eq`;") && ledger.contains("no `Ord`: its field `tags`"),
+        ledger.contains("derived: `Clone`, `Eq`, `Ord`;")
+            && ledger.contains("no `Hash`: its field `tags`"),
         "the derived traits and the blocker {ledger}"
     );
 }

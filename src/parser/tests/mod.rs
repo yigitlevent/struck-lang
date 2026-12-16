@@ -113,7 +113,7 @@ mod sweep {
     /// fixture, library and docs file and on fuzz mutants.
     #[test]
     fn accepts_the_struck_parser_equal_to_this_one() {
-        let Some(compiler) = struck_compiler("-O0") else {
+        let Some(compiler) = struck_compiler() else {
             return;
         };
         let inputs = stage_inputs();

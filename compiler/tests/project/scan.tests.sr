@@ -1,4 +1,5 @@
 import driver(check);
+import driver:test_helpers(checkRoot, codes);
 import project:manifest(parseManifest);
 
 
@@ -192,12 +193,71 @@ test "rejectsAnAssetFileThatDoesNotExist" {
   assert(!File.exists(folder.text));
 }
 
-// rejectsABinaryWithoutMain: not ported, `main` in `src/main.sr` is checked by
-// the resolver over a whole project, which `driver` has no entry for.
-// rejectsParallelForWithoutTheConcurrentLayer: not ported, the M0007 report at
-// `parallel for` comes from the type checker over a whole project.
-// rejectsAnInterpolatedLiteralWithoutTheCollectionsLayerOnce: not ported, the
-// same: one M0007 at the literal is the checker's report.
+// The resolver's and the type checker's diagnostics of the project at
+// `root`.
+let checkedAt(root: str): Vec<Diagnostic> {
+  let (_, output) = checkRoot(root);
+  return output.diagnostics;
+}
+
+// The diagnostics of `diagnostics` with `code`.
+let withCode(diagnostics: Vec<Diagnostic>, code: str): Vec<Diagnostic> {
+  let mut found: Vec<Diagnostic> = Vec.new();
+
+  for (let diagnostic in diagnostics) {
+    if (diagnostic.code == code) {
+      Vec.push(mut found, diagnostic.clone());
+    }
+  }
+
+  return found;
+}
+
+// The text of `source` that `range` covers.
+let covered(source: str, range: SourceRange): String {
+  let start = usize.fromLossy(range.startByte);
+  let end = usize.fromLossy(range.endByte);
+  return String.from(Option.unwrap(source.slice(start, end)));
+}
+
+test "rejectsABinaryWithoutMain" {
+  let root = fresh("binary");
+  write(root, "src/main.sr", "let helper() \{ }");
+  write(root, "struck.json", manifestText());
+  // A binary needs `main`.
+  assert(codes(checkedAt(root)) == "M0006");
+  write(root, "src/main.sr", "let main(): i32 \{ return 0; }");
+  assert(codes(checkedAt(root)) == "");
+  // `main` must be in src/main.sr.
+  write(root, "src/main.sr", "let helper() \{ }");
+  write(root, "src/other.sr", "let main() \{ }");
+  assert(codes(checkedAt(root)) == "M0006");
+}
+
+test "rejectsParallelForWithoutTheConcurrentLayer" {
+  let source = "let fill(mut out: Vec<i64>, n: usize) \{\n  parallel for (let i in 0..n) \{ out[i] = 1; }\n}\nlet main(): i32 \{ return 0; }";
+  let root = fresh("layers-parallel");
+  write(root, "src/main.sr", source);
+  write(root, "struck.json", "\{ \"name\": \"demo\", \"version\": \"0.1.0\", \"stl\": [\"alloc\", \"collections\"] }");
+  let layered = withCode(checkedAt(root), "M0007");
+  assert(Vec.len(layered) == 1);
+  assert(layered[0].message.contains("`parallel for`") && layered[0].message.contains("`concurrent`"));
+  assert(covered(source, layered[0].primary) == "parallel");
+  write(root, "struck.json", "\{ \"name\": \"demo\", \"version\": \"0.1.0\", \"stl\": [\"alloc\", \"collections\", \"concurrent\"] }");
+  assert(Vec.len(withCode(checkedAt(root), "M0007")) == 0);
+}
+
+test "rejectsAnInterpolatedLiteralWithoutTheCollectionsLayerOnce" {
+  let source = "let main(): i32 \{\n    let n = 1;\n    let s = \"\{n} and \{n}!\";\n    return 0;\n}";
+  let root = fresh("layers-interpolated");
+  write(root, "src/main.sr", source);
+  write(root, "struck.json", "\{ \"name\": \"demo\", \"version\": \"0.1.0\", \"stl\": [\"io\"] }");
+  let layered = withCode(checkedAt(root), "M0007");
+  // One report, at the literal.
+  assert(Vec.len(layered) == 1);
+  assert(covered(source, layered[0].primary) == "\"\{n} and \{n}!\"");
+}
+
 // acceptsTheStruckProjectLoaderEqualToThisOne and
 // acceptsTheStruckProjectLoaderWithinTime: not ported, they compare the Struck
 // loader with the Rust one from the Rust test suite.

@@ -6,6 +6,17 @@ use super::*;
 use crate::project::CellOp;
 
 impl<'a> Interpreter<'a> {
+    /// `Mem.replace(mut place, value)`: puts `value` in the place and gives
+    /// the old value back (02 §06.01.03).
+    pub(super) fn mem_replace(&mut self, values: Vec<Value<'a>>) -> Eval<'a, Value<'a>> {
+        let mut values = values.into_iter();
+        let (Some(place), Some(value)) = (values.next(), values.next()) else {
+            return fault("`Mem.replace` is missing an argument");
+        };
+        let target = self.target(&place)?;
+        with_place(&target, |old| std::mem::replace(old, value))
+    }
+
     pub(super) fn raw_cell(&mut self, op: CellOp, values: Vec<Value<'a>>) -> Eval<'a, Value<'a>> {
         let mut values = values.into_iter();
         let mut next = || {

@@ -74,11 +74,7 @@ fn accepts_inspecting_derived_traits_and_their_blockers() {
                 "derived": false,
                 "blocked_by": "its field `owner` (`core:Vec<u8, core:Global>`) has none"
             },
-            {
-                "trait": "Ord",
-                "derived": false,
-                "blocked_by": "its field `owner` (`core:Vec<u8, core:Global>`) has none"
-            },
+            { "trait": "Ord", "derived": true },
             {
                 "trait": "Show",
                 "derived": false,

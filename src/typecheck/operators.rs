@@ -109,6 +109,8 @@ impl<'a> TypeChecker<'a> {
                 Some((vec![super::bits::SHIFT_AMOUNT], Vec::new()))
             }
             "Ord" | "Number" if numeric => Some((Vec::new(), Vec::new())),
+            // `false` orders before `true` (01 §05.04.02).
+            "Ord" if *ty == Type::Bool => Some((Vec::new(), Vec::new())),
             "Float" if is_float(ty) => Some((Vec::new(), Vec::new())),
             "Integer" if integer => Some((Vec::new(), Vec::new())),
             "WrappingArithmetic" | "SaturatingArithmetic" | "CheckedArithmetic" | "Rotate"

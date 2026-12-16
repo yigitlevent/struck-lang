@@ -1,0 +1,572 @@
+import driver:test_helpers(checkCodes, checkSource, codes, hasCode, mainRoot, checkRoot);
+
+
+// Literals, numeric conversions, signatures and inference (01 §05.03,
+// 06 §15.09).
+
+let inference(): str {
+  return "type Color = | Red | Green; type Maybe<T> = | Some \{ value: T } | None; type Other = | Thing; trait Echo = \{ let echo(this): char; } impl i32 = \{ when Echo; }";
+}
+
+let inferenceBodies(): str {
+  return "impl i32 = \{ when Echo \{ let echo(this) \{ return 'n'; } } } let applyTo<T, F: Fn(move T) -> T>(move f: F, move x: T): T \{ return f(move x); } let id<T>(move x: T): T \{ return x; } let takeM(move m: Maybe<i32>): i32 \{ return 0; }";
+}
+
+// A `.srd` declaration is a public signature.
+let signatureTypes(): str {
+  return "type P = \{ x: i32; } trait T = \{ let f(this, k): i32; let g(this): unit; }";
+}
+
+// The source of a `main` that binds `literal`.
+let valueSource(literal: str): String {
+  return "let main() \{ let value = {literal}; }";
+}
+
+let hasRule(diagnostics: Vec<Diagnostic>, rule: str): bool {
+  for (let diagnostic in diagnostics) {
+    if (diagnostic.rule == rule) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+test "acceptsValidatingNumericConstraintsAfterParameterInference" {
+  let diagnostics = checkSource("", "let negate(value) \{ return -value; } let main() \{ return negate(true); }");
+  assert(hasRule(diagnostics, "type.numeric_required"));
+}
+
+test "rejectsCompoundAssignmentOnNonNumericTypes" {
+  assert(checkCodes("", "let main(): bool \{ let mut flag = true; flag += true; return flag; }") == "T0019");
+  // A user type needs `impl AddAssign`.
+  assert(checkCodes("type Bin = \{ value: i32; }", "let main(): i32 \{ let mut a = Bin \{ value: 1; }; a += Bin \{ value: 2; }; return a.value; }") == "T0051");
+}
+
+test "acceptsCompoundAssignmentOnMutableNumericPlaces" {
+  // The signature lives in `.srd`, the body in `.sr`.
+  let types = "type Counter = \{ count: i32; } impl Counter = \{ let bump(mut this): unit; }";
+  let source = "let main(): i32 \{ let mut total = 1; total += 2; total *= 3; return total; } impl Counter = \{ let bump(mut this) \{ this.count += 1; } }";
+  assert(checkCodes(types, source) == "");
+}
+
+// 02 §06.01.07 rule 2: the right side of a compound assignment reads a view
+// as its value, as an operand of the matching operator does.
+test "acceptsAViewOnTheRightOfACompoundAssignment" {
+  let operators: Array<str, 5> = ["+=", "-=", "*=", "/=", "%="];
+
+  for (let op in operators) {
+    let source = "let main(): i32 \{ let mut scores: Vec<i32> = Vec.new(); Vec.push(mut scores, 12); let mut total = 1; for (let s in scores) \{ total {op} s; } let mut fixed: i32 = 1; for (let s in scores) \{ fixed {op} s; } return total + fixed; }";
+    assert(checkCodes("", source) == "");
+  }
+}
+
+test "acceptsNamingTheTypeRangeInLiteralRangeErrors" {
+  let diagnostics = checkSource("", "let main() \{ let value = 300i8; }");
+  assert(diagnostics[0].message == "integer literal `300i8` is out of range for `i8` (-128 to 127)");
+}
+
+// A record that contains itself by value has no finite size.
+test "rejectsRecordsThatContainThemselves" {
+  assert(checkCodes("type L = \{ v: i32; next: L; }", "") == "T0030");
+
+  let indirect = checkSource("type A = \{ b: B; } type B = \{ a: A; }", "");
+  assert(codes(indirect) == "T0030,T0030");
+
+  // Each record in the cycle names the others.
+  for (let diagnostic in indirect) {
+    assert(Vec.len(diagnostic.related) > 0);
+  }
+
+  assert(checkCodes("type U = | Leaf | Node \{ next: U }", "") == "T0030");
+}
+
+// An unsuffixed literal takes the expected numeric type when its value fits
+// (06 §15.09).
+test "acceptsUnsuffixedLiteralsTakingTheExpectedType" {
+  let source = "let take(c: u8): u8 \{ return c; } let widen(): i64 \{ return 1; } let main() \{ let n: u8 = 200; let x: i64 = 1; let f: f64 = 1.5; let negative: i64 = -5; let low: i8 = -128; let byte = take(255); }";
+  assert(checkCodes("", source) == "");
+}
+
+test "rejectsALiteralThatDoesNotFitTheExpectedType" {
+  let sources: Array<str, 4> = [
+    "let main() \{ let m: u8 = 300; }",
+    "let main() \{ let m: u8 = -1; }",
+    "let take(c: u8): u8 \{ return c; } let main() \{ let m = take(256); }",
+    "let narrow(): i8 \{ return 128; }",
+  ];
+
+  for (let source in sources) {
+    assert(checkCodes("", source) == "T0029");
+  }
+}
+
+test "rejectsAnIntegerLiteralWhereAFloatIsExpected" {
+  assert(checkCodes("", "let main() \{ let f: f64 = 1; }") == "T0002");
+}
+
+test "acceptsALiteralOperandTakingTheOtherOperandType" {
+  let source = "let bump(x: u8): u8 \{ return x + 1; } let below(x: usize): bool \{ return 0 < x; } let same(x: i64): bool \{ return x == 3; } let half(x: f64): f64 \{ return x / 2.0; } let main() \{ let k: u64 = 2 * 3; }";
+  assert(checkCodes("", source) == "");
+}
+
+test "rejectsALiteralOperandThatDoesNotFitTheOtherOperandType" {
+  assert(checkCodes("", "let bump(x: u8): u8 \{ return x + 256; }") == "T0029");
+}
+
+test "rejectsAFloatLiteralTooLargeForF32" {
+  let sources: Array<str, 3> = [
+    "let main() \{ let f: f32 = 1e40; }",
+    "let main() \{ let f = 1e40; }",
+    "let main() \{ let f = -1e40f32; }",
+  ];
+
+  for (let source in sources) {
+    assert(checkCodes("", source) == "T0029");
+  }
+
+  assert(checkCodes("", "let main() \{ let f: f64 = 1e40; }") == "");
+}
+
+test "acceptsALiteralBindingTypedByItsFirstUse" {
+  let sources: Array<str, 8> = [
+    "let count(n: usize) \{ let mut i = 0; while (i < n) \{ i = i + 1; } let m: usize = i; }",
+    "let count(n: usize) \{ for (let mut i = 0; i < n; i += 1) \{ let m: usize = i; } }",
+    "let main() \{ let i = 0; let j = i + 1; let m: u64 = j; }",
+    "let main() \{ let k = 2 * 3; let b: u8 = k; }",
+    "let main() \{ let d = -1; let m: i64 = d; }",
+    "let main() \{ let x = 1.5; let y: f64 = x; }",
+    "let main() \{ let i = 0; let k: i32 = i; }",
+    "let main() \{ let unused = 7; }",
+  ];
+
+  for (let source in sources) {
+    assert(checkCodes("", source) == "");
+  }
+
+  // The literal itself is recorded with the type its first use gave it.
+  let root = mainRoot("", "let count(n: usize): bool \{ let i = 0; return i < n; }");
+  let (resolved, checked) = checkRoot(root);
+  assert(codes(checked.diagnostics) == "");
+  let mut zero = false;
+
+  for (let expression in checked.expressions) {
+    if (expression.range.endByte - expression.range.startByte == 1 && expression.range.startByte == 36 && expression.ty is .Usize) {
+      zero = true;
+    }
+  }
+
+  assert(zero);
+}
+
+test "rejectsALiteralBindingUsedAsTwoTypes" {
+  assert(checkCodes("", "let count(n: usize, m: i32) \{ let i = 0; let a = i < n; let b = i < m; }") == "T0002");
+  assert(checkCodes("", "let main() \{ let i = 0; let s: str = i; }") == "T0002");
+  assert(checkCodes("", "let main() \{ let i = 1; let f: f64 = i; }") == "T0002");
+  assert(checkCodes("", "let main() \{ let i = 300; let b: u8 = i; }") == "T0029");
+  assert(checkCodes("", "let main() \{ let i = -1; let m: usize = i; }") == "T0029");
+  assert(checkCodes("", "let main() \{ let i = 5; let j = -i; let m: usize = i; }") == "T0019");
+}
+
+test "rejectsAnIntegerLiteralSumWhereAFloatIsExpectedOnce" {
+  let sources: Array<str, 2> = [
+    "let main() \{ let x: f32 = 1 + 2; }",
+    "let main() \{ let x: f32 = 1 + 2.0; }",
+  ];
+
+  for (let source in sources) {
+    assert(checkCodes("", source) == "T0002");
+  }
+}
+
+// Ambiguous and underconstrained expressions are reported, once per unknown,
+// and never given a plausible type.
+test "rejectsAnAmbiguousEmptyLiteral" {
+  let source = "{inferenceBodies()}let main() \{ let v = Maybe.None; }";
+  let diagnostics = checkSource(inference(), source);
+  assert(codes(diagnostics) == "T0003");
+  assert(diagnostics[0].message.contains("Maybe<_>"));
+}
+
+test "rejectsOneUnknownOnceAcrossTheBindingsItReaches" {
+  let sources: Array<str, 2> = [
+    "let main() \{ let f = (x) => \{ return x; }; }",
+    "let main() \{ let f = (x) => \{ return x; }; let g = (y) => \{ return f(y); }; }",
+  ];
+
+  for (let source in sources) {
+    let diagnostics = checkSource("", source);
+    assert(codes(diagnostics) == "T0003");
+    assert(diagnostics[0].message.contains("`x`"));
+  }
+}
+
+test "rejectsUnknownTypeArgumentsPrintedAsUnderscores" {
+  let source = "{inferenceBodies()}let main(): i32 \{ let v = Maybe.None; return v.value; }";
+  let diagnostics = checkSource(inference(), source);
+  assert(codes(diagnostics) == "T0003,T0006");
+  assert(diagnostics[1].message.contains("Maybe.None<_>"));
+
+  for (let diagnostic in diagnostics) {
+    assert(!diagnostic.message.contains("?"));
+  }
+}
+
+test "rejectsAnUntypedParameterInASchemaSignature" {
+  let first = checkSource("type P = \{ x: i32; } impl P = \{ let get(this, k): i32; }", "impl P = \{ let get(this, k) \{ return k; } } let main(): i32 \{ let p = P \{ x: 1; }; return p.get(2); }");
+  assert(codes(first) == "T0001");
+  assert(first[0].message.contains("parameter `k`"));
+
+  let second = checkSource(signatureTypes(), "let main() \{ }");
+  assert(codes(second) == "T0001");
+  assert(second[0].message.contains("parameter `k`"));
+}
+
+// rejectsASignatureThatLeavesOutUnit: its case `impl Bin = { let drop(mut
+// this) { } }` gives O0009, the ownership pass's, which is not in
+// `compiler/`; the other cases are ported.
+test "rejectsASignatureThatLeavesOutUnit" {
+  assert(checkCodes("type P = \{ x: i32; } impl P = \{ let touch(this); }", "impl P = \{ let touch(this) \{ } } let main() \{ }") == "T0001");
+  assert(checkCodes("trait T = \{ let g(this); }", "let main() \{ }") == "T0001");
+  assert(checkCodes("", "let take<T>(move x: T) \{ } let main() \{ take(1); }") == "T0038");
+}
+
+test "rejectsAValueReturnedFromAUnitSignature" {
+  let types = "type P = \{ x: i32; } impl P = \{ let get(this): unit; }";
+  let source = "impl P = \{ let get(this) \{ return 1; } } let main() \{ let p = P \{ x: 1; }; p.get(); }";
+  assert(checkCodes(types, source) == "T0002");
+}
+
+test "acceptsSignaturesThatWriteUnit" {
+  let types = "type P = \{ x: i32; } impl P = \{ let touch(this): unit; } type Bin = \{ v: i32; } impl Bin = \{ let drop(mut this): unit; } trait T = \{ let g(this): unit; } impl i32 = \{ when T; }";
+  let source = "impl P = \{ let touch(this) \{ } } impl Bin = \{ let drop(mut this) \{ } } impl i32 = \{ when T \{ let g(this) \{ } } } let take<U>(move x: U): unit \{ } let main() \{ let p = P \{ x: 1; }; let u: unit = p.touch(); let n: i32 = 1; n.g(); take(1); }";
+  assert(checkCodes(types, source) == "");
+}
+
+// Numeric conversions are static methods of the number types: `from` widens
+// without loss, `fromLossy` converts any number, and `tryFrom` returns
+// `Option` of an integer type (06 §15.09).
+test "acceptsNumericConversions" {
+  let source = "let main(x: i32, small: u8, big: i64, wide: f64, n: usize): unit \{ let a: i64 = i64.from(x); let b: i32 = i32.from(small); let c: f64 = f64.from(x); let d: u64 = u64.from(n); let e: i32 = i32.fromLossy(big); let f: f32 = f32.fromLossy(wide); let g: Option<u8> = u8.tryFrom(300); let h: Option<i32> = i32.tryFrom(wide); let i: u8 = u8.from(200); let j = i16.from(small) + 1i16; }";
+  assert(checkCodes("", source) == "");
+}
+
+let conversion(statement: str): String {
+  return "let main(x: i32, big: i64): unit \{ {statement} }";
+}
+
+test "rejectsALossyOrMisusedNumericConversion" {
+  assert(checkCodes("", conversion("let r: i32 = i32.from(big);")) == "T0059");
+  assert(checkCodes("", conversion("let r: u32 = u32.from(x);")) == "T0059");
+  assert(checkCodes("", conversion("let r: f32 = f32.from(x);")) == "T0059");
+  assert(checkCodes("", conversion("let r: i32 = i32.from(true);")) == "T0059");
+  assert(checkCodes("", conversion("let r: Option<f32> = f32.tryFrom(x);")) == "T0059");
+  assert(checkCodes("", conversion("let r: u8 = u8.tryFrom(300);")) == "T0002");
+  assert(checkCodes("", conversion("let r: i32 = i32.fromLossy(x, x);")) == "T0005");
+
+  let diagnostics = checkSource("", "let main(big: i64): i32 \{ return i32.from(big); }");
+  assert(diagnostics[0].repairs[0].edits[0].replacement == "fromLossy");
+}
+
+// Integers have the named wrapping, saturating and checked operations, built
+// in as the prelude's arithmetic traits.
+test "acceptsNamedIntegerArithmetic" {
+  let source = "let main(a: u8, b: u8, i: isize): unit \{ let w: u8 = a.wrappingAdd(b); let x: u8 = a.wrappingSub(b); let y: u8 = a.wrappingMul(b); let z: u8 = a.wrappingNeg(); let s: u8 = a.saturatingAdd(b); let t: isize = i.saturatingSub(i); let u: u8 = a.saturatingMul(b); let c: Option<u8> = a.checkedAdd(b); let d: Option<u8> = a.checkedSub(b); let e: Option<u8> = a.checkedMul(b); let f: Option<u8> = a.checkedDiv(b); let g: Option<u8> = a.checkedRem(b); let n = 5; let m: i32 = n.wrappingAdd(1); }";
+  assert(checkCodes("", source) == "");
+}
+
+test "rejectsNamedIntegerArithmeticOnANonInteger" {
+  assert(checkCodes("", "let main(x: f32): unit \{ let r = x.wrappingAdd(x); }") == "T0006");
+  assert(checkCodes("", "let main(): unit \{ let r = true.checkedAdd(false); }") == "T0006");
+  assert(checkCodes("", "let main(a: u8, b: i32): unit \{ let r = a.wrappingAdd(b); }") == "T0002");
+}
+
+// `Wrapping<T>` and `Saturating<T>` are prelude types whose operators wrap or
+// saturate.
+test "acceptsWrappingAndSaturatingValues" {
+  let source = "let main(a: u8, b: i64): unit \{ let w = Wrapping \{ value: a; }; let sum: Wrapping<u8> = w + w; let diff = w - w; let product = w * w; let negated = -w; let mut total = w; total += w; total -= w; total *= w; let same: bool = sum == diff; let less: bool = sum < product; let raw: u8 = total.value; let s = Saturating \{ value: b; }; let capped: Saturating<i64> = s + s - s * s; let mut t = s; t += s; let bigger: bool = t > s; }";
+  assert(checkCodes("", source) == "");
+}
+
+test "rejectsWrappingANonInteger" {
+  let diagnostics = checkSource("", "let main(x: f32): unit \{ let w = Wrapping \{ value: x; }; let r = w + w; }");
+  assert(codes(diagnostics) == "T0051");
+  assert(diagnostics[0].message.contains("does not meet the bounds"));
+}
+
+// Every numeric code is known and unique, fits the `@repr` integer, and the
+// union gets `toRepr` and `tryFromRepr`.
+test "rejectsCodesThatClashWithLiteralOrImpliedCodes" {
+  let clashing: Array<str, 5> = [
+    "type S = | A = 1 | 1;",
+    "type S = | 1 | A = 1;",
+    "type S = | A = 1 | B | C = 2;",
+    "type S = | A | B = 0;",
+    "type S = | A = 1 | B = 0x1;",
+  ];
+
+  for (let types in clashing) {
+    let mut clashes = 0;
+
+    let found = checkSource(types, "let X = 1;");
+
+    for (let diagnostic in found) {
+      if (diagnostic.code == "T0032") {
+        clashes = clashes + 1;
+      }
+    }
+
+    assert(clashes == 1);
+  }
+
+  let distinct: Array<str, 3> = [
+    "@repr(u16) type Status = | Ok = 200 | Created | NotFound = 404 | 500;",
+    "type S = | A = -1 | B | C;",
+    "type S = | 1 | 2 | A;",
+  ];
+
+  for (let types in distinct) {
+    assert(checkCodes(types, "let X = 1;") == "");
+  }
+}
+
+// A `char` is a Unicode scalar value: `from` converts it exactly into an
+// integer type of at least 32 bits (06 §15.09).
+test "acceptsACharConvertedIntoAWideInteger" {
+  let source = "let main(c: char): unit \{ let a: u32 = u32.from(c); let b: i32 = i32.from(c); let d: u64 = u64.from(c); }";
+  assert(checkCodes("", source) == "");
+}
+
+test "rejectsACharConvertedIntoANarrowIntegerOrLossily" {
+  let statements: Array<str, 4> = [
+    "let r: u16 = u16.from(c);",
+    "let r: usize = usize.from(c);",
+    "let r: u8 = u8.fromLossy(c);",
+    "let r: f64 = f64.from(c);",
+  ];
+
+  for (let statement in statements) {
+    assert(checkCodes("", "let main(c: char): unit \{ {statement} }") == "T0059");
+  }
+}
+
+// A suffixed literal has its own type: `from` converts it like any value of
+// that type (06 §15.09).
+test "acceptsASuffixedLiteralConvertedFromItsOwnType" {
+  let source = "let main() \{ let a: f64 = f64.from(0.1f32); let b = i64.from(5i32); let c: u64 = u64.from(7u8); }";
+  assert(checkCodes("", source) == "");
+}
+
+// A literal with a part is a `String` (06 §15.09.05), lent to a read `str`
+// parameter for the call like any temporary; a plain literal is a `str` and
+// never passes as an owned `String`.
+test "acceptsAnInterpolatedLiteralWhereAStrIsRead" {
+  let source = "let make(): String \{ return String.from(\"made\"); } let main(): i32 \{ let x = 1; print(\"\{x} done\"); print(make()); return 0; }";
+  assert(checkCodes("", source) == "");
+  assert(checkCodes("", "let take(move s: String): unit \{ } let main(): i32 \{ take(\"done\"); return 0; }") == "T0002");
+}
+
+test "rejectsCheckedNegOnAFloat" {
+  assert(checkCodes("", "let main(x: f32): unit \{ let r = x.checkedNeg(); }") == "T0006");
+}
+
+test "acceptsALiteralInAVariantFixedByALaterUse" {
+  let source = "let main(): Option<i64> \{ let v = Option.Some \{ value: 41; }; let y: Option<i64> = v; return y; }";
+  assert(checkCodes("", source) == "");
+}
+
+test "acceptsALiteralFromAClosureFixedByALaterCall" {
+  let source = "let main(): i64 \{ let f = () => \{ return 41; }; let y: i64 = f(); return y; }";
+  assert(checkCodes("", source) == "");
+}
+
+test "acceptsALiteralFromASpawnedClosureFixedByItsJoin" {
+  let source = "let main(): i64 \{ let h = Thread.spawn(move () => \{ return 41; }); return JoinHandle.join(move h); }";
+  assert(checkCodes("", source) == "");
+}
+
+test "acceptsALiteralArgumentTypedByAClosureParameter" {
+  let source = "let total(values: Slice<i64>): i64 \{ return Slice.fold(values, 0, (sum: i64, x: i64) => \{ return sum + x; }); }";
+  assert(checkCodes("", source) == "");
+}
+
+test "rejectsALiteralOutOfRangeForItsLaterType" {
+  let source = "let main(): Option<u8> \{ let v = Option.Some \{ value: 300; }; let y: Option<u8> = v; return y; }";
+  assert(checkCodes("", source) == "T0029");
+}
+
+test "acceptsALiteralArmTypedByAnotherArm" {
+  let source = "let pick(o: Option<i64>): i64 \{ let got = match (o) \{ Option.None => \{ 0 } Option.Some \{ value } => \{ value } }; return got; }";
+  assert(checkCodes("", source) == "");
+}
+
+// 06 §15.09 "Literal typing", rule 1: a negative literal arm takes its type
+// from another arm, as a positive one does.
+test "acceptsANegativeLiteralArmAfterACall" {
+  let source = "let twice(n: i64): i64 \{ return n * 2; }\nlet main(): i64 \{\n  let flag = true;\n  let byte = match (flag) \{\n    true => \{ twice(3) }\n    false => \{ -1 }\n  };\n  let other = match (flag) \{\n    true => \{ -2 }\n    false => \{ twice(3) }\n  };\n  return byte + other;\n}";
+  assert(checkCodes("", source) == "");
+}
+
+test "acceptsALiteralExpressionLentToAReadOfANumber" {
+  // A parameter of an open `T` reads its argument, so it wants `&T`: `-1.0`
+  // and `1 + 1` take the number's type, as a bare `1.0` does.
+  let source = "let id<T>(x: T): unit \{ }\nlet main(): i32 \{\n  id::<f64>(-1.0);\n  id::<f64>(1.0 + 1.0);\n  id::<i64>(-1);\n  id::<i64>(1 + 1);\n  return 0;\n}";
+  assert(checkCodes("", source) == "");
+}
+
+test "rejectsAnIntegerWhereAFloatIsExpectedWithTheConversion" {
+  // 02 §07.06.11: the repair writes `from`, or `fromLossy` when some integer
+  // of the type is no float of that width.
+  let diagnostics = checkSource("", "let side(area: i32, big: i64): unit \{ let a: f64 = Math.sqrt(area); let b: f64 = Math.sqrt(big); }");
+  let mut repairs = String.new();
+
+  for (let diagnostic in diagnostics) {
+    if (diagnostic.code == "T0002") {
+      for (let repair in diagnostic.repairs) {
+        for (let edit in repair.edits) {
+          if (String.len(repairs) > 0) {
+            String.push(mut repairs, ",");
+          }
+
+          String.push(mut repairs, edit.replacement);
+        }
+      }
+    }
+  }
+
+  assert(repairs == "f64.from(area),f64.fromLossy(big)");
+}
+
+test "rejectsAnIntegerForAFloatBoundWithAHint" {
+  let diagnostics = checkSource("", "let main(): i32 \{ let n: i32 = 4; let r = Math.sqrt(n); return 0; }");
+  let mut hinted = false;
+
+  for (let diagnostic in diagnostics) {
+    if (diagnostic.code == "T0037" && diagnostic.message.contains("f64.from(n)")) {
+      hinted = true;
+    }
+  }
+
+  assert(hinted);
+}
+
+// An `if` value whose branches are number literals takes a generic read
+// parameter as a lone literal does (06 §15.09), in a call and in a part.
+test "acceptsLiteralIfBranchesForAGenericReadParameter" {
+  let source = "let main(): i32 \{ let n = 12; let a = String.of(if (n > 9) \{ 1 } else if (n > 5) \{ 2 } else \{ 0 }); let b = \"\{if (n > 9) \{ 1.5 } else \{ 0.25 }}\"; print(a); print(b); return 0; }";
+  assert(checkCodes("", source) == "");
+}
+
+// Integer literals must fit their type.
+test "rejectsIntegerLiteralsOutsideTheirTypeRange" {
+  let literals: Array<str, 13> = [
+    "300i8",
+    "-129i8",
+    "128i8",
+    "256u8",
+    "0x1FFu8",
+    "0b1_0000_0000u8",
+    "-1u32",
+    "99999999999",
+    "2147483648",
+    "65536u16",
+    "18446744073709551616u64",
+    "340282366920938463463374607431768211456u128",
+    "9223372036854775808isize",
+  ];
+
+  for (let literal in literals) {
+    assert(checkCodes("", valueSource(literal)) == "T0029");
+  }
+}
+
+test "acceptsIntegerLiteralsAtTheirTypeLimits" {
+  let literals: Array<str, 19> = [
+    "127i8",
+    "-128i8",
+    "255u8",
+    "0xFFu8",
+    "0b1111_1111u8",
+    "0o377u8",
+    "-0u32",
+    "2147483647",
+    "-2147483648",
+    "65535u16",
+    "-32768i16",
+    "4294967295u32",
+    "18446744073709551615u64",
+    "-9223372036854775808i64",
+    "340282366920938463463374607431768211455u128",
+    "-170141183460469231731687303715884105728i128",
+    "170141183460469231731687303715884105727i128",
+    "18446744073709551615usize",
+    "-9223372036854775808isize",
+  ];
+
+  for (let literal in literals) {
+    assert(checkCodes("", valueSource(literal)) == "");
+  }
+}
+
+test "rejectsTheLimitsOfEveryIntegerType" {
+  let fits: Array<str, 24> = [
+    "127i8",
+    "-128i8",
+    "32767i16",
+    "-32768i16",
+    "2147483647i32",
+    "-2147483648i32",
+    "9223372036854775807i64",
+    "-9223372036854775808i64",
+    "170141183460469231731687303715884105727i128",
+    "-170141183460469231731687303715884105728i128",
+    "9223372036854775807isize",
+    "-9223372036854775808isize",
+    "255u8",
+    "-0u8",
+    "65535u16",
+    "-0u16",
+    "4294967295u32",
+    "-0u32",
+    "18446744073709551615u64",
+    "-0u64",
+    "340282366920938463463374607431768211455u128",
+    "-0u128",
+    "18446744073709551615usize",
+    "-0usize",
+  ];
+
+  let outside: Array<str, 24> = [
+    "-129i8",
+    "128i8",
+    "-32769i16",
+    "32768i16",
+    "-2147483649i32",
+    "2147483648i32",
+    "-9223372036854775809i64",
+    "9223372036854775808i64",
+    "-170141183460469231731687303715884105729i128",
+    "170141183460469231731687303715884105728i128",
+    "-9223372036854775809isize",
+    "9223372036854775808isize",
+    "-1u8",
+    "256u8",
+    "-1u16",
+    "65536u16",
+    "-1u32",
+    "4294967296u32",
+    "-1u64",
+    "18446744073709551616u64",
+    "-1u128",
+    "340282366920938463463374607431768211456u128",
+    "-1usize",
+    "18446744073709551616usize",
+  ];
+  for (let literal in fits) {
+    assert(checkCodes("", valueSource(literal)) == "");
+  }
+
+  for (let literal in outside) {
+    assert(checkCodes("", valueSource(literal)) == "T0029");
+  }
+}

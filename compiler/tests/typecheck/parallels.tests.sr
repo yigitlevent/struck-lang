@@ -1,0 +1,99 @@
+import driver:test_helpers(checkCodes, checkSource);
+
+
+// `parallel for` (03 §10.02): its sources and the control flow its body
+// may not have.
+
+let cask(): str {
+  return "table Cask \{ v: usize; }";
+}
+
+test "acceptsParallelForOverEachSource" {
+  let bodies: Array<str, 7> = [
+    "let n: usize = 4; parallel for (let i in 0..n) \{ let x = i; }",
+    "let t: Table<Cask> = Table.new(); parallel for (let r in Table.rows(t)) \{ let x = r.v; }",
+    "let mut t: Table<Cask> = Table.new(); parallel for (let r in Table.rowsMut(mut t)) \{ r.v = 1; }",
+    "let v: Vec<i64> = Vec.new(); parallel for (let x in Slice.sequence(v)) \{ let y = x; }",
+    "let mut v: Vec<i64> = Vec.new(); parallel for (let x in Slice.sequenceMut(mut v)) \{ x = 1; }",
+    "let v: Vec<i64> = Vec.new(); parallel for (let c in Slice.chunks(v, 2)) \{ let n = Slice.len(c); }",
+    "let mut v: Vec<i64> = Vec.new(); parallel for (let c in Slice.chunksMut(mut v, 2)) \{ c[0] = 1; }",
+  ];
+
+  for (let body in bodies) {
+    assert(checkCodes(cask(), "let main() \{ {body} }") == "");
+  }
+}
+
+test "rejectsParallelForOverALazySequenceOfUnknownLength" {
+  let bodies: Array<str, 2> = [
+    "let mut v: Vec<i64> = Vec.new(); parallel for (let x in Vec.drain(mut v)) \{ let y = x; }",
+    "let v: Vec<i64> = Vec.new(); parallel for (let x in v) \{ let y = x; }",
+  ];
+
+  for (let body in bodies) {
+    let diagnostics = checkSource("", "let main() \{ {body} }");
+    assert(Vec.len(diagnostics) == 1);
+    assert(diagnostics[0].code == "T0081");
+    // The message names a way out.
+    assert(diagnostics[0].message.contains("Slice.chunks"));
+  }
+}
+
+test "rejectsReturnInParallelFor" {
+  let source = "let main(): usize \{ let n: usize = 4; parallel for (let i in 0..n) \{ if (i == 2) \{ return i; } } return 0; }";
+  assert(checkCodes("", source) == "T0082");
+}
+
+test "rejectsTryLeavingParallelFor" {
+  let source = "let parse(n: usize): Result<usize, bool> \{ parallel for (let i in 0..n) \{ let x = Result.Ok \{ value: i; } |> try; } return Result.Ok \{ value: n; }; }";
+  assert(checkCodes("", source) == "T0082");
+}
+
+test "acceptsReturnAndTryInsideALambdaInParallelFor" {
+  let source = "let main() \{ let n: usize = 4; parallel for (let i in 0..n) \{ let f = (x: usize) => \{ return x + 1; }; let y = f(i); } }";
+  assert(checkCodes("", source) == "");
+}
+
+test "rejectsParallelForReadingAValueThatIsNotSync" {
+  let cases: Array<(str, str, str), 2> = [
+    ("let shared = Rc.new(one);", "let seen = shared;", "Rc<i64>` is not `Sync`"),
+    ("let shared = RefCell.new(one);", "let seen = shared.borrow();", "RefCell<i64>` is not `Sync`"),
+  ];
+
+  for (let (setup, read, missing) in cases) {
+    let diagnostics = checkSource("", "let main() \{ let one: i64 = 1; {setup}parallel for (let i in 0..4) \{ {read} } }");
+    let mut count = 0;
+
+    for (let diagnostic in diagnostics) {
+      if (diagnostic.code == "T0079") {
+        count = count + 1;
+        assert(diagnostic.message.contains(missing));
+        assert(diagnostic.message.contains("a `parallel for` reading `shared`"));
+        assert(diagnostic.primary.endByte - diagnostic.primary.startByte == 8);
+      }
+    }
+
+    assert(count == 1);
+  }
+}
+
+test "rejectsParallelForWritingElementsThatAreNotSend" {
+  let source = "let fill(mut out: Vec<Rc<i64>>, n: usize) \{ parallel for (let i in 0..n) \{ out[i] = Rc.new(1); } }";
+  let diagnostics = checkSource("", source);
+  let mut count = 0;
+
+  for (let diagnostic in diagnostics) {
+    if (diagnostic.code == "T0079") {
+      count = count + 1;
+      assert(diagnostic.message.contains("Rc<i64>` is not `Send`"));
+      assert(diagnostic.message.contains("a `parallel for` writing `out[i]`"));
+    }
+  }
+
+  assert(count == 1);
+}
+
+test "acceptsParallelForReadingAnArcAndLockingAMutex" {
+  let source = "let main(): i64 \{ let shared = Arc.new(Count \{ v: 1; }); let total = Mutex.new(Count \{ v: 0; }); parallel for (let i in 0..4) \{ let mut g = total.lock(); g.v = g.v + shared.v; } let g = total.lock(); return g.v; }";
+  assert(checkCodes("type Count = \{ v: i64; }", source) == "");
+}

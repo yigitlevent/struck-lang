@@ -1,0 +1,69 @@
+import driver:test_helpers(checkSource, codes);
+
+
+// A derived trait's method or bound on a type without it names the part that
+// blocks it (01 §05.04.07).
+
+let plain(): str {
+  return "@dyn trait Area = \{ let area(this): f32; } type Plain = \{ value: i32; shape: Box<dyn Area>; }";
+}
+
+// Forty records, each holding the one before it twice: a walk that decides
+// each part again takes 2^40 steps (01 §05.04.07, 03 §10.01).
+let doublingTypes(bottom: str): String {
+  let mut types = "type T0 = \{ x: {bottom}; }\n";
+
+  for (let level in 1..41) {
+    let below = level - 1;
+    types = "{types}type T{level} = \{ a: T{below}; b: T{below}; }\n";
+  }
+
+  return types;
+}
+
+// The message of the one diagnostic with `code`.
+let message(source: str, code: str): String {
+  let diagnostics = checkSource(plain(), source);
+  let mut found: Vec<String> = Vec.new();
+
+  for (let diagnostic in diagnostics) {
+    if (diagnostic.code == code) {
+      Vec.push(mut found, diagnostic.message.clone());
+    }
+  }
+
+  assert(Vec.len(found) == 1);
+  return found[0].clone();
+}
+
+test "rejectsADerivedMethodOnATypeWithoutIt" {
+  let clone = message("let f(p: Plain): Plain \{ return p.clone(); }", "T0006");
+  assert(clone.endsWith("; `main:Plain` has no `Clone`: its field `shape` (`core:Box<dyn Area, core:Global>`) has none"));
+  let eq = message("let f(a: Plain, b: Plain): bool \{ return Plain.eq(a, b); }", "T0006");
+  assert(eq.contains("`main:Plain` has no `Eq`: its field `shape`"));
+}
+
+test "rejectsADerivedBoundATypeLacks" {
+  let bound = message("let largest<T: Ord>(a: T, b: T): bool \{ return a < b; } let f(a: Plain, b: Plain): bool \{ return largest(a, b); }", "T0037");
+  assert(bound.endsWith("of `largest`: its field `shape` (`core:Box<dyn Area, core:Global>`) has none"));
+}
+
+// A field that is missing, not a derived method, says nothing more.
+test "rejectsAMissingFieldWithNoDerivedNote" {
+  let missing = message("let f(p: Plain): i32 \{ return p.count; }", "T0006");
+  assert(missing == "type `main:Plain` has no field `count`");
+}
+
+test "acceptsDerivedEqForTypesThatShareTheirPartsAtOnce" {
+  let started = Instant.now();
+  let diagnostics = checkSource(doublingTypes("i32"), "let same(a: T40, b: T40): bool \{ return a == b; }");
+  assert(codes(diagnostics) == "");
+  assert(started.elapsed().asMillis() < 5000);
+}
+
+test "rejectsDerivedEqForTypesThatShareAPartWithoutIt" {
+  let doubling = doublingTypes("Box<dyn Area>");
+  let types = "@dyn trait Area = \{ let area(this): f32; }\n{doubling}";
+  let diagnostics = checkSource(types, "let same(a: T40, b: T40): bool \{ return a == b; }");
+  assert(Vec.len(diagnostics) == 1);
+}

@@ -1,0 +1,382 @@
+// Pipeline-directed names (06 §15.08): a stage whose callee is an
+// unqualified name found nowhere in scope calls the function of that name
+// in the namespace of the piped value's type. The stage is checked as the
+// call `Owner.name(...)`, and `elaborate` writes it so.
+import project:prelude(preludeModule);
+import typecheck(isPreludeType, methodOwner, methodOwnerFor, unwrapPointerType, unwrapReferenceType);
+
+// A callee that keeps nothing: the stage's piped type is read through every
+// type that reads through.
+let keepsNothing(key: SymbolKey): bool {
+  return false;
+}
+
+// The piped value without the `mut` or `move` mark a stage's `$` gave it:
+// its type picks the namespace.
+let unmarked(left: Expression): View<Expression> {
+  if (left.kind is Unary { operator, operand }) {
+    if (operator == UnaryOperator.Mut || operator == UnaryOperator.Move) {
+      return operand;
+    }
+  }
+
+  return left;
+}
+
+let stageCallee(stage: Expression): View<Expression> {
+  if (stage.kind is Call { callee, arguments: _ }) {
+    return callee;
+  }
+
+  return stage;
+}
+
+let stageName(stage: Expression): Option<String> {
+  let callee = stageCallee(stage);
+  let kind: View<ExpressionKind> = callee.kind;
+
+  if (kind is Name { name }) {
+    return Option.Some { value: name.clone() };
+  }
+
+  return Option.None;
+}
+
+// The arguments the stage writes: those of its call, none for a stage
+// written as a bare name.
+let writtenArguments(stage: Expression): Vec<Expression> {
+  let kind: View<ExpressionKind> = stage.kind;
+
+  if (kind is Call { callee: _, arguments }) {
+    return arguments.clone();
+  }
+
+  return Vec.new();
+}
+
+// Whether `kind` is a name.
+let isNameKind(kind: ExpressionKind): bool {
+  if (kind is Name { name: _ }) {
+    return true;
+  }
+
+  return false;
+}
+
+// Whether `expression` is a `$`.
+let isPlaceholderKind(expression: Expression): bool {
+  let kind: View<ExpressionKind> = expression.kind;
+
+  if (kind is Placeholder) {
+    return true;
+  }
+
+  return false;
+}
+
+// `, and `Vec` and `Slice` have no function `name``, for R0005.
+let namespacesSearched(searched: Vec<SymbolKey>, name: str): String {
+  let mut names: Vec<String> = Vec.new();
+
+  for (let key in searched) {
+    Vec.push(mut names, "`{key.name}`");
+  }
+
+  let count = Vec.len(names);
+
+  if (count == 0) {
+    return String.new();
+  }
+
+  if (count == 1) {
+    let only = names[0].clone();
+    return ", and {only} has no function `{name}`";
+  }
+
+  let mut rest = String.new();
+  let mut index: usize = 0;
+
+  while (index + 1 < count) {
+    if (index > 0) {
+      String.push(mut rest, ", ");
+    }
+
+    String.push(mut rest, names[index]);
+    index = index + 1;
+  }
+
+  let last = names[count - 1].clone();
+  return ", and {rest} and {last} have no function `{name}`";
+}
+
+impl TypeChecker = {
+  let inferOpenStage(mut this, project: ResolvedProject, moduleIndex: usize, left: Expression, stage: Expression, expected: Option<Type>): Option<Type> {
+    let module: View<ResolvedModule> = project.modules[moduleIndex];
+    let callee = stageCallee(stage);
+    let calleeKind: View<ExpressionKind> = callee.kind;
+
+    if (!isNameKind(calleeKind)) {
+      return Option.None;
+    }
+
+    if (!OrderedSet.contains(project.openStages, module.key(callee.id))) {
+      return Option.None;
+    }
+
+    let probe = unmarked(left);
+    let probeKey = module.key(probe.id);
+    let piped = this.inferExpression(project, moduleIndex, probe, Option.None);
+    let count = Vec.len(this.output.expressions);
+
+    // The value is checked once: its stage's call reads this type.
+    if (count > 0 && this.output.expressions[count - 1].node == probeKey) {
+      let _ = Vec.remove(mut this.output.expressions, count - 1);
+    }
+
+    let _ = UnorderedMap.remove(mut this.output.expressionTypes, probeKey);
+    let _ = UnorderedMap.insert(mut this.state.pretyped, probeKey, piped.clone());
+    let keeps = keepsNothing;
+    let resolved = unwrapPointerType(this.resolveType(project, piped.clone()), keeps);
+
+    if (resolved is Variable { id: _ }) {
+      let result = this.freshVariable();
+      let deferredStage = DeferredStage { left: left.clone(); stage: stage.clone(); expected: expected.clone() };
+
+      Vec.push(mut this.deferred.fieldConstraints, FieldConstraint {
+        moduleIndex: moduleIndex;
+        receiver: piped.clone();
+        result: result.clone();
+        name: String.new();
+        span: callee.span;
+        typeQualifier: false;
+        call: Option.None;
+        stage: Option.Some { value: Box.new(move deferredStage) };
+      });
+      return Option.Some { value: result };
+    }
+
+    return Option.Some { value: this.inferStageCall(project, moduleIndex, left, stage, piped, expected) };
+  }
+
+  let checkDeferredStage(mut this, project: ResolvedProject, moduleIndex: usize, stage: DeferredStage, piped: Type, result: Type): unit {
+    let module: View<ResolvedModule> = project.modules[moduleIndex];
+    let keeps = keepsNothing;
+    let resolved = unwrapPointerType(this.resolveType(project, piped.clone()), keeps);
+    let mut ty: Type = Type.Error;
+
+    if (resolved is Variable { id: _ }) {
+      let name = Option.unwrapOr(stageName(stage.stage), String.new());
+      let message = "cannot infer the type of the value piped into `{name}`; give it a type";
+      this.error("T0003", move message, module.source.range(stageCallee(stage.stage).span));
+      let _ = UnorderedMap.remove(mut this.state.pretyped, module.key(unmarked(stage.left).id));
+    }
+    else {
+      ty = this.inferStageCall(project, moduleIndex, stage.left, stage.stage, piped.clone(), stage.expected.clone());
+    }
+
+    let range = module.source.range(stage.stage.span);
+    let _ = this.unify(project, result.clone(), ty.clone(), range.clone(), "pipeline stage");
+  }
+
+  let inferStageCall(mut this, project: ResolvedProject, moduleIndex: usize, left: Expression, stage: Expression, piped: Type, expected: Option<Type>): Type {
+    let module: View<ResolvedModule> = project.modules[moduleIndex];
+    let callee = stageCallee(stage);
+    let name = Option.unwrapOr(stageName(stage), String.new());
+    let key = module.key(callee.id);
+    let probeKey = module.key(unmarked(left).id);
+    let written = writtenArguments(stage);
+    let lookup = this.stageLookup(project, piped.clone(), name);
+    let mut ty: Type = Type.Error;
+
+    if (lookup is Found { key: owner }) {
+      let entry = this.pipelineName(project, moduleIndex, key, stage, owner.clone());
+      let qualifier = Expression {
+        id: entry.qualifier;
+        kind: ExpressionKind.Name { name: entry.owner.name.clone() };
+        span: callee.span;
+      };
+      let qualified = Expression {
+        id: callee.id;
+        kind: ExpressionKind.Field { value: Box.new(move qualifier); name: name.clone() };
+        span: callee.span;
+      };
+      let mut arguments = written.clone();
+      let mut slot: Option<usize> = Option.None;
+      let mut index: usize = 0;
+
+      while (Option.isNone(slot) && index < Vec.len(arguments)) {
+        if (isPlaceholderKind(arguments[index])) {
+          slot = Option.Some { value: index };
+        }
+
+        index = index + 1;
+      }
+
+      if (slot is .Some { value: at }) {
+        arguments[at] = left.clone();
+      }
+      else {
+        Vec.insert(mut arguments, 0, left.clone());
+      }
+
+      let mut callId = stage.id;
+
+      if (entry.call is .Some { value: made }) {
+        callId = made;
+      }
+
+      let call = Expression {
+        id: callId;
+        kind: ExpressionKind.Call { callee: Box.new(qualified.clone()); arguments: arguments.clone() };
+        span: stage.span;
+      };
+      let mark = this.pipedMark(project, moduleIndex, left, stage);
+      let outer = this.state.pipedMark.clone();
+      this.state.pipedMark = mark;
+      ty = this.inferCall(project, moduleIndex, call, qualified, arguments, expected.clone());
+      this.state.pipedMark = outer;
+    }
+    else if (lookup is Missing { searched, withoutType: skipped }) {
+      let range = module.source.range(callee.span);
+
+      if (skipped is .Some { value: owner }) {
+        let message = "`{owner.name}.{name}` doesn't take a `{owner.name}` first, so it can't be a stage for one; call it as `{owner.name}.{name}(...)`";
+        this.error("T0085", move message, move range);
+      }
+      else {
+        let searchedText = namespacesSearched(searched.clone(), name);
+        let message = "name `{name}` is not declared{searchedText}";
+        this.error("R0005", move message, move range);
+      }
+
+      let _ = this.inferExpression(project, moduleIndex, left, Option.None);
+
+      for (let argument in written) {
+        if (!isPlaceholderKind(argument)) {
+          let _ = this.inferExpression(project, moduleIndex, argument, Option.None);
+        }
+      }
+    }
+
+    let _ = UnorderedMap.remove(mut this.state.pretyped, probeKey);
+    return ty;
+  }
+
+  let stageLookup(this, project: ResolvedProject, piped: Type, name: str): Lookup {
+    let keeps = (key: SymbolKey) => this.hasMethod(key, name);
+    let resolved = unwrapPointerType(this.resolveType(project, piped.clone()), keeps);
+    let declares = (key: SymbolKey, member: str) => this.hasMethod(key, member);
+    let found = methodOwnerFor(resolved, name, declares);
+    let .Some { value: own } = found else {
+      return Lookup.Missing { searched: Vec.new(); withoutType: Option.None };
+    };
+    let mut owners: Vec<SymbolKey> = Vec.new();
+    Vec.push(mut owners, own.clone());
+
+    if (isPreludeType(own, "Vec") || isPreludeType(own, "Array")) {
+      let mut path: Vec<String> = Vec.new();
+      Vec.push(mut path, String.from(preludeModule()));
+      Vec.push(mut owners, SymbolKey { module: path; name: String.from("Slice"); kind: SymbolKind.Type });
+    }
+    else if (isPreludeType(own, "String")) {
+      if (methodOwner(Type.Str) is .Some { value: text }) {
+        Vec.push(mut owners, text.clone());
+      }
+    }
+
+    let mut skipped: Option<SymbolKey> = Option.None;
+
+    for (let owner in owners) {
+      if (this.hasMethod(owner, name)) {
+        if (this.takesItsTypeFirst(owner, name)) {
+          return Lookup.Found { key: owner.clone() };
+        }
+
+        if (Option.isNone(skipped)) {
+          skipped = Option.Some { value: owner.clone() };
+        }
+      }
+    }
+
+    return Lookup.Missing { searched: owners; withoutType: skipped };
+  }
+
+  let takesItsTypeFirst(this, owner: SymbolKey, name: str): bool {
+    let key = owner.member(name, SymbolKind.Method);
+
+    if (OrderedMap.contains(this.declarations.methodReceivers, key.clone())) {
+      return true;
+    }
+
+    let .Some { value: ty } = OrderedMap.get(this.declarations.globalTypes, key) else { return false; };
+
+    if (ty is Function { parameters, result: _ }) {
+      if (Vec.len(parameters) > 0) {
+        let first = unwrapReferenceType(parameters[0].clone());
+
+        if (methodOwner(first) is .Some { value: found }) {
+          return found == owner;
+        }
+      }
+    }
+
+    return false;
+  }
+
+  let pipelineName(mut this, project: ResolvedProject, moduleIndex: usize, key: NodeKey, stage: Expression, owner: SymbolKey): PipelineName {
+    let mut reused: Option<PipelineName> = Option.None;
+
+    if (OrderedMap.get(this.output.pipelineNames, key) is .Some(existing)) {
+      if (existing.owner == owner) {
+        reused = Option.Some { value: existing.clone() };
+      }
+    }
+
+    let entry: PipelineName = match (reused) {
+      | Some { value } => {
+          value
+        }
+      | None => {
+          this.freshPipelineName(project, moduleIndex, stage, owner.clone())
+        }
+    };
+    let module: View<ResolvedModule> = project.modules[moduleIndex];
+    let _ = OrderedMap.insert(mut this.references.qualifiers, module.key(entry.qualifier), ReferenceTarget.Global { key: entry.owner.clone() });
+    let _ = OrderedMap.insert(mut this.output.pipelineNames, key, entry.clone());
+    return entry;
+  }
+
+  let freshPipelineName(mut this, project: ResolvedProject, moduleIndex: usize, stage: Expression, owner: SymbolKey): PipelineName {
+    let qualifier = this.freshNode(project, moduleIndex);
+    let mut call: Option<NodeId> = Option.None;
+    let kind: View<ExpressionKind> = stage.kind;
+
+    if (!(kind is Call { callee: _, arguments: _ })) {
+      call = Option.Some { value: this.freshNode(project, moduleIndex) };
+    }
+
+    return PipelineName {
+      range: project.modules[moduleIndex].source.range(stageCallee(stage).span);
+      owner: owner.clone();
+      qualifier: qualifier;
+      call: call;
+    };
+  }
+
+  let freshNode(mut this, project: ResolvedProject, moduleIndex: usize): NodeId {
+    let module: View<ResolvedModule> = project.modules[moduleIndex];
+
+    if (!UnorderedMap.contains(this.state.nextNodes, module.id)) {
+      let _ = UnorderedMap.insert(mut this.state.nextNodes, module.id, module.ast.nodeCount);
+    }
+
+    let mut id: u32 = module.ast.nodeCount;
+
+    if (UnorderedMap.getMut(mut this.state.nextNodes, module.id) is .Some(next)) {
+      id = next;
+      next = next + 1;
+    }
+
+    return NodeId.from(id);
+  }
+}

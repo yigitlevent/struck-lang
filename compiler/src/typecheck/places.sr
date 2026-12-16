@@ -1,0 +1,517 @@
+import typecheck(isPreludeType, methodOwner, readThrough, unwrapReferenceType);
+
+impl ReceiverFacts = {
+  let node(this): NodeKey {
+    return this.node;
+  }
+}
+
+// Whether `expression` is a `*operand`.
+let isDereference(expression: Expression): bool {
+  let kind: View<ExpressionKind> = expression.kind;
+
+  if (kind is .Unary { operator: operator, operand: _ }) {
+    return operator == UnaryOperator.Dereference;
+  }
+
+  return false;
+}
+
+impl TypeChecker = {
+  let methodOwnerFor(this, ty: Type, name: str): Option<SymbolKey> {
+    let .Some { value: owner } = methodOwner(ty) else {
+      return Option.None;
+    };
+
+    if (owner.kind != SymbolKind.Variant) {
+      return Option.Some { value: owner };
+    }
+
+    let .Some { value: split } = owner.splitMember() else {
+      return Option.Some { value: owner };
+    };
+
+    let (parent, _) = split.clone();
+    let union = SymbolKey { module: owner.module.clone(); name: parent; kind: SymbolKind.Type };
+
+    if (!this.hasMethod(owner.clone(), name) && this.hasMethod(union.clone(), name)) {
+      return Option.Some { value: union };
+    }
+
+    return Option.Some { value: owner };
+  }
+
+  let isMutablePlace(this, project: ResolvedProject, module: ResolvedModule, expression: Expression): bool {
+    return Option.isNone(this.placeWriteProblem(project, module, expression));
+  }
+
+  // Why `expression` can't be written through, or none if it can.
+  //
+  // A place is writable if it is a mutable binding, or if a step
+  // dereferences a `&mut` reference (explicitly or automatically) and no
+  // later step goes through a `&` reference. Steps are checked from the
+  // outermost inward, so the first reference met is the latest one.
+  let placeWriteProblem(this, project: ResolvedProject, module: ResolvedModule, expression: Expression): Option<String> {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    if (kind is .Name { name: name }) {
+      let mut mutable = false;
+
+      if (this.references.get(project.referenceIndex, module.key(expression.id)) is .Some { value: target }) {
+        if (target is .Local { name: _, declaration: _, node: node }) {
+          if (OrderedMap.get(this.state.localMutability, node) is .Some { value: found }) {
+            mutable = found;
+          }
+        }
+        else if (target is .Global { key: key }) {
+          if (OrderedMap.get(this.declarations.globalMutability, key.clone()) is .Some { value: found }) {
+            mutable = found;
+          }
+        }
+      }
+
+      if (mutable) {
+        return Option.None;
+      }
+
+      return Option.Some { value: "`{name}` is not declared `mut`" };
+    }
+
+    if (kind is .Field { value: value, name: name }) {
+      return this.accessWriteProblem(project, module, value, Option.Some { value: name.clone() }, false);
+    }
+
+    if (kind is .Index { value: value, index: _ }) {
+      return this.accessWriteProblem(project, module, value, Option.None, true);
+    }
+
+    if (kind is .Unary { operator: operator, operand: operand }) {
+      if (operator == UnaryOperator.Dereference) {
+        if (this.referenceMutability(project, module, operand) is .Some { value: mutable }) {
+          if (mutable) {
+            return Option.None;
+          }
+
+          return Option.Some { value: this.sharedReference(project, module, operand) };
+        }
+
+        // A box's value is writable when the box is; an `Rc`'s is shared
+        // (02 §06.04).
+        if (this.readThroughExpression(project, module, operand) is .Some { value: writable }) {
+          if (writable) {
+            return this.placeWriteProblem(project, module, operand);
+          }
+
+          return Option.Some { value: this.sharedReference(project, module, operand) };
+        }
+
+        return Option.Some { value: String.from("only a reference can be dereferenced") };
+      }
+    }
+
+    return Option.Some { value: String.from("the target is not a place") };
+  }
+
+  // The write problem of a field or index access of `value`: `field` is
+  // the field's name for a field access; `indexed` marks an index.
+  let accessWriteProblem(this, project: ResolvedProject, module: ResolvedModule, value: Expression, field: Option<String>, indexed: bool): Option<String> {
+    // `g[i] = v` calls `IndexMut.indexMut` on a user type.
+    if (indexed) {
+      if (UnorderedMap.get(this.output.expressionTypes, module.key(value.id)) is .Some { value: found }) {
+        let problem = this.indexWriteProblem(project, found.clone());
+
+        if (Option.isSome(problem)) {
+          return problem;
+        }
+      }
+    }
+
+    if (this.pointerMutability(project, module, value, field) is .Some { value: mutable }) {
+      if (mutable) {
+        return Option.None;
+      }
+
+      return Option.Some { value: this.sharedReference(project, module, value) };
+    }
+
+    return this.placeWriteProblem(project, module, value);
+  }
+
+  // How the impl method `name` of `receiver`'s type takes `this`.
+  let implReceiverMode(this, receiver: Type, name: str): Option<ReceiverMode> {
+    let .Some(owner) = this.methodOwnerFor(receiver, name) else {
+      return Option.None;
+    };
+
+    if (OrderedMap.get(this.declarations.methodReceivers, owner.intoMember(name, SymbolKind.Method)) is .Some { value: mode }) {
+      return Option.Some { value: mode };
+    }
+
+    return Option.None;
+  }
+
+  // Whether `receiver.name(…)` on a `String` runs the `this` method `name`
+  // of `str`: `String` has no `this` method of that name, and the `String`
+  // is read as its text (02 §07.06.15).
+  let reachesTextMethod(this, receiver: Type, name: str): bool {
+    if (receiver is .Named { key: key, arguments: _ }) {
+      return isPreludeType(key, "String") && Option.isNone(this.implReceiverMode(receiver, name)) && Option.isSome(this.implReceiverMode(Type.Str, name));
+    }
+
+    return false;
+  }
+
+  // Reports `r.unit()` where `unit` takes no `this` (T0099, 06 §15.06 "The
+  // declaration decides the call form"); the repair writes the type in
+  // place of the receiver, proven when dropping the receiver drops nothing
+  // it runs.
+  let checkReceiverTaken(mut this, project: ResolvedProject, moduleIndex: usize, value: Expression, receiver: Type, name: str): unit {
+    if (Option.isSome(this.implReceiverMode(receiver, name))) {
+      return;
+    }
+
+    if (receiver is .Named { key: key, arguments: _ }) {
+      let module = project.modules[moduleIndex];
+      let range = module.source.range(value.span);
+      let mut diagnostic = Diagnostic.error("T0099", "`{name}` takes no `this`: call it through its type, `{key.name}.{name}(…)`", range.clone());
+      let valueKind: View<ExpressionKind> = value.kind;
+      let certainty = if (valueKind is .Name { name: _ }) {
+        RepairCertainty.Proven
+      }
+      else {
+        RepairCertainty.Suggested
+      };
+      let mut edits: Vec<TextEdit> = Vec.new();
+      Vec.push(mut edits, TextEdit { range: range; replacement: key.name.clone() });
+      Vec.push(mut diagnostic.repairs, Repair { label: "write `{key.name}.{name}`"; certainty: certainty; edits: edits });
+      Vec.push(mut this.output.diagnostics, move diagnostic);
+    }
+  }
+
+  // Reports a `mut this` call on a receiver that can't be written. A
+  // temporary (a call's result) may be borrowed mutably; a place must be a
+  // `mut` binding or reached through a `&mut` reference.
+  let checkMutableReceiver(mut this, project: ResolvedProject, moduleIndex: usize, value: Expression, name: str): unit {
+    if (this.reportKeyColumnWrite(project, moduleIndex, value)) {
+      return;
+    }
+
+    let facts = this.receiverFacts(project, moduleIndex, value);
+    this.reportMutableReceiver(project, facts, name);
+  }
+
+  // What `reportMutableReceiver` needs about `value`, taken while the
+  // expression is at hand; its type may be fixed later.
+  let receiverFacts(this, project: ResolvedProject, moduleIndex: usize, value: Expression): ReceiverFacts {
+    let module = project.modules[moduleIndex];
+    let kind: View<ExpressionKind> = value.kind;
+    let isPlace = kind is .Name { name: _ } || kind is .Field { value: _, name: _ } || kind is .Index { value: _, index: _ } || isDereference(value);
+    let placeProblem = if (isPlace) {
+      this.placeWriteProblem(project, module, value)
+    }
+    else {
+      Option.None
+    };
+
+    return ReceiverFacts {
+      node: module.key(value.id);
+      range: module.source.range(value.span);
+      shared: this.sharedReference(project, module, value);
+      placeProblem: placeProblem;
+    };
+  }
+
+  // T0073 when a `mut this` method's receiver can't be borrowed mutably: a
+  // shared reference, or a place that can't be written.
+  let reportMutableReceiver(mut this, project: ResolvedProject, facts: ReceiverFacts, name: str): unit {
+    // A direct `drop` call is already O0009.
+    if (name == "drop") {
+      return;
+    }
+
+    let mut reference: Option<bool> = Option.None;
+
+    if (UnorderedMap.get(this.output.expressionTypes, facts.node) is .Some { value: found }) {
+      reference = this.referenceThroughBoxes(project, this.resolveType(project, found), Keeps.Method { name: String.from(name) });
+    }
+
+    let mut problem: Option<String> = Option.None;
+
+    if (reference is .Some { value: mutable }) {
+      if (!mutable) {
+        problem = Option.Some { value: facts.shared.clone() };
+      }
+    }
+    else {
+      problem = facts.placeProblem.clone();
+    }
+
+    if (problem is .Some { value: text }) {
+      this.error("T0073", "`{name}` takes `mut this`, but {text}", facts.range.clone());
+    }
+  }
+
+  // Some(mutable) if `expression` has a reference type.
+  let referenceMutability(this, project: ResolvedProject, module: ResolvedModule, expression: Expression): Option<bool> {
+    if (UnorderedMap.get(this.output.expressionTypes, module.key(expression.id)) is .Some { value: found }) {
+      let resolved = this.resolveType(project, found);
+
+      if (resolved is .Reference { mutable: mutable, target: _ }) {
+        return Option.Some { value: mutable };
+      }
+    }
+
+    return Option.None;
+  }
+
+  // Some(mutable) if `expression` reaches its target through a reference:
+  // its own type, or one held in a box it is followed through. A type that
+  // has the field `field` itself keeps it.
+  let pointerMutability(this, project: ResolvedProject, module: ResolvedModule, expression: Expression, field: Option<String>): Option<bool> {
+    if (UnorderedMap.get(this.output.expressionTypes, module.key(expression.id)) is .Some { value: found }) {
+      let keeps = if (field is .Some { value: name }) {
+        Keeps.Field { name: name.clone() }
+      }
+      else {
+        Keeps.Nothing
+      };
+
+      return this.referenceThroughBoxes(project, this.resolveType(project, found), keeps);
+    }
+
+    return Option.None;
+  }
+
+  let sharedReference(this, project: ResolvedProject, module: ResolvedModule, expression: Expression): String {
+    let mut text = String.from("the value");
+
+    if (module.source.slice(expression.span) is .Some { value: written }) {
+      text = String.from(written);
+    }
+
+    if (UnorderedMap.get(this.output.expressionTypes, module.key(expression.id)) is .Some { value: found }) {
+      let resolved = this.resolveType(project, found);
+
+      if (this.shares(project, unwrapReferenceType(resolved), Keeps.Nothing)) {
+        return "`{text}` shares its value with its other owners; use `Rc.getMut` or a `RefCell` to change it";
+      }
+    }
+
+    return "`{text}` is a shared reference";
+  }
+
+  // Whether `expression` is a place in a global, and whether that global is
+  // `let mut`: none for any other expression.
+  let globalPlaceMutability(this, project: ResolvedProject, module: ResolvedModule, expression: Expression): Option<bool> {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    if (kind is .Name { name: _ }) {
+      if (this.references.get(project.referenceIndex, module.key(expression.id)) is .Some { value: target }) {
+        if (target is .Global { key: key }) {
+          if (OrderedMap.get(this.declarations.globalMutability, key.clone()) is .Some { value: mutable }) {
+            return Option.Some { value: mutable };
+          }
+        }
+      }
+
+      return Option.None;
+    }
+
+    if (kind is .Field { value: value, name: _ }) {
+      return this.globalPlaceMutability(project, module, value);
+    }
+
+    if (kind is .Index { value: value, index: _ }) {
+      return this.globalPlaceMutability(project, module, value);
+    }
+
+    return Option.None;
+  }
+
+  // Whether `expression` is a place in a module-level `let` that is not
+  // `mut`: `greeting`, `config.name`. A shared borrow may take it (01
+  // §04.01); a `let mut` global is read and written by threads, so it
+  // isn't one.
+  let isImmutableGlobalPlace(this, project: ResolvedProject, module: ResolvedModule, expression: Expression): bool {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    if (kind is .Name { name: _ }) {
+      if (this.references.get(project.referenceIndex, module.key(expression.id)) is .Some { value: target }) {
+        if (target is .Global { key: key }) {
+          if (OrderedMap.get(this.declarations.globalMutability, key.clone()) is .Some { value: mutable }) {
+            let writable: bool = mutable;
+            return !writable;
+          }
+        }
+      }
+
+      return false;
+    }
+
+    if (kind is .Field { value: value, name: _ }) {
+      return this.isImmutableGlobalPlace(project, module, value);
+    }
+
+    if (kind is .Index { value: value, index: _ }) {
+      return this.isImmutableGlobalPlace(project, module, value);
+    }
+
+    return false;
+  }
+
+  let isLocalPlace(this, project: ResolvedProject, module: ResolvedModule, expression: Expression): bool {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    if (kind is .Name { name: _ }) {
+      if (this.references.get(project.referenceIndex, module.key(expression.id)) is .Some { value: target }) {
+        return target is .Local { name: _, declaration: _, node: _ };
+      }
+
+      return false;
+    }
+
+    if (kind is .Field { value: value, name: _ }) {
+      return this.isLocalPlace(project, module, value);
+    }
+
+    if (kind is .Index { value: value, index: _ }) {
+      return this.isLocalPlace(project, module, value);
+    }
+
+    if (kind is .Unary { operator: operator, operand: operand }) {
+      if (operator == UnaryOperator.Dereference) {
+        return this.isLocalPlace(project, module, operand);
+      }
+    }
+
+    return false;
+  }
+
+  // Some(writable) when `expression` is a type that reads through to its
+  // value, a `Box` or an `Rc` (02 §06.04).
+  let readThroughExpression(this, project: ResolvedProject, module: ResolvedModule, expression: Expression): Option<bool> {
+    if (UnorderedMap.get(this.output.expressionTypes, module.key(expression.id)) is .Some { value: found }) {
+      let resolved = this.resolveType(project, found);
+
+      if (resolved is .Named { key: key, arguments: _ }) {
+        return readThrough(key);
+      }
+    }
+
+    return Option.None;
+  }
+
+  // Whether the type `key` has the member `keeps` names.
+  // `unwrapPointerType`, with `keeps` naming the member that stops it.
+  let unwrapPointerTypeFor(this, project: ResolvedProject, ty: Type, keeps: Keeps): Type {
+    let mut current: Type = unwrapReferenceType(ty);
+    let mut more = true;
+
+    while (more) {
+      more = false;
+
+      if (current is Named { key, arguments }) {
+        if (Option.isSome(readThrough(key.clone())) && !this.keepsMember(project, keeps, key.clone()) && Vec.len(arguments) > 0) {
+          let first: Type = arguments[0].clone();
+          let stays = first is DynamicFunction { parameters: _, result: _, effects: _, capabilities: _ } || first is DynamicTrait { traitKey: _, arguments: _, associated: _, effects: _, capabilities: _ } || first is Variable { id: _ };
+
+          if (!stays) {
+            current = unwrapReferenceType(first);
+            more = true;
+          }
+        }
+      }
+    }
+
+    return current;
+  }
+
+  let keepsMember(this, project: ResolvedProject, keeps: Keeps, key: SymbolKey): bool {
+    if (keeps is .Method { name: name }) {
+      return this.hasMethod(key, name);
+    }
+
+    if (keeps is .Field { name: name }) {
+      return this.hasField(project, key, name);
+    }
+
+    return false;
+  }
+
+  // The mutability of the reference `start` is, or that the boxes `start`
+  // is followed through hold (02 §06.02): none when no reference is
+  // reached. A type `keeps` names has the member itself, so it isn't
+  // followed.
+  let referenceThroughBoxes(this, project: ResolvedProject, start: Type, keeps: Keeps): Option<bool> {
+    let mut ty = start.clone();
+    let mut result: Option<bool> = Option.None;
+    let mut more = true;
+
+    while (more) {
+      more = false;
+      let current = ty.clone();
+
+      if (current is .Reference { mutable: mutable, target: target }) {
+        result = Option.Some { value: mutable && !this.shares(project, target, keeps) };
+      }
+      else if (current is .Named { key: key, arguments: arguments }) {
+        // A row view reaches its fields as a reference would (02 §07.02).
+        if (isPreludeType(key, "Row")) {
+          result = Option.Some { value: false };
+        }
+        else if (isPreludeType(key, "RowMut")) {
+          result = Option.Some { value: true };
+        }
+        else if (Vec.len(arguments) > 0 && !this.keepsMember(project, keeps, key)) {
+          match (readThrough(key)) {
+            | Some { value: writable } => {
+              if (writable) {
+                ty = arguments[0].clone();
+                more = true;
+              }
+              else {
+                // An `Rc`'s value is shared, as through `&T` (02 §06.04).
+                result = Option.Some { value: false };
+              }
+            }
+            | None => {}
+          };
+        }
+      }
+    }
+
+    return result;
+  }
+
+  // Whether `start`, followed through its boxes, is an `Rc`, whose value is
+  // shared (02 §06.04).
+  let shares(this, project: ResolvedProject, start: Type, keeps: Keeps): bool {
+    let mut ty = start.clone();
+    let mut answer = false;
+    let mut more = true;
+
+    while (more) {
+      more = false;
+      let current = ty.clone();
+
+      if (current is .Named { key: key, arguments: arguments }) {
+        if (Vec.len(arguments) > 0 && !this.keepsMember(project, keeps, key)) {
+          match (readThrough(key)) {
+            | Some { value: writable } => {
+              if (writable) {
+                ty = arguments[0].clone();
+                more = true;
+              }
+              else {
+                answer = true;
+              }
+            }
+            | None => {}
+          };
+        }
+      }
+    }
+
+    return answer;
+  }
+}

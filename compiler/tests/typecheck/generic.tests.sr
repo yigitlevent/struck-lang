@@ -1,0 +1,332 @@
+import driver:test_helpers(checkCodes, checkSource, codes, mainRoot, checkRoot);
+
+
+// Generic functions, types, impls and bounds (01 §05.05), and the
+// instantiations the checker records.
+
+let genericTypes(): str {
+  return "type Pair<T, U = i32> = \{ first: T; second: U; } type Maybe<T> = | Some \{ value: T } | Nothing; @dyn trait Area = \{ let area(this): f32; } type Plain = \{ value: i32; shape: Box<dyn Area>; }";
+}
+
+let traits(): str {
+  return "type Circle = \{ radius: f32; } type Counter = \{ count: i32; } type Meters = \{ value: f32; } trait Shape2d = \{ let area(this): f32; } trait Stream = \{ type Item; let next(mut this): Option<Self.Item>; } trait Convert<T> = \{ let from(move value: T): Self; }";
+}
+
+let genericImpls(): str {
+  return "type Pair<T> = \{ a: T; b: T; } trait Echo = \{ let echo(this): char; } trait Loud = \{ let loud(this): char; } impl<T> Pair<T> = \{ let first(move this: Self): T; let make(move a: T, move b: T): Self; let pick<U>(this, move other: U): U; } impl i32 = \{ when Echo; } impl<T: Echo> Pair<T> = \{ when Echo; } impl<T: Echo> T = \{ when Loud; }";
+}
+
+let genericImplBodies(): str {
+  return "impl<T> Pair<T> = \{ let first(move this: Self) \{ return this.a; } let make(a, b) \{ return Pair \{ a: a; b: b; }; } let pick<U>(this, other) \{ return other; } } impl i32 = \{ when Echo \{ let echo(this) \{ return 'n'; } } } impl<T: Echo> Pair<T> = \{ when Echo \{ let echo(this) \{ return this.a.echo(); } } } impl<T: Echo> T = \{ when Loud \{ let loud(this) \{ return this.echo(); } } } let print<T: Echo>(value: T): char \{ return value.echo(); }";
+}
+
+let inference(): str {
+  return "type Color = | Red | Green; type Maybe<T> = | Some \{ value: T } | None; type Other = | Thing; trait Echo = \{ let echo(this): char; } impl i32 = \{ when Echo; }";
+}
+
+let inferenceBodies(): str {
+  return "impl i32 = \{ when Echo \{ let echo(this) \{ return 'n'; } } } let applyTo<T, F: Fn(move T) -> T>(move f: F, move x: T): T \{ return f(move x); } let id<T>(move x: T): T \{ return x; } let takeM(move m: Maybe<i32>): i32 \{ return 0; }";
+}
+
+let expect(types: str, source: str, expected: str): unit {
+  assert(checkCodes(types, source) == expected);
+}
+
+// The type arguments of each recorded instantiation of the generic named
+// `name`.
+let instantiationsOf(checked: TypeCheckOutput, name: str): Vec<Vec<Type>> {
+  let mut found: Vec<Vec<Type>> = Vec.new();
+
+  for (let instantiation in OrderedSet.items(checked.instantiations)) {
+    let generic: View<Generic> = instantiation.generic;
+
+    if (generic is Generic.Symbol { key: key }) {
+      if (key.name == name) {
+        Vec.push(mut found, instantiation.arguments.clone());
+      }
+    }
+  }
+
+  return found;
+}
+
+// Whether `ty` holds a type parameter anywhere.
+let holdsParameter(ty: Type): bool {
+  if (ty is Type.Parameter) {
+    return true;
+  }
+
+  if (ty is Type.Named { arguments: arguments }) {
+    for (let argument in arguments) {
+      if (holdsParameter(argument.clone())) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+test "acceptsGenericFunctionsAndTypes" {
+  let source = "let first<T, U>(move pair: Pair<T, U>): T \{ return pair.first; } let identity<T>(move value: T): T \{ return value; } let larger<T: Ord + Copy>(a: T, b: T): T \{ if (a < b) \{ return b; } return a; } let unwrapOr<T>(move maybe: Maybe<T>, move fallback: T): T \{ return match (maybe) \{ Maybe.Some s => \{ s.value } Maybe.Nothing => \{ fallback } }; } let main(): i32 \{ let pair: Pair<i32> = \{ first: 1; second: 2; }; let inferred = Pair \{ first: true; second: 3u8; }; let flag: bool = first(move inferred); let some: Maybe<i32> = Maybe.Some \{ value: 5; }; let none: Maybe<bool> = Maybe.Nothing; let fallback = unwrapOr(move none, flag); let n = identity(7) + larger(1, 2) + identity::<i32>(3) + unwrapOr(move some, 0); return first(move pair) + n; }";
+  assert(checkCodes(genericTypes(), source) == "");
+}
+
+test "rejectsAGenericBodyUsingABoundItDoesNotDeclare" {
+  let diagnostics = checkSource("", "let larger<T>(move a: T, move b: T): bool \{ return a < b; }");
+  assert(codes(diagnostics) == "T0036");
+  assert(diagnostics[0].message.contains("T: Ord"));
+}
+
+test "rejectsATypeParameterUsedAsAConcreteType" {
+  assert(checkCodes("", "let bad<T>(move value: T): i32 \{ return value; }") == "T0002");
+}
+
+test "rejectsAnAmbiguousGenericCallAndNamesTheTurbofish" {
+  let diagnostics = checkSource("", "let make<T>(): i32 \{ return 1; } let main(): i32 \{ return make(); }");
+  assert(codes(diagnostics) == "T0003");
+  assert(diagnostics[0].message.contains("make::<"));
+  assert(checkCodes("", "let make<T>(): i32 \{ return 1; } let main(): i32 \{ return make::<bool>(); }") == "");
+}
+
+test "rejectsWrongGenericArgumentCounts" {
+  expect(genericTypes(), "let take(x: Pair<i32, i32, i32>) \{ }", "T0035");
+  expect(genericTypes(), "let take(x: Pair) \{ }", "T0035");
+  expect(genericTypes(), "let take(x: Plain<i32>) \{ }", "T0035");
+  expect("", "let take(x: i32<u8>) \{ }", "T0035");
+  expect("", "let identity<T>(move value: T): T \{ return value; } let main(): i32 \{ return identity::<i32, bool>(1); }", "T0035");
+  expect("", "let one(): i32 \{ return 1; } let main(): i32 \{ return one::<i32>(); }", "T0035");
+}
+
+test "rejectsMismatchedGenericArguments" {
+  expect(genericTypes(), "let main() \{ let p: Pair<i32> = Pair \{ first: true; second: 1; }; }", "T0002");
+  expect(genericTypes(), "let main() \{ let m: Maybe<i32> = Maybe.Some \{ value: true; }; }", "T0002");
+  expect(genericTypes(), "let main(move a: Pair<i32>) \{ let b: Pair<bool> = a; }", "T0002");
+  expect(genericTypes(), "let main(move a: Maybe<i32>) \{ let b: Maybe<u8> = a; }", "T0002");
+}
+
+test "rejectsAGenericFunctionWithoutAFullSignature" {
+  expect("", "let identity<T>(value): T \{ return value; }", "T0038");
+  expect("", "let identity<T>(move value: T) \{ return value; }", "T0038");
+}
+
+// 02 §06.01 rule 5: user types can't hold references, through generics either.
+test "rejectsAUserGenericTypeHoldingAReference" {
+  expect(genericTypes(), "let main(value: i32) \{ let r: View<i32> = value; let p = Pair \{ first: r; second: 1; }; }", "T0024");
+  expect(genericTypes(), "let take(move pair: Pair<View<i32>>) \{ }", "T0024");
+  expect("type Holder<T> = \{ value: T; } type Outer = \{ inner: Holder<View<i32>>; }", "let main() \{ }", "T0024");
+}
+
+// A field's type is checked once, at its declaration, whether or not code
+// uses the field.
+test "rejectsAGenericFieldTypeOnceAtItsDeclaration" {
+  let wrap = "{genericTypes()}type Wrap = \{ pair: Pair<i32, i32, i32>; }";
+  expect(wrap, "let take(wrap: Wrap) \{ wrap.pair; wrap.pair; }", "T0035");
+  expect(wrap, "", "T0035");
+
+  let sorted = "{genericTypes()}type Sorted<T: Ord> = \{ value: T; } type Wrap = \{ sorted: Sorted<UnorderedSet<i32>>; }";
+  expect(sorted, "let take(wrap: Wrap) \{ UnorderedSet.len(wrap.sorted.value); UnorderedSet.len(wrap.sorted.value); }", "T0037");
+
+  let generic = "{genericTypes()}type Sorted<T: Ord> = \{ value: T; } type Wrap<T> = \{ sorted: Sorted<T>; }";
+  expect(generic, "let take(move wrap: Wrap<i32>) \{ wrap.sorted; }", "T0037");
+}
+
+// One ambiguity is one error, and it names the turbofish.
+test "rejectsAnAmbiguousGenericCallIntoALetOnce" {
+  expect("", "let make<T>(): i32 \{ return 1; } let main() \{ let made = make(); }", "T0003");
+
+  let diagnostics = checkSource("", "let make<T>(): T \{ return make(); } let main() \{ let made = make(); }");
+  assert(codes(diagnostics) == "T0003");
+  assert(diagnostics[0].message.contains("make::<"));
+}
+
+// A generic type value whose arguments nothing fixes is ambiguous too.
+test "rejectsAGenericTypeValueWithUnfixedArguments" {
+  let diagnostics = checkSource(genericTypes(), "let main() \{ Maybe.Nothing; }");
+  assert(codes(diagnostics) == "T0003");
+  assert(diagnostics[0].message.contains("Maybe<"));
+  expect(genericTypes(), "let main() \{ let x = Maybe.Nothing; }", "T0003");
+  expect(genericTypes(), "let main() \{ let x: Maybe<i32> = Maybe.Nothing; }", "");
+}
+
+// Each instantiation is recorded once, by structure.
+test "acceptsRecordingEqualInstantiationsOnceAndDifferentOnesApart" {
+  let root = mainRoot("", "let id<T>(move x: T): T \{ return x; } let main() \{ let a = id(1i32); let b = id(2i32); let c = id(true); }");
+  let (resolved, checked) = checkRoot(root);
+  assert(Vec.len(checked.diagnostics) == 0);
+  assert(Vec.len(instantiationsOf(checked, "id")) == 2);
+}
+
+// Uses inside a generic body are recorded with the arguments of each
+// instantiation of that body, not with its type parameters.
+test "acceptsRecordingTheInstantiationsAGenericBodyReaches" {
+  let types = "type Pair<T, U = i32> = \{ first: T; second: U; } type Wrap<T> = \{ pair: Pair<T>; }";
+  let source = "let inner<T>(move x: T): T \{ return x; } let outer<T>(move x: T): T \{ return inner(move x); } let hold(move w: Wrap<bool>) \{ } let main() \{ let a = outer(1i32); }";
+  let (resolved, checked) = checkRoot(mainRoot(types, source));
+  assert(Vec.len(checked.diagnostics) == 0);
+
+  let inner = instantiationsOf(checked, "inner");
+  assert(Vec.len(inner) == 1);
+  assert(inner[0][0] is Type.Integer);
+
+  let pairs = instantiationsOf(checked, "Pair");
+  assert(Vec.len(pairs) == 1);
+  assert(pairs[0][0] is Type.Bool);
+
+  for (let instantiation in OrderedSet.items(checked.instantiations)) {
+    for (let argument in instantiation.arguments) {
+      assert(!holdsParameter(argument.clone()));
+    }
+  }
+}
+
+// Polymorphic recursion has no end of instantiations, so lowering can't
+// make them all: it is an error at the recursive call, naming the type
+// that grows.
+test "rejectsPolymorphicRecursionAtTheRecursiveCall" {
+  let source = "let grow<T>(move x: T): i32 \{ return grow(Pair \{ first: x; second: 1; }); } let main(): i32 \{ return grow(1i32); }";
+  let (resolved, checked) = checkRoot(mainRoot("type Pair<T, U = i32> = \{ first: T; second: U; }", source));
+  assert(Vec.len(checked.diagnostics) == 1);
+  assert(checked.diagnostics[0].code == "T0071");
+  assert(checked.diagnostics[0].message.contains("Pair<T, i32>`"));
+
+  let call = Option.unwrap(source.find("grow(Pair"));
+  assert(usize.fromLossy(checked.diagnostics[0].primary.startByte) == call);
+
+  // A recursion that keeps its type arguments has an end.
+  let again = "let count<T>(move x: T, n: i32): i32 \{ if (n == 0) \{ return 0; } return count(move x, n - 1) + 1; } let main(): i32 \{ return count(true, 3); }";
+  let (resolvedAgain, checkedAgain) = checkRoot(mainRoot("", again));
+  assert(Vec.len(checkedAgain.diagnostics) == 0);
+}
+
+test "acceptsImplsOfOneGenericTraitPickedByArgumentType" {
+  let types = "{traits()}impl Meters = \{ when Convert<f32> \{ } } impl Meters = \{ when Convert<bool> \{ } }";
+  let source = "impl Meters = \{ when Convert<f32> \{ let from(value) \{ return \{ value: value }; } } } impl Meters = \{ when Convert<bool> \{ let from(value) \{ if (value) \{ return \{ value: 1.0 }; } return \{ value: 0.0 }; } } } let both<T>(flag: bool, size: f32): T where T: Convert<bool> + Convert<f32> \{ if (flag) \{ return T.from(size); } return T.from(flag); } let main(): f32 \{ let short = Meters.from(1.5); let flagged = Meters.from(true); let picked: Meters = both(false, 2.0); return short.value + flagged.value + picked.value; }";
+  expect(types, source, "");
+}
+
+test "acceptsGenericImplsGenericMethodsAndBlanketImpls" {
+  let source = "{genericImplBodies()}let main(): i32 \{ let p: Pair<i32> = Pair \{ a: 1; b: 2; }; let q = Pair.make(true, false); let flag: bool = q.first(); let s: char = p.pick('x'); let t = p.pick::<bool>(true); let shown: char = p.echo(); let five: i32 = 5; let loud: char = five.loud(); let louder: char = p.loud(); let printed: char = print(p); let nested: Pair<Pair<i32>> = Pair.make(move p, Pair \{ a: 3; b: 4; }); let deep: char = print(nested); return nested.first().first(); }";
+  expect(genericImpls(), source, "");
+}
+
+test "rejectsGenericImplCallsWhoseBoundsMiss" {
+  let source = "{genericImplBodies()}let main(): i32 \{ let p: Pair<bool> = Pair \{ a: true; b: false; }; let s = p.echo(); let flag = true; let t = flag.loud(); let u = print(p); return 0; }";
+  let diagnostics = checkSource(genericImpls(), source);
+  assert(codes(diagnostics) == "T0037,T0037,T0037");
+  assert(diagnostics[0].message.contains("`bool` does not satisfy the bound `T: Echo`"));
+}
+
+test "acceptsGenericTraitMethodsThroughImplsAndBounds" {
+  let types = "trait Mapper = \{ let map<U>(this, move value: U): U; } impl i32 = \{ when Mapper \{ let map<U>(this, move value: U): U; } }";
+  let source = "impl i32 = \{ when Mapper \{ let map<U>(this, value) \{ return value; } } } let through<M: Mapper>(m: M): bool \{ return m.map(true); } let main(): bool \{ let five: i32 = 5; let s: char = five.map('s'); let b = five.map::<bool>(false); return through(five); }";
+  expect(types, source, "");
+}
+
+test "rejectsOverlappingGenericImpls" {
+  let types = "type Pair<T> = \{ a: T; b: T; } type Wrap<T> = \{ v: T; } trait Marker = \{} trait Tag = \{} impl i32 = \{ when Marker; } impl<T> T = \{ when Marker; } impl Pair<i32> = \{ when Tag; } impl<T> Pair<T> = \{ when Tag; } impl<T> Wrap<T> = \{ when Tag; } impl i32 = \{ when Tag; }";
+  let diagnostics = checkSource(types, "");
+  assert(codes(diagnostics) == "T0047,T0047");
+  assert(diagnostics[0].message.contains("overlaps"));
+}
+
+test "acceptsWherePredicatesOnOtherTypes" {
+  let types = "{genericImpls()}impl<T> Pair<T> = \{ when Ord \{ } }";
+  let source = "{genericImplBodies()}impl<T> Pair<T> = \{ when Ord \{ let cmp(this, other) \{ return Ordering.Equal; } } } let both<T>(p: Pair<T>): char where Pair<T>: Echo \{ return p.echo(); } let order<T>(a: Pair<T>, b: Pair<T>): Ordering where Pair<T>: Ord \{ return a.cmp(b); } let main(): char \{ let p: Pair<i32> = Pair \{ a: 1; b: 2; }; let o = order(p, p); return both(p); }";
+  expect(types, source, "");
+}
+
+test "rejectsArgumentsAWherePredicateMisses" {
+  let source = "{genericImplBodies()}let both<T>(p: Pair<T>): char where Pair<T>: Echo \{ return p.echo(); } let main(): char \{ let p: Pair<bool> = Pair \{ a: true; b: false; }; return both(p); }";
+  let diagnostics = checkSource(genericImpls(), source);
+  assert(codes(diagnostics) == "T0037");
+  assert(diagnostics[0].message.contains("Pair<bool>"));
+}
+
+test "rejectsAGenericMethodInADynTrait" {
+  let diagnostics = checkSource("@dyn trait Echo = \{ let echo<T>(this, x: T): char; }", "");
+  assert(codes(diagnostics) == "T0050");
+  assert(diagnostics[0].message.contains("generic"));
+}
+
+test "acceptsCopyForAGenericTypeAtCopyArguments" {
+  let types = "type Wrap<T> = \{ v: T; } impl<T: Copy> Wrap<T> = \{ when Copy; }";
+  expect(types, "let twice<T: Copy>(value: T): T \{ return value; } let main(w: Wrap<i32>): i32 \{ return twice(w).v; }", "");
+}
+
+test "rejectsCopyForAGenericTypeWithoutACopyBound" {
+  let types = "type Wrap<T> = \{ v: T; } impl<T: Copy> Wrap<T> = \{ when Copy; } type Bad<T> = \{ v: T; } impl<T> Bad<T> = \{ when Copy; } type Ticket = \{ id: i32; }";
+  expect(types, "let twice<T: Copy>(value: T): T \{ return value; } let main(move w: Wrap<Ticket>): i32 \{ return twice(move w).v.id; }", "T0037,T0052");
+}
+
+// Generic impls.
+test "acceptsTheGenericImplCandidateWhoseBoundsHold" {
+  let types = "type Pair<T> = \{ a: T; b: T; } trait Echo = \{ let echo(this): char; } trait Num = \{} trait Convert<U> = \{ let convert(this): U; } impl i32 = \{ when Echo; } impl bool = \{ when Num; } impl<T: Echo> Pair<T> = \{ when Convert<char>; } impl<T: Num> Pair<T> = \{ when Convert<bool>; }";
+  let source = "impl i32 = \{ when Echo \{ let echo(this) \{ return 'n'; } } } impl bool = \{ when Num; } impl<T: Echo> Pair<T> = \{ when Convert<char> \{ let convert(this) \{ return this.a.echo(); } } } impl<T: Num> Pair<T> = \{ when Convert<bool> \{ let convert(this) \{ return true; } } } let main(): bool \{ let p: Pair<i32> = Pair \{ a: 1; b: 2; }; let s = p.convert(); let t: char = s; let q: Pair<bool> = Pair \{ a: true; b: false; }; let b = q.convert(); return b; }";
+  expect(types, source, "");
+}
+
+test "rejectsGenericImplMethodsWhoseBoundsNoCandidateMeets" {
+  let types = "type Pair<T> = \{ a: T; b: T; } trait Echo = \{ let echo(this): char; } trait Num = \{} trait Loud = \{ let loud(this): char; } trait Convert<U> = \{ let convert(this): U; } impl<T: Echo> T = \{ when Loud; } impl<T: Echo> Pair<T> = \{ when Convert<char>; } impl<T: Num> Pair<T> = \{ when Convert<bool>; }";
+  let source = "impl<T: Echo> T = \{ when Loud \{ let loud(this) \{ return this.echo(); } } } impl<T: Echo> Pair<T> = \{ when Convert<char> \{ let convert(this) \{ return this.a.echo(); } } } impl<T: Num> Pair<T> = \{ when Convert<bool> \{ let convert(this) \{ return true; } } } let shout<T>(x: T): char \{ return x.loud(); } let main(): i32 \{ let p: Pair<char> = Pair \{ a: 'a'; b: 'b'; }; let s: char = p.convert(); return 0; }";
+  let diagnostics = checkSource(types, source);
+  assert(codes(diagnostics) == "T0036,T0037");
+  assert(diagnostics[1].message.contains("Pair<char>` does not satisfy the bounds of any impl with `convert`: `T: Echo` in `Convert<char>`, `T: Num` in `Convert<bool>`"));
+}
+
+test "acceptsGenericCallArgumentsTypedByTheExpectedResult" {
+  let source = "{inferenceBodies()}let a(): u8 \{ let x: u8 = id(1); return x; } let b(): u8 \{ return id(id(200)); }";
+  expect(inference(), source, "");
+}
+
+// An operator finds a generic impl of a user type at the instance it is
+// used with.
+test "acceptsAnOperatorThroughAGenericImpl" {
+  let types = "type Tagged<T> = \{ value: T; } impl<T: Ord> Tagged<T> = \{ when Ord; }";
+  let source = "impl<T: Ord> Tagged<T> = \{ when Ord \{ let cmp(this, other) \{ return this.value.cmp(other.value); } } } let main(move a: Tagged<i32>, move b: Tagged<i32>): bool \{ return a < b; }";
+  expect(types, source, "");
+}
+
+// A generic trait, and a type with two impls of it: the call picks the
+// impl by its argument, inherited or not.
+test "acceptsAnInheritedMethodOfAGenericTrait" {
+  let types = "type Meters = \{ value: f32; } trait Grow<T> = \{ let grow(this, move by: T): f32; let growTwice(this, move by: T): f32 \{ return this.grow(move by) * 2.0; } } impl Meters = \{ when Grow<f32> \{ } } impl Meters = \{ when Grow<bool> \{ } }";
+  let source = "impl Meters = \{ when Grow<f32> \{ let grow(this, by) \{ return this.value + by; } } } impl Meters = \{ when Grow<bool> \{ let grow(this, by) \{ return this.value; } } } let main(): f32 \{ let m: Meters = \{ value: 1.0; }; return m.growTwice(1.5) + m.growTwice(true); }";
+  expect(types, source, "");
+}
+
+test "acceptsAnInheritedMethodOfAGenericImpl" {
+  let types = "type Pair<T> = \{ a: T; b: T; } trait Echo = \{ let echo(this): i32; let shown(this): i32 \{ return this.echo() + 1; } } impl i32 = \{ when Echo; } impl<T: Echo> Pair<T> = \{ when Echo; }";
+  let source = "impl i32 = \{ when Echo \{ let echo(this) \{ return 1; } } } impl<T: Echo> Pair<T> = \{ when Echo \{ let echo(this) \{ return this.a.echo() + this.b.echo(); } } } let main(): i32 \{ let p: Pair<i32> = \{ a: 1; b: 2; }; return p.shown(); }";
+  expect(types, source, "");
+}
+
+// A method's turbofish writes its own type parameters only: the receiver
+// gives its impl's (06 §15.08).
+test "rejectsAMethodCallWithAHintForItsOwnTypeParameters" {
+  let types = "type Boxed<T> = \{ value: T; } impl<T> Boxed<T> = \{ let pick<U>(b: Self): i32; }";
+  let source = "impl<T> Boxed<T> = \{ let pick<U>(b) \{ return 1; } } let main(): i32 \{ let b = Boxed \{ value: 1 }; return Boxed.pick(b); }";
+  let diagnostics = checkSource(types, source);
+  assert(codes(diagnostics) == "T0003");
+  assert(diagnostics[0].message.contains("pick::<_>("));
+}
+
+// 02 §06.01.07: a view of a view is a view, so `Fn(View<T>)` with
+// `T = str` is `Fn(str)`, which `String.len` is.
+test "acceptsAStrFunctionWhereABoundViewsAStr" {
+  expect("", "let main(): usize \{ let names: Vec<str> = Vec.from([\"ab\"]); let c = Slice.map(names, String.len); return c[0]; }", "");
+}
+
+// 02 §06.01.07: a `str` parameter takes a view, and a generic call's
+// `str` is a view already, so the call's result isn't unwrapped to `str`.
+test "acceptsAGenericCallGivingAStrToAStrParameter" {
+  expect("", "let pick(): Option<str> \{ return Option.Some \{ value: \"a\" }; } let show(text: str) \{} let main() \{ show(Option.unwrapOr(pick(), \"none\")); show(Option.unwrap(pick())); }", "");
+}
+
+// A parameter that reads its argument wants `&T`; a call that only its
+// context types takes `T` and is lent (02 §06.01.06).
+test "acceptsACallTypedByAParameterThatReadsIt" {
+  let types = "trait Zero = \{ let zero(): Self; } type Meters = \{ v: i64; } impl Meters = \{ when Zero; }";
+  let source = "impl Meters = \{ when Zero \{ let zero() \{ return Meters \{ v: 0; }; } } } let make<T: Zero>(): T \{ return T.zero(); } let read<T>(x: T): unit \{ } let near(x: f64, y: f64): bool \{ return x < y; } let main(): i32 \{ read::<Meters>(make()); let close = near(Math.log(Math.e()), 1.0); return 0; }";
+  expect(types, source, "");
+}

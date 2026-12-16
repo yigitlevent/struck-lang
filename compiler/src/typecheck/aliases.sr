@@ -1,0 +1,88 @@
+import typecheck:generics(genericArityMessage, substitute);
+
+// Aliases: `type X = T;` names `T`, and an `X` is a `T` in every position
+// (01 §05.08).
+
+impl TypeChecker = {
+  // The type the alias `key` names, with the arguments `expression` writes
+  // in place of the alias's type parameters: `Pair<i32>` under
+  // `type Pair<T> = (T, T);` is `(i32, i32)`. A wrong argument count is
+  // T0035; an alias that reaches itself (R0029) is the error type.
+  let aliasType(mut this, project: ResolvedProject, module: ResolvedModule, expression: TypeExpression, key: SymbolKey): Type {
+    let .Some(found) = OrderedMap.get(this.declarations.aliases, key.clone()) else { return Type.Error; };
+    let (aliasModuleIndex, aliasDeclaration) = found.clone();
+    let parameterCount = Vec.len(aliasDeclaration.typeParameters);
+
+    if (Vec.len(expression.arguments) != parameterCount) {
+      let message = genericArityMessage(key.name, aliasDeclaration.typeParameters, Vec.len(expression.arguments));
+      this.error("T0035", move message, module.source.range(expression.span));
+      return Type.Error;
+    }
+
+    let mut arguments: Vec<Type> = Vec.new();
+
+    for (let argument in expression.arguments) {
+      Vec.push(mut arguments, this.typeFromExpression(project, module, argument));
+    }
+
+    let ty = this.expandAlias(project, key.clone(), move arguments);
+    OrderedMap.insert(mut this.output.aliasExpansions, module.key(expression.id), ty.clone());
+    return ty;
+  }
+
+  // The type the alias `key` names, with a fresh variable for each of its
+  // type parameters, for a use that leaves them to inference
+  // (`Spot { x: 1 }` under `type Spot = Point;`).
+  let instantiateAlias(mut this, project: ResolvedProject, key: SymbolKey): Type {
+    let mut count: usize = 0;
+
+    if (OrderedMap.get(this.declarations.aliases, key.clone()) is .Some { value: found }) {
+      let (aliasModuleIndex, aliasDeclaration) = found.clone();
+      count = Vec.len(aliasDeclaration.typeParameters);
+    }
+
+    let mut arguments: Vec<Type> = Vec.new();
+    let mut index: usize = 0;
+
+    while (index < count) {
+      Vec.push(mut arguments, this.freshVariable());
+      index = index + 1;
+    }
+
+    return this.expandAlias(project, key, move arguments);
+  }
+
+  // The alias's type with `arguments` for its type parameters, in order.
+  // Its type is converted once, where it is declared; a value of an unsized
+  // type is checked where the alias is used.
+  let expandAlias(mut this, project: ResolvedProject, key: SymbolKey, move mut arguments: Vec<Type>): Type {
+    let .Some(found) = OrderedMap.get(this.declarations.aliases, key.clone()) else { return Type.Error; };
+    let (aliasModule, declaration) = found.clone();
+    let definition: View<TypeDefinition> = declaration.definition;
+    let .Alias { ty: target } = definition else { return Type.Error; };
+
+    if (Slice.contains(this.state.expandingAliases, key.clone())) {
+      return Type.Error;
+    }
+
+    Vec.push(mut this.state.expandingAliases, key.clone());
+    let previous = this.state.namesUnsized;
+    this.state.namesUnsized = true;
+    let named = this.declaredType(project, aliasModule, target);
+    this.state.namesUnsized = previous;
+    Vec.remove(mut this.state.expandingAliases, Vec.len(this.state.expandingAliases) - 1);
+    let declaring = project.modules[aliasModule];
+    let mut map: UnorderedMap<NodeKey, Type> = UnorderedMap.new();
+    let mut index: usize = 0;
+
+    for (let argument in Vec.drain(mut arguments)) {
+      if (index < Vec.len(declaration.typeParameters)) {
+        UnorderedMap.insert(mut map, declaring.key(declaration.typeParameters[index].id), move argument);
+      }
+
+      index = index + 1;
+    }
+
+    return substitute(named, map);
+  }
+}

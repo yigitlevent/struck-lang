@@ -96,6 +96,8 @@ The mistakes that cost the most when porting Rust to `compiler/`. Check with `ta
   - A `mut` binding in a pattern is a writable view, never an owned value. Bind plainly, then `let mut v = x;`.
   - A `match`, `let … else` or `is` on a field of a read value moves its bindings (O0010). Bind the field first: `let kind: View<ExpressionKind> = expression.kind;`, then `match (kind)`.
   - Out of a view, a `String` moves with `.clone()`. The syntax-tree types implement no `Clone`: read them in place, or rebuild the node from its `Copy` fields.
+  - To take a part out of a place you can only change, swap something in: `let old = Mem.replace(mut node.kind, ExpressionKind.Placeholder);`.
+  - A tuple pattern on a view binds views of its parts: `if (entry is (module, declaration))` reads both, with no `.clone()` of the tuple.
 - **Marks.**
   - An argument to a `move` parameter is written `move x` (`this.error(code, message, move range)`, `Vec.push(mut v, move x)`), except a temporary, which takes no mark.
   - `match (move x)` and `return move x` are no forms: write `match (x)` and `return x`.
@@ -109,9 +111,9 @@ The mistakes that cost the most when porting Rust to `compiler/`. Check with `ta
   - A `dyn Fn` states its effects: `dyn Fn(mut Parser) -> Option<T> @effects(alloc)`.
   - A free function passed to a `dyn Fn` parameter is bound to a local first (`let classify = orOperator; f(classify)`): a bare name gives O0004 (row 355). A method path (`Parser.parseUnary`) passes as it is.
   - A `Box<T>` reads as its `T`, and there is no way to take the `T` out.
-- **Library gaps.** There is no `Vec.truncate`, `Vec.pop` or `Option.take`: use `Vec.remove`. Consume a `Vec` with `for (let x in Vec.drain(mut v))`. There is no `Result.unwrapErr`: `match` on the result.
+- **Library gaps.** There is no `usize.max()`. `usize.from` takes no `u32` (T0059): a byte offset becomes a `usize` with `usize.fromLossy`. There is no `Vec.truncate`, `Vec.pop` or `Option.take`: use `Vec.remove`. Consume a `Vec` with `for (let x in Vec.drain(mut v))`. There is no `Result.unwrapErr`: `match` on the result.
 - **Tables.** There is no `static`: a Rust `const` table becomes a function that returns it (`manifestFields()`), and an `include_str!` an `Asset.bytes("stl/…")` of a file the manifest's `assets` lists.
-- **Tests.** `struck test` starts no process, so a test can't run `git` (`Command` gives `NotFound`), and it can't catch a panic: name what replaces such a test in a comment line that starts with the Rust test's camel-case name (`// rejectsAPanic: not ported, …`).
+- **Tests.** `struck test` starts no process, so a test can't run `git` (`Command` gives `NotFound`), and it can't catch a panic: name what replaces such a test in a comment line that starts with the Rust test's camel-case name (`// rejectsAPanic: not ported, …`). A test that checks source uses `driver:test_helpers` (`checkCodes`, `checkSource`, `checkRoot`), which runs the resolver and the type checker. `struck test <file>` checks the whole project first, so one broken test file stops every run.
 - **Modules.**
   - Every method in `src/<path>.sr` needs its signature in an `impl` block of `types/<path>.srd` (R0014).
   - A submodule (`parser:records`) can't read a private field of its parent's type (R0024): make the field `pub`.
@@ -119,7 +121,7 @@ The mistakes that cost the most when porting Rust to `compiler/`. Check with `ta
 - **Syntax.**
   - A statement `match` ends with `};`.
   - `{` in a string literal is `\{`.
-  - Words such as `table`, `copy`, `loop`, `clone` and `export` are keywords and can't name a local or a method.
+  - Words such as `table`, `copy`, `loop`, `clone`, `export`, `schema`, `nominal` and `parallel` are keywords and can't name a local, a method or a file (`parallels.tests.sr`).
   - `_` is no pattern, so a `match` has no catch-all arm: use `is` and `if`/`else`.
 
 ## Docs to update with code

@@ -452,9 +452,9 @@ fn rejects_an_associated_type_binding_that_misses_its_bound() {
          trait Holder = { type Item: Copy; let get(this): Self.Item; }\
          trait Scaled<T: Ord> = { let scale(this): T; }\
          impl Circle = { when Holder { type Item = Circle; } }\
-         impl Circle = { when Scaled<bool>; }",
+         impl Circle = { when Scaled<UnorderedSet<i32>>; }",
         "impl Circle = { when Holder { let get(this) { return { radius: this.radius }; } } }\
-         impl Circle = { when Scaled<bool> { let scale(this) { return true; } } }",
+         impl Circle = { when Scaled<UnorderedSet<i32>> { let scale(this) { return UnorderedSet.new(); } } }",
     );
     assert_eq!(codes(&diagnostics), ["T0037", "T0037"], "{diagnostics:?}");
 }

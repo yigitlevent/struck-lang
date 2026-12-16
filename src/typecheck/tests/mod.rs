@@ -31,6 +31,65 @@ mod traits;
 mod try_operator;
 mod variants_and_patterns;
 
+mod sweep {
+    /// Every test of the type checker has a counterpart in
+    /// `compiler/tests/` (04 §11.01.01).
+    #[test]
+    fn accepts_a_struck_counterpart_of_every_type_checker_test() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let read_folder = |folder: &str, suffix: &str| -> Vec<String> {
+            let mut paths: Vec<_> = std::fs::read_dir(root.join(folder))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.to_string_lossy().ends_with(suffix))
+                .collect();
+            paths.sort();
+            paths
+                .iter()
+                .map(|path| std::fs::read_to_string(path).unwrap())
+                .collect()
+        };
+        let read = |path: &str| std::fs::read_to_string(root.join(path)).unwrap();
+        let mut rust = read_folder("src/typecheck/tests", ".rs");
+        rust.push(read("src/integer/tests.rs"));
+        let mut struck = read_folder("compiler/tests/typecheck", ".tests.sr");
+        struck.push(read("compiler/tests/typecheck.tests.sr"));
+        struck.push(read("compiler/tests/integer.tests.sr"));
+        let rust: Vec<&str> = rust.iter().map(String::as_str).collect();
+        let struck: Vec<&str> = struck.iter().map(String::as_str).collect();
+        let missing = crate::driver::stage_compare::missing_counterparts(&rust, &struck);
+        assert!(
+            missing.is_empty(),
+            "tests with no Struck counterpart: {missing:?}"
+        );
+    }
+
+    use crate::driver::stage::typecheck_text;
+    use crate::driver::stage_compare::{compare_projects, project_inputs, struck_compiler};
+
+    /// The Struck type checker of `compiler/` (04 §11.01.01), built
+    /// natively, gives the output and diagnostics of this one, after its
+    /// elaboration of the tree, on every conformance fixture, package and
+    /// example and on `compiler/`.
+    #[test]
+    fn accepts_the_struck_type_checker_equal_to_this_one() {
+        let Some(compiler) = struck_compiler() else {
+            return;
+        };
+        let roots = project_inputs();
+        let failures = compare_projects(&compiler.path, "typecheck", &roots, |root| {
+            crate::driver::on_large_stack(|| typecheck_text(root))
+        });
+        assert!(
+            failures.is_empty(),
+            "the Struck type checker differs on {} of {} projects:\n{}",
+            failures.len(),
+            roots.len(),
+            failures.join("\n")
+        );
+    }
+}
+
 trait Check {
     /// Runs the full pipeline; the output carries every diagnostic,
     /// including ownership and FFI.

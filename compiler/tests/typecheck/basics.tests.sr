@@ -1,0 +1,77 @@
+import driver:test_helpers(checkCodes, checkRoot, checkSource, freshRoot, hasCode, writeFile);
+
+
+test "acceptsFunctionCallsLocalInferenceAndRecordMethods" {
+  let root = freshRoot("basicsRecordMethods");
+  writeFile(root, "types/main.srd", "type Rectangle = \{ width: f32; }impl Rectangle = \{ let widthValue(this): f32; }");
+  writeFile(root, "src/main.sr", "impl Rectangle = \{ let widthValue(this): f32 \{ return this.width; } }let add(left: i32, right: i32): i32 \{ return left + right; }let readWidth(shape) \{ return shape.widthValue(); }let main(move rect: Rectangle): i32 \{ let result = add(1, 2); let width: f32 = rect.widthValue(); let inferredWidth: f32 = readWidth(move rect); return result; }");
+  let (_, checked) = checkRoot(root);
+  assert(Vec.len(checked.diagnostics) == 0);
+  let mut found = false;
+
+  for (let expression in checked.expressions) {
+    if (expression.ty is Integer { signed: true, bits: 32 }) {
+      found = true;
+    }
+  }
+
+  assert(found);
+  let key = SymbolKey { module: Vec.from([String.from("builtin")]); name: String.from("i32"); kind: SymbolKind.Type; };
+  let looked = OrderedMap.get(checked.symbolTypes, key);
+  assert(looked is Some { value: symbolType } && symbolType is Integer { signed: true, bits: 32 });
+}
+
+test "rejectsTypeMismatchesAndImmutableAssignment" {
+  let diagnostics = checkSource("", "let main() \{ let value: i32 = true; value = 2; }");
+  let mut message = String.new();
+
+  for (let diagnostic in diagnostics) {
+    if (diagnostic.code == "T0002" && String.len(message) == 0) {
+      message = diagnostic.message.clone();
+    }
+  }
+
+  assert(message == "expression context expected `i32`, found `bool`");
+  assert(hasCode(diagnostics, "T0013"));
+}
+
+test "acceptsArithmeticOnPointerSizedIntegers" {
+  let source = "let main(count: usize, offset: isize): isize \{ let next = count + 1usize; return -offset; }";
+  assert(checkCodes("", source) == "");
+}
+
+test "rejectsNegatingUnsignedValues" {
+  assert(checkCodes("", "let main(count: u32): u32 \{ return -count; }") == "T0019");
+}
+
+test "rejectsACodeThatDoesNotFitTheReprType" {
+  let typeLists: Array<str, 5> = [
+    "@repr(u8) type S = | A = 300;",
+    "@repr(u8) type S = | A = 255 | B;",
+    "@repr(u8) type S = | A = -1;",
+    "@repr(i8) type S = | 128;",
+    "type S = | A = 3000000000;",
+  ];
+
+  for (let types in typeLists) {
+    assert(hasCode(checkSource(types, "let X = 1;"), "T0069"));
+  }
+
+  let fits = "@repr(i8) type S = | A = -128 | B = 127; @repr(u64) type L = | A = 18446744073709551615;";
+  assert(checkCodes(fits, "let X = 1;") == "");
+}
+
+test "rejectsAnIntegerReprOrACodeWhereThereAreNoCodes" {
+  let typeLists: Array<str, 6> = [
+    "@repr(u8) type S = | A \{ x: i32; } | B;",
+    "@repr(u8) type P = \{ x: i32; }",
+    "@repr(u8) type S = | \"GET\" | \"PUT\";",
+    "type S = | A = 1 | B \{ x: i32; }",
+    "type S = | A = 1 | true;",
+    "@repr(f32) type S = | A = 1;",
+  ];
+
+  for (let types in typeLists) {
+    assert(hasCode(checkSource(types, "let X = 1;"), "T0070"));
+  }
+}

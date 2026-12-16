@@ -60,9 +60,7 @@ impl<'a> TypeChecker<'a> {
         // `Some { value: mut row }` then changes the referent's payload.
         let mut through = None;
         let scrutinee_type = match self.resolve_type(&scrutinee_type) {
-            Type::Reference { mutable, target }
-                if self.union_of(&self.variant_union(&target)).is_some() =>
-            {
+            Type::Reference { mutable, target } if self.matches_through(&target) => {
                 through = Some(mutable);
                 self.output
                     .elaborations
@@ -226,6 +224,14 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Whether a pattern matches a value of type `target` through a
+    /// reference to it, its bindings views of the parts: a union or a
+    /// tuple (02 §06.01.06).
+    fn matches_through(&mut self, target: &Type) -> bool {
+        self.union_of(&self.variant_union(target)).is_some()
+            || matches!(self.resolve_type(target), Type::Tuple(_))
+    }
+
     /// `value is pattern` (01 §05.03 "`is` expressions"): whether the value
     /// matches. Its bindings are read views of the value's parts.
     pub(crate) fn infer_is(
@@ -238,9 +244,7 @@ impl<'a> TypeChecker<'a> {
         let module = &self.project.modules[module_index];
         let value_type = self.infer_expression(module_index, value, None);
         let value_type = match self.resolve_type(&value_type) {
-            Type::Reference { target, .. }
-                if self.union_of(&self.variant_union(&target)).is_some() =>
-            {
+            Type::Reference { target, .. } if self.matches_through(&target) => {
                 self.output
                     .elaborations
                     .insert(module.key(value.id), Elaboration::Read);

@@ -1,0 +1,514 @@
+// The lambdas that leave their scope through a call (03 §09.02 "Closures
+// that leave their scope"), which move the captures their function owns:
+// one given to a returned call whose result can hold it, and one given to a
+// parameter that runs on another thread. `Thread.spawn`'s first parameter
+// runs on another thread, and so does a `move` parameter of a function of
+// the package whose body gives it to one, through any number of functions.
+// The resolver marks the lambdas a `return` or a record field gives out
+// directly.
+import project:known(known, knownTable);
+import project:prelude(preludeModule);
+import typecheck(unwrapReferenceType);
+
+// Whether the key names something the prelude declares.
+let inPrelude(key: SymbolKey): bool {
+  return Vec.len(key.module) == 1 && key.module[0] == preludeModule();
+}
+
+// Whether a call argument meets a parameter that runs on another thread,
+// given the `move` parameters already known to.
+let runsOnAThread(threads: OrderedSet<(SymbolKey, usize)>, target: LeavingClosuresTarget): bool {
+  if (target is Parameter { function: function, position: position }) {
+    return OrderedSet.contains(threads, (function.clone(), position));
+  }
+
+  return true;
+}
+
+// Whether the prelude runs the first argument of `typeName.name` on
+// another thread.
+let preludeRunsOnAThread(typeName: String, name: String): bool {
+  let tableValue = knownTable();
+
+  if (known(tableValue, typeName, name) is .Some(entry)) {
+    return entry.onAThread;
+  }
+
+  return false;
+}
+
+// The target of `Type.name(...)` for a type of the package or the prelude.
+let globalMemberTarget(key: SymbolKey, name: String): Option<(LeavingClosuresTarget, usize)> {
+  if (!(key.kind is .Type)) {
+    return Option.None;
+  }
+
+  if (inPrelude(key.clone())) {
+    if (preludeRunsOnAThread(key.name.clone(), name.clone())) {
+      return Option.Some((LeavingClosuresTarget.Thread, 0));
+    }
+
+    return Option.None;
+  }
+
+  return Option.Some((LeavingClosuresTarget.Parameter { function: key.member(name, SymbolKind.Method); position: 0 }, 0));
+}
+
+impl TypeChecker = {
+  // Moves the owned captures of each lambda that leaves through a call, and
+  // records each argument given to a parameter that runs on another thread.
+  let leavingCaptures(mut this, project: ResolvedProject): unit {
+    let mut sites = Sites { forwards: Vec.new(); arguments: Vec.new(); returned: Vec.new() };
+    let mut moveParameters: OrderedMap<NodeKey, (SymbolKey, usize)> = OrderedMap.new();
+    let mut names: OrderedMap<(SymbolKey, usize), String> = OrderedMap.new();
+
+    for (let entry in this.declarations.functions) {
+      let module: View<ResolvedModule> = project.modules[entry.moduleIndex];
+      let mut position: usize = 0;
+
+      for (let parameter in entry.function.parameters) {
+        if (parameter.mode is .Move) {
+          OrderedMap.insert(mut moveParameters, module.key(parameter.id), (entry.key.clone(), position));
+          OrderedMap.insert(mut names, (entry.key.clone(), position), parameter.name.clone());
+        }
+
+        position = position + 1;
+      }
+    }
+
+    for (let entry in this.declarations.functions) {
+      if (entry.function.body is .Some(body)) {
+        let mut collector = CallSites { moduleIndex: entry.moduleIndex };
+        collector.visitBlock(this, project, moveParameters, mut sites, body);
+      }
+    }
+
+    let mut threads: OrderedSet<(SymbolKey, usize)> = OrderedSet.new();
+    let mut changed = true;
+
+    while (changed) {
+      changed = false;
+
+      for (let forward in sites.forwards) {
+        let (parameter, target) = forward.clone();
+
+        if (runsOnAThread(threads, target)) {
+          if (OrderedSet.insert(mut threads, move parameter)) {
+            changed = true;
+          }
+        }
+      }
+    }
+
+    let mut leaving: Vec<NodeKey> = sites.returned.clone();
+
+    for (let given in sites.arguments) {
+      let (argument, target) = given.clone();
+
+      if (runsOnAThread(threads, target)) {
+        OrderedSet.insert(mut this.output.threadArguments, argument);
+        Vec.push(mut leaving, argument);
+      }
+    }
+
+    for (let lambda in leaving) {
+      if (OrderedMap.getMut(mut this.output.captures, lambda) is .Some(captures)) {
+        let mut at: usize = 0;
+
+        while (at < Vec.len(captures)) {
+          if (captures[at].owned) {
+            captures[at].kind = CaptureKind.Move;
+          }
+
+          at = at + 1;
+        }
+      }
+    }
+
+    for (let parameter in OrderedSet.items(threads)) {
+      let (function, _) = parameter.clone();
+
+      if (OrderedMap.remove(mut names, parameter.clone()) is .Some(name)) {
+        OrderedSet.insert(mut this.output.threadParameters, (function, name.clone()));
+      }
+    }
+  }
+
+  // The function or method a call's callee names, and the position of its
+  // first argument among the parameters: one past `this` for a call on a
+  // value. `Thread` for a prelude operation that runs its argument on
+  // another thread.
+  let callTarget(this, project: ResolvedProject, moduleIndex: usize, callee: Expression): Option<(LeavingClosuresTarget, usize)> {
+    let kind: View<ExpressionKind> = callee.kind;
+
+    if (kind is Turbofish { value: value, arguments: _ }) {
+      return this.callTargetOf(project, moduleIndex, value);
+    }
+
+    return this.callTargetOf(project, moduleIndex, callee);
+  }
+
+  let callTargetOf(this, project: ResolvedProject, moduleIndex: usize, callee: Expression): Option<(LeavingClosuresTarget, usize)> {
+    let module: View<ResolvedModule> = project.modules[moduleIndex];
+    let kind: View<ExpressionKind> = callee.kind;
+
+    if (kind is Name { name: _ }) {
+      let target = this.references.get(project.referenceIndex, module.key(callee.id));
+
+      if (target is .Some(reference)) {
+        if (reference is Global { key: key }) {
+          if (key.kind is .Function) {
+            return Option.Some((LeavingClosuresTarget.Parameter { function: key.clone(); position: 0 }, 0));
+          }
+        }
+      }
+
+      return Option.None;
+    }
+
+    if (kind is Field { value: value, name: name }) {
+      let target = this.references.get(project.referenceIndex, module.key(value.id));
+
+      if (target is .Some(reference)) {
+        if (reference is Global { key: key }) {
+          return globalMemberTarget(key.clone(), name);
+        }
+      }
+
+      let recorded = UnorderedMap.get(this.output.expressionTypes, module.key(value.id));
+
+      if (recorded is .Some(ty)) {
+        let through = unwrapReferenceType(this.resolveType(project, ty.clone()));
+
+        if (through is Named { key: key, arguments: _ }) {
+          if (!inPrelude(key.clone())) {
+            return Option.Some((LeavingClosuresTarget.Parameter { function: key.member(name, SymbolKind.Method); position: 0 }, 1));
+          }
+        }
+      }
+    }
+
+    return Option.None;
+  }
+
+  // Whether a value of type `ty` may hold a closure: a closure or `dyn Fn`,
+  // a type parameter, a type of the package, or a prelude type or tuple
+  // with such a part.
+  let canHoldAClosure(this, ty: Type): bool {
+    if (ty is Closure { lambda: _, parameters: _, result: _, generics: _ } || ty is DynamicFunction { parameters: _, result: _, effects: _, capabilities: _ } || ty is Parameter { node: _, name: _, bounds: _ } || ty is Variable { id: _ }) {
+      return true;
+    }
+
+    if (ty is Named { key: key, arguments: arguments }) {
+      if (!inPrelude(key.clone())) {
+        return true;
+      }
+
+      for (let argument in arguments) {
+        if (this.canHoldAClosure(argument.clone())) {
+          return true;
+        }
+      }
+
+      return false;
+    }
+
+    if (ty is Tuple { elements: elements }) {
+      for (let element in elements) {
+        if (this.canHoldAClosure(element.clone())) {
+          return true;
+        }
+      }
+    }
+
+    return false;
+  }
+}
+
+// Collects what one body gives to calls. The walk is the syntax tree's,
+// with a `return` and a call added.
+impl CallSites = {
+  // Collects the lambdas a returned `value` gives to calls whose result can
+  // hold them, through the boxes, records and tuples it builds.
+  let returned(mut this, checker: TypeChecker, project: ResolvedProject, mut sites: Sites, value: Expression, inCall: bool): unit {
+    let module: View<ResolvedModule> = project.modules[this.moduleIndex];
+    let kind: View<ExpressionKind> = value.kind;
+
+    if (kind is Lambda { isMove: _, parameters: _, body: _, parameterSpans: _ } && inCall) {
+      Vec.push(mut sites.returned, module.key(value.id));
+    } else if (kind is Call { callee: _, arguments: arguments }) {
+      let mut holds = false;
+
+      if (UnorderedMap.get(checker.output.expressionTypes, module.key(value.id)) is .Some(ty)) {
+        holds = checker.canHoldAClosure(checker.resolveType(project, ty.clone()));
+      }
+
+      if (holds) {
+        for (let argument in arguments) {
+          this.returned(checker, project, mut sites, argument, true);
+        }
+      }
+    } else if (kind is Tuple { elements: elements }) {
+      for (let element in elements) {
+        this.returned(checker, project, mut sites, element, inCall);
+      }
+    } else if (kind is ArrayLiteral { elements: elements }) {
+      for (let element in elements) {
+        this.returned(checker, project, mut sites, element, inCall);
+      }
+    } else if (kind is Record { typePath: _, fields: fields }) {
+      for (let field in fields) {
+        if (field is Field { name: _, nameSpan: _, value: inner }) {
+          this.returned(checker, project, mut sites, inner, inCall);
+        }
+      }
+    } else if (kind is Unary { operator: operator, operand: operand }) {
+      if (operator is .Move) {
+        this.returned(checker, project, mut sites, operand, inCall);
+      }
+    }
+  }
+
+  // One call argument given to `target`: a `move` parameter of the
+  // enclosing function passed on is a forward, and every argument is
+  // recorded by its node.
+  let giveArgument(mut this, checker: TypeChecker, project: ResolvedProject, moveParameters: OrderedMap<NodeKey, (SymbolKey, usize)>, mut sites: Sites, argument: Expression, target: LeavingClosuresTarget): unit {
+    let module: View<ResolvedModule> = project.modules[this.moduleIndex];
+    let kind: View<ExpressionKind> = argument.kind;
+
+    if (kind is Name { name: _ }) {
+      let reference = checker.references.get(project.referenceIndex, module.key(argument.id));
+
+      if (reference is .Some(found)) {
+        if (found is Local { name: _, declaration: _, node: node }) {
+          if (OrderedMap.get(moveParameters, node) is .Some(parameter)) {
+            Vec.push(mut sites.forwards, (parameter.clone(), target.clone()));
+          }
+        }
+      }
+    }
+
+    Vec.push(mut sites.arguments, (module.key(argument.id), target.clone()));
+  }
+
+  let visitBlock(mut this, checker: TypeChecker, project: ResolvedProject, moveParameters: OrderedMap<NodeKey, (SymbolKey, usize)>, mut sites: Sites, block: Block): unit {
+    for (let statement in block.statements) {
+      this.visitStatement(checker, project, moveParameters, mut sites, statement);
+    }
+
+    if (block.tail is .Some(tail)) {
+      this.visitExpression(checker, project, moveParameters, mut sites, tail);
+    }
+  }
+
+  let visitStatement(mut this, checker: TypeChecker, project: ResolvedProject, moveParameters: OrderedMap<NodeKey, (SymbolKey, usize)>, mut sites: Sites, statement: Statement): unit {
+    if (statement is Return { value: returnValue, span: _ }) {
+      if (returnValue is .Some(value)) {
+        this.returned(checker, project, mut sites, value, false);
+      }
+    }
+
+    this.walkStatement(checker, project, moveParameters, mut sites, statement);
+  }
+
+  let walkStatement(mut this, checker: TypeChecker, project: ResolvedProject, moveParameters: OrderedMap<NodeKey, (SymbolKey, usize)>, mut sites: Sites, statement: Statement): unit {
+    match (statement) {
+      | Binding { binding } => {
+          this.visitExpression(checker, project, moveParameters, mut sites, binding.value);
+        }
+      | Destructure { pattern: _, value, span: _ } => {
+          this.visitExpression(checker, project, moveParameters, mut sites, value);
+        }
+      | Function { function } => {
+          if (function.body is .Some(body)) {
+            this.visitBlock(checker, project, moveParameters, mut sites, body);
+          }
+        }
+      | Return { value, span: _ } => {
+          if (value is .Some(inner)) {
+            this.visitExpression(checker, project, moveParameters, mut sites, inner);
+          }
+        }
+      | Assignment { target, value, span: _ } => {
+          this.visitExpression(checker, project, moveParameters, mut sites, target);
+          this.visitExpression(checker, project, moveParameters, mut sites, value);
+        }
+      | CompoundAssignment { operator: _, target, value, span: _ } => {
+          this.visitExpression(checker, project, moveParameters, mut sites, target);
+          this.visitExpression(checker, project, moveParameters, mut sites, value);
+        }
+      | Expression { expression, discarded: _, span: _ } => {
+          this.visitExpression(checker, project, moveParameters, mut sites, expression);
+        }
+      | Unsafe { block, span: _ } => {
+          this.visitBlock(checker, project, moveParameters, mut sites, block);
+        }
+      | If { condition, thenBlock, elseBlock, span: _ } => {
+          this.visitExpression(checker, project, moveParameters, mut sites, condition);
+          this.visitBlock(checker, project, moveParameters, mut sites, thenBlock);
+
+          if (elseBlock is .Some(otherwise)) {
+            this.visitBlock(checker, project, moveParameters, mut sites, otherwise);
+          }
+        }
+      | ForEach { bindingId: _, binding: _, bindingSpan: _, mutable: _, iterable, body, isParallel: _, span: _ } => {
+          this.visitExpression(checker, project, moveParameters, mut sites, iterable);
+          this.visitBlock(checker, project, moveParameters, mut sites, body);
+        }
+      | ForC { statement: forLoop } => {
+          this.visitExpression(checker, project, moveParameters, mut sites, forLoop.binding.value);
+          this.visitExpression(checker, project, moveParameters, mut sites, forLoop.condition);
+          this.visitExpression(checker, project, moveParameters, mut sites, forLoop.updateTarget);
+          this.visitExpression(checker, project, moveParameters, mut sites, forLoop.updateValue);
+          this.visitBlock(checker, project, moveParameters, mut sites, forLoop.body);
+        }
+      | While { condition, body, span: _ } => {
+          this.visitExpression(checker, project, moveParameters, mut sites, condition);
+          this.visitBlock(checker, project, moveParameters, mut sites, body);
+        }
+    };
+  }
+
+  let visitInitializers(mut this, checker: TypeChecker, project: ResolvedProject, moveParameters: OrderedMap<NodeKey, (SymbolKey, usize)>, mut sites: Sites, fields: Vec<RecordInitializer>): unit {
+    for (let field in fields) {
+      match (field) {
+        | Field { name: _, nameSpan: _, value } => { this.visitExpression(checker, project, moveParameters, mut sites, value); }
+        | Update { value }                      => { this.visitExpression(checker, project, moveParameters, mut sites, value); }
+      };
+    }
+  }
+
+  let visitExpression(mut this, checker: TypeChecker, project: ResolvedProject, moveParameters: OrderedMap<NodeKey, (SymbolKey, usize)>, mut sites: Sites, expression: Expression): unit {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    if (kind is Call { callee: callee, arguments: arguments }) {
+      let found = checker.callTarget(project, this.moduleIndex, callee);
+
+      if (found is .Some(pair)) {
+        let (target, offset) = pair.clone();
+        let mut index: usize = 0;
+
+        for (let argument in arguments) {
+          this.giveCallArgument(checker, project, moveParameters, mut sites, argument, target, index, offset);
+
+          index = index + 1;
+        }
+      }
+    }
+
+    this.walkExpression(checker, project, moveParameters, mut sites, expression);
+  }
+
+  // What the call gives its argument at `index`: the parameter of its
+  // target, or the thread's closure.
+  let giveCallArgument(mut this, checker: TypeChecker, project: ResolvedProject, moveParameters: OrderedMap<NodeKey, (SymbolKey, usize)>, mut sites: Sites, argument: Expression, target: LeavingClosuresTarget, index: usize, offset: usize): unit {
+    let mut given: Option<LeavingClosuresTarget> = Option.None;
+
+    if (target is Parameter { function: function, position: _ }) {
+      given = Option.Some(LeavingClosuresTarget.Parameter { function: function.clone(); position: index + offset });
+    } else if (index == 0) {
+      given = Option.Some(LeavingClosuresTarget.Thread);
+    }
+
+    let .Some(argumentTarget) = given else { return; };
+    let argumentKind: View<ExpressionKind> = argument.kind;
+    let mut marked = false;
+
+    if (argumentKind is Unary { operator: operator, operand: operand }) {
+      if (operator is .Move) {
+        this.giveArgument(checker, project, moveParameters, mut sites, operand, argumentTarget.clone());
+        marked = true;
+      }
+    }
+
+    if (!marked) {
+      this.giveArgument(checker, project, moveParameters, mut sites, argument, argumentTarget.clone());
+    }
+  }
+
+  let walkExpression(mut this, checker: TypeChecker, project: ResolvedProject, moveParameters: OrderedMap<NodeKey, (SymbolKey, usize)>, mut sites: Sites, expression: Expression): unit {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    match (kind) {
+      | Name { name: _ } => {}
+      | Literal { literal: _ } => {}
+      | Placeholder => {}
+      | Call { callee, arguments } => {
+          this.visitExpression(checker, project, moveParameters, mut sites, callee);
+
+          for (let argument in arguments) {
+            this.visitExpression(checker, project, moveParameters, mut sites, argument);
+          }
+        }
+      | Unary { operator: _, operand } => {
+          this.visitExpression(checker, project, moveParameters, mut sites, operand);
+        }
+      | Field { value, name: _ } => {
+          this.visitExpression(checker, project, moveParameters, mut sites, value);
+        }
+      | Turbofish { value, arguments: _ } => {
+          this.visitExpression(checker, project, moveParameters, mut sites, value);
+        }
+      | Index { value, index } => {
+          this.visitExpression(checker, project, moveParameters, mut sites, value);
+          this.visitExpression(checker, project, moveParameters, mut sites, index);
+        }
+      | Range { start, end } => {
+          this.visitExpression(checker, project, moveParameters, mut sites, start);
+          this.visitExpression(checker, project, moveParameters, mut sites, end);
+        }
+      | Binary { operator: _, left, right } => {
+          this.visitExpression(checker, project, moveParameters, mut sites, left);
+          this.visitExpression(checker, project, moveParameters, mut sites, right);
+        }
+      | Tuple { elements } => {
+          for (let element in elements) {
+            this.visitExpression(checker, project, moveParameters, mut sites, element);
+          }
+        }
+      | ArrayLiteral { elements } => {
+          for (let element in elements) {
+            this.visitExpression(checker, project, moveParameters, mut sites, element);
+          }
+        }
+      | Record { typePath: _, fields } => {
+          this.visitInitializers(checker, project, moveParameters, mut sites, fields);
+        }
+      | If { condition, thenBlock, elseBlock } => {
+          this.visitExpression(checker, project, moveParameters, mut sites, condition);
+          this.visitBlock(checker, project, moveParameters, mut sites, thenBlock);
+          this.visitBlock(checker, project, moveParameters, mut sites, elseBlock);
+        }
+      | Match { scrutinee, arms } => {
+          this.visitExpression(checker, project, moveParameters, mut sites, scrutinee);
+
+          for (let arm in arms) {
+            if (arm.guard is .Some(guard)) {
+              this.visitExpression(checker, project, moveParameters, mut sites, guard);
+            }
+
+            this.visitBlock(checker, project, moveParameters, mut sites, arm.block);
+          }
+        }
+      | Variant { name: _, payload } => {
+          match (payload) {
+            | None => {}
+            | Positional { arguments } => {
+                for (let argument in arguments) {
+                  this.visitExpression(checker, project, moveParameters, mut sites, argument);
+                }
+              }
+            | Record { fields } => {
+                this.visitInitializers(checker, project, moveParameters, mut sites, fields);
+              }
+          };
+        }
+      | Is { value, pattern: _ } => {
+          this.visitExpression(checker, project, moveParameters, mut sites, value);
+        }
+      | Lambda { isMove: _, parameters: _, body, parameterSpans: _ } => {
+          this.visitBlock(checker, project, moveParameters, mut sites, body);
+        }
+    };
+  }
+}

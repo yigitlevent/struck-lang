@@ -108,11 +108,11 @@ fn accepts_equality_on_a_union_whose_variants_hold_values() {
     assert!(codes.is_empty(), "derived `Eq` (01 §05.04.07): {codes:?}");
 }
 
-// `Full` holds a `Vec`, which has no `Ord`, so `Bag` has none.
+// `Full` holds an `UnorderedSet`, which has no `Ord`, so `Bag` has none.
 #[test]
 fn rejects_ordering_a_union_with_a_part_without_ord() {
     let codes = check_codes(
-        "type Bag = | Full { items: Vec<i32> } | Empty;",
+        "type Bag = | Full { items: UnorderedSet<i32> } | Empty;",
         "let f(s: Bag, t: Bag): bool { return s < t; }",
     );
     assert!(codes == ["T0051"], "{codes:?}");

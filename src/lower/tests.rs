@@ -538,6 +538,7 @@ const PLACEHOLDER_SAMPLES: &[(&str, &str, &str)] = &[
     ("PointerMut", "write", "let p = PointerMut.of(mut w[0]); unsafe { PointerMut.write(p, 5); }"),
     ("PointerMut", "offset", "let p = PointerMut.of(mut v[0]); unsafe { PointerMut.write(PointerMut.offset(p, 1), 5); }"),
     ("PointerMut", "cast", "let p = PointerMut.of(mut w[0]); unsafe { PointerMut.write(PointerMut.cast::<u8>(p), 5); }"),
+    ("Mem", "replace", "let mut m = 1; let old = Mem.replace(mut m, 2);"),
     ("Math", "sqrt", "let m: f64 = Math.sqrt(0.5);"),
     ("Math", "floor", "let m: f64 = Math.floor(0.5);"),
     ("Math", "ceil", "let m: f64 = Math.ceil(0.5);"),

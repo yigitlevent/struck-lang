@@ -1,0 +1,227 @@
+import driver:test_helpers(checkSource, codes);
+
+
+// `Send` and `Sync` (03 §10.01).
+
+let need(): str {
+  return "let needSend<T: Send>(move t: T): unit \{} let needSync<T: Sync>(move t: T): unit \{}";
+}
+
+let check(types: str, source: str): Vec<Diagnostic> {
+  return checkSource(types, "{need()} {source}");
+}
+
+let expect(types: str, source: str, expected: str): unit {
+  assert(codes(check(types, source)) == expected);
+}
+
+// Each type is a record of two of the one below it: forty levels.
+let doublingTypes(bottom: str): String {
+  let mut types = String.from("type T0 = \{ x: {bottom}; }\n");
+  let mut level: usize = 1;
+
+  while (level <= 40) {
+    let below = level - 1;
+    String.push(mut types, "type T{level} = \{ a: T{below}; b: T{below}; }\n");
+    level = level + 1;
+  }
+
+  return types;
+}
+
+// A call that sends or shares a value of a type that is not allowed to be:
+// T0079 and a message that holds `what`.
+let rejectsCall(call: str, what: str): unit {
+  let diagnostics = check("", "let main() \{ {call}; }");
+  assert(codes(diagnostics) == "T0079");
+  assert(diagnostics[0].message.contains(what));
+}
+
+test "acceptsSendForARecordOfScalars" {
+  expect("type Point = \{ x: f32; y: f32; name: bool; }", "let main() \{ needSend(Point \{ x: 1.0; y: 2.0; name: true; }); }", "");
+}
+
+test "rejectsSendForARecordHoldingAnArenaBox" {
+  let diagnostics = check("type Game = \{ cache: Box<i32, Arena>; }", "let main(move game: Game) \{ needSend(move game); }");
+  assert(codes(diagnostics) == "T0079");
+  let message = diagnostics[0].message.clone();
+  assert(message.contains("Game` is not `Send`") && message.contains("its field `cache`") && message.contains("Arena` is not `Sync`"));
+}
+
+test "acceptsSyncForASharedReferenceToASyncType" {
+  expect("type Point = \{ x: f32; }", "let main(move p: Point) \{ let r: View<Point> = p; needSync(move r); needSend(move r); }", "");
+}
+
+test "rejectsSendForASharedReferenceToATypeThatIsNotSync" {
+  expect("", "let main(move arena: Arena) \{ let r: View<Arena> = arena; needSend(move r); }", "T0079");
+}
+
+test "acceptsSendForAnArenaItself" {
+  expect("", "let main(move arena: Arena) \{ needSend(move arena); }", "");
+}
+
+test "acceptsSendForARecursiveUnion" {
+  expect("type List = | Nil | Cons \{ head: i32; tail: Box<List>; }", "let main(move list: List) \{ needSend(move list); }", "");
+}
+
+test "acceptsSendForGlobalCollectionsOfSendValues" {
+  expect("", "let main(move v: Vec<i32>, move s: String, move b: Box<f32>, t: (i32, bool)) \{ needSend(move v); needSend(move s); needSend(move b); needSend(t); }", "");
+}
+
+test "rejectsAGenericCallWhoseArgumentIsNotSend" {
+  let diagnostics = check("type Inner = \{ cache: Box<i32, Arena>; } type Game = \{ inner: Inner; }", "let main(move game: Game) \{ needSend(move game); }");
+  assert(codes(diagnostics) == "T0079");
+  let message = diagnostics[0].message.clone();
+  assert(message.contains("inner") && message.contains("cache"));
+}
+
+test "acceptsAGenericBodyPassingABoundedParameterOn" {
+  expect("", "let pass<T: Send>(move t: T): unit \{ needSend(move t); } let main() \{ pass(1); }", "");
+}
+
+test "rejectsAGenericBodyPassingAnUnboundedParameterOn" {
+  expect("", "let pass<T>(move t: T): unit \{ needSend(move t); } let main() \{ pass(1); }", "T0079");
+}
+
+test "rejectsASyncBoundOnAParameterBoundedOnlyBySend" {
+  expect("", "let pass<T: Send>(move t: T): unit \{ needSync(move t); } let main() \{ pass(1); }", "T0079");
+}
+
+test "acceptsSendForANamedFunction" {
+  expect("", "let work(): i32 \{ return 1; } let main() \{ needSend(work); needSync(work); }", "");
+}
+
+test "acceptsSendForAClosureCapturingACopyValue" {
+  expect("", "let main() \{ let n = 1; let f = () => \{ return n + 1; }; needSend(move f); }", "");
+}
+
+test "rejectsSendForAClosureCapturingASharedReferenceToATypeThatIsNotSync" {
+  let types = "type Holder = \{ arena: Arena; count: i32; } impl Holder = \{ let size(this): i32; }";
+  let source = "impl Holder = \{ let size(this): i32 \{ return this.count; } } let main(move holder: Holder) \{ let f = () => \{ return holder.size(); }; needSend(move f); }";
+  let diagnostics = check(types, source);
+  assert(codes(diagnostics) == "T0079");
+  assert(diagnostics[0].message.contains("`holder`"));
+}
+
+test "acceptsSendForAMoveClosureOfASendValue" {
+  expect("type Bin = \{ value: i32; }", "let main() \{ let owned = Bin \{ value: 1; }; let f = move () => \{ return owned.value; }; needSend(move f); }", "");
+}
+
+test "rejectsSendForAMoveClosureOfAnArenaBox" {
+  expect("", "let main() \{ let arena = Arena.new(); let b = Box.newIn(1, arena); let f = move () => \{ return b; }; needSend(move f); }", "T0079");
+}
+
+// `dyn … + Send` (03 §10.01): a coercion to it checks the source.
+test "acceptsASendClosureBoxedAsDynFnSend" {
+  expect("", "let make(n: i32): Box<dyn Fn() -> i32 + Send> \{ return Box.new(move () => \{ return n + 1; }); } let main(): i32 \{ let f = make(1); needSend(move f); return 0; }", "");
+}
+
+test "rejectsAClosureThatIsNotSendCoercedToDynFnSend" {
+  let diagnostics = check("type Holder = \{ arena: Arena; count: i32; }", "let make(move holder: Holder): Box<dyn Fn() -> i32 + Sync> \{ return Box.new(move () => \{ return holder.count; }); }");
+  assert(codes(diagnostics) == "T0079");
+  let message = diagnostics[0].message.clone();
+  assert(message.contains("`holder`") && message.contains("+ Sync"));
+}
+
+test "rejectsDynFnPassedWhereDynFnSendIsExpected" {
+  let diagnostics = check("", "let run(f: dyn Fn() -> i32 + Send): i32 \{ return f(); } let main(f: dyn Fn() -> i32): i32 \{ return run(f); }");
+  assert(codes(diagnostics) == "T0002");
+  assert(diagnostics[0].message.contains("dyn Fn() -> i32 + Send"));
+}
+
+test "acceptsDynFnSendPassedWhereDynFnIsExpected" {
+  expect("", "let run(f: dyn Fn() -> i32): i32 \{ return f(); } let main(f: dyn Fn() -> i32 + Send + Sync): i32 \{ needSync(f); return run(f); }", "");
+}
+
+test "rejectsSendForADynTypeThatDoesNotStateIt" {
+  expect("", "let main(f: dyn Fn() -> i32) \{ needSend(f); }", "T0079");
+}
+
+// `unsafe when Send` (03 §10.01).
+test "rejectsImplSendWithoutUnsafe" {
+  let diagnostics = check("type Pool = \{ arena: Arena; } impl Pool = \{ when Sync; }", "");
+  assert(codes(diagnostics) == "T0080");
+  assert(diagnostics[0].message.contains("unsafe when Sync"));
+}
+
+test "rejectsUnsafeImplOfAnOrdinaryTrait" {
+  expect("trait Named = \{} type Pool = \{ size: i32; } impl Pool = \{ unsafe when Named; } type Other = \{ size: i32; } unsafe impl Other = \{}", "", "T0080,T0080");
+}
+
+test "acceptsUnsafeImplSyncForATypeHoldingAnArena" {
+  expect("type Pool = \{ arena: Arena; } impl Pool = \{ unsafe when Sync; }", "let main(move pool: Pool) \{ let r: View<Pool> = pool; needSync(move r); needSend(move r); needSend(move pool); }", "");
+}
+
+// acceptsTheUnsafeFactOfAManualCapability: not ported, it reads the safety
+// facts of the unsafe pass, which is not in `compiler/`.
+
+test "rejectsRcSentToAnotherThread" {
+  rejectsCall("needSend(Rc.new(1))", "Rc<i32>` is not `Send`");
+  rejectsCall("needSend(Rc.new(1))", "Arc");
+  rejectsCall("needSync(Rc.new(1))", "Rc<i32>` is not `Sync`");
+  rejectsCall("let r = Rc.new(1); needSend(Rc.downgrade(r))", "Weak<i32>` is not `Send`");
+  rejectsCall("needSend(Box.new(Rc.new(1)))", "`Rc` is not `Send`");
+}
+
+test "rejectsARefcellSharedBetweenThreads" {
+  rejectsCall("needSync(RefCell.new(1))", "RefCell<i32>` is not `Sync`");
+  rejectsCall("needSync(Cell.new(1))", "Cell<i32>` is not `Sync`");
+  rejectsCall("let r = RefCell.new(1); needSend(RefCell.borrow(r))", "Ref<i32>` is not `Send`");
+  rejectsCall("let r = Rc.new(1); needSend(RefCell.new(move r))", "`Rc` is not `Send`");
+  expect("", "let main() \{ needSend(RefCell.new(1)); }", "");
+  expect("", "let main() \{ needSend(Cell.new(1)); }", "");
+}
+
+test "acceptsArcOfASendAndSyncValueAsSend" {
+  expect("", "let main() \{ needSend(Arc.new(1)); }", "");
+  expect("", "let main() \{ needSync(Arc.new(1)); }", "");
+  expect("", "let main() \{ let a = Arc.new(1); needSend(Arc.downgrade(a)); }", "");
+  expect("", "let main() \{ needSend(Arc.new(Cell.new(1)).clone()); }", "T0079");
+}
+
+test "rejectsArcOfARefcellAsSend" {
+  rejectsCall("needSend(Arc.new(RefCell.new(1)))", "RefCell<i32>` is `Sync`; `RefCell` is not `Sync`");
+  rejectsCall("needSend(Arc.new(Rc.new(1)))", "Rc<i32>` is `Send`; `Rc` is not `Send`");
+}
+
+test "acceptsAnAtomicAsSendAndSync" {
+  let names: Array<str, 6> = ["AtomicBool", "AtomicI32", "AtomicU32", "AtomicI64", "AtomicU64", "AtomicUsize"];
+
+  for (let name in names) {
+    expect("", "let main(a: {name}, b: {name}) \{ needSend(move a); needSync(b); }", "");
+  }
+}
+
+test "rejectsASpawnedClosureThatIsNotSend" {
+  let source = "let main(): i32 \{ let r = Rc.new(Count \{ v: 1; }); let h = Thread.spawn(move () => \{ return r.v; }); return JoinHandle.join(move h); }";
+  let diagnostics = check("type Count = \{ v: i32; }", source);
+  assert(codes(diagnostics) == "T0079");
+  let message = diagnostics[0].message.clone();
+  assert(message.contains("`r`") && message.contains("Rc"));
+}
+
+test "rejectsASpawnedResultThatIsNotSend" {
+  expect("", "let main() \{ let h = Thread.spawn(move () => \{ return Rc.new(1); }); let back = JoinHandle.join(move h); }", "T0079");
+}
+
+test "rejectsAMutexGuardSentToAnotherThread" {
+  let diagnostics = check("", "let main() \{ let one: i64 = 1; let m = Mutex.new(one); needSend(m.lock()); }");
+  assert(codes(diagnostics) == "T0079");
+  assert(diagnostics[0].message.contains("MutexGuard<i64>` is not `Send`"));
+  expect("", "let main() \{ needSend(Mutex.new(1)); }", "");
+  expect("", "let main() \{ needSync(Mutex.new(1)); }", "");
+  expect("", "let main() \{ needSync(RwLock.new(1)); }", "");
+  expect("", "let main() \{ needSync(RwLock.new(Cell.new(1))); }", "T0079");
+}
+
+// The time bound of the Rust test is not checked: a walk that decides each
+// part again would not finish.
+test "acceptsSendForTypesThatShareTheirPartsAtOnce" {
+  expect(doublingTypes("i32"), "let main(move t: T40) \{ needSend(move t); }", "");
+}
+
+test "rejectsSendForTypesThatShareAPartWithoutIt" {
+  let diagnostics = check(doublingTypes("Box<i32, Arena>"), "let main(move t: T40) \{ needSend(move t); }");
+  assert(codes(diagnostics) == "T0079");
+  assert(diagnostics[0].message.contains("its field `x`"));
+}

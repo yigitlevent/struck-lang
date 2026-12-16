@@ -1,3 +1,1204 @@
+import diagnostic(sortDiagnostics);
+import integer(literalValue);
+import project:known(known, knownQualified, knownTable, readThroughTable);
+import project:prelude(preludeModule);
+import typecheck:closures(isCopyType);
+import typecheck:names(joinText);
+
 export let typecheck(tree: Module, resolution: Resolution): TypeOutput {
   return TypeOutput { typing: Typing {}; diagnostics: Vec.new() };
+}
+
+// The type check of a project (04 §11.01): every phase in order, then the
+// facts the stages after it read. Ownership and FFI checks run after this,
+// in the driver.
+export let checkTypes(project: ResolvedProject): TypeCheckOutput {
+  let checker = TypeChecker.new(project);
+
+  return checker.check(project);
+}
+
+// The one field a nominal value has after the check (01 §05.07): the stages
+// after the checker see `type X = nominal T;` as a record of a `T`. The
+// checker gives it no field, so no source names it.
+export let nominalField(): str {
+  return "base";
+}
+
+impl Type = {
+  let dynamicTraitTypes(this): Vec<Type> {
+    let mut found: Vec<Type> = Vec.new();
+
+    if (this is DynamicTrait { traitKey: _, arguments, associated, effects: _, capabilities: _ }) {
+      for (let argument in arguments) {
+        Vec.push(mut found, argument.clone());
+      }
+
+      for (let entry in associated) {
+        let (entryName, entryType) = entry.clone();
+        Vec.push(mut found, move entryType);
+      }
+    }
+
+    return found;
+  }
+
+  let mapDynamicTrait(this, f: dyn Fn(Type) -> Type @effects(alloc)): Type {
+    if (this is DynamicTrait { traitKey, arguments, associated, effects, capabilities }) {
+      let mut mappedArguments: Vec<Type> = Vec.new();
+
+      for (let argument in arguments) {
+        Vec.push(mut mappedArguments, f(argument.clone()));
+      }
+
+      let mut mappedAssociated: Vec<(String, Type)> = Vec.new();
+
+      for (let entry in associated) {
+        let (entryName, entryType) = entry.clone();
+        Vec.push(mut mappedAssociated, (entryName, f(entryType)));
+      }
+
+      return Type.DynamicTrait { traitKey: traitKey.clone(); arguments: mappedArguments; associated: mappedAssociated; effects: effects; capabilities: capabilities };
+    }
+
+    return this.clone();
+  }
+}
+
+impl LetChoice = {
+  let note(this): RelatedLocation {
+    let name = this.name.clone();
+    let place = this.place.clone();
+    let mut message = String.from("`{name}` is a view of `{place}` here, because no use takes it");
+
+    if (this.movesBecause is .Some(reason)) {
+      message = String.from("`{name}` takes `{place}` here, because {reason}");
+    }
+
+    return RelatedLocation { message: message; range: this.binding.clone() };
+  }
+}
+
+impl References = {
+  let get(this, written: OrderedMap<NodeKey, ReferenceTarget>, key: NodeKey): Option<ReferenceTarget> {
+    if (OrderedMap.get(written, key) is .Some(target)) {
+      return Option.Some { value: target.clone() };
+    }
+
+    if (OrderedMap.get(this.qualifiers, key) is .Some(target)) {
+      return Option.Some { value: target.clone() };
+    }
+
+    return Option.None;
+  }
+}
+
+impl TypeCheckOutput = {
+  let expressionOf(this, node: NodeKey): Option<TypedExpression> {
+    if (UnorderedMap.get(this.expressionPositions, node) is .Some(position)) {
+      if (position < Vec.len(this.expressions)) {
+        return Option.Some { value: this.expressions[position].clone() };
+      }
+    }
+
+    for (let expression in this.expressions) {
+      if (expression.node == node) {
+        return Option.Some { value: expression.clone() };
+      }
+    }
+
+    return Option.None;
+  }
+
+  let writtenExpressions(this): Vec<TypedExpression> {
+    let mut seen: OrderedSet<NodeKey> = OrderedSet.new();
+    let mut written: Vec<TypedExpression> = Vec.new();
+
+    for (let expression in this.expressions) {
+      if (!OrderedSet.contains(this.elaborated, expression.node)) {
+        if (OrderedSet.insert(mut seen, expression.node)) {
+          Vec.push(mut written, expression.clone());
+        }
+      }
+    }
+
+    return written;
+  }
+}
+
+impl TypeChecker = {
+  let new(project: ResolvedProject): TypeChecker {
+    let mut symbols: OrderedMap<SymbolKey, ResolverSymbol> = OrderedMap.new();
+
+    for (let symbol in project.symbols) {
+      OrderedMap.insert(mut symbols, symbol.key.clone(), symbol.clone());
+    }
+
+    return TypeChecker {
+      references: References { qualifiers: OrderedMap.new() };
+      declarations: Declarations.new(move symbols);
+      state: InferenceState.new();
+      deferred: Deferred.new();
+      output: StateOutput.new();
+      inheritedDefaults: Option.None;
+      capabilityMemo: RefCell.new(CapabilityMemo { decided: OrderedMap.new(); provisional: OrderedSet.new() });
+      derivedMemo: RefCell.new(DerivedMemo { decided: OrderedMap.new(); provisional: OrderedSet.new() });
+    };
+  }
+
+  let error(mut this, code: str, move message: String, move range: SourceRange): unit {
+    Vec.push(mut this.output.diagnostics, Diagnostic.error(code, move message, move range));
+  }
+
+  let takingOwnership(mut this, project: ResolvedProject, nodes: Vec<(NodeKey, Type)>): OrderedSet<NodeKey> {
+    let mut taking: OrderedSet<NodeKey> = OrderedSet.new();
+    for (let entry in nodes) {
+      let (entryKey, entryType) = entry.clone();
+      let resolved = this.resolveType(project, entryType);
+      let skipped = resolved is Reference { mutable: _, target: _ } || resolved == Type.Error || resolved == Type.Never || resolved is Variable { id: _ };
+
+      if (!skipped && !isCopyType(resolved, this.declarations.copyTypes)) {
+        let _ = OrderedSet.insert(mut taking, entryKey);
+      }
+    }
+
+    return taking;
+  }
+
+  let check(move this, project: ResolvedProject): TypeCheckOutput {
+    // Traits first: a field's `dyn Trait` needs to know it is `@dyn`.
+    this.collectTraits(project);
+    this.collectTypeDefinitions(project);
+    this.declareCopyFacts(project);
+    this.checkDeclaredSignatures(project);
+    this.declareSymbols(project);
+    this.convertBounds(project);
+    this.checkDynTraits(project);
+    this.checkTraitImpls(project);
+    this.checkGivenFromImpls(project);
+    this.collectDerivedParts(project);
+    this.checkGlobalBindings(project);
+    this.checkGlobalCycles(project);
+    this.checkFunctions(project);
+    this.defaultLiteralVariables(project);
+    this.checkFieldConstraints(project);
+    this.checkNumericConstraints(project);
+    this.applyBoundEquations(project, 0);
+    this.applyProjectionEquations(project);
+    this.checkInstantiations(project);
+    this.applyProjectionEquations(project);
+    // Bodies checked per instantiation may bind new literal variables.
+    this.defaultLiteralVariables(project);
+    this.checkUnresolvedInferenceSites(project);
+    this.checkTables(project);
+    this.leavingCaptures(project);
+    this.finishCaptures(project);
+    this.checkClosureTypeArguments(project);
+    this.checkCapabilities(project);
+
+    let threadSafety = this.threadSafetyOfTypes(project);
+    let closureThreadSafety = this.threadSafetyOfClosures(project);
+    let derivedTraits = this.derivedTraitsOfTypes(project);
+    let sortKeys = this.sortKeys();
+
+    let mut expressions: Vec<TypedExpression> = Vec.new();
+    let taken = this.output.expressions.clone();
+
+    for (let expression in taken) {
+      let ty = this.resolveType(project, expression.ty.clone());
+
+      Vec.push(mut expressions, TypedExpression { node: expression.node; range: expression.range.clone(); ty: ty });
+    }
+
+    Vec.sortBy(mut expressions, (expression: TypedExpression) => (expression.range.path.clone(), expression.range.startByte, expression.range.endByte));
+    this.output.expressions = expressions;
+    sortDiagnostics(mut this.output.diagnostics);
+
+    let mut symbolTypes: OrderedMap<SymbolKey, Type> = OrderedMap.new();
+
+    for (let entry in OrderedMap.entries(this.declarations.globalTypes)) {
+      OrderedMap.insert(mut symbolTypes, entry.key.clone(), this.resolveType(project, entry.value.clone()));
+    }
+
+    let mut localTypes: OrderedMap<NodeKey, Type> = OrderedMap.new();
+
+    for (let entry in OrderedMap.entries(this.state.localTypes)) {
+      OrderedMap.insert(mut localTypes, entry.key, this.resolveType(project, entry.value.clone()));
+    }
+
+    let mut allocations: OrderedMap<NodeKey, Allocation> = OrderedMap.new();
+
+    for (let entry in OrderedMap.entries(this.output.allocations)) {
+      let allocator = this.resolveType(project, entry.value.allocator.clone());
+
+      OrderedMap.insert(mut allocations, entry.key, Allocation { range: entry.value.range.clone(); allocator: allocator; fallible: entry.value.fallible });
+    }
+
+    let dynamicTraits = this.dynamicTraitMethods(project);
+    let mut dynamicCoercions: Vec<DynamicCoercion> = Vec.new();
+    let coercions = this.output.dynamicCoercions.clone();
+
+    for (let coercion in coercions) {
+      let source = this.resolveType(project, coercion.source.clone());
+      let target = this.resolveType(project, coercion.target.clone());
+
+      Vec.push(mut dynamicCoercions, DynamicCoercion { node: coercion.node; range: coercion.range.clone(); source: source; target: target; effects: coercion.effects; callable: coercion.callable; owned: coercion.owned });
+    }
+
+    let mut methodTypes: OrderedMap<NodeKey, Type> = OrderedMap.new();
+
+    for (let entry in UnorderedMap.entries(this.declarations.methodNodeTypes)) {
+      OrderedMap.insert(mut methodTypes, entry.key, this.resolveType(project, entry.value.clone()));
+    }
+
+    let mut inherited: OrderedMap<(NodeKey, String), Vec<(NodeKey, Type)>> = OrderedMap.new();
+
+    for (let entry in OrderedMap.entries(this.declarations.inherited)) {
+      let mut resolvedParts: Vec<(NodeKey, Type)> = Vec.new();
+
+      for (let part in entry.value) {
+        let (partKey, partType) = part.clone();
+        Vec.push(mut resolvedParts, (partKey, this.resolveType(project, partType)));
+      }
+
+      OrderedMap.insert(mut inherited, entry.key.clone(), move resolvedParts);
+    }
+
+    let broken = Broken.find(project, this.output.diagnostics.clone(), this.output.expressions.clone(), this.output.ranges.clone());
+
+    let mut lentTypes: OrderedMap<NodeKey, Type> = OrderedMap.new();
+
+    for (let entry in OrderedMap.entries(this.output.lentTypes)) {
+      OrderedMap.insert(mut lentTypes, entry.key, this.resolveType(project, entry.value.clone()));
+    }
+
+    // A place the checker reads or borrows is not given whole.
+    let mut givenPlaces: Vec<(NodeKey, Type)> = Vec.new();
+
+    for (let place in this.output.givenPlaces) {
+      let (placeKey, placeType) = place.clone();
+
+      if (!OrderedMap.contains(this.output.elaborations, placeKey)) {
+        Vec.push(mut givenPlaces, place.clone());
+      }
+    }
+
+    let movedPlaces = this.takingOwnership(project, givenPlaces);
+
+    let mut operatorImpls: OrderedMap<NodeKey, Vec<Type>> = OrderedMap.new();
+
+    for (let entry in OrderedMap.entries(this.output.operatorImpls)) {
+      let mut arguments: Vec<Type> = Vec.new();
+
+      for (let argument in entry.value) {
+        Vec.push(mut arguments, this.resolveType(project, argument.clone()));
+      }
+
+      OrderedMap.insert(mut operatorImpls, entry.key, move arguments);
+    }
+
+    let byValueParameters = this.output.byValueParameters.clone();
+    let movedParameters = this.takingOwnership(project, byValueParameters);
+
+    // Each node's first record, for `expressionOf`.
+    let mut expressionPositions: UnorderedMap<NodeKey, usize> = UnorderedMap.new();
+
+    for (let position in 0..Vec.len(this.output.expressions)) {
+      let node = this.output.expressions[position].node;
+
+      if (!UnorderedMap.contains(expressionPositions, node)) {
+        UnorderedMap.insert(mut expressionPositions, node, position);
+      }
+    }
+
+    return TypeCheckOutput {
+      broken: broken;
+      aliasExpansions: this.output.aliasExpansions;
+      symbolTypes: symbolTypes;
+      localTypes: localTypes;
+      methodTypes: methodTypes;
+      expressions: this.output.expressions;
+      expressionPositions: expressionPositions;
+      captures: this.output.captures;
+      instantiations: this.output.instantiations;
+      typeArguments: this.output.typeArguments;
+      implementations: this.declarations.implementations;
+      boundReceivers: this.output.boundReceivers;
+      methodCalls: this.output.methodCalls;
+      textReceivers: this.output.textReceivers;
+      operatorImpls: operatorImpls;
+      pipelineNames: this.output.pipelineNames;
+      implPatterns: this.declarations.implPatterns;
+      implTraitArguments: this.declarations.implTraitArguments;
+      allocations: allocations;
+      assetReads: this.output.assetReads;
+      copyTypes: this.declarations.copyTypes;
+      unionCodes: this.declarations.unionCodes;
+      declaredShapes: this.declarations.declaredShapes;
+      fnBoundArguments: this.output.fnBoundArguments;
+      threadArguments: this.output.threadArguments;
+      threadParameters: this.output.threadParameters;
+      textCalls: this.output.textCalls;
+      dynamicCoercions: dynamicCoercions;
+      viewCoercions: this.output.viewCoercions;
+      lentTypes: lentTypes;
+      movedPlaces: movedPlaces;
+      movedParameters: movedParameters;
+      elaborated: OrderedSet.new();
+      elaborations: this.output.elaborations;
+      writtenVariants: this.output.writtenVariants;
+      positionalPatterns: this.output.positionalPatterns;
+      patternReferences: this.output.patternReferences;
+      parameterModes: this.output.parameterModes;
+      ownedLets: this.output.ownedLets;
+      letChoices: this.output.letChoices;
+      statedMoves: this.output.statedMoves;
+      dynamicTraits: dynamicTraits;
+      threadSafety: threadSafety;
+      derivedTraits: derivedTraits;
+      sortKeys: sortKeys;
+      closureThreadSafety: closureThreadSafety;
+      inherited: inherited;
+      nominalCalls: this.output.nominalCalls;
+      diagnostics: this.output.diagnostics;
+    };
+  }
+}
+
+// `ty` with its references followed.
+export let unwrapReferenceType(ty: Type): Type {
+  let mut current: Type = ty.clone();
+  let mut inner: Option<Type> = referenceTarget(current.clone());
+
+  while (Option.isSome(inner)) {
+    current = Option.unwrap(move inner);
+    inner = referenceTarget(current.clone());
+  }
+
+  return current;
+}
+
+// The type a reference points at.
+let referenceTarget(ty: Type): Option<Type> {
+  if (ty is Reference { mutable: _, target }) {
+    return Option.Some { value: target.clone() };
+  }
+
+  return Option.None;
+}
+
+// `ty` with its references and read-through types followed, for field
+// access and method calls: a box or an `Rc` is followed as a reference is
+// (02 §06.04, 02 §07.06), unless `keeps` says the type has the member
+// itself. A boxed `dyn` stays as it is: its calls go through the box.
+export let unwrapPointerType(ty: Type, keeps: dyn Fn(SymbolKey) -> bool @effects(alloc)): Type {
+  let mut current: Type = unwrapReferenceType(ty);
+  let mut more = true;
+
+  while (more) {
+    more = false;
+
+    if (current is Named { key, arguments }) {
+      if (Option.isSome(readThrough(key.clone())) && !keeps(key.clone()) && Vec.len(arguments) > 0) {
+        let first: Type = arguments[0].clone();
+        let stays = first is DynamicFunction { parameters: _, result: _, effects: _, capabilities: _ } || first is DynamicTrait { traitKey: _, arguments: _, associated: _, effects: _, capabilities: _ } || first is Variable { id: _ };
+
+        if (!stays) {
+          current = unwrapReferenceType(first);
+          more = true;
+        }
+      }
+    }
+  }
+
+  return current;
+}
+
+// `blockAlwaysReturns`, with the expressions `diverging` names in
+// `module` as the ones that diverge.
+export let blockAlwaysReturnsIn(block: Block, diverging: OrderedSet<NodeKey>, module: ResolvedModule): bool {
+  let diverges = (expression: Expression) => OrderedSet.contains(diverging, module.key(expression.id));
+  return blockAlwaysReturns(block, diverges);
+}
+
+// Whether every path through `block` returns or reaches an expression
+// statement that `diverges` (one of type `never`).
+export let blockAlwaysReturns(block: Block, diverges: dyn Fn(Expression) -> bool @effects(alloc)): bool {
+  for (let statement in block.statements) {
+    if (statement is Return { value: _, span: _ }) {
+      return true;
+    }
+
+    if (statement is Expression { expression, discarded: _, span: _ }) {
+      if (diverges(expression) || expressionAlwaysReturns(expression, diverges)) {
+        return true;
+      }
+    }
+
+    if (statement is If { condition: _, thenBlock, elseBlock, span: _ }) {
+      if (elseBlock is .Some(otherwise)) {
+        if (blockAlwaysReturns(thenBlock, diverges) && blockAlwaysReturns(otherwise, diverges)) {
+          return true;
+        }
+      }
+    }
+
+    if (statement is Unsafe { block: inner, span: _ }) {
+      if (blockAlwaysReturns(inner, diverges)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+// Whether evaluating `expression` as a statement always returns: a `match`
+// whose every arm returns.
+export let expressionAlwaysReturns(expression: Expression, diverges: dyn Fn(Expression) -> bool @effects(alloc)): bool {
+  let kind: View<ExpressionKind> = expression.kind;
+
+  if (kind is Match { scrutinee: _, arms }) {
+    if (Vec.len(arms) == 0) {
+      return false;
+    }
+
+    // A let-else's `else` block leaves, or T0096 says so: the rest of the
+    // block decides (06 §15.10 "Let-else").
+    if (arms[0].fromLetElse) {
+      return blockAlwaysReturns(arms[0].block, diverges);
+    }
+
+    for (let arm in arms) {
+      if (!blockAlwaysReturns(arm.block, diverges)) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  return false;
+}
+
+export let globalReference(target: ReferenceTarget): Option<SymbolKey> {
+  if (target is Global { key }) {
+    return Option.Some { value: key.clone() };
+  }
+
+  return Option.None;
+}
+
+// The type whose methods a value of `ty` has: a named type's key, or the
+// builtin key of a primitive (`impl Double for i32`).
+export let methodOwner(ty: Type): Option<SymbolKey> {
+  if (ty is Named { key, arguments: _ }) {
+    return Option.Some { value: key.clone() };
+  }
+
+  let name = displayType(ty.clone());
+
+  if (primitiveType(name) is .Some(primitive)) {
+    if (primitive == ty) {
+      return Option.Some { value: SymbolKey { module: Vec.from([String.from("builtin")]); name: name; kind: SymbolKind.Type } };
+    }
+  }
+
+  return Option.None;
+}
+
+// The type whose method `name` a value of `ty` calls: `methodOwner`,
+// except that a value typed as one variant calls its union's method when
+// the variant has none of that name (06 §15.06). `hasMethod` says whether a
+// type declares a method itself.
+export let methodOwnerFor(ty: Type, name: str, hasMethod: dyn Fn(SymbolKey, str) -> bool @effects(alloc)): Option<SymbolKey> {
+  let .Some { value: owner } = methodOwner(ty) else {
+    return Option.None;
+  };
+
+  if (owner.kind != SymbolKind.Variant) {
+    return Option.Some { value: owner };
+  }
+
+  let .Some { value: split } = owner.splitMember() else {
+    return Option.Some { value: owner };
+  };
+
+  let (splitParent, splitMember) = split.clone();
+  let union = SymbolKey { module: owner.module.clone(); name: splitParent; kind: SymbolKind.Type };
+
+  if (!hasMethod(owner.clone(), name) && hasMethod(union.clone(), name)) {
+    return Option.Some { value: union };
+  }
+
+  return Option.Some { value: owner };
+}
+
+// Whether `name` is a number type's name (`i64`, `usize`, `f32`), for the
+// conversions the interpreter runs and lowering lowers.
+export let isNumberTypeName(name: str): bool {
+  if (primitiveType(name) is .Some(ty)) {
+    return ty is Integer { signed: _, bits: _ } || ty == Type.Isize || ty == Type.Usize || ty is Float { bits: _ };
+  }
+
+  return false;
+}
+
+let integerType(signed: bool, bits: u16): Option<Type> {
+  return Option.Some { value: Type.Integer { signed: signed; bits: bits } };
+}
+
+// The built-in type `name` names. The one table of primitive names: layout,
+// FFI and SAI read it too.
+export let primitiveType(name: str): Option<Type> {
+  if (name == "unit") { return Option.Some { value: Type.Unit }; }
+  if (name == "never") { return Option.Some { value: Type.Never }; }
+  if (name == "bool") { return Option.Some { value: Type.Bool }; }
+  if (name == "char") { return Option.Some { value: Type.Char }; }
+  if (name == "str") { return Option.Some { value: Type.Str }; }
+  if (name == "i8") { return integerType(true, 8); }
+  if (name == "i16") { return integerType(true, 16); }
+  if (name == "i32") { return integerType(true, 32); }
+  if (name == "i64") { return integerType(true, 64); }
+  if (name == "i128") { return integerType(true, 128); }
+  if (name == "u8") { return integerType(false, 8); }
+  if (name == "u16") { return integerType(false, 16); }
+  if (name == "u32") { return integerType(false, 32); }
+  if (name == "u64") { return integerType(false, 64); }
+  if (name == "u128") { return integerType(false, 128); }
+  if (name == "isize") { return Option.Some { value: Type.Isize }; }
+  if (name == "usize") { return Option.Some { value: Type.Usize }; }
+  if (name == "f16") { return Option.Some { value: Type.Float { bits: 16 } }; }
+  if (name == "f32") { return Option.Some { value: Type.Float { bits: 32 } }; }
+  if (name == "f64") { return Option.Some { value: Type.Float { bits: 64 } }; }
+
+  return Option.None;
+}
+
+// The integer suffix a literal's text ends with.
+export let integerSuffix(raw: str): Option<String> {
+  let suffixes: Array<str, 12> = ["isize", "usize", "i128", "u128", "i64", "u64", "i32", "u32", "i16", "u16", "i8", "u8"];
+
+  for (let suffix in suffixes) {
+    if (raw.endsWith(suffix)) {
+      return Option.Some { value: String.from(suffix) };
+    }
+  }
+
+  return Option.None;
+}
+
+// The float suffix a literal's text ends with.
+export let floatSuffix(raw: str): Option<String> {
+  let suffixes: Array<str, 2> = ["f32", "f64"];
+
+  for (let suffix in suffixes) {
+    if (raw.endsWith(suffix)) {
+      return Option.Some { value: String.from(suffix) };
+    }
+  }
+
+  return Option.None;
+}
+
+// A number type: arithmetic, comparison and literals. `f16` is stored and
+// converted only, so it is no number (06 §15.09.06).
+export let isNumeric(ty: Type): bool {
+  return ty is Integer { signed: _, bits: _ } || ty == Type.Isize || ty == Type.Usize || isFloat(ty);
+}
+
+// `f32` or `f64`: a float that computes. `f16` is stored only.
+export let isFloat(ty: Type): bool {
+  if (ty is Float { bits }) {
+    return bits == 32 || bits == 64;
+  }
+
+  return false;
+}
+
+// `f16`, the 16-bit float for storage (06 §15.09.06).
+export let half(): Type {
+  return Type.Float { bits: 16 };
+}
+
+export let halfType(): Type {
+  return half();
+}
+
+// Every variable left in `ty`.
+export let unresolvedVariables(ty: Type, mut found: OrderedSet<u32>): unit {
+  if (ty is Variable { id }) {
+    let _ = OrderedSet.insert(mut found, id);
+  }
+  else if (ty is Function { parameters, result }) {
+    for (let parameter in parameters) {
+      unresolvedVariables(parameter.clone(), mut found);
+    }
+
+    unresolvedVariables(result, mut found);
+  }
+  else if (ty is Closure { lambda: _, parameters, result, generics: _ }) {
+    for (let parameter in parameters) {
+      unresolvedVariables(parameter.clone(), mut found);
+    }
+
+    unresolvedVariables(result, mut found);
+  }
+  else if (ty is DynamicFunction { parameters, result, effects: _, capabilities: _ }) {
+    for (let parameter in parameters) {
+      unresolvedVariables(parameter.clone(), mut found);
+    }
+
+    unresolvedVariables(result, mut found);
+  }
+  else if (ty is Reference { mutable: _, target }) {
+    unresolvedVariables(target, mut found);
+  }
+  else if (ty is DynamicTrait { traitKey: _, arguments: _, associated: _, effects: _, capabilities: _ }) {
+    let partItems = ty.dynamicTraitTypes();
+
+    for (let part in partItems) {
+      unresolvedVariables(part.clone(), mut found);
+    }
+  }
+  else if (ty is Named { key: _, arguments }) {
+    for (let argument in arguments) {
+      unresolvedVariables(argument.clone(), mut found);
+    }
+  }
+  else if (ty is Tuple { elements }) {
+    for (let element in elements) {
+      unresolvedVariables(element.clone(), mut found);
+    }
+  }
+}
+
+export let containsUnresolvedVariable(ty: Type): bool {
+  if (ty is Variable { id: _ }) {
+    return true;
+  }
+
+  if (ty is Function { parameters, result }) {
+    return anyUnresolved(parameters) || containsUnresolvedVariable(result);
+  }
+
+  if (ty is Closure { lambda: _, parameters, result, generics: _ }) {
+    return anyUnresolved(parameters) || containsUnresolvedVariable(result);
+  }
+
+  if (ty is DynamicFunction { parameters, result, effects: _, capabilities: _ }) {
+    return anyUnresolved(parameters) || containsUnresolvedVariable(result);
+  }
+
+  if (ty is Reference { mutable: _, target }) {
+    return containsUnresolvedVariable(target);
+  }
+
+  if (ty is Named { key: _, arguments }) {
+    return anyUnresolved(arguments);
+  }
+
+  if (ty is Tuple { elements }) {
+    return anyUnresolved(elements);
+  }
+
+  if (ty is Projection { base, traitKey: _, arguments, associated: _ }) {
+    return containsUnresolvedVariable(base) || anyUnresolved(arguments);
+  }
+
+  if (ty is DynamicTrait { traitKey: _, arguments: _, associated: _, effects: _, capabilities: _ }) {
+    return anyUnresolved(ty.dynamicTraitTypes());
+  }
+
+  return false;
+}
+
+let anyUnresolved(types: Vec<Type>): bool {
+  for (let ty in types) {
+    if (containsUnresolvedVariable(ty.clone())) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+let noClosureAt(key: NodeKey): Option<String> {
+  return Option.None;
+}
+
+export let displayType(ty: Type): String {
+  let closureAt = noClosureAt;
+
+  return displayTypeWith(ty, TypeText { modules: true; callables: true; views: true }, closureAt);
+}
+
+// `ty` as layout writes it (`layout::type_name`).
+export let layoutTypeName(ty: Type): String {
+  let closureAt = noClosureAt;
+
+  return displayTypeWith(ty, TypeText { modules: false; callables: false; views: false }, closureAt);
+}
+
+// `ty` as source writes it (`View<Point>`, `str`, `Slice<i32>`), or `None`
+// when source has no name for it (02 §06.01.07).
+export let sourceType(ty: Type): Option<String> {
+  let closureAt = noClosureAt;
+  let text = displayTypeWith(ty, TypeText { modules: false; callables: false; views: true }, closureAt);
+
+  if (text.contains("?")) {
+    return Option.None;
+  }
+
+  return Option.Some { value: text };
+}
+
+let displayTypes(types: Vec<Type>, text: TypeText, closureAt: dyn Fn(NodeKey) -> Option<String> @effects(alloc)): String {
+  let mut parts: Vec<String> = Vec.new();
+
+  for (let ty in types) {
+    Vec.push(mut parts, displayTypeWith(ty.clone(), text.clone(), closureAt));
+  }
+
+  return joinText(parts, ", ");
+}
+
+// How `text` writes a type. `closureAt` says where a closure's lambda is
+// (`3:14`), to print `closure at 3:14 () -> i32`.
+export let displayTypeWith(ty: Type, text: TypeText, closureAt: dyn Fn(NodeKey) -> Option<String> @effects(alloc)): String {
+  let callable = ty is Function { parameters: _, result: _ } || ty is Closure { lambda: _, parameters: _, result: _, generics: _ } || ty is DynamicFunction { parameters: _, result: _, effects: _, capabilities: _ } || ty is DynamicTrait { traitKey: _, arguments: _, associated: _, effects: _, capabilities: _ } || ty is Variable { id: _ } || ty == Type.Error;
+
+  if (callable && !text.callables) {
+    return String.from("?");
+  }
+
+  if (ty == Type.Unit) { return String.from("unit"); }
+  if (ty == Type.Never) { return String.from("never"); }
+  if (ty == Type.Bool) { return String.from("bool"); }
+  if (ty == Type.Char) { return String.from("char"); }
+  if (ty == Type.Str) { return String.from("str"); }
+  if (ty == Type.Isize) { return String.from("isize"); }
+  if (ty == Type.Usize) { return String.from("usize"); }
+
+  if (ty is Length { value }) {
+    return "{value}";
+  }
+
+  if (ty is Integer { signed, bits }) {
+    if (signed) {
+      return "i{bits}";
+    }
+
+    return "u{bits}";
+  }
+
+  if (ty is Float { bits }) {
+    return "f{bits}";
+  }
+
+  if (ty is Named { key, arguments }) {
+    let mut name = key.name.clone();
+
+    if (Vec.len(key.module) > 0 && text.modules) {
+      let path = joinText(key.module.clone(), ":");
+      let own = key.name.clone();
+
+      name = "{path}:{own}";
+    }
+
+    if (Vec.len(arguments) == 0) {
+      return name;
+    }
+
+    let listed = displayTypes(arguments.clone(), text.clone(), closureAt);
+
+    return "{name}<{listed}>";
+  }
+
+  if (ty is Parameter { node: _, name, bounds: _ }) {
+    return name.clone();
+  }
+
+  if (ty is Projection { base, traitKey: _, arguments: _, associated }) {
+    let inner = displayTypeWith(base, text.clone(), closureAt);
+
+    return "{inner}.{associated}";
+  }
+
+  if (ty is Tuple { elements }) {
+    let listed = displayTypes(elements.clone(), text.clone(), closureAt);
+
+    return "({listed})";
+  }
+
+  if (ty is Reference { mutable, target }) {
+    let targetType: Type = target.clone();
+    let inner = displayTypeWith(targetType.clone(), text.clone(), closureAt);
+
+    if (text.views) {
+      let mut unsizedView = targetType == Type.Str;
+      let mut sliceNamed = false;
+
+      if (targetType is Named { key, arguments: _ }) {
+        if (key.name == "Slice") {
+          unsizedView = true;
+          sliceNamed = true;
+        }
+      }
+
+      if (unsizedView && !mutable) {
+        return inner;
+      }
+
+      if (unsizedView && sliceNamed) {
+        // 02 §06.01.07: a writable slice is `SliceMut<T>`.
+        if (inner.find("Slice<") is .Some(at)) {
+          let before = String.from(inner.slice(0, at) |> Option.unwrapOr(""));
+          let after = String.from(inner.slice(at + 6, String.len(inner)) |> Option.unwrapOr(""));
+
+          return "{before}SliceMut<{after}";
+        }
+
+        return inner;
+      }
+
+      if (mutable) {
+        return "ViewMut<{inner}>";
+      }
+
+      return "View<{inner}>";
+    }
+
+    if (mutable) {
+      return "&mut {inner}";
+    }
+
+    return "&{inner}";
+  }
+
+  if (ty is Function { parameters, result }) {
+    let listed = displayTypes(parameters.clone(), text.clone(), closureAt);
+    let written = displayTypeWith(result, text.clone(), closureAt);
+
+    return "Fn({listed}) -> {written}";
+  }
+
+  if (ty is Closure { lambda, parameters, result, generics: _ }) {
+    let listed = displayTypes(parameters.clone(), text.clone(), closureAt);
+    let written = displayTypeWith(result, text.clone(), closureAt);
+    let mut place = String.from("");
+
+    if (closureAt(lambda) is .Some(at)) {
+      place = " at {at} ";
+    }
+
+    return "closure{place}({listed}) -> {written}";
+  }
+
+  if (ty is DynamicFunction { parameters, result, effects, capabilities }) {
+    let mut written = String.from("");
+
+    if (!effects.isEmpty()) {
+      let listedEffects = effects.listed();
+
+      written = " @effects({listedEffects})";
+    }
+
+    let listed = displayTypes(parameters.clone(), text.clone(), closureAt);
+    let resultText = displayTypeWith(result, text.clone(), closureAt);
+    let stated = capabilities.written();
+
+    return "dyn Fn({listed}) -> {resultText}{stated}{written}";
+  }
+
+  if (ty is DynamicTrait { traitKey, arguments, associated, effects, capabilities }) {
+    let mut parts: Vec<String> = Vec.new();
+
+    for (let argument in arguments) {
+      Vec.push(mut parts, displayTypeWith(argument.clone(), text.clone(), closureAt));
+    }
+
+    for (let entry in associated) {
+      let (name, entryType) = entry.clone();
+      let value = displayTypeWith(entryType, text.clone(), closureAt);
+
+      Vec.push(mut parts, "{name} = {value}");
+    }
+
+    let traitName = traitKey.name.clone();
+    let mut written = "dyn {traitName}";
+
+    if (Vec.len(parts) > 0) {
+      let listed = joinText(parts, ", ");
+
+      written = "dyn {traitName}<{listed}>";
+    }
+
+    String.push(mut written, capabilities.written());
+
+    if (!effects.isEmpty()) {
+      let listedEffects = effects.listed();
+
+      written = "{written} @effects({listedEffects})";
+    }
+
+    return written;
+  }
+
+  // An unknown prints as `_`, as the turbofish hint writes it.
+  if (ty is Variable { id: _ }) {
+    return String.from("_");
+  }
+
+  return String.from("<error>");
+}
+
+// The largest positive value and the largest negative magnitude of an
+// integer type, or `None` for a non-integer type.
+export let integerLimits(ty: Type): Option<(u128, u128)> {
+  let mut signed = false;
+  let mut bits: u32 = 0;
+
+  if (ty is Integer { signed: isSigned, bits: width }) {
+    signed = isSigned;
+    bits = u32.from(width);
+  }
+  else if (ty == Type.Isize) {
+    signed = true;
+    bits = 64;
+  }
+  else if (ty == Type.Usize) {
+    bits = 64;
+  }
+  else {
+    return Option.None;
+  }
+
+  let one: u128 = 1;
+
+  if (signed) {
+    let magnitude: u128 = one << (bits - 1);
+
+    return Option.Some { value: (magnitude - 1, magnitude) };
+  }
+
+  if (bits == 128) {
+    let largest: u128 = 340282366920938463463374607431768211455;
+
+    return Option.Some { value: (largest, 0) };
+  }
+
+  return Option.Some { value: ((one << bits) - 1, 0) };
+}
+
+// The value of an integer literal's text, or `None` beyond `u128`.
+export let integerLiteralValue(raw: str): Option<u128> {
+  return literalValue(raw);
+}
+
+export let isPreludeType(key: SymbolKey, name: str): bool {
+  return key.kind == SymbolKind.Type && key.name == name && Vec.len(key.module) == 1 && key.module[0] == preludeModule();
+}
+
+// The prelude type's read-through entry (02 §06.04, 02 §07.06).
+export let readThroughEntry(key: SymbolKey): Option<ReadThrough> {
+  if (key.kind != SymbolKind.Type || Vec.len(key.module) != 1 || key.module[0] != preludeModule()) {
+    return Option.None;
+  }
+
+  let tableValue = readThroughTable();
+
+  for (let entry in tableValue) {
+    if (entry.ty == key.name) {
+      return Option.Some { value: ReadThrough { ty: entry.ty.clone(); writable: entry.writable; owns: entry.owns } };
+    }
+  }
+
+  return Option.None;
+}
+
+// Whether the type reads through to its value, and whether it can write
+// through it.
+export let readThrough(key: SymbolKey): Option<bool> {
+  if (readThroughEntry(key) is .Some(entry)) {
+    return Option.Some { value: entry.writable };
+  }
+
+  return Option.None;
+}
+
+export let writesThrough(key: SymbolKey): bool {
+  if (readThrough(key) is .Some(writable)) {
+    return writable;
+  }
+
+  return false;
+}
+
+// A raw pointer's mutability and target.
+export let rawPointer(ty: Type): Option<(bool, Type)> {
+  if (ty is Named { key, arguments }) {
+    let mut writable = false;
+    let mut pointer = false;
+
+    if (isPreludeType(key.clone(), "PointerMut")) {
+      writable = true;
+      pointer = true;
+    }
+    else if (isPreludeType(key.clone(), "Pointer")) {
+      pointer = true;
+    }
+
+    if (pointer && Vec.len(arguments) > 0) {
+      return Option.Some { value: (writable, arguments[0].clone()) };
+    }
+  }
+
+  return Option.None;
+}
+
+// A raw pointer, or an `Option` of one, as C sees it.
+export let crossingRawPointer(ty: Type): Option<(bool, Type)> {
+  if (ty is Named { key, arguments }) {
+    if (isPreludeType(key.clone(), "Option")) {
+      if (Vec.len(arguments) > 0) {
+        return rawPointer(arguments[0].clone());
+      }
+
+      return Option.None;
+    }
+  }
+
+  return rawPointer(ty);
+}
+
+let isHandle(ty: Type): bool {
+  if (ty is Named { key, arguments: _ }) {
+    return isPreludeType(key.clone(), "Handle");
+  }
+
+  return false;
+}
+
+export let crossingHandle(ty: Type): bool {
+  if (ty is Named { key, arguments }) {
+    if (isPreludeType(key.clone(), "Option")) {
+      return Vec.len(arguments) > 0 && isHandle(arguments[0].clone());
+    }
+  }
+
+  return isHandle(ty);
+}
+
+export let crossingTable(ty: Type): Option<(TableCrossing, Type)> {
+  if (ty is Named { key, arguments }) {
+    let mut crossing: TableCrossing = TableCrossing.Table;
+    let mut matched = false;
+
+    if (isPreludeType(key.clone(), "Table")) {
+      matched = true;
+    }
+    else if (isPreludeType(key.clone(), "Row")) {
+      crossing = TableCrossing.Row;
+      matched = true;
+    }
+    else if (isPreludeType(key.clone(), "RowMut")) {
+      crossing = TableCrossing.RowMut;
+      matched = true;
+    }
+
+    if (matched && Vec.len(arguments) > 0) {
+      return Option.Some { value: (crossing, arguments[0].clone()) };
+    }
+  }
+
+  return Option.None;
+}
+
+export let isBox(key: SymbolKey): bool {
+  return key.kind == SymbolKind.Type && key.name == "Box" && Vec.len(key.module) == 1 && key.module[0] == preludeModule();
+}
+
+export let isBoxConstructorName(name: str): bool {
+  let catalog = knownTable();
+
+  return Option.isSome(known(catalog, "Box", name));
+}
+
+let preludeFact(key: SymbolKey): Option<ProjectKnown> {
+  if (Vec.len(key.module) != 1 || key.module[0] != preludeModule()) {
+    return Option.None;
+  }
+
+  let catalog = knownTable();
+
+  if (knownQualified(catalog, key.name) is .Some(entry)) {
+    return Option.Some { value: entry.clone() };
+  }
+
+  return Option.None;
+}
+
+export let allocates(key: SymbolKey): bool {
+  if (preludeFact(key) is .Some(entry)) {
+    return entry.allocates;
+  }
+
+  return false;
+}
+
+export let blocks(key: SymbolKey): bool {
+  if (preludeFact(key) is .Some(entry)) {
+    return entry.blocks;
+  }
+
+  return false;
+}
+
+export let isUnsafeOperation(key: SymbolKey): bool {
+  if (preludeFact(key) is .Some(entry)) {
+    return entry.isUnsafe;
+  }
+
+  return false;
+}
+
+// The parameters and result of a callable type.
+export let callableParts(ty: Type): Option<(Vec<Type>, Type)> {
+  if (ty is Named { key, arguments }) {
+    // A boxed callable is called through its box.
+    if (isBox(key.clone()) && Vec.len(arguments) > 0) {
+      let inner: Type = arguments[0].clone();
+
+      if (inner is DynamicFunction { parameters, result, effects: _, capabilities: _ }) {
+        return Option.Some { value: (parameters.clone(), result.clone()) };
+      }
+
+      return callableParts(inner);
+    }
+
+    return Option.None;
+  }
+
+  if (ty is Function { parameters, result }) {
+    return Option.Some { value: (parameters.clone(), result.clone()) };
+  }
+
+  if (ty is Closure { lambda: _, parameters, result, generics: _ }) {
+    return Option.Some { value: (parameters.clone(), result.clone()) };
+  }
+
+  if (ty is Reference { mutable: _, target }) {
+    let targetType: Type = target.clone();
+
+    if (targetType is DynamicFunction { parameters, result, effects: _, capabilities: _ }) {
+      return Option.Some { value: (parameters.clone(), result.clone()) };
+    }
+
+    if (targetType is Reference { mutable: _, target: _ }) {
+      return callableParts(targetType);
+    }
+  }
+
+  return Option.None;
 }

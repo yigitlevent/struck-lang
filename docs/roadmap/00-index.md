@@ -11,7 +11,7 @@ The work still to do, in order. The design documents in [`docs/design/`](../desi
 | Area | Table | What it holds | Rows |
 | --- | --- | --- | --- |
 | Language | [Types and inference](01-language.md#types-and-inference) | Type rules, what inference decides, traits and new kinds of type. | 4 |
-| Language | [Tables and layout](01-language.md#tables-and-layout) | Table types, the bytes of a record, and types keyed by a union. | 5 |
+| Language | [Tables and layout](01-language.md#tables-and-layout) | Table types, what a table method lends, the bytes of a record, and types keyed by a union. | 6 |
 | Language | [Compile time and reflection](01-language.md#compile-time-and-reflection) | What the compiler computes before the program runs, and code that reads a type's fields. | 2 |
 | Language | [Errors and panics](01-language.md#errors-and-panics) | What a program reports and cleans up when it fails, and how far a failure reaches. | 3 |
 | Language | [Compiler gaps](01-language.md#compiler-gaps) | Places where the compiler does less than the design says, or the two disagree. | 1 |
@@ -24,23 +24,23 @@ The work still to do, in order. The design documents in [`docs/design/`](../desi
 | Standard library | [Time](02-standard-library.md#time) | Time zones. | 1 |
 | Standard library | [Network](02-standard-library.md#network) | Sockets and the poller. | 3 |
 | Official packages | [Data format packages](03-official-packages.md#data-format-packages) | Configuration and document formats, binary formats, serialization, compression and archives. | 8 |
-| Official packages | [Network and web packages](03-official-packages.md#network-and-web-packages) | URLs, TLS, QUIC, HTTP, WebSocket, email and port mapping. | 8 |
+| Official packages | [Network and web packages](03-official-packages.md#network-and-web-packages) | URLs, HTML and CSS, TLS, QUIC, HTTP, WebSocket, email and port mapping. | 9 |
 | Official packages | [Database packages](03-official-packages.md#database-packages) | SQLite and PostgreSQL. | 2 |
 | Official packages | [Command-line packages](03-official-packages.md#command-line-packages) | Argument parsing, logging and the terminal. | 3 |
 | Official packages | [Graphics and interface packages](03-official-packages.md#graphics-and-interface-packages) | Color, images, the GPU, text, 2D drawing, web views and browser components. | 7 |
 | Official packages | [Game and simulation packages](03-official-packages.md#game-and-simulation-packages) | Grids, noise, spatial structures and Steam. | 4 |
-| Concurrency | [Concurrency](04-concurrency.md) | Message passing, tasks, signals, atomics and thread tools. | 6 |
-| Performance | [Performance](05-performance.md) | Optimizations the compiler guarantees or reports, and the benchmark thresholds that check them. | 10 |
+| Concurrency | [Concurrency](04-concurrency.md) | Message passing, tasks, signals, atomics, thread tools and portable closures. | 7 |
+| Performance | [Performance](05-performance.md) | Optimizations the compiler guarantees or reports, and the benchmark thresholds that check them. | 11 |
 | Targets | [Targets](06-targets.md) | More native targets, WebAssembly, JavaScript interop and the platform layer. | 10 |
 | Tooling | [Semantic model and agents](07-tooling.md#semantic-model-and-agents) | SAI operations, what the model holds, and the adapters agents use. | 13 |
-| Tooling | [Testing](07-tooling.md#testing) | What `struck test` runs, generates, reports and measures. | 7 |
-| Tooling | [Commands and distribution](07-tooling.md#commands-and-distribution) | The package manager, the remaining commands, the debugger, installers, interpreted mode and the command tree. | 12 |
+| Tooling | [Testing](07-tooling.md#testing) | What `struck test` runs, generates, reports, measures and pins. | 8 |
+| Tooling | [Commands and distribution](07-tooling.md#commands-and-distribution) | The package manager, the remaining commands, the debugger, installers, interpreted mode, hot runs and the command tree. | 13 |
 | Tooling | [Interop](07-tooling.md#interop) | Declarations written from or for C, Rust and TypeScript. | 3 |
 | Tooling | [Compiler internals](07-tooling.md#compiler-internals) | Check time, the interpreter, what lowering covers and the codebase graph: no change to the language. | 5 |
-| Tooling | [Editor and formatting](07-tooling.md#editor-and-formatting) | Editor features served over the semantic model, other editors, and formatter rules. | 2 |
+| Tooling | [Editor and formatting](07-tooling.md#editor-and-formatting) | Editor features served over the semantic model, the inferred and tree views, other editors, and formatter rules. | 3 |
 | Bugs | [Bugs](08-bugs.md) | Defects with no feature to fix them in. | 1 |
-| Self-hosting | [Self-hosting](12-self-hosting.md) | Parts of the runtime and the compiler written in Struck. | 11 |
-| **Total** | | | **150** |
+| Self-hosting | [Self-hosting](12-self-hosting.md) | Parts of the runtime and the compiler written in Struck. | 10 |
+| **Total** | | | **153** |
 
 ## Columns and rules
 

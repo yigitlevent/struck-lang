@@ -41,11 +41,7 @@ fn accepts_inspecting_a_nominal_type_and_its_base() {
                 "derived": false,
                 "blocked_by": "its base type `core:Vec<u8, core:Global>` has none"
             },
-            {
-                "trait": "Ord",
-                "derived": false,
-                "blocked_by": "its base type `core:Vec<u8, core:Global>` has none"
-            }
+            { "trait": "Ord", "derived": true }
         ]),
         "{tag}"
     );

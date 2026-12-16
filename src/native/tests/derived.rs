@@ -31,6 +31,80 @@ fn accepts_a_derived_record() {
     );
 }
 
+// A box of a `Clone` value clones into a new box, so a record with a boxed
+// field derives `Clone`: a tree clones whole, and the clone is its own
+// (02 §07.03).
+#[test]
+fn accepts_a_cloned_box_and_a_tree_that_holds_one() {
+    prints_project(
+        "type Node = { value: i32; next: Option<Box<Node>>; }",
+        "let main(): i32 {\
+           let inner = Node { value: 2; next: Option.None };\
+           let tree = Node { value: 1; next: Option.Some(Box.new(move inner)) };\
+           let mut copied = tree.clone();\
+           copied.value = 5;\
+           let boxed = Box.new(String.from(\"text\"));\
+           let twin = boxed.clone();\
+           let line = \"{tree} {copied} {twin}\"; print(line);\
+           return 0;\
+         }",
+        &[
+            "Node { value: 1, next: Some { value: Node { value: 2, next: None } } } \
+           Node { value: 5, next: Some { value: Node { value: 2, next: None } } } text",
+        ],
+    );
+}
+
+// A box orders as its value, so a recursive type through a box derives
+// `Ord` and keys an ordered set (02 §07.06.02).
+#[test]
+fn accepts_an_ordered_box_and_a_tree_that_holds_one() {
+    prints_project(
+        "type Tree = | Leaf { n: i32 } | Node { inner: Box<Tree> }",
+        "let main(): i32 {\
+           let mut set: OrderedSet<Tree> = OrderedSet.new();\
+           let _ = OrderedSet.insert(mut set, Tree.Node { inner: Box.new(Tree.Leaf { n: 2 }) });\
+           let _ = OrderedSet.insert(mut set, Tree.Node { inner: Box.new(Tree.Leaf { n: 1 }) });\
+           let _ = OrderedSet.insert(mut set, Tree.Leaf { n: 9 });\
+           for (let tree in OrderedSet.items(set)) { print(\"{tree}\"); }\
+           let a = Box.new(3);\
+           let b = Box.new(4);\
+           print(\"{a < b}\");\
+           return 0;\
+         }",
+        &[
+            "Leaf { n: 9 }",
+            "Node { inner: Leaf { n: 1 } }",
+            "Node { inner: Leaf { n: 2 } }",
+            "true",
+        ],
+    );
+}
+
+// `bool` orders `false` before `true`, so a record with a `bool` field
+// derives `Ord` (01 §05.04.02).
+#[test]
+fn accepts_ordered_bools_and_a_record_that_holds_one() {
+    prints_project(
+        "type Flag = { on: bool; n: i32; }",
+        "let main(): i32 {\
+           let mut set: OrderedSet<Flag> = OrderedSet.new();\
+           let _ = OrderedSet.insert(mut set, Flag { on: true; n: 1; });\
+           let _ = OrderedSet.insert(mut set, Flag { on: false; n: 2; });\
+           for (let flag in OrderedSet.items(set)) { print(\"{flag}\"); }\
+           let a = false;\
+           let b = true;\
+           print(\"{a < b} {b <= a} {b.cmp(a)}\");\
+           return 0;\
+         }",
+        &[
+            "Flag { on: false, n: 2 }",
+            "Flag { on: true, n: 1 }",
+            "true false Greater",
+        ],
+    );
+}
+
 // Variants compare in declaration order; a variant without fields shows
 // its name alone; `Option` derives too.
 #[test]
@@ -209,5 +283,39 @@ fn accepts_a_derived_hash() {
            return record + variant + tuple + method + apart;\
          }",
         "31",
+    );
+}
+
+// A union that holds a `Vec` of itself compares each element through its
+// derived `eq` and `cmp`, however deep the values go (01 §05.04.07).
+#[test]
+fn accepts_a_derived_comparison_of_a_type_that_holds_a_vec_of_itself() {
+    prints_project(
+        "type Tree = | Leaf { n: i32 } | Node { kids: Vec<Tree> }",
+        "let main(): i32 {\
+           let a = Tree.Node { kids: Vec.from([Tree.Leaf { n: 1 }, Tree.Node { kids: Vec.from([Tree.Leaf { n: 2 }]) }]) };\
+           let b = Tree.Node { kids: Vec.from([Tree.Leaf { n: 1 }, Tree.Node { kids: Vec.from([Tree.Leaf { n: 3 }]) }]) };\
+           let c = a.clone();\
+           let line = \"{a == c} {a == b} {a < b} {b < a}\"; print(line);\
+           return 0;\
+         }",
+        &["true false true false"],
+    );
+}
+
+// Two `Vec`s of a type that holds a `Vec` of itself compare element by
+// element through the element's derived `eq` and `cmp` (01 §05.04.07).
+#[test]
+fn accepts_a_comparison_of_vecs_of_a_type_that_holds_a_vec_of_itself() {
+    prints_project(
+        "type Tree = | Leaf { n: i32 } | Node { kids: Vec<Tree> }",
+        "let main(): i32 {\
+           let a: Vec<Tree> = Vec.from([Tree.Leaf { n: 1 }, Tree.Node { kids: Vec.from([Tree.Leaf { n: 2 }]) }]);\
+           let b: Vec<Tree> = Vec.from([Tree.Leaf { n: 1 }, Tree.Node { kids: Vec.from([Tree.Leaf { n: 3 }]) }]);\
+           let c = a.clone();\
+           let line = \"{a == c} {a != b} {a < b} {b <= a}\"; print(line);\
+           return 0;\
+         }",
+        &["true true true false"],
     );
 }

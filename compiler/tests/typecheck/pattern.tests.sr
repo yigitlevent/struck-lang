@@ -1,0 +1,549 @@
+import driver:test_helpers(checkCodes, checkSource, checkSourceAllowing, codes, hasCode, mainRoot, resolveRoot);
+
+
+// How many of `diagnostics` have `code`.
+let countCode(diagnostics: Vec<Diagnostic>, code: str): usize {
+  let mut count: usize = 0;
+
+  for (let diagnostic in diagnostics) {
+    if (diagnostic.code == code) {
+      count = count + 1;
+    }
+  }
+
+  return count;
+}
+
+// How many of `diagnostics` have `rule`.
+let countRule(diagnostics: Vec<Diagnostic>, rule: str): usize {
+  let mut count: usize = 0;
+
+  for (let diagnostic in diagnostics) {
+    if (diagnostic.rule == rule) {
+      count = count + 1;
+    }
+  }
+
+  return count;
+}
+
+// The messages of the diagnostics with `code`, in order.
+let messagesOf(diagnostics: Vec<Diagnostic>, code: str): Vec<String> {
+  let mut messages: Vec<String> = Vec.new();
+
+  for (let diagnostic in diagnostics) {
+    if (diagnostic.code == code) {
+      Vec.push(mut messages, diagnostic.message.clone());
+    }
+  }
+
+  return messages;
+}
+
+// The message of the first diagnostic with `code`.
+let firstMessage(diagnostics: Vec<Diagnostic>, code: str): String {
+  for (let diagnostic in diagnostics) {
+    if (diagnostic.code == code) {
+      return diagnostic.message.clone();
+    }
+  }
+
+  panic("no diagnostic with {code}");
+}
+
+// The rule of the first diagnostic with `code`.
+let ruleOf(diagnostics: Vec<Diagnostic>, code: str): String {
+  for (let diagnostic in diagnostics) {
+    if (diagnostic.code == code) {
+      return diagnostic.rule.clone();
+    }
+  }
+
+  panic("no diagnostic with {code}");
+}
+
+// The labels of the repairs of the first diagnostic with `code`.
+let repairLabels(diagnostics: Vec<Diagnostic>, code: str): Vec<String> {
+  let mut labels: Vec<String> = Vec.new();
+
+  for (let diagnostic in diagnostics) {
+    if (diagnostic.code == code && Vec.len(labels) == 0) {
+      for (let repair in diagnostic.repairs) {
+        Vec.push(mut labels, repair.label.clone());
+      }
+    }
+  }
+
+  return labels;
+}
+
+// Whether some of `labels` contains `part`.
+let anyLabel(labels: Vec<String>, part: str): bool {
+  for (let label in labels) {
+    if (label.contains(part)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// The replacement of the first edit of the first repair of the first
+// diagnostic with `code`.
+let firstReplacement(diagnostics: Vec<Diagnostic>, code: str): String {
+  for (let diagnostic in diagnostics) {
+    if (diagnostic.code == code) {
+      return diagnostic.repairs[0].edits[0].replacement.clone();
+    }
+  }
+
+  panic("no diagnostic with {code}");
+}
+
+let shapeTypes(): str {
+  return "type Shape = | Circle \{ radius: f32; } | Square \{ side: f32; } | Dot;";
+}
+
+let mixedTypes(): str {
+  return "type Shape = | Circle \{ radius: f32; } | \{ side: f32; } | 42 | \"GET\" | Dot;";
+}
+
+let nestedTypes(): str {
+  return "type Inner = | A | B; type Outer = | Wrap \{ inner: Inner; size: i32; } | Empty;";
+}
+
+let inference(): str {
+  return "type Color = | Red | Green;type Maybe<T> = | Some \{ value: T } | None;type Other = | Thing;trait Echo = \{ let echo(this): char; }impl i32 = \{ when Echo; }";
+}
+
+let inferenceBodies(): str {
+  return "impl i32 = \{ when Echo \{ let echo(this) \{ return 'n'; } } }let applyTo<T, F: Fn(move T) -> T>(move f: F, move x: T): T \{ return f(move x); }let id<T>(move x: T): T \{ return x; }let takeM(move m: Maybe<i32>): i32 \{ return 0; }";
+}
+
+test "rejectsUnitAndRecordUnionConstructorsAgainstTheirUnionType" {
+  let types = "type Shape = | Circle \{ radius: f32 } | Empty;";
+  let valid = "let empty(): Shape \{ return Shape.Empty; }let circle(): Shape \{ return Shape.Circle \{ radius: 1.0; }; }";
+  assert(checkCodes(types, valid) == "");
+
+  let missing = checkSource(types, "let circle(): Shape \{ return Shape.Circle; }");
+  assert(countRule(missing, "type.variant_payload_required") > 0);
+
+  let unit = checkSource("type Shape = | Empty;", "let inspect(move shape: Shape) \{ let value = shape.Empty; }");
+  assert(hasCode(unit, "T0006"));
+}
+
+test "acceptsEnforcingRecordBackedVariantIdentity" {
+  let types = "type schema Rectangle = \{ width: f32; }type Shape = | Rectangle | Empty;impl Shape.Rectangle = \{ let widthValue(this): f32; }";
+  let source = "impl Shape.Rectangle = \{let widthValue(this): f32 \{ return this.width; }}let read(move value: Shape.Rectangle): f32 \{ return value.widthValue(); }let make(): Shape.Rectangle \{return Shape.Rectangle \{ width: 1.0; };}";
+  assert(checkCodes(types, source) == "");
+
+  let invalidTypes = "type schema Rectangle = \{ width: f32; }type Shape = | Rectangle | Empty;impl Rectangle = \{ let widthValue(this): f32; }";
+  let invalidSource = "let make(value: Rectangle): Rectangle \{let direct = Rectangle \{ width: value.width; };return direct;}impl Rectangle = \{ let widthValue(this): f32 \{ return this.width; } }";
+  let diagnostics = checkSource(invalidTypes, invalidSource);
+  assert(countRule(diagnostics, "type.record_backed_requires_variant") == 3);
+  assert(countRule(diagnostics, "type.record_backed_impl_target") > 0);
+}
+
+test "acceptsValidatingAdtFieldsAndConstantVariantValues" {
+  let diagnostics = checkSource("type Point = \{ x: i32; x: i32; }type Shape = | Point \{ x: i32; x: i32; } | Enabled = true;", "let X = 1;");
+  assert(countRule(diagnostics, "type.duplicate_field_declaration") == 2);
+  assert(countRule(diagnostics, "type.invalid_constant_variant") > 0);
+
+  let sameName = checkCodes("type State = \{ value: i32; }type Shape = | State = 1;", "let state(): Shape \{ return Shape.State; }let record(): State \{ return State \{ value: 1; }; }");
+  assert(sameName == "");
+}
+
+test "rejectsAssigningDistinctCodesToNumericRecordAndVariantErrors" {
+  let diagnostics = checkSource("type Point = \{ x: i32; }type Shape = | Circle \{ radius: f32 }", "let numeric() \{ true + true; }let duplicate(): Point \{ return Point \{ x: 1; x: 2; }; }let missing(): Shape \{ return Shape.Circle; }");
+  let expected: Array<str, 3> = ["T0019", "T0020", "T0023"];
+
+  for (let code in expected) {
+    assert(hasCode(diagnostics, code));
+  }
+}
+
+test "acceptsNonCallableValuesAndNonRecordConstruction" {
+  let diagnostics = checkSource("type Shape = | Circle \{ radius: f32 }", "let invalid(): Shape \{let result = 1();return Shape \{ radius: 1.0; };}");
+  assert(countRule(diagnostics, "type.not_callable") > 0);
+  assert(countRule(diagnostics, "type.not_record") > 0);
+}
+
+// Pattern matching and exhaustiveness (01 §05.04).
+
+test "acceptsExhaustiveMatchWithAllVariantRefs" {
+  let types = "type Shape = | Circle \{ radius: f32 } | Rectangle | Triangle;";
+  let source = "let getArea(move shape: Shape): i32 \{ match (shape) \{ Circle => \{ return 1; } Rectangle => \{ return 2; } Triangle => \{ return 3; } }; }";
+  assert(checkCodes(types, source) == "");
+}
+
+test "rejectsALoneBindingArm" {
+  let types = "type Shape = | Circle \{ radius: f32 } | Rectangle | Triangle;";
+  let source = "let getArea(move shape: Shape): i32 \{ match (shape) \{ s => \{ 0; } }; }";
+  assert(hasCode(checkSource(types, source), "T0031"));
+}
+
+test "acceptsMatchUnitOnlyVariantIsExhaustive" {
+  let source = "let getColorName(move color: Color): i32 \{ match (color) \{ Red => \{ return 1; } Green => \{ return 2; } Blue => \{ return 3; } }; }";
+  assert(checkCodes("type Color = | Red | Green | Blue;", source) == "");
+}
+
+test "rejectsMatchMissingVariant" {
+  let source = "let getColorName(move color: Color): i32 \{ match (color) \{ Red => \{ 1; } Green => \{ 2; } }; }";
+  assert(hasCode(checkSource("type Color = | Red | Green | Blue;", source), "T0025"));
+}
+
+test "rejectsMatchDuplicateVariantArm" {
+  let source = "let getColorName(move color: Color): i32 \{ match (color) \{ Red => \{ 1; } Green => \{ 2; } Red => \{ 3; } }; }";
+  let diagnostics = checkSource("type Color = | Red | Green | Blue;", source);
+  assert(hasCode(diagnostics, "T0026"));
+  assert(hasCode(diagnostics, "T0025"));
+}
+
+test "rejectsMatchBindingArmBetweenVariants" {
+  let source = "let getColorName(move color: Color): i32 \{ match (color) \{ Red => \{ 1; } other => \{ 0; } Blue => \{ 3; } }; }";
+  assert(hasCode(checkSource("type Color = | Red | Green | Blue;", source), "T0031"));
+}
+
+test "rejectsMatchBindingAsFirstArm" {
+  let source = "let getColorName(move color: Color): i32 \{ match (color) \{ other => \{ 0; } Red => \{ 1; } }; }";
+  let diagnostics = checkSource("type Color = | Red | Green;", source);
+  assert(hasCode(diagnostics, "T0031"));
+  assert(!hasCode(diagnostics, "T0027"));
+}
+
+test "rejectsMatchWithABindingArmAsNotExhaustive" {
+  let source = "let getColorName(move color: Color): i32 \{ match (color) \{ other => \{ 0; } Red => \{ 1; } }; }";
+  let diagnostics = checkSource("type Color = | Red | Green | Blue;", source);
+  assert(hasCode(diagnostics, "T0031"));
+  assert(hasCode(diagnostics, "T0025"));
+}
+
+test "acceptsMatchInExpressionContext" {
+  let source = "let score(move shape: Shape): i32 \{ let result: i32 = match (shape) \{ Circle => \{ 1 } Rectangle => \{ 2 } }; return result; }";
+  assert(checkCodes("type Shape = | Circle | Rectangle;", source) == "");
+}
+
+test "acceptsMovePattern" {
+  let source = "let consume(move value: Value): i32 \{ match (value) \{ move Int => \{ return 1; } move Str => \{ return 2; } }; }";
+  assert(checkCodes("type Value = | Int | Str;", source) == "");
+}
+
+test "rejectsMatchUnderscorePattern" {
+  let source = "let name(move color: Color): i32 \{ match (color) \{ _ => \{ 0; }; Green => \{ 1; }; } };";
+  let resolved = resolveRoot(mainRoot("type Color = | Red | Green;", source));
+  assert(countRule(resolved.diagnostics, "syntax.wildcard_not_a_pattern") > 0);
+}
+
+// A `mut` pattern binding writes into the matched place, which a `let mut`
+// binding makes writable.
+test "acceptsAMutPatternBindingOfAWritableScrutinee" {
+  let source = "let show(color: Color): i32 \{ return 0; }let paint(mut color: Color) \{ }let name(move color: Color): i32 \{ let mut owned = color; match (owned) \{ mut c => \{ paint(c); } }; return show(owned); }";
+  assert(checkCodes("type Color = | Red | Green;", source) == "");
+}
+
+test "rejectsRefMutPatternsOnAnImmutablePlace" {
+  let source = "let paint(mut color: Color) \{ }let name(move color: Color) \{ match (color) \{ mut c => \{ paint(c); } }; }";
+  assert(checkCodes("type Color = | Red | Green;", source) == "T0024");
+}
+
+test "acceptsMatchArmEarlyReturn" {
+  let source = "let step(move dir: Dir): i32 \{ match (dir) \{ Up => \{ return 1; } Down => \{ return -1; } }; }";
+  assert(checkCodes("type Dir = | Up | Down;", source) == "");
+}
+
+test "acceptsMatchRecordPatternFieldsTyped" {
+  let types = "type schema Circle = \{ radius: f32; } type schema Rectangle = \{ width: f32; height: f32; } type Shape = | Circle | Rectangle;";
+  let source = "let area(move shape: Shape): f32 \{ match (shape) \{ Circle \{ radius } => \{ return radius * radius; } Rectangle \{ width, height } => \{ return width * height; } }; }";
+  assert(checkCodes(types, source) == "");
+}
+
+test "rejectsMatchInvalidPayloadPattern" {
+  let source = "let describe(move color: Color): i32 \{ match (color) \{ Red \{} => \{ 1 } Green => \{ 2 } Blue => \{ 3 } }; }";
+  assert(hasCode(checkSource("type Color = | Red | Green | Blue;", source), "T0028"));
+}
+
+// Compound assignment is checked like `x = x op y`.
+test "rejectsCompoundAssignmentToAnImmutableBinding" {
+  assert(checkCodes("", "let main(): i32 \{ let total = 1; total += 2; return total; }") == "T0013");
+}
+
+// A record pattern is checked against the variant it names.
+test "rejectsARecordPatternFieldTheVariantLacks" {
+  let source = "let f(move s: Shape): f32 \{ return match (s) \{ Circle \{ nope } => \{ 1.0 } Square \{ radius } => \{ 2.0 } Dot => \{ 0.0 } }; }";
+  let diagnostics = checkSource(shapeTypes(), source);
+  let missing = messagesOf(diagnostics, "T0006");
+  assert(Vec.len(missing) == 2);
+  assert(missing[0].contains("nope") && missing[0].contains("radius"));
+  assert(missing[1].contains("Square") && missing[1].contains("side"));
+
+  for (let diagnostic in diagnostics) {
+    assert(!diagnostic.message.contains("\{}"));
+  }
+}
+
+// Messages name the variant instead of printing `{}`.
+test "rejectsNamingTheUnitVariantInAPayloadMismatch" {
+  let source = "let f(move s: Shape): f32 \{ return match (s) \{ Circle => \{ 1.0 } Square => \{ 2.0 } Dot \{ x } => \{ 0.0 } }; }";
+  let diagnostics = checkSource(shapeTypes(), source);
+  assert(ruleOf(diagnostics, "T0028") == "type.match_pattern_payload");
+  assert(firstMessage(diagnostics, "T0028").contains("`Dot`"));
+}
+
+// Record fields bind with their declared types.
+test "rejectsRecordPatternFieldsHaveTheirDeclaredTypes" {
+  let source = "let f(move s: Shape): i32 \{ return match (s) \{ Circle \{ radius } => \{ radius } Square \{ side: _ } => \{ 2 } Dot => \{ 0 } }; }";
+  assert(hasCode(checkSource(shapeTypes(), source), "T0002"));
+}
+
+// `Rectangle r` binds an adopted schema's value.
+test "acceptsPayloadBindingHasTheAdoptedSchemaType" {
+  let types = "type schema Rectangle = \{ width: f32; } type Shape = | Rectangle | Dot;";
+  let source = "let f(move s: Shape): f32 \{ return match (s) \{ Rectangle r => \{ r.width } Dot => \{ 0.0 } }; }";
+  assert(checkCodes(types, source) == "");
+}
+
+// No binding arms; the repair lists what's left.
+test "rejectsABindingArmListingTheMissingVariants" {
+  let source = "let f(move s: Shape): f32 \{ return match (s) \{ Circle => \{ 1.0 } other => \{ 0.0 } }; }";
+  let diagnostics = checkSource(shapeTypes(), source);
+  assert(firstMessage(diagnostics, "T0031").contains("`other`"));
+
+  let labels = repairLabels(diagnostics, "T0031");
+  assert(anyLabel(labels, "Square") && anyLabel(labels, "Dot"));
+  assert(!anyLabel(labels, "Circle"));
+  assert(hasCode(diagnostics, "T0025"));
+}
+
+// Literal patterns on an open domain are never exhaustive.
+test "rejectsLiteralPatternsOnAnIntegerAsNotExhaustive" {
+  assert(checkCodes("", "let f(n: i32): i32 \{ return match (n) \{ 1 => \{ 10 } 2 => \{ 20 } }; }") == "T0025");
+  assert(hasCode(checkSource("", "let f(n: i32): i32 \{ return match (n) \{ \"a\" => \{ 10 } }; }"), "T0002"));
+}
+
+// Anonymous record and literal variants.
+
+test "acceptsMatchingAnonymousRecordAndLiteralVariants" {
+  let source = "let f(move s: Shape): f32 \{ return match (s) \{ Circle \{ radius } => \{ radius } \{ side } => \{ side } 42 => \{ 1.0 } \"GET\" => \{ 2.0 } Dot => \{ 0.0 } }; }";
+  assert(checkCodes(mixedTypes(), source) == "");
+}
+
+test "rejectsListingMissingAnonymousRecordAndLiteralVariants" {
+  let source = "let f(move s: Shape): f32 \{ return match (s) \{ Circle \{ radius } => \{ radius } \"GET\" => \{ 2.0 } Dot => \{ 0.0 } }; }";
+  let diagnostics = checkSource(mixedTypes(), source);
+  let missing = firstMessage(diagnostics, "T0025");
+  assert(missing.contains("`\{ side }`") && missing.contains("`42`"));
+  assert(codes(diagnostics) == "T0025");
+}
+
+test "rejectsPatternsNoAnonymousOrLiteralVariantHas" {
+  let source = "let f(move s: Shape): f32 \{ return match (s) \{ Circle \{ radius } => \{ radius } \{ side, other } => \{ side } 7 => \{ 1.0 } 42 => \{ 1.0 } \"GET\" => \{ 2.0 } Dot => \{ 0.0 } }; }";
+  let diagnostics = checkSource(mixedTypes(), source);
+  assert(hasCode(diagnostics, "T0028"));
+  assert(hasCode(diagnostics, "T0031"));
+}
+
+test "rejectsTwoAnonymousVariantsWithTheSameFieldsOrTwoEqualLiterals" {
+  let diagnostics = checkSource("type Shape = | \{ side: f32; } | \{ side: i32; } | 1 | 1;", "let X = 1;");
+  assert(countCode(diagnostics, "T0032") == 2);
+}
+
+// Anonymous record and literal variant values are built from the expected
+// union type.
+test "acceptsConstructingAnonymousRecordAndLiteralVariantValues" {
+  let source = "let f(): Shape \{ let s: Shape = \{ side: 1.0 }; return s; } let g(): Shape \{ let c: Shape = 42; return c; } let h(): Shape \{ return \"GET\"; }";
+  assert(checkCodes(mixedTypes(), source) == "");
+}
+
+test "rejectsValuesNoAnonymousOrLiteralVariantHas" {
+  let source = "let f(): Shape \{ let s: Shape = \{ other: 1.0 }; return s; } let g(): Shape \{ let c: Shape = 7; return c; }";
+  let rejected = checkSource(mixedTypes(), source);
+  assert(codes(rejected) == "T0008,T0002");
+  assert(rejected[0].message.contains("no anonymous record variant"));
+}
+
+test "acceptsNegativeLiteralVariantsParseMatchAndConstruct" {
+  let source = "let f(move c: Code): i32 \{ return match (c) \{ -1 => \{ 0 } 0 => \{ 1 } 1 => \{ 2 } }; } let g(): Code \{ let c: Code = -1; return c; }";
+  assert(checkCodes("type Code = | -1 | 0 | 1;", source) == "");
+}
+
+test "rejectsTwoNamedVariantsWithTheSameNumericCode" {
+  let diagnostics = checkSource("type Status = | A = 1 | B = 0x1 | C = 2 | D = -2;", "let X = 1;");
+  assert(countCode(diagnostics, "T0032") == 1);
+  assert(firstMessage(diagnostics, "T0032").contains("`B`"));
+}
+
+// `Circle c` binds the named record variant's payload.
+test "rejectsPayloadBindingHasTheNamedRecordVariantType" {
+  let accepted = "let f(move s: Shape): f32 \{ return match (s) \{ Circle c => \{ c.radius } Square q => \{ q.side } Dot => \{ 0.0 } }; }";
+  assert(checkCodes(shapeTypes(), accepted) == "");
+
+  let rejected = "let f(move s: Shape): f32 \{ return match (s) \{ Circle c => \{ c.side } Square q => \{ q.side } Dot => \{ 0.0 } }; }";
+  assert(hasCode(checkSource(shapeTypes(), rejected), "T0006"));
+}
+
+// Nested patterns count toward exhaustiveness.
+test "rejectsNestedPatternsAreCheckedForExhaustiveness" {
+  let missing = checkSource(nestedTypes(), "let f(move o: Outer): i32 \{ return match (o) \{ Wrap \{ inner: Inner.A } => \{ 1 } Empty => \{ 0 } }; }");
+  assert(codes(missing) == "T0025");
+  assert(missing[0].message.contains("`Wrap \{ inner: B }`"));
+
+  let complete = "let f(move o: Outer): i32 \{ return match (o) \{ Wrap \{ inner: Inner.A } => \{ 1 } Wrap \{ inner: Inner.B, size } => \{ size } Empty => \{ 0 } }; }";
+  assert(checkCodes(nestedTypes(), complete) == "");
+
+  let redundant = "let f(move o: Outer): i32 \{ return match (o) \{ Wrap w => \{ 1 } Wrap \{ inner: Inner.B } => \{ 2 } Empty => \{ 0 } }; }";
+  assert(checkCodes(nestedTypes(), redundant) == "T0026");
+}
+
+// A binding can't reuse a variant name.
+test "rejectsABindingNamedLikeAVariant" {
+  let nested = checkSourceAllowing(nestedTypes(), "let f(move o: Outer): i32 \{ return match (o) \{ Wrap \{ inner: A } => \{ 1 } Empty => \{ 0 } }; }", "R0031");
+  assert(firstReplacement(nested, "T0033") == "Inner.A");
+
+  let payload = checkSourceAllowing(shapeTypes(), "let f(move s: Shape): f32 \{ return match (s) \{ Circle Dot => \{ 1.0 } Square \{ side } => \{ side } Dot => \{ 0.0 } }; }", "R0031");
+  assert(hasCode(payload, "T0033"));
+}
+
+test "acceptsLiteralPatternsTakingTheScrutineeType" {
+  assert(checkCodes("", "let f(n: u8): i32 \{ return match (n) \{ 1 => \{ 10 } 2 => \{ 20 } }; }") == "T0025");
+  assert(checkCodes("", "let f(n: u8): i32 \{ return match (n) \{ 300 => \{ 10 } }; }") == "T0025,T0029");
+}
+
+test "acceptsMatchAndIfValuesTypedByTheExpectedType" {
+  let bodies = inferenceBodies();
+  let source = "{bodies}let a(move c: Color): u64 \{ let v: u64 = match (c) \{ Red => \{ 1 } Green => \{ 2 } }; return v; }let b(move c: Color): u64 \{ return match (c) \{ Red => \{ 1 } Green => \{ 2 } }; }let d(x: bool): u64 \{ let v: u64 = if (x) \{ 1 } else \{ 2 }; return v; }let e(x: bool): u8 \{ return if (x) \{ 1 } else \{ 2 }; }let h(move c: Color): i32 \{let g: Box<dyn Fn(i32) -> i32> = match (c) \{Red => \{ Box.new((x) => \{ return x; }) }Green => \{ Box.new((x) => \{ return x + 1; }) }};return g(1);}";
+  assert(checkCodes(inference(), source) == "");
+}
+
+test "rejectsAMatchArmLiteralThatDoesNotFitTheExpectedType" {
+  let bodies = inferenceBodies();
+  let source = "{bodies}let main(move c: Color): u8 \{ let v: u8 = match (c) \{ Red => \{ 1 } Green => \{ 300 } }; return v; }";
+  assert(checkCodes(inference(), source) == "T0029");
+}
+
+test "acceptsVariantsOfOneUnionJoinedAcrossBranches" {
+  let bodies = inferenceBodies();
+  let source = "{bodies}let a(move c: Color): i32 \{ let v = match (c) \{ Red => \{ Maybe.None } Green => \{ Maybe.Some \{ value: 1; } } }; return takeM(move v); }let b(move c: Color): i32 \{ let v: Maybe<i32> = match (c) \{ Red => \{ Maybe.None } Green => \{ Maybe.Some \{ value: 1; } } }; return takeM(move v); }let d(x: bool): i32 \{ let v = if (x) \{ Maybe.None } else \{ Maybe.Some \{ value: 1; } }; return takeM(move v); }let e(x: bool): i32 \{ return takeM(if (x) \{ Maybe.None } else \{ Maybe.Some \{ value: 1; } }); }";
+  assert(checkCodes(inference(), source) == "");
+}
+
+test "rejectsBranchesOfInconsistentTypes" {
+  let bodies = inferenceBodies();
+  let sources: Array<str, 2> = [
+    "let main(move c: Color): i32 \{ let v = match (c) \{ Red => \{ 1 } Green => \{ true } }; return 0; }",
+    "let main(x: bool): i32 \{ let v = if (x) \{ Maybe.Some \{ value: 1; } } else \{ Other.Thing }; return 0; }",
+  ];
+
+  for (let code in sources) {
+    assert(checkCodes(inference(), "{bodies}{code}") == "T0002");
+  }
+}
+
+// A value typed as one variant matches as its union.
+test "acceptsAMatchOnAValueTypedAsOneVariant" {
+  let bodies = inferenceBodies();
+  let source = "{bodies}let main(): i32 \{ let v = Maybe.Some \{ value: 1; }; let w = v.value;match (v) \{ Some s => \{ return w; } None => \{ return 0; } }; }";
+  assert(checkCodes(inference(), source) == "");
+}
+
+// `Option` and `Result` are ordinary prelude unions, so the exhaustiveness
+// checker covers them unchanged.
+test "rejectsAMatchOnOptionOrResultMissingAVariant" {
+  let option = checkSource("", "let f(o: Option<i32>): i32 \{ return match (o) \{ Option.Some s => \{ s.value } }; }");
+  assert(codes(option) == "T0025");
+  assert(option[0].message.contains("None"));
+
+  let result = checkSource("", "let f(r: Result<i32, bool>): i32 \{ return match (r) \{ Result.Ok ok => \{ ok.value } }; }");
+  assert(codes(result) == "T0025");
+  assert(result[0].message.contains("Err"));
+}
+
+test "acceptsAnExhaustiveMatchOnOptionAndResult" {
+  let source = "let f(o: Option<i32>, r: Result<i32, bool>): i32 \{let a = match (o) \{ Option.Some s => \{ s.value } Option.None => \{ 0 } };let b = match (r) \{ Result.Ok ok => \{ ok.value } Result.Err err => \{ 1 } };return a + b;}";
+  assert(checkCodes("", source) == "");
+}
+
+test "rejectsANestedOptionMatchMissingAnInnerVariant" {
+  let missing = "let f(o: Option<Option<i32>>): i32 \{ return match (o) \{Option.Some \{ value: Option.Some s } => \{ s.value }Option.None => \{ 0 }}; }";
+  assert(checkCodes("", missing) == "T0025");
+
+  let complete = "let f(o: Option<Option<i32>>): i32 \{ return match (o) \{Option.Some \{ value: Option.Some s } => \{ s.value }Option.Some \{ value: Option.None } => \{ 1 }Option.None => \{ 0 }}; }";
+  assert(checkCodes("", complete) == "");
+}
+
+// A tuple's type is its elements'; a destructuring `let` needs a tuple of the
+// same length.
+test "rejectsTupleTypesAndDestructuring" {
+  let accepted = "let swap(p: (i32, bool)): (bool, i32) \{ let (a, b) = p; return (b, a); } let main(): i32 \{ let (x, (y, _)) = (1, (2u8, true)); let (f, n) = swap((x, false)); return n; }";
+  assert(checkCodes("", accepted) == "");
+
+  let sources: Array<str, 4> = [
+    "let main(): i32 \{ let t: (i32, bool) = (1, 2); return 0; }",
+    "let main(): i32 \{ let (a, b) = (1, true, 2); return a; }",
+    "let main(): i32 \{ let (a, b) = 1; return a; }",
+    "let main(): (i32, bool) \{ return (true, 1); }",
+  ];
+
+  for (let source in sources) {
+    assert(hasCode(checkSource("", source), "T0002"));
+  }
+}
+
+test "acceptsToReprAndTryFromReprOnAUnionWithCodes" {
+  let types = "@repr(u16) type Status = | Ok = 200 | Created | NotFound = 404 | 500; type Code = | 1 | 2 | A;";
+  let source = "let f(move s: Status): u16 \{ return Status.toRepr(s); }let g(n: u16): Option<Status> \{ return Status.tryFromRepr(n); }let h(move c: Code): i32 \{ return c |> Code.toRepr(); }let k(): Option<Code> \{ return Code.tryFromRepr(3); }";
+  assert(checkCodes(types, source) == "");
+
+  let wrong = checkSource("@repr(u16) type Status = | Ok = 200 | Created;", "let f(move s: Status): i32 \{ return Status.toRepr(s); }let g(n: i32): Option<Status> \{ return Status.tryFromRepr(n); }");
+  assert(countCode(wrong, "T0002") == 2);
+}
+
+test "rejectsToReprOnAUnionWithoutCodes" {
+  let types = "type Shape = | Dot | Circle \{ radius: f32; } type Verb = | \"GET\";";
+  let source = "let f(move s: Shape): i32 \{ return Shape.toRepr(s); }let g(n: i32): Option<Verb> \{ return Verb.tryFromRepr(n); }";
+  assert(countCode(checkSource(types, source), "T0070") == 2);
+}
+
+// An adopted schema variant is a payload, so its union has no codes; one code
+// out of range is reported once, not again for every implied code after it.
+test "rejectsCodesOnAUnionWithAnAdoptedSchemaAndReportsARangeOnce" {
+  let adopted = checkSource("type schema Rectangle = \{ w: f32; h: f32; } @repr(u8) type Shape = | Rectangle | Dot;", "let f(move s: Shape): u8 \{ return Shape.toRepr(s); }");
+  assert(countCode(adopted, "T0070") == 2);
+
+  let cascade = checkSource("@repr(u8) type S = | A = 300 | B | C;", "let X = 1;");
+  assert(countCode(cascade, "T0069") == 1);
+}
+
+// An arm whose block returns on every path is `never`, so it joins any arm
+// type (01 §05.02 "`never`").
+test "acceptsAMatchArmThatReturnsBesideAValue" {
+  let source = "let f(o: Option<i32>): i32 \{ let v = match (o) \{ .Some(x) => \{ x + 1 } .None => \{ return -1; } }; return v; }";
+  assert(checkCodes("", source) == "");
+}
+
+// A let-else before a block's value: the `else` block leaves, so the rest of
+// the block gives the value (06 §15.10 "Let-else").
+test "acceptsLetElseBeforeAValue" {
+  let source = "let f(o: Option<i32>, flag: bool): i32 \{ let v = match (flag) \{ true => \{ let .Some(x) = o else \{ return -1; }; x + 1 } false => \{ 0 } }; return v; }";
+  assert(checkCodes("", source) == "");
+}
+
+// The `else` block of a let-else that can finish is T0096, and the function's
+// missing return isn't reported beside it.
+test "rejectsLetElseWhoseElseBlockFallsThrough" {
+  let source = "let f(o: Option<i32>): i32 \{ let .Some(x) = o else \{ let y = 1; }; return x; }\nlet g(o: Option<i32>): unit \{ let .Some(x) = o else \{ }; }";
+  assert(checkCodes("", source) == "T0096,T0096");
+}
+
+// A let-else whose pattern always matches is no overlap.
+test "acceptsLetElseWithAPatternThatAlwaysMatches" {
+  let source = "let f(p: (i32, i32)): i32 \{ let (a, b) = p else \{ return 0; }; return a + b; }";
+  assert(checkCodes("", source) == "");
+}
+
+// 02 §06.01.06: matching a read value binds views into it, and a method's
+// `this` reads its receiver, so its payload is viewed, not moved.
+test "acceptsAMatchOnThisViewingAPayload" {
+  let types = "type Problem =\n  | Missing \{ path: String }\n  | Other;\nimpl Problem = \{\n  let message(this): String;\n  let rename(mut this): unit;\n}";
+  let source = "impl Problem = \{let message(this): String \{return match (this) \{| Missing \{ path } => \{ String.withText(String.from(\"missing \"), path) }| Other => \{ String.from(\"other\") }};}let rename(mut this) \{match (this) \{| Missing \{ path: mut path } => \{ String.push(mut path, \"!\"); }| Other => \{}};}}";
+  assert(checkCodes(types, source) == "");
+}

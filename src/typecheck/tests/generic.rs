@@ -139,8 +139,8 @@ fn rejects_a_generic_field_type_once_at_its_declaration() {
         ("type Wrap = { pair: Pair<i32, i32, i32>; }", "", "T0035"),
         (
             "type Sorted<T: Ord> = { value: T; }\
-             type Wrap = { sorted: Sorted<bool>; }",
-            "let take(wrap: Wrap) { wrap.sorted.value; wrap.sorted.value; }",
+             type Wrap = { sorted: Sorted<UnorderedSet<i32>>; }",
+            "let take(wrap: Wrap) { UnorderedSet.len(wrap.sorted.value); UnorderedSet.len(wrap.sorted.value); }",
             "T0037",
         ),
         (

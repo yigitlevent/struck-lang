@@ -1,4 +1,7 @@
 import driver:tree_text(quoted, treeText);
+import driver:type_text(typecheckSections);
+import typecheck(checkTypes);
+import typecheck:elaborate(elaborate);
 import format(format);
 import project:manifest(parseManifest);
 import project:packages(relativePath);
@@ -269,6 +272,43 @@ let captureKindName(kind: CaptureKind): str {
     | Copy => { return "Copy"; }
     | Move => { return "Move"; }
   };
+}
+
+// The type checker's text for the project at `root` (04 §11.01.01), after
+// its elaboration of the tree (02 §06.01.06): each module's tree by length
+// and checksum, then each entry of the type checker's output as one line,
+// then the diagnostics. The entries that name none of the project's
+// modules are their line count and checksum.
+export let typecheckText(root: String): String {
+  let project = match (loadProject(root)) {
+    | Ok { value } => { value }
+    | Err { error } => {
+      let mut failed = String.from("error {error.code()} ");
+      String.push(mut failed, quoted(error.message()));
+      String.push(mut failed, "\n");
+      return failed;
+    }
+  };
+
+  let mut resolved = resolveProject(project);
+  let mut types = checkTypes(resolved);
+  elaborate(mut resolved, mut types);
+  let (own, core) = typecheckSections(resolved, types);
+  let mut text = String.new();
+
+  for (let module in resolved.modules) {
+    let tree = treeText(module.ast);
+    String.push(mut text, "module {quoted(module.sourcePath)} {String.len(tree)} {checksum(tree)}\n");
+  }
+
+  String.push(mut text, own);
+  String.push(mut text, "prelude {lineCount(core)} {checksum(core)}\n");
+
+  for (let diagnostic in types.diagnostics) {
+    diagnosticText(mut text, diagnostic);
+  }
+
+  return text;
 }
 
 // The project loader's text for the project at `root`: its modules,

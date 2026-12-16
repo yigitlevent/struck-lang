@@ -290,7 +290,12 @@ impl Layouter<'_> {
                 Ok(header(self.table.target, 0))
             }
             "Table" if global(1) => self.table_layout(arguments.first()),
-            "RawBuffer" if global(1) => Ok(pointer(self.table.target, 1)),
+            // A buffer's address may be null, so it gives no niche
+            // (04 §11.03 "Layout rules").
+            "RawBuffer" if global(1) => Ok(LayoutFacts {
+                niche: false,
+                ..pointer(self.table.target, 1)
+            }),
             // An address that is never null, so `Option` of one is one word (02 §06.06).
             "Pointer" | "PointerMut" => Ok(pointer(self.table.target, 1)),
             "RawShared" | "RawThread" => Ok(LayoutFacts {

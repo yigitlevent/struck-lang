@@ -2991,6 +2991,9 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
                         Primitive::File(op) => self.raw_file(op, arguments, loc),
                         Primitive::Clock(op) => self.raw_clock(op, arguments, loc),
                         Primitive::Math(op) => self.math(call, op, arguments, loc),
+                        Primitive::Mem(crate::project::MemOp::Replace) => {
+                            self.mem_replace(call, arguments, loc)
+                        }
                     };
                 }
                 if crate::typecheck::is_prelude_type(&ty, "Table")

@@ -1,0 +1,448 @@
+import driver:test_helpers(checkCodes, checkSource, checkRoot, codes, hasCode, mainRoot);
+
+
+// Each lambda has its own concrete closure type.
+
+// The closures of the program's own lambdas, not the prelude's, in the order
+// the checker typed them.
+let ownClosures(checked: TypeCheckOutput): Vec<Type> {
+  let mut found: Vec<Type> = Vec.new();
+
+  for (let expression in checked.expressions) {
+    let ty: View<Type> = expression.ty;
+
+    if (expression.range.path == "src/main.sr") {
+      if (ty is Closure { lambda: lambda, parameters: _, result: _, generics: _ }) {
+        if (lambda == expression.node) {
+          Vec.push(mut found, ty.clone());
+        }
+      }
+    }
+  }
+
+  return found;
+}
+
+// Whether `ty` is a closure with these parameters and result.
+let hasSignature(ty: Type, parameters: Vec<Type>, result: Box<Type>): bool {
+  if (ty is Closure { lambda: _, parameters: own, result: ownResult, generics: _ }) {
+    return own == parameters && ownResult == result;
+  }
+
+  return false;
+}
+
+let i32Type(): Type {
+  return Type.Integer { signed: true; bits: 32 };
+}
+
+// Whether a capture `name` of the kind `kind` is recorded.
+let hasCapture(checked: TypeCheckOutput, name: str, kind: CaptureKind): bool {
+  for (let captures in OrderedMap.values(checked.captures)) {
+    for (let capture in captures) {
+      if (capture.name == name && capture.kind == kind) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+let captureCount(checked: TypeCheckOutput): usize {
+  let mut count: usize = 0;
+
+  for (let captures in OrderedMap.values(checked.captures)) {
+    count = count + Vec.len(captures);
+  }
+
+  return count;
+}
+
+// The uses of the generic function `name`.
+let instantiationsOf(checked: TypeCheckOutput, name: str): usize {
+  let mut count: usize = 0;
+
+  for (let instantiation in OrderedSet.items(checked.instantiations)) {
+    let generic: View<Generic> = instantiation.generic;
+
+    if (generic is Symbol { key: key }) {
+      if (key.name == name) {
+        count = count + 1;
+      }
+    }
+  }
+
+  return count;
+}
+
+test "acceptsCallingALambdaThroughItsClosureType" {
+  let root = mainRoot("", "let main(): i32 \{  let add = (a: i32, b: i32) => \{ return a + b; };  let unit = () => \{ let x = 1; };  unit();  return add(1, 2); }");
+  let (resolved, checked) = checkRoot(root);
+  assert(codes(checked.diagnostics) == "");
+  let closures = ownClosures(checked);
+  assert(Vec.len(closures) == 2);
+  let two: Vec<Type> = Vec.from([i32Type(), i32Type()]);
+  assert(hasSignature(closures[0], two, Box.new(i32Type())));
+  assert(hasSignature(closures[1], Vec.new(), Box.new(Type.Unit)));
+
+  // A range inside an index has no type of its own (02 §07.03.02), and the
+  // prelude slices text.
+  for (let expression in checked.expressions) {
+    if (expression.range.path == "src/main.sr") {
+      assert(expression.ty != Type.Error);
+    }
+  }
+}
+
+test "rejectsCallingALambdaWithWrongArguments" {
+  assert(checkCodes("", "let main(): i32 \{ let add = (a: i32) => \{ return a; }; let x = add(true); return add(1, 2); }") == "T0002,T0005");
+}
+
+test "rejectsALambdaReturnThatMismatchesItsOtherReturns" {
+  assert(checkCodes("", "let main(flag: bool): i32 \{ let pick = () => \{ if (flag) \{ return 1; } return true; }; return 0; }") == "T0002");
+}
+
+test "rejectsTwoLambdasWithTheSameSignatureHaveDifferentTypes" {
+  let source = "let main(flag: bool): i32 \{  let one = () => \{ return 1; };  let two = () => \{ return 2; };  let either = if (flag) \{ one } else \{ two };  return 0; }";
+  assert(checkCodes("", source) == "T0002");
+}
+
+// Named functions are values with a function type.
+test "acceptsNamedFunctionsAsValues" {
+  let source = "let getArea(side: f32): f32 \{ return side * side; } let main(): f32 \{ let area = getArea; return area(2.0); }";
+  assert(checkCodes("", source) == "");
+}
+
+// Capture kinds come from the captured value's type and use.
+test "acceptsCaptureKindsFollowTheCapturedTypeAndUse" {
+  let source = "let main(): i32 \{  let count = 1;  let total = Bin \{ value: 1 };  let mut written = Bin \{ value: 2 };  let owned = Bin \{ value: 3 };  let read = () => \{ return count + total.value; };  let write = () => \{ written.value = 5; };  let take = move () => \{ return owned.value; };  return read(); }";
+  let root = mainRoot("type Bin = \{ value: i32; }", source);
+  let (resolved, checked) = checkRoot(root);
+  assert(codes(checked.diagnostics) == "");
+  assert(captureCount(checked) == 4);
+  assert(hasCapture(checked, "count", CaptureKind.Copy));
+  assert(hasCapture(checked, "owned", CaptureKind.Move));
+  assert(hasCapture(checked, "total", CaptureKind.Borrow));
+  assert(hasCapture(checked, "written", CaptureKind.BorrowMutable));
+}
+
+test "acceptsALambdaReturnIsCheckedAgainstTheLambdaNotTheEnclosingFunction" {
+  let source = "let main(): bool \{ let one = () => \{ return 1; }; return one() == 1; }";
+  assert(checkCodes("", source) == "");
+}
+
+test "rejectsALambdaThatMayFinishAfterACallWithoutReturning" {
+  let source = "let log() \{ } let main(): i32 \{  let pick = (flag: bool) => \{ if (flag) \{ return 1; } log(); };  return pick(true); }";
+  assert(hasCode(checkSource("", source), "T0011"));
+}
+
+test "acceptsANestedMoveLambdaDoesNotMakeItsOuterCaptureMutable" {
+  let source = "let main() \{  let mut count = 0;  let outer = () => \{ let inner = move () => \{ count += 1; }; }; }";
+  let root = mainRoot("", source);
+  let (resolved, checked) = checkRoot(root);
+  assert(codes(checked.diagnostics) == "");
+  for (let captures in OrderedMap.values(checked.captures)) {
+    for (let capture in captures) {
+      assert(capture.kind != CaptureKind.BorrowMutable);
+    }
+  }
+}
+
+test "rejectsAClosureWhoseSignatureDiffersFromTheDynFn" {
+  let source = "let apply(f: dyn Fn(i32) -> i32): i32 \{ return f(1); } let main(): i32 \{  let flip = (y: bool) => \{ return 1; };  return apply(flip); }";
+  assert(checkCodes("", source) == "T0002");
+}
+
+test "acceptsAnUnannotatedLambdaParameterTypedFromADynFn" {
+  let source = "let apply(f: dyn Fn(move Point) -> i32): i32 \{ return f(Point \{ x: 1; y: 2; }); } let main(): i32 \{ return apply((p) => \{ return p.x; }); }";
+  assert(checkCodes("type Point = \{ x: i32; y: i32; }", source) == "");
+}
+
+test "rejectsACallWithMissingArgumentsInsteadOfCurrying" {
+  let sources: Array<str, 3> = [
+    "let add(a: i32, b: i32): i32 \{ return a + b; } let main(): i32 \{ let f = add(1); return f(2); }",
+    "let main(): i32 \{  let add = (a: i32, b: i32) => \{ return a + b; };  return add(1); }",
+    "let apply(f: dyn Fn(i32, i32) -> i32): i32 \{ return f(1); }",
+  ];
+
+  for (let source in sources) {
+    let mut found = false;
+    let diagnostics = checkSource("", source);
+
+    for (let diagnostic in diagnostics) {
+      if (diagnostic.rule == "type.call_arity") {
+        found = true;
+      }
+    }
+
+    assert(found);
+  }
+}
+
+// A closure in a local given to a `&dyn Fn` parameter is borrowed, as any
+// place given to a reference parameter is (02 §06.01.06).
+test "acceptsAClosureLocalGivenToADynFnReferenceParameter" {
+  let source = "let apply(f: dyn Fn(i32) -> i32): i32 \{ return f(1); } let main(): i32 \{  let double = (x: i32) => \{ return x * 2; };  return apply(double); }";
+  assert(checkCodes("", source) == "");
+}
+
+test "rejectsJoiningTwoDifferentClosuresWithoutADynFn" {
+  let source = "let pick(flag: bool): i32 \{  let offset = 1;  let a = (x: i32) => \{ return x + offset; };  let b = (x: i32) => \{ return x; };  let f = match (flag) \{ true => \{ a } false => \{ b } };  return f(1); }";
+  assert(checkCodes("", source) == "T0002");
+}
+
+test "acceptsEveryLambdaWithItsOwnClosureType" {
+  let source = "let apply(f: dyn Fn(i32) -> i32 @effects(io), x: i32): i32 \{ return f(x); } let add(a: i32, b: i32): i32 \{ return a + b; } let main(): i32 \{  let offset = 3;  let mut b = Bin \{ value: 1; };  let bump = (x: i32) => \{ b.value = x; return x + offset; };  let inc = add($, 1);  let keep = move () => \{ return offset; };  let none = () => \{ return 1; };  return apply((y) => \{ return y * 2; }, apply(bump, inc(keep()))) + none(); }";
+  let root = mainRoot("type Bin = \{ value: i32; }", source);
+  let (resolved, checked) = checkRoot(root);
+  assert(codes(checked.diagnostics) == "");
+  // The program's own lambdas, not the prelude's.
+  let mut own: usize = 0;
+
+  for (let expression in checked.expressions) {
+    if (expression.range.path == "src/main.sr" && OrderedMap.contains(checked.captures, expression.node)) {
+      own = own + 1;
+      let ty: View<Type> = expression.ty;
+      assert(ty is Closure { lambda: _, parameters: _, result: _, generics: _ });
+    }
+  }
+
+  assert(own == 4);
+}
+
+test "acceptsAClosureReferenceBoundAsADynFnAndPassedOn" {
+  let source = "let apply(f: dyn Fn(i32) -> i32, x: i32): i32 \{ return f(x); } let main(): i32 \{  let c = (y: i32) => \{ return y; };  let g: View<dyn Fn(i32) -> i32> = c;  return apply(g, 1) + apply((y) => \{ return y; }, 2); }";
+  assert(checkCodes("", source) == "");
+}
+
+// A closure made in a generic body is a different type in each
+// instantiation of that body.
+test "acceptsGivingAClosureInAGenericBodyOneTypePerInstantiation" {
+  let source = "let keep<F>(move f: F): i32 \{ return 1; } let make<T>(move x: T): i32 \{ let f = () => \{ return 1; }; return keep(move f); } let main() \{ let a = make(1i32); let b = make(true); }";
+  let root = mainRoot("", source);
+  let (resolved, checked) = checkRoot(root);
+  assert(codes(checked.diagnostics) == "");
+  assert(instantiationsOf(checked, "keep") == 2);
+}
+
+// A closure or function value boxed with `Box.new`
+// coerces to a `Box<dyn Fn>` with its signature, and the box is callable.
+test "acceptsBoxingClosuresAndFunctionsAsBoxDynFn" {
+  let source = "let addOne(x: i32): i32 \{ return x + 1; } let make(): Box<dyn Fn(i32) -> i32> \{ return Box.new((x: i32) => \{ return x + 1; }); } let named(): Box<dyn Fn(i32) -> i32 @effects(io)> \{ return Box.new(addOne); } let main(): i32 \{  let f = make();  let g: Box<dyn Fn(i32) -> i32 @effects(io)> = named();  let number: Box<i32> = Box.new(1);  let local = Box.new((x: i32) => \{ return x * 2; });  return f(1) + g(2) + local(3); }";
+  assert(checkCodes("", source) == "");
+}
+
+// 03 §09.01: a lambda passed where a `dyn Fn` is expected takes its
+// unannotated parameter types from it, inside `Box.new` too.
+test "acceptsAnUnannotatedLambdaTypedByTheExpectedBoxDynFn" {
+  let source = "let make(): Box<dyn Fn(i32) -> i32> \{ return Box.new((x) => \{ return x + 1; }); } let read(): Box<dyn Fn(Bin) -> i32> \{ return Box.new((b) => \{ return b.value; }); } let main(): i32 \{ let g: Box<dyn Fn(Bin) -> i32> = Box.new((b) => \{ return b.value * 2; }); let bin = Bin \{ value: 1; }; return make()(1) + g(bin) + read()(bin); }";
+  assert(checkCodes("type Bin = \{ value: i32; }", source) == "");
+}
+
+test "rejectsABoxedClosureWithADifferentSignature" {
+  let sources: Array<str, 3> = [
+    "let make(): Box<dyn Fn(i32) -> i32> \{ return Box.new((x: bool) => \{ return 1; }); }",
+    "let make(): Box<dyn Fn(i32) -> i32> \{ return Box.new((x: i32) => \{ return true; }); }",
+    "let flip(x: bool): bool \{ return x; } let make(): Box<dyn Fn(i32) -> i32> \{ return Box.new(flip); }",
+  ];
+
+  for (let source in sources) {
+    assert(checkCodes("", source) == "T0002");
+  }
+}
+
+// No implicit boxing (03 §09.01).
+test "rejectsAClosureWhereABoxDynFnIsExpectedWithoutBoxing" {
+  let sources: Array<str, 3> = [
+    "let take(move f: Box<dyn Fn(i32) -> i32>) \{ } let main() \{ take((x: i32) => \{ return x; }); }",
+    "let addOne(x: i32): i32 \{ return x + 1; } let take(move f: Box<dyn Fn(i32) -> i32>) \{ } let main() \{ take(addOne); }",
+    "let make(): Box<dyn Fn(i32) -> i32> \{ return (x: i32) => \{ return x; }; }",
+  ];
+
+  for (let source in sources) {
+    assert(checkCodes("", source) == "T0002");
+  }
+}
+
+// `Fn` bounds pass functions and closures to generic code.
+let fnGenerics(): str {
+  return "let apply<F: Fn(i32) -> i32>(move f: F, x: i32): i32 \{ return f(x); } let twice<F>(move f: F, x: i32): i32 where F: Fn(i32) -> i32 \{ return f(f(x)); } let map<T, U, F: Fn(move T) -> U>(move x: T, move f: F): U \{ return f(move x); } let inc(x: i32): i32 \{ return x + 1; }";
+}
+
+test "acceptsFunctionsAndClosuresForFnBounds" {
+  let source = "{fnGenerics()} let forward<G: Fn(i32) -> i32>(move g: G): i32 \{ return apply(move g, 1); } let piped<G: Fn(i32) -> i32>(move g: G): i32 \{ return 1 |> g; } let main(): i32 \{  let k = 2;  let a = apply(inc, 1);  let b = apply((x) => \{ return x + k; }, 1);  let c = twice((x: i32) => \{ return x * 2; }, 3);  let d: bool = map(1, (x: i32) => \{ return x > 0; });  let e = map(true, (x) => \{ return if (x) \{ 1 } else \{ 0 }; });  return a + b + c + e + forward(inc) + piped(inc); }";
+  assert(checkCodes("", source) == "");
+}
+
+// Two closure types print apart.
+test "rejectsOneLambdaForAnotherNamingBoth" {
+  let source = "let main(): i32 \{\nlet mut f = Box.new(() => \{ return 1; });\nf = Box.new(() => \{ return 2; });\nreturn 0;\n}";
+  let diagnostics = checkSource("", source);
+  assert(codes(diagnostics) == "T0002");
+  assert(diagnostics[0].message.contains("expected `closure at 2:21 () -> _`, found `closure at 3:13 () -> _`"));
+}
+
+let inference(): str {
+  return "type Color = | Red | Green; type Maybe<T> = | Some \{ value: T } | None; type Other = | Thing; trait Echo = \{ let echo(this): char; } impl i32 = \{ when Echo; }";
+}
+
+let inferenceBodies(): str {
+  return "impl i32 = \{ when Echo \{ let echo(this) \{ return 'n'; } } } let applyTo<T, F: Fn(move T) -> T>(move f: F, move x: T): T \{ return f(move x); } let id<T>(move x: T): T \{ return x; } let takeM(move m: Maybe<i32>): i32 \{ return 0; }";
+}
+
+test "acceptsAClosureArgumentTypedByALaterArgument" {
+  let source = "{inferenceBodies()} let main(): i32 \{ return applyTo((x) => \{ return x + 1; }, 2); }";
+  assert(checkCodes(inference(), source) == "");
+}
+
+test "acceptsBoundMethodsOnALambdaParameterInferredAsATypeParameter" {
+  let source = "{inferenceBodies()} let g<T: Echo>(move a: T): char \{ let f = (x) => \{ return x.echo(); }; return f(move a); } let main(): char \{ return g(1); }";
+  assert(checkCodes(inference(), source) == "");
+}
+
+test "rejectsAMethodNoBoundGivesOnALambdaParameterInferredAsATypeParameter" {
+  let source = "{inferenceBodies()} let g<T>(move a: T): char \{ let f = (x) => \{ return x.echo(); }; return f(move a); }";
+  assert(checkCodes(inference(), source) == "T0036");
+}
+
+test "rejectsAMutSelfBoundMethodOnAnImmutableLambdaParameter" {
+  let source = "let g<T: Bump>(move a: T): unit \{ let f = (x) => \{ x.bump(); }; f(move a); }";
+  assert(checkCodes("trait Bump = \{ let bump(mut this): unit; }", source) == "T0073");
+}
+
+// A method named after its type is a function value (03 §09.01).
+let square(): str {
+  return "type Square = \{ side: f32; } impl Square = \{ let area(this): f32; let unit(): Square; }";
+}
+
+let squareBodies(): str {
+  return "impl Square = \{ let area(this) \{ return this.side * this.side; } let unit() \{ return \{ side: 1.0 }; } }";
+}
+
+let traits(): str {
+  return "type Circle = \{ radius: f32; } type Counter = \{ count: i32; } type Meters = \{ value: f32; } trait Shape2d = \{ let area(this): f32; } trait Stream = \{ type Item; let next(mut this): Option<Self.Item>; } trait Convert<T> = \{ let from(move value: T): Self; }";
+}
+
+test "acceptsAMethodNamedAsAValue" {
+  let source = "{squareBodies()} let apply<F: Fn(Square) -> f32>(move f: F, s: Square): f32 \{ return f(s); } let main(): f32 \{  let s = Square.unit();  let g = Square.area;  return apply(Square.area, s) + g(s); }";
+  assert(checkCodes(square(), source) == "");
+}
+
+test "acceptsATraitMethodNamedAsAValue" {
+  let source = "impl Circle = \{ when Shape2d \{ let area(this) \{ return this.radius; } } } let main(): f32 \{ let c = Circle \{ radius: 2.0; }; let f = Circle.area; return f(c); }";
+  assert(checkCodes("{traits()} impl Circle = \{ when Shape2d \{ } }", source) == "");
+}
+
+test "acceptsAStaticMethodNamedAsAValue" {
+  let source = "{squareBodies()} let main(): f32 \{ let make = Square.unit; let s: Square = make(); return s.side; }";
+  assert(checkCodes(square(), source) == "");
+}
+
+test "acceptsABoundMethodNamedAsAValue" {
+  let source = "let total<S: Shape2d>(s: S): f32 \{ let f = S.area; return f(s); }";
+  assert(checkCodes(traits(), source) == "");
+}
+
+test "rejectsANameThatIsNeitherVariantNorMethod" {
+  let source = "{squareBodies()} let main(): unit \{ let f = Square.perimeter; }";
+  let diagnostics = checkSource(square(), source);
+  assert(codes(diagnostics) == "T0006");
+  assert(diagnostics[0].message.contains("variant or method `perimeter`"));
+}
+
+test "rejectsAnOverloadedMethodValueWithoutAnExpectedType" {
+  let types = "{traits()} impl Meters = \{ when Convert<i32> \{ } } impl Meters = \{ when Convert<f32> \{ } }";
+  let bodies = "impl Meters = \{ when Convert<i32> \{ let from(value) \{ return \{ value: 1.0 }; } } } impl Meters = \{ when Convert<f32> \{ let from(value) \{ return \{ value: value }; } } }";
+  let source = "{bodies} let main(): unit \{ let f = Meters.from; }";
+  assert(checkCodes(types, source) == "T0046");
+  // The expected type picks one.
+  let picked = "{bodies} let make<F: Fn(f32) -> Meters>(move f: F): Meters \{ return f(2.0); } let main(): Meters \{ return make(Meters.from); }";
+  assert(checkCodes(types, picked) == "");
+}
+
+test "acceptsAGenericOperationAsAValue" {
+  let source = "let apply<F: Fn(Vec<i32>) -> usize>(move f: F, v: Vec<i32>): usize \{ return f(v); } let main(): usize \{ let v: Vec<i32> = Vec.new(); return apply(Vec.len, v); } let lengths(rows: Slice<Vec<i32>>): Vec<usize> \{ return Slice.map(rows, Vec.len); }";
+  assert(checkCodes("", source) == "");
+}
+
+// A number conversion named as a value takes its source type from the
+// expected `Fn` type (03 §09.01 rule 7).
+test "acceptsANumberConversionAsAValue" {
+  let source = "let ap<F: Fn(i32) -> i64>(move f: F, x: i32): i64 \{ return f(x); } let main(): i64 \{ return ap(i64.from, 3); } let halves(xs: Slice<f64>): Vec<f32> \{ return Slice.map(xs, f32.fromLossy); } let fits(xs: Slice<i64>): Vec<Option<u8>> \{ return Slice.map(xs, u8.tryFrom); }";
+  assert(checkCodes("", source) == "");
+}
+
+// A conversion value is checked as its call is: `i8.from` of an `i32` may
+// lose the value (T0059), and nothing fixing the source is T0003.
+test "rejectsANumberConversionValueThatLosesOrHasNoSource" {
+  let narrowing = "let ap<F: Fn(i32) -> i8>(move f: F, x: i32): i8 \{ return f(x); } let main(): i8 \{ return ap(i8.from, 3); }";
+  assert(hasCode(checkSource("", narrowing), "T0059"));
+  assert(hasCode(checkSource("", "let main() \{ let f = i64.from; }"), "T0003"));
+}
+
+// `Pointer.of` takes the place its argument names: a function value gets
+// a copy, so naming it as a value is T0101 (03 §09.01 rule 7).
+test "rejectsPointerOfAsAValue" {
+  let names: Array<str, 2> = ["Pointer", "PointerMut"];
+
+  for (let name in names) {
+    let source = "let ap<F: Fn(i32) -> {name}<i32>>(move f: F): i32 \{ return 1; } let main(): i32 \{ return ap({name}.of); }";
+    assert(checkCodes("", source) == "T0101");
+  }
+}
+
+// `Box.new` named as a value takes its element type from the expected
+// `Fn` type (03 §09.01 rule 7).
+test "acceptsBoxNewAsAValue" {
+  let source = "let bx<F: Fn(i32) -> Box<i32>>(move f: F, x: i32): Box<i32> \{ return f(x); } let main(): Box<i32> \{ return bx(Box.new, 4); } let boxed(o: Option<i32>): Option<Box<i32>> \{ return Option.map(o, Box.new); }";
+  assert(checkCodes("", source) == "");
+}
+
+// `Array.len` named as a value takes the array's length from the bound
+// (03 §09.01 rule 7).
+test "acceptsArrayLenAsAValue" {
+  let source = "let al<F: Fn(Array<i32, 2>) -> usize>(move f: F, a: Array<i32, 2>): usize \{ return f(a); } let main(): usize \{ return al(Array.len, [1, 2]); }";
+  assert(checkCodes("", source) == "");
+}
+
+test "acceptsAGenericOperationValueWithATurbofish" {
+  let types = "type Pair<T> = \{ first: T; } impl<T> Pair<T> = \{ let pick<U>(this, move u: U): U; }";
+  let source = "impl<T> Pair<T> = \{ let pick<U>(this, move u: U): U \{ return u; } } let main(): bool \{ let p = Pair \{ first: 1; }; let f = Pair.pick::<bool>; return f(p, true); }";
+  assert(checkCodes(types, source) == "");
+}
+
+test "rejectsAGenericOperationValueWithUnknownArguments" {
+  let diagnostics = checkSource("", "let main(): unit \{ let f = Vec.len; }");
+  assert(codes(diagnostics).contains("T0003"));
+}
+
+test "rejectsAChainOperationAsAValue" {
+  let source = "let apply<F: Fn(Slice<i32>) -> Sequence<View<i32>>>(move f: F, s: Slice<i32>): usize \{ return 0; } let main(s: Slice<i32>): usize \{ return apply(Slice.sequence, s); }";
+  assert(checkCodes("", source) == "T0076");
+}
+
+// A generic operation named as a value is a use: two values of one
+// argument list are one instantiation (01 §05.06).
+test "acceptsRecordingAnOperationValueOncePerArgumentList" {
+  let types = "type Pair<T> = \{ first: T; } impl<T> Pair<T> = \{ let pick<U>(this, move u: U): U; }";
+  let source = "impl<T> Pair<T> = \{ let pick<U>(this, move u: U): U \{ return u; } } let main(): bool \{ let p = Pair \{ first: 1i32; }; let f = Pair.pick::<bool>; let g = Pair.pick::<bool>; let h = Pair.pick::<i32>; let a = h(p, 2i32); return f(p, g(p, true)); }";
+  let root = mainRoot(types, source);
+  let (resolved, checked) = checkRoot(root);
+  assert(codes(checked.diagnostics) == "");
+  // `pick` has the impl's `T` and its own `U`; the prelude's methods
+  // instantiated at `i32` have one.
+  let mut picks: usize = 0;
+
+  for (let instantiation in OrderedSet.items(checked.instantiations)) {
+    let generic: View<Generic> = instantiation.generic;
+
+    if (generic is Method { node: _ }) {
+      if (Vec.len(instantiation.arguments) == 2 && instantiation.arguments[0] == i32Type()) {
+        picks = picks + 1;
+      }
+    }
+  }
+
+  assert(picks == 2);
+}

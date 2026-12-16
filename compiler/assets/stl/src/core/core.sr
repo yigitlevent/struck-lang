@@ -61,24 +61,58 @@ impl<T: Copy> Cell<T> = {
   }
 }
 
-// The indexes below `n` in the order their keys sort: an insertion sort
-// that moves an index down only past a key strictly greater, so equal keys
-// keep their order. The result is scratch memory its caller frees.
+// The indexes below `n` in the order their keys sort: a merge sort that
+// takes the right run's index first only when its key is strictly less, so
+// equal keys keep their order. The result is scratch memory its caller
+// frees.
 let sortedOrder<K: Ord>(keys: RawBuffer<K>, n: usize): RawBuffer<usize> {
   let mut order: RawBuffer<usize> = RawBuffer.scratch(n);
+  let mut merged: RawBuffer<usize> = RawBuffer.scratch(n);
 
-  for (let mut next: usize = 0; next < n; next = next + 1) {
-    let mut at = next;
-
-    for (let mut j = next; j > 0 && sortsBefore(keys, next, RawBuffer.at(order, j - 1)); j = j - 1) {
-      RawBuffer.write(mut order, j, RawBuffer.read(order, j - 1));
-      at = j - 1;
-    }
-
-    RawBuffer.write(mut order, at, next);
+  for (let mut i: usize = 0; i < n; i = i + 1) {
+    RawBuffer.write(mut order, i, i);
   }
 
+  // Runs of `width` sorted positions merge pairwise, the left run first on
+  // a tie, until one run holds them all.
+  for (let mut width: usize = 1; width < n; width = width * 2) {
+    for (let mut start: usize = 0; start < n; start = start + 2 * width) {
+      mergeRuns(keys, mut order, mut merged, start, sortClamp(start + width, n), sortClamp(start + 2 * width, n));
+    }
+
+    for (let mut i: usize = 0; i < n; i = i + 1) {
+      RawBuffer.write(mut order, i, RawBuffer.read(merged, i));
+    }
+  }
+
+  RawBuffer.freeScratch(mut merged, n);
   return order;
+}
+
+// Merges the sorted runs `start..middle` and `middle..end` of `order` into
+// the same positions of `merged`, the left run first on a tie.
+let mergeRuns<K: Ord>(keys: RawBuffer<K>, mut order: RawBuffer<usize>, mut merged: RawBuffer<usize>, start: usize, middle: usize, end: usize): unit {
+  let mut a = start;
+  let mut b = middle;
+
+  for (let mut out = start; out < end; out = out + 1) {
+    if (a < middle && (b >= end || !sortsBefore(keys, RawBuffer.at(order, b), RawBuffer.at(order, a)))) {
+      RawBuffer.write(mut merged, out, RawBuffer.read(order, a));
+      a = a + 1;
+    }
+    else {
+      RawBuffer.write(mut merged, out, RawBuffer.read(order, b));
+      b = b + 1;
+    }
+  }
+}
+
+let sortClamp(value: usize, limit: usize): usize {
+  if (value > limit) {
+    return limit;
+  }
+
+  return value;
 }
 
 let sortsBefore<K: Ord>(keys: RawBuffer<K>, a: usize, b: usize): bool {
@@ -2195,6 +2229,11 @@ impl<T: SaturatingArithmetic + Integer> Saturating<T> = {
       return total;
     }
   }
+}
+
+// The compiler gives it its body (02 §06.01.03).
+impl Mem = {
+  let replace<T>(place, value) { return Mem.replace(mut place, move value); }
 }
 
 // The compiler gives these their bodies (02 §07.06.11).

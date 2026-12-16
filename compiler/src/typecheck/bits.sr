@@ -1,0 +1,135 @@
+import typecheck(displayType);
+import typecheck:operators(arithmeticTrait, takesOperatorTraits);
+
+// Bit operators on integers (01 §05.04.08): `&`, `|` and `^` take two
+// integers of one type, `<<` and `>>` an integer and a `u32`, and a type
+// that takes operator traits calls `BitAnd.bitAnd` and the like.
+
+// The shift amount's type: `x << n` takes `n: u32`.
+export let shiftAmount(): Type {
+  return Type.Integer { signed: false; bits: 32 };
+}
+
+export let isShift(operator: BinaryOperator): bool {
+  return operator == BinaryOperator.ShiftLeft || operator == BinaryOperator.ShiftRight;
+}
+
+export let isBitOperator(operator: BinaryOperator): bool {
+  return isShift(operator) || operator == BinaryOperator.BitAnd || operator == BinaryOperator.BitOr || operator == BinaryOperator.BitXor;
+}
+
+let isInteger(ty: Type): bool {
+  return ty is .Integer { signed: _, bits: _ } || ty is .Isize || ty is .Usize;
+}
+
+// What a `bool` writes for the bit operator `symbol`, if anything.
+let booleanForm(symbol: str): Option<str> {
+  if (symbol == "&" || symbol == "&=") {
+    return Option.Some { value: "&&" };
+  }
+
+  if (symbol == "|" || symbol == "|=") {
+    return Option.Some { value: "||" };
+  }
+
+  if (symbol == "^" || symbol == "^=") {
+    return Option.Some { value: "!=" };
+  }
+
+  return Option.None;
+}
+
+impl TypeChecker = {
+  // `!a`: a `bool`'s negation, or an integer with every bit flipped.
+  let inferNot(mut this, project: ResolvedProject, moduleIndex: usize, operand: Expression, operandType: Type): Type {
+    let mut integerLiteral = false;
+
+    if (this.pendingLiteral(project, operandType) is .Some(pending)) {
+      let (_, float) = pending;
+      integerLiteral = !float;
+    }
+
+    if (integerLiteral || isInteger(this.resolveType(project, operandType))) {
+      return operandType.clone();
+    }
+
+    let module = project.modules[moduleIndex];
+    this.unify(project, operandType.clone(), Type.Bool, module.source.range(operand.span), "logical negation");
+    return Type.Bool;
+  }
+
+  // `a & b`, `a | b`, `a ^ b`, `a << n` and `a >> n`.
+  let inferBitOperator(mut this, project: ResolvedProject, moduleIndex: usize, expression: Expression, operator: BinaryOperator, left: Expression, right: Expression, leftType: Type, rightType: Type): Type {
+    let module = project.modules[moduleIndex];
+
+    if (takesOperatorTraits(this.resolveType(project, leftType))) {
+      return this.inferArithmeticOperator(project, module.key(expression.id), operator, leftType, rightType, module.source.range(expression.span));
+    }
+
+    let .Some(named) = arithmeticTrait(operator) else {
+      panic("a bit operator");
+    };
+    let (_, symbol) = named;
+
+    if (isShift(operator)) {
+      this.unify(project, shiftAmount(), rightType.clone(), module.source.range(right.span), "shift amount");
+      this.requireInteger(project, moduleIndex, leftType.clone(), left.span, symbol);
+      return leftType.clone();
+    }
+
+    let common = this.unify(project, leftType.clone(), rightType.clone(), module.source.range(expression.span), "bit operands");
+    this.requireInteger(project, moduleIndex, common.clone(), expression.span, symbol);
+    return common;
+  }
+
+  // An operand of the bit operator `symbol` must be an integer: T0019
+  // otherwise, with the `bool` form when the operand is a `bool`.
+  let requireInteger(mut this, project: ResolvedProject, moduleIndex: usize, ty: Type, span: Span, symbol: str): unit {
+    let module = project.modules[moduleIndex];
+
+    if (this.pendingLiteral(project, ty) is .Some(pending)) {
+      let (_, float) = pending;
+
+      if (!float) {
+        return;
+      }
+    }
+
+    let resolved = this.resolveType(project, ty);
+
+    if (resolved is .Error) {
+      return;
+    }
+
+    if (resolved is .Variable { id: _ } && Option.isNone(this.pendingLiteral(project, ty))) {
+      Vec.push(mut this.deferred.numericConstraints, NumericConstraint {
+        ty: ty.clone();
+        range: module.source.range(span);
+        context: "`{symbol}`";
+        integer: true;
+      });
+      return;
+    }
+
+    if (isInteger(resolved)) {
+      return;
+    }
+
+    let mut hint = String.new();
+
+    if (resolved is .Bool) {
+      if (booleanForm(symbol) is .Some(form)) {
+        hint = "; a `bool` uses `{form}`";
+      }
+    }
+
+    let found = if (Option.isSome(this.pendingLiteral(project, resolved))) {
+      String.from("a float literal")
+    }
+    else {
+      "`{displayType(resolved)}`"
+    };
+
+    this.error("T0019", "`{symbol}` requires an integer type, found {found}{hint}", module.source.range(span));
+  }
+}

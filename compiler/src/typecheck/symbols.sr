@@ -1,0 +1,846 @@
+import typecheck(isPreludeType, primitiveType);
+import typecheck:generics(holdsBorrow);
+import typecheck:names(joinText);
+
+// What the checker declares before it checks a body: each global's type,
+// each function's and method's signature, and each foreign item.
+
+// Whether a result written as `ty` may hold a borrow: a reference, a view
+// type, or a type with one among its arguments (02 §06.01.06 "Modes").
+let resultMayBorrow(ty: TypeExpression): bool {
+  if (Vec.len(ty.references) > 0) {
+    return true;
+  }
+
+  if (Vec.len(ty.path) == 1) {
+    let name = ty.path[0].clone();
+
+    if (name == "str" || name == "Slice" || name == "Row" || name == "RowMut") {
+      return true;
+    }
+  }
+
+  for (let argument in ty.arguments) {
+    if (resultMayBorrow(argument)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// T0001 for each parameter of `methods` without a type, and each method
+// without a result, in the `.srd` signatures of an impl or a trait.
+let checkMethodSignatures(mut checker: TypeChecker, project: ResolvedProject, module: ResolvedModule, methods: Vec<Function>): unit {
+  for (let method in methods) {
+    let mut skip: usize = 0;
+
+    if (Option.isSome(method.declaredReceiver())) {
+      skip = 1;
+    }
+
+    let mut position: usize = 0;
+
+    for (let parameter in method.parameters) {
+      if (position >= skip && Option.isNone(parameter.ty)) {
+        checker.error("T0001", "method `{method.name}` must declare the type of parameter `{parameter.name}` in its signature", module.source.range(parameter.span));
+      }
+
+      position = position + 1;
+    }
+
+    // `drop` has its own form, reported as O0009. A method with no
+    // signature at all is R0014 alone.
+    let methodRange = module.source.range(method.span);
+    let mut unsigned = false;
+
+    for (let seen in project.diagnostics) {
+      if (seen.code == "R0014" && seen.primary == methodRange) {
+        unsigned = true;
+      }
+    }
+
+    if (Option.isNone(method.result) && method.name != "drop" && !unsigned) {
+      checker.error("T0001", "method `{method.name}` must declare its result type in its signature; write `: unit` if it returns nothing", move methodRange);
+    }
+  }
+}
+
+// Adds `method` to the impl methods named `name`.
+let pushImplMethod(mut checker: TypeChecker, name: str, move method: ImplMethod): unit {
+  if (OrderedMap.getMut(mut checker.declarations.implMethods, String.from(name)) is .Some(existing)) {
+    Vec.push(mut existing, move method);
+  }
+  else {
+    let mut methods: Vec<ImplMethod> = Vec.new();
+    Vec.push(mut methods, move method);
+    let _ = OrderedMap.insert(mut checker.declarations.implMethods, String.from(name), move methods);
+  }
+}
+
+// Adds the impl of a generic trait that gives `key` a method.
+let pushOverload(mut checker: TypeChecker, key: SymbolKey, move overload: MethodOverload): unit {
+  if (OrderedMap.getMut(mut checker.declarations.methodOverloads, key.clone()) is .Some(existing)) {
+    Vec.push(mut existing, move overload);
+  }
+  else {
+    let mut overloads: Vec<MethodOverload> = Vec.new();
+    Vec.push(mut overloads, move overload);
+    let _ = OrderedMap.insert(mut checker.declarations.methodOverloads, key.clone(), move overloads);
+  }
+}
+
+// Another impl of the same generic trait keeps the first method's type
+// under the name; calls pick between them. The first one also gives the
+// method's receiver mode.
+let declareMethodType(mut checker: TypeChecker, key: SymbolKey, ty: Type, receiverMode: Option<ReceiverMode>): unit {
+  if (!OrderedMap.contains(checker.declarations.globalTypes, key.clone())) {
+    if (receiverMode is .Some { value: mode }) {
+      let _ = OrderedMap.insert(mut checker.declarations.methodReceivers, key.clone(), mode);
+    }
+
+    let _ = OrderedMap.insert(mut checker.declarations.globalTypes, key.clone(), ty.clone());
+  }
+}
+
+// The checks of a destructor `method` of the type `owner` (O0009): its form
+// is `drop(mut this): unit` and a type has one.
+let checkDestructor(mut checker: TypeChecker, module: ResolvedModule, method: Function, owner: SymbolKey): unit {
+  let mut mutablyBorrowingSelf = false;
+
+  if (Vec.len(method.parameters) > 0) {
+    let first = method.parameters[0];
+    let written: View<Option<TypeExpression>> = first.ty;
+
+    if (first.name == "this" && written is .Some { value: parameterType }) {
+      mutablyBorrowingSelf = Vec.len(parameterType.path) == 1 && parameterType.path[0] == "Self" && Vec.len(parameterType.references) == 1 && parameterType.references[0] is .Mutable;
+    }
+  }
+
+  let mut returnsUnit = false;
+  let result: View<Option<TypeExpression>> = method.result;
+
+  if (result is .Some { value: resultType }) {
+    returnsUnit = Vec.len(resultType.path) == 1 && resultType.path[0] == "unit" && Vec.len(resultType.references) == 0 && Vec.len(resultType.arguments) == 0;
+  }
+
+  if (Vec.len(method.parameters) != 1 || !mutablyBorrowingSelf || !returnsUnit) {
+    checker.error("O0009", String.from("destructors must be declared as `drop(mut this): unit`"), module.source.range(method.span));
+  }
+  else if (!OrderedSet.insert(mut checker.declarations.destructorTargets, owner.clone())) {
+    checker.error("O0009", "type `{owner.name}` can declare only one destructor", module.source.range(method.span));
+  }
+}
+
+// Declares one written method of an impl: its type, its entry among the
+// impl methods and, for a method with a body, its function entry.
+let declareImplMethod(mut checker: TypeChecker, project: ResolvedProject, facts: ImplFacts, implementation: ImplDeclaration, method: Function): unit {
+  let module: View<ResolvedModule> = project.modules[facts.moduleIndex];
+  let methodKey = facts.owner.member(method.name, SymbolKind.Method);
+  let mut exported = false;
+
+  if (facts.blanket) {
+    exported = facts.exported;
+  }
+  else if (OrderedMap.get(checker.declarations.symbols, methodKey.clone()) is .Some { value: symbol }) {
+    exported = symbol.exported;
+  }
+  else {
+    return;
+  }
+
+  let receiverMode = method.declaredReceiver();
+
+  if (method.name == "drop") {
+    checkDestructor(mut checker, module, method, facts.owner);
+  }
+
+  let ty = checker.functionType(project, facts.moduleIndex, method, exported, Option.isSome(receiverMode), true);
+  let node = module.key(method.id);
+  let _ = UnorderedMap.insert(mut checker.declarations.methodNodeTypes, node, ty.clone());
+
+  pushImplMethod(mut checker, method.name, ImplMethod {
+    node: node;
+    name: method.name.clone();
+    origin: facts.origin.clone();
+    selfType: facts.selfType.clone();
+    implParameters: facts.implParameters.clone();
+    ownParameters: (facts.moduleIndex, method.typeParameters.clone());
+    ty: ty.clone();
+    receiver: receiverMode;
+    blanket: facts.blanket;
+    inherited: Option.None;
+    traitArguments: facts.traitArguments.clone();
+  });
+
+  let traitRef: View<Option<TypeExpression>> = implementation.traitRef;
+
+  if (traitRef is .Some { value: traitType }) {
+    pushOverload(mut checker, methodKey.clone(), (traitType.written(), node, receiverMode, facts.traitArguments.clone()));
+  }
+
+  declareMethodType(mut checker, methodKey.clone(), ty, receiverMode);
+
+  if (facts.genericImpl || Vec.len(method.typeParameters) > 0) {
+    let mut parameters: Vec<TypeParameter> = implementation.typeParameters.clone();
+
+    for (let own in method.typeParameters) {
+      Vec.push(mut parameters, own.clone());
+    }
+
+    let _ = OrderedMap.insert(mut checker.declarations.genericFunctions, Generic.Method { node: node }, (facts.moduleIndex, parameters));
+    let _ = OrderedMap.insert(mut checker.declarations.genericNodes, Generic.Method { node: node }, node);
+  }
+
+  let mut receiverMutable = false;
+
+  if (receiverMode is .Some { value: mode }) {
+    receiverMutable = mode is .Mutable || mode is .Consume;
+  }
+
+  Vec.push(mut checker.declarations.functions, FunctionEntry {
+    moduleIndex: facts.moduleIndex;
+    function: method.clone();
+    key: methodKey;
+    receiver: Option.Some { value: facts.selfType.clone() };
+    receiverMutable: receiverMutable;
+    exported: exported;
+    implParameters: implementation.typeParameters.clone();
+  });
+}
+
+// Declares the defaults the impl leaves out, under the impl's key, with the
+// trait's body.
+let declareInheritedMethods(mut checker: TypeChecker, project: ResolvedProject, facts: ImplFacts, implementation: ImplDeclaration): unit {
+  let inheritedList = checker.inheritedMethods(project, facts.moduleIndex, implementation, facts.selfType.clone());
+
+  for (let inherited in inheritedList) {
+    let (traitModule, method, map) = inherited.clone();
+    let methodKey = facts.owner.member(method.name, SymbolKind.Method);
+    let node = project.modules[traitModule].key(method.id);
+    let ty = checker.inheritedType(project, inherited);
+    let receiverMode = method.declaredReceiver();
+    let _ = OrderedMap.insert(mut checker.declarations.inherited, (facts.targetNode, method.name.clone()), map.clone());
+
+    pushImplMethod(mut checker, method.name, ImplMethod {
+      node: node;
+      name: method.name.clone();
+      origin: facts.origin.clone();
+      selfType: facts.selfType.clone();
+      implParameters: facts.implParameters.clone();
+      ownParameters: (traitModule, method.typeParameters.clone());
+      ty: ty.clone();
+      receiver: receiverMode;
+      blanket: facts.blanket;
+      inherited: Option.Some { value: map.clone() };
+      traitArguments: facts.traitArguments.clone();
+    });
+
+    pushOverload(mut checker, methodKey.clone(), (facts.origin.clone(), node, receiverMode, facts.traitArguments.clone()));
+    declareMethodType(mut checker, methodKey, ty, receiverMode);
+  }
+}
+
+// Declares the methods of one impl block: skipped when it is on an alias
+// (R0030) or its parameters are wrong; a record payload type has none
+// (T0021).
+let declareImpl(mut checker: TypeChecker, project: ResolvedProject, moduleIndex: usize, implementation: ImplDeclaration, exported: bool): unit {
+  let module: View<ResolvedModule> = project.modules[moduleIndex];
+  let targetNode = module.key(implementation.target.id);
+  let mut onAlias = false;
+  let mut targetKey: Option<SymbolKey> = Option.None;
+  let mut blanket = false;
+
+  if (checker.references.get(project.referenceIndex, targetNode) is .Some { value: reference }) {
+    if (reference is .Global { key: key }) {
+      // An impl on an alias is R0030.
+      onAlias = OrderedMap.contains(checker.declarations.aliases, key.clone());
+      targetKey = Option.Some { value: key.clone() };
+    }
+    else if (reference is .Local { name: _, declaration: _, node: node }) {
+      // `impl<T> Loud for T`: every type.
+      for (let parameter in implementation.typeParameters) {
+        if (module.key(parameter.id) == node) {
+          blanket = true;
+        }
+      }
+    }
+  }
+
+  if (onAlias || !checker.checkImplParameters(project, moduleIndex, implementation)) {
+    let _ = OrderedSet.insert(mut checker.declarations.invalidImpls, (moduleIndex, implementation.span.start));
+    return;
+  }
+
+  let genericImpl = Vec.len(implementation.typeParameters) > 0;
+
+  if (genericImpl) {
+    let _ = UnorderedMap.insert(mut checker.declarations.implTargets, targetNode, (moduleIndex, implementation.target.clone()));
+  }
+
+  let traitRef: View<Option<TypeExpression>> = implementation.traitRef;
+  let mut ownerKey: Option<SymbolKey> = Option.None;
+
+  if (targetKey is .Some { value: key }) {
+    ownerKey = Option.Some { value: key.clone() };
+  }
+  else if (blanket) {
+    // A blanket impl's methods are named after their trait.
+    if (traitRef is .Some { value: traitType }) {
+      ownerKey = Option.Some { value: SymbolKey { module: module.modulePath.clone(); name: joinText(traitType.path, "."); kind: SymbolKind.Type } };
+    }
+  }
+
+  let .Some(owner) = ownerKey else { return; };
+
+  if (targetKey is .Some { value: key }) {
+    if (checker.isRecordBackedType(key)) {
+      checker.error("T0021", "record `{owner.name}` is a payload type; implement methods on its qualified variant", module.source.range(implementation.target.span));
+      return;
+    }
+  }
+
+  // `i32` for `impl Double for i32`; `Pair<T>` for a generic impl.
+  let mut genericTarget = false;
+
+  if (targetKey is .Some { value: key }) {
+    if (checker.typeGenerics(project, key.clone()) is .Some { value: generics }) {
+      let (genericsModule, genericsList) = generics.clone();
+      genericTarget = Vec.len(genericsList) > 0;
+    }
+  }
+
+  // `Self` is the target as written: `View<str>` for `impl View<str>`, as
+  // `View<Slice<i32>>` is for `impl View<Slice<i32>>` (01 §05.04.01).
+  let mut selfType: Type = Type.Named { key: owner.clone(); arguments: Vec.new() };
+
+  if (genericImpl || genericTarget || Vec.len(implementation.target.arguments) > 0 || Vec.len(implementation.target.references) > 0) {
+    selfType = checker.implTargetType(project, module, implementation.target);
+  }
+  else if (OrderedMap.get(checker.declarations.globalTypes, owner.clone()) is .Some { value: declared }) {
+    selfType = declared.clone();
+  }
+
+  let mut implParameters: Vec<NodeKey> = Vec.new();
+
+  for (let parameter in implementation.typeParameters) {
+    Vec.push(mut implParameters, module.key(parameter.id));
+  }
+
+  // The arguments this impl gives its trait.
+  let mut traitArguments: Vec<Type> = Vec.new();
+  let given = checker.implTraitArguments(project, moduleIndex, implementation, selfType.clone());
+
+  if (Option.isSome(given)) {
+    traitArguments = Option.unwrap(move given);
+  }
+
+  if (Vec.len(traitArguments) > 0) {
+    let _ = OrderedMap.insert(mut checker.declarations.implTraitArguments, targetNode, traitArguments.clone());
+  }
+
+  if (genericImpl) {
+    let _ = OrderedMap.insert(mut checker.declarations.implPatterns, targetNode, (selfType.clone(), implParameters.clone()));
+  }
+
+  let mut origin = String.new();
+
+  if (traitRef is .Some { value: traitType }) {
+    origin = traitType.written();
+  }
+
+  let facts = ImplFacts {
+    moduleIndex: moduleIndex;
+    owner: owner.clone();
+    selfType: selfType;
+    implParameters: implParameters;
+    traitArguments: traitArguments;
+    blanket: blanket;
+    genericImpl: genericImpl;
+    exported: exported;
+    origin: origin;
+    targetNode: targetNode;
+  };
+
+  for (let method in implementation.methods) {
+    declareImplMethod(mut checker, project, facts, implementation, method);
+  }
+
+  declareInheritedMethods(mut checker, project, facts, implementation);
+}
+
+// The signature of the foreign function `foreign` of module `moduleIndex`.
+let externFunctionSignature(foreign: ExternFunction, moduleIndex: usize): ExternSignature {
+  let mut parameters: Vec<(ParameterMode, Option<TypeExpression>)> = Vec.new();
+
+  for (let parameter in foreign.parameters) {
+    Vec.push(mut parameters, (parameter.mode, parameter.ty.clone()));
+  }
+
+  return ExternSignature { moduleIndex: moduleIndex; parameters: parameters; result: foreign.result.clone() };
+}
+
+// The imported function `key` names among the items of one `extern` block.
+let externFunctionAmong(items: Vec<ExternItem>, key: SymbolKey, moduleIndex: usize): Option<ExternSignature> {
+  for (let item in items) {
+    let written: View<ExternItem> = item;
+
+    if (written is .Function { function: foreign }) {
+      if (foreign.name == key.name && !(foreign.direction is .Export)) {
+        return Option.Some { value: externFunctionSignature(foreign, moduleIndex) };
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// The imported function `key` names among the declarations of one module.
+let externFunctionIn(module: ResolvedModule, moduleIndex: usize, key: SymbolKey): Option<ExternSignature> {
+  for (let declaration in module.ast.declarations) {
+    let kind: View<DeclarationKind> = declaration.kind;
+
+    if (kind is .Extern { declaration: externDeclaration }) {
+      let found = externFunctionAmong(externDeclaration.items, key, moduleIndex);
+
+      if (Option.isSome(found)) {
+        return found;
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// The foreign function `key` declares, as its parameters' modes and types
+// and its result.
+let findExternFunction(project: ResolvedProject, key: SymbolKey): Option<ExternSignature> {
+  let mut moduleIndex: usize = 0;
+  let mut found: Option<ExternSignature> = Option.None;
+
+  for (let module in project.modules) {
+    if (Option.isNone(found) && module.modulePath == key.module) {
+      found = externFunctionIn(module, moduleIndex, key);
+    }
+
+    moduleIndex = moduleIndex + 1;
+  }
+
+  return found;
+}
+
+// The imported data `key` names among the items of one `extern` block.
+let externDataAmong(items: Vec<ExternItem>, key: SymbolKey, moduleIndex: usize): Option<(usize, TypeExpression, bool)> {
+  for (let item in items) {
+    let written: View<ExternItem> = item;
+
+    if (written is .Data { data: data }) {
+      if (data.name == key.name && !(data.direction is .Export)) {
+        return Option.Some { value: (moduleIndex, data.ty.clone(), data.mutable) };
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// The imported data `key` names among the declarations of one module.
+let externDataIn(module: ResolvedModule, moduleIndex: usize, key: SymbolKey): Option<(usize, TypeExpression, bool)> {
+  for (let declaration in module.ast.declarations) {
+    let kind: View<DeclarationKind> = declaration.kind;
+
+    if (kind is .Extern { declaration: externDeclaration }) {
+      let found = externDataAmong(externDeclaration.items, key, moduleIndex);
+
+      if (Option.isSome(found)) {
+        return found;
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// The foreign data `key` declares: its module, type and mutability.
+let findExternData(project: ResolvedProject, key: SymbolKey): Option<(usize, TypeExpression, bool)> {
+  let mut moduleIndex: usize = 0;
+  let mut found: Option<(usize, TypeExpression, bool)> = Option.None;
+
+  for (let module in project.modules) {
+    if (Option.isNone(found) && module.modulePath == key.module) {
+      found = externDataIn(module, moduleIndex, key);
+    }
+
+    moduleIndex = moduleIndex + 1;
+  }
+
+  return found;
+}
+
+impl TypeChecker = {
+  let declareSymbols(mut this, project: ResolvedProject): unit {
+    for (let symbol in project.symbols) {
+      let key = symbol.key.clone();
+      let kind = key.kind;
+
+      if (kind is .Type && Vec.len(key.module) == 1 && key.module[0] == "builtin") {
+        if (primitiveType(key.name) is .Some { value: ty }) {
+          let _ = OrderedMap.insert(mut this.declarations.globalTypes, key.clone(), ty.clone());
+        }
+      }
+      else if (kind is .Type || kind is .Variant) {
+        let _ = OrderedMap.insert(mut this.declarations.globalTypes, key.clone(), Type.Named { key: key.clone(); arguments: Vec.new() });
+      }
+      else if (kind is .Value) {
+        let data = this.externDataType(project, key.clone());
+
+        if (Option.isSome(data)) {
+          // Imported data is read-only unless declared `mut`.
+          let (ty, mutable) = Option.unwrap(move data);
+          let _ = OrderedMap.insert(mut this.declarations.globalTypes, key.clone(), move ty);
+          let _ = OrderedMap.insert(mut this.declarations.globalMutability, key.clone(), mutable);
+        }
+        else {
+          let variable = this.freshVariable();
+          let _ = OrderedMap.insert(mut this.declarations.globalTypes, key.clone(), move variable);
+          let _ = OrderedMap.insert(mut this.declarations.globalMutability, key.clone(), false);
+        }
+      }
+      else if (kind is .Function) {
+        let site = this.findFunction(project, key.clone(), false);
+
+        if (Option.isSome(site)) {
+          let (moduleIndex, function, siteExported) = Option.unwrap(move site);
+          this.registerGenericFunction(project, moduleIndex, function, Option.Some { value: Generic.Symbol { key: key.clone() } });
+          let ty = this.functionType(project, moduleIndex, function, siteExported, false, false);
+          let _ = OrderedMap.insert(mut this.declarations.globalTypes, key.clone(), move ty);
+          Vec.push(mut this.declarations.functions, FunctionEntry {
+            moduleIndex: moduleIndex;
+            function: function;
+            key: key.clone();
+            receiver: Option.None;
+            receiverMutable: false;
+            exported: symbol.exported;
+            implParameters: Vec.new();
+          });
+        }
+        else {
+          let foreign = this.externFunctionType(project, key.clone());
+
+          // A foreign function has no Struck body: only its declared
+          // signature participates in call inference.
+          if (Option.isSome(foreign)) {
+            let _ = OrderedMap.insert(mut this.declarations.globalTypes, key.clone(), Option.unwrap(move foreign));
+          }
+        }
+      }
+    }
+
+    this.declareMethods(project);
+  }
+
+  // A method signature is public: each `.srd` impl or trait method declares
+  // the type of every parameter but `this`. A body in `.sr` already carries
+  // its signature's types.
+  let checkDeclaredSignatures(mut this, project: ResolvedProject): unit {
+    for (let module in project.modules) {
+      for (let declaration in module.ast.declarations) {
+        let kind: View<DeclarationKind> = declaration.kind;
+
+        if (kind is .Impl { declaration: implementation }) {
+          checkMethodSignatures(mut this, project, module, implementation.methods);
+        }
+        else if (kind is .Trait { declaration: traitDecl }) {
+          checkMethodSignatures(mut this, project, module, traitDecl.methods);
+        }
+      }
+    }
+  }
+
+  let declareMethods(mut this, project: ResolvedProject): unit {
+    let mut moduleIndex: usize = 0;
+
+    for (let module in project.modules) {
+      for (let declaration in module.ast.declarations) {
+        let kind: View<DeclarationKind> = declaration.kind;
+
+        if (kind is .Impl { declaration: implementation }) {
+          declareImpl(mut this, project, moduleIndex, implementation, declaration.exported);
+        }
+      }
+
+      moduleIndex = moduleIndex + 1;
+    }
+
+    for (let module in project.modules) {
+      for (let declaration in module.ast.declarations) {
+        let kind: View<DeclarationKind> = declaration.kind;
+
+        if (kind is .Binding { binding: binding }) {
+          let key = SymbolKey { module: module.modulePath.clone(); name: binding.name.clone(); kind: SymbolKind.Value };
+          let _ = OrderedMap.insert(mut this.declarations.globalMutability, move key, binding.mutable);
+        }
+      }
+    }
+  }
+
+  let functionType(mut this, project: ResolvedProject, moduleIndex: usize, function: Function, exported: bool, skipReceiver: bool, signature: bool): Type {
+    let module: View<ResolvedModule> = project.modules[moduleIndex];
+    let generic = Vec.len(function.typeParameters) > 0;
+    let mut parameters: Vec<Type> = Vec.new();
+    let written: View<Option<TypeExpression>> = function.result;
+    let mut resultBorrows = false;
+
+    if (written is .Some { value: resultType }) {
+      resultBorrows = resultMayBorrow(resultType);
+    }
+
+    // `Copy` reads lend to a result that may view only when no other
+    // parameter can (02 §06.01.06 "Modes").
+    let mut copyReadsLend = resultBorrows;
+
+    if (copyReadsLend) {
+      for (let parameter in function.parameters) {
+        let parameterType: View<Option<TypeExpression>> = parameter.ty;
+        let mut blocks = false;
+
+        if (parameterType is .Some { value: typeWritten }) {
+          if (parameter.mode is .Mut || Vec.len(typeWritten.references) > 0) {
+            blocks = true;
+          }
+          else if (parameter.mode is .Read) {
+            let modeType = this.modeParameterType(project, module, parameter.mode, typeWritten);
+            blocks = modeType is .Reference { mutable: _, target: _ } || holdsBorrow(modeType);
+          }
+        }
+        else {
+          blocks = parameter.name == "this";
+        }
+
+        if (blocks) {
+          copyReadsLend = false;
+        }
+      }
+    }
+
+    let mut position: usize = 0;
+
+    for (let parameter in function.parameters) {
+      let receiver = position == 0 && skipReceiver;
+      let parameterType: View<Option<TypeExpression>> = parameter.ty;
+      let mut byValue = false;
+
+      if (parameter.mode is .Read) {
+        if (parameterType is .Some { value: typeWritten }) {
+          byValue = Vec.len(typeWritten.references) == 0;
+        }
+      }
+
+      if (receiver && !byValue) {
+        // A receiver the signature leaves out of its parameters.
+      }
+      else if (receiver) {
+        // A bare parameter that isn't a receiver reads unless it is `Copy`
+        // (02 §06.01.06 "Modes"), so only `this: Self` is given.
+        if (parameterType is .Some { value: typeWritten }) {
+          let converted = this.typeFromExpression(project, module, typeWritten);
+          Vec.push(mut this.output.byValueParameters, (module.key(parameter.id), converted));
+        }
+      }
+      else {
+        let mut found: Option<Type> = Option.None;
+
+        if (parameterType is .Some { value: typeWritten }) {
+          let mut modeType = this.modeParameterType(project, module, parameter.mode, typeWritten);
+
+          // A `Copy` read the result may view is read through `&`
+          // (02 §06.01.06 "Modes").
+          if (!(modeType is .Reference { mutable: _, target: _ })) {
+            if (parameter.mode is .Read && !holdsBorrow(modeType) && resultBorrows && copyReadsLend && Vec.len(typeWritten.references) == 0) {
+              let lent = Type.Reference { mutable: false; target: Box.new(modeType.clone()) };
+              modeType = lent;
+            }
+          }
+
+          found = Option.Some { value: modeType };
+        }
+
+        if (found is .Some { value: ty }) {
+          Vec.push(mut parameters, ty.clone());
+        }
+        else if (signature) {
+          // A method's `.srd` signature: `checkDeclaredSignatures` reports
+          // it (T0001), and nothing is inferred for it.
+          Vec.push(mut parameters, Type.Error);
+        }
+        else if (generic) {
+          // A generic function's signature is written out, so each use
+          // instantiates it without sharing inference variables.
+          this.error("T0038", "generic function `{function.name}` must declare the type of parameter `{parameter.name}`", module.source.range(parameter.span));
+          Vec.push(mut parameters, Type.Error);
+        }
+        else {
+          if (exported) {
+            this.error("T0001", "exported function `{function.name}` must declare the type of parameter `{parameter.name}`", module.source.range(parameter.span));
+          }
+
+          Vec.push(mut parameters, this.freshVariable());
+        }
+      }
+
+      position = position + 1;
+    }
+
+    let mut result: Type = Type.Error;
+
+    if (written is .Some { value: resultType }) {
+      result = this.resultTypeFromExpression(project, module, resultType);
+    }
+    else if (signature) {
+      // A method's `.srd` signature writes its result, `unit` too:
+      // `checkDeclaredSignatures` reports it (T0001).
+    }
+    else if (generic) {
+      // A generic function writes its result, `unit` too.
+      this.error("T0038", "generic function `{function.name}` must declare its result type; write `: unit` if it returns nothing", module.source.range(function.span));
+    }
+    else {
+      if (exported) {
+        this.error("T0001", "exported function `{function.name}` must declare its result type", module.source.range(function.span));
+      }
+
+      result = this.freshVariable();
+    }
+
+    return Type.Function { parameters: parameters; result: Box.new(move result) };
+  }
+
+  // Records `function`'s type parameters, under `generic` and, for a
+  // recursive call in its body, under its own node.
+  let registerGenericFunction(mut this, project: ResolvedProject, moduleIndex: usize, function: Function, generic: Option<Generic>): unit {
+    if (Vec.len(function.typeParameters) == 0) {
+      return;
+    }
+
+    let module: View<ResolvedModule> = project.modules[moduleIndex];
+    let node = module.key(function.id);
+    let entry = (moduleIndex, function.typeParameters.clone());
+    let _ = OrderedMap.insert(mut this.declarations.genericFunctions, Generic.Local { node: node }, entry.clone());
+    let _ = OrderedMap.insert(mut this.declarations.genericNodes, Generic.Local { node: node }, node);
+
+    if (generic is .Some { value: given }) {
+      let _ = OrderedMap.insert(mut this.declarations.genericNodes, given.clone(), node);
+      let _ = OrderedMap.insert(mut this.declarations.genericFunctions, given.clone(), move entry);
+    }
+  }
+
+  // The impl method `key` names in `implementation`, with its module index and
+  // whether its declaration is exported.
+  let findImplMethod(this, project: ResolvedProject, module: ResolvedModule, implementation: ImplDeclaration, key: SymbolKey, moduleIndex: usize, exported: bool): Option<(usize, Function, bool)> {
+    let mut target: Option<SymbolKey> = Option.None;
+
+    if (this.references.get(project.referenceIndex, module.key(implementation.target.id)) is .Some { value: reference }) {
+      if (reference is .Global { key: global }) {
+        target = Option.Some { value: global.clone() };
+      }
+    }
+
+    if (target is .Some { value: owner }) {
+      for (let function in implementation.methods) {
+        if (owner.module == key.module && SymbolKey.memberName(owner.name, function.name) == key.name) {
+          return Option.Some { value: (moduleIndex, function.clone(), exported) };
+        }
+      }
+    }
+
+    return Option.None;
+  }
+
+  // The module, the function and whether it is exported, for the function
+  // or, when `method` is set, the impl method `key` names.
+  let findFunction(this, project: ResolvedProject, key: SymbolKey, method: bool): Option<(usize, Function, bool)> {
+    let mut moduleIndex: usize = 0;
+
+    for (let module in project.modules) {
+      for (let declaration in module.ast.declarations) {
+        let kind: View<DeclarationKind> = declaration.kind;
+
+        if (!method && kind is .Function { function: function }) {
+          if (module.modulePath == key.module && function.name == key.name) {
+            return Option.Some { value: (moduleIndex, function.clone(), declaration.exported) };
+          }
+        }
+        else if (method && kind is .Impl { declaration: implementation }) {
+          if (this.findImplMethod(project, module, implementation, key, moduleIndex, declaration.exported) is .Some { value: found }) {
+            return Option.Some { value: found.clone() };
+          }
+        }
+      }
+
+      moduleIndex = moduleIndex + 1;
+    }
+
+    return Option.None;
+  }
+
+  // Finds a foreign function declaration matching the key and resolves its
+  // declared signature. Foreign functions have no Struck body.
+  let externFunctionType(mut this, project: ResolvedProject, key: SymbolKey): Option<Type> {
+    let .Some(signature) = findExternFunction(project, key) else { return Option.None; };
+    let module: View<ResolvedModule> = project.modules[signature.moduleIndex];
+    let mut parameters: Vec<Type> = Vec.new();
+
+    for (let parameter in signature.parameters) {
+      let (mode, writtenOwned) = parameter.clone();
+      let written: View<Option<TypeExpression>> = writtenOwned;
+
+      if (written is .Some { value: ty }) {
+        let isWritten = Vec.len(ty.references) == 0;
+        let converted = this.modeParameterType(project, module, mode, ty);
+        let mut pushed = false;
+
+        if (converted is .Named { key: named, arguments: arguments }) {
+          // A record read crosses by address, `Copy` or not (04 §12.05); a
+          // raw pointer is an address itself (02 §06.06) and a handle a
+          // `u64` (04 §12.06).
+          let mut isRecord = false;
+
+          if (OrderedMap.get(this.declarations.typeDefinitions, named.clone()) is .Some { value: declared }) {
+            let (declaredModule, declaredDeclaration) = declared.clone();
+            let definition: View<TypeDefinition> = declaredDeclaration.definition;
+            isRecord = definition is .Record { fields: _ };
+          }
+
+          if (mode is .Read && isWritten && !isPreludeType(named, "Pointer") && !isPreludeType(named, "PointerMut") && !isPreludeType(named, "Handle") && isRecord) {
+            Vec.push(mut parameters, Type.Reference { mutable: false; target: Box.new(converted.clone()) });
+            pushed = true;
+          }
+        }
+
+        if (!pushed) {
+          Vec.push(mut parameters, move converted);
+        }
+      }
+      else {
+        Vec.push(mut parameters, Type.Error);
+      }
+    }
+
+    // A foreign `str` result is the ABI's to refuse (A0001, 04 §12.05), not
+    // T0061.
+    let outer = this.state.namesUnsized;
+    this.state.namesUnsized = true;
+    let result = this.resultTypeFromExpression(project, module, signature.result);
+    this.state.namesUnsized = outer;
+    return Option.Some { value: Type.Function { parameters: parameters; result: Box.new(move result) } };
+  }
+
+  // Finds a foreign data declaration matching the key and resolves its
+  // declared type.
+  let externDataType(mut this, project: ResolvedProject, key: SymbolKey): Option<(Type, bool)> {
+    let .Some(found) = findExternData(project, key) else { return Option.None; };
+    let (moduleIndex, written, mutable) = found;
+    let ty = this.typeFromExpression(project, project.modules[moduleIndex], written);
+    return Option.Some { value: (ty, mutable) };
+  }
+}

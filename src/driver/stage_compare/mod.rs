@@ -13,6 +13,7 @@ use crate::source::SourceFile;
 use crate::test_support::{for_each_fixture, Rng, TempProject};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 /// Fuzz mutants among the inputs, unless `STRUCK_FUZZ_CASES` says otherwise.
@@ -90,11 +91,20 @@ pub(crate) struct StageProgram {
     pub path: PathBuf,
 }
 
-/// `compiler/` built natively with `optimize` (`-O0`, `-O2`); `None`
-/// without `clang`.
-pub(crate) fn struck_compiler(optimize: &str) -> Option<StageProgram> {
+/// `compiler/` built natively at `-O2`; `None` without `clang`. Each stage
+/// comparison checks the prelude again for every project, and `-O0` takes
+/// 3.4 times as long. The sweeps that run at the same time share one
+/// build, which is removed when the last of them ends.
+pub(crate) fn struck_compiler() -> Option<Arc<StageProgram>> {
+    static BUILT: Mutex<Weak<StageProgram>> = Mutex::new(Weak::new());
+    let mut built = BUILT.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(program) = built.upgrade() {
+        return Some(program);
+    }
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("compiler");
-    build_program(&root, optimize)
+    let program = Arc::new(build_program(&root, "-O2")?);
+    *built = Arc::downgrade(&program);
+    Some(program)
 }
 
 /// The project at `root` built natively with `optimize`; `None` without
@@ -436,7 +446,7 @@ fn difference(name: &str, struck: &str, rust: &str) -> Option<String> {
 /// (04 §11.01.03), each a whole process. This compiler is `struck` in the
 /// `release` folder that holds the test binary, or `STRUCK_RELEASE_BIN`.
 pub(crate) fn assert_stage_within_time(stage: &str) {
-    let Some(compiler) = struck_compiler("-O2") else {
+    let Some(compiler) = struck_compiler() else {
         return;
     };
     let rust = std::env::var_os("STRUCK_RELEASE_BIN")

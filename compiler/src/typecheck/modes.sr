@@ -1,0 +1,1161 @@
+// Argument marks, the borrow at a call and the read through a reference
+// (02 §06.01.06). The checker records each decision in `elaborations`;
+// `typecheck:elaborate` changes the tree after the check.
+
+import typecheck(displayType, isBox, isNumeric, isPreludeType, readThrough, sourceType, writesThrough);
+import typecheck:closures(isCopyType);
+import typecheck:names(unsizedName);
+import typecheck:tables(nodeIs, sliceOr);
+
+// Whether `ty` is a reference.
+let isReference(ty: Type): bool {
+  return ty is .Reference { mutable: _ };
+}
+
+// Whether `ty` is an unresolved type variable.
+let isVariable(ty: Type): bool {
+  return ty is .Variable { id: _ };
+}
+
+// `expected` when there is one, else `fallback`.
+let orExpected(expected: Option<Type>, fallback: Type): Type {
+  if (expected is .Some { value: held }) {
+    return held.clone();
+  }
+
+  return fallback.clone();
+}
+
+// The first type in `ty` that the package declares: one not of the
+// prelude.
+let packageType(ty: Type): Option<Type> {
+  if (ty is .Named { key: key, arguments: arguments }) {
+    if (Vec.len(key.module) > 0 && key.module[0] == "core") {
+      for (let argument in arguments) {
+        let found = packageType(argument);
+
+        if (Option.isSome(found)) {
+          return found;
+        }
+      }
+
+      return Option.None;
+    }
+
+    return Option.Some { value: ty.clone() };
+  }
+
+  if (ty is .Tuple { elements: elements }) {
+    for (let element in elements) {
+      let found = packageType(element);
+
+      if (Option.isSome(found)) {
+        return found;
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// Whether `ty` names only prelude types, so its destructors are the
+// library's own (`String`, `Vec<T>`, `Option<T>`).
+let builtOfPreludeTypes(ty: Type): bool {
+  if (ty is .Named { key: key, arguments: arguments }) {
+    if (!(Vec.len(key.module) > 0 && key.module[0] == "core")) {
+      return false;
+    }
+
+    for (let argument in arguments) {
+      if (!builtOfPreludeTypes(argument)) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  if (ty is .Tuple { elements: elements }) {
+    for (let element in elements) {
+      if (!builtOfPreludeTypes(element)) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  // A parameter, closure or `dyn` value may hold a type with a `drop`.
+  return ty is .Unit || ty is .Never || ty is .Bool || ty is .Char || ty is .Str || ty is .Integer || ty is .Isize || ty is .Usize || ty is .Float || ty is .Length;
+}
+
+// The root of the chain of fields `value`: `book` in `book.title.text`.
+let fieldRoot(value: Expression): Expression {
+  let kind: View<ExpressionKind> = value.kind;
+
+  if (kind is .Field { value: inner }) {
+    return fieldRoot(inner);
+  }
+
+  return value.clone();
+}
+
+impl TypeChecker = {
+  // Where a mark on `left`, the piped value of `stage`, is written: on the
+  // stage's `$`, or with a `$` of its own as the first argument (02 §06.01.06
+  // "Marks at a call", rule 5). The template holds `{mark}` where the mark
+  // goes.
+  let pipedMark(this, project: ResolvedProject, moduleIndex: usize, left: Expression, stage: Expression): Option<(NodeKey, u32, String)> {
+    let module = project.modules[moduleIndex];
+    let key = module.key(left.id);
+    let kind: View<ExpressionKind> = stage.kind;
+
+    let .Call { callee: callee, arguments: arguments } = kind else {
+      return Option.Some { value: (key, stage.span.end, String.from("(\{mark} $)")) };
+    };
+
+    for (let slot in arguments) {
+      let slotKind: View<ExpressionKind> = slot.kind;
+
+      if (slotKind is .Placeholder) {
+        return Option.Some { value: (key, slot.span.start, String.from("\{mark} ")) };
+      }
+    }
+
+    let .Some { value: text } = module.source.slice(Span { start: callee.span.end; end: stage.span.end }) else {
+      return Option.None;
+    };
+    let .Some { value: open } = text.find("(") else { return Option.None; };
+    let .Some { value: offset } = u32.tryFrom(open) else { return Option.None; };
+    let at = callee.span.end + offset + 1;
+    let mut template = String.from("\{mark} $, ");
+
+    if (Vec.len(arguments) == 0) {
+      template = String.from("\{mark} $");
+    }
+
+    return Option.Some { value: (key, at, template) };
+  }
+
+  // The type of a parameter written `written` under `mode`: a read
+  // parameter's type may be unsized, as it is read through `&`.
+  let modeParameterType(mut this, project: ResolvedProject, module: ResolvedModule, mode: ParameterMode, written: TypeExpression): Type {
+    let reads = mode is .Read && Vec.len(written.references) == 0;
+    let outer = this.state.namesUnsized;
+    this.state.namesUnsized = reads;
+    let ty = this.typeFromExpression(project, module, written);
+    this.state.namesUnsized = outer;
+    return this.parameterTypeInMode(mode, written, move ty);
+  }
+
+  // A parameter's type in its mode: `ty` as written, or a read of it when
+  // the parameter has no mode and its type is by value and not `Copy`
+  // (02 §06.01.06 "Modes").
+  let parameterTypeInMode(this, mode: ParameterMode, written: TypeExpression, move ty: Type): Type {
+    let reads = mode is .Read
+      && Vec.len(written.references) == 0
+      && !isVariable(ty)
+      && !isReference(ty)
+      && !isCopyType(ty, this.declarations.copyTypes);
+
+    if (reads) {
+      return Type.Reference { mutable: false; target: Box.new(move ty) };
+    }
+
+    return ty;
+  }
+
+  // `mut operand` or `move operand` as a call argument, against the
+  // parameter's type `expected`.
+  let inferMark(mut this, project: ResolvedProject, moduleIndex: usize, expression: Expression, operator: UnaryOperator, operand: Expression, expected: Option<Type>): Type {
+    let module = project.modules[moduleIndex];
+    let key = module.key(expression.id);
+    let range = module.source.range(expression.span);
+    let operandKey = module.key(operand.id);
+    let mut parameter: Option<Type> = Option.None;
+
+    if (expected is .Some { value: held }) {
+      parameter = Option.Some { value: this.resolveType(project, held) };
+    }
+
+    // A `mut` operand is lent to the call, as `&mut` lends it.
+    let previous = this.state.borrowedOperand;
+
+    if (operator is .Mut) {
+      this.state.borrowedOperand = Option.Some { value: operandKey };
+    }
+
+    // A `move` operand meets a by-value parameter as an unmarked argument
+    // does: a view is read through.
+    let mut wanted: Option<Type> = Option.None;
+    let mut parameterIsReference = false;
+
+    if (parameter is .Some { value: held }) {
+      parameterIsReference = isReference(held);
+    }
+
+    if (!parameterIsReference && operator is .Move) {
+      if (expected is .Some { value: held }) {
+        wanted = Option.Some { value: held.clone() };
+      }
+    }
+
+    let argument = this.state.argument;
+
+    if (Option.isSome(wanted)) {
+      this.state.argument = Option.Some { value: operandKey };
+    }
+
+    let moved = this.state.movedOperand;
+
+    if (operator is .Move) {
+      this.state.movedOperand = Option.Some { value: operandKey };
+    }
+
+    let operandType = this.inferExpression(project, moduleIndex, operand, wanted);
+    this.state.movedOperand = moved;
+    this.state.argument = argument;
+    this.state.borrowedOperand = previous;
+    let resolved = this.resolveType(project, operandType);
+
+    if (operator is .Move) {
+      OrderedMap.insert(mut this.output.elaborations, key, Elaboration.Unmark);
+
+      if (parameter is .Some { value: held }) {
+        if (held is .Reference { mutable: parameterMutable }) {
+          let mut mode = String.from("reads");
+
+          if (parameterMutable) {
+            mode = String.from("changes");
+          }
+
+          this.error("T0083", "`move` gives the argument away, and this parameter only {mode} it: remove `move`", move range);
+          return orExpected(expected, operandType);
+        }
+      }
+
+      return operandType;
+    }
+
+    if (parameter is .Some { value: held }) {
+      if (held is .Reference { mutable: parameterMutable }) {
+        if (!parameterMutable) {
+          OrderedMap.insert(mut this.output.elaborations, key, Elaboration.Unmark);
+          this.error("T0083", String.from("`mut` marks an argument the call changes, and this parameter only reads it: remove `mut`"), move range);
+          return orExpected(expected, operandType);
+        }
+      }
+      else if (!isVariable(held) && !(held is .Error)) {
+        OrderedMap.insert(mut this.output.elaborations, key, Elaboration.Unmark);
+        this.error("T0083", String.from("`mut` marks an argument the call changes, and this parameter takes it: write `move`"), move range);
+        return orExpected(expected, operandType);
+      }
+    }
+
+    if (resolved is .Error) {
+      OrderedMap.insert(mut this.output.elaborations, key, Elaboration.Unmark);
+      return Type.Error;
+    }
+
+    if (resolved is .Reference { mutable: resolvedMutable }) {
+      // Already a `&mut T`: a place is lent on, anything else is passed as
+      // it is.
+      if (resolvedMutable) {
+        if (resolved is .Reference { mutable: _, target: held }) {
+          if (this.boxedLend(project, module, operand, parameter.clone(), held) is .Some { value: boxed }) {
+            OrderedMap.insert(mut this.output.elaborations, key, Elaboration.Unmark);
+            OrderedMap.insert(mut this.output.elaborations, operandKey, Elaboration.Reborrow { mutable: true; through: true });
+            return Type.Reference { mutable: true; target: Box.new(boxed.clone()) };
+          }
+        }
+
+        let mut elaboration: Elaboration = Elaboration.Unmark;
+
+        if (this.isLocalPlace(project, module, operand)) {
+          elaboration = Elaboration.Reborrow { mutable: true; through: false };
+        }
+
+        OrderedMap.insert(mut this.output.elaborations, key, elaboration);
+        return operandType;
+      }
+
+      OrderedMap.insert(mut this.output.elaborations, key, Elaboration.Unmark);
+      let shown = sliceOr(module, operand.span, "the argument");
+      this.error("T0013", "cannot change `{shown}`: it is read, not changed, here", module.source.range(operand.span));
+      return Type.Error;
+    }
+
+    OrderedMap.insert(mut this.output.elaborations, key, Elaboration.Unmark);
+
+    if (!this.isLocalPlace(project, module, operand)) {
+      this.error("T0013", String.from("`mut` marks a place the call changes, and this is a temporary value"), module.source.range(operand.span));
+      return Type.Error;
+    }
+
+    if (this.reportKeyColumnWrite(project, moduleIndex, operand)) {
+      return Type.Error;
+    }
+
+    if (this.placeWriteProblem(project, module, operand) is .Some { value: problem }) {
+      this.error("T0013", "cannot change: {problem}", module.source.range(operand.span));
+      return Type.Error;
+    }
+
+    // A writable box given for its value lends the value (02 §07.06.02
+    // rule 1).
+    if (this.boxedLend(project, module, operand, parameter.clone(), resolved.clone()) is .Some { value: boxed }) {
+      OrderedMap.insert(mut this.output.elaborations, operandKey, Elaboration.BorrowThrough { mutable: true });
+      return Type.Reference { mutable: true; target: Box.new(boxed.clone()) };
+    }
+
+    OrderedMap.insert(mut this.output.elaborations, key, Elaboration.Borrow { mutable: true });
+    return Type.Reference { mutable: true; target: Box.new(move operandType) };
+  }
+
+  // A writable view of a box given for the boxed value lends the value
+  // (02 §07.06.02 rule 1): the boxed type, or `None` when the argument is
+  // lent as it is.
+  let boxedLend(mut this, project: ResolvedProject, module: ResolvedModule, operand: Expression, parameter: Option<Type>, held: Type): Option<Type> {
+    let mut target: Type = Type.Error;
+
+    if (parameter is .Some { value: wanted }) {
+      if (wanted is .Reference { mutable: _, target: wantedTarget }) {
+        target = this.resolveType(project, wantedTarget);
+      }
+      else {
+        return Option.None;
+      }
+    }
+    else {
+      return Option.None;
+    }
+
+    let found = this.resolveType(project, held);
+
+    if (found is .Named { key: name, arguments: arguments }) {
+      let mut sameName = false;
+
+      if (target is .Named { key: wantedName, arguments: _ }) {
+        sameName = wantedName == name;
+      }
+
+      if (writesThrough(name.clone()) && Vec.len(arguments) > 0 && !sameName && !isVariable(target) && this.isLocalPlace(project, module, operand)) {
+        return Option.Some { value: arguments[0].clone() };
+      }
+    }
+
+    return Option.None;
+  }
+
+  // A `Box<T>` place met where an owned `T` is wanted, by a `move`
+  // parameter or a typed `let`, moves the value out and the box with it
+  // (02 §06.02): the place is read through, as `*b` reads it. The pair is
+  // the expression's own type and the type it takes in its context.
+  let moveOutOfBox(mut this, project: ResolvedProject, moduleIndex: usize, expression: Expression, expected: Type, inferred: Type): Option<(Type, Type)> {
+    let .Named { key: found, arguments: arguments } = inferred else { return Option.None; };
+
+    // A guard reads through to its value (02 §06.04.02 rule 4): a `Copy`
+    // value is read out of it; only a box moves its value out.
+    let boxed = isBox(found);
+    let guard = !boxed && Option.isSome(readThrough(found));
+
+    if (!(boxed || guard) || Vec.len(arguments) == 0) {
+      return Option.None;
+    }
+
+    // A number literal whose width a later use fixes is `Copy`.
+    let openLiteral = Option.isSome(this.pendingLiteral(project, arguments[0]));
+
+    if (guard && !openLiteral && !isCopyType(this.resolveType(project, arguments[0]), this.declarations.copyTypes)) {
+      return Option.None;
+    }
+
+    let wanted = this.resolveType(project, expected);
+
+    if (isReference(wanted) || isVariable(wanted) || wanted is .Error) {
+      return Option.None;
+    }
+
+    if (wanted is .Named { key: wantedKey }) {
+      if (wantedKey == found) {
+        return Option.None;
+      }
+    }
+
+    let module = project.modules[moduleIndex];
+    let value = arguments[0].clone();
+    let kind: View<ExpressionKind> = expression.kind;
+
+    // A temporary box gives its value up too: `let v: i32 = Box.new(5)`
+    // (02 §06.02), when the value is what is wanted.
+    let mut temporary = false;
+
+    if (kind is .Call) {
+      let resolvedValue = this.resolveType(project, value.clone());
+      let mut named = false;
+
+      if (resolvedValue is .Named { key: valueKey }) {
+        if (wanted is .Named { key: wantedKey }) {
+          named = true;
+          temporary = valueKey == wantedKey;
+        }
+      }
+
+      if (!named) {
+        if (openLiteral) {
+          temporary = isNumeric(wanted);
+        }
+        else {
+          temporary = resolvedValue == wanted;
+        }
+      }
+    }
+
+    if (!this.isLocalPlace(project, module, expression) && !temporary) {
+      return Option.None;
+    }
+
+    let range = module.source.range(expression.span);
+    let ty = this.unify(project, expected.clone(), move value, move range, "expression context");
+
+    if (ty is .Error) {
+      return Option.None;
+    }
+
+    OrderedMap.insert(mut this.output.elaborations, module.key(expression.id), Elaboration.Read);
+    return Option.Some { value: (inferred.clone(), ty) };
+  }
+
+  // The type of `expression` met with its `expected` type when a mode
+  // decides it: an unmarked place given to a reference parameter, a value
+  // read through its reference, a value written through a `&mut` target.
+  // None when the plain rule (unify) applies. The pair is the expression's
+  // own type and the type it takes in its context.
+  let meetByMode(mut this, project: ResolvedProject, moduleIndex: usize, expression: Expression, expected: Type, inferred: Type): Option<(Type, Type)> {
+    let module = project.modules[moduleIndex];
+    let key = module.key(expression.id);
+    let moved = this.moveOutOfBox(project, moduleIndex, expression, expected, inferred);
+
+    if (Option.isSome(moved)) {
+      return moved;
+    }
+
+    // Most expressions are none of these: decided without resolving.
+    let mut throughValue = false;
+
+    if (this.state.writeThrough is .Some { value: pair }) {
+      let (value, _) = pair;
+      throughValue = value == key;
+    }
+
+    let candidate = nodeIs(this.state.argument, key)
+      || throughValue
+      || isReference(inferred)
+      || isVariable(inferred)
+      || isReference(expected)
+      || isVariable(expected);
+
+    if (!candidate) {
+      return Option.None;
+    }
+
+    let wanted = this.resolveType(project, expected);
+    let found = this.resolveType(project, inferred);
+
+    // A literal's variable is a number, never a reference.
+    let mut literal = false;
+
+    if (found is .Variable { id: id }) {
+      literal = OrderedMap.contains(this.deferred.literalVariables, id);
+    }
+
+    if (found is .Error || found is .Never || (isVariable(found) && !literal) || wanted is .Error || isVariable(wanted)) {
+      return Option.None;
+    }
+
+    let range = module.source.range(expression.span);
+
+  // `value = v` with `value: &mut T` writes `v` through it.
+    if (this.state.writeThrough is .Some { value: pair }) {
+      let (value, target) = pair;
+
+      if (value == key) {
+        let written = this.writeThroughMeet(project, module, expression, expected, inferred, wanted, found, target, range.clone());
+
+        if (Option.isSome(written)) {
+          return written;
+        }
+      }
+    }
+
+    let argument = nodeIs(this.state.argument, key);
+
+    // A view of unsized text or elements given to a read of a type
+    // parameter: `T` is sized, so it is the view itself, lent for the call
+    // (02 §07.03).
+    if (wanted is .Reference { mutable: wantedMutable, target: wantedTarget }) {
+      if (found is .Reference { mutable: foundMutable, target: foundTarget }) {
+        if (!wantedMutable && !foundMutable) {
+          let resolvedTarget = this.resolveType(project, foundTarget);
+          let unsizedFound = resolvedTarget is .Str || Option.isSome(unsizedName(resolvedTarget));
+
+          if (unsizedFound && isVariable(this.resolveType(project, wantedTarget)) && argument) {
+            let ty = this.unify(project, wantedTarget.clone(), found.clone(), range.clone(), "argument");
+            OrderedMap.insert(mut this.output.elaborations, key, Elaboration.Borrow { mutable: false });
+            return Option.Some { value: (inferred.clone(), Type.Reference { mutable: false; target: Box.new(move ty) }) };
+          }
+        }
+      }
+    }
+
+    let kind: View<ExpressionKind> = expression.kind;
+    let mut marked = kind is .Lambda;
+    let mut unary = false;
+
+    if (kind is .Unary { operator: operator }) {
+      unary = true;
+      marked = operator is .Mut || operator is .Move || operator is .BorrowShared || operator is .BorrowMutable;
+    }
+
+    // A place given to a `&T` parameter, or met where any `&T` is wanted (a
+    // result that is a place), is borrowed.
+    let mut wantedShared = false;
+
+    if (wanted is .Reference { mutable: sharedMutable }) {
+      wantedShared = !sharedMutable;
+    }
+
+    let place = this.isLocalPlace(project, module, expression)
+      || (wantedShared && this.isImmutableGlobalPlace(project, module, expression));
+    let foundIsReference = isReference(found);
+
+    // A temporary given to a read parameter is lent for the call
+    // (02 §06.01.06 "Modes"), a temporary `String` as a `str`.
+    if (argument && !place && wantedShared) {
+      let target = Option.unwrap(sharedTarget(wanted));
+      let mark = unary && marked;
+      let unsizedTarget = this.resolveType(project, target) is .Str;
+      let mut string = false;
+
+      if (found is .Named { key: name }) {
+        string = isPreludeType(name, "String");
+      }
+
+      if (!mark && (!unsizedTarget || string) && !foundIsReference) {
+        return this.lendShared(project, expression, expected, inferred, key, range.clone(), "argument");
+      }
+    }
+
+    // A view given to a read parameter whose type is itself a view (`x: T`
+    // with `T` a `View<P>`) is lent as any place is.
+    if (argument && place && !marked && foundIsReference) {
+      if (wantedShared) {
+        if (isReference(this.resolveType(project, Option.unwrap(sharedTarget(wanted))))) {
+          return this.lendShared(project, expression, expected, inferred, key, range.clone(), "argument");
+        }
+      }
+    }
+
+    // A `let mut` global can't be viewed, and no global can be viewed
+    // writably: threads and `parallel` read and write it (01 §04.01).
+    if (wanted is .Reference { mutable: viewMutable }) {
+      if (!marked && !foundIsReference) {
+        if (this.globalPlaceMutability(project, module, expression) is .Some { value: globalMutable }) {
+          if (globalMutable || viewMutable) {
+            this.error("T0073", String.from("a `let mut` global can't be viewed, and no global can be viewed writably: threads and `parallel` read and write it"), range.clone());
+            return Option.Some { value: (Type.Error, Type.Error) };
+          }
+        }
+      }
+    }
+
+    if ((argument || isReference(wanted)) && !marked && !foundIsReference && place) {
+      let lent = this.lendPlace(project, module, expression, expected, inferred, wanted, found, key, argument, literal, range.clone());
+
+      if (Option.isSome(lent)) {
+        return lent;
+      }
+    }
+
+    // A `&Box<T>` (or another type read through) place met where a `&T` is
+    // wanted is read through both.
+    if (found is .Reference { mutable: foundMutable, target: foundTarget }) {
+      if (wanted is .Reference { mutable: wantedMutable, target: wantedTarget }) {
+        if (this.resolveType(project, foundTarget) is .Named { key: foundKey, arguments: foundArguments }) {
+          let resolvedWanted = this.resolveType(project, wantedTarget);
+          let mut sameKey = false;
+
+          if (resolvedWanted is .Named { key: wantedKey }) {
+            sameKey = wantedKey == foundKey;
+          }
+
+          let other = !sameKey && !isVariable(resolvedWanted);
+          let writable = readThrough(foundKey);
+          let mut writableTrue = false;
+
+          if (writable is .Some { value: held }) {
+            writableTrue = held;
+          }
+
+          if (other && !marked && Vec.len(foundArguments) > 0 && (!wantedMutable || (foundMutable && writableTrue)) && Option.isSome(writable) && this.isLocalPlace(project, module, expression)) {
+            let lent = Type.Reference { mutable: wantedMutable; target: Box.new(foundArguments[0].clone()) };
+            let ty = this.unify(project, expected.clone(), move lent, range.clone(), "argument");
+            OrderedMap.insert(mut this.output.elaborations, key, Elaboration.Reborrow { mutable: wantedMutable; through: true });
+            return Option.Some { value: (inferred.clone(), ty) };
+          }
+        }
+      }
+    }
+
+    // A `&mut T` place met where a `&T` is wanted is lent on for reading.
+    if (found is .Reference { mutable: mutableFound, target: foundTarget }) {
+      if (mutableFound && wantedShared && !marked && this.isLocalPlace(project, module, expression)) {
+        let lent = Type.Reference { mutable: false; target: Box.new(foundTarget.clone()) };
+
+        // A `mut String` lent where a `str` is wanted lends its view
+        // (02 §07.03).
+        let coerced = this.state.coercedExpression;
+        this.state.coercedExpression = Option.Some { value: key };
+        let ty = this.unify(project, expected.clone(), move lent, range.clone(), "argument");
+        this.state.coercedExpression = coerced;
+        OrderedMap.insert(mut this.output.elaborations, key, Elaboration.Reborrow { mutable: false; through: false });
+
+        if (OrderedSet.contains(this.output.viewCoercions, key)) {
+          OrderedMap.insert(mut this.output.lentTypes, key, ty.clone());
+        }
+
+        return Option.Some { value: (inferred.clone(), ty) };
+      }
+    }
+
+    // A `&T` held in a field, met where a `&T` is wanted, is lent on: the
+    // loan is on what it reaches (02 §06.01.06 "Lending at a call").
+    let mut foundShared = false;
+
+    if (found is .Reference { mutable: sharedFound }) {
+      foundShared = !sharedFound;
+    }
+
+    if (wantedShared && foundShared) {
+      if (!marked && kind is .Field && this.isLocalPlace(project, module, expression)) {
+        let ty = this.unify(project, expected.clone(), inferred.clone(), range.clone(), "argument");
+        OrderedMap.insert(mut this.output.elaborations, key, Elaboration.Reborrow { mutable: false; through: false });
+        return Option.Some { value: (inferred.clone(), ty) };
+      }
+    }
+
+    // A use that takes a `let` that views its place: the error names the
+    // choice (02 §06.01.04 "A `let` from a place").
+    if (found is .Reference { target: viewTarget }) {
+      if (kind is .Name { name: name }) {
+        let mut view: Option<(SourceRange, String)> = Option.None;
+
+        if (OrderedMap.get(project.referenceIndex, key) is .Some { value: target }) {
+          if (target is .Local { node: node }) {
+            if (OrderedMap.get(this.state.viewLets, node) is .Some { value: held }) {
+              view = Option.Some { value: held.clone() };
+            }
+          }
+        }
+
+        if (view is .Some { value: held }) {
+          if (!isReference(wanted) && !this.readsThrough(project, viewTarget)) {
+            let (binding, viewedPlace) = held.clone();
+            let message = "cannot move `{name}` out: it is a view of `{viewedPlace}`, which is reached through a reference, so no use can take it";
+            let mut diagnostic = Diagnostic.error("O0010", move message, range.clone());
+            Vec.push(mut diagnostic.related, RelatedLocation { message: "`{name}` views `{viewedPlace}` here"; range: binding.clone() });
+            Vec.push(mut this.output.diagnostics, move diagnostic);
+            return Option.Some { value: (inferred.clone(), expected.clone()) };
+          }
+        }
+      }
+    }
+
+    // A `Copy` value read through its reference where the value is wanted.
+    // A `Box<T>` wanted where one is found is the box itself.
+    let mut sameHead = false;
+
+    if (wanted is .Named { key: wantedKey }) {
+      if (found is .Named { key: foundKey }) {
+        sameHead = wantedKey == foundKey;
+      }
+    }
+
+    if (!isReference(wanted) && !marked && !sameHead) {
+      if (this.readChain(project, found) is .Some { value: chain }) {
+        let (readTarget, elaboration) = chain.clone();
+        let coerced = this.state.coercedExpression;
+        this.state.coercedExpression = Option.Some { value: key };
+        let ty = this.unify(project, expected.clone(), move readTarget, range.clone(), "expression context");
+        this.state.coercedExpression = coerced;
+        OrderedMap.insert(mut this.output.elaborations, key, elaboration);
+        return Option.Some { value: (inferred.clone(), ty) };
+      }
+    }
+
+    // A view place met where its value is wanted, whole and not `Copy`,
+    // would move the value out of the view (02 §06.01.07).
+    if (found is .Reference { target: viewTarget }) {
+      let target = this.resolveType(project, viewTarget);
+
+      if (!isReference(wanted) && target == wanted && !this.readsThrough(project, target) && this.isLocalPlace(project, module, expression)) {
+        let text = sliceOr(module, expression.span, "the view");
+        this.error("O0010", "cannot move a value out of the view `{text}`: give a copy with `.clone()`", range.clone());
+        return Option.Some { value: (inferred.clone(), expected.clone()) };
+      }
+    }
+
+    return Option.None;
+  }
+
+  // `value = v` with `value: &mut T` writes `v` through it: the meeting of
+  // the written value, none when the target is not a reference to write
+  // through.
+  let writeThroughMeet(mut this, project: ResolvedProject, module: ResolvedModule, expression: Expression, expected: Type, inferred: Type, wanted: Type, found: Type, target: NodeKey, range: SourceRange): Option<(Type, Type)> {
+    let key = module.key(expression.id);
+    let mut inner: Option<Type> = Option.None;
+
+    if (wanted is .Reference { target: wantedTarget }) {
+      if (!isReference(found)) {
+        inner = Option.Some { value: wantedTarget.clone() };
+      }
+    }
+    else if (wanted is .Named { key: name, arguments: arguments }) {
+      let mut sameName = false;
+
+      if (found is .Named { key: foundName }) {
+        sameName = foundName == name;
+      }
+
+      if (writesThrough(name) && !sameName && Vec.len(arguments) > 0) {
+        inner = Option.Some { value: arguments[0].clone() };
+      }
+    }
+
+    let .Some { value: innerType } = inner else { return Option.None; };
+
+    // A place written into a `Box<View<T>>` is lent: the box views it
+    // (02 §07.03.04 rule 7).
+    if (this.resolveType(project, innerType.clone()) is .Reference { mutable: innerMutable }) {
+      if (!isReference(found) && this.isLocalPlace(project, module, expression)) {
+        let lent = Type.Reference { mutable: innerMutable; target: Box.new(inferred.clone()) };
+        let ty = this.unify(project, innerType.clone(), move lent, range.clone(), "assignment");
+        OrderedMap.insert(mut this.output.elaborations, target, Elaboration.Read);
+        OrderedMap.insert(mut this.output.elaborations, key, Elaboration.Borrow { mutable: innerMutable });
+        return Option.Some { value: (inferred.clone(), ty) };
+      }
+    }
+
+    let ty = this.unify(project, innerType.clone(), inferred.clone(), range.clone(), "assignment");
+    OrderedMap.insert(mut this.output.elaborations, target, Elaboration.Read);
+    return Option.Some { value: (ty.clone(), ty) };
+  }
+
+  // `expression` met with `expected` after a `&` the checker adds: the
+  // borrow is recorded and the value coerces as a view where one is wanted.
+  let lendShared(mut this, project: ResolvedProject, expression: Expression, expected: Type, inferred: Type, key: NodeKey, range: SourceRange, context: str): Option<(Type, Type)> {
+    let lent = Type.Reference { mutable: false; target: Box.new(inferred.clone()) };
+    let coerced = this.state.coercedExpression;
+    this.state.coercedExpression = Option.Some { value: key };
+    let ty = this.unify(project, expected.clone(), move lent, range.clone(), context);
+    this.state.coercedExpression = coerced;
+    OrderedMap.insert(mut this.output.elaborations, key, Elaboration.Borrow { mutable: false });
+    return Option.Some { value: (inferred.clone(), ty) };
+  }
+
+  // A named place given to a reference parameter, or met where a reference
+  // is wanted, is borrowed, lent through its box, or reported when the call
+  // changes it or takes it with no mark. None when the place needs none of
+  // these.
+  let lendPlace(mut this, project: ResolvedProject, module: ResolvedModule, expression: Expression, expected: Type, inferred: Type, wanted: Type, found: Type, key: NodeKey, argument: bool, literal: bool, range: SourceRange): Option<(Type, Type)> {
+    // A `Box<T>` (or another type read through) given where a `&T` is
+    // wanted lends its value (02 §06.01.06).
+    if (wanted is .Reference { mutable: wantedMutable, target: wantedTarget }) {
+      if (found is .Named { key: foundKey, arguments: arguments }) {
+        let mut sameKey = false;
+
+        if (this.resolveType(project, wantedTarget) is .Named { key: targetKey }) {
+          sameKey = targetKey == foundKey;
+        }
+
+        let other = !sameKey;
+        let writable = readThrough(foundKey);
+        let mut writableOk = false;
+
+        if (writable is .Some { value: held }) {
+          writableOk = held || !wantedMutable;
+        }
+
+        let writeOk = !wantedMutable || (!argument && Option.isNone(this.placeWriteProblem(project, module, expression)));
+
+        if (other && Vec.len(arguments) > 0 && writableOk && writeOk && !isVariable(this.resolveType(project, wantedTarget))) {
+          let lent = Type.Reference { mutable: wantedMutable; target: Box.new(arguments[0].clone()) };
+          let coerced = this.state.coercedExpression;
+          this.state.coercedExpression = Option.Some { value: key };
+          let ty = this.unify(project, expected.clone(), move lent, range.clone(), "argument");
+          this.state.coercedExpression = coerced;
+          OrderedMap.insert(mut this.output.elaborations, key, Elaboration.BorrowThrough { mutable: wantedMutable });
+          return Option.Some { value: (inferred.clone(), ty) };
+        }
+      }
+    }
+
+    if (wanted is .Reference { mutable: wantedMutable }) {
+      if (!wantedMutable) {
+        let borrowed = Type.Reference { mutable: false; target: Box.new(inferred.clone()) };
+        let coerced = this.state.coercedExpression;
+        this.state.coercedExpression = Option.Some { value: key };
+        let ty = this.unify(project, expected.clone(), move borrowed, range.clone(), "argument");
+        this.state.coercedExpression = coerced;
+        OrderedMap.insert(mut this.output.elaborations, key, Elaboration.Borrow { mutable: false });
+
+        if (OrderedSet.contains(this.output.viewCoercions, key)) {
+          OrderedMap.insert(mut this.output.lentTypes, key, ty.clone());
+        }
+
+        return Option.Some { value: (inferred.clone(), ty) };
+      }
+
+      if (!argument && Option.isNone(this.placeWriteProblem(project, module, expression))) {
+        let borrowed = Type.Reference { mutable: true; target: Box.new(inferred.clone()) };
+        let coerced = this.state.coercedExpression;
+        this.state.coercedExpression = Option.Some { value: key };
+        let ty = this.unify(project, expected.clone(), move borrowed, range.clone(), "expression context");
+        this.state.coercedExpression = coerced;
+        OrderedMap.insert(mut this.output.elaborations, key, Elaboration.Borrow { mutable: true });
+
+        if (OrderedSet.contains(this.output.viewCoercions, key)) {
+          OrderedMap.insert(mut this.output.lentTypes, key, ty.clone());
+        }
+
+        return Option.Some { value: (inferred.clone(), ty) };
+      }
+
+      if (argument) {
+        let text = sliceOr(module, expression.span, "x");
+        this.error("T0083", "the call changes this argument: write `mut {text}`", range.clone());
+        return Option.Some { value: (inferred.clone(), expected.clone()) };
+      }
+
+      return Option.None;
+    }
+
+    // A named place given away is marked `move`; a `Copy` value is copied
+    // and has no mark (02 §06.01.06 "Marks at a call", rules 1, 3 and 6).
+    if (argument && !literal && !nodeIs(this.state.movedOperand, key) && !isCopyType(found, this.declarations.copyTypes)) {
+      this.reportMissingMove(module, expression, key, range.clone());
+    }
+
+    return Option.None;
+  }
+
+  // T0083 for a place given away with no `move`, with the repair that
+  // writes it.
+  let reportMissingMove(mut this, module: ResolvedModule, expression: Expression, key: NodeKey, range: SourceRange): unit {
+    let mut message = String.new();
+    let mut at = expression.span.start;
+    let mut replacement = String.from("move ");
+    let mut piped = false;
+
+    // A piped value's mark is written on its `$` (rule 5).
+    if (this.state.pipedMark is .Some { value: mark }) {
+      let (pipedNode, pipedAt, template) = mark.clone();
+
+      if (pipedNode == key) {
+        piped = true;
+        message = String.from("the call takes the piped value: write `move $`");
+        at = pipedAt;
+        replacement = template.replace("\{mark}", "move");
+      }
+    }
+
+    if (!piped) {
+      let text = sliceOr(module, expression.span, "x");
+      message = "the call takes this argument: write `move {text}`";
+    }
+
+    let mut diagnostic = Diagnostic.error("T0083", move message, range.clone());
+    let mut edits: Vec<TextEdit> = Vec.new();
+    Vec.push(mut edits, TextEdit { range: module.source.range(Span { start: at; end: at }); replacement: replacement });
+    Vec.push(mut diagnostic.repairs, Repair { label: String.from("write `move`"); certainty: RepairCertainty.Proven; edits: edits });
+    Vec.push(mut this.output.diagnostics, move diagnostic);
+  }
+
+  // The type of the operand `operand` of an operator, read through its
+  // reference when it is one to a `Copy` value (02 §06.01.06).
+  let readOperand(mut this, project: ResolvedProject, moduleIndex: usize, operand: Expression, move ty: Type): Type {
+    let .Some { value: chain } = this.readChain(project, ty) else { return ty; };
+    let (target, elaboration) = chain;
+    let key = project.modules[moduleIndex].key(operand.id);
+    OrderedMap.insert(mut this.output.elaborations, key, elaboration);
+    return target;
+  }
+
+  // The `Copy` value a reference `ty` reads as, through as many references
+  // as it takes, and the read that reaches it: `&&T` reads as `T` too, a
+  // read of a read (02 §06.01.06 "Modes"). A `Box<T>` of a `Copy` `T` reads
+  // as its value (02 §06.02).
+  let readChain(this, project: ResolvedProject, ty: Type): Option<(Type, Elaboration)> {
+    let resolved = this.resolveType(project, ty);
+    let mut start: Option<Type> = Option.None;
+
+    if (resolved is .Reference { target: target }) {
+      start = Option.Some { value: target.clone() };
+    }
+    else if (resolved is .Named { key: key, arguments: arguments }) {
+      if (Option.isSome(readThrough(key)) && Vec.len(arguments) > 0) {
+        let value = this.resolveType(project, arguments[0]);
+
+        if (this.readsThrough(project, value)) {
+          return Option.Some { value: (value, Elaboration.Read) };
+        }
+
+        return Option.None;
+      }
+    }
+
+    let .Some { value: first } = start else { return Option.None; };
+    let mut target = this.resolveType(project, first);
+    let mut depth: u32 = 1;
+    let mut more = true;
+
+    while (more) {
+      more = false;
+
+      if (target is .Reference { target: inner }) {
+        if (this.readsThrough(project, inner) || isReference(this.resolveType(project, inner))) {
+          let next = this.resolveType(project, inner);
+          target = next;
+          depth = depth + 1;
+          more = true;
+        }
+      }
+    }
+
+    if (!this.readsThrough(project, target)) {
+      return Option.None;
+    }
+
+    let mut elaboration: Elaboration = Elaboration.ReadThrough { count: depth };
+
+    if (depth == 1) {
+      elaboration = Elaboration.Read;
+    }
+
+    return Option.Some { value: (target, elaboration) };
+  }
+
+  // Whether a reference to `target` is read where its value is wanted:
+  // `target` is a sized `Copy` type that is known, or a number literal
+  // whose width a later use fixes.
+  let readsThrough(this, project: ResolvedProject, target: Type): bool {
+    if (Option.isSome(this.pendingLiteral(project, target))) {
+      return true;
+    }
+
+    let resolved = this.resolveType(project, target);
+
+    if (isVariable(resolved) || resolved is .Error || resolved is .Str || isReference(resolved)) {
+      return false;
+    }
+
+    return Option.isNone(unsizedName(resolved)) && isCopyType(resolved, this.declarations.copyTypes);
+  }
+
+  // `let name = a;` with `a` a parameter or a `for` binding, a view because
+  // of its mode, of a `Copy` type: the `let` reads through and binds the
+  // value (02 §06.01.04 "A `let` from a place"). Any other value keeps its
+  // type `ty`.
+  let copyThroughModeView(mut this, project: ResolvedProject, moduleIndex: usize, value: Expression, move ty: Type): Type {
+    let module = project.modules[moduleIndex];
+    let kind: View<ExpressionKind> = value.kind;
+
+    if (!(kind is .Name)) {
+      return ty;
+    }
+
+    let .Some { value: target } = OrderedMap.get(project.referenceIndex, module.key(value.id)) else { return ty; };
+    let .Local { node: node } = target else { return ty; };
+
+    if (!OrderedSet.contains(this.state.modeViews, node)) {
+      return ty;
+    }
+
+    if (this.readChain(project, ty) is .Some { value: chain }) {
+      let (read, elaboration) = chain.clone();
+      OrderedMap.insert(mut this.output.elaborations, module.key(value.id), elaboration);
+      return read;
+    }
+
+    return ty;
+  }
+
+  // Whether `let name = value;` views `value` rather than moving it
+  // (02 §06.01.04 "A `let` from a place"): `value` is a place reached
+  // through a reference, of a type that isn't `Copy`, so moving it out
+  // would be O0010.
+  let letViews(this, project: ResolvedProject, moduleIndex: usize, value: Expression, ty: Type): bool {
+    let module = project.modules[moduleIndex];
+    let resolved = this.resolveType(project, ty);
+
+    if (resolved is .Error || resolved is .Never || isVariable(resolved) || isReference(resolved) || isCopyType(resolved, this.declarations.copyTypes)) {
+      return false;
+    }
+
+    return this.isLocalPlace(project, module, value) && this.throughReference(project, moduleIndex, value);
+  }
+
+  // Whether a step of the place `expression` goes through a reference.
+  let throughReference(this, project: ResolvedProject, moduleIndex: usize, expression: Expression): bool {
+    let module = project.modules[moduleIndex];
+    let kind: View<ExpressionKind> = expression.kind;
+
+    // An explicit `*r` keeps its meaning: a move out (02 §06.01.04 "A
+    // `let` from a place").
+    if (kind is .Field { value: base }) {
+      return this.stepThroughReference(project, moduleIndex, module, base);
+    }
+
+    if (kind is .Index { value: base }) {
+      return this.stepThroughReference(project, moduleIndex, module, base);
+    }
+
+    return false;
+  }
+
+  // `throughReference` for the base `base` of a field or index.
+  let stepThroughReference(this, project: ResolvedProject, moduleIndex: usize, module: ResolvedModule, base: Expression): bool {
+    let mut reference = false;
+
+    if (UnorderedMap.get(this.output.expressionTypes, module.key(base.id)) is .Some { value: ty }) {
+      reference = isReference(this.resolveType(project, ty));
+    }
+
+    return reference || this.throughReference(project, moduleIndex, base);
+  }
+
+  // Whether the local that roots the chain of fields `value` is owned, not
+  // a reference.
+  let ownedRoot(this, project: ResolvedProject, module: ResolvedModule, value: Expression): Option<NodeKey> {
+    let root = fieldRoot(value);
+    let kind: View<ExpressionKind> = root.kind;
+
+    if (!(kind is .Name)) {
+      return Option.None;
+    }
+
+    let .Some { value: target } = OrderedMap.get(project.referenceIndex, module.key(root.id)) else { return Option.None; };
+    let .Local { node: node } = target else { return Option.None; };
+    let mut owned = false;
+
+    if (OrderedMap.get(this.state.localTypes, node) is .Some { value: ty }) {
+      owned = !isReference(this.resolveType(project, ty));
+    }
+
+    if (owned) {
+      return Option.Some { value: node };
+    }
+
+    return Option.None;
+  }
+
+  // The local a `let` from an owned place is rooted at: `value` is a chain
+  // of fields of a local, reached through no reference, of a type that
+  // isn't `Copy` and is built only of prelude types, so whether it is
+  // viewed or moved changes no destructor's order (02 §06.01.04 "A `let`
+  // from a place").
+  let ownedLetRoot(this, project: ResolvedProject, moduleIndex: usize, value: Expression, ty: Type): Option<NodeKey> {
+    let module = project.modules[moduleIndex];
+    let resolved = this.resolveType(project, ty);
+    let kind: View<ExpressionKind> = value.kind;
+
+    if (resolved is .Error || resolved is .Never || isVariable(resolved) || isReference(resolved) || isCopyType(resolved, this.declarations.copyTypes)) {
+      return Option.None;
+    }
+
+    if (!builtOfPreludeTypes(resolved) || !(kind is .Field) || this.throughReference(project, moduleIndex, value)) {
+      return Option.None;
+    }
+
+    return this.ownedRoot(project, module, value);
+  }
+
+  // The type the package declares that makes a `let` from a field of an
+  // owned local move it (02 §06.01.04 "A `let` from a place" rule 2), as
+  // written for a message: `Book`. None for any other `let`.
+  let packageTypeMove(this, project: ResolvedProject, moduleIndex: usize, value: Expression, ty: Type): Option<String> {
+    let module = project.modules[moduleIndex];
+    let resolved = this.resolveType(project, ty);
+    let kind: View<ExpressionKind> = value.kind;
+
+    if (isCopyType(resolved, this.declarations.copyTypes) || !(kind is .Field) || this.throughReference(project, moduleIndex, value)) {
+      return Option.None;
+    }
+
+    let .Some { value: declared } = packageType(resolved) else { return Option.None; };
+
+    if (Option.isNone(this.ownedRoot(project, module, value))) {
+      return Option.None;
+    }
+
+    if (sourceType(declared) is .Some { value: written }) {
+      return Option.Some { value: written.clone() };
+    }
+
+    return Option.Some { value: displayType(declared) };
+  }
+
+  // `let name = move place;` (02 §06.01.04 "A `let` from a place", rule 5):
+  // `move` is W0004 unless, without it, the `let` would view the place. A
+  // place reached through a reference would be viewed, so its `move`
+  // stays. One its function owns waits for the uses, which `letViews`
+  // reads; any other value is moved with or without the word.
+  let statedMove(mut this, project: ResolvedProject, moduleIndex: usize, binding: Binding, operand: Expression, ty: Type): unit {
+    if (isVariable(this.resolveType(project, ty)) || this.resolveType(project, ty) is .Error || this.letViews(project, moduleIndex, operand, ty)) {
+      return;
+    }
+
+    let mut root: Option<NodeKey> = Option.None;
+
+    if (Option.isNone(binding.annotation) && !binding.mutable) {
+      root = this.ownedLetRoot(project, moduleIndex, operand, ty);
+    }
+
+    let module = project.modules[moduleIndex];
+    let shown = sliceOr(module, operand.span, "the value");
+    let mut why = String.from("only a `let` that would view its place changes with `move`");
+
+    if (Option.isSome(root)) {
+      why = String.from("a later use already takes it");
+    }
+    else if (isCopyType(this.resolveType(project, ty), this.declarations.copyTypes)) {
+      why = String.from("its type is `Copy`, so the `let` copies it");
+    }
+
+    let message = "the `let` takes `{shown}` without `move`: {why}";
+    let start = binding.value.span.start;
+    let mut diagnostic = Diagnostic.error("W0004", move message, module.source.range(Span { start: start; end: start + 4 }));
+    diagnostic.severity = Severity.Warning;
+    let mut edits: Vec<TextEdit> = Vec.new();
+    Vec.push(mut edits, TextEdit { range: module.source.range(Span { start: start; end: operand.span.start }); replacement: String.new() });
+    Vec.push(mut diagnostic.repairs, Repair { label: String.from("remove `move`"); certainty: RepairCertainty.Proven; edits: edits });
+
+    if (root is .Some { value: rootNode }) {
+      OrderedMap.insert(mut this.output.statedMoves, module.key(binding.id), (rootNode, diagnostic));
+    }
+    else {
+      Vec.push(mut this.output.diagnostics, move diagnostic);
+    }
+  }
+}
+
+// The target of `ty` when it is a shared reference.
+let sharedTarget(ty: Type): Option<Type> {
+  if (ty is .Reference { mutable: mutable, target: target }) {
+    if (!mutable) {
+      return Option.Some { value: target.clone() };
+    }
+  }
+
+  return Option.None;
+}

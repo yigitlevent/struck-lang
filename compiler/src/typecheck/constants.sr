@@ -1,0 +1,982 @@
+import typecheck(displayType, isNumeric, isPreludeType, half, unresolvedVariables);
+import typecheck:conversions(isInteger, widens);
+import typecheck:generics(isUnsizedViewTarget);
+import typecheck:operators(takesOperatorTraits);
+import typecheck:threads(callableParameters);
+
+// The shorter of two lengths.
+let shorter(a: usize, b: usize): usize {
+  if (a < b) {
+    return a;
+  }
+
+  return b;
+}
+
+// Whether `ty` is a `dyn Trait`.
+let isDynamicTrait(ty: Type): bool {
+  return ty is .DynamicTrait { traitKey: _, arguments: _, associated: _, effects: _, capabilities: _ };
+}
+
+// Whether `ty` is a function or a closure type.
+let isCallable(ty: Type): bool {
+  return ty is .Function { parameters: _, result: _ } || ty is .Closure { lambda: _, parameters: _, result: _, generics: _ };
+}
+
+// The result of a function or closure type; the error type for any other.
+let callableResult(ty: Type): Type {
+  if (ty is .Function { parameters: _, result: result }) {
+    return result.clone();
+  }
+
+  if (ty is .Closure { lambda: _, parameters: _, result: result, generics: _ }) {
+    return result.clone();
+  }
+
+  return Type.Error;
+}
+
+// The effects a `dyn Trait` states; none for any other type.
+let dynamicTraitEffects(ty: Type): Option<EffectSet> {
+  if (ty is .DynamicTrait { traitKey: _, arguments: _, associated: _, effects: effects, capabilities: _ }) {
+    return Option.Some { value: effects };
+  }
+
+  return Option.None;
+}
+
+// A `dyn Fn`'s parameter count and effects; none for any other type.
+let dynamicFunctionShape(ty: Type): Option<(usize, EffectSet)> {
+  if (ty is .DynamicFunction { parameters: parameters, result: _, effects: effects, capabilities: _ }) {
+    return Option.Some { value: (Vec.len(parameters), effects) };
+  }
+
+  return Option.None;
+}
+
+// The variable on either side of a pair, with the other side; the left one
+// first.
+let variableAgainst(a: Type, b: Type): Option<(u32, Type)> {
+  if (a is .Variable { id: id }) {
+    return Option.Some { value: (id, b.clone()) };
+  }
+
+  if (b is .Variable { id: id }) {
+    return Option.Some { value: (id, a.clone()) };
+  }
+
+  return Option.None;
+}
+
+// A `dyn Fn` against a function or closure, in either order: the `dyn Fn`
+// first.
+let dynamicAgainstCallable(a: Type, b: Type): Option<(Type, Type)> {
+  if (a is .DynamicFunction { parameters: _, result: _, effects: _, capabilities: _ } && isCallable(b)) {
+    return Option.Some { value: (a.clone(), b.clone()) };
+  }
+
+  if (b is .DynamicFunction { parameters: _, result: _, effects: _, capabilities: _ } && isCallable(a)) {
+    return Option.Some { value: (b.clone(), a.clone()) };
+  }
+
+  return Option.None;
+}
+
+// A `dyn Trait` against a type that isn't one, in either order: the `dyn
+// Trait` first.
+let dynamicAgainstConcrete(a: Type, b: Type): Option<(Type, Type)> {
+  if (isDynamicTrait(a) && !isDynamicTrait(b)) {
+    return Option.Some { value: (a.clone(), b.clone()) };
+  }
+
+  if (isDynamicTrait(b) && !isDynamicTrait(a)) {
+    return Option.Some { value: (b.clone(), a.clone()) };
+  }
+
+  return Option.None;
+}
+
+// The text `range` covers, from the module whose path it names.
+let writtenText(project: ResolvedProject, range: SourceRange): Option<String> {
+  for (let module in project.modules) {
+    if (String.from(module.source.path()) == range.path) {
+      if (Span.new(range.startByte, range.endByte) is .Some { value: span }) {
+        if (module.source.slice(span) is .Some { value: text }) {
+          return Option.Some { value: String.from(text) };
+        }
+      }
+
+      return Option.None;
+    }
+  }
+
+  return Option.None;
+}
+
+impl TypeChecker = {
+  let requireOrdered(mut this, project: ResolvedProject, ty: Type, module: ResolvedModule, span: Span): unit {
+    let mut resolved = this.resolveType(project, ty);
+    let mut more = true;
+
+    // A borrowed operand compares as its value (01 §05.04.02).
+    while (more) {
+      if (resolved is .Reference { mutable: _, target: target }) {
+        let next = this.resolveType(project, target);
+        resolved = next;
+      }
+      else {
+        more = false;
+      }
+    }
+
+    if (!takesOperatorTraits(resolved) && !(resolved is .Tuple { elements: _ })) {
+      this.requireNumeric(project, resolved, module, span, "ordered comparison");
+      return;
+    }
+
+    if (this.hasOperator(project, resolved, "Ord")) {
+      return;
+    }
+
+    let range = module.source.range(span);
+
+    if (resolved is .Parameter { node: _, name: name, bounds: _ }) {
+      this.error("T0036", "an ordered comparison needs `{name}` to be ordered; add the bound `{name}: Ord`", move range);
+    }
+    else {
+      let message = this.missingTraitMessage(project, resolved, "Ord", "<");
+      this.error("T0051", move message, move range);
+    }
+  }
+
+  let requireNumeric(mut this, project: ResolvedProject, ty: Type, module: ResolvedModule, span: Span, context: str): unit {
+    let resolved = this.resolveType(project, ty);
+
+    if (resolved is .Error) {
+      return;
+    }
+
+    if (resolved is .Variable { id: _ }) {
+      Vec.push(mut this.deferred.numericConstraints, NumericConstraint {
+        ty: ty.clone();
+        range: module.source.range(span);
+        context: String.from(context);
+        integer: false;
+      });
+      return;
+    }
+
+    if (isNumeric(resolved)) {
+      return;
+    }
+
+    if (resolved == half()) {
+      this.halfOperand(context, module.source.range(span));
+      return;
+    }
+
+    let shown = displayType(resolved);
+    this.error("T0019", "{context} requires a numeric type, found `{shown}`", module.source.range(span));
+  }
+
+  let halfOperand(mut this, context: str, move range: SourceRange): unit {
+    this.error("T0019", "{context} requires a numeric type, and `f16` only stores a float; convert it with `f32.from` first", move range);
+  }
+
+  let joinBranches(mut this, project: ResolvedProject, move types: Vec<Type>, move range: SourceRange, context: str): Type {
+    let mut resolved: Vec<Type> = Vec.new();
+
+    for (let ty in types) {
+      Vec.push(mut resolved, this.resolveType(project, ty));
+    }
+
+    // The distinct keys of the named types, consecutive duplicates once.
+    let mut distinct: usize = 0;
+    let mut last: Option<SymbolKey> = Option.None;
+
+    for (let ty in resolved) {
+      if (ty is .Named { key: key, arguments: _ }) {
+        let mut same = false;
+
+        if (last is .Some { value: previous }) {
+          same = previous == key;
+        }
+
+        if (!same) {
+          distinct = distinct + 1;
+        }
+
+        last = Option.Some { value: key.clone() };
+      }
+    }
+
+    let mut joined: Vec<Type> = Vec.new();
+
+    for (let ty in resolved) {
+      if (distinct > 1) {
+        Vec.push(mut joined, this.variantUnion(project, ty));
+      }
+      else {
+        Vec.push(mut joined, ty.clone());
+      }
+    }
+
+    if (Vec.len(joined) == 0) {
+      return Type.Unit;
+    }
+
+    let mut result = joined[0].clone();
+    let mut index: usize = 1;
+
+    while (index < Vec.len(joined)) {
+      result = this.unify(project, result.clone(), joined[index].clone(), range.clone(), context);
+      index = index + 1;
+    }
+
+    return result;
+  }
+
+  let readViewBranches(mut this, project: ResolvedProject, moduleIndex: usize, move types: Vec<Type>, values: Slice<Option<View<Expression>>>): Vec<Type> {
+    let mut anyValue = false;
+    let mut anyView = false;
+
+    for (let ty in types) {
+      if (this.isValueBranch(project, ty)) {
+        anyValue = true;
+      }
+
+      if (this.isViewBranch(project, ty)) {
+        anyView = true;
+      }
+    }
+
+    if (!anyValue || !anyView) {
+      return types;
+    }
+
+    let mut read: Vec<Type> = Vec.new();
+    let count = shorter(Vec.len(types), Slice.len(values));
+    let mut index: usize = 0;
+
+    while (index < count) {
+      let ty = types[index].clone();
+      let mut handled = false;
+
+      if (values[index] is .Some { value: value }) {
+        if (this.isViewBranch(project, ty)) {
+          handled = true;
+
+          if (Option.isSome(this.readChain(project, ty.clone()))) {
+            Vec.push(mut read, this.readOperand(project, moduleIndex, value, ty.clone()));
+          }
+          else {
+            let mut text = String.from("the view");
+
+            if (project.modules[moduleIndex].source.slice(value.span) is .Some { value: written }) {
+              text = String.from(written);
+            }
+
+            let shown = displayType(this.lookedThrough(project, ty.clone()));
+            this.error("T0002", "this branch is a view of `{shown}` and another is a value: write `{text}.clone()`, or give every branch a view", project.modules[moduleIndex].source.range(value.span));
+            Vec.push(mut read, Type.Error);
+          }
+        }
+      }
+
+      if (!handled) {
+        Vec.push(mut read, move ty);
+      }
+
+      index = index + 1;
+    }
+
+    return read;
+  }
+
+  let isViewBranch(mut this, project: ResolvedProject, ty: Type): bool {
+    let resolved = this.resolveType(project, ty);
+
+    if (resolved is .Reference { mutable: mutable, target: _ }) {
+      return !mutable;
+    }
+
+    return false;
+  }
+
+  let isValueBranch(mut this, project: ResolvedProject, ty: Type): bool {
+    let resolved = this.resolveType(project, ty);
+
+    if (resolved is .Error || resolved is .Never || resolved is .Reference { mutable: _, target: _ }) {
+      return false;
+    }
+
+    if (resolved is .Variable { id: id }) {
+      return OrderedMap.contains(this.deferred.literalVariables, id);
+    }
+
+    return true;
+  }
+
+  let variantUnion(this, project: ResolvedProject, ty: Type): Type {
+    let resolved = this.resolveType(project, ty);
+
+    if (resolved is .Named { key: key, arguments: arguments }) {
+      if (this.variantParentKey(key) is .Some { value: parent }) {
+        return Type.Named { key: parent.clone(); arguments: arguments.clone() };
+      }
+    }
+
+    return resolved;
+  }
+
+  let isVariantOf(this, variant: SymbolKey, union: SymbolKey): bool {
+    if (this.variantParentKey(variant) is .Some { value: parent }) {
+      return parent == union;
+    }
+
+    return false;
+  }
+
+  let coercionRecorded(this, node: NodeKey): bool {
+    for (let coercion in this.output.dynamicCoercions) {
+      if (coercion.node == node) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  let recordDynamicCoercion(mut this, left: Type, right: Type, range: SourceRange): unit {
+    let .Some(node) = this.state.coercedExpression else { return; };
+    let owned = this.state.unifyBorrowed == 0;
+    let leftEffects = dynamicTraitEffects(left);
+    let rightEffects = dynamicTraitEffects(right);
+
+    if (Option.isSome(leftEffects) || Option.isSome(rightEffects)) {
+      let mut source = left.clone();
+      let mut target = right.clone();
+      let mut effects = EffectSet.empty();
+
+      if (leftEffects is .Some { value: found }) {
+        source = right.clone();
+        target = left.clone();
+        effects = found;
+      }
+      else if (rightEffects is .Some { value: found }) {
+        effects = found;
+      }
+
+      if (!isDynamicTrait(source) && !(source is .Variable { id: _ }) && !(source is .Error) && !(source is .Never) && !this.coercionRecorded(node)) {
+        Vec.push(mut this.output.dynamicCoercions, DynamicCoercion {
+          node: node;
+          range: range.clone();
+          source: source;
+          target: target;
+          effects: effects;
+          callable: false;
+          owned: owned;
+        });
+      }
+
+      return;
+    }
+
+    let leftShape = dynamicFunctionShape(left);
+    let rightShape = dynamicFunctionShape(right);
+    let mut source = left.clone();
+    let mut target = right.clone();
+    let mut arity: usize = 0;
+    let mut effects = EffectSet.empty();
+
+    if (leftShape is .Some { value: shape }) {
+      source = right.clone();
+      target = left.clone();
+      let (shapeArity, shapeEffects) = shape.clone();
+      arity = shapeArity;
+      effects = shapeEffects;
+    }
+    else if (rightShape is .Some { value: shape }) {
+      let (shapeArity, shapeEffects) = shape.clone();
+      arity = shapeArity;
+      effects = shapeEffects;
+    }
+    else {
+      return;
+    }
+
+    if (!isCallable(source)) {
+      return;
+    }
+
+    // One record per expression: a later unify of the same place may see
+    // the closure's types further resolved, but it is the same closure.
+    if (Vec.len(callableParameters(source)) != arity || this.coercionRecorded(node)) {
+      return;
+    }
+
+    Vec.push(mut this.output.dynamicCoercions, DynamicCoercion {
+      node: node;
+      range: range.clone();
+      source: source;
+      target: target;
+      effects: effects;
+      callable: true;
+      owned: owned;
+    });
+  }
+
+  let borrowedView(this, project: ResolvedProject, expected: Type, found: Type, mutable: bool): bool {
+    let wanted = this.resolveType(project, expected);
+    let given = this.resolveType(project, found);
+
+    if (wanted is .Named { key: view, arguments: _ }) {
+      if (given is .Named { key: container, arguments: _ }) {
+        return isPreludeType(view, "Slice") && (isPreludeType(container, "Vec") || isPreludeType(container, "Array"));
+      }
+
+      return false;
+    }
+
+    if (wanted is .Str) {
+      if (given is .Named { key: container, arguments: _ }) {
+        return !mutable && isPreludeType(container, "String");
+      }
+    }
+
+    return false;
+  }
+
+  let unify(mut this, project: ResolvedProject, move left: Type, move right: Type, move range: SourceRange, context: str): Type {
+    let nested = this.state.unifyNested;
+    this.state.unifyNested = true;
+    let ty = this.unifyParts(project, move left, move right, move range, context, !nested);
+    this.state.unifyNested = nested;
+    return ty;
+  }
+
+  // The slice's element is the container's.
+  let unifyViewElements(mut this, project: ResolvedProject, expectedTarget: Type, foundTarget: Type, range: SourceRange, context: str): unit {
+    if (expectedTarget is .Named { key: _, arguments: expected }) {
+      if (foundTarget is .Named { key: _, arguments: found }) {
+        if (Vec.len(expected) > 0 && Vec.len(found) > 0) {
+          this.unify(project, expected[0].clone(), found[0].clone(), range.clone(), context);
+        }
+      }
+    }
+  }
+
+  let unifyParts(mut this, project: ResolvedProject, move left: Type, move right: Type, move range: SourceRange, context: str, coerce: bool): Type {
+    if (this.meetLiteralVariable(project, left, right) is .Some { value: met }) {
+      return met.clone();
+    }
+
+    let a = this.resolveType(project, left);
+    let b = this.resolveType(project, right);
+    this.recordDynamicCoercion(a, b, range);
+
+    // The variables of a type met by an error are that error, so a use
+    // that waits on them reports nothing more (T0003).
+    if (a is .Error || b is .Error) {
+      let mut other = b.clone();
+
+      if (b is .Error) {
+        other = a.clone();
+      }
+
+      let mut variables: OrderedSet<u32> = OrderedSet.new();
+      unresolvedVariables(other, mut variables);
+      let found = OrderedSet.items(variables);
+
+      for (let variable in found) {
+        this.bindVariable(variable, Type.Error);
+      }
+
+      return Type.Error;
+    }
+
+    // `never` meets every type and binds no variable (03 §09.05).
+    if (a is .Never) {
+      return b;
+    }
+
+    if (b is .Never) {
+      return a;
+    }
+
+    if (variableAgainst(a, b) is .Some { value: pair }) {
+      let (variable, pairType) = pair.clone();
+      let ty = pairType;
+
+      if (ty == Type.Variable { id: variable }) {
+        return ty;
+      }
+
+      if (this.occurs(project, variable, ty.clone())) {
+        this.error("T0022", String.from("infinite type detected during inference"), move range);
+        return Type.Error;
+      }
+
+      this.bindVariable(variable, ty.clone());
+      return ty;
+    }
+
+    if (a is .Tuple { elements: leftElements }) {
+      if (b is .Tuple { elements: rightElements }) {
+        if (Vec.len(leftElements) == Vec.len(rightElements)) {
+          return Type.Tuple { elements: this.unifyArguments(project, leftElements.clone(), rightElements.clone(), range, context) };
+        }
+      }
+    }
+
+    if (a is .Function { parameters: leftParameters, result: leftResult }) {
+      if (b is .Function { parameters: rightParameters, result: rightResult }) {
+        if (Vec.len(leftParameters) == Vec.len(rightParameters)) {
+          let parameters = this.unifyArguments(project, leftParameters.clone(), rightParameters.clone(), range, context);
+          let result = this.unify(project, leftResult.clone(), rightResult.clone(), move range, context);
+          return Type.Function { parameters: parameters; result: Box.new(move result) };
+        }
+      }
+    }
+
+    if (a is .Closure { lambda: leftLambda, parameters: leftParameters, result: leftResult, generics: leftGenerics }) {
+      if (b is .Closure { lambda: rightLambda, parameters: rightParameters, result: rightResult, generics: rightGenerics }) {
+        if (leftLambda == rightLambda && Vec.len(leftParameters) == Vec.len(rightParameters) && Vec.len(leftGenerics) == Vec.len(rightGenerics)) {
+          let generics = this.unifyArguments(project, leftGenerics.clone(), rightGenerics.clone(), range, context);
+          let parameters = this.unifyArguments(project, leftParameters.clone(), rightParameters.clone(), range, context);
+          let result = this.unify(project, leftResult.clone(), rightResult.clone(), move range, context);
+          return Type.Closure { lambda: leftLambda; parameters: parameters; result: Box.new(move result); generics: generics };
+        }
+      }
+    }
+
+    if (a is .DynamicFunction { parameters: leftParameters, result: leftResult, effects: leftEffects, capabilities: leftCapabilities }) {
+      if (b is .DynamicFunction { parameters: rightParameters, result: rightResult, effects: rightEffects, capabilities: rightCapabilities }) {
+        if (Vec.len(leftParameters) == Vec.len(rightParameters) && leftEffects == rightEffects && rightCapabilities.covers(leftCapabilities)) {
+          let parameters = this.unifyArguments(project, leftParameters.clone(), rightParameters.clone(), range, context);
+          let result = this.unify(project, leftResult.clone(), rightResult.clone(), move range, context);
+          return Type.DynamicFunction { parameters: parameters; result: Box.new(move result); effects: leftEffects; capabilities: leftCapabilities };
+        }
+      }
+    }
+
+    // A closure or function value coerces to a `dyn Fn` with its
+    // signature (03 §09.01). The effects stage checks its effects.
+    if (dynamicAgainstCallable(a, b) is .Some { value: pair }) {
+      let (dynamic, callable) = pair.clone();
+
+      if (dynamic is .DynamicFunction { parameters: dynamicParameters, result: dynamicResult, effects: effects, capabilities: capabilities }) {
+        if (Vec.len(dynamicParameters) == Vec.len(callableParameters(callable))) {
+          this.checkDynCapabilities(callable.clone(), capabilities, range);
+          let parameters = callableParameters(callable);
+          let result = callableResult(callable);
+          let mut index: usize = 0;
+
+          while (index < Vec.len(dynamicParameters)) {
+            this.unify(project, dynamicParameters[index].clone(), parameters[index].clone(), range.clone(), context);
+            index = index + 1;
+          }
+
+          this.unify(project, dynamicResult.clone(), move result, move range, context);
+          return Type.DynamicFunction { parameters: dynamicParameters.clone(); result: Box.new(dynamicResult.clone()); effects: effects; capabilities: capabilities };
+        }
+      }
+    }
+
+    if (a is .DynamicTrait { traitKey: leftKey, arguments: leftArguments, associated: leftAssociated, effects: leftEffects, capabilities: leftCapabilities }) {
+      if (b is .DynamicTrait { traitKey: rightKey, arguments: rightArguments, associated: rightAssociated, effects: rightEffects, capabilities: rightCapabilities }) {
+        if (leftKey == rightKey && leftEffects == rightEffects && rightCapabilities.covers(leftCapabilities) && Vec.len(leftArguments) == Vec.len(rightArguments) && Vec.len(leftAssociated) == Vec.len(rightAssociated)) {
+          let arguments = this.unifyArguments(project, leftArguments.clone(), rightArguments.clone(), range, context);
+          let mut associated: Vec<(String, Type)> = Vec.new();
+          let mut index: usize = 0;
+
+          while (index < Vec.len(leftAssociated)) {
+            let (leftName, leftType) = leftAssociated[index].clone();
+            let (rightName, rightType) = rightAssociated[index].clone();
+            let united = this.unify(project, move leftType, move rightType, range.clone(), context);
+            Vec.push(mut associated, (leftName, united));
+            index = index + 1;
+          }
+
+          return Type.DynamicTrait { traitKey: leftKey.clone(); arguments: arguments; associated: associated; effects: leftEffects; capabilities: leftCapabilities };
+        }
+      }
+    }
+
+    // A type that implements an `@dyn` trait coerces to `dyn Trait` with
+    // the impl's arguments and associated types (01 §05.04).
+    if (dynamicAgainstConcrete(a, b) is .Some { value: pair }) {
+      let (dynamic, concrete) = pair.clone();
+
+      if (this.dynamicTraitEquations(project, dynamic.clone(), concrete.clone()) is .Some { value: equations }) {
+        if (dynamic is .DynamicTrait { traitKey: _, arguments: _, associated: _, effects: _, capabilities: capabilities }) {
+          this.checkDynCapabilities(concrete.clone(), capabilities, range);
+        }
+
+        for (let equation in equations) {
+          let (equationLeft, equationRight) = equation.clone();
+          this.unify(project, move equationLeft, move equationRight, range.clone(), context);
+        }
+
+        return dynamic;
+      }
+    }
+
+    if (a is .Reference { mutable: leftMutable, target: leftTarget }) {
+      if (b is .Reference { mutable: rightMutable, target: rightTarget }) {
+        if (leftMutable == rightMutable) {
+          // A borrowed `Vec` or `Array` passes as a `Slice<T>`, a `String`
+          // as a `str` (02 §07.03); never the other way, and a `mut String`
+          // never passes as a `str`. `left` is expected.
+          let leftType: View<Type> = leftTarget;
+          let rightType: View<Type> = rightTarget;
+
+          if (coerce && this.borrowedView(project, leftType.clone(), rightType.clone(), leftMutable)) {
+            let expectedTarget = this.resolveType(project, leftTarget);
+            let foundTarget = this.resolveType(project, rightTarget);
+
+            this.unifyViewElements(project, expectedTarget, foundTarget, range.clone(), context);
+
+            if (this.state.coercedExpression is .Some { value: node }) {
+              OrderedSet.insert(mut this.output.viewCoercions, node);
+            }
+
+            return Type.Reference { mutable: leftMutable; target: Box.new(leftTarget.clone()) };
+          }
+
+          this.state.unifyBorrowed = this.state.unifyBorrowed + 1;
+          let target = this.unify(project, leftTarget.clone(), rightTarget.clone(), move range, context);
+          this.state.unifyBorrowed = this.state.unifyBorrowed - 1;
+          return Type.Reference { mutable: leftMutable; target: Box.new(move target) };
+        }
+      }
+    }
+
+    if (a is .Named { key: leftKey, arguments: leftArguments }) {
+      if (b is .Named { key: rightKey, arguments: rightArguments }) {
+        // A variant's value is a value of its union, with the same
+        // arguments.
+        if (this.isVariantOf(leftKey, rightKey) && Vec.len(leftArguments) == Vec.len(rightArguments)) {
+          let arguments = this.unifyArguments(project, leftArguments.clone(), rightArguments.clone(), range, context);
+          return Type.Named { key: rightKey.clone(); arguments: arguments };
+        }
+
+        if (this.isVariantOf(rightKey, leftKey) && Vec.len(leftArguments) == Vec.len(rightArguments)) {
+          let arguments = this.unifyArguments(project, leftArguments.clone(), rightArguments.clone(), range, context);
+          return Type.Named { key: leftKey.clone(); arguments: arguments };
+        }
+
+        if (leftKey == rightKey && Vec.len(leftArguments) == Vec.len(rightArguments) && leftArguments != rightArguments) {
+          // Report the whole types, not the first differing argument, and
+          // keep no binding the failed unification made.
+          let before = Vec.len(this.output.diagnostics);
+          let trial = this.beginTrial();
+          let arguments = this.unifyArguments(project, leftArguments.clone(), rightArguments.clone(), range, context);
+
+          if (Vec.len(this.output.diagnostics) > before) {
+            while (Vec.len(this.output.diagnostics) > before) {
+              Vec.remove(mut this.output.diagnostics, Vec.len(this.output.diagnostics) - 1);
+            }
+
+            this.undoTrial(trial);
+            let (expected, found) = this.mismatchTexts(this.resolveType(project, Type.Named { key: leftKey.clone(); arguments: leftArguments.clone() }), this.resolveType(project, Type.Named { key: rightKey.clone(); arguments: rightArguments.clone() }));
+            this.error("T0002", "{context} expected `{expected}`, found `{found}`", move range);
+            return Type.Error;
+          }
+
+          this.keepTrial(trial);
+          return Type.Named { key: leftKey.clone(); arguments: arguments };
+        }
+      }
+    }
+
+    if (a == b) {
+      return a;
+    }
+
+    // `S.Item` of a type not yet known waits for it (01 §05.06).
+    if (TypeChecker.projectionWaits(a) || TypeChecker.projectionWaits(b)) {
+      let mut projection = b.clone();
+      let mut other = a.clone();
+
+      if (TypeChecker.projectionWaits(a)) {
+        projection = a.clone();
+        other = b.clone();
+      }
+
+      Vec.push(mut this.deferred.projectionEquations, ProjectionEquation {
+        projection: projection;
+        other: other.clone();
+        range: range;
+        context: String.from(context);
+      });
+      return other;
+    }
+
+    let (expected, found) = this.mismatchTexts(a.clone(), b.clone());
+    let mut diagnostic = Diagnostic.error("T0002", "{context} expected `{expected}`, found `{found}`", range.clone());
+
+    if (this.floatConversionRepair(project, a.clone(), b.clone(), range) is .Some { value: repair }) {
+      Vec.push(mut diagnostic.repairs, repair.clone());
+    }
+
+    Vec.push(mut this.output.diagnostics, move diagnostic);
+    return Type.Error;
+  }
+
+  let floatConversionRepair(this, project: ResolvedProject, expected: Type, found: Type, range: SourceRange): Option<Repair> {
+    let mut wantsFloat = false;
+
+    if (expected is .Float { bits: bits }) {
+      wantsFloat = bits == 32 || bits == 64;
+    }
+
+    if (!wantsFloat || !isInteger(found)) {
+      return Option.None;
+    }
+
+    let .Some(text) = writtenText(project, range) else { return Option.None; };
+    let target = displayType(expected);
+    let mut method = String.from("fromLossy");
+
+    if (widens(found, expected)) {
+      method = String.from("from");
+    }
+
+    let written = "{target}.{method}({text})";
+    let label = "write `{written}`";
+    let mut edits: Vec<TextEdit> = Vec.new();
+    Vec.push(mut edits, TextEdit { range: range.clone(); replacement: written });
+    return Option.Some { value: Repair { label: label; certainty: RepairCertainty.Proven; edits: edits } };
+  }
+
+  let unifyArguments(mut this, project: ResolvedProject, move left: Vec<Type>, move right: Vec<Type>, range: SourceRange, context: str): Vec<Type> {
+    let mut united: Vec<Type> = Vec.new();
+    let count = shorter(Vec.len(left), Vec.len(right));
+    let mut index: usize = 0;
+
+    while (index < count) {
+      Vec.push(mut united, this.unify(project, left[index].clone(), right[index].clone(), range.clone(), context));
+      index = index + 1;
+    }
+
+    return united;
+  }
+
+  let bindVariable(mut this, variable: u32, move ty: Type): unit {
+    let previous = UnorderedMap.insert(mut this.state.substitutions, variable, move ty);
+
+    if (this.state.trials > 0) {
+      Vec.push(mut this.state.trialLog, (variable, previous));
+    }
+  }
+
+  let beginTrial(mut this): usize {
+    this.state.trials = this.state.trials + 1;
+    return Vec.len(this.state.trialLog);
+  }
+
+  let keepTrial(mut this, trial: usize): unit {
+    this.state.trials = this.state.trials - 1;
+
+    if (this.state.trials == 0) {
+      Vec.clear(mut this.state.trialLog);
+    }
+  }
+
+  let undoTrial(mut this, trial: usize): unit {
+    while (Vec.len(this.state.trialLog) > trial) {
+      let (variable, previous) = Vec.remove(mut this.state.trialLog, Vec.len(this.state.trialLog) - 1);
+
+      match (previous) {
+        | Some { value } => {
+            UnorderedMap.insert(mut this.state.substitutions, variable, move value);
+          }
+        | None => {
+            UnorderedMap.remove(mut this.state.substitutions, variable);
+          }
+      };
+    }
+
+    this.keepTrial(trial);
+  }
+
+  let resolveType(this, project: ResolvedProject, ty: Type): Type {
+    if (ty is .Variable { id: id }) {
+      if (UnorderedMap.get(this.state.substitutions, id) is .Some { value: resolved }) {
+        return this.resolveType(project, resolved);
+      }
+
+      return ty.clone();
+    }
+
+    if (ty is .Function { parameters: parameters, result: result }) {
+      return Type.Function { parameters: this.resolveAll(project, parameters); result: Box.new(this.resolveType(project, result)) };
+    }
+
+    if (ty is .Closure { lambda: lambda, parameters: parameters, result: result, generics: generics }) {
+      return Type.Closure { lambda: lambda; parameters: this.resolveAll(project, parameters); result: Box.new(this.resolveType(project, result)); generics: this.resolveAll(project, generics) };
+    }
+
+    if (ty is .DynamicFunction { parameters: parameters, result: result, effects: effects, capabilities: capabilities }) {
+      return Type.DynamicFunction { parameters: this.resolveAll(project, parameters); result: Box.new(this.resolveType(project, result)); effects: effects; capabilities: capabilities };
+    }
+
+    if (ty is .Reference { mutable: mutable, target: target }) {
+      let resolved = this.resolveType(project, target);
+
+      // `View<T>` at `T = Slice<U>` or `str` is the view itself, as
+      // `substitute` gives it for a type parameter (02 §06.01.07).
+      let targetType: View<Type> = target;
+
+      if (!mutable && targetType is .Variable { id: _ }) {
+        if (resolved is .Reference { mutable: false, target: inner }) {
+          if (isUnsizedViewTarget(inner)) {
+            return Type.Reference { mutable: false; target: Box.new(inner.clone()) };
+          }
+        }
+      }
+
+      return Type.Reference { mutable: mutable; target: Box.new(move resolved) };
+    }
+
+    if (ty is .Named { key: key, arguments: arguments }) {
+      return Type.Named { key: key.clone(); arguments: this.resolveAll(project, arguments) };
+    }
+
+    if (ty is .Tuple { elements: elements }) {
+      return Type.Tuple { elements: this.resolveAll(project, elements) };
+    }
+
+    if (ty is .DynamicTrait { traitKey: traitKey, arguments: arguments, associated: associated, effects: effects, capabilities: capabilities }) {
+      let mut resolvedAssociated: Vec<(String, Type)> = Vec.new();
+
+      for (let pair in associated) {
+        let (pairName, pairType) = pair.clone();
+        Vec.push(mut resolvedAssociated, (pairName, this.resolveType(project, pairType)));
+      }
+
+      return Type.DynamicTrait { traitKey: traitKey.clone(); arguments: this.resolveAll(project, arguments); associated: resolvedAssociated; effects: effects; capabilities: capabilities };
+    }
+
+    if (ty is .Projection { base: base, traitKey: traitKey, arguments: arguments, associated: associated }) {
+      return this.normalizeProjection(project, this.resolveType(project, base), traitKey.clone(), this.resolveAll(project, arguments), associated);
+    }
+
+    return ty.clone();
+  }
+
+  let resolveAll(this, project: ResolvedProject, types: Vec<Type>): Vec<Type> {
+    let mut resolved: Vec<Type> = Vec.new();
+
+    for (let ty in types) {
+      Vec.push(mut resolved, this.resolveType(project, ty));
+    }
+
+    return resolved;
+  }
+
+  let occurs(mut this, project: ResolvedProject, variable: u32, ty: Type): bool {
+    let resolved = this.resolveType(project, ty);
+
+    if (resolved is .Variable { id: other }) {
+      return variable == other;
+    }
+
+    if (resolved is .Function { parameters: parameters, result: result }) {
+      return this.occursInAny(project, variable, parameters) || this.occurs(project, variable, result);
+    }
+
+    if (resolved is .Closure { lambda: _, parameters: parameters, result: result, generics: _ }) {
+      return this.occursInAny(project, variable, parameters) || this.occurs(project, variable, result);
+    }
+
+    if (resolved is .DynamicFunction { parameters: parameters, result: result, effects: _, capabilities: _ }) {
+      return this.occursInAny(project, variable, parameters) || this.occurs(project, variable, result);
+    }
+
+    if (resolved is .Reference { mutable: _, target: target }) {
+      return this.occurs(project, variable, target);
+    }
+
+    if (resolved is .Projection { base: base, traitKey: _, arguments: arguments, associated: _ }) {
+      return this.occurs(project, variable, base) || this.occursInAny(project, variable, arguments);
+    }
+
+    if (resolved is .Named { key: _, arguments: arguments }) {
+      return this.occursInAny(project, variable, arguments);
+    }
+
+    if (resolved is .Tuple { elements: elements }) {
+      return this.occursInAny(project, variable, elements);
+    }
+
+    if (resolved is .DynamicTrait { traitKey: _, arguments: arguments, associated: associated, effects: _, capabilities: _ }) {
+      if (this.occursInAny(project, variable, arguments)) {
+        return true;
+      }
+
+      for (let pair in associated) {
+        let (pairName, pairType) = pair.clone();
+
+        if (this.occurs(project, variable, pairType)) {
+          return true;
+        }
+      }
+    }
+
+    return false;
+  }
+
+  let occursInAny(mut this, project: ResolvedProject, variable: u32, types: Vec<Type>): bool {
+    for (let ty in types) {
+      if (this.occurs(project, variable, ty)) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  let freshVariable(mut this): Type {
+    let variable = this.state.nextVariable;
+    this.state.nextVariable = this.state.nextVariable + 1;
+    return Type.Variable { id: variable };
+  }
+
+  let variantParentKey(this, key: SymbolKey): Option<SymbolKey> {
+    if (key.kind != SymbolKind.Variant) {
+      return Option.None;
+    }
+
+    let .Some(parts) = key.splitMember() else { return Option.None; };
+    let (parentName, memberName) = parts.clone();
+    let parentKey = SymbolKey { module: key.module.clone(); name: parentName; kind: SymbolKind.Type };
+    let .Some(found) = OrderedMap.get(this.declarations.typeDefinitions, parentKey.clone()) else { return Option.None; };
+    let (foundKey, foundDeclaration) = found.clone();
+    let definition: View<TypeDefinition> = foundDeclaration.definition;
+    let .Union { variants: variants } = definition else { return Option.None; };
+
+    for (let candidate in variants) {
+      if (candidate.name == memberName) {
+        return Option.Some { value: parentKey };
+      }
+    }
+
+    return Option.None;
+  }
+
+  let moduleHasPriorErrors(this, project: ResolvedProject, module: ResolvedModule): bool {
+    for (let diagnostic in project.diagnostics) {
+      if (diagnostic.primary.path == module.sourcePath && diagnostic.severity == Severity.Error && String.len(diagnostic.code) > 0) {
+        let first = String.byteAt(diagnostic.code, 0);
+
+        if (first == b'L' || first == b'P') {
+          return true;
+        }
+      }
+    }
+
+    return false;
+  }
+}

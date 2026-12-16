@@ -1,6 +1,6 @@
 //! A function's body, its `from` clause, and what it returns.
 
-use super::super::cfg::{Body, Op, Terminator};
+use super::super::cfg::{Body, LoanId, Op, Terminator};
 use super::{branch_values, call_parts, CfgBuilder, ReturnedLocal, BOTH};
 use crate::ownership::*;
 
@@ -389,19 +389,15 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
                 .unwrap_or_default();
             let parameter = self.borrowed_parameters.contains_key(&returned.local)
                 && !returnable(&returned.local);
-            let foreign_loan = loans.iter().any(|loan| {
-                let data = &self.graph.loans[*loan];
-                !returnable(&data.through.unwrap_or(data.place.declaration))
-            });
+            let mut roots = BTreeSet::new();
+            let mut seen = BTreeSet::new();
+            let foreign_loan = loans
+                .iter()
+                .any(|loan| !self.loan_roots(*loan, &returnable, &mut roots, &mut seen));
             let undeclared = captured.iter().any(|held| !returnable(held));
             // What the returned local views, for the inferred source.
-            for loan in &loans {
-                let data = &self.graph.loans[*loan];
-                let root = data.through.unwrap_or(data.place.declaration);
-                if returnable(&root) {
-                    self.used_sources.insert(root);
-                }
-            }
+            self.used_sources
+                .extend(roots.into_iter().filter(|root| returnable(root)));
             self.used_sources
                 .extend(captured.iter().copied().filter(|held| returnable(held)));
             if returnable(&returned.local) {
@@ -418,6 +414,48 @@ impl<'c, 'a> CfgBuilder<'c, 'a> {
             };
             self.report("O0005", message, returned.range);
         }
+    }
+
+    /// Whether `loan` is rooted at returnable parameters, adding each one
+    /// it reaches to `roots`. A loan taken of a local view (`let kind:
+    /// View<K> = node.kind;`, then a binding of `kind`) is rooted where
+    /// that view's own loans are (02 §06.01.01 rule 1).
+    fn loan_roots(
+        &self,
+        loan: LoanId,
+        returnable: &dyn Fn(&NodeKey) -> bool,
+        roots: &mut BTreeSet<NodeKey>,
+        seen: &mut BTreeSet<LoanId>,
+    ) -> bool {
+        if !seen.insert(loan) {
+            return true;
+        }
+        let data = &self.graph.loans[loan];
+        let root = data.through.unwrap_or(data.place.declaration);
+        if returnable(&root) {
+            roots.insert(root);
+            return true;
+        }
+        if self.borrowed_parameters.contains_key(&root) {
+            return false;
+        }
+        // A local holding a call's result views the parameters it was
+        // borrowed from (02 §06.01).
+        let captured = self
+            .captured_parameters
+            .get(&root)
+            .cloned()
+            .unwrap_or_default();
+        let held = self.loans_of.get(&root).cloned().unwrap_or_default();
+        if held.is_empty() && captured.is_empty() {
+            return false;
+        }
+        if !captured.iter().all(returnable) {
+            return false;
+        }
+        roots.extend(captured);
+        held.into_iter()
+            .all(|inner| self.loan_roots(inner, returnable, roots, seen))
     }
 }
 

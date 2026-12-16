@@ -7,8 +7,8 @@
 use super::compare::{DEPTH, EQUAL, GREATER, LESS, UNORDERED};
 use super::{Body, FnLowerer, Lowered, Lowerer, Queued, Subst};
 use crate::ir::{
-    AggregateKind, CmpOp, Constant, IntKind, IrType, Loc, Operand, Place, Projection, Root, Rvalue,
-    TerminatorKind,
+    self, AggregateKind, BinOp, CmpOp, Constant, IntKind, IrType, Loc, Operand, Place, Projection,
+    Root, Rvalue, TerminatorKind,
 };
 use crate::resolver::{ModuleId, SymbolKey, SymbolKind};
 use crate::source::Span;
@@ -441,6 +441,9 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             x.projections.push(Projection::Deref);
             y.projections.push(Projection::Deref);
         }
+        if let Some(element) = self.list_element(&ty, span)? {
+            return self.order_list((x, y), &element, (order, done), equality, span, loc);
+        }
         let name = if equality { "eq" } else { "cmp" };
         let symbol = match &ty {
             Type::Named(key, arguments)
@@ -505,6 +508,97 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             self.branch_or_set(other, order, value, done, loc);
         }
         Ok(())
+    }
+
+    /// The element type of `ty` when it is a `Vec`.
+    pub(super) fn list_element(&mut self, ty: &Type, span: Span) -> Lowered<Option<Type>> {
+        let Type::Named(_, arguments) = ty else {
+            return Ok(None);
+        };
+        let Some(element) = arguments.first() else {
+            return Ok(None);
+        };
+        let IrType::Named(index) = self.ir_type(ty, span)? else {
+            return Ok(None);
+        };
+        let list = self.cx.module.types[index as usize].collection == Some(ir::Collection::List);
+        Ok(list.then(|| element.clone()))
+    }
+
+    /// Two `Vec`s: their elements in index order, each through its own
+    /// `eq` or `cmp`, then their lengths, as the interpreter compares them.
+    /// An element of the type being compared calls the method being made,
+    /// so a type that holds a `Vec` of itself compares at any depth.
+    pub(super) fn order_list(
+        &mut self,
+        (x, y): (Place, Place),
+        element: &Type,
+        (order, done): (u32, u32),
+        equality: bool,
+        span: Span,
+        loc: Loc,
+    ) -> Lowered<()> {
+        let (count_x, count_y) = (field(&x, None, 1), field(&y, None, 1));
+        let usize = IrType::Int(IntKind::Usize);
+        let position = self.local(usize, None);
+        self.assign(
+            Place::local(position),
+            Rvalue::Use(Operand::Const(Constant::Int(0, IntKind::Usize))),
+            loc,
+        );
+        let (head, inside, after) = (self.new_block(), self.new_block(), self.new_block());
+        self.terminate(TerminatorKind::Goto(head), loc);
+        self.switch_to(head);
+        let below = |this: &mut Self, count: &Place| {
+            this.temp(
+                IrType::Bool,
+                Rvalue::Compare(
+                    CmpOp::Lt,
+                    Operand::Copy(Place::local(position)),
+                    Operand::Copy(count.clone()),
+                ),
+                loc,
+            )
+        };
+        let in_x = below(self, &count_x);
+        let in_y = below(self, &count_y);
+        let both = self.temp(IrType::Bool, Rvalue::Binary(BinOp::And, in_x, in_y), loc);
+        self.terminate(
+            TerminatorKind::Branch {
+                condition: both,
+                then: inside,
+                otherwise: after,
+            },
+            loc,
+        );
+        self.switch_to(inside);
+        let mut a = field(&x, None, 0);
+        a.projections.push(Projection::Index(position));
+        let mut b = field(&y, None, 0);
+        b.projections.push(Projection::Index(position));
+        self.order_part((a, b), element, (order, done), equality, span, loc)?;
+        self.assign(
+            Place::local(position),
+            Rvalue::Binary(
+                BinOp::Add,
+                Operand::Copy(Place::local(position)),
+                Operand::Const(Constant::Int(1, IntKind::Usize)),
+            ),
+            loc,
+        );
+        self.terminate(TerminatorKind::Goto(head), loc);
+        self.switch_to(after);
+        let ir = IrType::Int(IntKind::Usize);
+        self.order_fields(
+            count_x,
+            count_y,
+            ir,
+            order,
+            done,
+            (DEPTH, equality),
+            span,
+            loc,
+        )
     }
 
     // ----- clone -------------------------------------------------------

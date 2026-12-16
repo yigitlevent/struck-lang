@@ -1,0 +1,83 @@
+import project:known(knownTable, readsAsset);
+import project:prelude(preludeModule);
+import typecheck(globalReference);
+
+// `Asset.bytes("logo")` (02 §08.02.03): the name is a string literal the
+// manifest's `assets` lists, so the checker knows the file.
+
+impl TypeChecker = {
+  // Whether `callee` is a call of an operation that reads an asset, outside
+  // the prelude, whose own body passes its parameter on.
+  let readsAsset(this, project: ResolvedProject, moduleIndex: usize, callee: Expression): bool {
+    let kind: View<ExpressionKind> = callee.kind;
+    let .Field { value, name } = kind else { return false; };
+    let module = project.modules[moduleIndex];
+
+    if (Vec.get(module.modulePath, 0) is .Some { value: first }) {
+      if (first == preludeModule()) {
+        return false;
+      }
+    }
+
+    let .Some(target) = this.references.get(project.referenceIndex, module.key(value.id)) else { return false; };
+    let .Some(key) = globalReference(target) else { return false; };
+    return Vec.len(key.module) == 1 && key.module[0] == preludeModule() && readsAsset(knownTable(), key.name, name);
+  }
+
+  // T0098 unless the asset's name is a string literal that the manifest's
+  // `assets` lists.
+  let checkAssetName(mut this, project: ResolvedProject, moduleIndex: usize, call: Expression, arguments: Vec<Expression>): unit {
+    let .Some(argument) = Vec.get(arguments, 0) else { return; };
+    let module = project.modules[moduleIndex];
+    let range = module.source.range(argument.span);
+    let argumentKind: View<ExpressionKind> = argument.kind;
+    let .Literal { literal } = argumentKind else {
+      this.error("T0098", String.from("the asset's name must be a string literal, so the checker knows the file: write `Asset.bytes(\"logo\")`"), move range);
+      return;
+    };
+    let .String { text: name } = literal else {
+      this.error("T0098", String.from("the asset's name must be a string literal, so the checker knows the file: write `Asset.bytes(\"logo\")`"), move range);
+      return;
+    };
+    let mut assets: Vec<ManifestAsset> = Vec.new();
+
+    if (project.manifest is .Some { value: manifest }) {
+      for (let asset in manifest.assets) {
+        Vec.push(mut assets, ManifestAsset { name: asset.name.clone(); path: asset.path.clone(); range: asset.range.clone() });
+      }
+    }
+
+    for (let asset in assets) {
+      if (asset.name == name) {
+        let read = (name.clone(), module.source.range(call.span));
+        OrderedMap.insert(mut this.output.assetReads, module.key(call.id), move read);
+        return;
+      }
+    }
+
+    let listed = listAssets(assets);
+
+    this.error("T0098", "`struck.json`'s `assets` doesn't list `{name}`; {listed}", move range);
+  }
+}
+
+// The sentence part naming the listed assets.
+let listAssets(assets: Vec<ManifestAsset>): String {
+  let mut listed = String.from("it lists none");
+
+  if (Vec.len(assets) > 0) {
+    listed = String.from("it lists ");
+    let mut first = true;
+
+    for (let asset in assets) {
+      if (!first) {
+        String.push(mut listed, ", ");
+      }
+
+      String.push(mut listed, "`{asset.name}`");
+      first = false;
+    }
+  }
+
+  return listed;
+}

@@ -98,6 +98,34 @@ fn accepts_a_returned_view_from_a_str_method_of_a_parameter() {
     );
 }
 
+// A binding of a local view of a parameter's field views the parameter, so
+// it may be returned; one of a local's field may not (02 §06.01.01 rule 1).
+#[test]
+fn accepts_a_returned_binding_of_a_local_view_of_a_parameter() {
+    let types = "type Kind =\n  | Pair { left: Box<Node>; right: Box<Node> }\n  | Leaf { n: i32 }\ntype Node = { kind: Kind; }";
+    let allowed = check_source(
+        types,
+        "let f(node: Node): View<Node> { let kind: View<Kind> = node.kind; if (kind is .Pair { left: _, right }) { return right; } return node; }",
+    );
+    assert!(allowed.is_empty(), "{allowed:?}");
+
+    // Through a local that holds a call's view of the parameter.
+    let called = check_source(
+        types,
+        "let inner(node: Node): View<Node> { return node; } let f(node: Node): View<Node> { let n = inner(node); let kind: View<Kind> = n.kind; if (kind is .Pair { left: _, right }) { return right; } return node; }",
+    );
+    assert!(called.is_empty(), "{called:?}");
+
+    let local = check_source(
+        types,
+        "let g(node: Node): View<Node> { let own = Node { kind: Kind.Leaf { n: 1 } }; let kind: View<Kind> = own.kind; if (kind is .Pair { left: _, right }) { return right; } return node; }",
+    );
+    assert!(
+        local.iter().any(|d| d.code == "O0005"),
+        "a view of a local escapes {local:?}"
+    );
+}
+
 // The parts `split` and `lines` give view their text, so the `String`
 // can't be pushed to while their sequence lives (02 §07.06.15).
 #[test]

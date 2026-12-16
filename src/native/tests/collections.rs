@@ -29,6 +29,30 @@ fn accepts_vectors_natively() {
     );
 }
 
+// Vectors order element by element, and a vector that is a prefix of
+// another comes first, so a vector of `Ord` elements is a set's or a map's
+// key (02 §07.06.03).
+#[test]
+fn accepts_vectors_in_order_natively() {
+    returns(
+        "let main(): i32 {\
+           let a: Vec<i32> = Vec.from([1, 2]);\
+           let b: Vec<i32> = Vec.from([1, 3]);\
+           let c: Vec<i32> = Vec.from([1]);\
+           let mut set: OrderedSet<Vec<i32>> = OrderedSet.new();\
+           let _ = OrderedSet.insert(mut set, b.clone());\
+           let _ = OrderedSet.insert(mut set, a.clone());\
+           let _ = OrderedSet.insert(mut set, c.clone());\
+           let mut out: usize = 0;\
+           if (OrderedSet.first(set) is .Some(key)) { out = Vec.len(key) * 100; }\
+           if (a < b) { out = out + 10; }\
+           if (c < a && a.cmp(a) == Ordering.Equal) { out = out + 1; }\
+           return i32.fromLossy(out);\
+         }",
+        "111",
+    );
+}
+
 // `v[i]` reads and writes an element after a bounds check,
 // `for` borrows each element in index order, `v[a..b]` is a view, and a
 // `Vec` passes as a `Slice`.

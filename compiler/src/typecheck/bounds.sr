@@ -1,0 +1,1312 @@
+import project:packages:strings(joinStrings);
+import resolver:symbols(isBuiltinBound);
+import typecheck(callableParts, displayType, floatSuffix, integerSuffix, isFloat, methodOwner, unwrapReferenceType);
+import typecheck:bits(shiftAmount);
+import typecheck:defaults(globalKeyOf);
+import typecheck:generic_impls(bindOpenParameters, matchPattern);
+import typecheck:generics(genericArityMessage, substitute);
+import typecheck:operators(preludeTrait);
+import typecheck:traits(compatible);
+
+// How many impls deep a bound is followed (`Pair<Pair<i32>>: Show` goes two
+// deep) before it is taken as unmet, so an impl that needs its own trait for
+// a larger type can't loop.
+let implDepth(): usize {
+  return 32;
+}
+
+// A bound with no arguments and no pinned associated type: `Eq`.
+let plainBound(name: str): Bound {
+  return Bound { traitKey: preludeTrait(name); arguments: Vec.new(); associated: Vec.new() };
+}
+
+// The associated type `Output` pinned to `ty`.
+let outputOf(ty: Type): Vec<(String, Type)> {
+  let mut pinned: Vec<(String, Type)> = Vec.new();
+  Vec.push(mut pinned, (String.from("Output"), ty.clone()));
+  return pinned;
+}
+
+// The one argument `ty`.
+let argumentsOf(ty: Type): Vec<Type> {
+  let mut arguments: Vec<Type> = Vec.new();
+  Vec.push(mut arguments, ty.clone());
+  return arguments;
+}
+
+// The bounds `T: Number` gives `T`, each as every number type has it built in
+// (01 §05.04.09): `+ - * / %` on two `T`s give a `T`, with their assignment
+// forms, and `T` compares, shows, clones and sums.
+let numberBounds(ty: Type): Vec<Bound> {
+  let mut bounds: Vec<Bound> = Vec.new();
+  let arithmetic: Array<str, 5> = ["Add", "Sub", "Mul", "Div", "Rem"];
+
+  for (let name in arithmetic) {
+    Vec.push(mut bounds, Bound { traitKey: preludeTrait(name); arguments: argumentsOf(ty.clone()); associated: outputOf(ty.clone()) });
+  }
+
+  let assigning: Array<str, 5> = ["AddAssign", "SubAssign", "MulAssign", "DivAssign", "RemAssign"];
+
+  for (let name in assigning) {
+    Vec.push(mut bounds, Bound { traitKey: preludeTrait(name); arguments: argumentsOf(ty.clone()); associated: Vec.new() });
+  }
+
+  let plain: Array<str, 6> = ["Eq", "Ord", "Clone", "Show", "Sum", "Number"];
+
+  for (let name in plain) {
+    Vec.push(mut bounds, plainBound(name));
+  }
+
+  return bounds;
+}
+
+// The bounds `T: Float` gives `T`, each as a float has it built in
+// (01 §05.04.09): what `T: Number` gives, and `-x` giving a `T`.
+let floatBounds(ty: Type): Vec<Bound> {
+  let mut bounds = numberBounds(ty.clone());
+  Vec.push(mut bounds, Bound { traitKey: preludeTrait("Neg"); arguments: Vec.new(); associated: outputOf(ty) });
+  return bounds;
+}
+
+// The bounds `T: Integer` gives `T`, each as an integer has it built in
+// (01 §05.04.09): what `T: Number` gives, the bit operators on two `T`s, a
+// shift by a `u32`, and the integer arithmetic traits.
+let integerBounds(ty: Type): Vec<Bound> {
+  let mut bounds = numberBounds(ty.clone());
+  let bits: Array<str, 3> = ["BitAnd", "BitOr", "BitXor"];
+
+  for (let name in bits) {
+    Vec.push(mut bounds, Bound { traitKey: preludeTrait(name); arguments: argumentsOf(ty.clone()); associated: outputOf(ty.clone()) });
+  }
+
+  let shifts: Array<str, 2> = ["Shl", "Shr"];
+
+  for (let name in shifts) {
+    Vec.push(mut bounds, Bound { traitKey: preludeTrait(name); arguments: argumentsOf(shiftAmount()); associated: outputOf(ty.clone()) });
+  }
+
+  Vec.push(mut bounds, Bound { traitKey: preludeTrait("Not"); arguments: Vec.new(); associated: outputOf(ty.clone()) });
+  let bitAssigning: Array<str, 3> = ["BitAndAssign", "BitOrAssign", "BitXorAssign"];
+
+  for (let name in bitAssigning) {
+    Vec.push(mut bounds, Bound { traitKey: preludeTrait(name); arguments: argumentsOf(ty.clone()); associated: Vec.new() });
+  }
+
+  let shiftAssigning: Array<str, 2> = ["ShlAssign", "ShrAssign"];
+
+  for (let name in shiftAssigning) {
+    Vec.push(mut bounds, Bound { traitKey: preludeTrait(name); arguments: argumentsOf(shiftAmount()); associated: Vec.new() });
+  }
+
+  let arithmetics: Array<str, 4> = ["WrappingArithmetic", "SaturatingArithmetic", "CheckedArithmetic", "Rotate"];
+
+  for (let name in arithmetics) {
+    Vec.push(mut bounds, plainBound(name));
+  }
+
+  return bounds;
+}
+
+// Whether `bounds` holds the prelude trait `name`.
+let holdsBound(bounds: Vec<Bound>, name: str): bool {
+  let wanted = preludeTrait(name);
+
+  for (let bound in bounds) {
+    if (bound.traitKey == wanted) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// The index of the module with `id`, if the project has one.
+let moduleIndexOf(project: ResolvedProject, id: ModuleId): Option<usize> {
+  let mut at: usize = 0;
+
+  while (at < Vec.len(project.modules)) {
+    if (project.modules[at].id == id) {
+      return Option.Some(at);
+    }
+
+    at = at + 1;
+  }
+
+  return Option.None;
+}
+
+// The index of the method `name` among `methods`.
+let methodIndexNamed(methods: Vec<Function>, name: str): Option<usize> {
+  let mut at: usize = 0;
+
+  while (at < Vec.len(methods)) {
+    if (methods[at].name == name) {
+      return Option.Some(at);
+    }
+
+    at = at + 1;
+  }
+
+  return Option.None;
+}
+
+// The `bound` with type parameters replaced through `map`.
+export let substituteBound(bound: Bound, map: UnorderedMap<NodeKey, Type>): Bound {
+  let mut arguments: Vec<Type> = Vec.new();
+
+  for (let argument in bound.arguments) {
+    Vec.push(mut arguments, substitute(argument.clone(), map));
+  }
+
+  let mut associated: Vec<(String, Type)> = Vec.new();
+
+  for (let pair in bound.associated) {
+    let (name, ty) = pair.clone();
+    Vec.push(mut associated, (name.clone(), substitute(ty.clone(), map)));
+  }
+
+  return Bound { traitKey: bound.traitKey.clone(); arguments: arguments; associated: associated };
+}
+
+// An unsuffixed number literal, possibly negated, or a `$`.
+export let argumentShape(argument: Expression): Option<ArgumentShape> {
+  let kind: View<ExpressionKind> = argument.kind;
+
+  if (kind is Placeholder) {
+    return Option.Some(ArgumentShape.Placeholder);
+  }
+
+  if (kind is Unary { operator: operator, operand: operand }) {
+    if (operator == UnaryOperator.Negative) {
+      let inner: View<ExpressionKind> = operand.kind;
+      return literalShape(inner);
+    }
+  }
+
+  return literalShape(kind);
+}
+
+// The shape of an unsuffixed number literal.
+let literalShape(kind: ExpressionKind): Option<ArgumentShape> {
+  if (kind is Literal { literal: literal }) {
+    if (literal is Integer { text: raw }) {
+      if (Option.isNone(integerSuffix(raw))) {
+        return Option.Some(ArgumentShape.Integer);
+      }
+    }
+
+    if (literal is Float { text: raw }) {
+      if (Option.isNone(floatSuffix(raw))) {
+        return Option.Some(ArgumentShape.Float);
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// Whether `ty` is a type parameter or a projection: a type whose bounds are
+// declared rather than found in impls.
+let isDeclared(ty: Type): bool {
+  return ty is Parameter { node: _, name: _, bounds: _ } || ty is Projection { base: _, traitKey: _, arguments: _, associated: _ };
+}
+
+// Whether `ty` is still unknown or already an error.
+let isUnknown(ty: Type): bool {
+  return ty is Variable { id: _ } || ty is Error;
+}
+
+// Each `(want, have)` pair that holds when every pair is compatible.
+let allCompatible(checker: TypeChecker, project: ResolvedProject, equations: Vec<(Type, Type)>): bool {
+  for (let pair in equations) {
+    let (want, have) = pair.clone();
+
+    if (!compatible(checker.resolveType(project, want.clone()), checker.resolveType(project, have.clone()))) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+// The origins of the candidates at `indices`, each in backticks.
+let originsText(candidates: Vec<Candidate>, indices: Vec<usize>): String {
+  let mut parts: Vec<String> = Vec.new();
+
+  for (let index in indices) {
+    Vec.push(mut parts, "`{candidates[index].origin}`");
+  }
+
+  return joinStrings(parts, ", ");
+}
+
+impl TypeChecker = {
+  let heldBounds(this, node: NodeKey): Vec<Bound> {
+    let mut held: Vec<Bound> = Vec.new();
+
+    if (UnorderedMap.get(this.declarations.parameterBounds, node) is .Some(declared)) {
+      for (let bound in declared) {
+        Vec.push(mut held, bound.clone());
+      }
+    }
+
+    if (UnorderedMap.get(this.declarations.impliedBounds, node) is .Some(implied)) {
+      for (let bound in implied) {
+        Vec.push(mut held, bound.clone());
+      }
+    }
+
+    return held;
+  }
+
+  let convertBounds(mut this, project: ResolvedProject): unit {
+    for (let entry in OrderedMap.entries(project.traitBounds)) {
+      let node = entry.key;
+
+      if (moduleIndexOf(project, node.module) is .Some(moduleIndex)) {
+        let mut bounds: Vec<Bound> = Vec.new();
+
+        for (let expression in entry.value) {
+          let callable: View<Option<Box<CallableType>>> = expression.callable;
+
+          if (callable is .Some(written)) {
+            this.convertFnBound(project, moduleIndex, node, expression, written);
+          } else {
+            let selfType = this.parameterType(project, node);
+
+            let converted = this.convertBound(project, moduleIndex, selfType, expression);
+
+            if (Option.isSome(converted)) {
+              Vec.push(mut bounds, Option.unwrap(move converted));
+            }
+          }
+        }
+
+        let mut implied: Option<Vec<Bound>> = Option.None;
+
+        if (holdsBound(bounds, "Integer")) {
+          implied = Option.Some(integerBounds(this.parameterType(project, node)));
+        } else if (holdsBound(bounds, "Float")) {
+          implied = Option.Some(floatBounds(this.parameterType(project, node)));
+        } else if (holdsBound(bounds, "Number")) {
+          implied = Option.Some(numberBounds(this.parameterType(project, node)));
+        }
+
+        if (Option.isSome(implied)) {
+          // A bound declared too is held once.
+          let mut kept: Vec<Bound> = Vec.new();
+
+          let boundItems = Option.unwrap(move implied);
+
+          for (let bound in boundItems) {
+            if (!holdsBound(bounds, bound.traitKey.name)) {
+              Vec.push(mut kept, bound.clone());
+            }
+          }
+
+          let _ = UnorderedMap.insert(mut this.declarations.impliedBounds, node, move kept);
+        }
+
+        let _ = UnorderedMap.insert(mut this.declarations.parameterBounds, node, move bounds);
+      }
+    }
+
+    // `where Pair<T>: Show`.
+    for (let entry in OrderedMap.entries(project.wherePredicates)) {
+      let declaration = entry.key;
+
+      if (moduleIndexOf(project, declaration.module) is .Some(moduleIndex)) {
+        let module = project.modules[moduleIndex];
+        let mut converted: Vec<(Type, PredicateBound)> = Vec.new();
+
+        for (let predicate in entry.value) {
+          let ty = this.typeFromExpression(project, module, predicate.ty);
+
+          for (let expression in predicate.bounds) {
+            let found = this.predicateBound(project, moduleIndex, ty.clone(), expression);
+
+            if (Option.isSome(found)) {
+              Vec.push(mut converted, (ty.clone(), Option.unwrap(move found)));
+            }
+          }
+        }
+
+        let _ = UnorderedMap.insert(mut this.declarations.whereBounds, declaration, move converted);
+      }
+    }
+
+    // `Self: Trait` in a trait's default bodies.
+    this.declareDefaultBodies(project);
+  }
+
+  let predicateBound(mut this, project: ResolvedProject, moduleIndex: usize, ty: Type, expression: TypeExpression): Option<PredicateBound> {
+    if (Vec.len(expression.path) == 1 && isBuiltinBound(expression.path[0]) && Vec.len(expression.arguments) == 0) {
+      return Option.Some(PredicateBound.Builtin { name: expression.path[0].clone() });
+    }
+
+    let converted = this.convertBound(project, moduleIndex, ty, expression);
+
+    if (Option.isSome(converted)) {
+      return Option.Some(PredicateBound.Trait { bound: Option.unwrap(move converted) });
+    }
+
+    return Option.None;
+  }
+
+  let convertBound(mut this, project: ResolvedProject, moduleIndex: usize, selfType: Type, expression: TypeExpression): Option<Bound> {
+    let module = project.modules[moduleIndex];
+    let found = globalKeyOf(this.references, project, module.key(expression.id));
+
+    if (Option.isNone(found)) {
+      return Option.None;
+    }
+
+    let traitKey = Option.unwrap(move found);
+    let definition = OrderedMap.get(this.declarations.traitDefinitions, traitKey.clone());
+
+    if (Option.isNone(definition)) {
+      return Option.None;
+    }
+
+    let (traitModule, traitDecl) = Option.unwrap(move definition).clone();
+
+    // Converted once: `S.Item` reads the same expressions (01 §05.06).
+    let mut written: Vec<Type> = Vec.new();
+
+    for (let argument in expression.arguments) {
+      Vec.push(mut written, this.declaredType(project, moduleIndex, argument));
+    }
+
+    let thisType: (NodeKey, Type) = (project.modules[traitModule].key(traitDecl.id), selfType.clone());
+    let completed = this.completeArguments(project, traitModule, traitDecl.typeParameters, move written, Option.Some(thisType));
+
+    if (Option.isNone(completed)) {
+      this.error("T0035", genericArityMessage(traitDecl.name, traitDecl.typeParameters, Vec.len(expression.arguments)), module.source.range(expression.span));
+      return Option.None;
+    }
+
+    let arguments = Option.unwrap(move completed);
+    let mut associated: Vec<(String, Type)> = Vec.new();
+
+    for (let argument in expression.associated) {
+      let mut declares = false;
+
+      for (let declared in traitDecl.associatedTypes) {
+        if (declared.name == argument.name) {
+          declares = true;
+        }
+      }
+
+      if (declares) {
+        let ty = this.declaredType(project, moduleIndex, argument.ty);
+        Vec.push(mut associated, (argument.name.clone(), ty));
+      } else {
+        let message = "trait `{traitDecl.name}` declares no associated type `{argument.name}`";
+        this.error("T0041", move message, module.source.range(argument.span));
+      }
+    }
+
+    return Option.Some(Bound { traitKey: traitKey; arguments: arguments; associated: associated });
+  }
+
+  let boundText(this, project: ResolvedProject, bound: Bound): String {
+    let mut parts: Vec<String> = Vec.new();
+
+    for (let argument in bound.arguments) {
+      Vec.push(mut parts, displayType(this.resolveType(project, argument.clone())));
+    }
+
+    for (let pair in bound.associated) {
+      let (name, ty) = pair.clone();
+      Vec.push(mut parts, "{name} = {displayType(this.resolveType(project, ty.clone()))}");
+    }
+
+    if (Vec.len(parts) == 0) {
+      return bound.traitKey.name.clone();
+    }
+
+    let shown3 = joinStrings(parts, ", ");
+    return "{bound.traitKey.name}<{shown3}>";
+  }
+
+  let traitMethodType(mut this, project: ResolvedProject, traitModule: usize, method: Function): Type {
+    let key = project.modules[traitModule].key(method.id);
+
+    if (UnorderedMap.get(this.declarations.traitMethodTypes, key) is .Some(cached)) {
+      return cached.clone();
+    }
+
+    let ty = this.functionType(project, traitModule, method, false, Option.isSome(method.declaredReceiver()), true);
+    let _ = UnorderedMap.insert(mut this.declarations.traitMethodTypes, key, ty.clone());
+    return ty;
+  }
+
+  let boundMethods(mut this, project: ResolvedProject, parameter: NodeKey, name: str, range: SourceRange, explicit: Option<Vec<TypeExpression>>, explicitModule: usize, site: NodeKey): Vec<Candidate> {
+    let bounds = this.heldBounds(parameter);
+    let selfType = this.parameterType(project, parameter);
+    return this.methodsOfBounds(project, selfType, bounds, name, range, explicit, explicitModule, site);
+  }
+
+  let methodsOfBounds(mut this, project: ResolvedProject, selfType: Type, bounds: Vec<Bound>, name: str, range: SourceRange, explicit: Option<Vec<TypeExpression>>, explicitModule: usize, site: NodeKey): Vec<Candidate> {
+    let mut candidates: Vec<Candidate> = Vec.new();
+
+    for (let bound in bounds) {
+      let found = this.boundMethodCandidate(project, selfType.clone(), bound, name, range.clone(), explicit.clone(), explicitModule, site);
+
+      if (Option.isSome(found)) {
+        Vec.push(mut candidates, Option.unwrap(move found));
+      }
+    }
+
+    return candidates;
+  }
+
+  let boundMethodCandidate(mut this, project: ResolvedProject, selfType: Type, bound: Bound, name: str, range: SourceRange, explicit: Option<Vec<TypeExpression>>, explicitModule: usize, site: NodeKey): Option<Candidate> {
+    let .Some(definition) = OrderedMap.get(this.declarations.traitDefinitions, bound.traitKey.clone()) else { return Option.None; };
+    let (traitModule, traitDecl) = definition.clone();
+    let .Some(index) = methodIndexNamed(traitDecl.methods, name) else { return Option.None; };
+    let method = traitDecl.methods[index].clone();
+    let declared = this.traitMethodType(project, traitModule, method.clone());
+    let declaring = project.modules[traitModule];
+    let mut map: UnorderedMap<NodeKey, Type> = UnorderedMap.new();
+    let _ = UnorderedMap.insert(mut map, declaring.key(traitDecl.id), selfType.clone());
+    let mut at: usize = 0;
+
+    while (at < Vec.len(traitDecl.typeParameters) && at < Vec.len(bound.arguments)) {
+      let _ = UnorderedMap.insert(mut map, declaring.key(traitDecl.typeParameters[at].id), bound.arguments[at].clone());
+      at = at + 1;
+    }
+
+    for (let associated in traitDecl.associatedTypes) {
+      let key = declaring.key(associated.id);
+      let mut pinned: Option<Type> = Option.None;
+
+      for (let pair in bound.associated) {
+        let (pinnedName, pinnedType) = pair.clone();
+
+        if (pinnedName == associated.name) {
+          pinned = Option.Some(pinnedType.clone());
+        }
+      }
+
+      if (Option.isSome(pinned)) {
+        let _ = UnorderedMap.insert(mut map, key, Option.unwrap(move pinned));
+      } else {
+        // Left open, it is the projection `S.Item` (01 §05.06).
+        let projection = Type.Projection { base: Box.new(selfType.clone()); traitKey: bound.traitKey.clone(); arguments: bound.arguments.clone(); associated: associated.name.clone() };
+        let _ = UnorderedMap.insert(mut map, key, move projection);
+      }
+    }
+
+    // A generic trait method's own parameters.
+    let ty = this.instantiateTraitMethod(project, traitModule, method.clone(), substitute(declared, map), explicit.clone(), explicitModule, range.clone(), site);
+    return Option.Some(Candidate { origin: this.boundText(project, bound); ty: ty; receiver: method.declaredReceiver(); via: MethodVia.Bound; arguments: bound.arguments.clone() });
+  }
+
+  let dynamicTraitMethods(mut this, project: ResolvedProject): OrderedMap<SymbolKey, DynamicTraitMethods> {
+    let mut keys: OrderedSet<SymbolKey> = OrderedSet.new();
+
+    for (let coercion in this.output.dynamicCoercions) {
+      if (coercion.target is DynamicTrait { traitKey: traitKey, arguments: _, associated: _, effects: _, capabilities: _ }) {
+        let _ = OrderedSet.insert(mut keys, traitKey.clone());
+      }
+    }
+
+    let mut traits: OrderedMap<SymbolKey, DynamicTraitMethods> = OrderedMap.new();
+
+    for (let key in OrderedSet.items(keys)) {
+      if (OrderedMap.get(this.declarations.traitDefinitions, key.clone()) is .Some(definition)) {
+        let (module, declaration) = definition.clone();
+        let declaring = project.modules[module];
+        let mut parameters: Vec<NodeKey> = Vec.new();
+
+        for (let parameter in declaration.typeParameters) {
+          Vec.push(mut parameters, declaring.key(parameter.id));
+        }
+
+        let mut associated: Vec<(String, NodeKey)> = Vec.new();
+
+        for (let declared in declaration.associatedTypes) {
+          Vec.push(mut associated, (declared.name.clone(), declaring.key(declared.id)));
+        }
+
+        let mut methods: Vec<(String, Type)> = Vec.new();
+
+        for (let method in declaration.methods) {
+          Vec.push(mut methods, (method.name.clone(), this.traitMethodType(project, module, method.clone())));
+        }
+
+        let _ = OrderedMap.insert(mut traits, key.clone(), DynamicTraitMethods { parameters: parameters; associated: associated; methods: methods });
+      }
+    }
+
+    return traits;
+  }
+
+  let dynamicTraitMethod(mut this, project: ResolvedProject, dynamic: Type, name: str): Option<Candidate> {
+    if (dynamic is DynamicTrait { traitKey: traitKey, arguments: arguments, associated: associated, effects: _, capabilities: _ }) {
+      let definition = OrderedMap.get(this.declarations.traitDefinitions, traitKey.clone());
+
+      if (Option.isNone(definition)) {
+        return Option.None;
+      }
+
+      let (traitModule, traitDecl) = Option.unwrap(move definition).clone();
+      let found = methodIndexNamed(traitDecl.methods, name);
+
+      if (Option.isNone(found)) {
+        return Option.None;
+      }
+
+      let method = traitDecl.methods[Option.unwrap(move found)].clone();
+      let declared = this.traitMethodType(project, traitModule, method.clone());
+      let declaring = project.modules[traitModule];
+      let mut map: UnorderedMap<NodeKey, Type> = UnorderedMap.new();
+      let _ = UnorderedMap.insert(mut map, declaring.key(traitDecl.id), Type.Error);
+      let mut at: usize = 0;
+
+      while (at < Vec.len(traitDecl.typeParameters) && at < Vec.len(arguments)) {
+        let _ = UnorderedMap.insert(mut map, declaring.key(traitDecl.typeParameters[at].id), arguments[at].clone());
+        at = at + 1;
+      }
+
+      for (let declaredAssociated in traitDecl.associatedTypes) {
+        let mut ty: Type = Type.Error;
+
+        for (let pair in associated) {
+          let (pinned, pinnedType) = pair.clone();
+
+          if (pinned == declaredAssociated.name) {
+            ty = pinnedType.clone();
+          }
+        }
+
+        let _ = UnorderedMap.insert(mut map, declaring.key(declaredAssociated.id), move ty);
+      }
+
+      let bound = Bound { traitKey: traitKey.clone(); arguments: arguments.clone(); associated: associated.clone() };
+      return Option.Some(Candidate { origin: this.boundText(project, bound); ty: substitute(declared, map); receiver: method.declaredReceiver(); via: MethodVia.Dynamic; arguments: arguments.clone() });
+    }
+
+    return Option.None;
+  }
+
+  let reportMissingBoundMethod(mut this, parameter: str, name: str, range: SourceRange): unit {
+    let mut declaring: Vec<String> = Vec.new();
+
+    for (let entry in OrderedMap.values(this.declarations.traitDefinitions)) {
+      let (_, traitDecl) = entry.clone();
+      let mut declares = false;
+
+      for (let method in traitDecl.methods) {
+        if (method.name == name) {
+          declares = true;
+        }
+      }
+
+      if (declares) {
+        if (Vec.len(traitDecl.typeParameters) == 0) {
+          Vec.push(mut declaring, traitDecl.name.clone());
+        } else {
+          Vec.push(mut declaring, "{traitDecl.name}<…>");
+        }
+      }
+    }
+
+    let mut hint = String.new();
+
+    if (Vec.len(declaring) == 1) {
+      hint = "; add the bound `{parameter}: {declaring[0]}`";
+    } else if (Vec.len(declaring) > 1) {
+      let mut quoted: Vec<String> = Vec.new();
+
+      for (let one in declaring) {
+        Vec.push(mut quoted, "`{one}`");
+      }
+
+      let shown4 = joinStrings(quoted, ", ");
+      hint = "; add a bound naming one of the traits that declare it: {shown4}";
+    }
+
+    let message = "`{parameter}` has no method `{name}`: none of its bounds declares it{hint}";
+    this.error("T0036", move message, move range.clone());
+  }
+
+  let implOverloads(this, receiver: Type, name: str): Option<Vec<Candidate>> {
+    let candidates = this.implCandidates(receiver, name);
+
+    if (Vec.len(candidates) >= 2) {
+      return Option.Some(candidates);
+    }
+
+    return Option.None;
+  }
+
+  let ownerFor(this, ty: Type, name: str): Option<SymbolKey> {
+    let found = methodOwner(ty);
+
+    if (Option.isNone(found)) {
+      return Option.None;
+    }
+
+    let owner = Option.unwrap(move found);
+
+    if (owner.kind != SymbolKind.Variant) {
+      return Option.Some(owner);
+    }
+
+    if (owner.splitMember() is .Some(parts)) {
+      let (unionName, _) = parts.clone();
+      let union = SymbolKey { module: owner.module.clone(); name: unionName.clone(); kind: SymbolKind.Type };
+
+      if (!this.hasMethod(owner, name) && this.hasMethod(union, name)) {
+        return Option.Some(union);
+      }
+    }
+
+    return Option.Some(owner);
+  }
+
+  let implCandidates(this, receiver: Type, name: str): Vec<Candidate> {
+    let mut candidates: Vec<Candidate> = Vec.new();
+    let owner = this.ownerFor(receiver, name);
+
+    if (Option.isNone(owner)) {
+      return candidates;
+    }
+
+    let methodKey = Option.unwrap(move owner).member(name, SymbolKind.Method);
+
+    if (OrderedMap.get(this.declarations.methodOverloads, methodKey) is .Some(overloads)) {
+      for (let overload in overloads) {
+        let (origin, node, mode, arguments) = overload.clone();
+        let mut ty: Type = Type.Error;
+
+        if (UnorderedMap.get(this.declarations.methodNodeTypes, node) is .Some(found)) {
+          ty = found.clone();
+        }
+
+        Vec.push(mut candidates, Candidate { origin: origin; ty: ty; receiver: mode; via: MethodVia.Impl; arguments: arguments });
+      }
+    }
+
+    return candidates;
+  }
+
+  let inferOverloadedCall(mut this, project: ResolvedProject, moduleIndex: usize, call: Expression, callee: Expression, name: str, candidates: Vec<Candidate>, arguments: Vec<Expression>): Type {
+    let module = project.modules[moduleIndex];
+    let mut shapes: Vec<ArgumentShape> = Vec.new();
+
+    for (let argument in arguments) {
+      let shape = argumentShape(argument);
+
+      if (Option.isSome(shape)) {
+        Vec.push(mut shapes, Option.unwrap(move shape));
+      } else {
+        Vec.push(mut shapes, ArgumentShape.Typed { ty: this.inferExpression(project, moduleIndex, argument, Option.None) });
+      }
+    }
+
+    let mut fitting = this.fittingCandidates(project, candidates, shapes);
+
+    // A number literal whose width no use has fixed yet takes its default when
+    // it alone leaves the choice open: `Tagged { tag: 7; }` calls the impl for
+    // `Tagged<T, i32>` (06 §15.09).
+    if (Vec.len(fitting) > 1) {
+      let mut defaulted: Vec<ArgumentShape> = Vec.new();
+
+      for (let shape in shapes) {
+        if (shape is Typed { ty: ty }) {
+          Vec.push(mut defaulted, ArgumentShape.Typed { ty: this.withDefaultLiterals(project, ty.clone()) });
+        } else {
+          Vec.push(mut defaulted, shape.clone());
+        }
+      }
+
+      let narrowed = this.fittingCandidates(project, candidates, defaulted);
+
+      if (Vec.len(narrowed) == 1) {
+        fitting = narrowed;
+      }
+    }
+
+    let range = module.source.range(call.span);
+
+    if (Vec.len(fitting) == 0) {
+      let mut every: Vec<usize> = Vec.new();
+      let mut at: usize = 0;
+
+      while (at < Vec.len(candidates)) {
+        Vec.push(mut every, at);
+        at = at + 1;
+      }
+
+      let message = "no `{name}` takes these arguments; it comes from {originsText(candidates, every)}";
+      this.error("T0045", move message, move range);
+      this.inferLiteralArguments(project, moduleIndex, arguments, shapes);
+      return Type.Error;
+    }
+
+    if (Vec.len(fitting) > 1) {
+      let message = "`{name}` from {originsText(candidates, fitting)} all take these arguments; give the argument a type, as in `1i64`";
+      this.error("T0046", move message, move range);
+      this.inferLiteralArguments(project, moduleIndex, arguments, shapes);
+      return Type.Error;
+    }
+
+    let candidate = candidates[fitting[0]].clone();
+    this.recordBoundReceiver(project, moduleIndex, callee, candidate.receiver);
+    this.recordMethodCall(project, moduleIndex, callee, candidate.clone());
+    let (parameters, result) = Option.expect(callableParts(this.resolveType(project, candidate.ty.clone())), "a fitting candidate is callable");
+    let placeholders = this.unifyChosenArguments(project, moduleIndex, arguments, shapes, parameters);
+
+    if (Vec.len(placeholders) == 0) {
+      return result;
+    }
+
+    let key = module.key(call.id);
+    this.recordClosureSite(project, moduleIndex, key, call.span);
+    return Type.Closure { lambda: key; parameters: placeholders; result: Box.new(move result); generics: this.enclosingGenericArguments() };
+  }
+
+  let unifyChosenArguments(mut this, project: ResolvedProject, moduleIndex: usize, arguments: Vec<Expression>, shapes: Vec<ArgumentShape>, parameters: Vec<Type>): Vec<Type> {
+    let mut placeholders: Vec<Type> = Vec.new();
+    let mut at: usize = 0;
+
+    while (at < Vec.len(arguments) && at < Vec.len(shapes) && at < Vec.len(parameters)) {
+      let argument = arguments[at];
+      let shape: View<ArgumentShape> = shapes[at];
+      let parameter = parameters[at].clone();
+
+      match (shape) {
+        | Integer => {
+            let target = unwrapReferenceType(parameter.clone());
+            let _ = this.inferExpression(project, moduleIndex, argument, Option.Some(target));
+            this.lendToRead(project, moduleIndex, argument, parameter.clone());
+          }
+        | Float => {
+            let target = unwrapReferenceType(parameter.clone());
+            let _ = this.inferExpression(project, moduleIndex, argument, Option.Some(target));
+            this.lendToRead(project, moduleIndex, argument, parameter.clone());
+          }
+        | Placeholder => {
+            Vec.push(mut placeholders, this.inferExpression(project, moduleIndex, argument, Option.Some(parameter.clone())));
+          }
+        | Typed { ty } => {
+            let range = project.modules[moduleIndex].source.range(argument.span);
+            // A value is read through a read parameter's view.
+            let mut target = parameter.clone();
+
+            if (!(this.resolveType(project, ty.clone()) is Reference { mutable: _, target: _ })) {
+              this.lendToRead(project, moduleIndex, argument, parameter.clone());
+              target = unwrapReferenceType(parameter.clone());
+            }
+
+            this.unify(project, move target, ty.clone(), move range, "argument");
+          }
+      };
+
+      at = at + 1;
+    }
+
+    return placeholders;
+  }
+
+  let lendToRead(mut this, project: ResolvedProject, moduleIndex: usize, argument: Expression, parameter: Type): unit {
+    let read = this.resolveType(project, parameter) is Reference { mutable: false, target: _ };
+    let kind: View<ExpressionKind> = argument.kind;
+
+    if (read && !(kind is Unary { operator: _, operand: _ })) {
+      let key = project.modules[moduleIndex].key(argument.id);
+      let _ = OrderedMap.insert(mut this.output.elaborations, key, Elaboration.Borrow { mutable: false });
+    }
+  }
+
+  let fittingCandidates(this, project: ResolvedProject, candidates: Vec<Candidate>, shapes: Vec<ArgumentShape>): Vec<usize> {
+    let mut fitting: Vec<usize> = Vec.new();
+    let mut at: usize = 0;
+
+    while (at < Vec.len(candidates)) {
+      if (this.candidateFits(project, candidates[at].clone(), shapes.clone())) {
+        Vec.push(mut fitting, at);
+      }
+
+      at = at + 1;
+    }
+
+    return fitting;
+  }
+
+  let candidateFits(this, project: ResolvedProject, candidate: Candidate, shapes: Vec<ArgumentShape>): bool {
+    let parts = callableParts(this.resolveType(project, candidate.ty.clone()));
+
+    if (Option.isNone(parts)) {
+      return false;
+    }
+
+    let (parameters, _) = Option.unwrap(move parts);
+
+    if (Vec.len(parameters) != Vec.len(shapes)) {
+      return false;
+    }
+
+    let mut at: usize = 0;
+
+    while (at < Vec.len(parameters)) {
+      let mut parameter = this.resolveType(project, parameters[at].clone());
+      let shape: View<ArgumentShape> = shapes[at];
+
+      // A read parameter is a view; a literal is read through it (02
+      // §06.01.07).
+      if (shape is Integer || shape is Float) {
+        parameter = unwrapReferenceType(parameter);
+      } else if (shape is Typed { ty: ty }) {
+        // A value given to a read parameter is lent.
+        let given = this.resolveType(project, ty.clone());
+
+        if (!(given is Reference { mutable: _, target: _ }) && parameter is Reference { mutable: false, target: _ }) {
+          parameter = unwrapReferenceType(parameter);
+        }
+      }
+
+      let mut fits = true;
+
+      if (shape is Integer) {
+        fits = parameter is Integer { signed: _, bits: _ } || parameter is Isize || parameter is Usize || isUnknown(parameter.clone());
+      } else if (shape is Float) {
+        fits = isFloat(parameter.clone()) || isUnknown(parameter.clone());
+      } else if (shape is Typed { ty: ty }) {
+        fits = compatible(parameter.clone(), this.resolveType(project, ty.clone()));
+      }
+
+      if (!fits) {
+        return false;
+      }
+
+      at = at + 1;
+    }
+
+    return true;
+  }
+
+  let withDefaultLiterals(this, project: ResolvedProject, ty: Type): Type {
+    if (this.pendingLiteral(project, ty.clone()) is .Some(pending)) {
+      let (_, float) = pending;
+
+      if (float) {
+        return Type.Float { bits: 32 };
+      }
+
+      return Type.Integer { signed: true; bits: 32 };
+    }
+
+    let resolved = this.resolveType(project, ty.clone());
+
+    if (resolved is Named { key: key, arguments: arguments }) {
+      let mut mapped: Vec<Type> = Vec.new();
+
+      for (let argument in arguments) {
+        Vec.push(mut mapped, this.withDefaultLiterals(project, argument.clone()));
+      }
+
+      return Type.Named { key: key.clone(); arguments: mapped };
+    }
+
+    if (resolved is Tuple { elements: elements }) {
+      let mut mapped: Vec<Type> = Vec.new();
+
+      for (let element in elements) {
+        Vec.push(mut mapped, this.withDefaultLiterals(project, element.clone()));
+      }
+
+      return Type.Tuple { elements: mapped };
+    }
+
+    if (resolved is Reference { mutable: mutable, target: target }) {
+      return Type.Reference { mutable: mutable; target: Box.new(this.withDefaultLiterals(project, target)) };
+    }
+
+    return resolved;
+  }
+
+  let inferLiteralArguments(mut this, project: ResolvedProject, moduleIndex: usize, arguments: Vec<Expression>, shapes: Vec<ArgumentShape>): unit {
+    let mut at: usize = 0;
+
+    while (at < Vec.len(arguments) && at < Vec.len(shapes)) {
+      let shape: View<ArgumentShape> = shapes[at];
+
+      if (!(shape is Typed { ty: _ })) {
+        let _ = this.inferExpression(project, moduleIndex, arguments[at], Option.None);
+      }
+
+      at = at + 1;
+    }
+  }
+
+  let recordMethodCall(mut this, project: ResolvedProject, moduleIndex: usize, callee: Expression, candidate: Candidate): unit {
+    let module = project.modules[moduleIndex];
+    let kind: View<ExpressionKind> = callee.kind;
+
+    if (kind is Field { value: _, name: name }) {
+      let mut arguments: Vec<Type> = Vec.new();
+
+      for (let argument in candidate.arguments) {
+        Vec.push(mut arguments, this.resolveType(project, argument.clone()));
+      }
+
+      let mut traitName: Option<String> = Option.None;
+
+      if (candidate.via != MethodVia.Inherent) {
+        traitName = Option.Some(candidate.origin.clone());
+      }
+
+      let recorded = MethodCall { range: module.source.range(callee.span); name: name.clone(); via: candidate.via; traitName: traitName; traitArguments: arguments };
+      let _ = OrderedMap.insert(mut this.output.methodCalls, module.key(callee.id), move recorded);
+    }
+  }
+
+  let recordBoundReceiver(mut this, project: ResolvedProject, moduleIndex: usize, callee: Expression, receiver: Option<ReceiverMode>): unit {
+    let module = project.modules[moduleIndex];
+    let kind: View<ExpressionKind> = callee.kind;
+
+    if (kind is Field { value: value, name: name }) {
+      if (receiver is .Some(mode)) {
+        if (!this.isTypeQualifier(project, module, value)) {
+          let _ = OrderedMap.insert(mut this.output.boundReceivers, module.key(value.id), mode);
+
+          if (mode == ReceiverMode.Mutable) {
+            this.checkMutableReceiver(project, moduleIndex, value, name);
+          }
+        }
+      }
+    }
+  }
+
+  let matchingImplementationsAt(this, project: ResolvedProject, ty: Type, bound: Bound, depth: usize): Vec<Implementation> {
+    return this.instantiatedImplementations(project, ty, bound.traitKey.clone(), Option.Some(bound.arguments.clone()), depth);
+  }
+
+  let instantiatedImplementations(this, project: ResolvedProject, ty: Type, traitKey: SymbolKey, arguments: Option<Vec<Type>>, depth: usize): Vec<Implementation> {
+    let mut matching: Vec<Implementation> = Vec.new();
+
+    for (let implementation in OrderedSet.items(this.declarations.implementations)) {
+      let mut skip = implementation.traitKey != traitKey;
+
+      if (arguments is .Some(wanted)) {
+        if (Vec.len(implementation.arguments) != Vec.len(wanted)) {
+          skip = true;
+        }
+      }
+
+      if (!skip) {
+        let mut bindings: UnorderedMap<NodeKey, Type> = UnorderedMap.new();
+        let mut matched = matchPattern(implementation.target.clone(), ty.clone(), implementation.parameters.clone(), mut bindings);
+
+        if (matched) {
+          if (arguments is .Some(wanted)) {
+            let mut at: usize = 0;
+
+            while (matched && at < Vec.len(wanted) && at < Vec.len(implementation.arguments)) {
+              matched = matchPattern(implementation.arguments[at].clone(), this.resolveType(project, wanted[at].clone()), implementation.parameters.clone(), mut bindings);
+              at = at + 1;
+            }
+          }
+        }
+
+        if (matched) {
+          let instance = this.instantiateMatch(project, implementation, ty.clone(), mut bindings, depth);
+
+          if (Option.isSome(instance)) {
+            Vec.push(mut matching, Option.unwrap(move instance));
+          }
+        }
+      }
+    }
+
+    return matching;
+  }
+
+  let instantiateMatch(this, project: ResolvedProject, implementation: Implementation, ty: Type, mut bindings: UnorderedMap<NodeKey, Type>, depth: usize): Option<Implementation> {
+    if (Vec.len(implementation.parameters) == 0) {
+      return Option.Some(implementation.clone());
+    }
+
+    // The bounds hold of an open type; the impl's types keep it open.
+    let mut open = bindings.clone();
+    bindOpenParameters(implementation.target.clone(), this.resolveType(project, ty.clone()), implementation.parameters.clone(), mut open);
+
+    for (let parameter in implementation.parameters) {
+      if (!UnorderedMap.contains(bindings, parameter)) {
+        let _ = UnorderedMap.insert(mut bindings, parameter, Type.Error);
+      }
+
+      if (!UnorderedMap.contains(open, parameter)) {
+        let _ = UnorderedMap.insert(mut open, parameter, Type.Error);
+      }
+    }
+
+    if (!this.implBoundsHold(project, implementation.parameters.clone(), bindings, depth)) {
+      return Option.None;
+    }
+
+    let mut substituted: Vec<Type> = Vec.new();
+
+    for (let argument in implementation.arguments) {
+      Vec.push(mut substituted, substitute(argument.clone(), open));
+    }
+
+    let mut associated: Vec<(String, Type)> = Vec.new();
+
+    for (let pair in implementation.associated) {
+      let (name, associatedType) = pair.clone();
+      Vec.push(mut associated, (name.clone(), substitute(associatedType.clone(), open)));
+    }
+
+    return Option.Some(Implementation { traitKey: implementation.traitKey.clone(); arguments: substituted; target: substitute(implementation.target.clone(), open); associated: associated; parameters: Vec.new() });
+  }
+
+  let implBoundsHold(this, project: ResolvedProject, parameters: Vec<NodeKey>, bindings: UnorderedMap<NodeKey, Type>, depth: usize): bool {
+    if (depth >= implDepth()) {
+      return false;
+    }
+
+    for (let parameter in parameters) {
+      if (UnorderedMap.get(bindings, parameter) is .Some(ty)) {
+        if (OrderedMap.get(project.typeParameters, parameter) is .Some(info)) {
+          for (let bound in info.bounds) {
+            if (isBuiltinBound(bound) && !this.satisfiesBuiltinBound(project, ty.clone(), bound)) {
+              return false;
+            }
+          }
+        }
+
+        let mut declared: Vec<Bound> = Vec.new();
+
+        if (UnorderedMap.get(this.declarations.parameterBounds, parameter) is .Some(found)) {
+          declared = found.clone();
+        }
+
+        for (let bound in declared) {
+          if (!this.satisfiesTraitBoundAt(project, ty.clone(), substituteBound(bound.clone(), bindings), depth + 1)) {
+            return false;
+          }
+        }
+      }
+    }
+
+    return true;
+  }
+
+  let boundEquations(this, project: ResolvedProject, ty: Type, bound: Bound): Option<Vec<(Type, Type)>> {
+    return this.boundEquationsAt(project, ty, bound, 0);
+  }
+
+  let boundEquationsAt(this, project: ResolvedProject, ty: Type, bound: Bound, depth: usize): Option<Vec<(Type, Type)>> {
+    let mut arguments: Vec<Type> = Vec.new();
+    let mut associated: Vec<(String, Type)> = Vec.new();
+    let mut found = false;
+
+    if (isDeclared(ty.clone())) {
+      // A projection's bounds are its declaration's (01 §05.06).
+      let mut declared: Vec<Bound> = Vec.new();
+
+      if (ty is Parameter { node: node, name: _, bounds: _ }) {
+        declared = this.heldBounds(node);
+      } else {
+        declared = this.projectionBounds(project, ty.clone());
+      }
+
+      let mut count: usize = 0;
+
+      for (let candidate in declared) {
+        let mut fits = candidate.traitKey == bound.traitKey && Vec.len(candidate.arguments) == Vec.len(bound.arguments);
+        let mut at: usize = 0;
+
+        while (fits && at < Vec.len(bound.arguments)) {
+          fits = compatible(candidate.arguments[at].clone(), this.resolveType(project, bound.arguments[at].clone()));
+          at = at + 1;
+        }
+
+        if (fits) {
+          count = count + 1;
+
+          if (count == 1) {
+            arguments = candidate.arguments.clone();
+            associated = candidate.associated.clone();
+            found = true;
+          }
+        }
+      }
+
+      if (count > 1) {
+        return Option.None;
+      }
+    }
+
+    if (!found) {
+      // A blanket impl may still cover it.
+      let matching = this.matchingImplementationsAt(project, ty.clone(), bound.clone(), depth);
+
+      if (Vec.len(matching) == 1) {
+        arguments = matching[0].arguments.clone();
+        associated = matching[0].associated.clone();
+      } else if (Vec.len(matching) == 0 && !isDeclared(ty.clone())) {
+        // Numbers and the like have the operator traits built in.
+        let builtin = this.builtinImplementation(project, ty.clone(), bound.traitKey.clone());
+
+        if (Option.isNone(builtin)) {
+          return Option.None;
+        }
+
+        let (builtinArguments, builtinAssociated) = Option.unwrap(move builtin);
+        arguments = builtinArguments;
+        associated = builtinAssociated;
+      } else {
+        return Option.None;
+      }
+    }
+
+    let mut equations: Vec<(Type, Type)> = Vec.new();
+    let mut at: usize = 0;
+
+    while (at < Vec.len(bound.arguments) && at < Vec.len(arguments)) {
+      Vec.push(mut equations, (bound.arguments[at].clone(), arguments[at].clone()));
+      at = at + 1;
+    }
+
+    for (let pair in bound.associated) {
+      let (name, pinned) = pair.clone();
+
+      for (let candidate in associated) {
+        let (have, haveType) = candidate.clone();
+
+        if (have == name) {
+          Vec.push(mut equations, (pinned.clone(), haveType.clone()));
+        }
+      }
+    }
+
+    return Option.Some(equations);
+  }
+
+  let dynamicTraitEquations(this, project: ResolvedProject, dynamic: Type, concrete: Type): Option<Vec<(Type, Type)>> {
+    if (dynamic is DynamicTrait { traitKey: traitKey, arguments: arguments, associated: associated, effects: _, capabilities: _ }) {
+      let bound = Bound { traitKey: traitKey.clone(); arguments: arguments.clone(); associated: associated.clone() };
+      return this.boundEquations(project, this.resolveType(project, concrete), bound);
+    }
+
+    return Option.None;
+  }
+
+  let satisfiesTraitBound(this, project: ResolvedProject, ty: Type, bound: Bound): bool {
+    return this.satisfiesTraitBoundAt(project, ty, bound, 0);
+  }
+
+  let satisfiesTraitBoundAt(this, project: ResolvedProject, ty: Type, bound: Bound, depth: usize): bool {
+    let resolved = this.resolveType(project, ty);
+
+    if (isUnknown(resolved.clone())) {
+      return true;
+    }
+
+    if (!isDeclared(resolved.clone()) && Vec.len(this.matchingImplementationsAt(project, resolved.clone(), bound.clone(), depth)) > 1) {
+      // Arguments not yet known; another check fixes them.
+      return true;
+    }
+
+    let equations = this.boundEquationsAt(project, resolved, bound, depth);
+
+    if (Option.isNone(equations)) {
+      return false;
+    }
+
+    return allCompatible(this, project, Option.unwrap(move equations));
+  }
+
+  let applyBoundEquations(mut this, project: ResolvedProject, since: usize): unit {
+    let mut pending: Vec<(Vec<NodeKey>, Vec<Type>, SourceRange)> = Vec.new();
+    let mut index = since;
+
+    while (index < Vec.len(this.deferred.pendingInstantiations)) {
+      let entry = this.deferred.pendingInstantiations[index].clone();
+      Vec.push(mut pending, (entry.parameters.clone(), entry.arguments.clone(), entry.range.clone()));
+      index = index + 1;
+    }
+
+    for (let found in Vec.drain(mut pending)) {
+      let (parameters, arguments, range) = found;
+      let mut map: UnorderedMap<NodeKey, Type> = UnorderedMap.new();
+      let mut paired: usize = 0;
+
+      while (paired < Vec.len(parameters) && paired < Vec.len(arguments)) {
+        let _ = UnorderedMap.insert(mut map, parameters[paired], arguments[paired].clone());
+        paired = paired + 1;
+      }
+
+      let mut at: usize = 0;
+
+      while (at < Vec.len(parameters) && at < Vec.len(arguments)) {
+        let node = parameters[at];
+        let argument = this.resolveType(project, arguments[at].clone());
+
+        if (!isUnknown(argument.clone())) {
+          this.applyParameterEquations(project, node, argument, map, range.clone());
+        }
+
+        at = at + 1;
+      }
+    }
+  }
+
+  // Unifies what the bounds of the type parameter `node` fix, once it is given
+  // `argument`: the associated types its impls bind and the signature of its
+  // `Fn` bound.
+  let applyParameterEquations(mut this, project: ResolvedProject, node: NodeKey, argument: Type, map: UnorderedMap<NodeKey, Type>, range: SourceRange): unit {
+    let mut allEquations: Vec<Vec<(Type, Type)>> = Vec.new();
+
+    let mut bounds: Vec<Bound> = Vec.new();
+
+    if (UnorderedMap.get(this.declarations.parameterBounds, node) is .Some(found)) {
+      bounds = found.clone();
+    }
+
+    for (let bound in bounds) {
+      let found = this.boundEquations(project, argument.clone(), substituteBound(bound.clone(), map));
+
+      if (Option.isSome(found)) {
+        Vec.push(mut allEquations, Option.unwrap(move found));
+      }
+    }
+
+    // An `Fn` bound fixes the types its signature names: `U` in `F: Fn(T) -> U`
+    // is the closure's result.
+    if (UnorderedMap.get(this.declarations.fnBounds, node) is .Some(signature)) {
+      let (parameters, result) = signature.clone();
+      let mut substituted: Vec<Type> = Vec.new();
+
+      for (let ty in parameters) {
+        Vec.push(mut substituted, substitute(ty.clone(), map));
+      }
+
+      let fnBound: FnBound = (substituted, substitute(result.clone(), map));
+
+      let found = this.fnBoundEquations(project, argument.clone(), fnBound);
+
+      if (Option.isSome(found)) {
+        Vec.push(mut allEquations, Option.unwrap(move found));
+      }
+    }
+
+    for (let equations in allEquations) {
+      for (let pair in equations) {
+        let (wantOpen, haveOpen) = pair.clone();
+        let want = this.resolveType(project, wantOpen.clone());
+        let have = this.resolveType(project, haveOpen.clone());
+
+        if (want != have && compatible(want.clone(), have.clone())) {
+          this.unify(project, move want, move have, range.clone(), "associated type");
+        }
+      }
+    }
+  }
+}

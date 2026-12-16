@@ -11,6 +11,37 @@ use crate::ir::{
 use crate::project::CellOp;
 
 impl<'a> FnLowerer<'_, 'a> {
+    /// `Mem.replace(mut place, value)`: moves the old value out of the
+    /// place, then puts `value` in (02 §06.01.03).
+    pub(super) fn mem_replace(
+        &mut self,
+        call: &'a Expression,
+        arguments: &'a [Expression],
+        loc: Loc,
+    ) -> Lowered<Value> {
+        let [place, value] = arguments else {
+            return Err(self.error(call.span, "`Mem.replace` without its two arguments"));
+        };
+        let pointer = self.type_of(place)?;
+        let IrType::Ptr { target, .. } = &pointer else {
+            return Err(self.error(call.span, "`Mem.replace` on a non-reference"));
+        };
+        let value_type = (**target).clone();
+        let Some(reference) = self.expression(place)? else {
+            return Ok(None);
+        };
+        let Some(value) = self.expression(value)? else {
+            return Ok(None);
+        };
+        let holder = self.local(pointer.clone(), None);
+        self.assign(Place::local(holder), Rvalue::Use(reference), loc);
+        let mut slot = Place::local(holder);
+        slot.projections.push(Projection::Deref);
+        let old = self.temp(value_type, Rvalue::Use(Operand::Move(slot.clone())), loc);
+        self.assign(slot, Rvalue::Use(value), loc);
+        Ok(Some(old))
+    }
+
     /// `RawCell.name(arguments)`.
     pub(super) fn raw_cell(
         &mut self,
