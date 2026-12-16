@@ -1,8 +1,8 @@
 use super::*;
 use crate::diagnostic::{RepairCertainty, TextEdit};
 use crate::sai::helpers::{
-    canonical, internal_error, module_exists, output_options, project_error, session_root,
-    validate_project_root,
+    canonical, internal_error, module_exists, output_options, output_page, project_error,
+    session_root, validate_project_root, value_without_options,
 };
 
 pub(crate) fn decode_params<T: for<'de> Deserialize<'de>>(
@@ -614,28 +614,31 @@ pub(crate) fn code_check(
         )
         .collect::<Vec<_>>();
     checked_files.sort();
-    output_options(
+    // Every page of a result reads the same JSON: encoding the safety facts
+    // for each page made following the continuations quadratic in them.
+    let key = format!("{snapshot}\n{}", value_without_options(original_params));
+    let data = session.page_source(key, || {
+        let mut result = json!({
+            "diagnostics": checked.model.diagnostics,
+            "safety_facts": checked.model.safety_facts,
+            "extern_items": checked.model.extern_items,
+            "checked_files": checked_files
+        });
+        if checked.tests_left > 0 {
+            result["tests_left"] = json!(checked.tests_left);
+        }
+        if let Some(base) = base {
+            let (new, fixed) = changed_since(base.unwrap_or_default(), &checked.model.diagnostics);
+            result["diagnostics"] = json!(new);
+            result["fixed"] = json!(fixed);
+        }
+        result
+    });
+    output_page(
         "code.check",
         original_params,
         &session.query(params.output_budget, params.continuation, Some(&snapshot)),
-        {
-            let mut result = json!({
-                "diagnostics": checked.model.diagnostics,
-                "safety_facts": checked.model.safety_facts,
-                "extern_items": checked.model.extern_items,
-                "checked_files": checked_files
-            });
-            if checked.tests_left > 0 {
-                result["tests_left"] = json!(checked.tests_left);
-            }
-            if let Some(base) = base {
-                let (new, fixed) =
-                    changed_since(base.unwrap_or_default(), &checked.model.diagnostics);
-                result["diagnostics"] = json!(new);
-                result["fixed"] = json!(fixed);
-            }
-            result
-        },
+        &data,
     )
 }
 

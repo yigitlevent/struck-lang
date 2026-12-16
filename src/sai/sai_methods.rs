@@ -12,6 +12,7 @@ impl Sai {
             schema_version: std::sync::RwLock::new(crate::semantic::SCHEMA_VERSION),
             cache: CheckCache::default(),
             history: History::default(),
+            pages: Pages::default(),
         }
     }
 
@@ -111,7 +112,13 @@ impl Sai {
             .schema_version
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Session::new(self.project_root(), version, &self.cache, &self.history)
+        Session::new(
+            self.project_root(),
+            version,
+            &self.cache,
+            &self.history,
+            &self.pages,
+        )
     }
 
     fn call_here(&self, request: SaiRequest) -> Result<SaiResponse, SaiCallError> {
@@ -133,7 +140,13 @@ impl Sai {
                     .unwrap_or(session.version);
                 let root = root.unwrap_or_else(|| session.root().to_path_buf());
                 // The session changes only once the request has succeeded.
-                let next = Session::new(root.clone(), version, &self.cache, &self.history);
+                let next = Session::new(
+                    root.clone(),
+                    version,
+                    &self.cache,
+                    &self.history,
+                    &self.pages,
+                );
                 result.meta.snapshot = next.current(expected.as_deref())?;
                 *self
                     .project_root

@@ -6,17 +6,40 @@ impl Session<'_> {
         version: &'static str,
         cache: &'a CheckCache,
         history: &'a History,
+        pages: &'a Pages,
     ) -> Session<'a> {
         Session {
             root,
             version,
             cache,
             history,
+            pages,
         }
     }
 
     pub(crate) fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The result kept under `key`, or the one `build` makes, which is kept
+    /// in its place.
+    pub(crate) fn page_source(
+        &self,
+        key: String,
+        build: impl FnOnce() -> Value,
+    ) -> std::sync::Arc<Value> {
+        let mut pages = self
+            .pages
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((kept, value)) = pages.as_ref() {
+            if *kept == key {
+                return value.clone();
+            }
+        }
+        let value = std::sync::Arc::new(build());
+        *pages = Some((key, value.clone()));
+        value
     }
 
     /// Whether the negotiated schema is `version` or newer.
@@ -230,9 +253,20 @@ pub(crate) fn output_options<T: for<'de> Deserialize<'de>>(
     options: &QueryOptions,
     data: Value,
 ) -> Result<T, SaiCallError> {
+    output_page(method, original_params, options, &data)
+}
+
+/// `output_options` over a result the caller keeps, such as one shared by
+/// the pages of a request.
+pub(crate) fn output_page<T: for<'de> Deserialize<'de>>(
+    method: &str,
+    original_params: &Value,
+    options: &QueryOptions,
+    data: &Value,
+) -> Result<T, SaiCallError> {
     let budget = resolve_budget(options.output_budget.as_ref())?;
     let fingerprint = fingerprint(method, &value_without_options(original_params));
-    let array_lengths = top_level_array_lengths(&data)?;
+    let array_lengths = top_level_array_lengths(data)?;
     let offsets = match options.continuation.as_deref() {
         Some(token) => {
             let state = decode_continuation(token, method)?;
@@ -273,34 +307,51 @@ pub(crate) fn output_options<T: for<'de> Deserialize<'de>>(
         None => BTreeMap::new(),
     };
 
-    // Each item is encoded once: a page's size is the result with its
-    // arrays emptied, plus the bytes of the items it holds and the commas
-    // between them. Only the page chosen is built.
-    let mut item_bytes: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    let mut skeleton = data.as_object().cloned().ok_or_else(|| {
+    // A page's size is the result with its arrays emptied, plus the bytes
+    // of the items it holds and the commas between them. Each array is
+    // encoded from the page's offset only until the budget is full, and
+    // only the page chosen is built, so a page costs its own size and not
+    // the whole result's: a client that follows every continuation pays
+    // for the result once.
+    let object = data.as_object().ok_or_else(|| {
         SaiCallError::Internal("SAI operation returned a non-object result".to_owned())
     })?;
-    for key in array_lengths.keys() {
-        let items = data
-            .get(key)
-            .and_then(Value::as_array)
-            .ok_or_else(|| SaiCallError::Internal("SAI array changed shape".to_owned()))?;
-        let mut prefix = Vec::with_capacity(items.len() + 1);
-        prefix.push(0);
-        for item in items {
-            let bytes = serde_json::to_vec(item).map_err(internal_error)?.len();
-            prefix.push(prefix.last().copied().unwrap_or_default() + bytes);
+    let mut item_bytes: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    let mut skeleton = serde_json::Map::new();
+    for (key, value) in object {
+        match value.as_array() {
+            Some(items) => {
+                let offset = offsets.get(key).copied().unwrap_or_default();
+                let mut prefix = vec![0];
+                for item in items.iter().skip(offset).take(budget.max_items) {
+                    let total = prefix.last().copied().unwrap_or_default();
+                    if total > budget.max_bytes {
+                        break;
+                    }
+                    let bytes = serde_json::to_vec(item).map_err(internal_error)?.len();
+                    prefix.push(total + bytes);
+                }
+                item_bytes.insert(key.as_str(), prefix);
+                skeleton.insert(key.clone(), Value::Array(Vec::new()));
+            }
+            None => {
+                skeleton.insert(key.clone(), value.clone());
+            }
         }
-        item_bytes.insert(key.as_str(), prefix);
-        skeleton.insert(key.clone(), Value::Array(Vec::new()));
     }
     let skeleton = Value::Object(skeleton);
     let page_bytes = |plan: &PagePlan| -> Result<usize, SaiCallError> {
         let mut bytes = 0;
         for (key, (offset, count)) in &plan.taken {
             if *count > 0 {
+                // The prefix starts at the page's offset and stops past the
+                // budget: a count beyond it makes a page that can't fit.
+                let base = offsets.get(key).copied().unwrap_or_default();
                 let prefix = &item_bytes[key.as_str()];
-                bytes += prefix[offset + count] - prefix[*offset] + (count - 1);
+                let Some(end) = prefix.get(offset - base + count) else {
+                    return Ok(usize::MAX);
+                };
+                bytes += end - prefix[offset - base] + (count - 1);
             }
         }
         let empty = finish_page(&skeleton, plan, method, fingerprint.as_str(), options)?;
@@ -323,10 +374,13 @@ pub(crate) fn output_options<T: for<'de> Deserialize<'de>>(
     }
     let selected = match chosen {
         Some(plan) => {
-            let mut page = data.clone();
+            let mut page = skeleton.clone();
             for (key, (offset, count)) in &plan.taken {
-                if let Some(items) = page.get_mut(key).and_then(Value::as_array_mut) {
-                    *items = items.drain(..).skip(*offset).take(*count).collect();
+                if let (Some(items), Some(all)) = (
+                    page.get_mut(key).and_then(Value::as_array_mut),
+                    data.get(key).and_then(Value::as_array),
+                ) {
+                    *items = all[*offset..*offset + *count].to_vec();
                 }
             }
             Some(finish_page(

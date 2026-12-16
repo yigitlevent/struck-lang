@@ -37,6 +37,49 @@ fn accepts_code_check_pages_fact_arrays_within_the_output_budget() {
 }
 
 #[test]
+fn accepts_the_pages_of_one_code_check_from_one_encoding() {
+    let project = temp_project(MOVE_AND_EXTERN_TYPES, MOVE_AND_EXTERN_SOURCE);
+    let sai = sai(&project);
+    let kept = |sai: &Sai| {
+        sai.pages
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(_, value)| value.clone())
+            .expect("a kept result")
+    };
+    let whole = call(&sai, "code.check", json!({}));
+    let mut paged = Vec::new();
+    let mut continuation = Value::Null;
+    let mut encoding = None;
+    loop {
+        let page = call(
+            &sai,
+            "code.check",
+            json!({ "output_budget": { "max_items": 1 }, "continuation": continuation }),
+        );
+        // A continuation reads the result the first page encoded.
+        let now = kept(&sai);
+        let first = encoding.get_or_insert_with(|| now.clone());
+        assert!(
+            std::sync::Arc::ptr_eq(first, &now),
+            "a page encoded the result again"
+        );
+        paged.extend(page["safety_facts"].as_array().unwrap().iter().cloned());
+        match page["meta"]["continuation"].as_str() {
+            Some(token) => continuation = json!(token),
+            None => break,
+        }
+    }
+    assert_eq!(
+        &paged,
+        whole["safety_facts"].as_array().unwrap(),
+        "the pages hold the facts of one call"
+    );
+    assert!(!paged.is_empty(), "the project has facts");
+}
+
+#[test]
 fn accepts_code_check_stays_decodable_for_phase_one_clients() {
     let project = temp_project(DEFAULT_TYPES, DEFAULT_SOURCE);
     let sai = sai(&project);

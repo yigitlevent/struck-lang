@@ -760,11 +760,17 @@ pub struct Sai {
     schema_version: std::sync::RwLock<&'static str>,
     cache: CheckCache,
     history: History,
+    pages: Pages,
 }
 
 /// The diagnostics of the last few snapshots the server saw, newest last,
 /// for `code.check`'s `since_snapshot`.
 type History = std::sync::Mutex<std::collections::VecDeque<(String, Vec<Diagnostic>)>>;
+
+/// The last `code.check` result as JSON, keyed by its snapshot and its
+/// request without the paging options, so the pages of one result encode
+/// it once.
+type Pages = std::sync::Mutex<Option<(String, std::sync::Arc<Value>)>>;
 
 /// How many snapshots `History` keeps.
 const HISTORY_LENGTH: usize = 16;
@@ -775,6 +781,7 @@ pub(crate) struct Session<'a> {
     pub(crate) version: &'static str,
     cache: &'a CheckCache,
     history: &'a History,
+    pages: &'a Pages,
 }
 
 mod at;
