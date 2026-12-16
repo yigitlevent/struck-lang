@@ -1,5 +1,66 @@
 # Changelog
 
+## [0.6.0](https://github.com/yigitlevent/struck-lang/compare/struck-v0.5.1...struck-v0.6.0) (2026-12-16)
+
+
+### ⚠ BREAKING CHANGES
+
+* `c ? a : b` no longer parses; write `if (c) { a } else { b }`.
+
+### Features
+
+* accept a release such as `0.6.0` in a manifest's `struck` field ([ba6186d](https://github.com/yigitlevent/struck-lang/commit/ba6186da780526304f1bc307077fc7d5770e2db1))
+* add Deque, PriorityQueue, BitSet and Reverse to the standard library ([42204fe](https://github.com/yigitlevent/struck-lang/commit/42204feb46412f7d06574851683d7860b6b98513))
+* add fixed decimals, padding and part formats in string literals ([efe88a6](https://github.com/yigitlevent/struck-lang/commit/efe88a6ae03fe83999c3822310f0f5699064a32e))
+* add maps, sets and Sequence.unfold to the standard library ([d17fb45](https://github.com/yigitlevent/struck-lang/commit/d17fb451ba8844934dad6af7ec29b1af872e09bf))
+* add text operations and number parsing ([5440d7e](https://github.com/yigitlevent/struck-lang/commit/5440d7e9b9fc6152818a6af154897a16fe4bf7f1))
+* add the net layer with IpAddress, SocketAddress and Net.lookup ([bbfc72e](https://github.com/yigitlevent/struck-lang/commit/bbfc72e7633feb56831cd1fa3329725f5c7b6ad8))
+* add the package manager ([d8439df](https://github.com/yigitlevent/struck-lang/commit/d8439df01bb26a7a286561ca6273f95f78432f90))
+* add Vector2D, Vector3D and Vector4D, and give Float the Neg operator ([80e553d](https://github.com/yigitlevent/struck-lang/commit/80e553d1526b065271130b939749e45787bc5cb5))
+* build and run programs for ARM64 Linux ([db46049](https://github.com/yigitlevent/struck-lang/commit/db46049fcc883b73e950475605b9c56e3fee053e))
+* child processes in the standard library ([8ba082e](https://github.com/yigitlevent/struck-lang/commit/8ba082e975802c55b4c0ef9a843386da3af3c0e9))
+* child processes, a release in `struck`, and union-method fixes ([a1a5fa7](https://github.com/yigitlevent/struck-lang/commit/a1a5fa7d3fa22df46a454dee9c3a7ffa4816c74a))
+* compare each stage of the Struck compiler with this one ([b734ee7](https://github.com/yigitlevent/struck-lang/commit/b734ee79e1b22e367d2d39a908dba2dfeb8a0236))
+* console input, standard error and standard output as a writer ([4cd7ecd](https://github.com/yigitlevent/struck-lang/commit/4cd7ecdc3cda31019e25139746c52a9fd15402db))
+* declare the Rust compiler's types in the Struck compiler ([ae187a7](https://github.com/yigitlevent/struck-lang/commit/ae187a7d5ea84ed0309ef1f86ba9b030bc55d8a3))
+* durations, instants, sleep, and calendar dates and times ([b33431b](https://github.com/yigitlevent/struck-lang/commit/b33431bfdceb0a407378aca8e61932e41eb35da6))
+* durations, instants, sleep, and calendar dates and times ([c397e0a](https://github.com/yigitlevent/struck-lang/commit/c397e0a6b718cc977228a88b63d947b099ed2c69))
+* else if chains replace the ?: conditional ([facb957](https://github.com/yigitlevent/struck-lang/commit/facb957c775284a10c1a070c05ea39e6ad34cf25))
+* give `T: Number` arithmetic and add an open `Sum` trait ([6ad614d](https://github.com/yigitlevent/struck-lang/commit/6ad614dfb61e73890b596bec9219d8e8814d170d))
+* paths and directories in the standard library ([2a88387](https://github.com/yigitlevent/struck-lang/commit/2a883874bcb85acce7297d1f6e2913b13f062bfc))
+* read and write files ([1ee2a76](https://github.com/yigitlevent/struck-lang/commit/1ee2a762fc0aa0b097a3bfa3b1ea1b8362b5ebbf))
+* read and write JSON ([40a5577](https://github.com/yigitlevent/struck-lang/commit/40a55779888d634b6468f05c31ff706c8fbd029f))
+* run tests natively ([06bc1b2](https://github.com/yigitlevent/struck-lang/commit/06bc1b2c6507ec756b7dc82c0bb407424c056ebf))
+* **stl:** sort, search and more sequence operations ([edf8bae](https://github.com/yigitlevent/struck-lang/commit/edf8bae114bfe2f8c6fbb16b333b66df5530287d))
+* write the lexer, source files and diagnostics in Struck ([f9d47b7](https://github.com/yigitlevent/struck-lang/commit/f9d47b752bd1e86a48a00450fd2367af006a63e4))
+
+
+### Bug fixes
+
+* a union that holds itself through a `Vec` of records now builds ([40a5577](https://github.com/yigitlevent/struck-lang/commit/40a55779888d634b6468f05c31ff706c8fbd029f))
+* a unit variant adopts only a schema of its union's module ([7200d8e](https://github.com/yigitlevent/struck-lang/commit/7200d8e60ca5c877b1eadcce7d9b56596095c300))
+* build a mut String's length and a backslash character natively ([2b520ee](https://github.com/yigitlevent/struck-lang/commit/2b520eef9783d563f312fee729a228590db36e41))
+* call a union method on a variant written as a path ([1f37005](https://github.com/yigitlevent/struck-lang/commit/1f370051dbab76c8f945291b4c99b804b7ca0e81))
+* check a text slice's ends in constant time ([6acbc5b](https://github.com/yigitlevent/struck-lang/commit/6acbc5b823a6263b59de3a0c356396fdfec07789))
+* check types that share their parts in linear time ([932930b](https://github.com/yigitlevent/struck-lang/commit/932930b747a164674b8fbc7592181edb6c006777))
+* give a str parameter the view a generic call returns ([8602c09](https://github.com/yigitlevent/struck-lang/commit/8602c09f3655e20d9df4ebd75e34af928cbd8c94))
+* index user types natively, view sub-slices in predicates, keep callback loans, speed up resolve and the semantic model ([7f93d12](https://github.com/yigitlevent/struck-lang/commit/7f93d12e74b337aa5f9a46c61c921297526a951a))
+* match a method's receiver by view ([f26bfa8](https://github.com/yigitlevent/struck-lang/commit/f26bfa8c7d5fd5df28dcc7e948a3ed859c129952))
+* move cross-check keys a local by its declaration ([ff95876](https://github.com/yigitlevent/struck-lang/commit/ff95876eedb17498ca656a5c871bd692c3c182bb))
+* report a stack overflow as an abort ([fc245e8](https://github.com/yigitlevent/struck-lang/commit/fc245e840a987670ca0dfc359d19808475bcacbc))
+* SAI usage examples give a generic record's fields the record's ([80e553d](https://github.com/yigitlevent/struck-lang/commit/80e553d1526b065271130b939749e45787bc5cb5))
+* str methods on a parameter given a String run in the interpreter ([bbfc72e](https://github.com/yigitlevent/struck-lang/commit/bbfc72e7633feb56831cd1fa3329725f5c7b6ad8))
+* the native backend compares arrays element by element ([bbfc72e](https://github.com/yigitlevent/struck-lang/commit/bbfc72e7633feb56831cd1fa3329725f5c7b6ad8))
+* union methods on a value typed as one variant ([5a14be0](https://github.com/yigitlevent/struck-lang/commit/5a14be02a629eef606eecd6533fdd0c36c17c498))
+* usage examples build values through the type's own functions ([b33431b](https://github.com/yigitlevent/struck-lang/commit/b33431bfdceb0a407378aca8e61932e41eb35da6))
+* usage examples build values through the type's own functions ([c397e0a](https://github.com/yigitlevent/struck-lang/commit/c397e0a6b718cc977228a88b63d947b099ed2c69))
+
+
+### Performance
+
+* check declarations in linear time, cache native test builds, keep prelude positions out of goldens ([2009f81](https://github.com/yigitlevent/struck-lang/commit/2009f81bec231950e9a97d88e9cfe81e9d2383d6))
+* run the test suite in under three minutes ([9cc1e03](https://github.com/yigitlevent/struck-lang/commit/9cc1e035d2d0f939e002e412009ffc9e3d20be75))
+
 ## [0.5.1](https://github.com/yigitlevent/struck-lang/compare/struck-v0.5.0...struck-v0.5.1) (2026-12-14)
 
 
