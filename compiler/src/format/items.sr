@@ -1,0 +1,766 @@
+// Declarations: what a `.srd` file holds, functions, imports and extern
+// blocks (06 §15.15).
+
+// The span of a member.
+let memberSpan(member: ItemsMember): Span {
+  let mut result = Span { start: 0; end: 0 };
+
+  match (member) {
+    | Function { span } => {
+        result = span;
+      }
+    | Other { span } => {
+        result = span;
+      }
+    | Section { span } => {
+        result = span;
+      }
+  };
+
+  return result;
+}
+
+// Adds a member after every one that starts at or before it.
+let insertMember(mut members: Vec<ItemsMember>, move member: ItemsMember): unit {
+  let start = memberSpan(member).start;
+  let mut at = Vec.len(members);
+  let mut found = false;
+  let mut index = 0;
+
+  while (!found && index < Vec.len(members)) {
+    if (memberSpan(members[index]).start > start) {
+      at = index;
+      found = true;
+    }
+
+    index = index + 1;
+  }
+
+  Vec.insert(mut members, at, move member);
+}
+
+let sameSpan(a: Span, b: Span): bool {
+  return a.start == b.start && a.end == b.end;
+}
+
+// Whether the declaration is a `when` section of the one before it.
+let isSection(declaration: Declaration): bool {
+  let kind: View<DeclarationKind> = declaration.kind;
+
+  if (kind is .Impl { declaration: block }) {
+    return block.section;
+  }
+
+  return false;
+}
+
+// The names of an import's module, in an order that sorts as the list of
+// names does: the separator sorts before every character of a name.
+let importSortKey(key: Option<Vec<String>>): String {
+  let mut text = String.new();
+
+  if (key is .Some { value: names }) {
+    let mut index = 0;
+
+    while (index < Vec.len(names)) {
+      String.push(mut text, names[index]);
+      String.push(mut text, "/");
+      index = index + 1;
+    }
+  }
+
+  return text;
+}
+
+let copyNames(names: Vec<String>): Vec<String> {
+  let mut copied: Vec<String> = Vec.new();
+  let mut index = 0;
+
+  while (index < Vec.len(names)) {
+    Vec.push(mut copied, names[index].clone());
+    index = index + 1;
+  }
+
+  return copied;
+}
+
+impl Builder = {
+  let module(mut this, module: Module): Vec<Doc> {
+    // The parser gives each `when` section its own declaration right
+    // after its block's: the block prints them as members. A group is the
+    // index of a declaration and the index after its sections.
+    let count = Vec.len(module.declarations);
+    let mut firsts: Vec<usize> = Vec.new();
+    let mut afters: Vec<usize> = Vec.new();
+    let mut index = 0;
+
+    while (index < count) {
+      let mut next = index + 1;
+
+      while (next < count && isSection(module.declarations[next])) {
+        next = next + 1;
+      }
+
+      Vec.push(mut firsts, index);
+      Vec.push(mut afters, next);
+      index = next;
+    }
+
+    let mut spans: Vec<Span> = Vec.new();
+    let mut group = 0;
+
+    while (group < Vec.len(firsts)) {
+      Vec.push(mut spans, module.declarations[firsts[group]].span);
+      group = group + 1;
+    }
+
+    let ends = this.ends(spans, Vec.len(this.tokens));
+    let head = this.head();
+    let mut imports: Vec<BuildPiece> = Vec.new();
+    let mut rest: Vec<BuildPiece> = Vec.new();
+    group = 0;
+
+    while (group < Vec.len(firsts)) {
+      let end = ends[group];
+      let (lead, blankBefore) = this.pieceBegin();
+      let mut docs: Vec<Doc> = Vec.new();
+      this.declaration(module, firsts[group], afters[group], end, mut docs);
+      let mut piece = this.pieceEnd(end, move docs, move lead, blankBefore);
+      let kind: View<DeclarationKind> = module.declarations[firsts[group]].kind;
+
+      if (kind is .Import { declaration: importBlock }) {
+        piece.importKey = Option.Some { value: copyNames(importBlock.module) };
+        Vec.push(mut imports, move piece);
+      }
+      else {
+        Vec.push(mut rest, move piece);
+      }
+
+      group = group + 1;
+    }
+
+    Vec.sortBy(mut imports, (piece) => importSortKey(piece.importKey));
+    let hadImports = Vec.len(imports) > 0;
+    let hasRest = Vec.len(rest) > 0;
+    let mut out = head;
+    Vec.extend(mut out, Builder.join(move imports, Blanks.None));
+
+    if (hadImports && hasRest) {
+      Vec.push(mut out, Doc.Hard);
+      Vec.push(mut out, Doc.Blank);
+      Vec.push(mut out, Doc.Blank);
+    }
+
+    Vec.extend(mut out, Builder.join(move rest, Blanks.Kept));
+
+    if (Vec.len(out) == 0) {
+      this.last = Last.Start;
+    }
+    else {
+      this.last = Last.Comment;
+    }
+
+    this.endComments(Vec.len(this.tokens), mut out);
+    return out;
+  }
+
+  let declaration(mut this, module: Module, index: usize, after: usize, end: usize, mut out: Vec<Doc>): unit {
+    this.attributes(end, mut out);
+    let kind: View<DeclarationKind> = module.declarations[index].kind;
+
+    match (kind) {
+      | Function { function: written } => {
+          this.function(written, Option.Some { value: end }, mut out);
+        }
+      | Binding { binding: written } => {
+          this.child(written.value, mut out);
+        }
+      | Type { declaration: written } => {
+          this.typeDeclaration(written, end, mut out);
+        }
+      | Impl { declaration: written } => {
+          let mut members: Vec<ItemsMember> = Vec.new();
+          let mut at = 0;
+
+          while (at < Vec.len(written.methods)) {
+            insertMember(mut members, ItemsMember.Function { span: written.methods[at].span });
+            at = at + 1;
+          }
+
+          at = 0;
+
+          while (at < Vec.len(written.associatedTypes)) {
+            insertMember(mut members, ItemsMember.Other { span: written.associatedTypes[at].span });
+            at = at + 1;
+          }
+
+          at = index + 1;
+
+          while (at < after) {
+            let sectionKind: View<DeclarationKind> = module.declarations[at].kind;
+
+            if (sectionKind is .Impl { declaration: section }) {
+              insertMember(mut members, ItemsMember.Section { span: section.span });
+            }
+
+            at = at + 1;
+          }
+
+          this.members(module, members, Blanks.Members, mut out);
+        }
+      | Trait { declaration: written } => {
+          let mut members: Vec<ItemsMember> = Vec.new();
+          let mut at = 0;
+
+          while (at < Vec.len(written.methods)) {
+            insertMember(mut members, ItemsMember.Function { span: written.methods[at].span });
+            at = at + 1;
+          }
+
+          at = 0;
+
+          while (at < Vec.len(written.associatedTypes)) {
+            insertMember(mut members, ItemsMember.Other { span: written.associatedTypes[at].span });
+            at = at + 1;
+          }
+
+          this.members(module, members, Blanks.Members, mut out);
+        }
+      | Import { declaration: written } => {
+          this.importDeclaration(written, end, mut out);
+        }
+      | Extern { declaration: written } => {
+          let mut members: Vec<ItemsMember> = Vec.new();
+          let mut at = 0;
+
+          while (at < Vec.len(written.items)) {
+            let item: View<ExternItem> = written.items[at];
+
+            match (item) {
+              | Function { function: externFunction } => {
+                  insertMember(mut members, ItemsMember.Other { span: externFunction.span });
+                }
+              | Data { data: externData } => {
+                  insertMember(mut members, ItemsMember.Other { span: externData.span });
+                }
+            };
+
+            at = at + 1;
+          }
+
+          this.members(module, members, Blanks.Members, mut out);
+        }
+    };
+  }
+
+  let attributes(mut this, end: usize, mut out: Vec<Doc>): unit {
+    while (this.cursor + 1 < end && this.isSymbol(this.cursor, Symbol.At)) {
+      this.to(this.cursor + 2, mut out);
+
+      if (this.isSymbol(this.cursor, Symbol.LeftParen)) {
+        let close = this.matching(this.cursor);
+        this.to(close + 1, mut out);
+      }
+
+      this.line(Doc.Hard, mut out);
+    }
+  }
+
+  let find(this, symbol: Symbol, end: usize): Option<usize> {
+    let stop = Math.min(end, Vec.len(this.tokens));
+    let mut at = this.cursor;
+
+    while (at < stop) {
+      if (this.isSymbol(at, symbol)) {
+        return Option.Some { value: at };
+      }
+
+      at = at + 1;
+    }
+
+    return Option.None;
+  }
+
+  let function(mut this, function: Function, end: Option<usize>, mut out: Vec<Doc>): unit {
+    let mut stop = this.first(function.span.end);
+
+    if (end is .Some { value: given }) {
+      stop = given;
+    }
+
+    let body: View<Option<Block>> = function.body;
+
+    if (Option.isSome(function.testName) && Option.isSome(function.body)) {
+      // `test "name" { … }` (05 §13.08): no parameters, never one line.
+      if (body is .Some { value: testBody }) {
+        let open = this.first(testBody.span.start);
+        this.to(open, mut out);
+        this.block(testBody, mut out);
+      }
+
+      return;
+    }
+
+    let .Some(open) = this.parametersOpen(stop) else {
+      this.to(stop, mut out);
+      return;
+    };
+
+    this.to(open, mut out);
+    this.parameters(open, mut out);
+    let mut signatureEnd = stop;
+
+    if (body is .Some { value: bodyBlock }) {
+      signatureEnd = this.first(bodyBlock.span.start);
+    }
+
+    let mut whereAt: Option<usize> = Option.None;
+
+    if (Vec.len(function.whereClause) > 0) {
+      let predicate = this.first(function.whereClause[0].span.start);
+      let mut before = 0;
+
+      if (predicate > 0) {
+        before = predicate - 1;
+      }
+
+      if (this.isKeyword(before, Keyword.Where)) {
+        whereAt = Option.Some { value: before };
+      }
+    }
+
+    if (whereAt is .Some { value: whereToken }) {
+      this.to(whereToken, mut out);
+      this.indentStart();
+      let mut docs: Vec<Doc> = Vec.new();
+      this.line(Doc.Hard, mut docs);
+      this.to(signatureEnd, mut docs);
+      let clause = this.indentEnd(move docs);
+      Vec.push(mut out, move clause);
+    }
+    else {
+      this.to(signatureEnd, mut out);
+    }
+
+    if (body is .Some { value: written }) {
+      this.functionBody(written, mut out);
+    }
+  }
+
+  let parametersOpen(this, end: usize): Option<usize> {
+    let mut at = this.cursor;
+    let mut foundLet = false;
+
+    while (!foundLet && at < end) {
+      if (this.isKeyword(at, Keyword.Let)) {
+        foundLet = true;
+      }
+      else {
+        at = at + 1;
+      }
+    }
+
+    if (!foundLet) {
+      return Option.None;
+    }
+
+    at = at + 1;
+
+    if (this.isKeyword(at, Keyword.Rec)) {
+      at = at + 1;
+    }
+
+    at = at + 1;
+
+    if (this.isSymbol(at, Symbol.Less)) {
+      at = this.matching(at) + 1;
+    }
+
+    if (at < end && this.isSymbol(at, Symbol.LeftParen)) {
+      return Option.Some { value: at };
+    }
+
+    return Option.None;
+  }
+
+  let parameters(mut this, open: usize, mut out: Vec<Doc>): unit {
+    let close = this.matching(open);
+    let mut group: Vec<Doc> = Vec.new();
+    this.emit(open, mut group);
+
+    if (close > open + 1) {
+      let commas = this.topCommas(open + 1, close);
+      this.indentStart();
+      let mut docs: Vec<Doc> = Vec.new();
+      this.line(Doc.Soft, mut docs);
+      let mut index = 0;
+
+      while (index < Vec.len(commas)) {
+        this.to(commas[index] + 1, mut docs);
+        this.line(Doc.Line, mut docs);
+        index = index + 1;
+      }
+
+      this.to(close, mut docs);
+      let inner = this.indentEnd(move docs);
+      Vec.push(mut group, move inner);
+      this.line(Doc.Soft, mut group);
+    }
+
+    this.to(close, mut group);
+    this.emit(close, mut group);
+    Vec.push(mut out, Doc.group(move group, Fit.Never));
+  }
+
+  let topCommas(this, start: usize, end: usize): Vec<usize> {
+    let mut commas: Vec<usize> = Vec.new();
+    let mut at = start;
+
+    while (at < end) {
+      if (
+        this.isSymbol(at, Symbol.LeftParen)
+          || this.isSymbol(at, Symbol.LeftBracket)
+          || this.isSymbol(at, Symbol.LeftBrace)
+      ) {
+        at = this.matching(at);
+      }
+      else if (this.isSymbol(at, Symbol.Less) && this.roles.role[at] != Role.Binary) {
+        at = this.matching(at);
+      }
+      else if (this.isSymbol(at, Symbol.Comma) && !this.roles.skip[at]) {
+        Vec.push(mut commas, at);
+      }
+
+      at = at + 1;
+    }
+
+    return commas;
+  }
+
+  let typeDeclaration(mut this, ty: TypeDeclaration, end: usize, mut out: Vec<Doc>): unit {
+    let definition: View<TypeDefinition> = ty.definition;
+
+    match (definition) {
+      | Record { fields } => {
+          if (this.find(Symbol.LeftBrace, end) is .Some { value: open }) {
+            this.to(open, mut out);
+            this.fields(fields, open, mut out);
+          }
+        }
+      | Schema { fields } => {
+          if (this.find(Symbol.LeftBrace, end) is .Some { value: open }) {
+            this.to(open, mut out);
+            this.fields(fields, open, mut out);
+          }
+        }
+      | Union { variants } => {
+          let .Some(first) = this.find(Symbol.Pipe, end) else {
+            return;
+          };
+
+          this.to(first, mut out);
+          let mut spans: Vec<Span> = Vec.new();
+          let mut at = 0;
+
+          while (at < Vec.len(variants)) {
+            Vec.push(mut spans, variants[at].span);
+            at = at + 1;
+          }
+
+          this.indentStart();
+          let mut docs: Vec<Doc> = Vec.new();
+          this.line(Doc.Hard, mut docs);
+          let ends = this.ends(spans, end);
+          let mut pieces: Vec<BuildPiece> = Vec.new();
+          at = 0;
+
+          while (at < Vec.len(ends)) {
+            let (lead, blankBefore) = this.pieceBegin();
+            Vec.push(mut pieces, this.pieceEnd(ends[at], Vec.new(), move lead, blankBefore));
+            at = at + 1;
+          }
+
+          Vec.extend(mut docs, Builder.join(move pieces, Blanks.None));
+          let list = this.indentEnd(move docs);
+          Vec.push(mut out, move list);
+        }
+      // `nominal T` and an alias's type stay on the declaration's line.
+      | Nominal { ty: nominalType } => {
+        }
+      | Alias { ty: aliasedType } => {
+        }
+    };
+  }
+
+  let fields(mut this, fields: Vec<FieldDeclaration>, open: usize, mut out: Vec<Doc>): unit {
+    let close = this.matching(open);
+    this.emit(open, mut out);
+    let mut spans: Vec<Span> = Vec.new();
+    let mut at = 0;
+
+    while (at < Vec.len(fields)) {
+      Vec.push(mut spans, fields[at].span);
+      at = at + 1;
+    }
+
+    if (this.bodyEmpty(Vec.len(spans), close, mut out)) {
+      return;
+    }
+
+    this.indentStart();
+    let mut docs: Vec<Doc> = Vec.new();
+    this.line(Doc.Hard, mut docs);
+    let ends = this.ends(spans, close);
+    let mut pieces: Vec<BuildPiece> = Vec.new();
+    at = 0;
+
+    while (at < Vec.len(ends)) {
+      let end = ends[at];
+      let (lead, blankBefore) = this.pieceBegin();
+      let mut item: Vec<Doc> = Vec.new();
+      this.attributes(end, mut item);
+      this.to(end, mut item);
+
+      if (!this.isSymbol(end - 1, Symbol.Semicolon)) {
+        Vec.push(mut item, Doc.Text { text: String.from(";") });
+      }
+
+      Vec.push(mut pieces, this.pieceEnd(end, move item, move lead, blankBefore));
+      at = at + 1;
+    }
+
+    Vec.extend(mut docs, Builder.join(move pieces, Blanks.Members));
+    this.endComments(close, mut docs);
+    this.bodyEnd(move docs, close, mut out);
+  }
+
+  let bodyEmpty(mut this, count: usize, close: usize, mut out: Vec<Doc>): bool {
+    if (count == 0) {
+      let mut before = 0;
+
+      if (this.cursor > 0) {
+        before = this.cursor - 1;
+      }
+
+      let inside = Span { start: this.tokens[before].span.end; end: this.tokens[close].span.start };
+
+      if (!this.hasCommentIn(inside)) {
+        this.to(close, mut out);
+        this.emit(close, mut out);
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  let bodyEnd(mut this, move docs: Vec<Doc>, close: usize, mut out: Vec<Doc>): unit {
+    let inner = this.indentEnd(move docs);
+    Vec.push(mut out, move inner);
+    this.line(Doc.Hard, mut out);
+    this.emit(close, mut out);
+  }
+
+  let members(mut this, module: Module, members: Vec<ItemsMember>, blanks: Blanks, mut out: Vec<Doc>): unit {
+    let .Some(open) = this.find(Symbol.LeftBrace, Vec.len(this.tokens)) else {
+      return;
+    };
+
+    this.to(open, mut out);
+    let close = this.matching(open);
+    this.emit(open, mut out);
+    let mut spans: Vec<Span> = Vec.new();
+    let mut at = 0;
+
+    while (at < Vec.len(members)) {
+      Vec.push(mut spans, memberSpan(members[at]));
+      at = at + 1;
+    }
+
+    if (this.bodyEmpty(Vec.len(spans), close, mut out)) {
+      return;
+    }
+
+    this.indentStart();
+    let mut docs: Vec<Doc> = Vec.new();
+    this.line(Doc.Hard, mut docs);
+    let ends = this.ends(spans, close);
+    let mut pieces: Vec<BuildPiece> = Vec.new();
+    at = 0;
+
+    while (at < Vec.len(ends)) {
+      let end = ends[at];
+      let (lead, blankBefore) = this.pieceBegin();
+      let mut item: Vec<Doc> = Vec.new();
+      this.attributes(end, mut item);
+      let member: View<ItemsMember> = members[at];
+
+      match (member) {
+        | Function { span } => {
+            this.functionMember(module, span, end, mut item);
+          }
+        | Other { span } => {
+            this.to(end, mut item);
+          }
+        | Section { span } => {
+            this.sectionMember(module, span, end, mut item);
+          }
+      };
+
+      Vec.push(mut pieces, this.pieceEnd(end, move item, move lead, blankBefore));
+      at = at + 1;
+    }
+
+    Vec.extend(mut docs, Builder.join(move pieces, blanks));
+    this.endComments(close, mut docs);
+    this.bodyEnd(move docs, close, mut out);
+  }
+
+  let functionMember(mut this, module: Module, span: Span, end: usize, mut out: Vec<Doc>): unit {
+    let mut done = false;
+    let mut index = 0;
+
+    while (!done && index < Vec.len(module.declarations)) {
+      let kind: View<DeclarationKind> = module.declarations[index].kind;
+
+      if (kind is .Impl { declaration: implBlock }) {
+        let mut at = 0;
+
+        while (!done && at < Vec.len(implBlock.methods)) {
+          if (sameSpan(implBlock.methods[at].span, span)) {
+            this.function(implBlock.methods[at], Option.Some { value: end }, mut out);
+            done = true;
+          }
+
+          at = at + 1;
+        }
+      }
+      else if (kind is .Trait { declaration: traitBlock }) {
+        let mut at = 0;
+
+        while (!done && at < Vec.len(traitBlock.methods)) {
+          if (sameSpan(traitBlock.methods[at].span, span)) {
+            this.function(traitBlock.methods[at], Option.Some { value: end }, mut out);
+            done = true;
+          }
+
+          at = at + 1;
+        }
+      }
+
+      index = index + 1;
+    }
+  }
+
+  let sectionMember(mut this, module: Module, span: Span, end: usize, mut out: Vec<Doc>): unit {
+    let mut done = false;
+    let mut index = 0;
+
+    while (!done && index < Vec.len(module.declarations)) {
+      let kind: View<DeclarationKind> = module.declarations[index].kind;
+
+      if (kind is .Impl { declaration: implBlock }) {
+        if (implBlock.section && sameSpan(implBlock.span, span)) {
+          this.section(implBlock, module, end, mut out);
+          done = true;
+        }
+      }
+
+      index = index + 1;
+    }
+  }
+
+  let section(mut this, section: ImplDeclaration, module: Module, end: usize, mut out: Vec<Doc>): unit {
+    let braced = Option.isSome(this.find(Symbol.LeftBrace, end));
+
+    if (!braced) {
+      this.to(end, mut out);
+      return;
+    }
+
+    let mut members: Vec<ItemsMember> = Vec.new();
+    let mut at = 0;
+
+    while (at < Vec.len(section.methods)) {
+      insertMember(mut members, ItemsMember.Function { span: section.methods[at].span });
+      at = at + 1;
+    }
+
+    at = 0;
+
+    while (at < Vec.len(section.associatedTypes)) {
+      insertMember(mut members, ItemsMember.Other { span: section.associatedTypes[at].span });
+      at = at + 1;
+    }
+
+    this.members(module, members, Blanks.Members, mut out);
+    this.to(end, mut out);
+  }
+
+  let importDeclaration(mut this, statement: ImportDeclaration, end: usize, mut out: Vec<Doc>): unit {
+    let .Some(open) = this.find(Symbol.LeftParen, end) else {
+      return;
+    };
+
+    let close = this.matching(open);
+    let inside = Span { start: this.tokens[open].span.end; end: this.tokens[close].span.start };
+
+    if (Vec.len(statement.items) == 0 || this.hasCommentIn(inside)) {
+      return;
+    }
+
+    this.to(open + 1, mut out);
+    let mut items: Vec<ImportText> = Vec.new();
+    let mut at = 0;
+
+    while (at < Vec.len(statement.items)) {
+      let (start, stop) = this.range(statement.items[at].span);
+      Vec.push(mut items, ImportText {
+        name: statement.items[at].name.clone();
+        text: this.flat(start, stop);
+      });
+      at = at + 1;
+    }
+
+    Vec.sortBy(mut items, (item) => item.name.clone());
+    let mut joined = String.new();
+    at = 0;
+
+    while (at < Vec.len(items)) {
+      if (at > 0) {
+        String.push(mut joined, ", ");
+      }
+
+      String.push(mut joined, items[at].text);
+      at = at + 1;
+    }
+
+    Vec.push(mut out, Doc.Text { text: joined });
+    this.cursor = close;
+    this.last = Last.Comment;
+  }
+
+  let flat(this, start: usize, end: usize): String {
+    let mut text = String.new();
+    let mut hasPrevious = false;
+    let mut previous = 0;
+    let mut at = start;
+
+    while (at < end) {
+      if (!this.roles.skip[at]) {
+        if (hasPrevious && this.space(previous, at)) {
+          String.push(mut text, " ");
+        }
+
+        let word = this.tokenText(at);
+        String.push(mut text, word);
+        hasPrevious = true;
+        previous = at;
+      }
+
+      at = at + 1;
+    }
+
+    return text;
+  }
+}

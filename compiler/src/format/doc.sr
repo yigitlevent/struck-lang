@@ -1,0 +1,482 @@
+// The document a file is laid out as, and the printer that turns it into
+// text within 100 columns (06 §15.15).
+
+// The width a line may have.
+export let width(): usize { return 100; }
+
+// The columns one level of indentation takes.
+export let indent(): usize { return 2; }
+
+// The width of the `| ` that starts every arm.
+let armLead(): usize { return 2; }
+
+// Whether the docs hold a forced line break.
+export let hasHard(docs: Vec<Doc>): bool {
+  let mut found = false;
+
+  for (let doc in docs) {
+    if (doc.hard()) {
+      found = true;
+    }
+  }
+
+  return found;
+}
+
+impl Doc = {
+  let hard(this): bool {
+    return match (this) {
+      | Text { text }            => { text.contains("\n") }
+      | Trail { text: _ }        => { false }
+      | Line                     => { false }
+      | Soft                     => { false }
+      | Hard                     => { true }
+      | Blank                    => { true }
+      | IfBreak { broken, flat } => { broken.hard() || flat.hard() }
+      | Indent { docs: _, hard } => { hard }
+      | Group { docs: _, fit: _, hard } => { hard }
+      | Arms { arms: _, hard }   => { hard }
+    };
+  }
+
+  let indent(move docs: Vec<Doc>): Doc {
+    let hard = hasHard(docs);
+    return Doc.Indent { docs: docs; hard: hard };
+  }
+
+  let group(move docs: Vec<Doc>, fit: Fit): Doc {
+    let hard = hasHard(docs);
+    return Doc.Group { docs: docs; fit: fit; hard: hard };
+  }
+
+  let arms(move arms: Vec<Arm>): Doc {
+    let mut hard = false;
+
+    for (let arm in arms) {
+      if (hasHard(arm.body) || hasHard(arm.trail)) {
+        hard = true;
+      }
+    }
+
+    return Doc.Arms { arms: arms; hard: hard };
+  }
+}
+
+let blankNode(kind: NodeKind): Node {
+  return Node {
+    kind: kind;
+    text: String.new();
+    total: 0;
+    first: 0;
+    multiline: false;
+    kids: Vec.new();
+    fit: Fit.Never;
+    hard: false;
+    arms: Vec.new()
+  };
+}
+
+// The document `doc` as nodes at the end of `arena`; its number.
+let flatten(mut arena: Vec<Node>, doc: Doc): usize {
+  let mut node = blankNode(NodeKind.Hard);
+
+  match (doc) {
+    | Text { text } => {
+        node.kind = NodeKind.Text;
+        node.text = String.from(text);
+        let mut seen = false;
+
+        for (let c in String.chars(text)) {
+          if (c == '\n') {
+            seen = true;
+          }
+          else if (!seen) {
+            node.first = node.first + 1;
+          }
+
+          node.total = node.total + 1;
+        }
+
+        node.multiline = seen;
+      }
+    | Trail { text } => {
+        node.kind = NodeKind.Trail;
+        node.text = String.from(text);
+      }
+    | Line => {
+        node.kind = NodeKind.Line;
+      }
+    | Soft => {
+        node.kind = NodeKind.Soft;
+      }
+    | Hard => {
+        node.kind = NodeKind.Hard;
+      }
+    | Blank => {
+        node.kind = NodeKind.Blank;
+      }
+    | IfBreak { broken, flat } => {
+        node.kind = NodeKind.IfBreak;
+        Vec.push(mut node.kids, flatten(mut arena, broken));
+        Vec.push(mut node.kids, flatten(mut arena, flat));
+      }
+    | Indent { docs, hard } => {
+        node.kind = NodeKind.Indent;
+        node.kids = flattenAll(mut arena, docs);
+        node.hard = hard;
+      }
+    | Group { docs, fit, hard } => {
+        node.kind = NodeKind.Group;
+        node.kids = flattenAll(mut arena, docs);
+        node.fit = fit;
+        node.hard = hard;
+      }
+    | Arms { arms, hard } => {
+        node.kind = NodeKind.Arms;
+        node.hard = hard;
+
+        for (let arm in arms) {
+          let lead = flattenAll(mut arena, arm.lead);
+          let pattern = flattenAll(mut arena, arm.pattern);
+          let body = flattenAll(mut arena, arm.body);
+          let trail = flattenAll(mut arena, arm.trail);
+
+          Vec.push(mut node.arms, ArmNode {
+            lead: lead;
+            pattern: pattern;
+            last: arm.last;
+            body: body;
+            trail: trail
+          });
+        }
+      }
+  };
+
+  Vec.push(mut arena, move node);
+  return Vec.len(arena) - 1;
+}
+
+let flattenAll(mut arena: Vec<Node>, docs: Vec<Doc>): Vec<usize> {
+  let mut ids: Vec<usize> = Vec.new();
+
+  for (let doc in docs) {
+    Vec.push(mut ids, flatten(mut arena, doc));
+  }
+
+  return ids;
+}
+
+// Puts `ids` on the stack so the first is on top.
+let pushAll(mut stack: Vec<Frame>, ids: Vec<usize>, level: usize, mode: DocMode): unit {
+  let mut at = Vec.len(ids);
+
+  while (at > 0) {
+    at = at - 1;
+    Vec.push(mut stack, Frame { indent: level; mode: mode; id: ids[at] });
+  }
+}
+
+// Prints `docs` with the first line at column `start`, the indentation
+// included.
+export let render(docs: Vec<Doc>, start: usize): String {
+  let mut arena: Vec<Node> = Vec.new();
+  let hardId = flatten(mut arena, Doc.Hard);
+  let roots = flattenAll(mut arena, docs);
+
+  let mut printer = DocPrinter { out: String.new(); col: 0; lineEmpty: true; pending: 0 };
+  printer.reindent(start);
+
+  // What follows an arm's body: a line break.
+  let mut hardRest: Vec<Frame> = Vec.new();
+  Vec.push(mut hardRest, Frame { indent: 0; mode: DocMode.Break; id: hardId });
+
+  let mut stack: Vec<Frame> = Vec.new();
+  pushAll(mut stack, roots, start, DocMode.Break);
+
+  while (Vec.len(stack) > 0) {
+    let frame = Vec.remove(mut stack, Vec.len(stack) - 1);
+    let node: View<Node> = arena[frame.id];
+    let kind: NodeKind = node.kind;
+    let level = frame.indent;
+    let mode = frame.mode;
+
+    match (kind) {
+      | Text => {
+          printer.text(node.text);
+        }
+      | Trail => {
+          printer.text(node.text);
+        }
+      | Line => {
+          match (mode) {
+            | Flat  => { printer.text(" "); }
+            | Break => { printer.hard(level); }
+          };
+        }
+      | Soft => {
+          if (mode == DocMode.Break) {
+            printer.hard(level);
+          }
+        }
+      | Hard => {
+          printer.hard(level);
+        }
+      | Blank => {
+          printer.newline(level);
+        }
+      | IfBreak => {
+          let mut chosen = node.kids[1];
+
+          if (mode == DocMode.Break) {
+            chosen = node.kids[0];
+          }
+
+          Vec.push(mut stack, Frame { indent: level; mode: mode; id: chosen });
+        }
+      | Indent => {
+          pushAll(mut stack, node.kids, level + indent(), mode);
+        }
+      | Group => {
+          let mut flat = true;
+
+          if (mode == DocMode.Break) {
+            flat = !node.hard;
+
+            if (flat) {
+              match (node.fit) {
+                | Never => {}
+                | Width => { flat = printer.fits(arena, node.kids, stack); }
+              };
+            }
+          }
+
+          let mut inner: DocMode = DocMode.Break;
+
+          if (flat) {
+            inner = DocMode.Flat;
+          }
+
+          pushAll(mut stack, node.kids, level, inner);
+        }
+      | Arms => {
+          let mut flat = !node.hard;
+
+          for (let arm in node.arms) {
+            if (flat && !printer.fitsAt(printer.col + arm.last, arena, arm.body, hardRest)) {
+              flat = false;
+            }
+          }
+
+          let mut inner: DocMode = DocMode.Break;
+
+          if (flat) {
+            inner = DocMode.Flat;
+          }
+
+          let mut at = Vec.len(node.arms);
+
+          while (at > 0) {
+            at = at - 1;
+            let arm: View<ArmNode> = node.arms[at];
+            pushAll(mut stack, arm.trail, level, inner);
+            // A body's lines indent from the pattern, past the arm's `| `
+            // (06 §15.15 "`match`").
+            pushAll(mut stack, arm.body, level + armLead(), inner);
+            pushAll(mut stack, arm.pattern, level, inner);
+            pushAll(mut stack, arm.lead, level, DocMode.Break);
+
+            if (at > 0) {
+              Vec.push(mut stack, Frame { indent: level; mode: DocMode.Break; id: hardId });
+            }
+          }
+        }
+    };
+  }
+
+  return printer.finish();
+}
+
+impl DocPrinter = {
+  let text(mut this, text: str): unit {
+    let size = String.len(text);
+
+    if (size == 0) {
+      return;
+    }
+
+    let mut trailing: usize = 0;
+
+    while (trailing < size && String.byteAt(text, size - 1 - trailing) == 32) {
+      trailing = trailing + 1;
+    }
+
+    let kept = size - trailing;
+
+    if (kept > 0) {
+      this.flush();
+
+      match (text.slice(0, kept)) {
+        | Some { value } => { String.push(mut this.out, value); }
+        | None           => {}
+      };
+
+      this.pending = trailing;
+    }
+    else {
+      this.pending = this.pending + trailing;
+    }
+
+    let mut col = this.col;
+
+    for (let c in String.chars(text)) {
+      if (c == '\n') {
+        col = 0;
+      }
+      else {
+        col = col + 1;
+      }
+    }
+
+    this.col = col;
+    this.lineEmpty = false;
+  }
+
+  // Writes the spaces that wait at the end of the output.
+  let flush(mut this): unit {
+    if (this.pending > 0) {
+      let spaces = String.padLeft("", this.pending);
+      String.push(mut this.out, spaces);
+      this.pending = 0;
+    }
+  }
+
+  // Drops the spaces at the end of the output.
+  let trimLineEnd(mut this): unit {
+    this.pending = 0;
+  }
+
+  let reindent(mut this, level: usize): unit {
+    this.trimLineEnd();
+    this.pending = level;
+    this.col = level;
+  }
+
+  let hard(mut this, level: usize): unit {
+    if (this.lineEmpty) {
+      this.reindent(level);
+    }
+    else {
+      this.newline(level);
+    }
+  }
+
+  let newline(mut this, level: usize): unit {
+    this.trimLineEnd();
+    String.push(mut this.out, "\n");
+    this.reindent(level);
+    this.lineEmpty = true;
+  }
+
+  let fits(this, arena: Vec<Node>, docs: Vec<usize>, rest: Vec<Frame>): bool {
+    return this.fitsAt(this.col, arena, docs, rest);
+  }
+
+  let fitsAt(this, col: usize, arena: Vec<Node>, docs: Vec<usize>, rest: Vec<Frame>): bool {
+    // The columns used so far; past the width, it doesn't fit.
+    let mut used = col;
+    let mut local: Vec<Frame> = Vec.new();
+    pushAll(mut local, docs, 0, DocMode.Flat);
+    let mut nextRest = Vec.len(rest);
+    let mut decided = false;
+    let mut answer = true;
+
+    while (!decided) {
+      if (used > width()) {
+        decided = true;
+        answer = false;
+      }
+      else {
+        let mut next: Option<Frame> = Option.None;
+
+        if (Vec.len(local) > 0) {
+          next = Option.Some { value: Vec.remove(mut local, Vec.len(local) - 1) };
+        }
+        else if (nextRest > 0) {
+          nextRest = nextRest - 1;
+          next = Option.Some { value: rest[nextRest] };
+        }
+
+        match (next) {
+          | None => {
+              decided = true;
+            }
+          | Some { value: frame } => {
+              let node: View<Node> = arena[frame.id];
+              let kind: NodeKind = node.kind;
+              let mode = frame.mode;
+
+              match (kind) {
+                | Text => {
+                    if (node.multiline) {
+                      decided = true;
+                      answer = used + node.first <= width();
+                    }
+                    else {
+                      used = used + node.total;
+                    }
+                  }
+                | Trail => {}
+                | Line => {
+                    match (mode) {
+                      | Flat  => { used = used + 1; }
+                      | Break => { decided = true; }
+                    };
+                  }
+                | Soft => {
+                    if (mode == DocMode.Break) {
+                      decided = true;
+                    }
+                  }
+                | Hard => {
+                    decided = true;
+                  }
+                | Blank => {
+                    decided = true;
+                  }
+                | Arms => {
+                    decided = true;
+                  }
+                | IfBreak => {
+                    let mut chosen = node.kids[1];
+
+                    if (mode == DocMode.Break) {
+                      chosen = node.kids[0];
+                    }
+
+                    Vec.push(mut local, Frame { indent: 0; mode: mode; id: chosen });
+                  }
+                | Indent => {
+                    pushAll(mut local, node.kids, 0, mode);
+                  }
+                | Group => {
+                    let mut inner = mode;
+
+                    if (node.hard) {
+                      inner = DocMode.Break;
+                    }
+
+                    pushAll(mut local, node.kids, 0, inner);
+                  }
+              };
+            }
+        };
+      }
+    }
+
+    return answer;
+  }
+
+  let finish(this): String {
+    return String.from(this.out);
+  }
+}

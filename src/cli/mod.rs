@@ -217,8 +217,8 @@ enum Command {
     /// `== <file>` line, as `compiler/`'s `stage` command does (tests only)
     #[command(hide = true)]
     Stage {
-        /// The last stage: `lex`, `parse`, or `project`, which reads
-        /// project folders
+        /// The last stage: `lex`, `parse`, `format`, or `project` or
+        /// `resolve`, which read project folders
         name: String,
         /// The input files, or project folders
         files: Vec<PathBuf>,
@@ -314,9 +314,14 @@ pub fn main() -> ExitCode {
 fn stage(name: &str, files: &[PathBuf]) -> ExitCode {
     for file in files {
         let path = file.display().to_string();
-        // The project loader's stage reads a project's folder.
-        if name == "project" {
-            let printed = crate::driver::stage::project_text(file);
+        // The project loader's and the resolver's stages read a project's
+        // folder.
+        if name == "project" || name == "resolve" {
+            let printed = if name == "project" {
+                crate::driver::stage::project_text(file)
+            } else {
+                crate::driver::on_large_stack(|| crate::driver::stage::resolve_text(file))
+            };
             write_stdout(format_args!("== {path}\n{printed}\n"));
             continue;
         }

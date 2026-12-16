@@ -1752,3 +1752,54 @@ fn rejects_a_wrong_case_name_in_the_prelude() {
         resolved.diagnostics
     );
 }
+
+mod sweep {
+    /// Every test of the resolver has a counterpart in `compiler/tests/`
+    /// (04 §11.01.01).
+    #[test]
+    fn accepts_a_struck_counterpart_of_every_resolver_test() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let read = |path: &str| std::fs::read_to_string(root.join(path)).unwrap();
+        let rust = [
+            read("src/resolver/tests/mod.rs"),
+            read("src/resolver/tests/testing.rs"),
+            read("src/resolver/tests/when_sections.rs"),
+        ];
+        let struck = [
+            read("compiler/tests/resolver.tests.sr"),
+            read("compiler/tests/resolver/testing.tests.sr"),
+            read("compiler/tests/resolver/when_sections.tests.sr"),
+        ];
+        let rust: Vec<&str> = rust.iter().map(String::as_str).collect();
+        let struck: Vec<&str> = struck.iter().map(String::as_str).collect();
+        let missing = crate::driver::stage_compare::missing_counterparts(&rust, &struck);
+        assert!(
+            missing.is_empty(),
+            "tests with no Struck counterpart: {missing:?}"
+        );
+    }
+
+    use crate::driver::stage::resolve_text;
+    use crate::driver::stage_compare::{compare_projects, project_inputs, struck_compiler};
+
+    /// The Struck resolver of `compiler/` (04 §11.01.01), built natively,
+    /// gives the symbols, references and diagnostics of this one on every
+    /// conformance fixture, package and example and on `compiler/`.
+    #[test]
+    fn accepts_the_struck_resolver_equal_to_this_one() {
+        let Some(compiler) = struck_compiler("-O0") else {
+            return;
+        };
+        let roots = project_inputs();
+        let failures = compare_projects(&compiler.path, "resolve", &roots, |root| {
+            crate::driver::on_large_stack(|| resolve_text(root))
+        });
+        assert!(
+            failures.is_empty(),
+            "the Struck resolver differs on {} of {} projects:\n{}",
+            failures.len(),
+            roots.len(),
+            failures.join("\n")
+        );
+    }
+}

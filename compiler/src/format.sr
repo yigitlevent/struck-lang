@@ -1,0 +1,549 @@
+import driver:tree_text(treeText);
+import format:doc(render);
+import format:roles(roles);
+import lexer(lex);
+import parser(parse);
+import project:known(isPlaceholderBody, isRedundantDerive);
+
+// The formatter (06 §15.15): one layout for `.sr` and `.srd` files, without
+// options. It prints the file's own tokens in order; the syntax tree decides
+// where lines break and how far they indent.
+
+// The file's text in the canonical layout.
+export let format(source: SourceFile): Result<String, FormatError> {
+  let parsed = parse(source, lex(source));
+  let mut errors: Vec<Diagnostic> = Vec.new();
+  let mut found = parsed.diagnostics;
+
+  for (let diagnostic in Vec.drain(mut found)) {
+    if (diagnostic.severity == Severity.Error) {
+      Vec.push(mut errors, move diagnostic);
+    }
+  }
+
+  if (Vec.len(errors) > 0) {
+    return Result.Err { error: FormatError.Syntax { diagnostics: errors } };
+  }
+
+  // A redundant `@effects` or `@derive` goes first; the rest is laid out
+  // from the text without it, and checked against that text's tree.
+  let stripped = withoutRedundantAttributes(source, parsed.tree);
+
+  if (stripped is .Some { value: text }) {
+    let .Ok { value: file } = SourceFile.new(String.from(source.path()), text.clone()) else {
+      return Result.Err { error: FormatError.Mismatch { message: String.from("the file is too large") } };
+    };
+
+    let reparsed = parse(file, lex(file));
+    return formatChecked(file, reparsed.tree);
+  }
+
+  return formatChecked(source, parsed.tree);
+}
+
+// The layout of `source`, whose tree is `module`, checked against it.
+let formatChecked(source: SourceFile, module: Module): Result<String, FormatError> {
+  let lexical = lex(source);
+  let input = commentTexts(source.text(), lexical.comments);
+  let text = layout(source, move lexical, module);
+
+  match (verify(source, module, text, input)) {
+    | Ok { value: _ } => {}
+    | Err { error } => {
+        return Result.Err { error: error };
+      }
+  };
+
+  return Result.Ok { value: text };
+}
+
+// The index after the white space that starts at `end`.
+let throughSpace(text: str, end: usize): usize {
+  let size = String.len(text);
+  let mut at = end;
+
+  while (at < size && isAsciiWhitespace(String.byteAt(text, at))) {
+    at = at + 1;
+  }
+
+  return at;
+}
+
+let isAsciiWhitespace(byte: u8): bool {
+  return byte == 32 || byte == 9 || byte == 10 || byte == 12 || byte == 13;
+}
+
+// The part of `text` from `start` to `end`; empty when it isn't one.
+let textSlice(text: str, start: usize, end: usize): String {
+  return match (text.slice(start, end)) {
+    | Some { value } => { String.from(value) }
+    | None           => { String.new() }
+  };
+}
+
+// The edit that removes `span` and the white space after it.
+let removal(text: str, span: Span): Edit {
+  return Edit {
+    start: usize.fromLossy(span.start);
+    end: throughSpace(text, usize.fromLossy(span.end));
+    replacement: String.new()
+  };
+}
+
+let smallest(a: u32, b: u32): u32 {
+  if (a < b) {
+    return a;
+  }
+
+  return b;
+}
+
+// The index of the last `)` before `before`.
+let lastCloseParen(text: str, before: usize): Option<usize> {
+  let mut at = before;
+
+  while (at > 0) {
+    at = at - 1;
+
+    if (String.byteAt(text, at) == 41) {
+      return Option.Some { value: at };
+    }
+  }
+
+  return Option.None;
+}
+
+// The text of a file without its redundant attributes, or `None` when
+// it has none (06 §15.15 rule 3):
+// - in a `.sr` file, the `@effects` its functions with a body state:
+//   their effects are computed (03 §09.03.01). A trait's methods,
+//   `extern` items and every `.srd` signature keep theirs, and so does a
+//   placeholder body, whose stated set is the only one (04 §11.02);
+// - a `@derive` naming only traits a type has from its parts (W0005,
+//   01 §05.04.07);
+// - in a `.srd` file, each method signature a `when` section writes, with
+//   its attributes: the trait gives it (W0007, 01 §05.04.06). A section
+//   left with nothing between its braces becomes `when Trait;`;
+// - in a `.sr` file, the types and modes a `when` section's body writes
+//   for its parameters, and its result type: the trait gives them (W0009,
+//   01 §05.04.06). A `move mut` parameter is kept as written.
+//
+// The space after each removed attribute goes with it, as the W0006 and
+// W0005 repairs remove it.
+let withoutRedundantAttributes(source: SourceFile, module: Module): Option<String> {
+  let inSource = source.path().endsWith(".sr");
+  let text = source.text();
+  let mut spans: Vec<Edit> = Vec.new();
+
+  for (let declaration in module.declarations) {
+    let kind: View<DeclarationKind> = declaration.kind;
+
+    match (kind) {
+      // A method body states none: its effects are the `.srd` signature's.
+      | Function { function } => {
+          if (inSource && function.effects is .Some { value: effects } && Option.isSome(function.body) && !isPlaceholderBody(function)) {
+            Vec.push(mut spans, removal(text, effects.span));
+          }
+        }
+      | Type { declaration: _ } => {
+          for (let attribute in declaration.attributes) {
+            if (isRedundantDerive(attribute)) {
+              Vec.push(mut spans, removal(text, attribute.span));
+            }
+          }
+        }
+      | Impl { declaration: section } => {
+          if (!inSource && section.section) {
+            sectionSignatures(mut spans, text, section);
+          }
+          else if (inSource && section.section) {
+            sectionBodies(mut spans, text, section);
+          }
+        }
+      | Binding { binding: _ } => {}
+      | Trait { declaration: _ } => {}
+      | Import { declaration: _ } => {}
+      | Extern { declaration: _ } => {}
+    };
+  }
+
+  if (Vec.len(spans) == 0) {
+    return Option.None;
+  }
+
+  Vec.sortBy(mut spans, (edit) => (edit.start, edit.end, edit.replacement.clone()));
+  let mut out = String.new();
+  let mut at: usize = 0;
+
+  for (let edit in spans) {
+    String.push(mut out, textSlice(text, at, edit.start));
+    String.push(mut out, edit.replacement);
+    at = edit.end;
+  }
+
+  String.push(mut out, textSlice(text, at, String.len(text)));
+  return Option.Some { value: out };
+}
+
+// The edits for a `when` section of a `.srd` file: its signatures go, or
+// the whole section becomes `when Trait;`.
+let sectionSignatures(mut spans: Vec<Edit>, text: str, section: ImplDeclaration): unit {
+  let written: View<Option<TypeExpression>> = section.traitRef;
+  let .Some { value: traitRef } = written else { return; };
+
+  if (Vec.len(section.methods) == 0) {
+    return;
+  }
+
+  let mut signatures: Vec<Edit> = Vec.new();
+
+  for (let signature in section.methods) {
+    let mut start = signature.span.start;
+
+    if (signature.effects is .Some { value: effects }) {
+      start = effects.span.start;
+    }
+
+    start = smallest(smallest(start, signature.attributeStart), signature.span.start);
+
+    Vec.push(mut signatures, Edit {
+      start: usize.fromLossy(start);
+      end: throughSpace(text, usize.fromLossy(signature.span.end));
+      replacement: String.new()
+    });
+  }
+
+  // What is left between the braces once they go.
+  let sectionStart = usize.fromLossy(section.span.start);
+  let sectionEnd = usize.fromLossy(section.span.end);
+  let inside = textSlice(text, sectionStart, sectionEnd);
+  let mut close: usize = 0;
+
+  if (sectionEnd > 0) {
+    close = sectionEnd - 1;
+  }
+
+  let mut empty = false;
+
+  if (inside.find("\{") is .Some { value: at }) {
+    let mut cursor = sectionStart + at + 1;
+    let mut left = String.new();
+
+    for (let signature in signatures) {
+      String.push(mut left, textSlice(text, cursor, signature.start));
+      cursor = signature.end;
+    }
+
+    let mut rest = cursor;
+
+    if (close < rest) {
+      rest = close;
+    }
+
+    String.push(mut left, textSlice(text, rest, close));
+    empty = Vec.len(section.associatedTypes) == 0 && left.trim() == "";
+  }
+
+  if (empty) {
+    let traitText = traitRef.written();
+
+    Vec.push(mut spans, Edit {
+      start: sectionStart;
+      end: sectionEnd;
+      replacement: "when {traitText};"
+    });
+  }
+  else {
+    for (let signature in Vec.drain(mut signatures)) {
+      Vec.push(mut spans, move signature);
+    }
+  }
+}
+
+// The edits for a `when` section of a `.sr` file: the types and modes its
+// bodies write for their parameters, and their result types.
+let sectionBodies(mut spans: Vec<Edit>, text: str, section: ImplDeclaration): unit {
+  for (let method in section.methods) {
+    if (Option.isSome(method.body)) {
+      for (let parameter in method.parameters) {
+        let start = usize.fromLossy(parameter.span.start);
+        let end = usize.fromLossy(parameter.span.end);
+
+        if (!parameter.mutable && textSlice(text, start, end).trim() != parameter.name) {
+          Vec.push(mut spans, Edit { start: start; end: end; replacement: parameter.name.clone() });
+        }
+      }
+
+      if (method.result is .Some { value: result }) {
+        let end = usize.fromLossy(result.span.end);
+
+        if (lastCloseParen(text, usize.fromLossy(result.span.start)) is .Some { value: close }) {
+          Vec.push(mut spans, Edit { start: close + 1; end: end; replacement: String.new() });
+        }
+      }
+    }
+  }
+}
+
+// The text of the file in the layout the tree gives; `lexical` is what
+// `lex` gave for `source`.
+let layout(source: SourceFile, move lexical: LexOutput, module: Module): String {
+  let mut tokens = lexical.tokens;
+  let comments = lexical.comments;
+
+  // The end of the file is no token to print.
+  if (Vec.len(tokens) > 0) {
+    let _ = Vec.remove(mut tokens, Vec.len(tokens) - 1);
+  }
+
+  let tokenRoles = roles(tokens, module);
+  let mut builder = Builder.new(String.from(source.text()), move tokens, move comments, move tokenRoles);
+  let docs = builder.module(module);
+  let mut out = String.from(render(docs, 0).trimEnd());
+
+  if (String.len(out) > 0) {
+    String.push(mut out, "\n");
+  }
+
+  return out;
+}
+
+// The text of each comment, white space at its end left out, in order.
+let commentTexts(text: str, comments: Vec<Comment>): Vec<String> {
+  let mut list: Vec<String> = Vec.new();
+
+  for (let comment in comments) {
+    let written = textSlice(text, usize.fromLossy(comment.span.start), usize.fromLossy(comment.span.end));
+    Vec.push(mut list, String.from(written.trimEnd()));
+  }
+
+  Vec.sort(mut list);
+  return list;
+}
+
+// Checks that `formatted` parses to the tree of the input, with its
+// imports sorted, and keeps every comment; `input` is the input's
+// `commentTexts`.
+let verify(source: SourceFile, module: Module, formatted: String, input: Vec<String>): Result<unit, FormatError> {
+  let .Ok { value: output } = SourceFile.new(String.from(source.path()), formatted.clone()) else {
+    return Result.Err { error: FormatError.Mismatch { message: String.from("the formatted file is too large") } };
+  };
+
+  let lexical = lex(output);
+  let kept = commentTexts(formatted, lexical.comments);
+  let reparsed = parse(output, move lexical);
+
+  for (let diagnostic in reparsed.diagnostics) {
+    if (diagnostic.severity == Severity.Error) {
+      let message = "the formatted file does not parse: {diagnostic.message}";
+      return Result.Err { error: FormatError.Mismatch { message: message } };
+    }
+  }
+
+  if (shape(module) != shape(reparsed.tree)) {
+    return Result.Err { error: FormatError.Mismatch { message: String.from("the formatted file parses to another tree") } };
+  }
+
+  if (input != kept) {
+    return Result.Err { error: FormatError.Mismatch { message: String.from("the formatted file lost or changed a comment") } };
+  }
+
+  return Result.Ok { value: () };
+}
+
+// The tree as text without positions or node numbers, its imports first
+// and sorted, as the formatter prints them. It is `treeText` less its
+// numbers: the `Module` line, and each digit run outside a quoted text that
+// starts a word, with the `-` and run that may follow it. A `for` loop over
+// a tuple pattern names its element by the pattern's text, spacing
+// included; the spacing is the formatter's to change, so it is left out.
+export let shape(module: Module): String {
+  let raw = treeText(module);
+  let mut imports: Vec<String> = Vec.new();
+  let mut rest: Vec<String> = Vec.new();
+  let mut current: Vec<String> = Vec.new();
+  let lines = String.lines(raw);
+
+  for (let line in lines) {
+    if (line.startsWith("  Declaration ") && Vec.len(current) > 0) {
+      shapeChunk(mut imports, mut rest, current);
+      current = Vec.new();
+    }
+
+    if (!line.startsWith("Module ")) {
+      Vec.push(mut current, withoutPositions(line));
+    }
+  }
+
+  if (Vec.len(current) > 0) {
+    shapeChunk(mut imports, mut rest, current);
+  }
+
+  Vec.sort(mut imports);
+  let mut out = String.new();
+
+  for (let chunk in imports) {
+    String.push(mut out, chunk);
+  }
+
+  for (let chunk in rest) {
+    String.push(mut out, chunk);
+  }
+
+  return out;
+}
+
+// Adds the lines of one declaration to `imports`, with an import's items
+// in order, or to `rest`.
+let shapeChunk(mut imports: Vec<String>, mut rest: Vec<String>, lines: Vec<String>): unit {
+  let mut head = String.new();
+  let mut items: Vec<String> = Vec.new();
+  let mut isImport = false;
+
+  for (let line in lines) {
+    if (isImport) {
+      Vec.push(mut items, line.clone());
+    }
+    else {
+      String.push(mut head, line);
+      String.push(mut head, "\n");
+
+      if (line.startsWith("    Import ")) {
+        isImport = true;
+      }
+    }
+  }
+
+  if (isImport) {
+    Vec.sort(mut items);
+
+    for (let item in items) {
+      String.push(mut head, item);
+      String.push(mut head, "\n");
+    }
+
+    Vec.push(mut imports, move head);
+  }
+  else {
+    Vec.push(mut rest, move head);
+  }
+}
+
+let isDigit(c: char): bool {
+  let code = u32.from(c);
+  return code >= 48 && code <= 57;
+}
+
+let isWordChar(c: char): bool {
+  let code = u32.from(c);
+  return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code == 95;
+}
+
+// A line of `treeText` without the numbers outside its quoted texts that
+// start a word (`12 34`, `id=5`, `@3-9`), and without the white space in
+// the quoted name of a tuple pattern.
+let withoutPositions(line: str): String {
+  let mut chars: Vec<char> = Vec.new();
+
+  for (let c in String.chars(line)) {
+    Vec.push(mut chars, c);
+  }
+
+  let count = Vec.len(chars);
+  let mut out = String.new();
+  let mut at: usize = 0;
+  let mut previous = ' ';
+
+  while (at < count) {
+    let c = chars[at];
+
+    if (c == '"') {
+      let pattern = (out.endsWith("binding=") || out.endsWith("name=")) && at + 1 < count && chars[at + 1] == '(';
+      at = quotedText(chars, at, pattern, mut out);
+      previous = '"';
+    }
+    else if (isDigit(c) && !isWordChar(previous)) {
+      while (at < count && isDigit(chars[at])) {
+        at = at + 1;
+      }
+
+      if (at + 1 < count && chars[at] == '-' && isDigit(chars[at + 1])) {
+        at = at + 1;
+
+        while (at < count && isDigit(chars[at])) {
+          at = at + 1;
+        }
+      }
+    }
+    else {
+      String.push(mut out, "{c}");
+      previous = c;
+      at = at + 1;
+    }
+  }
+
+  return out;
+}
+
+// Writes the quoted text that starts at `at` to `out`, without its white
+// space when `pattern` (the name of a tuple pattern), and returns where it
+// ends.
+let quotedText(chars: Vec<char>, start: usize, pattern: bool, mut out: String): usize {
+  let count = Vec.len(chars);
+  let mut at = start + 1;
+  let mut inside = true;
+  String.push(mut out, "\"");
+
+  while (inside && at < count) {
+    let next = chars[at];
+
+    if (next == '\\') {
+      at = escapeText(chars, at, pattern, mut out);
+    }
+    else if (next == '"') {
+      String.push(mut out, "\"");
+      at = at + 1;
+      inside = false;
+    }
+    else {
+      if (!(pattern && next == ' ')) {
+        String.push(mut out, "{next}");
+      }
+
+      at = at + 1;
+    }
+  }
+
+  return at;
+}
+
+// Writes the escape that starts at `at` (`\"`, `\\` or `\u<code>;`) to
+// `out`, leaving out a white-space one in a pattern's name, and returns
+// where it ends.
+let escapeText(chars: Vec<char>, at: usize, pattern: bool, mut out: String): usize {
+  let count = Vec.len(chars);
+  let mut end = at + 2;
+  let mut escaped = String.new();
+
+  if (at + 1 < count && chars[at + 1] == 'u') {
+    while (end < count && chars[end - 1] != ';') {
+      end = end + 1;
+    }
+  }
+
+  if (end > count) {
+    end = count;
+  }
+
+  for (let place in at..end) {
+    String.push(mut escaped, "{chars[place]}");
+  }
+
+  let blank = escaped == "\\u9;" || escaped == "\\u10;" || escaped == "\\u13;";
+
+  if (!(pattern && blank)) {
+    String.push(mut out, escaped);
+  }
+
+  return end;
+}

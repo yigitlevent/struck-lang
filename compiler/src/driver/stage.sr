@@ -1,4 +1,5 @@
 import driver:tree_text(quoted, treeText);
+import format(format);
 import project:manifest(parseManifest);
 import project:packages(relativePath);
 import project:prelude(preludeModules);
@@ -6,6 +7,7 @@ import project:scan(loadProject);
 import lexer(lex);
 import parser(parse);
 import parser:nesting(nestingDiagnostics);
+import resolver(resolveProject);
 
 
 // The text of the stages up to `stage` on `source`, which the Rust
@@ -20,7 +22,253 @@ export let stageText(stage: str, source: SourceFile): Option<String> {
     return Option.Some { value: parseText(source) };
   }
 
+  if (stage == "format") {
+    return Option.Some { value: formatText(source) };
+  }
+
   return Option.None;
+}
+
+// The resolver's text for the project at `root`: a section for each
+// module, its tree after the resolver's changes by length and checksum and
+// then what the resolver found in it, a section for what no module holds,
+// and the diagnostics. A prelude module's section is its line count and
+// checksum.
+export let resolveText(root: String): String {
+  let project = match (loadProject(root)) {
+    | Ok { value } => { value }
+    | Err { error } => {
+      let mut failed = String.from("error {error.code()} ");
+      String.push(mut failed, quoted(error.message()));
+      String.push(mut failed, "\n");
+      return failed;
+    }
+  };
+
+  let resolved = resolveProject(project);
+  let count = Vec.len(resolved.modules);
+  let mut sections: Vec<String> = Vec.new();
+
+  for (let slot in 0..count + 1) {
+    Vec.push(mut sections, String.new());
+  }
+
+  for (let symbol in resolved.symbols) {
+    let mut at = count;
+    let mut declaration = String.from("-");
+
+    if (symbol.declaration is .Some(range)) {
+      at = moduleOfPath(resolved.modules, range.path);
+      declaration = rangeText(range);
+    }
+
+    String.push(mut sections[at], "symbol {quoted(joinPath(symbol.key.module))} {quoted(symbol.key.name)} {symbolKindName(symbol.key.kind)} {namespaceName(symbol.namespace)} {symbol.exported} {declaration}\n");
+  }
+
+  for (let reference in resolved.references) {
+    let target: View<ReferenceTarget> = reference.target;
+    let mut targetText = String.new();
+
+    if (target is Global { key: global }) {
+      targetText = "global {quoted(joinPath(global.module))} {quoted(global.name)} {symbolKindName(global.kind)}";
+    }
+
+    if (target is Local { name: name, declaration: declaration, node: node }) {
+      targetText = "local {quoted(name)} {rangeText(declaration)} {keyText(node)}";
+    }
+
+    if (target is GlobalVariant { module: module, variant: variant }) {
+      targetText = "variant {quoted(module)} {quoted(variant)}";
+    }
+
+    String.push(mut sections[sectionOf(reference.node, count)], "reference {quoted(reference.name)} {rangeText(reference.range)} {keyText(reference.node)} {targetText}\n");
+  }
+
+  for (let entry in OrderedMap.entries(resolved.captures)) {
+    for (let capture in entry.value) {
+      String.push(mut sections[sectionOf(entry.key, count)], "capture {keyText(entry.key)} {quoted(capture.name)} {captureKindName(capture.kind)} {rangeText(capture.range)} {keyText(capture.reference)} {keyText(capture.declaration)} {capture.owned}\n");
+    }
+  }
+
+  for (let stage in OrderedSet.items(resolved.openStages)) {
+    String.push(mut sections[sectionOf(stage, count)], "open {keyText(stage)}\n");
+  }
+
+  for (let entry in OrderedMap.entries(resolved.typeParameters)) {
+    String.push(mut sections[sectionOf(entry.key, count)], "parameter {keyText(entry.key)} {quoted(entry.value.name)}{namesText(entry.value.bounds)}\n");
+  }
+
+  for (let entry in OrderedMap.entries(resolved.associatedTypes)) {
+    String.push(mut sections[sectionOf(entry.key, count)], "associated {keyText(entry.key)} {keyText(entry.value)}\n");
+  }
+
+  for (let entry in OrderedMap.entries(resolved.projections)) {
+    let (parameter, name) = entry.value.clone();
+    String.push(mut sections[sectionOf(entry.key, count)], "projection {keyText(entry.key)} {keyText(parameter)} {quoted(name)}\n");
+  }
+
+  for (let entry in OrderedMap.entries(resolved.associatedTypeParameters)) {
+    let mut list: Vec<String> = Vec.new();
+
+    for (let parameter in entry.value) {
+      Vec.push(mut list, keyText(parameter));
+    }
+
+    String.push(mut sections[sectionOf(entry.key, count)], "associated parameters {keyText(entry.key)}{namesText(list)}\n");
+  }
+
+  for (let entry in OrderedMap.entries(resolved.traitBounds)) {
+    let mut list: Vec<String> = Vec.new();
+
+    for (let bound in entry.value) {
+      Vec.push(mut list, String.of(u32.from(bound.id)));
+    }
+
+    String.push(mut sections[sectionOf(entry.key, count)], "bounds {keyText(entry.key)}{namesText(list)}\n");
+  }
+
+  for (let entry in OrderedMap.entries(resolved.selfTypes)) {
+    String.push(mut sections[sectionOf(entry.key, count)], "self {keyText(entry.key)} {keyText(entry.value)}\n");
+  }
+
+  for (let entry in OrderedMap.entries(resolved.wherePredicates)) {
+    for (let predicate in entry.value) {
+      let mut list: Vec<String> = Vec.new();
+
+      for (let bound in predicate.bounds) {
+        Vec.push(mut list, String.of(u32.from(bound.id)));
+      }
+
+      String.push(mut sections[sectionOf(entry.key, count)], "where {keyText(entry.key)} {u32.from(predicate.ty.id)}{namesText(list)}\n");
+    }
+  }
+
+  for (let pair in resolved.methodSignatures) {
+    let (body, signature) = pair.clone();
+    String.push(mut sections[moduleOfPath(resolved.modules, body.path)], "signature {rangeText(body)} {rangeText(signature)}\n");
+  }
+
+  for (let local in resolved.locals) {
+    String.push(mut sections[sectionOf(local.node, count)], "binding {quoted(local.name)} {rangeText(local.declaration)} {keyText(local.node)} {local.scopeEnd}\n");
+  }
+
+  let mut text = String.new();
+  let mut at: usize = 0;
+
+  for (let module in resolved.modules) {
+    let tree = treeText(module.ast);
+    String.push(mut text, "module {quoted(module.sourcePath)} {String.len(tree)} {checksum(tree)}\n");
+
+    if (module.sourcePath.startsWith("<core>/")) {
+      String.push(mut text, "lines {lineCount(sections[at])} {checksum(sections[at])}\n");
+    }
+    else {
+      String.push(mut text, sections[at]);
+    }
+
+    at = at + 1;
+  }
+
+  String.push(mut text, "elsewhere {lineCount(sections[count])} {checksum(sections[count])}\n");
+
+  for (let diagnostic in resolved.diagnostics) {
+    diagnosticText(mut text, diagnostic);
+  }
+
+  return text;
+}
+
+// The index of the module whose source is `path`, or `count` past the last.
+let moduleOfPath(modules: Vec<ResolvedModule>, path: str): usize {
+  let mut index: usize = 0;
+
+  for (let module in modules) {
+    if (module.sourcePath == path) {
+      return index;
+    }
+
+    index = index + 1;
+  }
+
+  return index;
+}
+
+// The section of the module that holds `node`, at most `count`.
+let sectionOf(node: NodeKey, count: usize): usize {
+  let index = usize.fromLossy(u32.from(node.module));
+
+  if (index > count) {
+    return count;
+  }
+
+  return index;
+}
+
+let keyText(node: NodeKey): String {
+  return "{u32.from(node.module)}:{u32.from(node.node)}";
+}
+
+let rangeText(range: SourceRange): String {
+  return "{quoted(range.path)} {range.startByte} {range.endByte}";
+}
+
+// A module path written with `:` between its parts.
+let joinPath(path: Vec<String>): String {
+  let mut text = String.new();
+  let mut first = true;
+
+  for (let part in path) {
+    if (!first) {
+      String.push(mut text, ":");
+    }
+
+    String.push(mut text, part);
+    first = false;
+  }
+
+  return text;
+}
+
+// The number of lines of `text`, each ending in a line break.
+let lineCount(text: str): usize {
+  let mut lines: usize = 0;
+
+  for (let byte in String.bytes(text)) {
+    if (byte == b'\n') {
+      lines = lines + 1;
+    }
+  }
+
+  return lines;
+}
+
+let symbolKindName(kind: SymbolKind): str {
+  match (kind) {
+    | Type => { return "Type"; }
+    | Function => { return "Function"; }
+    | Value => { return "Value"; }
+    | Method => { return "Method"; }
+    | Variant => { return "Variant"; }
+    | Trait => { return "Trait"; }
+  };
+}
+
+let namespaceName(namespace: Namespace): str {
+  match (namespace) {
+    | Type => { return "Type"; }
+    | Value => { return "Value"; }
+    | Method => { return "Method"; }
+    | Variant => { return "Variant"; }
+  };
+}
+
+let captureKindName(kind: CaptureKind): str {
+  match (kind) {
+    | Borrow => { return "Borrow"; }
+    | BorrowMutable => { return "BorrowMutable"; }
+    | Copy => { return "Copy"; }
+    | Move => { return "Move"; }
+  };
 }
 
 // The project loader's text for the project at `root`: its modules,
@@ -173,6 +421,37 @@ let checksum(text: str): String {
   }
 
   return out;
+}
+
+// The formatter's output (06 §15.15): `ok` and the formatted text, `syntax`
+// and the errors that stop it, or `mismatch` and why the result was refused.
+let formatText(source: SourceFile): String {
+  match (format(source)) {
+    | Ok { value } => {
+      let mut text = String.from("ok\n");
+      String.push(mut text, value);
+      return text;
+    }
+    | Err { error } => {
+      match (error) {
+        | Syntax { diagnostics } => {
+          let mut text = String.from("syntax\n");
+
+          for (let diagnostic in diagnostics) {
+            diagnosticText(mut text, diagnostic);
+          }
+
+          return text;
+        }
+        | Mismatch { message } => {
+          let mut text = String.from("mismatch ");
+          String.push(mut text, quoted(message));
+          String.push(mut text, "\n");
+          return text;
+        }
+      };
+    }
+  };
 }
 
 // The syntax tree (`treeText`), then the diagnostics the parser gave, the

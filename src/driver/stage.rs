@@ -14,6 +14,7 @@ pub fn stage_text(stage: &str, source: &SourceFile) -> Option<String> {
     match stage {
         "lex" => Some(lex_text(&lex(source))),
         "parse" => Some(parse_text(source)),
+        "format" => Some(format_text(source)),
         _ => None,
     }
 }
@@ -87,6 +88,23 @@ fn parse_text(source: &SourceFile) -> String {
     text
 }
 
+/// The formatter's output (06 §15.15): `ok` and the formatted text, `syntax`
+/// and the errors that stop it, or `mismatch` and why the result was refused.
+fn format_text(source: &SourceFile) -> String {
+    use crate::format::{format, FormatError};
+    match format(source) {
+        Ok(formatted) => format!("ok\n{formatted}"),
+        Err(FormatError::Syntax(diagnostics)) => {
+            let mut text = "syntax\n".to_owned();
+            for diagnostic in &diagnostics {
+                diagnostic_text(&mut text, diagnostic);
+            }
+            text
+        }
+        Err(FormatError::Mismatch(message)) => format!("mismatch {}\n", quoted(&message)),
+    }
+}
+
 /// A line for a diagnostic, and for each of its repairs and their edits.
 fn diagnostic_text(text: &mut String, diagnostic: &Diagnostic) {
     use crate::diagnostic::RepairCertainty;
@@ -118,6 +136,238 @@ fn diagnostic_text(text: &mut String, diagnostic: &Diagnostic) {
             .unwrap();
         }
     }
+}
+
+/// The text of the resolver's output for the project at `root`
+/// (04 §11.01.01): a section for each module, its tree after the resolver's
+/// changes by length and checksum and then what the resolver found in it,
+/// a section for what no module holds, and the diagnostics. A prelude
+/// module's section is its line count and checksum.
+pub fn resolve_text(root: &std::path::Path) -> String {
+    use crate::resolver::{resolve_project, NodeKey, ReferenceTarget};
+    use crate::source::SourceRange;
+    use std::fmt::Write;
+    let project = match crate::project::load_project(root) {
+        Ok(project) => project,
+        Err(error) => return format!("error {} {}\n", error.code(), quoted(&error.to_string())),
+    };
+    let resolved = resolve_project(&project);
+    let count = resolved.modules.len();
+    let module_of_path = |path: &str| {
+        resolved
+            .modules
+            .iter()
+            .position(|module| module.source_path == path)
+            .unwrap_or(count)
+    };
+    // One section per module, and the last for what no module holds.
+    let mut sections = vec![String::new(); count + 1];
+    let key = |node: &NodeKey| format!("{}:{}", node.module.0, node.node.0);
+    let range = |range: &SourceRange| {
+        format!(
+            "{} {} {}",
+            quoted(&range.path),
+            range.start_byte,
+            range.end_byte
+        )
+    };
+    let section = |node: &NodeKey| (node.module.0 as usize).min(count);
+    for symbol in &resolved.symbols {
+        let at = symbol
+            .declaration
+            .as_ref()
+            .map_or(count, |declaration| module_of_path(&declaration.path));
+        let declaration = symbol.declaration.as_ref().map_or("-".to_owned(), range);
+        writeln!(
+            sections[at],
+            "symbol {} {} {:?} {:?} {} {declaration}",
+            quoted(&symbol.key.module.join(":")),
+            quoted(&symbol.key.name),
+            symbol.key.kind,
+            symbol.namespace,
+            symbol.exported
+        )
+        .unwrap();
+    }
+    for reference in &resolved.references {
+        let target = match &reference.target {
+            ReferenceTarget::Global(global) => format!(
+                "global {} {} {:?}",
+                quoted(&global.module.join(":")),
+                quoted(&global.name),
+                global.kind
+            ),
+            ReferenceTarget::Local {
+                name,
+                declaration,
+                node,
+            } => format!(
+                "local {} {} {}",
+                quoted(name),
+                range(declaration),
+                key(node)
+            ),
+            ReferenceTarget::GlobalVariant(module, variant) => {
+                format!("variant {} {}", quoted(module), quoted(variant))
+            }
+        };
+        writeln!(
+            sections[section(&reference.node)],
+            "reference {} {} {} {target}",
+            quoted(&reference.name),
+            range(&reference.range),
+            key(&reference.node)
+        )
+        .unwrap();
+    }
+    for (lambda, captures) in &resolved.captures {
+        for capture in captures {
+            writeln!(
+                sections[section(lambda)],
+                "capture {} {} {:?} {} {} {} {}",
+                key(lambda),
+                quoted(&capture.name),
+                capture.kind,
+                range(&capture.range),
+                key(&capture.reference),
+                key(&capture.declaration),
+                capture.owned
+            )
+            .unwrap();
+        }
+    }
+    for stage in &resolved.open_stages {
+        writeln!(sections[section(stage)], "open {}", key(stage)).unwrap();
+    }
+    for (node, parameter) in &resolved.type_parameters {
+        writeln!(
+            sections[section(node)],
+            "parameter {} {}{}",
+            key(node),
+            quoted(&parameter.name),
+            names_text(&parameter.bounds)
+        )
+        .unwrap();
+    }
+    for (written, bound) in &resolved.associated_types {
+        writeln!(
+            sections[section(written)],
+            "associated {} {}",
+            key(written),
+            key(bound)
+        )
+        .unwrap();
+    }
+    for (written, (parameter, name)) in &resolved.projections {
+        writeln!(
+            sections[section(written)],
+            "projection {} {} {}",
+            key(written),
+            key(parameter),
+            quoted(name)
+        )
+        .unwrap();
+    }
+    for (written, parameters) in &resolved.associated_type_parameters {
+        let list: Vec<String> = parameters.iter().map(key).collect();
+        writeln!(
+            sections[section(written)],
+            "associated parameters {}{}",
+            key(written),
+            names_text(&list)
+        )
+        .unwrap();
+    }
+    for (parameter, bounds) in &resolved.trait_bounds {
+        let list: Vec<String> = bounds.iter().map(|bound| bound.id.0.to_string()).collect();
+        writeln!(
+            sections[section(parameter)],
+            "bounds {}{}",
+            key(parameter),
+            names_text(&list)
+        )
+        .unwrap();
+    }
+    for (written, target) in &resolved.self_types {
+        writeln!(
+            sections[section(written)],
+            "self {} {}",
+            key(written),
+            key(target)
+        )
+        .unwrap();
+    }
+    for (function, predicates) in &resolved.where_predicates {
+        for predicate in predicates {
+            let list: Vec<String> = predicate
+                .bounds
+                .iter()
+                .map(|bound| bound.id.0.to_string())
+                .collect();
+            writeln!(
+                sections[section(function)],
+                "where {} {}{}",
+                key(function),
+                predicate.ty.id.0,
+                names_text(&list)
+            )
+            .unwrap();
+        }
+    }
+    for (body, signature) in &resolved.method_signatures {
+        writeln!(
+            sections[module_of_path(&body.path)],
+            "signature {} {}",
+            range(body),
+            range(signature)
+        )
+        .unwrap();
+    }
+    for local in &resolved.locals {
+        writeln!(
+            sections[section(&local.node)],
+            "binding {} {} {} {}",
+            quoted(&local.name),
+            range(&local.declaration),
+            key(&local.node),
+            local.scope_end
+        )
+        .unwrap();
+    }
+    let mut text = String::new();
+    for (at, module) in resolved.modules.iter().enumerate() {
+        let tree = super::tree_text::tree_text(&module.ast);
+        writeln!(
+            text,
+            "module {} {} {}",
+            quoted(&module.source_path),
+            tree.len(),
+            checksum(&tree)
+        )
+        .unwrap();
+        if module.source_path.starts_with("<core>/") {
+            writeln!(
+                text,
+                "lines {} {}",
+                sections[at].lines().count(),
+                checksum(&sections[at])
+            )
+            .unwrap();
+        } else {
+            text.push_str(&sections[at]);
+        }
+    }
+    writeln!(
+        text,
+        "elsewhere {} {}",
+        sections[count].lines().count(),
+        checksum(&sections[count])
+    )
+    .unwrap();
+    for diagnostic in &resolved.diagnostics {
+        diagnostic_text(&mut text, diagnostic);
+    }
+    text
 }
 
 /// The text of the project loader's output for the project at `root`

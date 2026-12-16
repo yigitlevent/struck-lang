@@ -1,0 +1,121 @@
+import project:scan(loadProject);
+import resolver(resolveProject);
+
+
+// A fresh, empty project folder for the test `name`.
+let fresh(name: str): String {
+  let root = Directory.temporary().join("struck-resolver-sections-{name}").text;
+  let _ = Directory.remove(root);
+  let _ = Directory.create(root);
+  return root;
+}
+
+// Writes `text` to `path` below `root`, making the folders on the way.
+let write(root: str, path: str, text: str): unit {
+  let full = Path.of(root).join(path);
+  let parent = Option.unwrap(full.parent());
+  let _ = Directory.create(parent.text);
+  let _ = File.writeText(full.text, text);
+}
+
+// The resolver's diagnostics for the project at `root`. The type checker's
+// are not in `compiler/`.
+let resolveRoot(root: str): Vec<Diagnostic> {
+  let project = Result.expect(loadProject(root), "the project loads");
+  let result = resolveProject(project);
+  return result.diagnostics;
+}
+
+// The diagnostics of a project of `types/main.srd` and `src/main.sr`.
+let mainProject(name: str, types: str, code: str): Vec<Diagnostic> {
+  let root = fresh(name);
+  write(root, "types/main.srd", types);
+  write(root, "src/main.sr", code);
+  return resolveRoot(root);
+}
+
+let codesOf(diagnostics: Vec<Diagnostic>): String {
+  let mut joined = String.new();
+
+  for (let diagnostic in diagnostics) {
+    if (String.len(joined) > 0) {
+      String.push(mut joined, ",");
+    }
+
+    String.push(mut joined, diagnostic.code);
+  }
+
+  return joined;
+}
+
+let size(): String {
+  return String.from("type Point = \{ x: i64; } trait Size = \{ let size(this): i64; }");
+}
+
+test "acceptsASectionWhoseSignaturesComeFromTheTrait" {
+  let diagnostics = mainProject(
+    "acceptsASectionWhoseSignaturesComeFromTheTrait",
+    "{size()} impl Point = \{ when Size; }",
+    "impl Point = \{ when Size \{ let size(this) \{ return this.x; } } }"
+  );
+  assert(codesOf(diagnostics) == "");
+}
+
+// acceptsASectionBodyThatRenamesAndWritesWhatTheTraitGives: not ported, the
+// Rust test pins the two W0009 of the written types, the type checker's; the
+// resolver half (no R0015) holds in the test below.
+test "acceptsASectionBodyThatRenamesAndWritesWhatTheTraitGivesWithoutR0015" {
+  let diagnostics = mainProject(
+    "acceptsASectionBodyThatRenamesAndWritesWhatTheTraitGivesWithoutR0015",
+    "trait Scale = \{ let scale(this, move by: Self): Self; } impl i64 = \{ when Scale; }",
+    "impl i64 = \{ when Scale \{ let scale(this, factor: i64): i64 \{ return this * factor; } } }"
+  );
+  assert(codesOf(diagnostics) == "");
+}
+
+test "acceptsASectionOfATraitAnotherModuleDeclares" {
+  let root = fresh("acceptsASectionOfATraitAnotherModuleDeclares");
+  write(root, "types/main.srd", size());
+  write(root, "types/geo.srd", "type Tile = \{ n: i64; } impl Tile = \{ when Size; }");
+  write(root, "src/geo.sr", "impl Tile = \{ when Size \{ let size(this) \{ return this.n; } } }");
+  assert(codesOf(resolveRoot(root)) == "");
+}
+
+// rejectsASectionWithoutARequiredBody: not ported, T0040 is the type
+// checker's, which is not in `compiler/`.
+
+test "rejectsACodeSectionTheSchemaDoesNotDeclareWithARepairThatAddsIt" {
+  let diagnostics = mainProject(
+    "rejectsACodeSectionTheSchemaDoesNotDeclareWithARepairThatAddsIt",
+    "{size()} impl Point = \{ }",
+    "impl Point = \{ when Size \{ let size(this) \{ return this.x; } } }"
+  );
+  assert(codesOf(diagnostics) == "R0027");
+  assert(diagnostics[0].repairs[0].certainty is .Proven);
+  assert(diagnostics[0].repairs[0].edits[0].range.path == "types/main.srd");
+  assert(diagnostics[0].repairs[0].edits[0].replacement == "  when Size;\n");
+}
+
+test "acceptsASchemaSectionAloneWhenTheTraitNeedsNoBody" {
+  let diagnostics = mainProject(
+    "acceptsASchemaSectionAloneWhenTheTraitNeedsNoBody",
+    "type Point = \{ x: i64; } trait Marked = \{ let mark(this): i64 \{ return 0; } } impl Point = \{ when Copy; when Marked; }",
+    ""
+  );
+  assert(codesOf(diagnostics) == "");
+}
+
+// rejectsASignatureTheTraitGivesWithARepairThatRemovesIt: not ported, W0007
+// is decided where the type checker compares a section's signatures with
+// the trait's (01 §05.04.06).
+
+// rejectsASignatureTheTraitGivesInOtherWords: not ported, W0007 as above.
+
+test "acceptsAGenericTraitWithTheSectionArguments" {
+  let diagnostics = mainProject(
+    "acceptsAGenericTraitWithTheSectionArguments",
+    "type Point = \{ x: i64; } trait Grow<By> = \{ let grow(this, by: By): i64; } impl Point = \{ when Grow<i64>; }",
+    "impl Point = \{ when Grow<i64> \{ let grow(this, by) \{ return this.x + by; } } }"
+  );
+  assert(codesOf(diagnostics) == "");
+}

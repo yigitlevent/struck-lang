@@ -1,3 +1,280 @@
+import diagnostic(dropFollowOnErrors, sortDiagnostics);
+import lexer(lex);
+import parser(parse);
+import project(mirroredModule);
+import project:prelude(preludeModules);
+import resolver:aliases(checkAliasCycles, checkAliasImpls);
+import resolver:helpers(builtinSymbols, collectAssociatedBindings, collectDefaultMethods, collectImports, collectMethods, collectModuleSymbols, copySource, importsForModule, moduleId, symbolAt);
+import resolver:manifest(checkLayers, checkManifest);
+import resolver:naming(checkNameCase);
+import resolver:reserved(addRenameRepairs, checkTestPlacement);
+import resolver:schemas(checkPreludeNames, checkRawBufferNames, checkUniqueTypeNames, matchMethodSignatures);
+import resolver:sections(deriveSectionSignatures, qualifyImportedImpls);
+
+
+// Two module paths in order segment by segment, a path before the longer
+// paths it starts.
+export let pathOrder(a: Vec<String>, b: Vec<String>): Ordering {
+  let mut at: usize = 0;
+
+  while (at < Vec.len(a) && at < Vec.len(b)) {
+    let order = a[at].cmp(b[at]);
+
+    if (order != Ordering.Equal) {
+      return order;
+    }
+
+    at = at + 1;
+  }
+
+  return Vec.len(a).cmp(Vec.len(b));
+}
+
 export let resolve(tree: Module): ResolveOutput {
   return ResolveOutput { resolution: Resolution {}; diagnostics: Vec.new() };
+}
+
+// A method's or a variant's key is its owner's with the name
+// `Owner.member`: `Vec.push`, `Shape.Circle`. These are the only places
+// that write or read that form.
+impl SymbolKey = {
+  when Ord {
+    let cmp(this, other) {
+      let order = pathOrder(this.module, other.module);
+
+      if (order != Ordering.Equal) {
+        return order;
+      }
+
+      let byName = this.name.cmp(other.name);
+
+      if (byName != Ordering.Equal) {
+        return byName;
+      }
+
+      return this.kind.cmp(other.kind);
+    }
+  }
+
+  let memberName(owner: str, member: str): String {
+    return "{owner}.{member}";
+  }
+
+  let member(this, member: str, kind: SymbolKind): SymbolKey {
+    return SymbolKey { module: this.module.clone(); name: SymbolKey.memberName(this.name, member); kind: kind };
+  }
+
+  let intoMember(move this, member: str, kind: SymbolKind): SymbolKey {
+    return SymbolKey { name: SymbolKey.memberName(this.name, member); module: this.module; kind: kind };
+  }
+
+  let splitMember(this): Option<(String, String)> {
+    let mut at: Option<usize> = Option.None;
+    let mut index: usize = 0;
+    let bytes = String.bytes(this.name);
+
+    for (let byte in bytes) {
+      if (byte == 46) {
+        at = Option.Some { value: index };
+      }
+
+      index = index + 1;
+    }
+
+    let .Some { value: dot } = at else { return Option.None; };
+    let owner = String.from(Option.unwrap(this.name.slice(0, dot)));
+    let member = String.from(Option.unwrap(this.name.slice(dot + 1, String.len(this.name))));
+    return Option.Some { value: (owner, member) };
+  }
+}
+
+impl ResolvedModule = {
+  let key(this, node: NodeId): NodeKey {
+    return NodeKey { module: this.id; node: node };
+  }
+}
+
+impl ResolvedProject = {
+  let default(): ResolvedProject {
+    return ResolvedProject {
+      modules: Vec.new();
+      symbols: Vec.new();
+      references: Vec.new();
+      referenceIndex: OrderedMap.new();
+      captures: OrderedMap.new();
+      openStages: OrderedSet.new();
+      typeParameters: OrderedMap.new();
+      associatedTypes: OrderedMap.new();
+      projections: OrderedMap.new();
+      associatedTypeParameters: OrderedMap.new();
+      traitBounds: OrderedMap.new();
+      selfTypes: OrderedMap.new();
+      wherePredicates: OrderedMap.new();
+      manifest: Option.None;
+      methodSignatures: Vec.new();
+      locals: Vec.new();
+      diagnostics: Vec.new();
+    };
+  }
+}
+
+// Parses each source module and adds it to the project, after the ones
+// already there. A module with a syntax error is noted in `invalidModules`.
+let addModules(modules: Vec<ModuleSource>, mut output: ResolvedProject, mut invalidModules: OrderedSet<String>): unit {
+  for (let sourceModule in modules) {
+    let parsed = parse(sourceModule.source, lex(sourceModule.source));
+
+    for (let diagnostic in parsed.diagnostics) {
+      if (diagnostic.severity == Severity.Error) {
+        OrderedSet.insert(mut invalidModules, sourceModule.sourcePath.clone());
+      }
+    }
+
+    Vec.extend(mut output.diagnostics, move parsed.diagnostics);
+    let resolved = ResolvedModule {
+      id: ModuleId.from(u32.fromLossy(Vec.len(output.modules)));
+      sourcePath: sourceModule.sourcePath.clone();
+      modulePath: sourceModule.modulePath.clone();
+      kind: sourceModule.kind;
+      source: copySource(sourceModule.source);
+      ast: parsed.tree;
+    };
+    Vec.push(mut output.modules, move resolved);
+  }
+}
+
+// Moves every entry of `source` into `target`.
+let moveEntries<V>(mut source: OrderedMap<NodeKey, V>, mut target: OrderedMap<NodeKey, V>): unit {
+  let mut keys: Vec<NodeKey> = Vec.new();
+
+  for (let key in OrderedMap.keys(source)) {
+    Vec.push(mut keys, key.clone());
+  }
+
+  for (let key in Vec.drain(mut keys)) {
+    let value = Option.unwrap(OrderedMap.remove(mut source, key.clone()));
+    OrderedMap.insert(mut target, move key, move value);
+  }
+}
+
+// A test module sees its mirrored module's names, exported or not, after
+// its own and its imports (05 §13.08).
+let addMirroredNames(module: ResolvedModule, index: SymbolIndex, mut moduleImports: ModuleImports): unit {
+  let mirror = mirroredModule(module.modulePath);
+  let .Some { value: mirrorPath } = mirror else { return; };
+  let mirrorId = moduleId(mirrorPath);
+
+  for (let entry in OrderedMap.entries(index)) {
+    let (owner, namespace, name) = entry.key.clone();
+
+    if (owner == mirrorId && (namespace == Namespace.Value || namespace == Namespace.Type)) {
+      let key = (namespace, name);
+
+      if (!OrderedMap.contains(moduleImports, key.clone())) {
+        OrderedMap.insert(mut moduleImports, move key, entry.value.key.clone());
+      }
+    }
+  }
+}
+
+// Resolves each module's names and gathers what it found into `output`.
+let resolveModules(mut output: ResolvedProject, index: SymbolIndex, imports: ImportIndex, bindings: AssociatedBindings, scope: PackageScope): unit {
+  for (let module in output.modules) {
+    let mut moduleImports = importsForModule(imports, module.modulePath);
+    addMirroredNames(module, index, mut moduleImports);
+    let mut resolver = ModuleResolver.new();
+    resolver.resolveModule(module, index, moduleImports, bindings, scope);
+    Vec.extend(mut output.diagnostics, move resolver.diagnostics);
+    Vec.extend(mut output.references, move resolver.references);
+    Vec.extend(mut output.locals, move resolver.locals);
+    moveEntries(mut resolver.captures, mut output.captures);
+
+    for (let stage in OrderedSet.items(resolver.openStages)) {
+      OrderedSet.insert(mut output.openStages, stage.clone());
+    }
+
+    moveEntries(mut resolver.typeParameterInfo, mut output.typeParameters);
+    moveEntries(mut resolver.associatedTypes, mut output.associatedTypes);
+    moveEntries(mut resolver.projections, mut output.projections);
+    moveEntries(mut resolver.associatedTypeParameters, mut output.associatedTypeParameters);
+    moveEntries(mut resolver.traitBounds, mut output.traitBounds);
+    moveEntries(mut resolver.selfTypes, mut output.selfTypes);
+    moveEntries(mut resolver.wherePredicates, mut output.wherePredicates);
+  }
+}
+
+// The entry: every module of the project, its dependencies and the prelude,
+// resolved (04 §11.01.03).
+export let resolveProject(project: Project): ResolvedProject {
+  let mut output = ResolvedProject.default();
+  let mut invalidModules: OrderedSet<String> = OrderedSet.new();
+
+  // The dependencies' modules and the prelude go last, so the project's own
+  // modules keep their ids.
+  let prelude = preludeModules(project);
+  let mut scope = PackageScope.new(project.packages);
+  addModules(project.modules, mut output, mut invalidModules);
+
+  for (let package in project.packages.packages) {
+    addModules(package.modules, mut output, mut invalidModules);
+  }
+
+  addModules(prelude, mut output, mut invalidModules);
+
+  checkManifest(project, invalidModules, mut output);
+  checkUniqueTypeNames(output.modules, scope, mut output.diagnostics);
+  checkPreludeNames(output.modules, mut output.diagnostics);
+  qualifyImportedImpls(mut output.modules, scope);
+  let withoutSchema = deriveSectionSignatures(mut output.modules, invalidModules, mut output.diagnostics);
+  output.methodSignatures = matchMethodSignatures(mut output.modules, invalidModules, withoutSchema, mut output.diagnostics);
+
+  let mut modulePaths: OrderedSet<String> = OrderedSet.new();
+
+  for (let module in output.modules) {
+    OrderedSet.insert(mut modulePaths, moduleId(module.modulePath));
+  }
+
+  let mut index = builtinSymbols();
+
+  for (let module in output.modules) {
+    collectModuleSymbols(module, mut index, mut output.diagnostics);
+  }
+
+  scope.indexTypes(index);
+  let imports = collectImports(output.modules, modulePaths, index, scope, mut output.diagnostics);
+  let mut methodTraits: MethodTraits = OrderedMap.new();
+  let defaults = collectDefaultMethods(output.modules);
+
+  for (let module in output.modules) {
+    collectMethods(module, imports, defaults, mut index, mut methodTraits, scope, mut output.diagnostics);
+  }
+
+  let bindings = collectAssociatedBindings(output.modules, index, imports, scope);
+  resolveModules(mut output, index, imports, bindings, scope);
+
+  checkRawBufferNames(output.modules, output.references, mut output.diagnostics);
+  dropFollowOnErrors(mut output.diagnostics);
+  checkLayers(mut output);
+
+  for (let entry in OrderedMap.entries(index)) {
+    Vec.push(mut output.symbols, entry.value.clone());
+  }
+
+  let mut placement: Vec<Diagnostic> = Vec.new();
+  checkTestPlacement(output, mut placement);
+  Vec.extend(mut output.diagnostics, move placement);
+  Vec.sortBy(mut output.references, (reference) => (reference.range.path.clone(), reference.range.startByte, reference.name.clone()));
+
+  for (let reference in output.references) {
+    OrderedMap.insert(mut output.referenceIndex, reference.node, reference.target.clone());
+  }
+
+  checkAliasCycles(mut output);
+  checkAliasImpls(mut output);
+  let mut naming: Vec<Diagnostic> = Vec.new();
+  checkNameCase(output, mut naming);
+  Vec.extend(mut output.diagnostics, move naming);
+  addRenameRepairs(mut output);
+  sortDiagnostics(mut output.diagnostics);
+  return output;
 }

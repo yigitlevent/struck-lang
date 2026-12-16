@@ -1,0 +1,949 @@
+import project:prelude(preludeModule);
+import resolver:schemas(anchored, duplicateOptionalType, duplicateType, modulePathText, rangeIn);
+
+// `when Trait` sections of a type's `impl` block (01 §05.04): the parser
+// gives each section its own `impl Trait for Type`. Here a section's `.srd`
+// signatures come from the trait, and the `.srd` and `.sr` must list the
+// same sections.
+
+// Fills each `.srd` section with the signatures its trait gives for the
+// bodies its `.sr` section writes and the `.srd` section doesn't. The
+// trait's type parameters take the section's arguments (or their
+// defaults). A derived signature spans the section's trait. A method the
+// trait requires and neither file writes is T0040, as for any impl.
+//
+// Reports a `.sr` section the `.srd` doesn't declare (R0027); a written
+// signature that repeats the trait's is W0007, decided where T0042 is.
+// Returns those sections, whose bodies R0014 then skips. A `.srd` section
+// alone is a marker trait or one whose defaults the type keeps.
+export let deriveSectionSignatures(
+  mut modules: Vec<ResolvedModule>,
+  invalidModules: OrderedSet<String>,
+  mut diagnostics: Vec<Diagnostic>
+): OrderedSet<SectionKey> {
+  let traits = traitIndex(modules);
+  // The next fresh node id of each module.
+  let mut nextIds: Vec<u32> = Vec.new();
+
+  for (let module in modules) {
+    Vec.push(mut nextIds, module.ast.nodeCount);
+  }
+
+  let schemas = writtenSections(modules, invalidModules, ModuleKind.Schema);
+  let codes = writtenSections(modules, invalidModules, ModuleKind.Code);
+  let oneSided = reportOneSided(schemas, codes, mut diagnostics);
+
+  // The derived signatures of each `.srd` section: its module, its
+  // declaration, and the functions to add.
+  let mut derivedSignatures: Vec<(usize, usize, Vec<Function>)> = Vec.new();
+  // A `.sr` section the `.srd` doesn't declare (R0027): its bodies take
+  // the types the trait gives, so R0027 is the one error. Each is the
+  // module, the declaration, the body, and the signature the trait gives it.
+  let mut bodySignatures: Vec<(usize, usize, usize, Function)> = Vec.new();
+
+  for (let moduleIndex in 0..Vec.len(modules)) {
+    let mut copies = Copies { next: nextIds[moduleIndex]; copied: Vec.new() };
+
+    if (modules[moduleIndex].kind == ModuleKind.Schema) {
+      collectSectionSignatures(modules, traits, codes, moduleIndex, mut copies, mut derivedSignatures);
+    }
+    else {
+      collectBodySignatures(modules, traits, oneSided, moduleIndex, mut copies, mut bodySignatures);
+    }
+
+    nextIds[moduleIndex] = copies.next;
+  }
+
+  for (let item in Vec.drain(mut derivedSignatures)) {
+    let (moduleIndex, declarationIndex, functions) = item;
+    addSectionSignatures(mut modules, moduleIndex, declarationIndex, move functions);
+  }
+
+  for (let item in Vec.drain(mut bodySignatures)) {
+    let (moduleIndex, declarationIndex, bodyIndex, signature) = item;
+    fillSectionBody(mut modules, moduleIndex, declarationIndex, bodyIndex, signature);
+  }
+
+  for (let moduleIndex in 0..Vec.len(modules)) {
+    modules[moduleIndex].ast.nodeCount = nextIds[moduleIndex];
+  }
+
+  return oneSided;
+}
+
+// Where each trait is declared, by its module path and name.
+let traitIndex(modules: Vec<ResolvedModule>): OrderedMap<(String, String), (usize, usize)> {
+  let mut traits: OrderedMap<(String, String), (usize, usize)> = OrderedMap.new();
+
+  for (let moduleIndex in 0..Vec.len(modules)) {
+    if (modules[moduleIndex].kind == ModuleKind.Schema) {
+      for (let declarationIndex in 0..Vec.len(modules[moduleIndex].ast.declarations)) {
+        let kind: View<DeclarationKind> = modules[moduleIndex].ast.declarations[declarationIndex].kind;
+
+        if (kind is .Trait { declaration: declared }) {
+          OrderedMap.insert(mut traits, (modulePathText(modules[moduleIndex].modulePath), declared.name.clone()), (moduleIndex, declarationIndex));
+        }
+      }
+    }
+  }
+
+  return traits;
+}
+
+// R0027 for each `.sr` section the `.srd` doesn't declare; those sections.
+let reportOneSided(
+  schemas: OrderedMap<String, Written>,
+  codes: OrderedMap<String, Written>,
+  mut diagnostics: Vec<Diagnostic>
+): OrderedSet<SectionKey> {
+  let mut oneSided: OrderedSet<SectionKey> = OrderedSet.new();
+
+  for (let entry in OrderedMap.entries(codes)) {
+    let code: View<Written> = entry.value;
+
+    if (OrderedMap.get(schemas, entry.key.clone()) is .Some(declared)) {
+      if (code.parsed && declared.parsed) {
+        for (let sectionEntry in OrderedMap.entries(code.sections)) {
+          if (!OrderedMap.contains(declared.sections, sectionEntry.key.clone())) {
+            Vec.push(mut diagnostics, missingSection(code, declared, sectionEntry.key, sectionEntry.value));
+            OrderedSet.insert(mut oneSided, sectionEntry.key.clone());
+          }
+        }
+      }
+    }
+  }
+
+  return oneSided;
+}
+
+// The signatures each `when` section of a schema module derives from its
+// trait, for the bodies the mirrored code module writes.
+let collectSectionSignatures(
+  modules: Vec<ResolvedModule>,
+  traits: OrderedMap<(String, String), (usize, usize)>,
+  codes: OrderedMap<String, Written>,
+  moduleIndex: usize,
+  mut copies: Copies,
+  mut found: Vec<(usize, usize, Vec<Function>)>
+): unit {
+  let modulePath = modulePathText(modules[moduleIndex].modulePath);
+
+  for (let declarationIndex in 0..Vec.len(modules[moduleIndex].ast.declarations)) {
+    let kind: View<DeclarationKind> = modules[moduleIndex].ast.declarations[declarationIndex].kind;
+
+    if (kind is .Impl { declaration: section }) {
+      if (section.section && section.traitRef is .Some { value: traitRef }) {
+        let key: SectionKey = (modulePath.clone(), traitRef.written(), section.target.written());
+        let bodies = sectionBodies(codes, modulePath, key);
+        let functions = sectionSignatures(modules, traits, moduleIndex, section, traitRef, bodies, mut copies);
+
+        if (Vec.len(functions) > 0) {
+          Vec.push(mut found, (moduleIndex, declarationIndex, functions));
+        }
+      }
+    }
+  }
+}
+
+// The methods the code module writes with a body in a section.
+let sectionBodies(codes: OrderedMap<String, Written>, modulePath: str, key: SectionKey): OrderedSet<String> {
+  let mut bodies: OrderedSet<String> = OrderedSet.new();
+
+  if (OrderedMap.get(codes, String.from(modulePath)) is .Some(code)) {
+    if (OrderedMap.get(code.sections, key) is .Some(written)) {
+      for (let name in OrderedSet.items(written.bodies)) {
+        OrderedSet.insert(mut bodies, name.clone());
+      }
+    }
+  }
+
+  return bodies;
+}
+
+// The signatures the trait gives the bodies of the `.sr` sections of a code
+// module the `.srd` doesn't declare.
+let collectBodySignatures(
+  modules: Vec<ResolvedModule>,
+  traits: OrderedMap<(String, String), (usize, usize)>,
+  oneSided: OrderedSet<SectionKey>,
+  moduleIndex: usize,
+  mut copies: Copies,
+  mut found: Vec<(usize, usize, usize, Function)>
+): unit {
+  let modulePath = modulePathText(modules[moduleIndex].modulePath);
+
+  for (let declarationIndex in 0..Vec.len(modules[moduleIndex].ast.declarations)) {
+    let kind: View<DeclarationKind> = modules[moduleIndex].ast.declarations[declarationIndex].kind;
+
+    if (kind is .Impl { declaration: section }) {
+      if (section.section && section.traitRef is .Some { value: traitRef }) {
+        let key: SectionKey = (modulePath.clone(), traitRef.written(), section.target.written());
+
+        if (OrderedSet.contains(oneSided, key)) {
+          derivedForBodies(modules, traits, moduleIndex, declarationIndex, section, traitRef, mut found, mut copies);
+        }
+      }
+    }
+  }
+}
+
+// Adds derived signatures to a section of a schema.
+let addSectionSignatures(mut modules: Vec<ResolvedModule>, moduleIndex: usize, declarationIndex: usize, move mut functions: Vec<Function>): unit {
+  match (modules[moduleIndex].ast.declarations[declarationIndex].kind) {
+    | Impl { declaration: mut section } => {
+        for (let function in Vec.drain(mut functions)) {
+          Vec.push(mut section.methods, move function);
+        }
+      }
+    | Type { declaration: _ } => {
+      }
+    | Function { function: _ } => {
+      }
+    | Binding { binding: _ } => {
+      }
+    | Trait { declaration: _ } => {
+      }
+    | Import { declaration: _ } => {
+      }
+    | Extern { declaration: _ } => {
+      }
+  };
+}
+
+// Gives a body of a section the types the trait's signature gives.
+let fillSectionBody(mut modules: Vec<ResolvedModule>, moduleIndex: usize, declarationIndex: usize, bodyIndex: usize, signature: Function): unit {
+  match (modules[moduleIndex].ast.declarations[declarationIndex].kind) {
+    | Impl { declaration: mut section } => {
+        let count = Vec.len(section.methods[bodyIndex].parameters);
+
+        for (let at in 0..count) {
+          if (at < Vec.len(signature.parameters) && Option.isNone(section.methods[bodyIndex].parameters[at].ty)) {
+            section.methods[bodyIndex].parameters[at].mode = signature.parameters[at].mode;
+            section.methods[bodyIndex].parameters[at].ty = duplicateOptionalType(signature.parameters[at].ty);
+          }
+        }
+
+        if (Option.isNone(section.methods[bodyIndex].result)) {
+          section.methods[bodyIndex].result = duplicateOptionalType(signature.result);
+        }
+      }
+    | Type { declaration: _ } => {
+      }
+    | Function { function: _ } => {
+      }
+    | Binding { binding: _ } => {
+      }
+    | Trait { declaration: _ } => {
+      }
+    | Import { declaration: _ } => {
+      }
+    | Extern { declaration: _ } => {
+      }
+  };
+}
+
+// The trait a section names, as the declaration it is.
+let traitOf(
+  modules: Vec<ResolvedModule>,
+  traits: OrderedMap<(String, String), (usize, usize)>,
+  moduleIndex: usize,
+  traitRef: TypeExpression
+): Option<(usize, usize)> {
+  return findTrait(modules, traits, moduleIndex, traitRef);
+}
+
+// The signatures a `.srd` section derives from its trait, for the bodies the
+// `.sr` section writes and the `.srd` section doesn't.
+let sectionSignatures(
+  modules: Vec<ResolvedModule>,
+  traits: OrderedMap<(String, String), (usize, usize)>,
+  moduleIndex: usize,
+  section: ImplDeclaration,
+  traitRef: TypeExpression,
+  bodies: OrderedSet<String>,
+  mut copies: Copies
+): Vec<Function> {
+  let .Some(location) = traitOf(modules, traits, moduleIndex, traitRef) else {
+    return Vec.new();
+  };
+  let (traitModule, traitDeclaration) = location;
+  let kind: View<DeclarationKind> = modules[traitModule].ast.declarations[traitDeclaration].kind;
+
+  if (kind is .Trait { declaration: declared }) {
+    return sectionFromTrait(declared, section, traitRef, bodies, mut copies);
+  }
+
+  return Vec.new();
+}
+
+let sectionFromTrait(
+  declared: TraitDeclaration,
+  section: ImplDeclaration,
+  traitRef: TypeExpression,
+  bodies: OrderedSet<String>,
+  mut copies: Copies
+): Vec<Function> {
+  let mut out: Vec<Function> = Vec.new();
+
+  // Arguments that don't fit the trait are T0035: nothing derives.
+  let .Some(arguments) = traitArguments(declared, traitRef) else {
+    return out;
+  };
+
+  for (let method in declared.methods) {
+    let fromTrait = substitutedFunction(method, arguments);
+
+    // A written signature is checked against the trait's where T0042 is.
+    if (!writesMethod(section, method.name) && OrderedSet.contains(bodies, method.name.clone())) {
+      Vec.push(mut out, derived(fromTrait, traitRef.span, mut copies));
+    }
+  }
+
+  return out;
+}
+
+// Whether the section writes a signature for `name`.
+let writesMethod(section: ImplDeclaration, name: str): bool {
+  for (let signature in section.methods) {
+    if (signature.name == name) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// The signatures the trait gives the bodies of a `.sr` section the `.srd`
+// doesn't declare.
+let derivedForBodies(
+  modules: Vec<ResolvedModule>,
+  traits: OrderedMap<(String, String), (usize, usize)>,
+  moduleIndex: usize,
+  declarationIndex: usize,
+  section: ImplDeclaration,
+  traitRef: TypeExpression,
+  mut found: Vec<(usize, usize, usize, Function)>,
+  mut copies: Copies
+): unit {
+  let .Some(location) = traitOf(modules, traits, moduleIndex, traitRef) else {
+    return;
+  };
+  let (traitModule, traitDeclaration) = location;
+  let kind: View<DeclarationKind> = modules[traitModule].ast.declarations[traitDeclaration].kind;
+
+  if (kind is .Trait { declaration: declared }) {
+    bodiesFromTrait(declared, section, traitRef, moduleIndex, declarationIndex, mut found, mut copies);
+  }
+}
+
+let bodiesFromTrait(
+  declared: TraitDeclaration,
+  section: ImplDeclaration,
+  traitRef: TypeExpression,
+  moduleIndex: usize,
+  declarationIndex: usize,
+  mut found: Vec<(usize, usize, usize, Function)>,
+  mut copies: Copies
+): unit {
+  // Arguments that don't fit the trait are T0035: nothing derives.
+  let .Some(arguments) = traitArguments(declared, traitRef) else {
+    return;
+  };
+
+  for (let bodyIndex in 0..Vec.len(section.methods)) {
+    let body: View<Function> = section.methods[bodyIndex];
+
+    for (let method in declared.methods) {
+      if (method.name == body.name) {
+        let fromTrait = substitutedFunction(method, arguments);
+        let signature = derived(fromTrait, body.span, mut copies);
+        Vec.push(mut found, (moduleIndex, declarationIndex, bodyIndex, signature));
+      }
+    }
+  }
+}
+
+// Writes an impl's type or trait imported from a dependency's root
+// qualified: after `import shapes(Square);`, `impl Square` is
+// `impl shapes:Square`, so a `.srd` and a `.sr` may name it either way
+// and still pair (06 §15.12 "Names from other packages").
+export let qualifyImportedImpls(mut modules: Vec<ResolvedModule>, scope: PackageScope): unit {
+  for (let moduleIndex in 0..Vec.len(modules)) {
+    for (let declarationIndex in 0..Vec.len(modules[moduleIndex].ast.declarations)) {
+      let kind: View<DeclarationKind> = modules[moduleIndex].ast.declarations[declarationIndex].kind;
+      let mut targetName: Option<(String, String)> = Option.None;
+      let mut traitName: Option<(String, String)> = Option.None;
+
+      if (kind is .Impl { declaration: implementation }) {
+        targetName = importedName(modules[moduleIndex], scope, implementation.target);
+
+        if (implementation.traitRef is .Some { value: traitRef }) {
+          traitName = importedName(modules[moduleIndex], scope, traitRef);
+        }
+      }
+
+      requalify(mut modules, moduleIndex, declarationIndex, targetName, traitName);
+    }
+  }
+}
+
+// Writes the names an impl's target and trait stand for.
+let requalify(
+  mut modules: Vec<ResolvedModule>,
+  moduleIndex: usize,
+  declarationIndex: usize,
+  targetName: Option<(String, String)>,
+  traitName: Option<(String, String)>
+): unit {
+  match (modules[moduleIndex].ast.declarations[declarationIndex].kind) {
+    | Impl { declaration: mut implementation } => {
+        if (targetName is .Some { value: found }) {
+          let (package, name) = found.clone();
+          implementation.target.package = Option.Some { value: package };
+          implementation.target.path = qualifiedPath(move name);
+        }
+
+        if (traitName is .Some { value: found }) {
+          requalifyTrait(mut implementation, found.clone());
+        }
+      }
+    | Type { declaration: _ } => {
+      }
+    | Function { function: _ } => {
+      }
+    | Binding { binding: _ } => {
+      }
+    | Trait { declaration: _ } => {
+      }
+    | Import { declaration: _ } => {
+      }
+    | Extern { declaration: _ } => {
+      }
+  };
+}
+
+let requalifyTrait(mut implementation: ImplDeclaration, move found: (String, String)): unit {
+  let (package, name) = found;
+
+  match (implementation.traitRef) {
+    | Some { value: mut traitRef } => {
+        traitRef.package = Option.Some { value: package };
+        traitRef.path = qualifiedPath(move name);
+      }
+    | None => {
+      }
+  };
+}
+
+// A path of one name.
+let qualifiedPath(move name: String): Vec<String> {
+  let mut path: Vec<String> = Vec.new();
+  Vec.push(mut path, move name);
+  return path;
+}
+
+// The dependency and the name an unqualified type `named` stands for, when
+// the module imports it from a dependency's root.
+let importedName(module: ResolvedModule, scope: PackageScope, named: TypeExpression): Option<(String, String)> {
+  if (Option.isSome(named.package) || Vec.len(named.path) != 1) {
+    return Option.None;
+  }
+
+  for (let declaration in module.ast.declarations) {
+    let kind: View<DeclarationKind> = declaration.kind;
+
+    if (kind is .Import { declaration: importDeclaration }) {
+      let found = importedFrom(module, scope, importDeclaration, named.path[0]);
+
+      if (Option.isSome(found)) {
+        return found;
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// What one import gives the name `written`, when the import names a
+// dependency's root.
+let importedFrom(module: ResolvedModule, scope: PackageScope, importDeclaration: ImportDeclaration, written: str): Option<(String, String)> {
+  if (Vec.len(importDeclaration.module) != 1) {
+    return Option.None;
+  }
+
+  let package: str = importDeclaration.module[0];
+
+  for (let item in importDeclaration.items) {
+    let mut visible: str = item.name;
+
+    if (item.alias is .Some { value: alias }) {
+      visible = alias;
+    }
+
+    if (visible == written && scope.isPackage(package) && scope.sees(module.modulePath.clone(), package)) {
+      return Option.Some { value: (String.from(package), item.name.clone()) };
+    }
+  }
+
+  return Option.None;
+}
+
+// Each of the trait's type parameters, with the section's argument for it
+// or its default; `None` when the arguments don't fit the parameters.
+let traitArguments(declared: TraitDeclaration, traitRef: TypeExpression): Option<OrderedMap<String, TypeExpression>> {
+  if (Vec.len(traitRef.arguments) > Vec.len(declared.typeParameters)) {
+    return Option.None;
+  }
+
+  let mut arguments: OrderedMap<String, TypeExpression> = OrderedMap.new();
+
+  for (let index in 0..Vec.len(declared.typeParameters)) {
+    let parameter: View<TypeParameter> = declared.typeParameters[index];
+
+    if (index < Vec.len(traitRef.arguments)) {
+      OrderedMap.insert(mut arguments, parameter.name.clone(), duplicateType(traitRef.arguments[index]));
+    }
+    else if (parameter.default is .Some { value: default }) {
+      OrderedMap.insert(mut arguments, parameter.name.clone(), duplicateType(default));
+    }
+    else {
+      return Option.None;
+    }
+  }
+
+  return Option.Some { value: arguments };
+}
+
+impl Written = {
+  let of(module: ResolvedModule, parsed: bool): Written {
+    let mut sections: OrderedMap<SectionKey, WrittenSection> = OrderedMap.new();
+    let mut blocks: OrderedMap<String, Span> = OrderedMap.new();
+    let modulePath = modulePathText(module.modulePath);
+
+    for (let declaration in module.ast.declarations) {
+      let kind: View<DeclarationKind> = declaration.kind;
+
+      if (kind is .Impl { declaration: implementation }) {
+        let target = implementation.target.written();
+
+        if (implementation.traitRef is .Some { value: traitRef }) {
+          if (implementation.section) {
+            OrderedMap.insert(mut sections, (modulePath.clone(), traitRef.written(), target), WrittenSection {
+              span: implementation.span;
+              traitWritten: traitRef.written();
+              bodies: bodiesOf(implementation);
+            });
+          }
+        }
+        else if (!OrderedMap.contains(blocks, target.clone())) {
+          OrderedMap.insert(mut blocks, move target, implementation.span);
+        }
+      }
+    }
+
+    return Written { parsed: parsed; sourcePath: module.sourcePath.clone(); sections: sections; blocks: blocks };
+  }
+}
+
+// The methods an impl writes with a body.
+let bodiesOf(implementation: ImplDeclaration): OrderedSet<String> {
+  let mut bodies: OrderedSet<String> = OrderedSet.new();
+
+  for (let method in implementation.methods) {
+    if (Option.isSome(method.body)) {
+      OrderedSet.insert(mut bodies, method.name.clone());
+    }
+  }
+
+  return bodies;
+}
+
+// The sections each file of `kind` writes, by module path.
+let writtenSections(modules: Vec<ResolvedModule>, invalidModules: OrderedSet<String>, kind: ModuleKind): OrderedMap<String, Written> {
+  let mut found: OrderedMap<String, Written> = OrderedMap.new();
+
+  for (let module in modules) {
+    if (module.kind == kind) {
+      let parsed = !OrderedSet.contains(invalidModules, module.sourcePath.clone());
+      OrderedMap.insert(mut found, modulePathText(module.modulePath), Written.of(module, parsed));
+    }
+  }
+
+  return found;
+}
+
+// R0027 at a `.sr` section the `.srd` doesn't declare, with a repair that
+// adds `when Trait;` to the `.srd` block for the type, when it has one.
+let missingSection(written: Written, other: Written, key: SectionKey, section: WrittenSection): Diagnostic {
+  let (_, _, target) = key.clone();
+  let traitWritten = section.traitWritten.clone();
+  let mut diagnostic = Diagnostic.error(
+    "R0027",
+    "`when {traitWritten}` has bodies in `{written.sourcePath}` but is not declared in `{other.sourcePath}`; add it to the type's block there",
+    rangeIn(written.sourcePath, section.span)
+  );
+
+  if (OrderedMap.get(other.blocks, target) is .Some(block)) {
+    let mut close = block.end;
+
+    if (close > 0) {
+      close -= 1;
+    }
+
+    let mut edits: Vec<TextEdit> = Vec.new();
+    Vec.push(mut edits, TextEdit {
+      range: rangeIn(other.sourcePath, Span { start: close; end: close });
+      replacement: "  when {traitWritten};\n";
+    });
+    Vec.push(mut diagnostic.repairs, Repair {
+      label: "add `when {traitWritten};` to `{other.sourcePath}`";
+      certainty: RepairCertainty.Proven;
+      edits: edits;
+    });
+  }
+
+  return diagnostic;
+}
+
+// The trait a section names: by its path, or by its name in the section's
+// module, then among the module's imports, then in any schema module of
+// the package, where traits are global (06 §15.12), then in the prelude.
+// The prelude sees only its own. The result is where the trait is declared:
+// its module and its declaration.
+let findTrait(
+  modules: Vec<ResolvedModule>,
+  traits: OrderedMap<(String, String), (usize, usize)>,
+  moduleIndex: usize,
+  traitRef: TypeExpression
+): Option<(usize, usize)> {
+  let pathLength = Vec.len(traitRef.path);
+
+  if (pathLength == 0) {
+    return Option.None;
+  }
+
+  let name = traitRef.path[pathLength - 1].clone();
+  let modulePath = modulePathText(modules[moduleIndex].modulePath);
+
+  if (pathLength > 1) {
+    let mut qualifier: Vec<String> = Vec.new();
+
+    for (let at in 0..(pathLength - 1)) {
+      Vec.push(mut qualifier, traitRef.path[at].clone());
+    }
+
+    return traitAt(traits, modulePathText(qualifier), name);
+  }
+
+  if (OrderedMap.get(traits, (modulePath.clone(), name.clone())) is .Some(found)) {
+    return Option.Some { value: found.clone() };
+  }
+
+  for (let declaration in modules[moduleIndex].ast.declarations) {
+    let kind: View<DeclarationKind> = declaration.kind;
+
+    if (kind is .Import { declaration: importDeclaration }) {
+      if (importsName(importDeclaration, name)) {
+        let item = importedItem(importDeclaration, name);
+        return traitAt(traits, modulePathText(importDeclaration.module), item);
+      }
+    }
+  }
+
+  let prelude = String.from(preludeModule());
+
+  if (modulePath != prelude) {
+    for (let entry in OrderedMap.entries(traits)) {
+      let (entryModule, entryName) = entry.key.clone();
+
+      if (entryName == name && entryModule != prelude) {
+        return Option.Some { value: entry.value.clone() };
+      }
+    }
+  }
+
+  return traitAt(traits, prelude, name);
+}
+
+// Whether an import brings in `name`, as its item or its alias.
+let importsName(importDeclaration: ImportDeclaration, name: str): bool {
+  for (let item in importDeclaration.items) {
+    if (visibleName(item) == name) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// The name of the item an import brings in as `name`.
+let importedItem(importDeclaration: ImportDeclaration, name: str): String {
+  for (let item in importDeclaration.items) {
+    if (visibleName(item) == name) {
+      return item.name.clone();
+    }
+  }
+
+  return String.new();
+}
+
+// The name an imported item has where it is imported.
+let visibleName(item: ImportItem): String {
+  if (item.alias is .Some { value: alias }) {
+    return alias.clone();
+  }
+
+  return item.name.clone();
+}
+
+// Where the trait `name` of the module `modulePath` is declared.
+let traitAt(traits: OrderedMap<(String, String), (usize, usize)>, modulePath: String, name: String): Option<(usize, usize)> {
+  if (OrderedMap.get(traits, (modulePath.clone(), name.clone())) is .Some(found)) {
+    return Option.Some { value: found.clone() };
+  }
+
+  return Option.None;
+}
+
+// A trait method's signature with the trait's type parameters replaced by
+// the section's arguments.
+let substitutedFunction(method: Function, arguments: OrderedMap<String, TypeExpression>): Function {
+  let mut typeParameters: Vec<TypeParameter> = Vec.new();
+
+  for (let parameter in method.typeParameters) {
+    let mut bounds: Vec<TypeExpression> = Vec.new();
+
+    for (let bound in parameter.bounds) {
+      Vec.push(mut bounds, substituted(bound, arguments));
+    }
+
+    Vec.push(mut typeParameters, TypeParameter {
+      id: parameter.id;
+      name: parameter.name.clone();
+      bounds: bounds;
+      default: duplicateOptionalType(parameter.default);
+      span: parameter.span;
+    });
+  }
+
+  let mut parameters: Vec<Parameter> = Vec.new();
+
+  for (let parameter in method.parameters) {
+    let mut ty: Option<TypeExpression> = Option.None;
+
+    if (parameter.ty is .Some { value: written }) {
+      ty = Option.Some { value: substituted(written, arguments) };
+    }
+
+    Vec.push(mut parameters, Parameter {
+      id: parameter.id;
+      name: parameter.name.clone();
+      ty: ty;
+      mode: parameter.mode;
+      mutable: parameter.mutable;
+      span: parameter.span;
+    });
+  }
+
+  let mut result: Option<TypeExpression> = Option.None;
+
+  if (method.result is .Some { value: written }) {
+    result = Option.Some { value: substituted(written, arguments) };
+  }
+
+  let mut whereClause: Vec<WherePredicate> = Vec.new();
+
+  for (let predicate in method.whereClause) {
+    let mut bounds: Vec<TypeExpression> = Vec.new();
+
+    for (let bound in predicate.bounds) {
+      Vec.push(mut bounds, substituted(bound, arguments));
+    }
+
+    Vec.push(mut whereClause, WherePredicate { ty: substituted(predicate.ty, arguments); bounds: bounds; span: predicate.span });
+  }
+
+  return Function {
+    id: method.id;
+    recursive: method.recursive;
+    name: method.name.clone();
+    typeParameters: typeParameters;
+    parameters: parameters;
+    result: result;
+    whereClause: whereClause;
+    body: Option.None;
+    effects: Option.None;
+    attributeStart: method.attributeStart;
+    signature: Option.None;
+    testName: Option.None;
+    span: method.span;
+  };
+}
+
+// A copy of `ty` where a lone name of `arguments` is replaced by its
+// argument, keeping the references written on the name.
+let substituted(ty: TypeExpression, arguments: OrderedMap<String, TypeExpression>): TypeExpression {
+  if (Vec.len(ty.path) == 1 && Vec.len(ty.arguments) == 0) {
+    if (OrderedMap.get(arguments, ty.path[0].clone()) is .Some(argument)) {
+      let mut references = ty.references.clone();
+
+      for (let kind in argument.references) {
+        Vec.push(mut references, kind);
+      }
+
+      let mut replaced = duplicateType(argument);
+      replaced.references = references;
+      return replaced;
+    }
+  }
+
+  let mut typeArguments: Vec<TypeExpression> = Vec.new();
+
+  for (let argument in ty.arguments) {
+    Vec.push(mut typeArguments, substituted(argument, arguments));
+  }
+
+  let mut associated: Vec<AssociatedTypeArgument> = Vec.new();
+
+  for (let argument in ty.associated) {
+    Vec.push(mut associated, AssociatedTypeArgument { name: argument.name.clone(); ty: substituted(argument.ty, arguments); span: argument.span });
+  }
+
+  let mut callable: Option<Box<CallableType>> = Option.None;
+
+  if (ty.callable is .Some { value: found }) {
+    let mut parameters: Vec<TypeExpression> = Vec.new();
+
+    for (let parameter in found.parameters) {
+      Vec.push(mut parameters, substituted(parameter, arguments));
+    }
+
+    callable = Option.Some {
+      value: Box.new(CallableType {
+        parameters: parameters;
+        modes: found.modes.clone();
+        result: substituted(found.result, arguments);
+        effects: found.effects;
+        effectsStated: found.effectsStated;
+      })
+    };
+  }
+
+  return TypeExpression {
+    id: ty.id;
+    package: ty.package.clone();
+    path: ty.path.clone();
+    arguments: typeArguments;
+    associated: associated;
+    references: ty.references.clone();
+    callable: callable;
+    dynamic: ty.dynamic;
+    effects: ty.effects;
+    capabilities: ty.capabilities;
+    constant: ty.constant;
+    tuple: ty.tuple;
+    pathSpan: ty.pathSpan;
+    span: ty.span;
+  };
+}
+
+// The signature a section derives: every node renumbered in the schema's
+// module and spanning `anchor`.
+let derived(fromTrait: Function, anchor: Span, mut copies: Copies): Function {
+  let id = NodeId.from(copies.next);
+  copies.next += 1;
+
+  let mut typeParameterIds: Vec<NodeId> = Vec.new();
+
+  for (let parameter in fromTrait.typeParameters) {
+    Vec.push(mut typeParameterIds, NodeId.from(copies.next));
+    copies.next += 1;
+  }
+
+  let mut parameterIds: Vec<NodeId> = Vec.new();
+
+  for (let parameter in fromTrait.parameters) {
+    Vec.push(mut parameterIds, NodeId.from(copies.next));
+    copies.next += 1;
+  }
+
+  let mut typeParameters: Vec<TypeParameter> = Vec.new();
+
+  for (let index in 0..Vec.len(fromTrait.typeParameters)) {
+    let parameter: View<TypeParameter> = fromTrait.typeParameters[index];
+    let mut bounds: Vec<TypeExpression> = Vec.new();
+
+    for (let bound in parameter.bounds) {
+      Vec.push(mut bounds, anchored(bound, anchor, mut copies));
+    }
+
+    let mut default: Option<TypeExpression> = Option.None;
+
+    if (parameter.default is .Some { value: written }) {
+      default = Option.Some { value: anchored(written, anchor, mut copies) };
+    }
+
+    Vec.push(mut typeParameters, TypeParameter {
+      id: typeParameterIds[index];
+      name: parameter.name.clone();
+      bounds: bounds;
+      default: default;
+      span: anchor;
+    });
+  }
+
+  let mut parameters: Vec<Parameter> = Vec.new();
+
+  for (let index in 0..Vec.len(fromTrait.parameters)) {
+    let parameter: View<Parameter> = fromTrait.parameters[index];
+    let mut ty: Option<TypeExpression> = Option.None;
+
+    if (parameter.ty is .Some { value: written }) {
+      ty = Option.Some { value: anchored(written, anchor, mut copies) };
+    }
+
+    Vec.push(mut parameters, Parameter {
+      id: parameterIds[index];
+      name: parameter.name.clone();
+      ty: ty;
+      mode: parameter.mode;
+      mutable: parameter.mutable;
+      span: anchor;
+    });
+  }
+
+  let mut result: Option<TypeExpression> = Option.None;
+
+  if (fromTrait.result is .Some { value: written }) {
+    result = Option.Some { value: anchored(written, anchor, mut copies) };
+  }
+
+  let mut whereClause: Vec<WherePredicate> = Vec.new();
+
+  for (let predicate in fromTrait.whereClause) {
+    let ty = anchored(predicate.ty, anchor, mut copies);
+    let mut bounds: Vec<TypeExpression> = Vec.new();
+
+    for (let bound in predicate.bounds) {
+      Vec.push(mut bounds, anchored(bound, anchor, mut copies));
+    }
+
+    Vec.push(mut whereClause, WherePredicate { ty: ty; bounds: bounds; span: anchor });
+  }
+
+  return Function {
+    id: id;
+    recursive: false;
+    name: fromTrait.name.clone();
+    typeParameters: typeParameters;
+    parameters: parameters;
+    result: result;
+    whereClause: whereClause;
+    body: Option.None;
+    effects: Option.None;
+    attributeStart: anchor.start;
+    signature: Option.None;
+    testName: Option.None;
+    span: anchor;
+  };
+}

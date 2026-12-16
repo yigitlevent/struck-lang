@@ -1,0 +1,428 @@
+import project:known(layerMessage, layerOf);
+import project:manifest(assetsFolder, manifestFile, parseManifest);
+import project:packages(compilerLine, compilerVersion);
+import project:packages:strings(joinPath);
+import project:prelude(preludeModule);
+import resolver:naming(moduleIndexOfPath);
+
+// The project manifest's checks: `struck.json` is validated, a `binary`
+// project must have `main` in `src/main.sr`, and the project uses only the
+// standard-library layers its `stl` enables.
+
+// Validates the manifest, if there is one, into `output.manifest`.
+export let checkManifest(project: Project, invalidModules: OrderedSet<String>, mut output: ResolvedProject): unit {
+  if (project.manifest is .Some(file)) {
+    checkManifestFile(project, file, invalidModules, mut output);
+  }
+}
+
+let checkManifestFile(project: Project, file: SourceFile, invalidModules: OrderedSet<String>, mut output: ResolvedProject): unit {
+  match (parseManifest(file.text())) {
+    | Err { error } => {
+        Vec.extend(mut output.diagnostics, move error);
+      }
+    | Ok { value } => {
+        finishManifest(project, file, invalidModules, move value, mut output);
+      }
+  };
+}
+
+let finishManifest(project: Project, file: SourceFile, invalidModules: OrderedSet<String>, move manifest: Manifest, mut output: ResolvedProject): unit {
+  let mainUnparsed = OrderedSet.contains(invalidModules, String.from("src/main.sr"));
+
+  if (manifest.kind is .Binary && !mainUnparsed && !hasMain(output.modules)) {
+    let end: u32 = if (String.len(file.text()) > 0) {
+      1
+    }
+    else {
+      0
+    };
+
+    let range = SourceRange { path: String.from(manifestFile()); startByte: 0; endByte: end };
+    Vec.push(mut output.diagnostics, Diagnostic.error("M0006", String.from("this project is a `binary`, so `src/main.sr` must declare `let main`; add it, or set `\"kind\": \"library\"` in `struck.json`"), move range));
+  }
+
+  checkAssetFiles(project, manifest, mut output);
+
+  let struckLine: View<Option<(String, SourceRange)>> = manifest.struckLine;
+
+  if (struckLine is Some { value: (line, range) }) {
+    let compiler = compilerLine();
+
+    if (line != compiler) {
+      let message = "the project is written for the compiler release line {line}, and this compiler ({compilerVersion()}) is of the line {compiler}; run a compiler of the line {line}";
+      Vec.push(mut output.diagnostics, Diagnostic.error("M0009", move message, range.clone()));
+    }
+  }
+
+  for (let diagnostic in project.packages.diagnostics) {
+    Vec.push(mut output.diagnostics, diagnostic.clone());
+  }
+
+  output.manifest = Option.Some { value: manifest };
+}
+
+// M0008 for each asset whose path names no file below `assets/`. Only the
+// file's metadata is read, never its bytes.
+let checkAssetFiles(project: Project, manifest: Manifest, mut output: ResolvedProject): unit {
+  let folder = joinPath(project.root, assetsFolder());
+
+  for (let asset in manifest.assets) {
+    if (!File.exists(joinPath(folder, asset.path))) {
+      let message = "the asset `{asset.name}` names `{assetsFolder()}/{asset.path}`, which isn't a file; add the file, or fix the path";
+      Vec.push(mut output.diagnostics, Diagnostic.error("M0008", move message, asset.range.clone()));
+    }
+  }
+}
+
+// Whether `src/main.sr` declares a top-level function `main`.
+let hasMain(modules: Vec<ResolvedModule>): bool {
+  for (let module in modules) {
+    if (module.sourcePath == "src/main.sr") {
+      for (let item in module.ast.declarations) {
+        let kind: View<DeclarationKind> = item.kind;
+
+        if (kind is Function { function: function }) {
+          if (function.name == "main") {
+            return true;
+          }
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
+// Whether `path` is the prelude's module.
+let isPreludeModule(path: Vec<String>): bool {
+  return Vec.len(path) == 1 && path[0] == preludeModule();
+}
+
+let sameRange(left: SourceRange, right: SourceRange): bool {
+  return left.path == right.path && left.startByte == right.startByte && left.endByte == right.endByte;
+}
+
+// M0007 for each use of a prelude name whose layer the manifest's `stl`
+// leaves out. A project without a manifest has every layer.
+export let checkLayers(mut output: ResolvedProject): unit {
+  if (Option.isNone(output.manifest)) {
+    return;
+  }
+
+  let mut stl: Vec<StlLayer> = Vec.new();
+
+  if (output.manifest is .Some(manifest)) {
+    for (let layer in manifest.stl) {
+      Vec.push(mut stl, layer);
+    }
+  }
+
+  let mut diagnostics: Vec<Diagnostic> = Vec.new();
+
+  for (let reference in output.references) {
+    let target: View<ReferenceTarget> = reference.target;
+
+    if (target is Global { key: key }) {
+      if (isPreludeModule(key.module.clone()) && !reference.range.path.startsWith("<")) {
+        // A method's key is `Type.method`; its layer is its type's.
+        let mut owner = key.name.clone();
+        let split = key.splitMember();
+
+        if (split is Some { value: (ownerName, _) }) {
+          owner = ownerName.clone();
+        }
+
+        if (layerOf(owner) is .Some(layer) && !Slice.contains(stl, layer)) {
+          let message = layerMessage(owner, layer);
+
+          // A string literal with parts names `String` once per piece, all
+          // at the literal (06 §15.09): one report.
+          if (!reported(diagnostics, reference.range, message)) {
+            Vec.push(mut diagnostics, Diagnostic.error("M0007", move message, reference.range.clone()));
+          }
+        }
+      }
+    }
+  }
+
+  // A `parallel for` runs on the workers (03 §10.02).
+  if (!Slice.contains(stl, StlLayer.Concurrent)) {
+    for (let module in output.modules) {
+      if (!isPreludeModule(module.modulePath.clone())) {
+        let loops = parallelLoopsOf(module);
+
+        for (let span in loops.spans) {
+          let range = module.source.range(Span { start: span.start; end: span.start + u32.fromLossy(String.len("parallel")) });
+          Vec.push(mut diagnostics, Diagnostic.error("M0007", String.from("`parallel for` is in the standard library's `concurrent` layer, which `struck.json` doesn't enable; add \"concurrent\" to its `stl`"), move range));
+        }
+      }
+    }
+  }
+
+  // A layer left out is not loaded (02 §08.02), so its names don't
+  // resolve: the unknown name is M0007 too.
+  let mut index: usize = 0;
+
+  while (index < Vec.len(output.diagnostics)) {
+    let code = output.diagnostics[index].code.clone();
+
+    if (code == "R0005" || code == "R0007") {
+      if (named(output.modules, output.diagnostics[index].primary) is .Some(name)) {
+        if (layerOf(name) is .Some(layer)) {
+          if (!Slice.contains(stl, layer)) {
+            let primary = output.diagnostics[index].primary.clone();
+            output.diagnostics[index] = Diagnostic.error("M0007", layerMessage(name, layer), move primary);
+          }
+        }
+      }
+    }
+
+    index = index + 1;
+  }
+
+  Vec.extend(mut output.diagnostics, move diagnostics);
+}
+
+// The name a diagnostic's range starts with, in a module's source.
+let named(modules: Vec<ResolvedModule>, range: SourceRange): Option<String> {
+  let index = moduleIndexOfPath(modules, range.path) |> try;
+  let start = usize.fromLossy(range.startByte);
+  let end = usize.fromLossy(range.endByte);
+  let text = modules[index].source.text();
+
+  if (text.slice(start, end) is .Some(written)) {
+    let length = String.len(written);
+    let mut at: usize = 0;
+
+    // A byte of a multi-byte character is part of a name.
+    while (at < length && nameByte(String.byteAt(written, at))) {
+      at = at + 1;
+    }
+
+    if (at > 0) {
+      if (written.slice(0, at) is .Some(name)) {
+        return Option.Some { value: String.from(name) };
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+let nameByte(byte: u8): bool {
+  return (byte >= b'a' && byte <= b'z') || (byte >= b'A' && byte <= b'Z') || (byte >= b'0' && byte <= b'9') || byte == b'_' || byte >= 128;
+}
+
+// The span of each `parallel for` in a module.
+let parallelLoopsOf(module: ResolvedModule): ManifestParallelLoops {
+  let mut loops = ManifestParallelLoops { spans: Vec.new() };
+
+  for (let item in module.ast.declarations) {
+    let kind: View<DeclarationKind> = item.kind;
+
+    match (kind) {
+      | Function { function } => {
+          loopsInFunction(mut loops, function);
+        }
+      | Impl { declaration } => {
+          for (let method in declaration.methods) {
+            loopsInFunction(mut loops, method);
+          }
+        }
+      | Trait { declaration } => {
+          for (let method in declaration.methods) {
+            loopsInFunction(mut loops, method);
+          }
+        }
+      | Type { declaration: _ } => {}
+      | Binding { binding: _ } => {}
+      | Import { declaration: _ } => {}
+      | Extern { declaration: _ } => {}
+    };
+  }
+
+  return loops;
+}
+
+let loopsInFunction(mut loops: ManifestParallelLoops, function: Function): unit {
+  if (function.body is .Some(body)) {
+    loopsInBlock(mut loops, body);
+  }
+}
+
+let loopsInBlock(mut loops: ManifestParallelLoops, block: Block): unit {
+  for (let statement in block.statements) {
+    loopsInStatement(mut loops, statement);
+  }
+
+  if (block.tail is .Some(tail)) {
+    loopsInExpression(mut loops, tail);
+  }
+}
+
+let loopsInStatement(mut loops: ManifestParallelLoops, statement: Statement): unit {
+  match (statement) {
+    | Binding { binding } => {
+        loopsInExpression(mut loops, binding.value);
+      }
+    | Destructure { pattern: _, value, span: _ } => {
+        loopsInExpression(mut loops, value);
+      }
+    | Function { function } => {
+        loopsInFunction(mut loops, function);
+      }
+    | Return { value, span: _ } => {
+        if (value is .Some(inner)) {
+          loopsInExpression(mut loops, inner);
+        }
+      }
+    | Assignment { target, value, span: _ } => {
+        loopsInExpression(mut loops, target);
+        loopsInExpression(mut loops, value);
+      }
+    | CompoundAssignment { operator: _, target, value, span: _ } => {
+        loopsInExpression(mut loops, target);
+        loopsInExpression(mut loops, value);
+      }
+    | Expression { expression, discarded: _, span: _ } => {
+        loopsInExpression(mut loops, expression);
+      }
+    | Unsafe { block, span: _ } => {
+        loopsInBlock(mut loops, block);
+      }
+    | If { condition, thenBlock, elseBlock, span: _ } => {
+        loopsInExpression(mut loops, condition);
+        loopsInBlock(mut loops, thenBlock);
+
+        if (elseBlock is .Some(otherwise)) {
+          loopsInBlock(mut loops, otherwise);
+        }
+      }
+    | ForEach { bindingId: _, binding: _, bindingSpan: _, mutable: _, iterable, body, isParallel, span } => {
+        if (isParallel) {
+          Vec.push(mut loops.spans, span);
+        }
+
+        loopsInExpression(mut loops, iterable);
+        loopsInBlock(mut loops, body);
+      }
+    | ForC { statement: loop } => {
+        loopsInExpression(mut loops, loop.binding.value);
+        loopsInExpression(mut loops, loop.condition);
+        loopsInExpression(mut loops, loop.updateTarget);
+        loopsInExpression(mut loops, loop.updateValue);
+        loopsInBlock(mut loops, loop.body);
+      }
+    | While { condition, body, span: _ } => {
+        loopsInExpression(mut loops, condition);
+        loopsInBlock(mut loops, body);
+      }
+  };
+}
+
+let loopsInInitializers(mut loops: ManifestParallelLoops, fields: Vec<RecordInitializer>): unit {
+  for (let field in fields) {
+    match (field) {
+      | Field { name: _, nameSpan: _, value } => { loopsInExpression(mut loops, value); }
+      | Update { value }                      => { loopsInExpression(mut loops, value); }
+    };
+  }
+}
+
+let loopsInExpression(mut loops: ManifestParallelLoops, expression: Expression): unit {
+  let kind: View<ExpressionKind> = expression.kind;
+
+  match (kind) {
+    | Name { name: _ } => {}
+    | Literal { literal: _ } => {}
+    | Placeholder => {}
+    | Call { callee, arguments } => {
+        loopsInExpression(mut loops, callee);
+
+        for (let argument in arguments) {
+          loopsInExpression(mut loops, argument);
+        }
+      }
+    | Unary { operator: _, operand } => {
+        loopsInExpression(mut loops, operand);
+      }
+    | Field { value, name: _ } => {
+        loopsInExpression(mut loops, value);
+      }
+    | Turbofish { value, arguments: _ } => {
+        loopsInExpression(mut loops, value);
+      }
+    | Index { value, index } => {
+        loopsInExpression(mut loops, value);
+        loopsInExpression(mut loops, index);
+      }
+    | Range { start, end } => {
+        loopsInExpression(mut loops, start);
+        loopsInExpression(mut loops, end);
+      }
+    | Binary { operator: _, left, right } => {
+        loopsInExpression(mut loops, left);
+        loopsInExpression(mut loops, right);
+      }
+    | Tuple { elements } => {
+        for (let element in elements) {
+          loopsInExpression(mut loops, element);
+        }
+      }
+    | ArrayLiteral { elements } => {
+        for (let element in elements) {
+          loopsInExpression(mut loops, element);
+        }
+      }
+    | Record { typePath: _, fields } => {
+        loopsInInitializers(mut loops, fields);
+      }
+    | If { condition, thenBlock, elseBlock } => {
+        loopsInExpression(mut loops, condition);
+        loopsInBlock(mut loops, thenBlock);
+        loopsInBlock(mut loops, elseBlock);
+      }
+    | Match { scrutinee, arms } => {
+        loopsInExpression(mut loops, scrutinee);
+
+        for (let arm in arms) {
+          if (arm.guard is .Some(guard)) {
+            loopsInExpression(mut loops, guard);
+          }
+
+          loopsInBlock(mut loops, arm.block);
+        }
+      }
+    | Variant { name: _, payload } => {
+        match (payload) {
+          | None => {}
+          | Positional { arguments } => {
+              for (let argument in arguments) {
+                loopsInExpression(mut loops, argument);
+              }
+            }
+          | Record { fields } => {
+              loopsInInitializers(mut loops, fields);
+            }
+        };
+      }
+    | Is { value, pattern: _ } => {
+        loopsInExpression(mut loops, value);
+      }
+    | Lambda { isMove: _, parameters: _, body, parameterSpans: _ } => {
+        loopsInBlock(mut loops, body);
+      }
+  };
+}
+
+// Whether `diagnostics` has one with `message` at `range`.
+let reported(diagnostics: Vec<Diagnostic>, range: SourceRange, message: str): bool {
+  for (let diagnostic in diagnostics) {
+    if (sameRange(diagnostic.primary, range) && diagnostic.message == message) {
+      return true;
+    }
+  }
+
+  return false;
+}

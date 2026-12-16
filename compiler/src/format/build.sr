@@ -1,0 +1,806 @@
+// The builder: it walks the tree and the tokens together, in source order,
+// and makes the document (06 §15.15).
+import format:doc(indent, render);
+
+// The text of `text` from `start` to `end`, or nothing where it is not a
+// whole range of it.
+let sliceOf(text: str, start: usize, end: usize): String {
+  let written = text.slice(start, end) |> Option.unwrapOr("");
+  return String.from(written);
+}
+
+// `text` without its first `count` bytes when they are all spaces.
+let withoutSpaces(text: str, count: usize): String {
+  let mut spaces = String.len(text) >= count;
+  let mut at = 0;
+
+  while (spaces && at < count) {
+    if (String.byteAt(text, at) != b' ') {
+      spaces = false;
+    }
+
+    at = at + 1;
+  }
+
+  if (spaces) {
+    return sliceOf(text, count, String.len(text));
+  }
+
+  return String.from(text);
+}
+
+// Whether the list ends in a hard or a blank line.
+let endsWithBreak(docs: Vec<Doc>): bool {
+  if (Vec.len(docs) == 0) {
+    return false;
+  }
+
+  let finalDoc: View<Doc> = docs[Vec.len(docs) - 1];
+  return finalDoc is .Hard || finalDoc is .Blank;
+}
+
+// Whether the list ends in a comment after code.
+let endsWithTrail(docs: Vec<Doc>): bool {
+  if (Vec.len(docs) == 0) {
+    return false;
+  }
+
+  let finalDoc: View<Doc> = docs[Vec.len(docs) - 1];
+  return finalDoc is .Trail { text: ignored };
+}
+
+// Whether a piece spans several lines; for fields and members, only one
+// that ends in `}` counts.
+let isMulti(piece: BuildPiece, blanks: Blanks): bool {
+  if (blanks == Blanks.Members) {
+    return piece.body.contains("\n") && piece.body.endsWith("}");
+  }
+
+  return piece.body.contains("\n");
+}
+
+// Whether two bytes written together would read as one operator token.
+let joinedPair(before: u8, after: u8): bool {
+  if (after == b'=') {
+    let leads = "=!<>+-*/%^&|";
+    let mut at = 0;
+
+    while (at < String.len(leads)) {
+      if (String.byteAt(leads, at) == before) {
+        return true;
+      }
+
+      at = at + 1;
+    }
+  }
+
+  if (before == b'.' && after == b'.') {
+    return true;
+  }
+
+  if (before == b'|' && (after == b'>' || after == b'|')) {
+    return true;
+  }
+
+  if (before == b'=' && after == b'>') {
+    return true;
+  }
+
+  if (before == b'-' && after == b'>') {
+    return true;
+  }
+
+  if (before == b'&' && after == b'&') {
+    return true;
+  }
+
+  if (before == b'/' && (after == b'/' || after == b'*')) {
+    return true;
+  }
+
+  return before == b'*' && after == b'/';
+}
+
+// An ASCII letter, digit or `_`.
+let isWordByte(byte: u8): bool {
+  return (byte >= b'a' && byte <= b'z')
+    || (byte >= b'A' && byte <= b'Z')
+    || (byte >= b'0' && byte <= b'9')
+    || byte == b'_';
+}
+
+impl Builder = {
+  let new(move text: String, move tokens: Vec<Token>, move comments: Vec<Comment>, move roles: Roles): Builder {
+    return Builder {
+      text: text;
+      tokens: tokens;
+      comments: comments;
+      roles: roles;
+      nextComment: 0;
+      cursor: 0;
+      last: Last.Start;
+      lastEnd: 0;
+      depth: 0;
+      condition: Option.None;
+    };
+  }
+
+  let tokenText(this, at: usize): String {
+    let span = this.tokens[at].span;
+    return sliceOf(this.text, usize.fromLossy(span.start), usize.fromLossy(span.end));
+  }
+
+  let symbolAt(this, at: usize): Option<Symbol> {
+    if (at >= Vec.len(this.tokens)) {
+      return Option.None;
+    }
+
+    let kind: View<TokenKind> = this.tokens[at].kind;
+
+    if (kind is .Symbol { symbol: found }) {
+      return Option.Some { value: found };
+    }
+
+    return Option.None;
+  }
+
+  let isSymbol(this, at: usize, symbol: Symbol): bool {
+    if (at >= Vec.len(this.tokens)) {
+      return false;
+    }
+
+    let kind: View<TokenKind> = this.tokens[at].kind;
+    return kind is .Symbol { symbol: found } && found == symbol;
+  }
+
+  let isKeyword(this, at: usize, keyword: Keyword): bool {
+    if (at >= Vec.len(this.tokens)) {
+      return false;
+    }
+
+    let kind: View<TokenKind> = this.tokens[at].kind;
+    return kind is .Keyword { keyword: found } && found == keyword;
+  }
+
+  let first(this, position: u32): usize {
+    let mut low = 0;
+    let mut high = Vec.len(this.tokens);
+
+    while (low < high) {
+      let middle = low + (high - low) / 2;
+
+      if (this.tokens[middle].span.start < position) {
+        low = middle + 1;
+      }
+      else {
+        high = middle;
+      }
+    }
+
+    return low;
+  }
+
+  let range(this, span: Span): (usize, usize) {
+    return (this.first(span.start), this.first(span.end));
+  }
+
+  let startOf(this, at: usize): u32 {
+    if (at < Vec.len(this.tokens)) {
+      return this.tokens[at].span.start;
+    }
+
+    return u32.fromLossy(String.len(this.text));
+  }
+
+  let newlines(this, start: u32, to: u32): usize {
+    let mut count = 0;
+
+    if (start < to) {
+      let mut at = usize.fromLossy(start);
+      let stop = usize.fromLossy(to);
+
+      while (at < stop) {
+        if (String.byteAt(this.text, at) == b'\n') {
+          count = count + 1;
+        }
+
+        at = at + 1;
+      }
+    }
+
+    return count;
+  }
+
+  let commentText(this, comment: Comment): String {
+    let written = sliceOf(this.text, usize.fromLossy(comment.span.start), usize.fromLossy(comment.span.end));
+    return String.from(written.trimEnd());
+  }
+
+  let matching(this, open: usize): usize {
+    let mut depth = 0;
+    let mut at = open;
+    let mut result = Vec.len(this.tokens);
+    let mut done = false;
+
+    while (!done && at < Vec.len(this.tokens)) {
+      if (
+        this.isSymbol(at, Symbol.LeftParen)
+          || this.isSymbol(at, Symbol.LeftBracket)
+          || this.isSymbol(at, Symbol.LeftBrace)
+          || this.generic(at, Symbol.Less)
+      ) {
+        depth = depth + 1;
+      }
+      else if (
+        this.isSymbol(at, Symbol.RightParen)
+          || this.isSymbol(at, Symbol.RightBracket)
+          || this.isSymbol(at, Symbol.RightBrace)
+          || this.generic(at, Symbol.Greater)
+      ) {
+        if (depth > 0) {
+          depth = depth - 1;
+        }
+      }
+
+      if (depth == 0) {
+        result = at;
+        done = true;
+      }
+
+      at = at + 1;
+    }
+
+    return result;
+  }
+
+  let emit(mut this, at: usize, mut out: Vec<Doc>): unit {
+    let start = this.tokens[at].span.start;
+    let end = this.tokens[at].span.end;
+    this.commentsBefore(start, mut out);
+    let mut space = false;
+    let last = this.last;
+
+    match (last) {
+      | Start => {
+          space = false;
+        }
+      | Token { index } => {
+          space = this.space(index, at);
+        }
+      | Comment => {
+          space = !(
+            this.isSymbol(at, Symbol.RightParen)
+              || this.isSymbol(at, Symbol.RightBracket)
+              || this.isSymbol(at, Symbol.Comma)
+              || this.isSymbol(at, Symbol.Semicolon)
+          );
+        }
+    };
+
+    if (space) {
+      Vec.push(mut out, Doc.Text { text: String.from(" ") });
+    }
+
+    Vec.push(mut out, Doc.Text { text: this.tokenText(at) });
+    this.last = Last.Token { index: at };
+    this.lastEnd = end;
+    this.cursor = at + 1;
+  }
+
+  let to(mut this, end: usize, mut out: Vec<Doc>): unit {
+    while (this.cursor < end && this.cursor < Vec.len(this.tokens)) {
+      if (this.roles.skip[this.cursor]) {
+        this.lastEnd = this.tokens[this.cursor].span.end;
+        this.cursor = this.cursor + 1;
+      }
+      else {
+        this.emit(this.cursor, mut out);
+      }
+    }
+  }
+
+  let dropToken(mut this, at: usize): unit {
+    this.lastEnd = this.tokens[at].span.end;
+    this.cursor = at + 1;
+  }
+
+  let line(mut this, move doc: Doc, mut out: Vec<Doc>): unit {
+    if (this.last != Last.Start) {
+      let trail = this.trail();
+      let endsLine = endsWithTrail(trail);
+      Vec.extend(mut out, move trail);
+
+      if (endsLine) {
+        Vec.push(mut out, Doc.Hard);
+      }
+    }
+
+    Vec.push(mut out, move doc);
+    this.last = Last.Start;
+  }
+
+  let indentStart(mut this): unit {
+    this.depth = this.depth + 1;
+  }
+
+  let indentEnd(mut this, move docs: Vec<Doc>): Doc {
+    this.depth = this.depth - 1;
+    return Doc.indent(move docs);
+  }
+
+  let hardBreak(this, continuation: bool): Doc {
+    if (continuation) {
+      let inner: Vec<Doc> = Vec.from([Doc.Hard]);
+      return Doc.indent(move inner);
+    }
+
+    return Doc.Hard;
+  }
+
+  let commentsBefore(mut this, position: u32, mut out: Vec<Doc>): unit {
+    // A comment inside a line of code breaks it: the rest continues
+    // indented once (06 §15.15 "Comments").
+    let continuation = this.last != Last.Start;
+    let mut more = true;
+
+    while (more && this.nextComment < Vec.len(this.comments)) {
+      let comment = this.comments[this.nextComment];
+
+      if (comment.span.start >= position) {
+        more = false;
+      }
+      else {
+        this.nextComment = this.nextComment + 1;
+        let text = this.commentText(comment);
+        let onCodeLine = this.last != Last.Start && this.newlines(this.lastEnd, comment.span.start) == 0;
+        let codeFollows = this.newlines(comment.span.end, position) == 0;
+
+        if (onCodeLine) {
+          if (comment.block) {
+            Vec.push(mut out, Doc.Text { text: String.withText(String.from(" "), text) });
+            this.last = Last.Comment;
+          }
+          else {
+            Vec.push(mut out, Doc.Trail { text: String.withText(String.from(" "), text) });
+            Vec.push(mut out, this.hardBreak(continuation));
+            this.last = Last.Start;
+          }
+        }
+        else {
+          if (this.last != Last.Start) {
+            Vec.push(mut out, this.hardBreak(continuation));
+          }
+
+          Vec.push(mut out, Doc.Text { text: text });
+
+          if (comment.block && codeFollows) {
+            this.last = Last.Comment;
+          }
+          else {
+            Vec.push(mut out, this.hardBreak(continuation));
+            this.last = Last.Start;
+          }
+        }
+
+        this.lastEnd = comment.span.end;
+      }
+    }
+  }
+
+  let hasCommentIn(this, span: Span): bool {
+    let mut at = this.nextComment;
+    let mut found = false;
+
+    while (!found && at < Vec.len(this.comments)) {
+      let start = this.comments[at].span.start;
+
+      if (start >= span.start && start < span.end) {
+        found = true;
+      }
+
+      at = at + 1;
+    }
+
+    return found;
+  }
+
+  let lead(mut this, before: usize): (Vec<Doc>, bool) {
+    let limit = this.startOf(before);
+    return this.leadUntil(limit);
+  }
+
+  let leadUntil(mut this, limit: u32): (Vec<Doc>, bool) {
+    let mut docs: Vec<Doc> = Vec.new();
+    let mut blankBefore = false;
+    let mut first = true;
+    let mut more = true;
+
+    while (more && this.nextComment < Vec.len(this.comments)) {
+      let comment = this.comments[this.nextComment];
+
+      if (comment.span.start >= limit) {
+        more = false;
+      }
+      else {
+        if (first) {
+          blankBefore = this.newlines(this.lastEnd, comment.span.start) >= 2;
+          first = false;
+        }
+
+        this.nextComment = this.nextComment + 1;
+        Vec.push(mut docs, Doc.Text { text: this.commentText(comment) });
+        Vec.push(mut docs, Doc.Hard);
+        let mut next = limit;
+
+        if (this.nextComment < Vec.len(this.comments)) {
+          next = Math.min(this.comments[this.nextComment].span.start, limit);
+        }
+
+        if (this.newlines(comment.span.end, next) >= 2) {
+          Vec.push(mut docs, Doc.Blank);
+        }
+
+        this.lastEnd = comment.span.end;
+      }
+    }
+
+    if (first) {
+      blankBefore = this.newlines(this.lastEnd, limit) >= 2;
+    }
+
+    return (docs, blankBefore);
+  }
+
+  let head(mut this): Vec<Doc> {
+    let limit = this.startOf(this.cursor);
+    let mut before: Vec<Comment> = Vec.new();
+    let mut at = this.nextComment;
+    let mut more = true;
+
+    while (more && at < Vec.len(this.comments)) {
+      let comment = this.comments[at];
+
+      if (comment.span.start < limit) {
+        Vec.push(mut before, comment);
+        at = at + 1;
+      }
+      else {
+        more = false;
+      }
+    }
+
+    let mut taken = 0;
+    let mut index = 0;
+
+    while (index < Vec.len(before)) {
+      let mut next = limit;
+
+      if (index + 1 < Vec.len(before)) {
+        next = before[index + 1].span.start;
+      }
+
+      if (this.newlines(before[index].span.end, next) >= 2) {
+        taken = index + 1;
+      }
+
+      index = index + 1;
+    }
+
+    if (taken == 0) {
+      return Vec.new();
+    }
+
+    let end = before[taken - 1].span.start + 1;
+    let (leadDocs, ignored) = this.leadUntil(end);
+    let mut docs = leadDocs;
+    Vec.push(mut docs, Doc.Blank);
+    return docs;
+  }
+
+  let trail(mut this): Vec<Doc> {
+    let limit = this.startOf(this.cursor);
+    let mut docs: Vec<Doc> = Vec.new();
+    let mut more = true;
+
+    while (more && this.nextComment < Vec.len(this.comments)) {
+      let comment = this.comments[this.nextComment];
+
+      if (comment.span.start >= limit || this.newlines(this.lastEnd, comment.span.start) > 0) {
+        more = false;
+      }
+      else {
+        this.nextComment = this.nextComment + 1;
+        let text = this.commentText(comment);
+        this.lastEnd = comment.span.end;
+
+        if (comment.block) {
+          Vec.push(mut docs, Doc.Text { text: String.withText(String.from(" "), text) });
+        }
+        else {
+          Vec.push(mut docs, Doc.Trail { text: String.withText(String.from(" "), text) });
+          more = false;
+        }
+      }
+    }
+
+    return docs;
+  }
+
+  let endComments(mut this, before: usize, mut out: Vec<Doc>): unit {
+    let (lead, blankBefore) = this.lead(before);
+
+    if (Vec.len(lead) == 0) {
+      return;
+    }
+
+    Vec.push(mut out, Doc.Hard);
+
+    if (blankBefore) {
+      Vec.push(mut out, Doc.Blank);
+    }
+
+    let mut stripped = lead;
+
+    while (endsWithBreak(stripped)) {
+      let removed = Vec.remove(mut stripped, Vec.len(stripped) - 1);
+    }
+
+    Vec.extend(mut out, move stripped);
+    this.last = Last.Start;
+  }
+
+  let pieceBegin(mut this): (Vec<Doc>, bool) {
+    let (lead, blankBefore) = this.lead(this.cursor);
+    this.last = Last.Start;
+    return (lead, blankBefore);
+  }
+
+  let pieceEnd(mut this, end: usize, move mut docs: Vec<Doc>, move lead: Vec<Doc>, blankBefore: bool): BuildPiece {
+    this.to(end, mut docs);
+    let width = this.depth * indent();
+    let rendered = render(docs, width);
+    let body = withoutSpaces(rendered, width);
+    let trail = this.trail();
+
+    return BuildPiece {
+      lead: lead;
+      blankBefore: blankBefore;
+      body: body;
+      trail: trail;
+      importKey: Option.None;
+    };
+  }
+
+  let ends(this, spans: Vec<Span>, regionEnd: usize): Vec<usize> {
+    let mut ends: Vec<usize> = Vec.new();
+    let mut index = 0;
+
+    while (index < Vec.len(spans)) {
+      if (index + 1 >= Vec.len(spans)) {
+        Vec.push(mut ends, regionEnd);
+        index = Vec.len(spans);
+      }
+      else {
+        let nextStart = this.first(spans[index + 1].start);
+        let mut end = Math.min(this.first(spans[index].end), nextStart);
+
+        while (end < nextStart && this.isSymbol(end, Symbol.Semicolon)) {
+          end = end + 1;
+        }
+
+        Vec.push(mut ends, end);
+        index = index + 1;
+      }
+    }
+
+    return ends;
+  }
+
+  let join(move mut pieces: Vec<BuildPiece>, blanks: Blanks): Vec<Doc> {
+    let mut out: Vec<Doc> = Vec.new();
+    let mut previousMulti = false;
+    let mut index = 0;
+
+    for (let piece in Vec.drain(mut pieces)) {
+      let multi = isMulti(piece, blanks);
+
+      if (index > 0) {
+        Vec.push(mut out, Doc.Hard);
+        let author = blanks == Blanks.Kept && piece.blankBefore;
+
+        if (previousMulti || multi || author) {
+          Vec.push(mut out, Doc.Blank);
+        }
+      }
+
+      previousMulti = multi;
+      Vec.extend(mut out, move piece.lead);
+      Vec.push(mut out, Doc.Text { text: piece.body });
+      Vec.extend(mut out, move piece.trail);
+      index = index + 1;
+    }
+
+    return out;
+  }
+
+  let space(this, previous: usize, next: usize): bool {
+    let wanted = this.wantedSpace(previous, next);
+    return wanted || this.wouldJoin(previous, next);
+  }
+
+  let generic(this, at: usize, symbol: Symbol): bool {
+    if (!this.isSymbol(at, symbol)) {
+      return false;
+    }
+
+    let role = this.roles.role[at];
+    return role != Role.Binary && role != Role.Joined;
+  }
+
+  let unary(this, at: usize): bool {
+    let role = this.roles.role[at];
+
+    if (this.isSymbol(at, Symbol.Plus)) {
+      return role == Role.UnaryPlus;
+    }
+
+    if (
+      this.isSymbol(at, Symbol.Minus)
+        || this.isSymbol(at, Symbol.Star)
+        || this.isSymbol(at, Symbol.Ampersand)
+        || this.isSymbol(at, Symbol.AndAnd)
+        || this.isSymbol(at, Symbol.Bang)
+    ) {
+      return role != Role.Binary;
+    }
+
+    return false;
+  }
+
+  let word(this, at: usize): bool {
+    let kind: View<TokenKind> = this.tokens[at].kind;
+
+    if (kind == TokenKind.Identifier) {
+      return true;
+    }
+
+    if (kind is .IntegerLiteral { suffix: integerSuffix }) {
+      return true;
+    }
+
+    if (kind is .FloatLiteral { suffix: floatSuffix }) {
+      return true;
+    }
+
+    if (kind is .StringLiteral { value: stringValue }) {
+      return true;
+    }
+
+    if (kind is .InterpolatedString { pieces: stringPieces }) {
+      return true;
+    }
+
+    if (kind is .CharacterLiteral { value: characterValue }) {
+      return true;
+    }
+
+    if (kind is .BooleanLiteral { value: booleanValue }) {
+      return true;
+    }
+
+    if (kind is .Keyword { keyword: found }) {
+      return found == Keyword.This || found == Keyword.SelfType;
+    }
+
+    if (kind is .Symbol { symbol: found }) {
+      return found == Symbol.Dollar || found == Symbol.Underscore;
+    }
+
+    return false;
+  }
+
+  let wantedSpace(this, previous: usize, next: usize): bool {
+    if (this.roles.role[next] == Role.Joined) {
+      return false;
+    }
+
+    if (
+      this.isSymbol(next, Symbol.RightParen)
+        || this.isSymbol(next, Symbol.RightBracket)
+        || this.isSymbol(next, Symbol.Comma)
+        || this.isSymbol(next, Symbol.Semicolon)
+        || this.isSymbol(next, Symbol.DotDot)
+    ) {
+      return false;
+    }
+
+    // A `.` after a value reads a member; any other begins a variant
+    // or a field shorthand, `.None` or `.mass` (01 §05.03 "Cheap
+    // variants"), and is spaced as a word.
+    if (
+      this.isSymbol(next, Symbol.Dot)
+        && (
+          this.word(previous)
+            || this.isSymbol(previous, Symbol.RightParen)
+            || this.isSymbol(previous, Symbol.RightBracket)
+            || this.generic(previous, Symbol.Greater)
+        )
+    ) {
+      return false;
+    }
+
+    if (
+      this.isSymbol(previous, Symbol.LeftParen)
+        || this.isSymbol(previous, Symbol.LeftBracket)
+        || this.isSymbol(previous, Symbol.Dot)
+        || this.isSymbol(previous, Symbol.DotDot)
+        || this.isSymbol(previous, Symbol.Ellipsis)
+        || this.isSymbol(previous, Symbol.At)
+    ) {
+      return false;
+    }
+
+    if (this.unary(previous)) {
+      return false;
+    }
+
+    if (
+      this.generic(previous, Symbol.Less)
+        || this.generic(next, Symbol.Less)
+        || this.generic(next, Symbol.Greater)
+    ) {
+      return false;
+    }
+
+    if (this.isSymbol(next, Symbol.Colon)) {
+      return false;
+    }
+
+    if (this.isSymbol(previous, Symbol.Colon)) {
+      return this.roles.role[previous] != Role.PathColon && !this.isSymbol(next, Symbol.Colon);
+    }
+
+    if (this.isSymbol(next, Symbol.LeftParen) || this.isSymbol(next, Symbol.LeftBracket)) {
+      let member = previous > 0 && this.isSymbol(previous - 1, Symbol.Dot);
+      // `let from(`: the keyword `from` named as a function.
+      let declared =
+        this.isKeyword(previous, Keyword.From)
+          && previous > 0
+          && (this.isKeyword(previous - 1, Keyword.Let) || this.isKeyword(previous - 1, Keyword.Rec));
+      let tight =
+        this.word(previous)
+          || declared
+          || member
+          || this.isSymbol(previous, Symbol.RightParen)
+          || this.isSymbol(previous, Symbol.RightBracket)
+          || this.generic(previous, Symbol.Greater);
+      return !tight;
+    }
+
+    if (this.isSymbol(previous, Symbol.LeftBrace)) {
+      return !this.isSymbol(next, Symbol.RightBrace);
+    }
+
+    return true;
+  }
+
+  let wouldJoin(this, previous: usize, next: usize): bool {
+    let before = this.tokenText(previous);
+    let after = this.tokenText(next);
+
+    if (String.len(before) == 0 || String.len(after) == 0) {
+      return false;
+    }
+
+    // Bytes stand for characters: a byte of a multi-byte character is
+    // neither a word byte nor part of an operator.
+    let last = String.byteAt(before, String.len(before) - 1);
+    let first = String.byteAt(after, 0);
+
+    if (isWordByte(last) && isWordByte(first)) {
+      return true;
+    }
+
+    return joinedPair(last, first);
+  }
+}

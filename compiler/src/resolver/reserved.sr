@@ -1,0 +1,236 @@
+import resolver:naming(words);
+
+// `test` used as a name (P0025), and where a test may be declared
+// (05 §13.08).
+
+// Whether `inner` lies within `outer`, in one file.
+let within(outer: SourceRange, inner: SourceRange): bool {
+  return outer.path == inner.path && outer.startByte <= inner.startByte && inner.endByte <= outer.endByte;
+}
+
+// What the P0025 at `range` stands for: a reference's target, else a local
+// declared there, else a module-level symbol, which `exported` then records.
+let bindingOf(output: ResolvedProject, range: SourceRange, mut exported: OrderedMap<SymbolKey, bool>): Option<ReservedBinding> {
+  let mut result: Option<ReservedBinding> = Option.None;
+  let mut matched = false;
+
+  for (let reference in output.references) {
+    if (!matched && reference.range.path == range.path && reference.range.startByte == range.startByte && reference.range.endByte == range.endByte) {
+      matched = true;
+      let target: View<ReferenceTarget> = reference.target;
+
+      match (target) {
+        | Global { key } => {
+            result = Option.Some { value: ReservedBinding.Global { key: key.clone() } };
+          }
+        | Local { name: _, declaration: _, node } => {
+            result = Option.Some { value: ReservedBinding.Local { node: node } };
+          }
+        | GlobalVariant { module: _, variant: _ } => {}
+      };
+    }
+  }
+
+  if (matched) {
+    return result;
+  }
+
+  for (let local in output.locals) {
+    if (Option.isNone(result) && local.name == "test" && within(local.declaration, range)) {
+      result = Option.Some { value: ReservedBinding.Local { node: local.node } };
+    }
+  }
+
+  for (let symbol in output.symbols) {
+    if (Option.isNone(result) && symbol.key.name == "test") {
+      if (symbol.declaration is .Some(declared)) {
+        if (within(declared, range)) {
+          OrderedMap.insert(mut exported, symbol.key.clone(), symbol.exported);
+          result = Option.Some { value: ReservedBinding.Global { key: symbol.key.clone() } };
+        }
+      }
+    }
+  }
+
+  return result;
+}
+
+// Gives each P0025 the repair that renames its binding with every use the
+// resolver followed, to `check` or the first free `checkN`. An exported
+// binding may be used by other packages, so its repair renames the
+// declaration alone and is only suggested.
+export let addRenameRepairs(mut output: ResolvedProject): unit {
+  let mut reported: Vec<SourceRange> = Vec.new();
+
+  for (let mut diagnostic in output.diagnostics) {
+    if (diagnostic.code == "P0025") {
+      Vec.push(mut reported, diagnostic.primary.clone());
+    }
+  }
+
+  if (Vec.len(reported) == 0) {
+    return;
+  }
+
+  let mut bindings: OrderedMap<ReservedBinding, Vec<SourceRange>> = OrderedMap.new();
+  let mut exported: OrderedMap<SymbolKey, bool> = OrderedMap.new();
+
+  for (let range in reported) {
+    if (bindingOf(output, range, mut exported) is .Some(binding)) {
+      if (!OrderedMap.contains(bindings, binding.clone())) {
+        OrderedMap.insert(mut bindings, binding.clone(), Vec.new());
+      }
+
+      if (OrderedMap.getMut(mut bindings, binding.clone()) is .Some(ranges)) {
+        Vec.push(mut ranges, range.clone());
+      }
+    }
+  }
+
+  let mut taken: Vec<String> = Vec.new();
+
+  for (let symbol in output.symbols) {
+    Vec.push(mut taken, symbol.key.name.clone());
+  }
+
+  let mut repairs: OrderedMap<(String, u32), Repair> = OrderedMap.new();
+
+  for (let entry in OrderedMap.entries(bindings)) {
+    let mut ranges: Vec<SourceRange> = Vec.new();
+
+    for (let range in entry.value) {
+      Vec.push(mut ranges, range.clone());
+    }
+
+    Vec.sortBy(mut ranges, (range) => (range.path.clone(), range.startByte));
+
+    let mut declarationOnly = false;
+
+    if (entry.key is Global { key: key }) {
+      if (OrderedMap.get(exported, key.clone()) is .Some(flag)) {
+        declarationOnly = flag;
+      }
+    }
+
+    let name = freeName(output, ranges, taken);
+    let mut edits: Vec<TextEdit> = Vec.new();
+
+    for (let range in ranges) {
+      if (!declarationOnly || Vec.len(edits) == 0) {
+        Vec.push(mut edits, TextEdit { range: range.clone(); replacement: name.clone() });
+      }
+    }
+
+    let certainty: RepairCertainty = if (declarationOnly) {
+      RepairCertainty.Suggested
+    }
+    else {
+      RepairCertainty.Proven
+    };
+
+    let repair = Repair { label: "rename `test` to `{name}`"; certainty: certainty; edits: edits };
+
+    for (let range in ranges) {
+      OrderedMap.insert(mut repairs, (range.path.clone(), range.startByte), repair.clone());
+    }
+  }
+
+  for (let mut diagnostic in output.diagnostics) {
+    if (diagnostic.code == "P0025") {
+      let at = (diagnostic.primary.path.clone(), diagnostic.primary.startByte);
+
+      if (OrderedMap.get(repairs, at) is .Some(repair)) {
+        Vec.push(mut diagnostic.repairs, repair.clone());
+      }
+    }
+  }
+}
+
+// `check`, or `check2`, `check3`, …: the first that no file the renamed
+// name appears in uses as a word, and that no symbol has.
+let freeName(output: ResolvedProject, ranges: Vec<SourceRange>, taken: Vec<String>): String {
+  let mut candidate: usize = 1;
+  let mut found: Option<String> = Option.None;
+
+  while (Option.isNone(found)) {
+    let name: String = if (candidate == 1) {
+      String.from("check")
+    }
+    else {
+      "check{candidate}"
+    };
+
+    let mut free = !Slice.contains(taken, name.clone());
+
+    for (let module in output.modules) {
+      let mut touched = false;
+
+      for (let range in ranges) {
+        if (range.path == module.sourcePath) {
+          touched = true;
+        }
+      }
+
+      if (free && touched && usesWord(module.source.text(), name)) {
+        free = false;
+      }
+    }
+
+    if (free) {
+      found = Option.Some { value: name };
+    }
+
+    candidate = candidate + 1;
+  }
+
+  return Option.unwrap(move found);
+}
+
+let usesWord(text: str, word: str): bool {
+  let all = Span { start: 0; end: u32.fromLossy(String.len(text)) };
+  return Vec.len(words(text, word, all)) > 0;
+}
+
+// Where the `export` of the declaration that starts at `start` is.
+let exportAt(module: ResolvedModule, start: u32): usize {
+  let text = module.source.text();
+  let begin = usize.fromLossy(start);
+
+  if (text.slice(begin, String.len(text)) is .Some(rest)) {
+    if (rest.find("export") is .Some(found)) {
+      return begin + found;
+    }
+  }
+
+  return begin;
+}
+
+// A test is declared only under `tests/` (R0025), and nothing there is
+// exported (R0026): no build holds a test file.
+export let checkTestPlacement(output: ResolvedProject, mut diagnostics: Vec<Diagnostic>): unit {
+  for (let module in output.modules) {
+    if (module.sourcePath.startsWith("tests/")) {
+      for (let declaration in module.ast.declarations) {
+        if (declaration.exported) {
+          let at = exportAt(module, declaration.span.start);
+          let span = Span { start: u32.fromLossy(at); end: u32.fromLossy(at + String.len("export")) };
+          Vec.push(mut diagnostics, Diagnostic.error("R0026", String.from("nothing in a test file is exported; a build never holds it"), module.source.range(span)));
+        }
+      }
+    }
+    else {
+      for (let declaration in module.ast.declarations) {
+        let kind: View<DeclarationKind> = declaration.kind;
+
+        if (kind is Function { function: function }) {
+          let testName: View<Option<(String, Span)>> = function.testName;
+
+          if (testName is Some { value: (name, nameSpan) }) {
+            let span = Span { start: declaration.span.start; end: nameSpan.end };
+            Vec.push(mut diagnostics, Diagnostic.error("R0025", "test \"{name}\" is outside `tests/`; tests live in `tests/**/*.tests.sr`", module.source.range(span)));
+          }
+        }
+      }
+    }
+  }
+}

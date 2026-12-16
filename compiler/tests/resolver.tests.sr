@@ -1,0 +1,1243 @@
+import project:prelude(preludeCodePath, preludePath);
+import project:scan(loadProject);
+
+
+// A fresh, empty project folder for the test `name`.
+let fresh(name: str): String {
+  let root = Directory.temporary().join("struck-resolver-tests-{name}").text;
+  let _ = Directory.remove(root);
+  let _ = Directory.create(root);
+  return root;
+}
+
+// Writes `text` to `path` below `root`, making the folders on the way.
+let write(root: str, path: str, text: str): unit {
+  let full = Path.of(root).join(path);
+  let parent = Option.unwrap(full.parent());
+  let _ = Directory.create(parent.text);
+  let _ = File.writeText(full.text, text);
+}
+
+// Loading never fails on source content: problems are diagnostics.
+let loaded(root: str): Project {
+  return Result.expect(loadProject(root), "loading never fails on source content");
+}
+
+let resolveRoot(root: str): ResolvedProject { return resolveProject(loaded(root)); }
+
+// A project of `src/main.sr` alone.
+let resolveSource(name: str, code: str): ResolvedProject {
+  let root = fresh(name);
+  write(root, "src/main.sr", code);
+  return resolveRoot(root);
+}
+
+// A project of `types/main.srd` (left out when empty) and `src/main.sr`.
+let resolveWith(name: str, types: str, code: str): ResolvedProject {
+  let root = fresh(name);
+
+  if (String.len(types) > 0) {
+    write(root, "types/main.srd", types);
+  }
+
+  write(root, "src/main.sr", code);
+  return resolveRoot(root);
+}
+
+let resolveFiles1(name: str, path: str, text: str): ResolvedProject {
+  let root = fresh(name);
+  write(root, path, text);
+  return resolveRoot(root);
+}
+
+let resolveFiles2(name: str, path1: str, text1: str, path2: str, text2: str): ResolvedProject {
+  let root = fresh(name);
+  write(root, path1, text1);
+  write(root, path2, text2);
+  return resolveRoot(root);
+}
+
+let resolveFiles3(name: str, path1: str, text1: str, path2: str, text2: str, path3: str, text3: str): ResolvedProject {
+  let root = fresh(name);
+  write(root, path1, text1);
+  write(root, path2, text2);
+  write(root, path3, text3);
+  return resolveRoot(root);
+}
+
+// A project whose prelude is `schema` alone, with no bodies, as a test
+// prelude is in the Rust tests.
+let withTestPrelude(root: str, text: str): ResolvedProject {
+  let mut project = loaded(root);
+  project.prelude = PreludeOverride { schemaText: Option.Some { value: String.from(text) }; code: Option.Some { value: String.new() } };
+  return resolveProject(project);
+}
+
+// The diagnostics' codes, joined with commas.
+let codeList(resolved: ResolvedProject): String {
+  let mut joined = String.new();
+
+  for (let diagnostic in resolved.diagnostics) {
+    if (String.len(joined) > 0) {
+      String.push(mut joined, ",");
+    }
+
+    String.push(mut joined, diagnostic.code);
+  }
+
+  return joined;
+}
+
+// The codes, sorted and joined with commas.
+let sortedCodeList(resolved: ResolvedProject): String {
+  let mut codes: Vec<String> = Vec.new();
+
+  for (let diagnostic in resolved.diagnostics) {
+    Vec.push(mut codes, diagnostic.code.clone());
+  }
+
+  Vec.sort(mut codes);
+  let mut joined = String.new();
+
+  for (let code in codes) {
+    if (String.len(joined) > 0) {
+      String.push(mut joined, ",");
+    }
+
+    String.push(mut joined, code);
+  }
+
+  return joined;
+}
+
+let hasCode(resolved: ResolvedProject, code: str): bool {
+  for (let diagnostic in resolved.diagnostics) {
+    if (diagnostic.code == code) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+let countCode(resolved: ResolvedProject, code: str): usize {
+  let mut count: usize = 0;
+
+  for (let diagnostic in resolved.diagnostics) {
+    if (diagnostic.code == code) {
+      count = count + 1;
+    }
+  }
+
+  return count;
+}
+
+// How many diagnostics have a code that starts with `prefix`.
+let countPrefix(resolved: ResolvedProject, prefix: str): usize {
+  let mut count: usize = 0;
+
+  for (let diagnostic in resolved.diagnostics) {
+    if (diagnostic.code.startsWith(prefix)) {
+      count = count + 1;
+    }
+  }
+
+  return count;
+}
+
+let hasRule(resolved: ResolvedProject, rule: str): bool {
+  for (let diagnostic in resolved.diagnostics) {
+    if (diagnostic.rule == rule) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// The primary paths of the diagnostics with `code`, joined with commas.
+let pathsOf(resolved: ResolvedProject, code: str): String {
+  let mut joined = String.new();
+
+  for (let diagnostic in resolved.diagnostics) {
+    if (diagnostic.code == code) {
+      if (String.len(joined) > 0) {
+        String.push(mut joined, ",");
+      }
+
+      String.push(mut joined, diagnostic.primary.path);
+    }
+  }
+
+  return joined;
+}
+
+// The message of the first diagnostic with `code`; empty when none has it.
+let messageOf(resolved: ResolvedProject, code: str): String {
+  for (let diagnostic in resolved.diagnostics) {
+    if (diagnostic.code == code) {
+      return diagnostic.message.clone();
+    }
+  }
+
+  return String.new();
+}
+
+// Whether a diagnostic has `code` and `related` related locations.
+let hasCodeWithRelated(resolved: ResolvedProject, code: str, related: usize): bool {
+  for (let diagnostic in resolved.diagnostics) {
+    if (diagnostic.code == code && Vec.len(diagnostic.related) == related) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// Whether every diagnostic is a parse error in the file `path`.
+let onlyParseErrorsIn(resolved: ResolvedProject, path: str): bool {
+  for (let diagnostic in resolved.diagnostics) {
+    if (!diagnostic.code.startsWith("P") || diagnostic.primary.path != path) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+let joinModule(path: Vec<String>): String {
+  let mut joined = String.new();
+
+  for (let part in path) {
+    if (String.len(joined) > 0) {
+      String.push(mut joined, ":");
+    }
+
+    String.push(mut joined, part);
+  }
+
+  return joined;
+}
+
+// Whether the project has a symbol `name` in the module `module` (its path
+// joined with colons).
+let hasSymbol(resolved: ResolvedProject, module: str, name: str): bool {
+  for (let symbol in resolved.symbols) {
+    if (joinModule(symbol.key.module) == module && symbol.key.name == name) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// Whether the project has a symbol `name` of `kind`, in any module.
+let hasSymbolOfKind(resolved: ResolvedProject, name: str, kind: SymbolKind): bool {
+  for (let symbol in resolved.symbols) {
+    if (symbol.key.name == name && symbol.key.kind == kind) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// Whether a reference to `name` is global.
+let hasGlobalReference(resolved: ResolvedProject, name: str): bool {
+  for (let reference in resolved.references) {
+    if (reference.name == name && reference.target is .Global { key: key }) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// Whether a reference to `name` is global, to a symbol of `kind`.
+let hasGlobalReferenceOfKind(resolved: ResolvedProject, name: str, kind: SymbolKind): bool {
+  for (let reference in resolved.references) {
+    if (reference.name == name && reference.target is .Global { key: key } && key.kind == kind) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+let hasLocalReference(resolved: ResolvedProject, name: str): bool {
+  for (let reference in resolved.references) {
+    if (reference.name == name && reference.target is .Local { name: local }) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// Whether the module with this id is the prelude's.
+let isPrelude(resolved: ResolvedProject, id: ModuleId): bool {
+  for (let module in resolved.modules) {
+    if (module.id == id) {
+      return joinModule(module.modulePath) == "core";
+    }
+  }
+
+  return false;
+}
+
+// Whether the module with this id is a prelude file, by its source path.
+let isCoreFile(resolved: ResolvedProject, id: ModuleId): bool {
+  for (let module in resolved.modules) {
+    if (module.id == id) {
+      return module.sourcePath.startsWith("<core>");
+    }
+  }
+
+  return false;
+}
+
+// The source text between two bytes.
+let sliceText(text: str, start: u32, end: u32): String {
+  let part = Option.unwrap(text.slice(usize.fromLossy(start), usize.fromLossy(end)));
+  return String.from(part);
+}
+
+let targetText(target: ReferenceTarget): String {
+  return match (target) {
+    | Global { key } => { "global {joinModule(key.module)} {key.name}" }
+    | Local { name, declaration, node } => { "local {name} {declaration.startByte}" }
+    | GlobalVariant { module, variant } => { "variant {module} {variant}" }
+  };
+}
+
+
+let shapes(): str { return "type Shape = | Circle \{ radius: i32; } | Square \{ side: i32; }"; }
+
+// The trait fixtures shared by the trait tests.
+let traitsText(): str {
+  return "type Circle = \{ radius: f32; }type Counter = \{ count: i32; }trait Shape2d = \{ let area(this): f32; }trait Stream = \{ type Item; let next(mut this): Option<Self.Item>; }trait Convert<T> = \{ let from(value: T): Self; }";
+}
+
+test "acceptsImportAliasesAndLocalScopesDeterministically" {
+  let root = fresh("aliases");
+  write(root, "src/utils/math.sr", "export let add(left: i32, right: i32): i32 \{ return left + right; }");
+  write(root, "src/main.sr", "import utils:math(add as sum);let main(): i32 \{ let value = sum(1, 2); return value; }");
+  let resolved = resolveRoot(root);
+  assert(codeList(resolved) == "");
+  assert(hasSymbol(resolved, "utils:math", "add"));
+  assert(hasGlobalReference(resolved, "sum"));
+  assert(hasLocalReference(resolved, "value"));
+}
+
+test "rejectsPrivateImportsWithDeclarationContext" {
+  let root = fresh("private-imports");
+  write(root, "src/utils.sr", "let hidden(): i32 \{ return 1; }");
+  write(root, "src/main.sr", "import utils(hidden);");
+  let resolved = resolveRoot(root);
+  assert(hasCodeWithRelated(resolved, "R0004", 1));
+}
+
+test "rejectsMissingNamesAndDuplicateDeclarations" {
+  let resolved = resolveSource("missing-duplicate", "let duplicate = 1; let duplicate = 2; let main() \{ missing(); }");
+  assert(hasCode(resolved, "R0001"));
+  assert(hasCode(resolved, "R0005"));
+}
+
+test "rejectsADuplicateMethodAndLocalWithDistinctCodes" {
+  let resolved = resolveWith("duplicate-method", "type Bin = \{ value: i32; }impl Bin = \{ let read(): i32; }", "impl Bin = \{let read(): i32 \{ return this.value; }let read(): i32 \{ return this.value; }}let main() \{ let item = 1; let item = 2; }");
+  assert(hasCode(resolved, "R0009"));
+  assert(hasCode(resolved, "R0010"));
+}
+
+test "rejectsMissingModulesSymbolsAndTypes" {
+  let root = fresh("missing-modules");
+  write(root, "src/main.sr", "import absent(value);import present(missing);let value: Missing = 1;");
+  write(root, "src/present.sr", "export let available = 1;");
+  let resolved = resolveRoot(root);
+  assert(hasCode(resolved, "R0002"));
+  assert(hasCode(resolved, "R0003"));
+  assert(hasCode(resolved, "R0007"));
+}
+
+// No-shadowing tests
+
+test "rejectsInnerFunctionShadowingOuterLet" {
+  let resolved = resolveSource("shadow-inner", "let outer() \{ let x = 1; let inner() \{ let x = 2; } }");
+  assert(hasCode(resolved, "R0010"));
+}
+
+test "rejectsLocalShadowingFunctionParameter" {
+  let resolved = resolveSource("shadow-parameter", "let add(x: i32, y: i32): i32 \{ let x = 0; return x + y; }");
+  assert(hasCode(resolved, "R0010"));
+}
+
+test "rejectsLocalShadowingImportedSymbol" {
+  let root = fresh("shadow-import");
+  write(root, "src/utils.sr", "export let counter = 1;");
+  write(root, "src/main.sr", "import utils(counter);let main() \{ let counter = 2; }");
+  let resolved = resolveRoot(root);
+  assert(hasCode(resolved, "R0010"));
+}
+
+test "rejectsLoopBindingShadowingOuter" {
+  let resolved = resolveSource("shadow-loop", "let data = 1; let main() \{ let i = data; let while_body() \{ let i = 2; } }");
+  assert(hasCode(resolved, "R0010"));
+}
+
+test "acceptsImplMethodsAndBuiltinTypes" {
+  let resolved = resolveWith("impl-methods", "type Rectangle = \{ width: f32; }impl Rectangle = \{ let widthValue(this) : f32; }", "impl Rectangle = \{ let widthValue(this): f32 \{ return this.width; } }let main(move value: Rectangle): f32 \{ return value.widthValue(); }");
+  assert(codeList(resolved) == "");
+  assert(hasSymbolOfKind(resolved, "Rectangle.widthValue", SymbolKind.Method));
+  assert(hasSymbol(resolved, "builtin", "f32"));
+  assert(hasGlobalReferenceOfKind(resolved, "Rectangle", SymbolKind.Type));
+}
+
+test "acceptsUnionVariantsThroughTypeNamesAndRejectsAmbiguousBases" {
+  let root = fresh("union-variants");
+  write(root, "types/main.srd", "type Shape = | Empty;");
+  write(root, "src/main.sr", "let main(): Shape \{ return Shape.Empty; }");
+  let resolved = resolveRoot(root);
+  assert(codeList(resolved) == "");
+  assert(hasGlobalReferenceOfKind(resolved, "Shape", SymbolKind.Type));
+
+  write(root, "types/main.srd", "type Shape = | Empty;");
+  write(root, "src/main.sr", "let Shape = 1;let main() \{ let value = Shape.Empty; }");
+  let ambiguous = resolveRoot(root);
+  assert(hasRule(ambiguous, "resolution.ambiguous_qualified_name"));
+}
+
+test "rejectsAmbiguousImportsAndAcceptsRecursiveFunctions" {
+  let root = fresh("ambiguous-imports");
+  write(root, "types/api.srd", "type Count = \{ value: i32; } ");
+  write(root, "src/api.sr", "export let Count(): i32 \{ return 1; }");
+  write(root, "src/client.sr", "import api(Count);");
+  write(root, "src/recursive.sr", "let rec countdown(n: i32): i32 \{ if (n == 0) \{ return 0; } else \{ return countdown(n - 1); } }");
+  let resolved = resolveRoot(root);
+  assert(hasCode(resolved, "R0006"));
+  assert(hasGlobalReference(resolved, "countdown"));
+}
+
+// A schema parse error is an ordinary diagnostic.
+test "rejectsSchemaParseErrorsAtTheirRange" {
+  let resolved = resolveFiles1("schema-parse-error", "types/main.srd", "type L = \{ v: i32 ");
+  assert(Vec.len(resolved.diagnostics) > 0);
+  assert(onlyParseErrorsIn(resolved, "types/main.srd"));
+}
+
+// Duplicate types are resolver diagnostics.
+test "rejectsDuplicateTypesInOneSchemaFile" {
+  let resolved = resolveFiles1("duplicate-types", "types/main.srd", "type A = \{ x: i32; } type A = \{ y: i32; }");
+  assert(codeList(resolved) == "R0001");
+  assert(Vec.len(resolved.diagnostics[0].related) == 1);
+  assert(resolved.diagnostics[0].related[0].range.path == "types/main.srd");
+}
+
+test "rejectsDuplicateTypesAcrossSchemaFiles" {
+  let resolved = resolveFiles2("duplicate-types-across", "types/a.srd", "type User = \{ name: i32; }", "types/b.srd", "type User = \{ name: i32; }");
+  assert(codeList(resolved) == "R0001");
+  assert(resolved.diagnostics[0].primary.path == "types/b.srd");
+  assert(resolved.diagnostics[0].related[0].range.path == "types/a.srd");
+}
+
+test "acceptsSchemaFilesWithoutImplSignaturesThatHaveNoMirror" {
+  let resolved = resolveFiles1("no-mirror", "types/geo/shape.srd", "type Shape = \{ x: i32; }");
+  assert(codeList(resolved) == "");
+}
+
+test "rejectsAMissingMirrorModuleOnceOnTheSchema" {
+  let resolved = resolveFiles1("missing-mirror", "types/main.srd", "type Bin = \{ v: i32; } impl Bin = \{ let get(this): i32; let set(mut this, v: i32): unit; }");
+  assert(codeList(resolved) == "R0016");
+  assert(resolved.diagnostics[0].primary.path == "types/main.srd");
+  assert(resolved.diagnostics[0].message.contains("src/main.sr"));
+}
+
+test "acceptsMirrorPathsThatMatchExactly" {
+  let signature = "type Bin = \{ v: i32; } impl Bin = \{ let get(this): i32; }";
+  let body = "impl Bin = \{ let get(this) \{ return this.v; } }";
+  let first = resolveFiles2("mirror-xmain", "types/main.srd", signature, "src/xmain.sr", body);
+  assert(hasCode(first, "R0016"));
+  let second = resolveFiles2("mirror-other", "types/main.srd", signature, "src/other/main.sr", body);
+  assert(hasCode(second, "R0016"));
+  let nested = resolveFiles2("mirror-nested", "types/geo/shape.srd", signature, "src/geo/shape.sr", body);
+  assert(codeList(nested) == "");
+}
+
+// `.srd` holds method signatures, `.sr` holds bodies.
+test "acceptsTheSyntaxDocBodyExample" {
+  let resolved = resolveFiles2("doc-body-example", "types/physics.srd", "type Body = \{ pub position: f32; velocity: f32; }impl Body = \{let integrate(mut this, dt: f32): unit;let speed(this): f32;}", "src/physics.sr", "impl Body = \{let integrate(this, dt) \{this.position = this.position + this.velocity * dt;}let speed(this) \{return this.velocity;}}");
+  assert(codeList(resolved) == "");
+}
+
+// acceptsABodyTypedByItsSchemaSignature: the type checker rejects the
+// assignment through `this`, so only the resolver's half is ported: no
+// resolver diagnostic. The type error is not ported until the type checker is.
+test "acceptsABodyTypedByItsSchemaSignatureWithoutResolverDiagnostics" {
+  let resolved = resolveFiles2("body-typed-by-signature", "types/main.srd", "type Bin = \{ v: i32; } impl Bin = \{ let set(this, v: i32): unit; }", "src/main.sr", "impl Bin = \{ let set(this, v) \{ this.v = v; } }");
+  assert(countPrefix(resolved, "R") == 0);
+}
+
+test "rejectsASignatureWithoutABody" {
+  let resolved = resolveFiles2("signature-without-body", "types/main.srd", "type Bin = \{ v: i32; } impl Bin = \{ let get(this): i32; let put(this): unit; }", "src/main.sr", "impl Bin = \{ let get(this) \{ return this.v; } }");
+  assert(codeList(resolved) == "R0013");
+  assert(resolved.diagnostics[0].primary.path == "types/main.srd");
+}
+
+test "rejectsABodyWithoutASignature" {
+  let resolved = resolveFiles2("body-without-signature", "types/main.srd", "type Bin = \{ v: i32; }", "src/main.sr", "impl Bin = \{ let get(this): i32 \{ return this.v; } }");
+  assert(codeList(resolved) == "R0014");
+  assert(resolved.diagnostics[0].primary.path == "src/main.sr");
+}
+
+// Whether the body gives exactly one R0015 that points at the schema.
+let mismatchPointsAtSchema(name: str, body: str): bool {
+  let resolved = resolveFiles2(name, "types/main.srd", "type Bin = \{ v: i32; } impl Bin = \{ let set(mut this, value: i32): unit; }", "src/main.sr", body);
+
+  if (countCode(resolved, "R0015") != 1) {
+    return false;
+  }
+
+  for (let diagnostic in resolved.diagnostics) {
+    if (diagnostic.code == "R0015") {
+      return diagnostic.related[0].range.path == "types/main.srd";
+    }
+  }
+
+  return false;
+}
+
+test "rejectsBodySignatureMismatchesWithAProvenRepair" {
+  assert(mismatchPointsAtSchema("mismatch-renamed", "impl Bin = \{ let set(this, v) \{ this.v = v; } }"));
+  assert(mismatchPointsAtSchema("mismatch-arity", "impl Bin = \{ let set(this) \{ this.v = 1; } }"));
+  assert(mismatchPointsAtSchema("mismatch-type", "impl Bin = \{ let set(this, value: i64) \{ } }"));
+  let renamed = resolveFiles2("mismatch-repair", "types/main.srd", "type Bin = \{ v: i32; } impl Bin = \{ let set(mut this, value: i32): unit; }", "src/main.sr", "impl Bin = \{ let set(this, v) \{ this.v = v; } }");
+
+  for (let diagnostic in renamed.diagnostics) {
+    if (diagnostic.code == "R0015") {
+      let repair = diagnostic.repairs[0];
+      assert(repair.certainty is .Proven);
+      assert(repair.edits[0].replacement == "this, value");
+    }
+  }
+}
+
+test "rejectsMethodBodiesInSchemaFiles" {
+  let resolved = resolveFiles1("schema-method-body", "types/main.srd", "type Bin = \{ v: i32; } impl Bin = \{ let get(this): i32 \{ return this.v; } }");
+  assert(hasCode(resolved, "P0008"));
+}
+
+// A trait's default body is resolved in the trait's scope,
+// so a name it can't see is reported inside the body.
+test "rejectsAnUnknownNameInADefaultBody" {
+  let text = "trait Shape2d = \{ let area(this): f32; let describe(this): f32 \{ return missing; } }";
+  let resolved = resolveFiles2("default-body-unknown", "types/main.srd", text, "src/main.sr", "");
+  assert(countPrefix(resolved, "R") == 1);
+  let start = Option.unwrap(text.find("missing"));
+
+  for (let diagnostic in resolved.diagnostics) {
+    if (diagnostic.code.startsWith("R")) {
+      assert(diagnostic.primary.startByte == u32.fromLossy(start));
+    }
+  }
+}
+
+test "acceptsADefaultBodyThatUsesThisAndSelf" {
+  let text = "trait Shape2d = \{ let area(this): f32; let twice(this): Self \{ return this; } let describe(this): f32 \{ return this.area(); } }";
+  let resolved = resolveFiles2("default-body-this", "types/main.srd", text, "src/main.sr", "");
+  assert(countPrefix(resolved, "R") == 0);
+  assert(countPrefix(resolved, "P") == 0);
+}
+
+// A type has one method namespace: an inherited default counts.
+test "rejectsAnInheritedMethodThatClashesWithAnInherentOne" {
+  let text = "trait Shape2d = \{ let area(this): f32; let describe(this): f32 \{ return this.area(); } }\ntype Circle = \{ r: f32; }\nimpl Circle = \{ let describe(this): f32; }\nimpl Circle = \{ when Shape2d; }";
+  let resolved = resolveFiles1("inherited-clash", "types/main.srd", text);
+  assert(hasCode(resolved, "R0009"));
+}
+
+// The declaration text of the first local reference to `name` in `src/main.sr`.
+let localDeclarationText(resolved: ResolvedProject, name: str, text: str): String {
+  for (let reference in resolved.references) {
+    if (reference.target is .Local { name: local, declaration: declaration, node: node } && local == name && declaration.path == "src/main.sr") {
+      return sliceText(text, declaration.startByte, declaration.endByte);
+    }
+  }
+
+  return String.from("<none>");
+}
+
+// The declaring node of the first local reference to `name` in `src/main.sr`.
+let localDeclarationNode(resolved: ResolvedProject, name: str): NodeKey {
+  for (let reference in resolved.references) {
+    if (reference.target is .Local { name: local, declaration: declaration, node: node } && local == name && declaration.path == "src/main.sr") {
+      return node;
+    }
+  }
+
+  panic("no local reference");
+}
+
+// Each pattern binding is a local declared at its own
+// name, not at the arm's block.
+test "acceptsPatternBindingsDeclaredAtTheirOwnNames" {
+  let code = "let f(move s: Shape): i32 \{ return match (s) \{ Wedge \{ inner, outer } => \{ inner + outer } Dot => \{ 0 } }; }";
+  let resolved = resolveWith("pattern-bindings", "type Shape = | Wedge \{ inner: i32; outer: i32; } | Dot;", code);
+  assert(localDeclarationText(resolved, "inner", code) == "inner");
+  assert(localDeclarationText(resolved, "outer", code) == "outer");
+  let innerNode = localDeclarationNode(resolved, "inner");
+  let outerNode = localDeclarationNode(resolved, "outer");
+  assert(innerNode.node != outerNode.node);
+}
+
+// Captures are a resolver side table keyed by the lambda.
+test "acceptsLambdaCapturesRecordedByLambdaNode" {
+  let resolved = resolveSource("lambda-captures", "let f(): i32 \{ let total = 1; let g = () => \{ total }; let h = move () => \{ total }; return 0; }");
+  assert(OrderedMap.len(resolved.captures) == 2);
+  let mut kinds = String.new();
+
+  for (let captures in OrderedMap.values(resolved.captures)) {
+    assert(Vec.len(captures) == 1);
+    assert(captures[0].name == "total");
+
+    if (String.len(kinds) > 0) {
+      String.push(mut kinds, ",");
+    }
+
+    if (captures[0].kind == CaptureKind.Borrow) {
+      String.push(mut kinds, "Borrow");
+    }
+    else if (captures[0].kind == CaptureKind.Move) {
+      String.push(mut kinds, "Move");
+    }
+    else {
+      String.push(mut kinds, "Other");
+    }
+  }
+
+  assert(kinds == "Borrow,Move");
+}
+
+// rejectsWritingAPrivateFieldFromAnotherModule: not ported, R0024 is given
+// by the ownership stage (it reads field access types), which the Struck
+// compiler does not have yet; the Rust test stays its check.
+
+// A recursive method's `this` and its own name were both keyed by the
+// method's start byte, so the name's type replaced `this`'s.
+test "acceptsRecursiveMethodsThatKeepTheirReceiverType" {
+  let resolved = resolveFiles2("recursive-method", "types/main.srd", "type Counter = \{ value: i32; } impl Counter = \{ let rec total(this, n: i32): i32; }", "src/main.sr", "impl Counter = \{ let rec total(this, n) \{ return this.value + n; } }");
+  assert(codeList(resolved) == "");
+}
+
+// Each arm has its own scope, so sibling arms may bind the same name.
+test "acceptsSiblingArmsThatBindTheSameName" {
+  let resolved = resolveWith("sibling-arms", shapes(), "let f(move s: Shape): i32 \{ return match (s) \{ Circle \{ radius: v } => \{ v } Square \{ side: v } => \{ v } }; }");
+  assert(codeList(resolved) == "");
+}
+
+// Arm bindings end with their arm.
+test "rejectsAnArmBindingUsedAfterTheMatch" {
+  let reuse = resolveWith("arm-reuse", shapes(), "let f(move s: Shape): i32 \{ let r = match (s) \{ Circle \{ radius } => \{ radius } Square \{ side } => \{ side } }; let radius = r; return radius; }");
+  assert(codeList(reuse) == "");
+  let leaked = resolveWith("arm-leaked", shapes(), "let f(move s: Shape): i32 \{ let r = match (s) \{ Circle \{ radius } => \{ radius } Square \{ side } => \{ side } }; return radius; }");
+  assert(hasCode(leaked, "R0005"));
+}
+
+// An arm binding still may not shadow an enclosing name.
+test "rejectsArmBindingsThatShadowEnclosingNames" {
+  let resolved = resolveWith("arm-shadow", shapes(), "let f(move s: Shape, radius: i32): i32 \{ return match (s) \{ Circle \{ radius } => \{ radius } Square \{ side } => \{ side } }; }");
+  assert(hasCode(resolved, "R0010"));
+}
+
+// `this` is only a method's first parameter.
+test "rejectsThisAsAFreeFunctionParameter" {
+  let resolved = resolveSource("this-free-function", "let f(this: i32): i32 \{ return this; }");
+  assert(hasCode(resolved, "R0011"));
+}
+
+test "rejectsThisAsALambdaParameter" {
+  let resolved = resolveSource("this-lambda", "let f(): i32 \{ let g = (this: i32) => \{ this }; return g(1); }");
+  assert(hasCode(resolved, "R0011"));
+}
+
+// R0010 says what kind of name is shadowed.
+test "rejectsAShadowingNameWithTheKindItShadows" {
+  let parameter = resolveSource("shadow-kind-parameter", "let f(x: i32): i32 \{ let x = 0; return x; }");
+  assert(messageOf(parameter, "R0010").contains("the parameter `x`"));
+  let local = resolveSource("shadow-kind-local", "let f(): i32 \{ let x = 1; let g(): i32 \{ let x = 2; return x; } return x; }");
+  assert(messageOf(local, "R0010").contains("the local `x`"));
+}
+
+test "rejectsAShadowedMatchBindingByName" {
+  let resolved = resolveWith("shadow-match-binding", shapes(), "let f(move s: Shape): i32 \{ return match (s) \{Circle \{ radius } => \{ let radius = 1; radius }Square \{ side } => \{ side }}; }");
+  assert(messageOf(resolved, "R0010").contains("the match binding `radius`"));
+}
+
+// The prelude's names are reserved for it.
+test "rejectsAUserTypeNamedLikeAPreludeType" {
+  let resolved = resolveWith("prelude-type-name", "type Option = \{ value: i32; }", "let main() \{ }");
+  assert(pathsOf(resolved, "R0017") == "types/main.srd");
+  // R0017 is the one error: no R0001 in the prelude beside it.
+  assert(codeList(resolved) == "R0017");
+}
+
+// `RawBuffer` is the standard library's own; a project
+// names it neither as a type nor as a value.
+test "rejectsRawBufferOutsideTheStandardLibrary" {
+  let resolved = resolveWith("raw-buffer", "type Holder = \{ slots: RawBuffer<i32>; }", "let make() \{ let b = RawBuffer.allocate(4); } let main() \{ }");
+  assert(pathsOf(resolved, "R0023") == "src/main.sr,types/main.srd");
+}
+
+// `RawShared`, the block under `Rc` and `Arc`, is the standard library's
+// own too (02 §06.04).
+test "rejectsRawSharedInProjectCode" {
+  let resolved = resolveWith("raw-shared", "type Holder = \{ block: RawShared<i32>; }", "let make() \{ let b = RawShared.new(4); } let main() \{ }");
+  assert(pathsOf(resolved, "R0023") == "src/main.sr,types/main.srd");
+}
+
+// A prelude function that isn't exported is the prelude's own: a project
+// can't call it, and may use its name (04 §11.02).
+test "rejectsACallOfAPreludeFunctionThatIsNotExported" {
+  let resolved = resolveSource("prelude-function-call", "let main() \{ let n = growth(0, 1, 4); }");
+  assert(codeList(resolved) == "R0005");
+  assert(pathsOf(resolved, "R0005") == "src/main.sr");
+}
+
+test "acceptsAFunctionNamedAsAPreludeFunctionThatIsNotExported" {
+  let resolved = resolveSource("prelude-function-name", "let growth(n: i32): i32 \{ return n; } let main() \{ let n = growth(1); }");
+  assert(codeList(resolved) == "");
+}
+
+// `Wrapping` and the arithmetic traits are reserved too.
+test "rejectsAUserTypeNamedWrapping" {
+  let resolved = resolveWith("wrapping-name", "type Wrapping = \{ value: i32; }", "let main() \{ }");
+  assert(hasCode(resolved, "R0017"));
+}
+
+// `ParseError` is the error of every number's `parse` (02 §07.06.15).
+test "rejectsAUserTypeNamedParseError" {
+  let resolved = resolveWith("parse-error-name", "type ParseError = | Bad;", "let main() \{ }");
+  assert(hasCode(resolved, "R0017"));
+}
+
+// Whether declaring `declaration` in `types/main.srd` gives R0017.
+let reservedDeclaration(tag: str, declaration: str): bool {
+  let resolved = resolveWith("reserved-{tag}", declaration, "let main() \{ }");
+  return hasCode(resolved, "R0017");
+}
+
+// Every collection type name is reserved (02 §07.03), for
+// both types and traits.
+test "rejectsAUserTypeNamedLikeACollection" {
+  assert(reservedDeclaration("array-type", "type Array = \{ value: i32; }"));
+  assert(reservedDeclaration("array-trait", "trait Array = \{ }"));
+  assert(reservedDeclaration("slice-type", "type Slice = \{ value: i32; }"));
+  assert(reservedDeclaration("slice-trait", "trait Slice = \{ }"));
+  assert(reservedDeclaration("table-type", "type Table = \{ value: i32; }"));
+  assert(reservedDeclaration("table-trait", "trait Table = \{ }"));
+  assert(reservedDeclaration("row-type", "type Row = \{ value: i32; }"));
+  assert(reservedDeclaration("row-trait", "trait Row = \{ }"));
+  assert(reservedDeclaration("rowmut-type", "type RowMut = \{ value: i32; }"));
+  assert(reservedDeclaration("rowmut-trait", "trait RowMut = \{ }"));
+  assert(reservedDeclaration("handle-type", "type Handle = \{ value: i32; }"));
+  assert(reservedDeclaration("handle-trait", "trait Handle = \{ }"));
+  assert(reservedDeclaration("sequence-type", "type Sequence = \{ value: i32; }"));
+  assert(reservedDeclaration("sequence-trait", "trait Sequence = \{ }"));
+}
+
+// Every project gets the prelude after its own modules.
+test "acceptsEveryProjectWithThePreludeLast" {
+  let resolved = resolveSource("prelude-last", "let main() \{ }");
+  assert(codeList(resolved) == "");
+  // The prelude's schema, then the code module with its method bodies.
+  let mut paths = String.new();
+
+  for (let module in resolved.modules) {
+    if (String.len(paths) > 0) {
+      String.push(mut paths, ",");
+    }
+
+    String.push(mut paths, module.sourcePath);
+  }
+
+  let expected = "src/main.sr,{preludePath()},{preludeCodePath()}";
+  assert(paths == expected);
+}
+
+// The sorted `name:bound+bound` of each type parameter outside the prelude.
+let parameterBounds(resolved: ResolvedProject): String {
+  let mut entries: Vec<String> = Vec.new();
+
+  for (let entry in OrderedMap.entries(resolved.typeParameters)) {
+    if (!isPrelude(resolved, entry.key.module)) {
+      let mut text = entry.value.name.clone();
+      String.push(mut text, ":");
+      let mut first = true;
+
+      for (let bound in entry.value.bounds) {
+        if (!first) {
+          String.push(mut text, "+");
+        }
+
+        first = false;
+        String.push(mut text, bound);
+      }
+
+      Vec.push(mut entries, move text);
+    }
+  }
+
+  Vec.sort(mut entries);
+  let mut joined = String.new();
+
+  for (let entry in entries) {
+    if (String.len(joined) > 0) {
+      String.push(mut joined, ",");
+    }
+
+    String.push(mut joined, entry);
+  }
+
+  return joined;
+}
+
+// Type parameters resolve to their declaring node.
+test "acceptsTypeParametersResolvedToTheirDeclarationsWithBounds" {
+  let resolved = resolveWith("type-parameters", "type Pair<T, U = T> = \{ first: T; second: U; }", "let first<T: Ord>(move pair: Pair<T, T>): T where T: Copy \{ return pair.first; }let other<T>(move value: T): T \{ return value; }");
+  assert(codeList(resolved) == "");
+  // The prelude's own parameters (`Option<T>`, …) are not this test's.
+  assert(parameterBounds(resolved) == "T:,T:,T:Copy+Ord,U:");
+  // Each `T` names its own declaration (01 §05.05).
+  let mut declarations: OrderedSet<NodeKey> = OrderedSet.new();
+
+  for (let reference in resolved.references) {
+    if (reference.name == "T" && reference.target is .Local { name: local, declaration: declaration, node: node } && !isPrelude(resolved, node.module)) {
+      OrderedSet.insert(mut declarations, node);
+    }
+  }
+
+  assert(OrderedSet.len(declarations) == 3);
+}
+
+test "rejectsABoundThatIsNotATrait" {
+  let resolved = resolveWith("bound-not-trait", "type Plain = \{ value: i32; }", "let take<T: Plain>(move value: T) \{ }");
+  assert(codeList(resolved) == "R0018");
+}
+
+test "rejectsAWherePredicateThatDoesNotNameATypeParameter" {
+  let resolved = resolveWith("where-not-parameter", "", "let take<T>(move value: T) where i32: Copy \{ }");
+  assert(codeList(resolved) == "R0019");
+}
+
+// The codes of `resolved` without R0031 (`i32` as a type parameter is also
+// not PascalCase).
+let codesWithoutCase(resolved: ResolvedProject): String {
+  let mut joined = String.new();
+
+  for (let diagnostic in resolved.diagnostics) {
+    if (diagnostic.code != "R0031") {
+      if (String.len(joined) > 0) {
+        String.push(mut joined, ",");
+      }
+
+      String.push(mut joined, diagnostic.code);
+    }
+  }
+
+  return joined;
+}
+
+test "rejectsTypeParametersThatReuseAName" {
+  let plain = resolveWith("parameter-reuse-type", "type Plain = \{ value: i32; }", "let take<Plain>(move value: Plain) \{ }");
+  assert(codesWithoutCase(plain) == "R0010");
+  let twice = resolveWith("parameter-reuse-twice", "", "let take<T, T>(move value: T) \{ }");
+  assert(codesWithoutCase(twice) == "R0010");
+  let builtin = resolveWith("parameter-reuse-builtin", "", "let take<i32>(value: i32) \{ }");
+  assert(codesWithoutCase(builtin) == "R0010");
+}
+
+// 01 §05.06: a default sees only the parameters declared before it.
+test "rejectsADefaultNamingItsOwnOrALaterParameter" {
+  let later = resolveWith("default-later", "type Later<A = B, B = i32> = \{ first: A; second: B; }", "");
+  assert(codeList(later) == "R0007");
+  let own = resolveWith("default-own", "type Own<T = T> = \{ value: T; }", "");
+  assert(codeList(own) == "R0007");
+}
+
+// Traits and `impl Trait for Type`.
+test "acceptsTraitsSelfAndAssociatedTypes" {
+  let resolved = resolveWith("traits-self", "{traitsText()}impl Circle = \{ when Shape2d \{ } }impl Counter = \{ when Stream \{ type Item = i32; } }", "impl Circle = \{ when Shape2d \{ let area(this) \{ return this.radius; } } }impl Counter = \{ when Stream \{ let next(this) \{ let item: Self.Item = this.count; return Option.Some \{ value: item }; } } }");
+  assert(codeList(resolved) == "");
+  assert(hasSymbolOfKind(resolved, "Stream", SymbolKind.Trait));
+  // A trait's methods are methods of each type that implements it.
+  assert(hasSymbolOfKind(resolved, "Circle.area", SymbolKind.Method));
+  assert(hasSymbolOfKind(resolved, "Counter.next", SymbolKind.Method));
+  // In the trait, `Self` and `Self.Item` are its own parameters.
+  let mut hasSelf = false;
+  let mut hasSelfItem = false;
+
+  for (let reference in resolved.references) {
+    if (reference.range.path.endsWith(".srd") && reference.target is .Local { name: local }) {
+      if (local == "Self") {
+        hasSelf = true;
+      }
+
+      if (local == "Self.Item") {
+        hasSelfItem = true;
+      }
+    }
+  }
+
+  assert(hasSelf);
+  assert(hasSelfItem);
+  // In an impl, `Self.Item` is the impl's own binding: two of them, in the
+  // schema's signature and in the body. The prelude's are left out.
+  let mut own: usize = 0;
+
+  for (let key in OrderedMap.keys(resolved.associatedTypes)) {
+    if (!isCoreFile(resolved, key.module)) {
+      own = own + 1;
+    }
+  }
+
+  assert(own == 2);
+}
+
+test "rejectsAnImplForANameThatIsNotATrait" {
+  let resolved = resolveWith("impl-not-trait", "type Circle = \{ radius: f32; } type Square = \{ side: f32; }impl Circle = \{ when Square; }", "");
+  assert(codeList(resolved) == "R0020");
+}
+
+test "rejectsAnAssociatedTypeTheTraitDoesNotDeclare" {
+  let resolved = resolveWith("associated-undeclared", "trait Stream = \{ type Item; let next(mut this): Option<Self.Key>; }", "");
+  assert(codeList(resolved) == "R0007");
+}
+
+// One method namespace per type: a trait's method may not reuse a name the
+// type already has.
+test "rejectsATraitMethodNamedLikeAnotherMethodOfTheType" {
+  let resolved = resolveWith("trait-method-clash", "{traitsText()} trait Measured = \{ let area(this): f32; }impl Circle = \{ let area(this): f32; }impl Circle = \{ when Shape2d \{ } }impl Counter = \{ when Measured \{ } }impl Counter = \{ when Shape2d \{ } }", "impl Circle = \{ let area(this) \{ return 1.0; } }impl Circle = \{ when Shape2d \{ let area(this) \{ return 2.0; } } }impl Counter = \{ when Measured \{ let area(this) \{ return 3.0; } } }impl Counter = \{ when Shape2d \{ let area(this) \{ return 4.0; } } }");
+  assert(codeList(resolved) == "R0009,R0009");
+}
+
+// Several impls of one generic trait for one type
+// share its method names, each with its own associated types.
+test "acceptsTwoImplsOfAGenericTraitForOneType" {
+  let resolved = resolveWith("two-generic-impls", "{traitsText()}trait Into<T> = \{ type Unit; let into(this): T; }impl Circle = \{ when Convert<i32> \{ } }impl Circle = \{ when Convert<f32> \{ } }impl Circle = \{ when Into<i32> \{ type Unit = i32; } }impl Circle = \{ when Into<f32> \{ type Unit = f32; } }", "impl Circle = \{ when Convert<i32> \{ let from(value) \{ return \{ radius: 1.0 }; } } }impl Circle = \{ when Convert<f32> \{ let from(value) \{ return \{ radius: value }; } } }impl Circle = \{ when Into<i32> \{ let into(this) \{ let unit: Self.Unit = 1; return unit; } } }impl Circle = \{ when Into<f32> \{ let into(this) \{ let unit: Self.Unit = 1.0; return unit; } } }");
+  assert(codeList(resolved) == "");
+  // Each impl's `Self.Unit` is its own binding. The prelude's are left out.
+  let mut bindings: OrderedSet<NodeKey> = OrderedSet.new();
+
+  for (let binding in OrderedMap.values(resolved.associatedTypes)) {
+    if (!isCoreFile(resolved, binding.module)) {
+      OrderedSet.insert(mut bindings, binding.clone());
+    }
+  }
+
+  assert(OrderedSet.len(bindings) == 2);
+}
+
+// A bound names a trait, with its arguments, and
+// `T.from(x)` names the type parameter.
+test "acceptsTraitBoundsAndCallsThroughATypeParameter" {
+  let resolved = resolveWith("trait-bounds", traitsText(), "let first<S: Stream<Item = E>, E>(mut s: S): Option<E> \{ return s.next(); }let convert<T>(value: f32): T where T: Convert<f32> \{ return T.from(value); }");
+  assert(codeList(resolved) == "");
+  let mut traits = String.new();
+
+  for (let reference in resolved.references) {
+    if (!isPrelude(resolved, reference.node.module) && reference.target is .Global { key: key } && key.kind == SymbolKind.Trait) {
+      if (String.len(traits) > 0) {
+        String.push(mut traits, ",");
+      }
+
+      String.push(mut traits, key.name);
+    }
+  }
+
+  assert(traits == "Stream,Convert");
+  let mut bounds: Vec<String> = Vec.new();
+
+  for (let entry in OrderedMap.entries(resolved.typeParameters)) {
+    if (!isPrelude(resolved, entry.key.module)) {
+      for (let bound in entry.value.bounds) {
+        Vec.push(mut bounds, bound.clone());
+      }
+    }
+  }
+
+  Vec.sort(mut bounds);
+  assert(Vec.len(bounds) == 2);
+  assert(bounds[0] == "Convert<f32>");
+  assert(bounds[1] == "Stream<Item = E>");
+  let mut traitBounds: usize = 0;
+
+  for (let key in OrderedMap.keys(resolved.traitBounds)) {
+    if (!isPrelude(resolved, key.module)) {
+      traitBounds = traitBounds + 1;
+    }
+  }
+
+  assert(traitBounds == 2);
+  let mut qualifier: usize = 0;
+
+  for (let reference in resolved.references) {
+    if (reference.name == "T" && reference.range.path == "src/main.sr") {
+      qualifier = qualifier + 1;
+    }
+  }
+
+  assert(qualifier == 3);
+}
+
+// A body is matched with the signature in the impl of the same trait; the
+// unmatched two then clash as methods of one type.
+test "acceptsATraitMethodBodyMatchedOnlyWithItsOwnImpl" {
+  let resolved = resolveWith("trait-body-own-impl", "{traitsText()} impl Circle = \{ let area(this): f32; }", "impl Circle = \{ when Shape2d \{ let area(this) \{ return 1.0; } } }");
+  assert(sortedCodeList(resolved) == "R0009,R0013,R0027");
+}
+
+test "rejectsATraitNamedLikeATypeOrARepeatedTraitItem" {
+  let named = resolveWith("trait-named-like-type", "type Circle = \{ radius: f32; } trait Circle = \{ let area(this): f32; }", "");
+  assert(codeList(named) == "R0001");
+  let repeated = resolveWith("trait-repeated-item", "trait Stream = \{ type Item; type Item; let next(this): i32; let next(this): i32; }", "");
+  assert(codeList(repeated) == "R0001,R0009");
+}
+
+// A blanket impl covers the toolchain's types too,
+// so the project must own its trait.
+test "rejectsABlanketImplOfAToolchainTrait" {
+  let root = fresh("blanket-impl");
+  write(root, "types/main.srd", "trait Loud = \{ let loud(this): i32; }impl<T> T = \{ when Echo; }impl<T> T = \{ when Loud; }");
+  write(root, "src/main.sr", "impl<T> T = \{ when Echo \{ let echo(this) \{ return 0; } } }impl<T> T = \{ when Loud \{ let loud(this) \{ return 1; } } }");
+  let resolved = withTestPrelude(root, "trait Echo = \{ let echo(this): i32; }");
+  assert(codeList(resolved) == "R0021");
+  assert(resolved.diagnostics[0].message.contains("`when Echo` in a block on `T`"));
+}
+
+// The orphan rule. The project owns its own traits
+// and types; the prelude and the builtin types belong to the toolchain.
+test "rejectsAnImplOfAToolchainTraitForAToolchainType" {
+  let root = fresh("orphan-rule");
+  write(root, "types/main.srd", "type Meters = \{ value: f32; }trait Double = \{ let double(this): Self; }impl Meters = \{ when Echo; }impl i32 = \{ when Double \{ let double(this): i32; } }impl Probe = \{ when Double \{ let double(this): Probe; } }impl i32 = \{ when Echo; }impl Probe = \{ when Echo; }impl i32 = \{ let triple(this): i32; }");
+  write(root, "src/main.sr", "impl Meters = \{ when Echo \{ let echo(this) \{ return 1; } } }impl i32 = \{ when Double \{ let double(this) \{ return this + this; } } }impl Probe = \{ when Double \{ let double(this) \{ return \{ value: this.value }; } } }impl i32 = \{ when Echo \{ let echo(this) \{ return this; } } }impl Probe = \{ when Echo \{ let echo(this) \{ return 0; } } }impl i32 = \{ let triple(this) \{ return this; } }");
+  let resolved = withTestPrelude(root, "type Probe = \{ value: i32; }trait Echo = \{ let echo(this): i32; }");
+  assert(codeList(resolved) == "R0021,R0021,R0021");
+  assert(resolved.diagnostics[0].message.contains("`when Echo` in `i32`'s block"));
+  assert(resolved.diagnostics[1].message.contains("`when Echo` in `Probe`'s block"));
+  assert(resolved.diagnostics[2].message.contains("`impl i32`"));
+}
+
+// `Allocator` is sealed (02 §06.03); only the toolchain's
+// `Global` and `Arena` implement it.
+test "rejectsImplementingTheSealedAllocator" {
+  let resolved = resolveWith("sealed-allocator", "type Pool = \{ size: i32; } impl Pool = \{ when Allocator; }", "let main() \{ }");
+  assert(codeList(resolved) == "R0022");
+  assert(resolved.diagnostics[0].message.contains("sealed"));
+}
+
+// `Number` is sealed (03 §09.04): `sum` adds the numeric
+// types only, so no user type implements it.
+test "rejectsImplementingTheSealedNumberTrait" {
+  let resolved = resolveWith("sealed-number", "type Money = \{ cents: i64; } impl Money = \{ when Number; }", "let main() \{ }");
+  assert(codeList(resolved) == "R0022");
+  assert(resolved.diagnostics[0].message.contains("numeric types"));
+}
+
+// 06 §15.12: every `.sr` file sees every type, trait and variant
+// declared in `types/` without importing it, not only its mirror's.
+// acceptsTypesFromAnotherSchemaModuleWithoutAnImport: the Rust test runs the
+// whole checker; this port checks the resolver's half, no resolver diagnostic
+// (the type checker's half waits for the Struck type checker).
+test "acceptsTypesFromAnotherSchemaModuleWithoutAnImportInTheResolver" {
+  let root = fresh("global-types");
+  write(root, "types/shapes.srd", "type Point = \{ pub x: i32; }type Shape = | Dot | Line \{ len: i32 }trait Area = \{ let area(this): i32; }");
+  write(root, "src/main.sr", "let width(move point: Point): i32 \{ return point.x; }let measure(move shape: Shape): i32 \{return match (shape) \{ Dot => \{ 0 } Line \{ len } => \{ len } };}let total<T: Area>(item: T): i32 \{ return item.area(); }let main(): i32 \{ return width(Point \{ x: 2 }) + measure(Shape.Line \{ len: 3 }); }");
+  let resolved = resolveRoot(root);
+  assert(codeList(resolved) == "");
+}
+
+// rejectsReadingAPrivateFieldWithANoteAtItsDeclaration: not ported, R0024 is
+// given by the ownership stage, which the Struck compiler does not have yet.
+
+test "acceptsAReferenceIndexWithEveryReference" {
+  let resolved = resolveWith("reference-index", "type Point = \{ x: i32; }", "let origin(): Point = Point \{ x: 0 };\nlet main(): i32 = \{ let p = origin(); p.x };");
+  assert(Vec.len(resolved.references) > 0);
+
+  for (let reference in resolved.references) {
+    assert(OrderedMap.contains(resolved.referenceIndex, reference.node));
+  }
+
+  // A node with several references keeps the last, as each stage's own
+  // index did.
+  let mut last: OrderedMap<NodeKey, String> = OrderedMap.new();
+
+  for (let reference in resolved.references) {
+    OrderedMap.insert(mut last, reference.node, targetText(reference.target));
+  }
+
+  assert(OrderedMap.len(resolved.referenceIndex) == OrderedMap.len(last));
+
+  for (let entry in OrderedMap.entries(resolved.referenceIndex)) {
+    let expected = OrderedMap.get(last, entry.key.clone());
+    assert(Option.isSome(expected));
+    assert(targetText(entry.value) == Option.unwrap(expected));
+  }
+}
+
+// A method's or variant's key is `Owner.member`; `SymbolKey` alone writes
+// and reads that form.
+test "acceptsAMemberKeyBuiltFromItsOwnerAndSplitAgain" {
+  let mut path: Vec<String> = Vec.new();
+  Vec.push(mut path, String.from("main"));
+  let owner = SymbolKey { module: path; name: String.from("Shape"); kind: SymbolKind.Type };
+  let variant = owner.member("Circle", SymbolKind.Variant);
+  assert(variant.name == "Shape.Circle");
+  assert(joinModule(variant.module) == joinModule(owner.module));
+  assert(variant.kind == SymbolKind.Variant);
+  let mut split = variant.splitMember();
+  assert(Option.isSome(split));
+  let (ownerName, memberName) = Option.unwrap(move split);
+  assert(ownerName == "Shape");
+  assert(memberName == "Circle");
+  assert(Option.isNone(owner.splitMember()));
+  let method = owner.clone().intoMember("area", SymbolKind.Method);
+  assert(method == owner.member("area", SymbolKind.Method));
+  assert(SymbolKey.memberName("Vec", "push") == "Vec.push");
+}
+
+// `Show` is a prelude trait (02 §07.06): a project type or trait can't take
+// its name.
+test "rejectsAProjectTypeNamedShow" {
+  assert(reservedDeclaration("show-type", "type Show = \{ value: i32; }"));
+  assert(reservedDeclaration("show-trait", "trait Show = \{ }"));
+}
+
+// A project trait's method that takes a name the prelude gives the same
+// type (`i32.show`) is R0009 at the project's method, not in the prelude.
+test "rejectsAProjectMethodNamedLikeAPreludeMethod" {
+  let root = fresh("prelude-method-name");
+  write(root, "types/main.srd", "trait Echo = \{ let show(this): i32; } impl i32 = \{ when Echo; }");
+  write(root, "src/main.sr", "impl i32 = \{ when Echo \{ let show(this) \{ return this; } } } let main() \{ }");
+  let resolved = resolveRoot(root);
+  let mut found = false;
+
+  for (let diagnostic in resolved.diagnostics) {
+    if (diagnostic.code == "R0009" && !found) {
+      found = true;
+      assert(!diagnostic.primary.path.startsWith("<core>"));
+
+      for (let related in diagnostic.related) {
+        assert(related.range.path.startsWith("<core>"));
+      }
+    }
+  }
+
+  assert(found);
+}
+
+// `rec` is needed where a function's own name isn't in scope already: a
+// nested function (06 §15.03). Module-level functions and methods see
+// every name of their module, so they recurse, and call each other,
+// without it.
+test "acceptsModuleLevelRecursionWithoutRec" {
+  let resolved = resolveSource("module-recursion", "let isEven(n: i32): bool \{ return if (n == 0) \{ true } else \{ isOdd(n - 1) }; }\nlet isOdd(n: i32): bool \{ return if (n == 0) \{ false } else \{ isEven(n - 1) }; }\nlet count(n: i32): i32 \{ return if (n == 0) \{ 0 } else \{ count(n - 1) }; }\nlet main(): i32 \{ return if (isEven(4)) \{ count(3) } else \{ 0 }; }");
+  assert(codeList(resolved) == "");
+}
+
+test "rejectsNestedSelfCallWithoutRec" {
+  let resolved = resolveSource("nested-self-call", "let main(): i32 \{\n let count(n: i32): i32 \{ return if (n == 0) \{ 0 } else \{ count(n - 1) }; }\n return count(3);\n}");
+  assert(codeList(resolved) == "R0005");
+}
+
+test "acceptsNestedRecursionWithRec" {
+  let resolved = resolveSource("nested-rec", "let main(): i32 \{\n let rec count(n: i32): i32 \{ return if (n == 0) \{ 0 } else \{ count(n - 1) }; }\n return count(3);\n}");
+  assert(codeList(resolved) == "");
+}
+
+// 06 §15.08 "Pipeline-directed names": a stage's name found nowhere in
+// scope is left open for the type checker, with no resolver diagnostic.
+test "acceptsAnOpenPipelineStageWithoutAResolverDiagnostic" {
+  let resolved = resolveSource("open-stage", "let main(): i32 \{\n  let v: Vec<i32> = Vec.new();\n  let a = v |> sum();\n  let b = v |> len;\n  return a;\n}\n");
+  // An open stage is the checker's.
+  assert(codeList(resolved) == "");
+  // Both stages stay open.
+  assert(OrderedSet.len(resolved.openStages) == 2);
+}
+
+test "acceptsALocalNameAsAStageInTheResolver" {
+  let resolved = resolveSource("local-stage", "let sum(v: Vec<i32>): i32 \{ return 0; }\nlet main(): i32 \{\n  let v: Vec<i32> = Vec.new();\n  return v |> sum;\n}\n");
+  assert(codeList(resolved) == "");
+  // A name in scope is resolved where it is.
+  assert(OrderedSet.len(resolved.openStages) == 0);
+  // The stage names the local function.
+  let mut found = false;
+
+  for (let reference in resolved.references) {
+    if (reference.name == "sum" && reference.target is .Global { key: key } && key.name == "sum") {
+      found = true;
+    }
+  }
+
+  assert(found);
+}
+
+test "rejectsAnUnknownNameOutsideAStageInTheResolver" {
+  let resolved = resolveSource("unknown-outside-stage", "let main(): i32 \{\n  let v: Vec<i32> = Vec.new();\n  return sum(v);\n}\n");
+  // The short form is only a stage's.
+  assert(hasCode(resolved, "R0005"));
+  assert(OrderedSet.len(resolved.openStages) == 0);
+}
+
+// `Float` is sealed (01 §05.04.09): only `f32` and `f64` satisfy it.
+test "rejectsImplementingTheSealedFloatTrait" {
+  let resolved = resolveWith("sealed-float", "type Meters = \{ value: f64; } impl Meters = \{ when Float; }", "let main() \{ }");
+  assert(codeList(resolved) == "R0022");
+  let message = resolved.diagnostics[0].message.clone();
+  assert(message.contains("`f32`"));
+  assert(message.contains("`f64`"));
+}
+
+// 01 §05.08: an alias that reaches itself names no type.
+test "rejectsAnAliasThatReachesItself" {
+  let resolved = resolveWith("alias-cycle", "type A = B;\ntype B = Option<A>;\ntype L = Vec<L>;\ntype Fine = Option<i32>;\n", "let main(): i32 \{ return 0; }");
+  // One per cycle.
+  assert(countCode(resolved, "R0029") == 2);
+  let mut path = false;
+  let mut self = false;
+
+  for (let diagnostic in resolved.diagnostics) {
+    if (diagnostic.code == "R0029") {
+      if (diagnostic.message.contains("`A` → `B` → `A`")) {
+        path = true;
+      }
+
+      if (diagnostic.message.contains("`L` → `L`")) {
+        self = true;
+      }
+    }
+  }
+
+  // Each names its path.
+  assert(path);
+  assert(self);
+}
+
+test "rejectsAWrongCaseNameInThePrelude" {
+  let root = fresh("prelude-wrong-case");
+  write(root, "src/main.sr", "let main(): i32 \{ return 0; }");
+  let resolved = withTestPrelude(root, "type Probe = \{ Value: i32; }trait Echo = \{ let Echo(this): i32; }");
+  assert(countCode(resolved, "R0031") == 2);
+  let mut texts = String.new();
+
+  for (let diagnostic in resolved.diagnostics) {
+    if (diagnostic.code == "R0031") {
+      String.push(mut texts, diagnostic.primary.path);
+      String.push(mut texts, "|");
+      String.push(mut texts, diagnostic.message);
+      String.push(mut texts, ";");
+    }
+  }
+
+  assert(texts == "<core>/prelude.srd|field `Value` is not camelCase: write `value`;<core>/prelude.srd|method `Echo` is not camelCase: write `echo`;");
+}
+
+// acceptsTheStruckResolverEqualToThisOne: not ported, the Rust-side sweep
+// that compares the Struck resolver with the Rust one.

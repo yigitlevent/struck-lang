@@ -1,6 +1,7 @@
 import project:packages:commands(install);
 import project:packages:strings(joinPath, parentPath);
 import project:scan(loadProjectWithCache);
+import resolver(resolveProject);
 
 
 // A folder of its own, empty, holding the project `app/` and, beside it, its
@@ -88,6 +89,25 @@ let codes(folder: str): String {
     }
 
     String.push(mut joined, diagnostic.code);
+  }
+
+  return joined;
+}
+
+// The error codes of the resolver on the project, joined with commas. The
+// type checker and the ownership pass are not in `compiler/`.
+let resolverCodes(folder: str): String {
+  let mut joined = String.new();
+  let result = resolveProject(loadApp(folder));
+
+  for (let diagnostic in result.diagnostics) {
+    if (diagnostic.severity is .Error) {
+      if (String.len(joined) > 0) {
+        String.push(mut joined, ",");
+      }
+
+      String.push(mut joined, diagnostic.code);
+    }
   }
 
   return joined;
@@ -244,9 +264,13 @@ test "rejectsAPackageWrittenForAnotherCompiler" {
   assert(found[0].message.contains(compilerLine()));
 }
 
-// rejectsAProjectWrittenForAnotherCompiler: not ported, the resolver checks
-// the project's own `struck` field (06 §15.14) and the resolver is not in
-// `compiler/` yet; a package's field is the one above.
+test "rejectsAProjectWrittenForAnotherCompiler" {
+  let folder = workspace("rejectsAProjectWrittenForAnotherCompiler");
+  write(folder, "app/struck.json", "\{ \"name\": \"app\", \"version\": \"0.1.0\", \"struck\": \"9\", \"kind\": \"library\" }");
+  assert(resolverCodes(folder) == "M0009");
+  write(folder, "app/struck.json", "\{ \"name\": \"app\", \"version\": \"0.1.0\", \"struck\": \"{compilerLine()}\", \"kind\": \"library\" }");
+  assert(resolverCodes(folder) == "");
+}
 
 test "rejectsAnErrorInADependencysManifestUnderItsName" {
   let folder = workspace("rejectsAnErrorInADependencysManifestUnderItsName");
@@ -283,9 +307,8 @@ test "acceptsAQualifiedTypeAnImportedTypeAndAnImportedFunction" {
   assert(isPackagePath("shapes:Square") && isPackagePath("shapes:area:area"));
 }
 
-// rejectsAnUnqualifiedTypeOfADependency: not ported, R0007 is the resolver's.
-// The loader's side of the rule: the project has no module of the package's
-// type, which only `shapes:` reaches.
+// The resolver's R0007, and the loader's side of the rule: the project has no
+// module of the package's type, which only `shapes:` reaches.
 test "rejectsAnUnqualifiedTypeOfADependency" {
   let folder = workspace("rejectsAnUnqualifiedTypeOfADependency");
   shapes(folder);
@@ -301,13 +324,18 @@ test "rejectsAnUnqualifiedTypeOfADependency" {
 
   assert(!inProject);
   assert(project.packages.packages[0].modules[2].modulePath[0] == "shapes");
+  assert(resolverCodes(folder) == "R0007");
 }
 
-// rejectsAnImportOfANameThatIsNotExported: not ported, R0004 is the
-// resolver's; no loader rule is left to test.
+test "rejectsAnImportOfANameThatIsNotExported" {
+  let folder = workspace("rejectsAnImportOfANameThatIsNotExported");
+  shapes(folder);
+  write(folder, "app/src/lib.sr", "import shapes:area(hidden);\nexport let one(): i32 \{ return 1; }\n");
+  assert(resolverCodes(folder) == "R0004");
+}
 
-// rejectsAPrivateFieldReadAcrossPackages: not ported, R0024 is the
-// resolver's; no loader rule is left to test.
+// rejectsAPrivateFieldReadAcrossPackages: not ported, R0024 is the ownership
+// pass's (it reads the field's place), which is not in `compiler/`.
 
 test "acceptsOneModuleAndTypeNameInTwoPackages" {
   let folder = workspace("acceptsOneModuleAndTypeNameInTwoPackages");
@@ -359,11 +387,27 @@ test "rejectsAnErrorInsideADependencyUnderItsName" {
   assert(packages.packages[0].modules[0].source.path() == "shapes:src/area.sr");
 }
 
-// rejectsAnImplOfADependencysTraitForADependencysType: not ported, R0021 is
-// the resolver's; no loader rule is left to test.
+test "rejectsAnImplOfADependencysTraitForADependencysType" {
+  let folder = workspace("rejectsAnImplOfADependencysTraitForADependencysType");
+  library(folder, "shapes", "");
+  write(folder, "shapes/types/all.srd", "trait Describe = \{ let describe(this): i32; }\ntype Dot = \{ pub x: i32; }\n");
+  depends(folder, pathEntry("shapes", "../shapes"));
+  installed(folder);
+  write(folder, "app/types/glue.srd", "impl shapes:Dot = \{ when shapes:Describe \{ let describe(this): i32; } }\n");
+  write(folder, "app/src/glue.sr", "impl shapes:Dot = \{ when shapes:Describe \{ let describe(this): i32 \{ return 1; } } }\n");
+  assert(resolverCodes(folder).contains("R0021"));
+}
 
-// acceptsAnImplOfADependencysTraitForTheProjectsType: not ported, the
-// resolver pairs the impls; no loader rule is left to test.
+test "acceptsAnImplOfADependencysTraitForTheProjectsType" {
+  let folder = workspace("acceptsAnImplOfADependencysTraitForTheProjectsType");
+  library(folder, "shapes", "");
+  write(folder, "shapes/types/show.srd", "trait Describe = \{ let describe(this): i32; }\n");
+  depends(folder, pathEntry("shapes", "../shapes"));
+  installed(folder);
+  write(folder, "app/types/dot.srd", "type Dot = \{ pub x: i32; }\nimpl Dot = \{ when shapes:Describe \{ let describe(this): i32; } }\n");
+  write(folder, "app/src/dot.sr", "impl Dot = \{ when shapes:Describe \{ let describe(this): i32 \{ return this.x; } } }\n");
+  assert(resolverCodes(folder) == "");
+}
 
 test "acceptsADevDependencyOnlyInTests" {
   let folder = workspace("acceptsADevDependencyOnlyInTests");
@@ -381,8 +425,18 @@ test "acceptsADevDependencyOnlyInTests" {
   assert(Vec.len(packages.direct) == 0 && packages.directDev[0] == "checks");
 }
 
-// acceptsADependencyWithWarningsAndHidesThem: not ported, the warning
-// W0006 and the check that shows it are the later stages'.
+// acceptsADependencyWithWarningsAndHidesThem: not ported, W0006 is the
+// effects stage's, which is not in `compiler/`.
 
-// acceptsAnImplNamingADependencysTypeTwoWays: not ported, the resolver pairs
-// the impls (06 §15.12); no loader rule is left to test.
+// 06 §15.12: an impl may name a dependency's type imported in one file and
+// qualified in the other; the two still pair.
+test "acceptsAnImplNamingADependencysTypeTwoWays" {
+  let folder = workspace("acceptsAnImplNamingADependencysTypeTwoWays");
+  library(folder, "shapes", "");
+  write(folder, "shapes/types/square.srd", "type Square = \{ pub side: i32; }\n");
+  depends(folder, pathEntry("shapes", "../shapes"));
+  installed(folder);
+  write(folder, "app/types/lib.srd", "trait Sized = \{ let size(this): i32; }\nimpl shapes:Square = \{ when Sized; }\n");
+  write(folder, "app/src/lib.sr", "import shapes(Square);\nimpl Square = \{ when Sized \{ let size(this) \{ return this.side; } } }\nexport let one(s: Square): i32 \{ return s.size(); }\n");
+  assert(resolverCodes(folder) == "");
+}

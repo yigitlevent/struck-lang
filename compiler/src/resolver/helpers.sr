@@ -1,0 +1,743 @@
+import project:prelude(preludeCodePath, preludeModule, preludePath);
+
+
+// A `String` of `parts` joined by `separator`.
+let joinParts(parts: Vec<String>, separator: str): String {
+  let mut text = String.new();
+  let mut index: usize = 0;
+
+  while (index < Vec.len(parts)) {
+    if (index > 0) {
+      String.push(mut text, separator);
+    }
+
+    String.push(mut text, parts[index]);
+    index = index + 1;
+  }
+
+  return text;
+}
+
+// The module path as one string, the first part of every `SymbolIndex` key.
+export let moduleId(path: Vec<String>): String {
+  return joinParts(path, ":");
+}
+
+// The key `SymbolIndex`, `ImportIndex` and `MethodTraits` use.
+export let indexKey(module: str, namespace: Namespace, name: str): (String, Namespace, String) {
+  return (String.from(module), namespace, String.from(name));
+}
+
+// A copy of a source file: the type has no `Clone`, so it is rebuilt from
+// its path and text.
+export let copySource(source: SourceFile): SourceFile {
+  let made = SourceFile.new(String.from(source.path()), String.from(source.text()));
+  return Result.expect(move made, "a loaded source is below 4 GiB");
+}
+
+// The symbol at a key of the index, copied.
+export let symbolAt(index: SymbolIndex, module: str, namespace: Namespace, name: str): Option<ResolverSymbol> {
+  if (OrderedMap.get(index, indexKey(module, namespace, name)) is .Some { value: symbol }) {
+    return Option.Some { value: symbol.clone() };
+  }
+
+  return Option.None;
+}
+
+// The key of the symbol at a key of the index.
+let keyAt(index: SymbolIndex, module: str, namespace: Namespace, name: str): Option<SymbolKey> {
+  if (OrderedMap.get(index, indexKey(module, namespace, name)) is .Some { value: symbol }) {
+    return Option.Some { value: symbol.key.clone() };
+  }
+
+  return Option.None;
+}
+
+// The prelude and the builtin types belong to the toolchain (the orphan
+// rule, 01 §05.04.03).
+let isToolchainModule(module: Vec<String>): bool {
+  if (Vec.len(module) != 1) {
+    return false;
+  }
+
+  return module[0] == preludeModule() || module[0] == "builtin";
+}
+
+// Toolchain traits a project may not implement, each with who does:
+// `Allocator` (02 §06.03), `Number` (03 §09.04), `Float` and `Integer`
+// (01 §05.04.09) and `Rotate` (01 §05.04.08).
+let sealedTraits(): Vec<(String, String)> {
+  let mut all: Vec<(String, String)> = Vec.new();
+  Vec.push(mut all, (String.from("Allocator"), String.from("only the toolchain's `Global` and `Arena` implement it")));
+  Vec.push(mut all, (String.from("Number"), String.from("only the numeric types satisfy it")));
+  Vec.push(mut all, (String.from("Float"), String.from("only `f32` and `f64` satisfy it")));
+  Vec.push(mut all, (String.from("Integer"), String.from("only the integer types satisfy it")));
+  Vec.push(mut all, (String.from("Rotate"), String.from("only the integer types satisfy it")));
+  return all;
+}
+
+export let builtinSymbols(): SymbolIndex {
+  let mut symbols: SymbolIndex = OrderedMap.new();
+  let names: Array<str, 20> = ["unit", "never", "bool", "char", "str", "i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64", "u128", "isize", "usize", "f16", "f32", "f64"];
+
+  for (let name in names) {
+    let mut path: Vec<String> = Vec.new();
+    Vec.push(mut path, String.from("builtin"));
+    let symbol = ResolverSymbol {
+      key: SymbolKey { module: path; name: String.from(name); kind: SymbolKind.Type };
+      namespace: Namespace.Type;
+      exported: true;
+      declaration: Option.None;
+    };
+    OrderedMap.insert(mut symbols, indexKey("builtin", Namespace.Type, name), move symbol);
+  }
+
+  return symbols;
+}
+
+// Declares a symbol of `module`, reporting a duplicate at `duplicateSpan`.
+let declareSymbol(module: ResolvedModule, name: str, kind: SymbolKind, namespace: Namespace, exported: bool, move declaration: SourceRange, duplicateSpan: Span, mut index: SymbolIndex, mut diagnostics: Vec<Diagnostic>): unit {
+  let symbol = ResolverSymbol {
+    key: SymbolKey { module: module.modulePath.clone(); name: String.from(name); kind: kind };
+    namespace: namespace;
+    exported: exported;
+    declaration: Option.Some { value: declaration };
+  };
+  insertSymbol(module, move symbol, duplicateSpan, mut index, mut diagnostics);
+}
+
+export let collectModuleSymbols(module: ResolvedModule, mut index: SymbolIndex, mut diagnostics: Vec<Diagnostic>): unit {
+  // A schema's types and traits are importable anywhere in the package
+  // (06 §15.12): `export` is not written on them.
+  let inSchema = module.kind == ModuleKind.Schema;
+
+  for (let declaration in module.ast.declarations) {
+    let kind: View<DeclarationKind> = declaration.kind;
+    let exported = inSchema || declaration.exported;
+
+    if (kind is .Type { declaration: typeDeclaration }) {
+      declareSymbol(module, typeDeclaration.name, SymbolKind.Type, Namespace.Type, exported, module.source.range(typeDeclaration.span), declaration.span, mut index, mut diagnostics);
+      declareVariants(module, typeDeclaration, exported, mut index, mut diagnostics);
+    }
+    else if (kind is .Function { function: function }) {
+      declareSymbol(module, function.name, SymbolKind.Function, Namespace.Value, declaration.exported, module.source.range(function.span), declaration.span, mut index, mut diagnostics);
+    }
+    else if (kind is .Binding { binding: bindingDeclaration }) {
+      declareSymbol(module, bindingDeclaration.name, SymbolKind.Value, Namespace.Value, declaration.exported, module.source.range(bindingDeclaration.span), declaration.span, mut index, mut diagnostics);
+    }
+    else if (kind is .Extern { declaration: externDeclaration }) {
+      declareExternItems(module, externDeclaration, mut index, mut diagnostics);
+    }
+    else if (kind is .Trait { declaration: traitDeclaration }) {
+      declareSymbol(module, traitDeclaration.name, SymbolKind.Trait, Namespace.Type, exported, module.source.range(traitDeclaration.span), declaration.span, mut index, mut diagnostics);
+    }
+  }
+}
+
+// The variants of a union, which a path can name. Anonymous record and
+// literal variants have no name to write in a path.
+let declareVariants(module: ResolvedModule, typeDeclaration: TypeDeclaration, exported: bool, mut index: SymbolIndex, mut diagnostics: Vec<Diagnostic>): unit {
+  let definition: View<TypeDefinition> = typeDeclaration.definition;
+
+  if (definition is .Union { variants: variants }) {
+    for (let variant in variants) {
+      if (variant.isNamed()) {
+        let name = SymbolKey.memberName(typeDeclaration.name, variant.name);
+        declareSymbol(module, name, SymbolKind.Variant, Namespace.Variant, exported, module.source.range(variant.span), variant.span, mut index, mut diagnostics);
+      }
+    }
+  }
+}
+
+// Foreign symbols are module-local: the `export` marker denotes C export,
+// not Struck module export, so they never weaken the visibility of ordinary
+// module symbols. Export items mark an existing source declaration and name
+// no new symbol; only import items do.
+let declareExternItems(module: ResolvedModule, externDeclaration: ExternDeclaration, mut index: SymbolIndex, mut diagnostics: Vec<Diagnostic>): unit {
+  for (let item in externDeclaration.items) {
+    if (item is .Function { function: externFunction }) {
+      if (externFunction.direction != ExternDirection.Export) {
+        declareSymbol(module, externFunction.name, SymbolKind.Function, Namespace.Value, false, module.source.range(externFunction.span), externFunction.span, mut index, mut diagnostics);
+      }
+    }
+    else if (item is .Data { data: externData }) {
+      if (externData.direction != ExternDirection.Export) {
+        declareSymbol(module, externData.name, SymbolKind.Value, Namespace.Value, false, module.source.range(externData.span), externData.span, mut index, mut diagnostics);
+      }
+    }
+  }
+}
+
+export let insertSymbol(module: ResolvedModule, move symbol: ResolverSymbol, duplicateSpan: Span, mut index: SymbolIndex, mut diagnostics: Vec<Diagnostic>): unit {
+  let key = indexKey(moduleId(symbol.key.module), symbol.namespace, symbol.key.name);
+
+  if (OrderedMap.get(index, key.clone()) is .Some { value: previous }) {
+    let mut diagnostic = Diagnostic.error("R0001", "duplicate declaration of `{symbol.key.name}`", module.source.range(duplicateSpan));
+
+    if (previous.declaration is .Some { value: range }) {
+      Vec.push(mut diagnostic.related, RelatedLocation { message: String.from("first declaration is here"); range: range.clone() });
+    }
+
+    Vec.push(mut diagnostics, move diagnostic);
+  }
+  else {
+    OrderedMap.insert(mut index, move key, move symbol);
+  }
+}
+
+export let collectImports(modules: Vec<ResolvedModule>, modulePaths: OrderedSet<String>, symbols: SymbolIndex, scope: PackageScope, mut diagnostics: Vec<Diagnostic>): ImportIndex {
+  let mut imports: ImportIndex = OrderedMap.new();
+
+  for (let module in modules) {
+    for (let declaration in module.ast.declarations) {
+      let kind: View<DeclarationKind> = declaration.kind;
+
+      if (kind is .Import { declaration: importDeclaration }) {
+        collectImport(module, importDeclaration, modulePaths, symbols, scope, mut imports, mut diagnostics);
+      }
+    }
+  }
+
+  return imports;
+}
+
+// One `import` declaration's names.
+let collectImport(module: ResolvedModule, importDeclaration: ImportDeclaration, modulePaths: OrderedSet<String>, symbols: SymbolIndex, scope: PackageScope, mut imports: ImportIndex, mut diagnostics: Vec<Diagnostic>): unit {
+  // A path is read in the importer's package first, then as a dependency's
+  // (06 §15.12 "Names from other packages").
+  let target = scope.moduleOfImport(module.modulePath, importDeclaration.module);
+
+  if (target is .Unseen { name: package }) {
+    Vec.push(mut diagnostics, Diagnostic.error("R0002", "`{package}` isn't a dependency here; add it with `struck package add`", module.source.range(importDeclaration.span)));
+    return;
+  }
+
+  let .Module { path: written, own: ownPath } = target else { return; };
+  let mut targetModule = moduleId(written);
+  let mut ownExists = false;
+
+  if (ownPath is .Some { value: path }) {
+    let id = moduleId(path);
+    ownExists = OrderedSet.contains(modulePaths, id.clone());
+
+    if (ownExists) {
+      targetModule = id;
+    }
+  }
+
+  // `import physics2d(Body);` names a dependency's type.
+  let packageRoot = Vec.len(written) == 1 && scope.isPackage(written[0]) && !ownExists;
+
+  if (!packageRoot && !OrderedSet.contains(modulePaths, targetModule.clone())) {
+    let shown = moduleId(importDeclaration.module);
+    Vec.push(mut diagnostics, Diagnostic.error("R0002", "module `{shown}` does not exist", module.source.range(importDeclaration.span)));
+    return;
+  }
+
+  for (let item in importDeclaration.items) {
+    collectImportItem(module, item, written, targetModule, packageRoot, symbols, scope, mut imports, mut diagnostics);
+  }
+}
+
+// The symbols an imported name can be: the dependency's type for a package
+// root, else the module's type and value of that name.
+let importCandidates(item: ImportItem, written: Vec<String>, targetModule: str, packageRoot: bool, symbols: SymbolIndex, scope: PackageScope): Vec<ResolverSymbol> {
+  let mut candidates: Vec<ResolverSymbol> = Vec.new();
+
+  if (packageRoot) {
+    let found = schemaType(item.name, symbols, Owner.Package { name: written[0].clone() }, scope);
+
+    if (found is .Some { value: key }) {
+      if (symbolAt(symbols, moduleId(key.module), Namespace.Type, key.name) is .Some { value: symbol }) {
+        Vec.push(mut candidates, symbol.clone());
+      }
+    }
+
+    return candidates;
+  }
+
+  let namespaces: Array<Namespace, 2> = [Namespace.Type, Namespace.Value];
+
+  for (let namespace in namespaces) {
+    if (symbolAt(symbols, targetModule, namespace, item.name) is .Some { value: symbol }) {
+      Vec.push(mut candidates, symbol.clone());
+    }
+  }
+
+  return candidates;
+}
+
+let collectImportItem(module: ResolvedModule, item: ImportItem, written: Vec<String>, targetModule: str, packageRoot: bool, symbols: SymbolIndex, scope: PackageScope, mut imports: ImportIndex, mut diagnostics: Vec<Diagnostic>): unit {
+  let currentModule = moduleId(module.modulePath);
+  let candidates = importCandidates(item, written, targetModule, packageRoot, symbols, scope);
+
+  if (Vec.len(candidates) == 0) {
+    Vec.push(mut diagnostics, Diagnostic.error("R0003", "`{item.name}` is not declared in module `{targetModule}`", module.source.range(item.span)));
+    return;
+  }
+
+  if (Vec.len(candidates) > 1) {
+    Vec.push(mut diagnostics, Diagnostic.error("R0006", "imported name `{item.name}` is ambiguous", module.source.range(item.span)));
+    return;
+  }
+
+  let symbol = candidates[0].clone();
+
+  if (!symbol.exported) {
+    let mut diagnostic = Diagnostic.error("R0004", "`{item.name}` is private in module `{targetModule}`", module.source.range(item.span));
+
+    if (symbol.declaration is .Some { value: range }) {
+      Vec.push(mut diagnostic.related, RelatedLocation { message: String.from("private declaration is here"); range: range.clone() });
+    }
+
+    Vec.push(mut diagnostics, move diagnostic);
+    return;
+  }
+
+  let mut localName = item.name.clone();
+
+  if (item.alias is .Some { value: alias }) {
+    localName = alias.clone();
+  }
+
+  let key = indexKey(currentModule, symbol.namespace, localName);
+
+  if (OrderedMap.contains(symbols, key.clone()) || OrderedMap.contains(imports, key.clone())) {
+    Vec.push(mut diagnostics, Diagnostic.error("R0001", "duplicate declaration of imported name `{localName}`", module.source.range(item.span)));
+    return;
+  }
+
+  OrderedMap.insert(mut imports, move key, symbol.key.clone());
+}
+
+// Collects the methods each trait gives a default body, so an impl that
+// leaves one out still declares it on its target.
+export let collectDefaultMethods(modules: Vec<ResolvedModule>): DefaultMethods {
+  let mut defaults: DefaultMethods = OrderedMap.new();
+
+  for (let module in modules) {
+    for (let declaration in module.ast.declarations) {
+      let kind: View<DeclarationKind> = declaration.kind;
+
+      if (kind is .Trait { declaration: traitDeclaration }) {
+        let mut methods: Vec<(String, SourceRange)> = Vec.new();
+
+        for (let method in traitDeclaration.methods) {
+          if (Option.isSome(method.body)) {
+            Vec.push(mut methods, (method.name.clone(), module.source.range(method.span)));
+          }
+        }
+
+        if (Vec.len(methods) > 0) {
+          let key = SymbolKey { module: module.modulePath.clone(); name: traitDeclaration.name.clone(); kind: SymbolKind.Trait };
+          OrderedMap.insert(mut defaults, move key, move methods);
+        }
+      }
+    }
+  }
+
+  return defaults;
+}
+
+// Whether the impl's target is one of its own type parameters:
+// `impl<T> Trait for T`, which covers every type.
+let isBlanket(implementation: ImplDeclaration): bool {
+  if (Vec.len(implementation.target.path) != 1) {
+    return false;
+  }
+
+  for (let parameter in implementation.typeParameters) {
+    if (parameter.name == implementation.target.path[0]) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// The trait or type `named` names, in `module`.
+let namedKey(module: ResolvedModule, named: TypeExpression, index: SymbolIndex, moduleImports: ModuleImports, scope: PackageScope): Option<SymbolKey> {
+  return resolveNamedKey(module.modulePath, named, index, moduleImports, scope);
+}
+
+// Declares each `impl` method as a method of its target type. A type has
+// one method namespace: a trait's method may not reuse a name the type
+// already has, from another trait or its own `impl` (R0009). A method the
+// impl inherits from its trait's default counts as one of its methods.
+export let collectMethods(module: ResolvedModule, imports: ImportIndex, defaults: DefaultMethods, mut index: SymbolIndex, mut methodTraits: MethodTraits, scope: PackageScope, mut diagnostics: Vec<Diagnostic>): unit {
+  let moduleImports = importsForModule(imports, module.modulePath);
+
+  for (let declaration in module.ast.declarations) {
+    let kind: View<DeclarationKind> = declaration.kind;
+
+    if (kind is .Impl { declaration: implementation }) {
+      collectImplMethods(module, declaration.exported, implementation, moduleImports, defaults, mut index, mut methodTraits, scope, mut diagnostics);
+    }
+  }
+}
+
+let collectImplMethods(module: ResolvedModule, exported: bool, implementation: ImplDeclaration, moduleImports: ModuleImports, defaults: DefaultMethods, mut index: SymbolIndex, mut methodTraits: MethodTraits, scope: PackageScope, mut diagnostics: Vec<Diagnostic>): unit {
+  // A blanket impl, `impl<T> Trait for T`, covers every type, the
+  // toolchain's too, so the project must own the trait.
+  let blanket = isBlanket(implementation);
+
+  // A block on a type parameter adds sections to every type its bounds
+  // admit, and nothing else (01 §05.04.06).
+  if (blanket && Option.isNone(implementation.traitRef)) {
+    for (let method in implementation.methods) {
+      Vec.push(mut diagnostics, Diagnostic.error("R0028", "`{method.name}` is a method on every type `{implementation.target.written()}` stands for; a block on a type parameter holds only `when` sections", module.source.range(method.span)));
+    }
+
+    return;
+  }
+
+  if (blanket && module.kind == ModuleKind.Schema) {
+    checkBlanketTrait(module, implementation, moduleImports, index, scope, mut diagnostics);
+    return;
+  }
+
+  let targetFound = resolveNamedKey(module.modulePath, implementation.target, index, moduleImports, scope);
+  let .Some { value: target } = targetFound else { return; };
+  let mut traitKey: Option<SymbolKey> = Option.None;
+
+  if (implementation.traitRef is .Some { value: traitRef }) {
+    traitKey = namedKey(module, traitRef, index, moduleImports, scope);
+  }
+
+  // The orphan rule, checked once, at the schema's impl.
+  let orphanCheck = module.kind == ModuleKind.Schema
+    && !isToolchainModule(module.modulePath)
+    && scope.foreign(target.module, module.modulePath);
+
+  checkImplRules(module, implementation, target, traitKey, orphanCheck, scope, mut diagnostics);
+
+  // The written methods, then the defaults the impl inherits, each with the
+  // range a clash is reported at and its declaration's.
+  let mut methods: Vec<(String, SourceRange, SourceRange)> = Vec.new();
+
+  for (let method in implementation.methods) {
+    Vec.push(mut methods, (method.name.clone(), module.source.range(method.span), module.source.range(method.span)));
+  }
+
+  // Only the schema's impl declares inherited methods; the `.sr` mirror
+  // would inherit them a second time.
+  if (module.kind == ModuleKind.Schema) {
+    addInheritedMethods(module, implementation, traitKey, defaults, mut methods);
+  }
+
+  for (let entry in Vec.drain(mut methods)) {
+    let (methodName, at, declared) = entry;
+    declareMethod(module, exported, target, traitKey, methodName, at, declared, mut index, mut methodTraits, mut diagnostics);
+  }
+}
+
+// `impl<T> Trait for T` in a schema: a toolchain trait implemented for every
+// type is the toolchain's to do.
+let checkBlanketTrait(module: ResolvedModule, implementation: ImplDeclaration, moduleImports: ModuleImports, index: SymbolIndex, scope: PackageScope, mut diagnostics: Vec<Diagnostic>): unit {
+  let written: View<Option<TypeExpression>> = implementation.traitRef;
+  let .Some { value: traitRef } = written else { return; };
+  let found = namedKey(module, traitRef, index, moduleImports, scope);
+  let .Some { value: traitKey } = found else { return; };
+
+  if (isToolchainModule(traitKey.module) && !isToolchainModule(module.modulePath)) {
+    Vec.push(mut diagnostics, Diagnostic.error("R0021", "`when {traitRef.written()}` in a block on `{implementation.target.written()}` implements a toolchain trait for every type; the project implements its own traits that way", module.source.range(traitRef.span)));
+  }
+}
+
+// The orphan rule (R0021) and the sealed traits (R0022).
+let checkImplRules(module: ResolvedModule, implementation: ImplDeclaration, target: SymbolKey, traitKey: Option<SymbolKey>, orphanCheck: bool, scope: PackageScope, mut diagnostics: Vec<Diagnostic>): unit {
+  let targetWritten = implementation.target.written();
+
+  if (orphanCheck && Option.isNone(implementation.traitRef) && !implementation.onlySections) {
+    let mut message = String.new();
+
+    if (isToolchainModule(target.module)) {
+      message = "`impl {targetWritten}` adds methods to a toolchain type; the project adds them through a trait of its own (`impl {targetWritten} = \{ when MyTrait \{ … } }`)";
+    }
+    else {
+      let mut package = String.new();
+
+      if (Vec.len(target.module) > 0) {
+        package = target.module[0].clone();
+      }
+
+      message = "`impl {targetWritten}` adds methods to a type of the package `{package}`; add them through a trait of this package's own (`impl {targetWritten} = \{ when MyTrait \{ … } }`)";
+    }
+
+    Vec.push(mut diagnostics, Diagnostic.error("R0021", move message, module.source.range(implementation.target.span)));
+  }
+
+  let written: View<Option<TypeExpression>> = implementation.traitRef;
+  let .Some { value: traitRef } = written else { return; };
+  let .Some { value: key } = traitKey else { return; };
+  let traitWritten = traitRef.written();
+
+  if (module.kind == ModuleKind.Schema && !isToolchainModule(module.modulePath) && isToolchainModule(key.module)) {
+    let sealed = sealedTraits();
+
+    for (let entry in sealed) {
+      let (sealedName, why) = entry.clone();
+
+      if (sealedName == key.name) {
+        Vec.push(mut diagnostics, Diagnostic.error("R0022", "`{traitWritten}` is sealed: {why}", module.source.range(traitRef.span)));
+      }
+    }
+  }
+
+  if (orphanCheck && scope.foreign(key.module, module.modulePath)) {
+    let mut message = String.new();
+
+    if (isToolchainModule(target.module) && isToolchainModule(key.module)) {
+      message = "`when {traitWritten}` in `{targetWritten}`'s block implements a toolchain trait for a toolchain type; the project must own the trait or the type, so wrap the type in one of its own (`type My{target.name} = \{ value: {targetWritten}; };`)";
+    }
+    else {
+      message = "`when {traitWritten}` in `{targetWritten}`'s block implements another package's trait for another package's type; this package must own the trait or the type, so wrap the type in one of its own (`type My{target.name} = \{ value: {targetWritten}; };`)";
+    }
+
+    Vec.push(mut diagnostics, Diagnostic.error("R0021", move message, module.source.range(traitRef.span)));
+  }
+}
+
+// The methods of the trait's defaults that the impl leaves out, each at the
+// range of the trait reference (or the impl) with the default's declaration.
+let addInheritedMethods(module: ResolvedModule, implementation: ImplDeclaration, traitKey: Option<SymbolKey>, defaults: DefaultMethods, mut methods: Vec<(String, SourceRange, SourceRange)>): unit {
+  let .Some { value: key } = traitKey else { return; };
+  let .Some { value: inherited } = OrderedMap.get(defaults, key.clone()) else { return; };
+  let mut at = implementation.span;
+
+  if (implementation.traitRef is .Some { value: traitRef }) {
+    at = traitRef.span;
+  }
+
+  for (let entry in inherited) {
+    let (name, declaration) = entry.clone();
+    let mut written = false;
+
+    for (let method in implementation.methods) {
+      if (method.name == name) {
+        written = true;
+      }
+    }
+
+    if (!written) {
+      Vec.push(mut methods, (name, module.source.range(at), declaration));
+    }
+  }
+}
+
+// Whether a range is in the prelude's schema or code.
+let inPrelude(range: SourceRange): bool {
+  return range.path == preludePath() || range.path == preludeCodePath();
+}
+
+// Declares one method of `target`, or reports a clash with a method it has.
+let declareMethod(module: ResolvedModule, exported: bool, target: SymbolKey, traitKey: Option<SymbolKey>, methodName: String, at: SourceRange, declared: SourceRange, mut index: SymbolIndex, mut methodTraits: MethodTraits, mut diagnostics: Vec<Diagnostic>): unit {
+  let name = SymbolKey.memberName(target.name, methodName);
+  let key = indexKey(moduleId(target.module), Namespace.Method, name);
+  let previous = symbolAt(index, moduleId(target.module), Namespace.Method, name);
+
+  if (previous is .Some { value: first }) {
+    // Another impl of the same generic trait, `From<f32>` beside
+    // `From<i32>`: a call picks one by its arguments.
+    let mut sameTrait = false;
+
+    if (Option.isSome(traitKey) && OrderedMap.get(methodTraits, key.clone()) is .Some { value: before }) {
+      sameTrait = before == traitKey;
+    }
+
+    if (sameTrait) {
+      return;
+    }
+
+    // The prelude is loaded last: a project method that takes one of its
+    // names (`i32.show`) is reported in the project.
+    let mut reportAt = at.clone();
+    let mut firstRange: Option<SourceRange> = Option.None;
+    let mut message = String.from("first method declaration is here");
+
+    if (first.declaration is .Some { value: range }) {
+      firstRange = Option.Some { value: range.clone() };
+
+      if (inPrelude(at) && !inPrelude(range)) {
+        reportAt = range.clone();
+        firstRange = Option.Some { value: at.clone() };
+        message = String.from("the standard library declares it here");
+      }
+    }
+
+    let mut diagnostic = Diagnostic.error("R0009", "duplicate method `{name}`", move reportAt);
+
+    if (firstRange is .Some { value: related }) {
+      Vec.push(mut diagnostic.related, RelatedLocation { message: message; range: related.clone() });
+    }
+
+    Vec.push(mut diagnostics, move diagnostic);
+    return;
+  }
+
+  let symbol = ResolverSymbol {
+    key: SymbolKey { module: target.module.clone(); name: name.clone(); kind: SymbolKind.Method };
+    namespace: Namespace.Method;
+    exported: exported;
+    declaration: Option.Some { value: declared.clone() };
+  };
+  OrderedMap.insert(mut methodTraits, key.clone(), traitKey.clone());
+  OrderedMap.insert(mut index, move key, move symbol);
+}
+
+// Collects `type Item = i32;` from every `impl Trait for Type` in a schema,
+// so `Self.Item` resolves in the impl's signatures and in its bodies.
+export let collectAssociatedBindings(modules: Vec<ResolvedModule>, index: SymbolIndex, imports: ImportIndex, scope: PackageScope): AssociatedBindings {
+  let mut bindings: AssociatedBindings = OrderedMap.new();
+
+  for (let module in modules) {
+    let moduleImports = importsForModule(imports, module.modulePath);
+
+    for (let declaration in module.ast.declarations) {
+      let kind: View<DeclarationKind> = declaration.kind;
+
+      if (kind is .Impl { declaration: implementation }) {
+        collectImplBindings(module, implementation, index, moduleImports, scope, mut bindings);
+      }
+    }
+  }
+
+  return bindings;
+}
+
+let collectImplBindings(module: ResolvedModule, implementation: ImplDeclaration, index: SymbolIndex, moduleImports: ModuleImports, scope: PackageScope, mut bindings: AssociatedBindings): unit {
+  let written: View<Option<TypeExpression>> = implementation.traitRef;
+  let .Some { value: traitRef } = written else { return; };
+  let traitFound = namedKey(module, traitRef, index, moduleImports, scope);
+  let targetFound = namedKey(module, implementation.target, index, moduleImports, scope);
+  let .Some { value: traitKey } = traitFound else { return; };
+  let .Some { value: target } = targetFound else { return; };
+
+  for (let binding in implementation.associatedTypes) {
+    let key = (traitKey.clone(), traitRef.written(), target.clone(), binding.name.clone());
+
+    if (!OrderedMap.contains(bindings, key.clone())) {
+      OrderedMap.insert(mut bindings, move key, module.key(binding.ty.id));
+    }
+  }
+}
+
+export let importsForModule(imports: ImportIndex, module: Vec<String>): ModuleImports {
+  let id = moduleId(module);
+  let mut found: ModuleImports = OrderedMap.new();
+
+  for (let entry in OrderedMap.entries(imports)) {
+    let (owner, namespace, name) = entry.key.clone();
+
+    if (owner == id) {
+      OrderedMap.insert(mut found, (namespace, name), entry.value.clone());
+    }
+  }
+
+  return found;
+}
+
+export let resolveTypeKey(module: Vec<String>, path: Vec<String>, index: SymbolIndex, imports: ModuleImports, scope: PackageScope): Option<SymbolKey> {
+  let id = moduleId(module);
+
+  if (Vec.len(path) == 1) {
+    let name = path[0].clone();
+    let local = keyAt(index, id, Namespace.Type, name);
+
+    if (Option.isSome(local)) {
+      return local;
+    }
+
+    if (OrderedMap.get(imports, (Namespace.Type, name.clone())) is .Some { value: imported }) {
+      return Option.Some { value: imported.clone() };
+    }
+
+    // The prelude sees only its own types and the builtins.
+    if (id != preludeModule()) {
+      let declared = schemaType(name, index, scope.owner(module), scope);
+
+      if (Option.isSome(declared)) {
+        return declared;
+      }
+    }
+
+    let prelude = keyAt(index, preludeModule(), Namespace.Type, name);
+
+    if (Option.isSome(prelude)) {
+      return prelude;
+    }
+
+    return keyAt(index, "builtin", Namespace.Type, name);
+  }
+
+  if (Vec.len(path) == 2) {
+    let mut head: Vec<String> = Vec.new();
+    Vec.push(mut head, path[0].clone());
+    let base = resolveTypeKey(module, head, index, imports, scope);
+    let .Some { value: baseKey } = base else { return Option.None; };
+    return keyAt(index, moduleId(baseKey.module), Namespace.Variant, SymbolKey.memberName(baseKey.name, path[1]));
+  }
+
+  return Option.None;
+}
+
+// The type or trait `named` names, written qualified (`physics2d:Body`,
+// 06 §15.12 "Names from other packages") or by its path.
+export let resolveNamedKey(module: Vec<String>, named: TypeExpression, index: SymbolIndex, imports: ModuleImports, scope: PackageScope): Option<SymbolKey> {
+  if (named.package is .Some { value: package }) {
+    if (Vec.len(named.path) != 1) {
+      return Option.None;
+    }
+
+    return Result.ok(qualifiedType(module, package, named.path[0], index, scope));
+  }
+
+  return resolveTypeKey(module, named.path.clone(), index, imports, scope);
+}
+
+// A type, trait or table any schema module of one package declares: they
+// are global within the package (06 §15.12), and their names are unique
+// there (R0001 otherwise), so the first one found is the only one.
+export let schemaType(name: str, index: SymbolIndex, owner: Owner, scope: PackageScope): Option<SymbolKey> {
+  let named = scope.typesNamed(name);
+
+  if (named is .Some { value: types }) {
+    for (let key in types) {
+      if (scope.owner(key.module) == owner) {
+        return Option.Some { value: key.clone() };
+      }
+    }
+
+    return Option.None;
+  }
+
+  for (let entry in OrderedMap.entries(index)) {
+    let (module, namespace, symbolName) = entry.key.clone();
+
+    if (namespace == Namespace.Type
+      && symbolName == name
+      && module != preludeModule()
+      && module != "builtin"
+      && scope.owner(entry.value.key.module) == owner) {
+      return Option.Some { value: entry.value.key.clone() };
+    }
+  }
+
+  return Option.None;
+}
+
+// A dependency's type written qualified, `physics2d:Body`, seen from
+// `module` (06 §15.12 "Names from other packages").
+export let qualifiedType(module: Vec<String>, package: str, name: str, index: SymbolIndex, scope: PackageScope): Result<SymbolKey, String> {
+  if (!scope.isPackage(package) || !scope.sees(module, package)) {
+    return Result.Err { error: "`{package}` isn't a dependency here; add it with `struck package add`" };
+  }
+
+  let found = schemaType(name, index, Owner.Package { name: String.from(package) }, scope);
+
+  if (found is .Some { value: key }) {
+    return Result.Ok { value: key.clone() };
+  }
+
+  return Result.Err { error: "the package `{package}` has no type `{name}`" };
+}
