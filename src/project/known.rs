@@ -566,7 +566,8 @@ pub enum ThreadOp {
 }
 
 /// `RawProcess`'s operations (02 §07.06.10): the process's arguments and
-/// environment variables, a byte at a time, and its end.
+/// environment variables, a byte at a time, its end, and the children it
+/// starts (02 §07.06.24).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProcessOp {
     ArgCount,
@@ -577,6 +578,22 @@ pub enum ProcessOp {
     VarByte,
     Entropy,
     End,
+    CommandBegin,
+    CommandArgument,
+    CommandVariable,
+    CommandFolder,
+    Start,
+    Pipe,
+    PipeRead,
+    PipeBuffered,
+    PipeWrite,
+    PipeClose,
+    PipeMove,
+    Drain,
+    Wait,
+    Kill,
+    Release,
+    Executable,
 }
 
 /// `RawConsole`'s operations (02 §07.06.09): standard input a byte at a
@@ -910,6 +927,66 @@ pub const PRIMITIVES: &[(&str, &str, Primitive)] = &[
         Primitive::Process(ProcessOp::Entropy),
     ),
     ("RawProcess", "end", Primitive::Process(ProcessOp::End)),
+    (
+        "RawProcess",
+        "commandBegin",
+        Primitive::Process(ProcessOp::CommandBegin),
+    ),
+    (
+        "RawProcess",
+        "commandArgument",
+        Primitive::Process(ProcessOp::CommandArgument),
+    ),
+    (
+        "RawProcess",
+        "commandVariable",
+        Primitive::Process(ProcessOp::CommandVariable),
+    ),
+    (
+        "RawProcess",
+        "commandFolder",
+        Primitive::Process(ProcessOp::CommandFolder),
+    ),
+    ("RawProcess", "start", Primitive::Process(ProcessOp::Start)),
+    ("RawProcess", "pipe", Primitive::Process(ProcessOp::Pipe)),
+    (
+        "RawProcess",
+        "pipeRead",
+        Primitive::Process(ProcessOp::PipeRead),
+    ),
+    (
+        "RawProcess",
+        "pipeBuffered",
+        Primitive::Process(ProcessOp::PipeBuffered),
+    ),
+    (
+        "RawProcess",
+        "pipeWrite",
+        Primitive::Process(ProcessOp::PipeWrite),
+    ),
+    (
+        "RawProcess",
+        "pipeClose",
+        Primitive::Process(ProcessOp::PipeClose),
+    ),
+    (
+        "RawProcess",
+        "pipeMove",
+        Primitive::Process(ProcessOp::PipeMove),
+    ),
+    ("RawProcess", "drain", Primitive::Process(ProcessOp::Drain)),
+    ("RawProcess", "wait", Primitive::Process(ProcessOp::Wait)),
+    ("RawProcess", "kill", Primitive::Process(ProcessOp::Kill)),
+    (
+        "RawProcess",
+        "release",
+        Primitive::Process(ProcessOp::Release),
+    ),
+    (
+        "RawProcess",
+        "executable",
+        Primitive::Process(ProcessOp::Executable),
+    ),
     (
         "RawConsole",
         "readByte",
@@ -1267,6 +1344,8 @@ pub const DERIVING_PRELUDE_TYPES: &[&str] = &[
     "Path",
     "EntryKind",
     "DirectoryEntry",
+    "ExitStatus",
+    "Output",
 ];
 
 /// The names a `@derive(…)` written from habit may give that a type has
@@ -1370,6 +1449,11 @@ pub const LAYERS: &[(&str, crate::project::manifest::StlLayer)] = {
         ("EntryKind", Io),
         ("DirectoryEntry", Io),
         ("Directory", Io),
+        ("Command", Io),
+        ("ExitStatus", Io),
+        ("Output", Io),
+        ("Pipe", Io),
+        ("Child", Io),
         ("AtomicBool", Concurrent),
         ("AtomicI32", Concurrent),
         ("AtomicU32", Concurrent),

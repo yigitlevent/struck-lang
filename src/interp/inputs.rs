@@ -28,6 +28,25 @@ pub(crate) struct RunInputs {
     /// The resolver: each name's addresses, as text, in the order a
     /// lookup gives them (02 §07.06.19).
     pub hosts: BTreeMap<String, Vec<String>>,
+    /// The programs a run may start, in the order they are taken
+    /// (02 §07.06.24).
+    pub processes: Vec<ScriptedProcess>,
+}
+
+/// A program the run's `processes` let a start find: what it is started
+/// with, what it writes and how it ends. A start takes the first unused
+/// entry whose program and arguments are equal.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct ScriptedProcess {
+    pub program: String,
+    pub arguments: Vec<String>,
+    pub stdout: String,
+    pub stderr: String,
+    /// The exit code, when no `signal` ends the program.
+    pub exit: i32,
+    /// The signal that ends the program, instead of an exit.
+    pub signal: Option<i32>,
 }
 
 /// A clock that starts at `start` nanoseconds and moves `step` at each
@@ -65,6 +84,32 @@ const FILE_BAD_HANDLE: i32 = 1009;
 const FILE_NOT_EMPTY: i32 = 1039;
 const FILE_BUSY: i32 = 1016;
 const FILE_INVALID: i32 = 1022;
+
+/// The command the next start takes: what `RawProcess.commandBegin` and
+/// the calls after it kept.
+#[derive(Debug, Default)]
+struct PendingCommand {
+    program: String,
+    arguments: Vec<String>,
+}
+
+/// A started scripted program: how it ends, and its pipes' handles.
+#[derive(Debug)]
+struct ScriptedChild {
+    code: i64,
+    pipes: [i64; 3],
+}
+
+/// An end of a scripted pipe: the bytes a reader holds, and where it is.
+#[derive(Debug)]
+struct ScriptedPipe {
+    writer: bool,
+    bytes: Vec<u8>,
+    at: usize,
+}
+
+/// `ENOENT` and `EBADF` as `RawFile.lastError` keeps them.
+const PROCESS_BAD_HANDLE: i32 = 1009;
 
 /// The folder a run's program works in, by its absolute path.
 const RUN_FOLDER: &str = "/run";
@@ -138,6 +183,12 @@ pub(crate) struct Inputs {
     last_error: i32,
     /// The addresses of the last lookup, read a byte at a time.
     found: Vec<Vec<u8>>,
+    /// The command being built, the scripted entries already taken, the
+    /// children started and the pipes open (02 §07.06.24).
+    pending: PendingCommand,
+    taken: Vec<bool>,
+    children: Vec<Option<ScriptedChild>>,
+    pipes: Vec<Option<ScriptedPipe>>,
 }
 
 // The `io` operations that read these are each their own roadmap row;
@@ -586,6 +637,176 @@ impl Inputs {
             }
             _ => i64::from(self.fail(FILE_NOT_FOUND)),
         }
+    }
+
+    /// Starts a new command for `program`.
+    pub(crate) fn process_begin(&mut self, program: &str) {
+        self.pending = PendingCommand {
+            program: program.to_owned(),
+            arguments: Vec::new(),
+        };
+    }
+
+    pub(crate) fn process_argument(&mut self, value: &str) {
+        self.pending.arguments.push(value.to_owned());
+    }
+
+    /// Starts the pending command from the first unused entry of the run's
+    /// `processes` with its program and arguments (02 §07.06.24): the
+    /// child's id, or -1 with `NotFound` when none matches. A piped start
+    /// gives the child three pipes: what it writes is held in its output
+    /// and errors, and what is written to its input is dropped.
+    pub(crate) fn process_start(&mut self, piped: bool) -> i64 {
+        self.taken.resize(self.given.processes.len(), false);
+        let found = self
+            .given
+            .processes
+            .iter()
+            .enumerate()
+            .position(|(at, entry)| {
+                !self.taken[at]
+                    && entry.program == self.pending.program
+                    && entry.arguments == self.pending.arguments
+            });
+        let Some(at) = found else {
+            return i64::from(self.fail(FILE_NOT_FOUND));
+        };
+        self.taken[at] = true;
+        let entry = self.given.processes[at].clone();
+        let code = match entry.signal {
+            Some(signal) => -i64::from(signal) - 1,
+            None => i64::from(entry.exit & 255),
+        };
+        let mut pipes = [-1; 3];
+        if piped {
+            let ends = [
+                (true, Vec::new()),
+                (false, entry.stdout.into_bytes()),
+                (false, entry.stderr.into_bytes()),
+            ];
+            for (pipe, (writer, bytes)) in pipes.iter_mut().zip(ends) {
+                self.pipes.push(Some(ScriptedPipe {
+                    writer,
+                    bytes,
+                    at: 0,
+                }));
+                *pipe = i64::try_from(self.pipes.len() - 1).unwrap_or(-1);
+            }
+        }
+        self.children.push(Some(ScriptedChild { code, pipes }));
+        i64::try_from(self.children.len() - 1).unwrap_or(-1)
+    }
+
+    /// The handle of a child's `which`th pipe; -1 when there is none.
+    pub(crate) fn process_pipe(&self, child: i64, which: u32) -> i64 {
+        let child = usize::try_from(child)
+            .ok()
+            .and_then(|at| self.children.get(at))
+            .and_then(Option::as_ref);
+        child
+            .and_then(|child| child.pipes.get(which as usize))
+            .copied()
+            .unwrap_or(-1)
+    }
+
+    fn pipe_of(&mut self, handle: i64) -> Option<&mut ScriptedPipe> {
+        let at = usize::try_from(handle).ok()?;
+        self.pipes.get_mut(at)?.as_mut()
+    }
+
+    /// A pipe's next byte: -1 at its end and -2 when it is an input.
+    pub(crate) fn pipe_read(&mut self, handle: i64) -> i32 {
+        match self.pipe_of(handle) {
+            Some(pipe) if !pipe.writer => match pipe.bytes.get(pipe.at).copied() {
+                Some(byte) => {
+                    pipe.at += 1;
+                    i32::from(byte)
+                }
+                None => -1,
+            },
+            _ => {
+                self.fail(PROCESS_BAD_HANDLE);
+                -2
+            }
+        }
+    }
+
+    pub(crate) fn pipe_buffered(&mut self, handle: i64) -> usize {
+        self.pipe_of(handle)
+            .map_or(0, |pipe| pipe.bytes.len() - pipe.at)
+    }
+
+    /// A byte written to a child's input is dropped.
+    pub(crate) fn pipe_write(&mut self, handle: i64) -> i32 {
+        match self.pipe_of(handle) {
+            Some(pipe) if pipe.writer => 0,
+            _ => self.fail(PROCESS_BAD_HANDLE),
+        }
+    }
+
+    pub(crate) fn pipe_close(&mut self, handle: i64) -> i32 {
+        let Some(slot) = usize::try_from(handle)
+            .ok()
+            .and_then(|at| self.pipes.get_mut(at))
+        else {
+            return self.fail(PROCESS_BAD_HANDLE);
+        };
+        match slot.take() {
+            Some(_) => 0,
+            None => self.fail(PROCESS_BAD_HANDLE),
+        }
+    }
+
+    /// Moves a pipe's bytes to a new handle, leaving the old pipe empty.
+    pub(crate) fn pipe_move(&mut self, handle: i64) -> i64 {
+        let Some(pipe) = self.pipe_of(handle) else {
+            return i64::from(self.fail(PROCESS_BAD_HANDLE));
+        };
+        let moved = ScriptedPipe {
+            writer: pipe.writer,
+            bytes: std::mem::take(&mut pipe.bytes),
+            at: std::mem::take(&mut pipe.at),
+        };
+        self.pipes.push(Some(moved));
+        i64::try_from(self.pipes.len() - 1).unwrap_or(-1)
+    }
+
+    /// How a child ends: its exit code, or -1 less the signal; -1 when the
+    /// child isn't there. The child is forgotten.
+    pub(crate) fn process_wait(&mut self, child: i64) -> i64 {
+        match self.take_child(child) {
+            Some(child) => child.code,
+            None => i64::from(self.fail(PROCESS_BAD_HANDLE)),
+        }
+    }
+
+    fn take_child(&mut self, child: i64) -> Option<ScriptedChild> {
+        let at = usize::try_from(child).ok()?;
+        self.children.get_mut(at)?.take()
+    }
+
+    /// A kill of a child that is there changes nothing: it ends as its
+    /// entry says.
+    pub(crate) fn process_kill(&mut self, child: i64) -> i32 {
+        let there = usize::try_from(child)
+            .ok()
+            .and_then(|at| self.children.get(at))
+            .is_some_and(Option::is_some);
+        if there {
+            0
+        } else {
+            self.fail(PROCESS_BAD_HANDLE)
+        }
+    }
+
+    pub(crate) fn process_release(&mut self, child: i64) {
+        self.take_child(child);
+    }
+
+    /// Keeps the program's own path, `/run/<name>`.
+    pub(crate) fn executable(&mut self, name: &str) -> i64 {
+        self.names = vec![format!("{RUN_FOLDER}/{name}").into_bytes()];
+        1
     }
 
     /// The names the last listing kept.

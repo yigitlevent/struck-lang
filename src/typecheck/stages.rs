@@ -208,7 +208,8 @@ impl TypeChecker<'_> {
     fn stage_lookup(&self, piped: &Type, name: &str) -> Lookup {
         let resolved =
             unwrap_pointer_type(self.resolve_type(piped), &|key| self.has_method(key, name));
-        let Some(own) = method_owner(&resolved) else {
+        let Some(own) = method_owner_for(&resolved, name, &|key, name| self.has_method(key, name))
+        else {
             return Lookup::Missing(Vec::new(), None);
         };
         let mut owners = vec![own.clone()];

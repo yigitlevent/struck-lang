@@ -9,10 +9,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::Program;
 use crate::driver::CheckedProject;
+use crate::resolver::NodeKey;
 use crate::safety::DropState;
 
-/// A local: its file, its function's byte range, and its name.
-type Local = (String, u32, u32, String);
+/// A local: its file, its function's byte range, and the node that
+/// declares it. Two bindings of one name are two locals.
+type Local = (String, u32, u32, NodeKey);
 
 /// A named local the two passes found in different states. A failure's
 /// message reads its fields, through `Debug`.
@@ -46,6 +48,7 @@ fn summary(states: &BTreeSet<DropState>) -> (bool, bool) {
 /// instantiations of its function.
 pub(crate) fn drop_disagreements(checked: &CheckedProject, program: &Program) -> Vec<Disagreement> {
     let mut lowered: BTreeMap<Local, (BTreeSet<DropState>, bool, bool)> = BTreeMap::new();
+    let mut names: BTreeMap<Local, &str> = BTreeMap::new();
     let mut functions: BTreeMap<&str, BTreeSet<(u32, u32)>> = BTreeMap::new();
     for drop in &program.local_drops {
         let range = &drop.function;
@@ -53,17 +56,19 @@ pub(crate) fn drop_disagreements(checked: &CheckedProject, program: &Program) ->
             .entry(&range.path)
             .or_default()
             .insert((range.start_byte, range.end_byte));
-        let entry = lowered
-            .entry((
+        for declaration in &drop.declarations {
+            let local = (
                 range.path.clone(),
                 range.start_byte,
                 range.end_byte,
-                drop.name.clone(),
-            ))
-            .or_default();
-        entry.0.insert(drop.state);
-        entry.1 |= drop.generic;
-        entry.2 |= drop.called_once;
+                *declaration,
+            );
+            names.insert(local.clone(), &drop.name);
+            let entry = lowered.entry(local).or_default();
+            entry.0.insert(drop.state);
+            entry.1 |= drop.generic;
+            entry.2 |= drop.called_once;
+        }
     }
     let lookups = crate::ownership::Lookups::new(&checked.resolved, &checked.analysis.types);
     let safety = crate::ownership::analyze_safety(&lookups);
@@ -81,7 +86,7 @@ pub(crate) fn drop_disagreements(checked: &CheckedProject, program: &Program) ->
             continue;
         };
         owned
-            .entry((path.clone(), *start, *end, drop.name.clone()))
+            .entry((path.clone(), *start, *end, drop.declaration))
             .or_default()
             .insert(drop.state);
     }
@@ -102,7 +107,7 @@ pub(crate) fn drop_disagreements(checked: &CheckedProject, program: &Program) ->
         };
         if !agree {
             differences.push(Disagreement {
-                name: local.3.clone(),
+                name: names.get(local).copied().unwrap_or_default().to_owned(),
                 function: format!("{}:{}", local.0, local.1),
                 ownership: ownership.clone(),
                 elaboration: elaboration.clone(),

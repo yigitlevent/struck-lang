@@ -28,7 +28,7 @@
 - Docs site: `docs/introduction.md` is its entry page, `docs/SUMMARY.md` its table of contents (a test checks it lists every page of `docs/learn/`, `docs/design/` and `docs/roadmap/`), `docs/book.toml` its mdBook config. `.github/workflows/docs-site.yml` deploys it to GitHub Pages on its own whenever a push to `main` changes `docs/`; there is no manual run. `docs/plan/` is not on the site.
 - `docs/roadmap/11-drafts.md`: the designs that roadmap rows link, deleted section by section as rows are done. Not normative. An idea with no row is a line of the roadmap's "Maybe" table, and one that was turned down a line of its "Not planned" section.
 - `docs/roadmap/`: the work still to do, on the docs site. `00-index.md` holds the contents table (rows per table) and the columns and rules, and links one page per area (`01-language.md`, `07-tooling.md`), with `09-maybe.md`, `10-not-planned.md` and `11-drafts.md` beside them.
-- `docs/plan/planNNN.md`: the plan of the rows it names, deleted when they are done. Not on the site.
+- `docs/plan/NN-name.md`: the plan of the rows it names (`01-self-hosting.md`), deleted when they are done. Not on the site.
 - `editors/`: editor support, one folder per editor (`vscode/`).
 - `branding/`: the Struck icon (`struck.svg`, `struck.png`), its one copy in git. The docs build copies it to `docs/theme/favicon.*` and the extension's `vscode:prepublish` to `editors/vscode/icon.png`; both copies are in `.gitignore`.
 - `stl/types/core/<layer>.srd` + `stl/src/core/<layer>.sr`: the standard library's sources (02 §08.02), one file per layer (`core`, `alloc`, `collections`, `io`, `concurrent`), laid out as a Struck package with no manifest. `src/project/prelude.rs` joins them in that order into the two prelude texts, `<core>/prelude.srd` and `<core>/prelude.sr`, which are the one module `core`. Put a declaration in its layer's file. Every library name is ambient: no `import` names one. The manifest field that picks layers is `stl`. The lowering goldens (`tests/fixtures/ir/source/*.ir`) print no position in these files, so a change to them moves no golden unless it changes the IR.
@@ -43,7 +43,7 @@
 
 ## Rules
 
-- **Roadmap rows:** start a row only when its prerequisites are done. Before starting, write its plan as `docs/plan/planNNN.md`; within a step, do Do → Tests first → Docs → Acceptance. When the row is done, move what it decided into `docs/design/`, then delete the plan and the row. A roadmap page never mentions a plan: the plan names its rows and links the roadmap, not the other way round.
+- **Roadmap rows:** start a row only when its prerequisites are done. Before starting, write its plan as `docs/plan/NN-name.md`; within a step, do Do → Tests first → Docs → Acceptance. When the row is done, move what it decided into `docs/design/`, then delete the plan and the row. A roadmap page never mentions a plan: the plan names its rows and links the roadmap, not the other way round.
 - **New syntax:** a plan for new surface syntax states first whether the parser can turn the form into syntax-tree forms that exist already.
   - If it can: desugar in the parser, keep the written form's span on the new nodes, and add a conformance fixture that pins a diagnostic inside the form (the range must point at the text the user wrote).
   - If it can't: the plan has one step for each stage the form reaches: typecheck, ownership, interpreter, lowering, LLVM, SAI.

@@ -155,11 +155,11 @@ fn accepts_a_graph_whose_parent_links_are_weak_with(shared: &dyn Fn(&str) -> Str
     let project = TempProject::with_files(
         "native",
         &shared(&format!(
-            "{GUARD_SCHEMA} type Child = {{ id: i32; parent: Weak<Guard>; }}"
+            "{GUARD_SCHEMA} type Kid = {{ id: i32; parent: Weak<Guard>; }}"
         )),
         &shared(&format!(
             "{GUARD_SOURCE}\
-             let parentOf(c: Rc<Child>): i32 {{\
+             let parentOf(c: Rc<Kid>): i32 {{\
                return match (Weak.upgrade(c.parent)) {{\
                  Option.Some some => {{ some.value.id }}\
                  Option.None => {{ -1 }}\
@@ -167,9 +167,9 @@ fn accepts_a_graph_whose_parent_links_are_weak_with(shared: &dyn Fn(&str) -> Str
              }}\
              let round(n: i32): i32 {{\
                let root = Rc.new(Guard {{ id: n; }});\
-               let mut kids: Vec<Rc<Child>> = Vec.new();\
+               let mut kids: Vec<Rc<Kid>> = Vec.new();\
                for (let mut i = 0; i < 3; i = i + 1) {{\
-                 Vec.push(mut kids, Rc.new(Child {{ id: i; parent: Rc.downgrade(root); }}));\
+                 Vec.push(mut kids, Rc.new(Kid {{ id: i; parent: Rc.downgrade(root); }}));\
                }}\
                let mut total = 0;\
                for (let mut i: usize = 0; i < 3; i = i + 1) {{\

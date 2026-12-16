@@ -48,6 +48,50 @@ impl<'a> Interpreter<'a> {
                 })
                 .expect("u64"),
             )),
+            ProcessOp::CommandBegin => {
+                let program = self.text_arg(&values, 0)?;
+                self.inputs.process_begin(&program);
+                Ok(Value::Unit)
+            }
+            ProcessOp::CommandArgument => {
+                let argument = self.text_arg(&values, 0)?;
+                self.inputs.process_argument(&argument);
+                Ok(Value::Unit)
+            }
+            // A scripted start matches its program and arguments only.
+            ProcessOp::CommandVariable | ProcessOp::CommandFolder => Ok(Value::Unit),
+            ProcessOp::Start => {
+                let piped = matches!(values.first(), Some(Value::Bool(true)));
+                Ok(int(self.inputs.process_start(piped), 64))
+            }
+            ProcessOp::Pipe => {
+                let which = u32::try_from(number(&values, 1)?).unwrap_or(u32::MAX);
+                Ok(int(self.inputs.process_pipe(handle(&values)?, which), 64))
+            }
+            ProcessOp::PipeRead => Ok(int(i64::from(self.inputs.pipe_read(handle(&values)?)), 32)),
+            ProcessOp::PipeBuffered => Ok(usize_value(self.inputs.pipe_buffered(handle(&values)?))),
+            ProcessOp::PipeWrite => {
+                Ok(int(i64::from(self.inputs.pipe_write(handle(&values)?)), 32))
+            }
+            ProcessOp::PipeClose => {
+                Ok(int(i64::from(self.inputs.pipe_close(handle(&values)?)), 32))
+            }
+            ProcessOp::PipeMove => Ok(int(self.inputs.pipe_move(handle(&values)?), 64)),
+            // A scripted child's output is all there at once.
+            ProcessOp::Drain => Ok(int(0, 32)),
+            ProcessOp::Wait => Ok(int(self.inputs.process_wait(handle(&values)?), 64)),
+            ProcessOp::Kill => Ok(int(
+                i64::from(self.inputs.process_kill(handle(&values)?)),
+                32,
+            )),
+            ProcessOp::Release => {
+                self.inputs.process_release(handle(&values)?);
+                Ok(Value::Unit)
+            }
+            ProcessOp::Executable => {
+                let name = self.checked.program_name();
+                Ok(int(self.inputs.executable(&name), 64))
+            }
             ProcessOp::End => match values.first() {
                 Some(Value::Int(code, _)) => Err(Flow::Abort(Abort::Exit {
                     code: i32::try_from(*code).unwrap_or_default(),
@@ -55,6 +99,14 @@ impl<'a> Interpreter<'a> {
                 })),
                 _ => fault("`RawProcess.end` without its code"),
             },
+        }
+    }
+
+    /// The text of the argument at `at`.
+    fn text_arg(&self, values: &[Value<'a>], at: usize) -> Eval<'a, String> {
+        match values.get(at) {
+            Some(text) => self.text_of(text),
+            None => fault("a `RawProcess` operation is missing its text"),
         }
     }
 
@@ -83,4 +135,25 @@ fn byte<'a>(bytes: &[u8], at: usize) -> Eval<'a, Value<'a>> {
         )),
         None => fault(format!("no byte {at}")),
     }
+}
+
+/// An `i32` or `i64` value.
+fn int<'a>(value: i64, bits: u16) -> Value<'a> {
+    Value::Int(
+        i128::from(value),
+        IntType::of(&Type::Integer { signed: true, bits }).expect("a signed integer"),
+    )
+}
+
+/// The integer at `at`.
+fn number<'a>(values: &[Value<'a>], at: usize) -> Eval<'a, i128> {
+    match values.get(at) {
+        Some(Value::Int(value, _)) => Ok(*value),
+        _ => fault("a `RawProcess` operation is missing a number"),
+    }
+}
+
+/// The handle or child id that comes first.
+fn handle<'a>(values: &[Value<'a>]) -> Eval<'a, i64> {
+    Ok(i64::try_from(number(values, 0)?).unwrap_or(-1))
 }

@@ -20,7 +20,7 @@ The work still to do, in order. The design documents in [`docs/design/`](../desi
 | Standard library | [Text and data formats](02-standard-library.md#text-and-data-formats) | Unicode, regular expressions and CSV. | 3 |
 | Standard library | [Collections](02-standard-library.md#collections) | Looping over a deque, a heap and a bit set, and looking up a map by a borrowed key. | 2 |
 | Standard library | [Hashing, random numbers and cryptography](02-standard-library.md#hashing-random-numbers-and-cryptography) | Checksums, generators, identifiers and the cryptographic primitives. | 2 |
-| Standard library | [Files, console and processes](02-standard-library.md#files-console-and-processes) | Readers and writers, files, the console, the process and its children. | 4 |
+| Standard library | [Files, console and processes](02-standard-library.md#files-console-and-processes) | An unflushed writer, the process's own figures, and OS signals. | 3 |
 | Standard library | [Time](02-standard-library.md#time) | Time zones. | 1 |
 | Standard library | [Network](02-standard-library.md#network) | Sockets and the poller. | 3 |
 | Official packages | [Data format packages](03-official-packages.md#data-format-packages) | Configuration and document formats, binary formats, serialization, compression and archives. | 8 |
@@ -38,9 +38,9 @@ The work still to do, in order. The design documents in [`docs/design/`](../desi
 | Tooling | [Interop](07-tooling.md#interop) | Declarations written from or for C, Rust and TypeScript. | 3 |
 | Tooling | [Compiler internals](07-tooling.md#compiler-internals) | Check time, the interpreter, what lowering covers and the codebase graph: no change to the language. | 5 |
 | Tooling | [Editor and formatting](07-tooling.md#editor-and-formatting) | Editor features served over the semantic model, other editors, and formatter rules. | 2 |
-| Bugs | [Bugs](08-bugs.md) | Defects with no feature to fix them in. | 1 |
+| Bugs | [Bugs](08-bugs.md) | Defects with no feature to fix them in. | 0 |
 | Self-hosting | [Self-hosting](12-self-hosting.md) | Parts of the runtime and the compiler written in Struck. | 15 |
-| **Total** | | | **152** |
+| **Total** | | | **150** |
 
 ## Columns and rules
 

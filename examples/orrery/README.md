@@ -45,7 +45,7 @@ examples/orrery/
 │   ├── pilot.srd       trait Autopilot, its three impls, Pilot ↔ src/pilot.sr
 │   ├── gauge.srd       trait Gauge, Joules, their impls       ↔ src/gauge.sr
 │   ├── journal.srd     Journal, with a destructor             ↔ src/journal.sr
-│   └── script.srd      Token, ScriptError, OrderWord, CommandWord, Order, Command
+│   └── script.srd      Token, ScriptError, OrderWord, CommandWord, Order, Instruction
 └── src/                implementations (.sr), one module per file
     ├── main.sr         loading the scripts, command execution, reports
     ├── script.sr       text → tokens → commands

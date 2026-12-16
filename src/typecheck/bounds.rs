@@ -602,7 +602,8 @@ impl<'a> TypeChecker<'a> {
 
     /// Every impl of a trait that gives `receiver` a method `name`.
     pub(crate) fn impl_candidates(&self, receiver: &Type, name: &str) -> Vec<Candidate> {
-        let Some(key) = method_owner(receiver) else {
+        let Some(key) = method_owner_for(receiver, name, &|key, name| self.has_method(key, name))
+        else {
             return Vec::new();
         };
         let method_key = key.member(name, SymbolKind::Method);

@@ -651,6 +651,72 @@ fn accepts_move_analyses_that_agree_on_whole_moved_and_partly_moved_locals() {
     assert!(differences.is_empty(), "{differences:#?}");
 }
 
+// Two bindings of one name in one function are two locals: one with a
+// destructor moved out of, one with none (04 §11.02 "Two move analyses").
+#[test]
+fn accepts_move_analyses_that_agree_on_two_bindings_of_one_name() {
+    let differences = drop_differences(
+        GUARD,
+        &format!(
+            "{GUARD_DROP} \
+             let make(id: i32): Result<Guard, i32> {{ return Result.Ok {{ value: Guard {{ id: id; }} }}; }} \
+             let count(n: i32): Result<i32, i32> {{ return Result.Ok {{ value: n }}; }} \
+             let main(): i32 {{ \
+                 let a = match (make(1)) {{ | Result.Ok ok => {{ ok.value }} | Result.Err err => {{ return 0; }} }}; \
+                 match (count(2)) {{ | Result.Ok ok => {{}} | Result.Err err => {{}} }}; \
+                 return a.id; \
+             }}"
+        ),
+    );
+    assert!(differences.is_empty(), "{differences:#?}");
+}
+
+// The comparison keys a local by its declaring node, so each named local
+// drop elaboration finds carries one: a local without it would not be
+// compared (04 §11.02 "Two move analyses").
+#[test]
+fn accepts_named_local_drops_that_each_name_their_declaration() {
+    let project = TempProject::with_files(
+        "crosscheck",
+        GUARD,
+        &format!(
+            "{GUARD_DROP} let keep(move g: Guard, n: i32): i32 {{ return g.id + n; }} \
+             let main(): i32 {{ \
+                 let kept = Guard {{ id: 1; }}; \
+                 let pair = Pair {{ a: Guard {{ id: 4; }}; b: Guard {{ id: 5; }}; }}; \
+                 let held = keep(Guard {{ id: 3; }}, $); \
+                 let total = take(move pair.a) + held(4); \
+                 return match (Option.Some {{ value: kept }}) {{ \
+                     | Option.Some some => {{ total + some.value.id }} \
+                     | Option.None => {{ total }} \
+                 }}; \
+             }}"
+        ),
+    );
+    let loaded = crate::project::load_project(project.path()).expect("the project loads");
+    let drops = crate::driver::on_large_stack(move || {
+        let checked = crate::driver::check_project(loaded);
+        super::lower(&checked, "main")
+            .expect("the program lowers")
+            .local_drops
+    });
+    let names: Vec<&str> = drops.iter().map(|drop| drop.name.as_str()).collect();
+    for expected in ["kept", "pair", "held", "some", "g"] {
+        assert!(
+            names.contains(&expected),
+            "no drop of {expected}: {names:?}"
+        );
+    }
+    let missing: Vec<_> = drops
+        .iter()
+        .filter(|drop| drop.declarations.is_empty())
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "named drops with no declaration {missing:#?}"
+    );
+}
+
 // A partial application that holds an owned value is called once: its
 // call moves it for both passes (03 §09.01). The comparison found that the
 // ownership pass didn't record this move.

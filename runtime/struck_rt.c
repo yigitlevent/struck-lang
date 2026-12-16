@@ -1611,6 +1611,686 @@ uint8_t struck_net_address_byte(uint64_t index, uint64_t at)
   return net_found[index].bytes[at];
 }
 
+/* Child processes (02 §07.06.24). A command is kept for the thread, a call
+ * each for its program, arguments, variables and folder, and `start` runs
+ * it: the child's id (the address of a record) and, when piped, three pipe
+ * ends, the parent's side of the child's standard input, output and
+ * error. A pipe reads through a buffer; `drain` reads a child's output and
+ * error to their ends at once, so neither fills while the other is read.
+ * A failure gives -1 and keeps its kind for `struck_file_last_error`. A
+ * standalone program starts real processes, with `posix_spawnp`, so a
+ * start that fails reports why; a harness build starts none and answers
+ * from the run's `processes`, in `STRUCK_PROCESSES`, a line an entry: the
+ * program, the arguments (each `x` and its bytes), the standard output and
+ * the standard error, all as hexadecimal text, then `e` and the exit code
+ * or `s` and the signal (04 §11.01.06 "Run inputs"). */
+#include <fcntl.h>
+#include <poll.h>
+#include <spawn.h>
+#include <sys/wait.h>
+
+extern char **environ;
+
+struct pipe_end
+{
+  int fd;
+  int writer;
+  uint8_t *bytes;
+  size_t length;
+  size_t at;
+  size_t capacity;
+};
+
+struct child
+{
+  pid_t pid;
+  int scripted;
+  int64_t code;
+  struct pipe_end *ends[3];
+};
+
+struct text_item
+{
+  char *text;
+  size_t length;
+};
+
+static _Thread_local struct
+{
+  struct text_item program;
+  struct text_item *items;
+  size_t count;
+  size_t capacity;
+  /* The arguments come first, `arguments` of them; then each variable's
+   * name and value. */
+  size_t arguments;
+  char *folder;
+  int failed;
+} command;
+
+static void command_clear(void)
+{
+  free(command.program.text);
+  for (size_t i = 0; i < command.count; i++)
+    free(command.items[i].text);
+  free(command.items);
+  free(command.folder);
+  memset(&command, 0, sizeof command);
+}
+
+/* A copy of `length` bytes of `text`, ended by a zero. */
+static char *command_copy(const char *text, int64_t length)
+{
+  char *copy = malloc((size_t)length + 1);
+  if (copy == NULL)
+  {
+    command.failed = 1;
+    return NULL;
+  }
+  memcpy(copy, text, (size_t)length);
+  copy[length] = 0;
+  return copy;
+}
+
+static void command_push(const char *text, int64_t length)
+{
+  if (command.count == command.capacity)
+  {
+    size_t capacity = command.capacity == 0 ? 8 : command.capacity * 2;
+    struct text_item *grown = realloc(command.items, capacity * sizeof *grown);
+    if (grown == NULL)
+    {
+      command.failed = 1;
+      return;
+    }
+    command.items = grown;
+    command.capacity = capacity;
+  }
+  char *copy = command_copy(text, length);
+  if (copy == NULL)
+    return;
+  command.items[command.count].text = copy;
+  command.items[command.count].length = (size_t)length;
+  command.count += 1;
+}
+
+void struck_process_begin(const char *program, int64_t length)
+{
+  command_clear();
+  command.program.text = command_copy(program, length);
+  command.program.length = (size_t)length;
+}
+
+void struck_process_argument(const char *value, int64_t length)
+{
+  /* Arguments are all pushed before the first variable. */
+  command_push(value, length);
+  command.arguments = command.count;
+}
+
+void struck_process_variable(const char *name, int64_t name_length, const char *value,
+                             int64_t value_length)
+{
+  command_push(name, name_length);
+  command_push(value, value_length);
+}
+
+void struck_process_folder(const char *path, int64_t length)
+{
+  free(command.folder);
+  command.folder = command_copy(path, length);
+}
+
+static struct pipe_end *pipe_new(int fd, int writer)
+{
+  struct pipe_end *end = calloc(1, sizeof *end);
+  if (end == NULL)
+    return NULL;
+  end->fd = fd;
+  end->writer = writer;
+  return end;
+}
+
+static struct pipe_end *pipe_of(int64_t handle) { return (struct pipe_end *)(intptr_t)handle; }
+
+static struct child *child_of(int64_t id) { return (struct child *)(intptr_t)id; }
+
+/* Makes room for `more` bytes after the pipe's held ones. */
+static int pipe_room(struct pipe_end *end, size_t more)
+{
+  if (end->length + more <= end->capacity)
+    return 1;
+  size_t capacity = end->capacity == 0 ? 4096 : end->capacity;
+  while (capacity < end->length + more)
+    capacity *= 2;
+  uint8_t *grown = realloc(end->bytes, capacity);
+  if (grown == NULL)
+    return 0;
+  end->bytes = grown;
+  end->capacity = capacity;
+  return 1;
+}
+
+#ifndef STRUCK_STANDALONE
+static int hex_digit(char digit)
+{
+  if (digit >= '0' && digit <= '9')
+    return digit - '0';
+  if (digit >= 'a' && digit <= 'f')
+    return digit - 'a' + 10;
+  return -1;
+}
+
+/* Whether the hexadecimal text of `hex_length` digits spells the
+ * `length` bytes at `text`. */
+static int hex_equals(const char *hex, size_t hex_length, const char *text, size_t length)
+{
+  if (hex_length != 2 * length)
+    return 0;
+  for (size_t i = 0; i < length; i++)
+  {
+    if (hex_digit(hex[2 * i]) * 16 + hex_digit(hex[2 * i + 1]) != (uint8_t)text[i])
+      return 0;
+  }
+  return 1;
+}
+
+/* The pipe end that holds the bytes of the hexadecimal text. */
+static struct pipe_end *pipe_from_hex(const char *hex, size_t hex_length)
+{
+  struct pipe_end *end = pipe_new(-1, 0);
+  if (end == NULL || !pipe_room(end, hex_length / 2 + 1))
+  {
+    free(end);
+    return NULL;
+  }
+  for (size_t i = 0; i + 1 < hex_length; i += 2)
+    end->bytes[end->length++] = (uint8_t)(hex_digit(hex[i]) * 16 + hex_digit(hex[i + 1]));
+  return end;
+}
+
+static int script_arguments_equal(const char *field, size_t length)
+{
+  size_t at = 0;
+  size_t index = 0;
+  while (at < length)
+  {
+    if (field[at] != 'x' || index >= command.arguments)
+      return 0;
+    size_t end = at + 1;
+    while (end < length && field[end] != 'x')
+      end++;
+    if (!hex_equals(field + at + 1, end - at - 1, command.items[index].text,
+                    command.items[index].length))
+      return 0;
+    index++;
+    at = end;
+  }
+  return index == command.arguments;
+}
+
+static uint8_t *script_used;
+static size_t script_used_count;
+
+static int64_t script_start(_Bool piped)
+{
+  const char *line = getenv("STRUCK_PROCESSES");
+  size_t entry = 0;
+  while (line != NULL && *line != 0)
+  {
+    const char *end = strchr(line, '\n');
+    if (end == NULL)
+      end = line + strlen(line);
+    const char *fields[5];
+    size_t lengths[5];
+    const char *at = line;
+    int found = 0;
+    for (int i = 0; i < 5; i++)
+    {
+      const char *stop = memchr(at, ' ', (size_t)(end - at));
+      if (stop == NULL)
+        stop = end;
+      fields[i] = at;
+      lengths[i] = (size_t)(stop - at);
+      found = i + 1;
+      if (stop == end)
+        break;
+      at = stop + 1;
+    }
+    if (found == 5 && entry >= script_used_count)
+    {
+      uint8_t *grown = realloc(script_used, entry + 16);
+      if (grown == NULL)
+      {
+        errno = ENOMEM;
+        return file_fail();
+      }
+      memset(grown + script_used_count, 0, entry + 16 - script_used_count);
+      script_used = grown;
+      script_used_count = entry + 16;
+    }
+    if (found == 5 && !script_used[entry] &&
+        hex_equals(fields[0], lengths[0], command.program.text, command.program.length) &&
+        script_arguments_equal(fields[1], lengths[1]))
+    {
+      script_used[entry] = 1;
+      struct child *child = calloc(1, sizeof *child);
+      if (child == NULL)
+      {
+        errno = ENOMEM;
+        return file_fail();
+      }
+      child->scripted = 1;
+      long number = strtol(fields[4] + 1, NULL, 10);
+      child->code = fields[4][0] == 's' ? -(int64_t)number - 1 : (int64_t)(number & 255);
+      if (piped)
+      {
+        child->ends[0] = pipe_new(-1, 1);
+        child->ends[1] = pipe_from_hex(fields[2], lengths[2]);
+        child->ends[2] = pipe_from_hex(fields[3], lengths[3]);
+      }
+      return (int64_t)(intptr_t)child;
+    }
+    entry++;
+    line = *end == 0 ? end : end + 1;
+  }
+  errno = ENOENT;
+  return file_fail();
+}
+#else
+/* A pipe whose two ends close when a program starts. */
+static int pipe_make(int ends[2])
+{
+  if (pipe(ends) != 0)
+    return -1;
+  fcntl(ends[0], F_SETFD, FD_CLOEXEC);
+  fcntl(ends[1], F_SETFD, FD_CLOEXEC);
+  return 0;
+}
+
+/* The environment the child gets: the program's, with the command's
+ * variables set. The entries made are `made` of the first `owned`. */
+static char **child_environment(char ***owned, size_t *made)
+{
+  size_t inherited = 0;
+  while (environ != NULL && environ[inherited] != NULL)
+    inherited++;
+  size_t variables = (command.count - command.arguments) / 2;
+  char **list = calloc(inherited + variables + 1, sizeof *list);
+  char **fresh = calloc(variables + 1, sizeof *fresh);
+  if (list == NULL || fresh == NULL)
+  {
+    free(list);
+    free(fresh);
+    return NULL;
+  }
+  size_t length = 0;
+  for (size_t i = 0; i < inherited; i++)
+    list[length++] = environ[i];
+  for (size_t v = 0; v < variables; v++)
+  {
+    struct text_item name = command.items[command.arguments + 2 * v];
+    struct text_item value = command.items[command.arguments + 2 * v + 1];
+    char *entry = malloc(name.length + value.length + 2);
+    if (entry == NULL)
+    {
+      free(list);
+      for (size_t i = 0; i < *made; i++)
+        free(fresh[i]);
+      free(fresh);
+      return NULL;
+    }
+    memcpy(entry, name.text, name.length);
+    entry[name.length] = '=';
+    memcpy(entry + name.length + 1, value.text, value.length + 1);
+    fresh[(*made)++] = entry;
+    size_t found = length;
+    for (size_t i = 0; i < length; i++)
+    {
+      if (strncmp(list[i], entry, name.length + 1) == 0)
+      {
+        found = i;
+        break;
+      }
+    }
+    list[found] = entry;
+    if (found == length)
+      length++;
+  }
+  *owned = fresh;
+  return list;
+}
+
+static int64_t real_start(_Bool piped)
+{
+  if (command.program.text == NULL || command.program.length == 0 ||
+      strlen(command.program.text) != command.program.length)
+  {
+    errno = ENOENT;
+    return file_fail();
+  }
+  size_t arguments = command.arguments;
+  char **argv = calloc(arguments + 2, sizeof *argv);
+  char **fresh = NULL;
+  size_t made = 0;
+  char **envp = child_environment(&fresh, &made);
+  if (argv == NULL || envp == NULL)
+  {
+    free(argv);
+    free(envp);
+    errno = ENOMEM;
+    return file_fail();
+  }
+  argv[0] = command.program.text;
+  for (size_t i = 0; i < arguments; i++)
+    argv[i + 1] = command.items[i].text;
+  int ends[3][2] = {{-1, -1}, {-1, -1}, {-1, -1}};
+  int failure = 0;
+  if (piped)
+  {
+    for (int i = 0; i < 3 && !failure; i++)
+      failure = pipe_make(ends[i]) != 0;
+    signal(SIGPIPE, SIG_IGN);
+  }
+  posix_spawn_file_actions_t actions;
+  posix_spawnattr_t attributes;
+  posix_spawn_file_actions_init(&actions);
+  posix_spawnattr_init(&attributes);
+  sigset_t reset;
+  sigemptyset(&reset);
+  sigaddset(&reset, SIGPIPE);
+  posix_spawnattr_setsigdefault(&attributes, &reset);
+  posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSIGDEF);
+  if (!failure && piped)
+  {
+    posix_spawn_file_actions_adddup2(&actions, ends[0][0], 0);
+    posix_spawn_file_actions_adddup2(&actions, ends[1][1], 1);
+    posix_spawn_file_actions_adddup2(&actions, ends[2][1], 2);
+  }
+  if (!failure && command.folder != NULL)
+    posix_spawn_file_actions_addchdir_np(&actions, command.folder);
+  pid_t pid = 0;
+  int status = failure ? errno : 0;
+  if (!failure)
+  {
+    fflush(NULL);
+    status = posix_spawnp(&pid, command.program.text, &actions, &attributes, argv, envp);
+  }
+  posix_spawn_file_actions_destroy(&actions);
+  posix_spawnattr_destroy(&attributes);
+  free(argv);
+  free(envp);
+  for (size_t i = 0; i < made; i++)
+    free(fresh[i]);
+  free(fresh);
+  struct child *child = status == 0 ? calloc(1, sizeof *child) : NULL;
+  if (child != NULL && piped)
+  {
+    child->ends[0] = pipe_new(ends[0][1], 1);
+    child->ends[1] = pipe_new(ends[1][0], 0);
+    child->ends[2] = pipe_new(ends[2][0], 0);
+  }
+  if (status == 0 && child == NULL)
+    status = ENOMEM;
+  /* The child's own ends close here, and the parent's too when it failed. */
+  if (piped)
+  {
+    close(ends[0][0]);
+    close(ends[1][1]);
+    close(ends[2][1]);
+    if (status != 0)
+    {
+      close(ends[0][1]);
+      close(ends[1][0]);
+      close(ends[2][0]);
+    }
+  }
+  if (status != 0)
+  {
+    free(child);
+    errno = status;
+    return file_fail();
+  }
+  child->pid = pid;
+  return (int64_t)(intptr_t)child;
+}
+#endif
+
+int64_t struck_process_start(_Bool piped)
+{
+  int failed = command.failed;
+  int64_t id;
+  if (failed)
+  {
+    errno = ENOMEM;
+    id = file_fail();
+  }
+  else
+  {
+#ifdef STRUCK_STANDALONE
+    id = real_start(piped);
+#else
+    id = script_start(piped);
+#endif
+  }
+  command_clear();
+  return id;
+}
+
+int64_t struck_process_pipe(int64_t id, uint32_t which)
+{
+  struct pipe_end *end = which < 3 ? child_of(id)->ends[which] : NULL;
+  return end == NULL ? -1 : (int64_t)(intptr_t)end;
+}
+
+int32_t struck_process_pipe_read(int64_t handle)
+{
+  struct pipe_end *end = pipe_of(handle);
+  if (end->writer)
+  {
+    errno = EBADF;
+    file_fail();
+    return -2;
+  }
+  if (end->at < end->length)
+    return end->bytes[end->at++];
+  if (end->fd < 0)
+    return -1;
+  end->at = end->length = 0;
+  if (!pipe_room(end, 4096))
+  {
+    errno = ENOMEM;
+    file_fail();
+    return -2;
+  }
+  ssize_t count = read(end->fd, end->bytes, 4096);
+  if (count < 0)
+  {
+    file_fail();
+    return -2;
+  }
+  if (count == 0)
+  {
+    close(end->fd);
+    end->fd = -1;
+    return -1;
+  }
+  end->length = (size_t)count;
+  end->at = 1;
+  return end->bytes[0];
+}
+
+uint64_t struck_process_pipe_buffered(int64_t handle)
+{
+  struct pipe_end *end = pipe_of(handle);
+  return end->length - end->at;
+}
+
+int32_t struck_process_pipe_write(int64_t handle, uint8_t byte)
+{
+  struct pipe_end *end = pipe_of(handle);
+  if (!end->writer)
+  {
+    errno = EBADF;
+    return file_fail();
+  }
+  /* A scripted child's input has no descriptor: what is written to it is
+   * dropped. */
+  if (end->fd < 0)
+    return 0;
+  ssize_t count;
+  do
+    count = write(end->fd, &byte, 1);
+  while (count < 0 && errno == EINTR);
+  return count == 1 ? 0 : file_fail();
+}
+
+int32_t struck_process_pipe_close(int64_t handle)
+{
+  struct pipe_end *end = pipe_of(handle);
+  int closed = end->fd >= 0 ? close(end->fd) : 0;
+  free(end->bytes);
+  free(end);
+  return closed == 0 ? 0 : file_fail();
+}
+
+/* Gives a new end what `handle` holds and leaves it empty. */
+int64_t struck_process_pipe_move(int64_t handle)
+{
+  struct pipe_end *end = pipe_of(handle);
+  struct pipe_end *moved = malloc(sizeof *moved);
+  if (moved == NULL)
+  {
+    errno = ENOMEM;
+    return file_fail();
+  }
+  *moved = *end;
+  end->fd = -1;
+  end->bytes = NULL;
+  end->length = end->at = end->capacity = 0;
+  return (int64_t)(intptr_t)moved;
+}
+
+int32_t struck_process_drain(int64_t id)
+{
+  struct child *child = child_of(id);
+  for (;;)
+  {
+    struct pollfd watched[2];
+    struct pipe_end *ends[2];
+    int count = 0;
+    for (int which = 1; which < 3; which++)
+    {
+      struct pipe_end *end = child->ends[which];
+      if (end != NULL && end->fd >= 0)
+      {
+        watched[count].fd = end->fd;
+        watched[count].events = POLLIN;
+        ends[count] = end;
+        count++;
+      }
+    }
+    if (count == 0)
+      return 0;
+    if (poll(watched, (nfds_t)count, -1) < 0)
+    {
+      if (errno == EINTR)
+        continue;
+      return file_fail();
+    }
+    for (int i = 0; i < count; i++)
+    {
+      if (watched[i].revents == 0)
+        continue;
+      struct pipe_end *end = ends[i];
+      if (!pipe_room(end, 4096))
+      {
+        errno = ENOMEM;
+        return file_fail();
+      }
+      ssize_t got = read(end->fd, end->bytes + end->length, 4096);
+      if (got < 0 && errno == EINTR)
+        continue;
+      if (got < 0)
+        return file_fail();
+      if (got == 0)
+      {
+        close(end->fd);
+        end->fd = -1;
+      }
+      end->length += (size_t)got;
+    }
+  }
+}
+
+int64_t struck_process_wait(int64_t id)
+{
+  struct child *child = child_of(id);
+  int64_t code = child->code;
+  if (!child->scripted)
+  {
+    int status;
+    while (waitpid(child->pid, &status, 0) < 0)
+    {
+      if (errno != EINTR)
+        return file_fail();
+    }
+    code = WIFEXITED(status) ? WEXITSTATUS(status) : -(int64_t)WTERMSIG(status) - 1;
+  }
+  free(child);
+  return code;
+}
+
+int32_t struck_process_kill(int64_t id)
+{
+  struct child *child = child_of(id);
+  if (child->scripted)
+    return 0;
+  return kill(child->pid, SIGKILL) == 0 ? 0 : file_fail();
+}
+
+void struck_process_release(int64_t id) { free(child_of(id)); }
+
+int64_t struck_process_executable(void)
+{
+  char *path = NULL;
+#ifndef STRUCK_STANDALONE
+  /* A harness build is at `/run/<name>` in the interpreter, whose name is
+   * the program's first argument. */
+  if (process_argc > 0)
+  {
+    path = malloc(strlen(process_argv[0]) + 6);
+    if (path != NULL)
+    {
+      strcpy(path, "/run/");
+      strcat(path, process_argv[0]);
+    }
+  }
+#else
+#ifdef __linux__
+  path = realpath("/proc/self/exe", NULL);
+#endif
+  if (path == NULL && process_argc > 0)
+    path = realpath(process_argv[0], NULL);
+#endif
+  if (path == NULL)
+  {
+    if (errno == 0)
+      errno = ENOENT;
+    return file_fail();
+  }
+  file_names_clear();
+  int kept = file_names_add(path, strlen(path));
+  free(path);
+  if (!kept)
+  {
+    file_names_clear();
+    errno = ENOMEM;
+    return file_fail();
+  }
+  return 1;
+}
+
 /* `Process.exit(code)`: writes what is buffered and ends the process; no
  * destructor runs. */
 _Noreturn void struck_exit(int32_t code)

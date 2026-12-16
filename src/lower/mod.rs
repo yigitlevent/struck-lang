@@ -90,6 +90,9 @@ pub struct Program {
 #[derive(Clone, Debug, PartialEq)]
 pub struct LocalDrop {
     pub name: String,
+    /// The nodes that declare it, in order: two bindings of one name are
+    /// two locals, and the arms of an or-pattern declare one local.
+    pub declarations: Vec<NodeKey>,
     /// The function that declares it: its file and byte range.
     pub function: SourceRange,
     /// Whether the function is an instantiation of generic code: a move
@@ -1000,13 +1003,17 @@ fn is_prelude(key: &SymbolKey) -> bool {
 /// or call methods of numbers.
 /// Their bodies are lowered, except the ones that only call themselves:
 /// those operations are compiler-known and wait for a later slice.
-const LOWERED_PRELUDE_TYPES: [&str; 84] = [
+const LOWERED_PRELUDE_TYPES: [&str; 88] = [
     "Sequence",
     "Json",
     "File",
     "RawFile",
     "Path",
     "Directory",
+    "Command",
+    "ExitStatus",
+    "Pipe",
+    "Child",
     "Console",
     "StandardInput",
     "StandardOutput",
@@ -1530,10 +1537,18 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
                 range: Some(self.cx.range(self.module, span)),
                 message,
             })?;
+        let mut declarations: HashMap<u32, Vec<NodeKey>> = HashMap::new();
+        for (key, local) in &self.vars {
+            declarations.entry(*local).or_default().push(*key);
+        }
+        for declared in declarations.values_mut() {
+            declared.sort();
+        }
         for (local, state) in found {
             if let Some(name) = &names[local as usize] {
                 self.cx.local_drops.push(LocalDrop {
                     name: name.clone(),
+                    declarations: declarations.get(&local).cloned().unwrap_or_default(),
                     function: self.cx.range(self.module, span),
                     generic: !self.subst.is_empty(),
                     called_once: self

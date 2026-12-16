@@ -176,12 +176,44 @@ fn compare_printing(
     compare_given(project, budget, &RunInputs::default())
 }
 
+/// The text of `STRUCK_PROCESSES`: a line an entry, with the program, the
+/// arguments (each `x` and its bytes), the output and the error as
+/// hexadecimal text, then `e` and the exit code or `s` and the signal.
+fn processes_text(inputs: &RunInputs) -> String {
+    let hex = |text: &str| -> String { text.bytes().map(|byte| format!("{byte:02x}")).collect() };
+    inputs
+        .processes
+        .iter()
+        .map(|entry| {
+            let arguments: String = entry
+                .arguments
+                .iter()
+                .map(|argument| format!("x{}", hex(argument)))
+                .collect();
+            let ending = match entry.signal {
+                Some(signal) => format!("s{signal}"),
+                None => format!("e{}", entry.exit),
+            };
+            format!(
+                "{} {} {} {} {}",
+                hex(&entry.program),
+                arguments,
+                hex(&entry.stdout),
+                hex(&entry.stderr),
+                ending
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// What a native run is given for the interpreter's `inputs`: the lines
 /// on standard input, the files in its folder, the arguments and the
 /// variables, the clock and the entropy seed as `STRUCK_CLOCK`
 /// (`start,step`) and `STRUCK_ENTROPY`, and the hosts as `STRUCK_HOSTS` (a
-/// line a host: its name, then its addresses), which only a harness build reads
-/// (04 §11.01.06 "Run inputs").
+/// line a host: its name, then its addresses) and the scripted programs as
+/// `STRUCK_PROCESSES`, which only a harness build reads (04 §11.01.06 "Run
+/// inputs").
 fn process_inputs(inputs: &RunInputs) -> ProcessInputs {
     let mut environment: Vec<(String, String)> = inputs
         .environment
@@ -204,6 +236,7 @@ fn process_inputs(inputs: &RunInputs) -> ProcessInputs {
         })
         .collect();
     environment.push(("STRUCK_HOSTS".to_owned(), hosts.join("\n")));
+    environment.push(("STRUCK_PROCESSES".to_owned(), processes_text(inputs)));
     ProcessInputs {
         stdin: inputs
             .lines

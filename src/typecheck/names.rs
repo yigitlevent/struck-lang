@@ -292,7 +292,11 @@ impl<'a> TypeChecker<'a> {
         receiver: &Type,
         name: &str,
     ) -> Option<(MethodVia, String)> {
-        let key = method_owner(&unwrap_reference_type(self.resolve_type(receiver)))?;
+        let key = method_owner_for(
+            &unwrap_reference_type(self.resolve_type(receiver)),
+            name,
+            &|key, name| self.has_method(key, name),
+        )?;
         let method_key = key.into_member(name, SymbolKind::Method);
         self.declarations.global_types.get(&method_key)?;
         match self
@@ -334,7 +338,7 @@ impl<'a> TypeChecker<'a> {
         let resolved = unwrap_pointer_type(self.resolve_type(receiver), &|key| {
             self.has_method(key, name)
         });
-        let key = method_owner(&resolved)?;
+        let key = method_owner_for(&resolved, name, &|key, name| self.has_method(key, name))?;
         let method_key = key.into_member(name, SymbolKind::Method);
         self.declarations.global_types.get(&method_key).cloned()
     }
@@ -395,9 +399,36 @@ impl<'a> TypeChecker<'a> {
                 }
                 _ => false,
             },
-            ExpressionKind::Field { value, .. } => self.is_type_qualifier(module, value),
+            // `Problem.Empty` names a value, not a type: a variant with no
+            // payload and no adopted schema (06 §15.06).
+            ExpressionKind::Field { value, name } => {
+                self.is_type_qualifier(module, value)
+                    && !self.names_value_variant(module, value, name)
+            }
             _ => false,
         }
+    }
+
+    /// Whether `union.name` is a variant that is a value as written: one
+    /// with no payload and no adopted schema (`Problem.Empty`, `Level.High`).
+    fn names_value_variant(&self, module: &ResolvedModule, union: &Expression, name: &str) -> bool {
+        let ExpressionKind::Name(_) = &union.kind else {
+            return false;
+        };
+        let Some(ReferenceTarget::Global(key)) = self.references.get(&module.key(union.id)) else {
+            return false;
+        };
+        let Some((_, declaration)) = self.declarations.type_definitions.get(key) else {
+            return false;
+        };
+        let TypeDefinition::Union(variants) = &declaration.definition else {
+            return false;
+        };
+        variants.iter().any(|variant| {
+            variant.name == name
+                && variant.fields.is_none()
+                && self.adopted_schema(variant).is_none()
+        })
     }
 
     /// The type of a name. A generic function or type is instantiated:

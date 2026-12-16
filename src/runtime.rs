@@ -83,6 +83,27 @@ pub const FILE_CURRENT: &str = "struck_file_current";
 pub const FILE_CANONICAL: &str = "struck_file_canonical";
 pub const FILE_NAME_LENGTH: &str = "struck_file_name_length";
 pub const FILE_NAME_BYTE: &str = "struck_file_name_byte";
+/// Child processes (02 §07.06.24): the next command's program, arguments,
+/// variables and folder, one call each, its start, the child's pipes a byte
+/// at a time, its wait and its end. A harness build answers a start from
+/// the run's `processes`, read from `STRUCK_PROCESSES` (04 §11.01.06 "Run
+/// inputs"), and starts none.
+pub const PROCESS_BEGIN: &str = "struck_process_begin";
+pub const PROCESS_ARGUMENT: &str = "struck_process_argument";
+pub const PROCESS_VARIABLE: &str = "struck_process_variable";
+pub const PROCESS_FOLDER: &str = "struck_process_folder";
+pub const PROCESS_START: &str = "struck_process_start";
+pub const PROCESS_PIPE: &str = "struck_process_pipe";
+pub const PROCESS_PIPE_READ: &str = "struck_process_pipe_read";
+pub const PROCESS_PIPE_BUFFERED: &str = "struck_process_pipe_buffered";
+pub const PROCESS_PIPE_WRITE: &str = "struck_process_pipe_write";
+pub const PROCESS_PIPE_CLOSE: &str = "struck_process_pipe_close";
+pub const PROCESS_PIPE_MOVE: &str = "struck_process_pipe_move";
+pub const PROCESS_DRAIN: &str = "struck_process_drain";
+pub const PROCESS_WAIT: &str = "struck_process_wait";
+pub const PROCESS_KILL: &str = "struck_process_kill";
+pub const PROCESS_RELEASE: &str = "struck_process_release";
+pub const PROCESS_EXECUTABLE: &str = "struck_process_executable";
 /// Writes a float's text (02 §07.06) and gives its length in bytes.
 pub const FLOAT_TEXT: &str = "struck_float_text";
 /// Writes a float's text with a set number of decimals (02 §07.06.14) and

@@ -175,6 +175,11 @@ pub const PRELUDE_NAMES: &[&str] = &[
     "EntryKind",
     "DirectoryEntry",
     "Directory",
+    "Command",
+    "ExitStatus",
+    "Output",
+    "Pipe",
+    "Child",
 ];
 
 /// How many layers [`PRELUDE_LAYERS`] names.

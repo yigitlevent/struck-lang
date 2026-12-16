@@ -283,3 +283,57 @@ fn accepts_let_else_natively() {
         "16",
     );
 }
+
+#[test]
+fn accepts_union_methods_called_on_a_value_typed_as_one_variant() {
+    returns_project(
+        "type Problem = | Missing { code: usize } | Empty;\
+         impl Problem = { when Copy; }\
+         impl Problem = {\
+           let kind(this): usize;\
+           let code(move this): usize;\
+         }",
+        "impl Problem = {\
+           let kind(this) {\
+             return match (this) { | Problem.Missing missing => { 1 } | Problem.Empty => { 2 } };\
+           }\
+           let code(move this) {\
+             return match (this) { | Problem.Missing m => { m.code } | Problem.Empty => { 0 } };\
+           }\
+         }\
+         let main(): usize {\
+           let p = Problem.Missing { code: 7 };\
+           let e = Problem.Empty;\
+           let kinds = p.kind() * 10 + e.kind();\
+           return kinds * 100 + p.code() + e.code();\
+         }",
+        "1207",
+    );
+}
+
+#[test]
+fn accepts_union_methods_called_on_a_variant_written_as_a_path() {
+    returns_project(
+        "type Problem = | Missing { code: usize } | Empty;\
+         impl Problem = { let code(move this): usize; }\
+         type Level = | Low = 1 | High = 2;\
+         impl Level = { let weight(this): usize; }",
+        "impl Problem = {\
+           let code(move this) {\
+             return match (this) {\
+               | Problem.Missing m => { m.code }\
+               | Problem.Empty => { 10 }\
+             };\
+           }\
+         }\
+         impl Level = {\
+           let weight(this) {\
+             return match (this) { | Level.Low => { 100 } | Level.High => { 200 } };\
+           }\
+         }\
+         let main(): usize {\
+           return Problem.Empty.code() + Level.High.weight() + Problem.Missing { code: 7 }.code();\
+         }",
+        "217",
+    );
+}
