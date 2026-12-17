@@ -1,0 +1,1205 @@
+// The derived `clone`, `eq`, `hash`, `cmp` and `show` of a record, a union or a
+// tuple (01 §05.04.07): one function per type and method, made the first
+// time a call or an operator needs it. A part is cloned, compared or
+// shown by its own method, by its derived one, or, for a number, text or
+// a collection, in place.
+
+import lower:common(isOneOf, isPrelude, mangle, usizeConstant, usizeType);
+import lower:compare(advancePosition, compareDepth, compareTemp, fieldOf, indexed, namedIndex, orderEqual, orderGreater, orderLess, orderUnordered, ownsValue, placed, preludeNamed, u32Constant, u8Constant);
+import project:known(derivingPreludeTypes);
+import project:prelude(preludeModule);
+import typecheck(displayType, isPreludeType, methodOwner);
+
+
+// The methods a type has from its parts.
+let derivedMethods(): Vec<str> { return Vec.from(["clone", "eq", "hash", "cmp", "show"]); }
+
+// `name`, or `eq` when it is none of the derived methods.
+let derivedMethodName(name: str): String {
+  if (isOneOf(name, derivedMethods())) {
+    return String.from(name);
+  }
+
+  return String.from("eq");
+}
+
+// Whether the prelude type `name` has derived methods.
+let isDerivingPrelude(name: String): bool {
+  let listed = derivingPreludeTypes();
+
+  for (let candidate in listed) {
+    if (candidate == name) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// A symbol key of the prelude.
+let preludeKey(name: str, kind: SymbolKind): SymbolKey {
+  return SymbolKey {
+    module: Vec.from([String.from(preludeModule())]);
+    name: String.from(name);
+    kind: kind;
+  };
+}
+
+// `String<Global>`.
+let stringChecked(): Type {
+  return preludeNamed("String", Vec.from([preludeNamed("Global", Vec.new())]));
+}
+
+// The value a pointer parameter points at.
+let pointee(parameter: u32): IrPlace {
+  let mut place = IrPlace.ofLocal(parameter);
+  Vec.push(mut place.projections, IrProjection.Deref);
+
+  return place;
+}
+
+// The derived type, the symbol it is named by, and the arguments that name
+// it, for a type that can have derived methods.
+let derivedBase(ty: Type, method: str): Option<(Type, String, Vec<Type>)> {
+  if (ty is .Named { key, arguments }) {
+    let owner = Lowerer.unionOf(key);
+    let ownerName = owner.name.clone();
+    let base = mangle(owner.module, "{ownerName}.{method}");
+
+    return Option.Some {
+      value: (Type.Named {
+        key: owner.clone();
+        arguments: arguments.clone();
+      }, base, arguments.clone());
+    };
+  }
+
+  if (ty is .Tuple { elements }) {
+    let prelude = Vec.from([String.from(preludeModule())]);
+    let base = mangle(prelude, "tuple.{method}");
+
+    return Option.Some { value: (ty.clone(), base, elements.clone()) };
+  }
+
+  return Option.None;
+}
+
+// The type argument list of a named type, empty for any other.
+let namedArguments(ty: Type): Vec<Type> {
+  if (ty is .Named { key: _, arguments }) {
+    return arguments.clone();
+  }
+
+  return Vec.new();
+}
+
+// The owner of a named type's methods, a variant's union.
+let namedOwner(ty: Type): Option<SymbolKey> {
+  if (ty is .Named { key, arguments: _ }) {
+    return Option.Some { value: Lowerer.unionOf(key) };
+  }
+
+  return Option.None;
+}
+
+// The owner of the methods a type has, a variant's union.
+let methodsOwner(ty: Type): Option<SymbolKey> {
+  if (methodOwner(ty.clone()) is .Some(key)) {
+    return Option.Some { value: Lowerer.unionOf(key) };
+  }
+
+  return Option.None;
+}
+
+// The symbol of the method `name` of `ty`'s `owner`, or of its derived
+// one; `None` when it has neither.
+let ownOrDerivedSymbol(lowerer: FnLowerer, checked: CheckedProject, mut cx: Lowerer, owner: Option<SymbolKey>, ty: Type, name: str, span: Span): Lowered<Option<String>> {
+  if (owner is .Some(key)) {
+    if (OrderedMap.contains(cx.index.methods, (key.clone(), String.from(name)))) {
+      let found = cx.methodSymbol(checked, key.clone(), name, namedArguments(ty));
+      let symbol = placed(lowerer, checked, cx, span, move found) |> try;
+
+      return Result.Ok { value: Option.Some { value: symbol } };
+    }
+  }
+
+  if (cx.derives(checked, ty, name)) {
+    let symbol = cx.derivedSymbol(checked, ty, name, lowerer.module, span) |> try;
+
+    return Result.Ok { value: Option.Some { value: symbol } };
+  }
+
+  return Result.Ok { value: Option.None };
+}
+
+// The parts of a record's or tuple's one entry, or of every entry.
+let allParts(parts: Vec<(Option<String>, Vec<Part>)>): Vec<Part> {
+  let mut all: Vec<Part> = Vec.new();
+
+  for (let entry in parts) {
+    if (entry is (_, members)) {
+      for (let member in members) {
+        Vec.push(mut all, member.clone());
+      }
+    }
+  }
+
+  return all;
+}
+
+// The parts of the first entry, which a record or a tuple is the only one of.
+let firstParts(parts: Vec<(Option<String>, Vec<Part>)>): Vec<Part> {
+  if (Vec.len(parts) == 0) {
+    return Vec.new();
+  }
+
+  let first: View<(Option<String>, Vec<Part>)> = parts[0];
+
+  if (first is (_, members)) {
+    return members.clone();
+  }
+
+  return Vec.new();
+}
+
+// Whether the entries are the variants of a union.
+let isUnionParts(parts: Vec<(Option<String>, Vec<Part>)>): bool {
+  if (Vec.len(parts) == 0) {
+    return false;
+  }
+
+  let first: View<(Option<String>, Vec<Part>)> = parts[0];
+
+  if (first is (variant, _)) {
+    return Option.isSome(variant);
+  }
+
+  return false;
+}
+
+// The fields that have names, with their indices and types.
+let namedParts(parts: Vec<Part>): Vec<(String, u32, Type)> {
+  let mut found: Vec<(String, u32, Type)> = Vec.new();
+
+  for (let part in parts) {
+    if (part is (name, index, ty)) {
+      if (name is .Some(written)) {
+        Vec.push(mut found, (written.clone(), index, ty.clone()));
+      }
+    }
+  }
+
+  return found;
+}
+
+// What each parameter of a declared type stands for in `ty`.
+let parameterMap(parameters: Vec<NodeKey>, arguments: Vec<Type>): UnorderedMap<NodeKey, Type> {
+  let mut map: UnorderedMap<NodeKey, Type> = UnorderedMap.new();
+  let mut count = Vec.len(parameters);
+
+  if (Vec.len(arguments) < count) {
+    count = Vec.len(arguments);
+  }
+
+  for (let index in 0..count) {
+    UnorderedMap.insert(mut map, parameters[index], arguments[index].clone());
+  }
+
+  return map;
+}
+
+// The parts a list of fields makes, with the parameters replaced.
+let shapeParts(types: TypeCheckOutput, fields: Vec<ShapeField>, map: UnorderedMap<NodeKey, Type>): Vec<Part> {
+  let mut parts: Vec<Part> = Vec.new();
+
+  for (let index in 0..Vec.len(fields)) {
+    let member: View<ShapeField> = fields[index];
+    let instantiated = types.instantiate(member.ty, map);
+
+    Vec.push(mut parts, (Option.Some {
+      value: member.name.clone();
+    }, u32.fromLossy(index), instantiated));
+  }
+
+  return parts;
+}
+
+// The parts of each variant of a declared union.
+let unionParts(types: TypeCheckOutput, variants: Vec<(String, Option<Vec<ShapeField>>)>, map: UnorderedMap<NodeKey, Type>): Vec<(Option<String>, Vec<Part>)> {
+  let mut result: Vec<(Option<String>, Vec<Part>)> = Vec.new();
+
+  for (let entry in variants) {
+    if (entry is (variantName, fields)) {
+      let mut members: Vec<Part> = Vec.new();
+
+      if (fields is .Some(listed)) {
+        members = shapeParts(types, listed, map);
+      }
+
+      Vec.push(mut result, (Option.Some { value: variantName.clone() }, members));
+    }
+  }
+
+  return result;
+}
+
+// Whether the type at `index` is a union.
+let isUnionIndex(cx: Lowerer, index: u32): bool {
+  let definition: View<TypeDef> = cx.module.types[usize.fromLossy(index)];
+  let kind: View<TypeDefKind> = definition.kind;
+
+  return kind is .Union { variants: _ };
+}
+
+// Whether `ty` is a union.
+let isUnionType(cx: Lowerer, ty: IrType): bool {
+  if (namedIndex(ty) is .Some(index)) {
+    return isUnionIndex(cx, index);
+  }
+
+  return false;
+}
+
+// The aggregate of a record at `index`, or a tuple.
+let recordKind(index: Option<u32>): AggregateKind {
+  if (index is .Some(found)) {
+    return AggregateKind.Record { ty: found };
+  }
+
+  return AggregateKind.Tuple;
+}
+
+// The variant of the `Ordering` at `ordering` as an aggregate.
+let orderingVariant(cx: Lowerer, ordering: IrType, unionIndex: u32, name: str): Rvalue {
+  let index = Option.unwrapOr(cx.variant(ordering, name), 0u32);
+
+  return Rvalue.Aggregate {
+    kind: AggregateKind.Variant { ty: unionIndex; variant: index };
+    operands: Vec.new();
+  };
+}
+
+// `order == value`, as a `bool`.
+let orderIs(mut lowerer: FnLowerer, cx: Lowerer, order: u32, value: i128, loc: Loc): Operand {
+  return compareTemp(mut lowerer, cx, CmpOp.Eq, Operand.Copy {
+    place: IrPlace.ofLocal(order);
+  }, u8Constant(value), loc);
+}
+
+// The discriminant of the union at `place`.
+let heldVariant(mut lowerer: FnLowerer, cx: Lowerer, place: IrPlace, loc: Loc): Operand {
+  return lowerer.temp(cx, IrType.Int { kind: IntKind.U32 }, Rvalue.Discriminant {
+    place: place.clone();
+  }, loc);
+}
+
+// Branches to a new block when `held` is `variant`, and returns the block
+// to carry on in for the other variants.
+let branchOnVariant(mut lowerer: FnLowerer, cx: Lowerer, held: Operand, variant: usize, inside: u32, other: u32, loc: Loc): unit {
+  let thisOne = compareTemp(mut lowerer, cx, CmpOp.Eq, held.clone(), u32Constant(i128.fromLossy(variant)), loc);
+
+  lowerer.terminate(TerminatorKind.Branch {
+    condition: thisOne;
+    then: inside;
+    otherwise: other;
+  }, loc);
+}
+
+// Whether `current` is a `&str`.
+let isStrReference(ty: Type): bool {
+  if (ty is .Reference { mutable: _, target }) {
+    let inner: Type = target.clone();
+
+    return inner is .Str;
+  }
+
+  return false;
+}
+
+// What a part type is followed to, as `derefAll` follows it: a reference
+// that isn't a `&str`, or what a `Box` owns.
+let followed(ty: Type): Option<Type> {
+  if (ty is .Reference { mutable: _, target }) {
+    let inner: Type = target.clone();
+
+    if (inner is .Str) {
+      return Option.None;
+    }
+
+    return Option.Some { value: inner };
+  }
+
+  if (ty is .Named { key, arguments }) {
+    if (ownsValue(key) && Vec.len(arguments) > 0) {
+      return Option.Some { value: arguments[0].clone() };
+    }
+  }
+
+  return Option.None;
+}
+
+// The target of a reference.
+let pointeeOf(ty: Type): Option<Type> {
+  if (ty is .Reference { mutable: _, target }) {
+    return Option.Some { value: target.clone() };
+  }
+
+  return Option.None;
+}
+
+// Compares the `Ordering` of a part's own `cmp` with one variant: when it
+// is `variant`, sets `order` to `value` and jumps to `done`.
+let orderingStops(mut lowerer: FnLowerer, cx: Lowerer, ordering: IrType, held: Operand, variant: str, value: i128, order: u32, done: u32, loc: Loc): unit {
+  let index = Option.unwrapOr(cx.variant(ordering, variant), 0u32);
+  let other = compareTemp(mut lowerer, cx, CmpOp.Ne, held.clone(), u32Constant(i128.fromLossy(index)), loc);
+  lowerer.branchOrSet(move other, order, value, done, loc);
+}
+
+impl Lowerer = {
+  let derives(this, checked: CheckedProject, ty: Type, name: str): bool {
+    if (!isOneOf(name, derivedMethods())) {
+      return false;
+    }
+
+    if (ty is .Tuple { elements: _ }) {
+      return true;
+    }
+
+    if (ty is .Named { key, arguments: _ }) {
+      let owner = Lowerer.unionOf(key);
+
+      if (OrderedMap.contains(this.index.methods, (owner.clone(), String.from(name)))) {
+        return false;
+      }
+
+      if (!OrderedMap.contains(checked.analysis.types.declaredShapes, owner.clone())) {
+        return false;
+      }
+
+      return !isPrelude(owner) || isDerivingPrelude(owner.name.clone());
+    }
+
+    return false;
+  }
+
+  let derivedSymbol(mut this, checked: CheckedProject, ty: Type, name: str, module: ModuleId, span: Span): Lowered<String> {
+    let method = derivedMethodName(name);
+
+    let .Some(found) = derivedBase(ty, method) else {
+      let shown = displayType(ty);
+
+      return Result.Err {
+        error: LowerError {
+          range: Option.Some { value: this.range(checked, module, span) };
+          message: "a derived `{method}` of `{shown}`";
+        };
+      };
+    };
+
+    let (target, base, arguments) = found;
+    let symbol = this.instanceSymbol(checked, base, arguments);
+
+    if (UnorderedSet.insert(mut this.queued, symbol.clone())) {
+      let subst: Subst = UnorderedMap.new();
+      let derived = DerivedBody { ty: target; name: method.clone(); span: span };
+
+      let queued = Queued {
+        symbol: symbol.clone();
+        module: module;
+        body: LowerBody.Derived { derived: derived };
+        subst: subst;
+        instance: Option.None;
+      };
+
+      Deque.pushBack(mut this.queue, move queued);
+    }
+
+    return Result.Ok { value: symbol };
+  }
+
+  let derivedParts(this, checked: CheckedProject, ty: Type): Vec<(Option<String>, Vec<Part>)> {
+    let mut result: Vec<(Option<String>, Vec<Part>)> = Vec.new();
+
+    if (ty is .Tuple { elements }) {
+      let mut parts: Vec<Part> = Vec.new();
+
+      for (let index in 0..Vec.len(elements)) {
+        Vec.push(mut parts, (Option.None, u32.fromLossy(index), elements[index].clone()));
+      }
+
+      Vec.push(mut result, (Option.None, parts));
+
+      return result;
+    }
+
+    if (ty is .Named { key, arguments }) {
+      if (OrderedMap.get(checked.analysis.types.declaredShapes, key.clone()) is .Some(shape)) {
+        let map = parameterMap(shape.parameters, arguments);
+        let body: View<ShapeBody> = shape.body;
+
+        if (body is .Record { fields }) {
+          Vec.push(mut result, (Option.None, shapeParts(checked.analysis.types, fields, map)));
+        }
+
+        if (body is .Union { variants }) {
+          result = unionParts(checked.analysis.types, variants, map);
+        }
+      }
+    }
+
+    return result;
+  }
+}
+
+impl FnLowerer = {
+  let forDerived(checked: CheckedProject, mut cx: Lowerer, move queued: Queued): Lowered<FnLowerer> {
+    let body: View<LowerBody> = queued.body;
+
+    let .Derived { derived: written } = body else {
+      panic("only derived methods are lowered here");
+    };
+
+    let derived = written.clone();
+    let mut lowerer = FnLowerer.forBody(checked, mut cx, queued.symbol.clone(), queued.module);
+    let ty = lowerer.irType(checked, mut cx, derived.ty.clone(), derived.span) |> try;
+    lowerer.local(IrType.pointer(false, ty.clone()), Option.Some { value: String.from("this") });
+
+    if (derived.name == "clone") {
+      lowerer.result = ty.clone();
+    }
+    else if (derived.name == "eq") {
+      lowerer.result = IrType.Bool;
+    }
+    else if (derived.name == "cmp") {
+      let ordering = lowerer.orderingType(checked, mut cx, derived.span) |> try;
+      lowerer.result = ordering;
+    }
+    else {
+      lowerer.result = IrType.Unit;
+    }
+
+    if (derived.name == "eq" || derived.name == "cmp") {
+      lowerer.local(IrType.pointer(false, ty.clone()), Option.Some { value: String.from("other") });
+    }
+    else if (derived.name == "show") {
+      let string = lowerer.stringType(checked, mut cx, derived.span) |> try;
+      lowerer.local(IrType.pointer(true, move string), Option.Some { value: String.from("out") });
+    }
+    else if (derived.name == "hash") {
+      let hashing = preludeNamed("Hash64", Vec.new());
+      let state = lowerer.irType(checked, mut cx, hashing, derived.span) |> try;
+      lowerer.local(IrType.pointer(true, move state), Option.Some { value: String.from("state") });
+    }
+
+    lowerer.params = u32.fromLossy(Vec.len(lowerer.locals));
+    lowerer.derived = Option.Some { value: derived };
+
+    return Result.Ok { value: lowerer };
+  }
+
+  let orderingType(mut this, checked: CheckedProject, mut cx: Lowerer, span: Span): Lowered<IrType> {
+    let ordering = preludeNamed("Ordering", Vec.new());
+
+    return this.irType(checked, mut cx, ordering, span);
+  }
+
+  let stringType(mut this, checked: CheckedProject, mut cx: Lowerer, span: Span): Lowered<IrType> {
+    return this.irType(checked, mut cx, stringChecked(), span);
+  }
+
+  let lowerDerived(mut this, checked: CheckedProject, mut cx: Lowerer, body: DerivedBody): Lowered<unit> {
+    let loc = this.loc(checked, mut cx, body.span);
+    let subject = pointee(0);
+    let parts = cx.derivedParts(checked, body.ty);
+    let ty = this.irType(checked, mut cx, body.ty.clone(), body.span) |> try;
+
+    if (body.name == "clone") {
+      let value = this.cloneWhole(checked, mut cx, move subject, ty, move parts, body.span, loc) |> try;
+      this.ret(cx, move value, loc);
+    }
+    else if (body.name == "show") {
+      this.showWhole(checked, mut cx, move subject, body.ty.clone(), move parts, body.span, loc) |> try;
+      this.ret(cx, Operand.Const { value: Constant.Unit }, loc);
+    }
+    else if (body.name == "hash") {
+      this.hashWhole(checked, mut cx, move subject, move parts, body.span, loc) |> try;
+      this.ret(cx, Operand.Const { value: Constant.Unit }, loc);
+    }
+    else {
+      let equality = body.name == "eq";
+      let order = this.local(IrType.Int { kind: IntKind.U8 }, Option.None);
+      let done = this.newBlock();
+      let second = pointee(1);
+      this.orderWhole(checked, mut cx, move subject, move second, ty, move parts, order, done, equality, body.span, loc) |> try;
+      this.setOrder(order, orderEqual(), loc);
+      this.goto(done, loc);
+      this.switchTo(done);
+      let value = this.orderResult(checked, mut cx, order, equality, body.span, loc) |> try;
+      this.ret(cx, move value, loc);
+    }
+
+    return Result.Ok { value: () };
+  }
+
+  let orderKey(mut this, checked: CheckedProject, mut cx: Lowerer, move mut pairs: Vec<(IrPlace, IrPlace, Type)>, span: Span, loc: Loc): Lowered<Operand> {
+    let order = this.local(IrType.Int { kind: IntKind.U8 }, Option.None);
+    let done = this.newBlock();
+
+    for (let entry in Vec.drain(mut pairs)) {
+      let (x, y, ty) = entry;
+      this.orderPart(checked, mut cx, move x, move y, ty, order, done, false, span, loc) |> try;
+    }
+
+    this.setOrder(order, orderEqual(), loc);
+    this.goto(done, loc);
+    this.switchTo(done);
+
+    return this.orderResult(checked, mut cx, order, false, span, loc);
+  }
+
+  let recordParts(this, checked: CheckedProject, cx: Lowerer, ty: Type): Vec<(String, u32, Type)> {
+    let all = cx.derivedParts(checked, ty);
+
+    if (Vec.len(all) == 0) {
+      return Vec.new();
+    }
+
+    let entry: View<(Option<String>, Vec<Part>)> = all[0];
+
+    if (entry is (_, parts)) {
+      return namedParts(parts);
+    }
+
+    return Vec.new();
+  }
+
+  let orderResult(mut this, checked: CheckedProject, mut cx: Lowerer, order: u32, equality: bool, span: Span, loc: Loc): Lowered<Operand> {
+    if (equality) {
+      let same = orderIs(mut this, cx, order, orderEqual(), loc);
+
+      return Result.Ok { value: same };
+    }
+
+    let ordering = this.orderingType(checked, mut cx, span) |> try;
+
+    let .Some(unionIndex) = namedIndex(ordering) else {
+      return Result.Err {
+        error: this.error(checked, cx, span, String.from("`Ordering` is not a union"));
+      };
+    };
+
+    let result = this.local(ordering.clone(), Option.None);
+    let less = orderIs(mut this, cx, order, orderLess(), loc);
+    let equal = orderIs(mut this, cx, order, orderEqual(), loc);
+    let isLess = orderingVariant(cx, ordering, unionIndex, "Less");
+    let isEqual = orderingVariant(cx, ordering, unionIndex, "Equal");
+    let isGreater = orderingVariant(cx, ordering, unionIndex, "Greater");
+    let notLess = this.pick(ordering.clone(), move equal, move isEqual, move isGreater, loc);
+
+    let picked = this.pick(move ordering, move less, move isLess, Rvalue.Use {
+      operand: notLess;
+    }, loc);
+
+    this.assign(IrPlace.ofLocal(result), Rvalue.Use { operand: picked }, loc);
+
+    return Result.Ok { value: Operand.Copy { place: IrPlace.ofLocal(result) } };
+  }
+
+  // ----- eq and cmp --------------------------------------------------
+
+  let orderWhole(mut this, checked: CheckedProject, mut cx: Lowerer, move a: IrPlace, move b: IrPlace, ty: IrType, move parts: Vec<(Option<String>, Vec<Part>)>, order: u32, done: u32, equality: bool, span: Span, loc: Loc): Lowered<unit> {
+    if (!isUnionType(cx, ty)) {
+      let members = allParts(parts);
+
+      for (let member in members) {
+        if (member is (_, index, partType)) {
+          let placeX = fieldOf(a, Option.None, index);
+          let placeY = fieldOf(b, Option.None, index);
+          this.orderPart(checked, mut cx, move placeX, move placeY, partType, order, done, equality, span, loc) |> try;
+        }
+      }
+
+      return Result.Ok { value: () };
+    }
+
+    let x = heldVariant(mut this, cx, a.clone(), loc);
+    let y = heldVariant(mut this, cx, b.clone(), loc);
+    let same = compareTemp(mut this, cx, CmpOp.Eq, x.clone(), y.clone(), loc);
+
+    if (equality) {
+      this.branchOrSet(move same, order, orderUnordered(), done, loc);
+    }
+    else {
+      let differ = this.newBlock();
+      let next = this.newBlock();
+      this.terminate(TerminatorKind.Branch { condition: same; then: next; otherwise: differ }, loc);
+      this.switchTo(differ);
+      let beyond = compareTemp(mut this, cx, CmpOp.Gt, x.clone(), y.clone(), loc);
+      this.branchOrSet(move beyond, order, orderLess(), done, loc);
+      this.setOrder(order, orderGreater(), loc);
+      this.goto(done, loc);
+      this.switchTo(next);
+    }
+
+    let after = this.newBlock();
+
+    for (let variant in 0..Vec.len(parts)) {
+      let entry: View<(Option<String>, Vec<Part>)> = parts[variant];
+
+      if (entry is (_, members)) {
+        if (Vec.len(members) > 0) {
+          this.orderVariant(checked, mut cx, a, b, x.clone(), variant, members, order, done, after, equality, span, loc) |> try;
+        }
+      }
+    }
+
+    this.goto(after, loc);
+    this.switchTo(after);
+
+    return Result.Ok { value: () };
+  }
+
+  let orderVariant(mut this, checked: CheckedProject, mut cx: Lowerer, a: IrPlace, b: IrPlace, held: Operand, variant: usize, members: Vec<Part>, order: u32, done: u32, after: u32, equality: bool, span: Span, loc: Loc): Lowered<unit> {
+    let inside = this.newBlock();
+    let other = this.newBlock();
+    branchOnVariant(mut this, cx, held, variant, inside, other, loc);
+    this.switchTo(inside);
+
+    let written = Option.Some { value: u32.fromLossy(variant) };
+
+    for (let member in members) {
+      if (member is (_, index, partType)) {
+        let x = fieldOf(a, written, index);
+        let y = fieldOf(b, written, index);
+        this.orderPart(checked, mut cx, move x, move y, partType, order, done, equality, span, loc) |> try;
+      }
+    }
+
+    this.goto(after, loc);
+    this.switchTo(other);
+
+    return Result.Ok { value: () };
+  }
+
+  let orderPart(mut this, checked: CheckedProject, mut cx: Lowerer, move x: IrPlace, move y: IrPlace, ty: Type, order: u32, done: u32, equality: bool, span: Span, loc: Loc): Lowered<unit> {
+    let mut current: Type = ty.clone();
+    let mut left = x;
+    let mut right = y;
+    let mut more = true;
+
+    while (more) {
+      let step = followed(current);
+
+      if (step is .Some(inner)) {
+        current = inner.clone();
+        Vec.push(mut left.projections, IrProjection.Deref);
+        Vec.push(mut right.projections, IrProjection.Deref);
+      }
+      else {
+        more = false;
+      }
+    }
+
+    let found = this.listElement(checked, mut cx, current.clone(), span) |> try;
+
+    if (found is .Some(element)) {
+      return this.orderList(checked, mut cx, move left, move right, element.clone(), order, done, equality, span, loc);
+    }
+
+    let mut name = String.from("cmp");
+
+    if (equality) {
+      name = String.from("eq");
+    }
+
+    let owner = namedOwner(current);
+    let own = ownOrDerivedSymbol(this, checked, mut cx, owner, current.clone(), name, span) |> try;
+    let ir = this.irType(checked, mut cx, current.clone(), span) |> try;
+
+    let .Some(symbol) = own else {
+      return this.orderFields(checked, cx, move left, move right, move ir, order, done, compareDepth(), equality, span, loc);
+    };
+
+    let referenceLeft = this.temp(cx, IrType.pointer(false, ir.clone()), Rvalue.Ref {
+      mutable: false;
+      place: left;
+    }, loc);
+
+    let referenceRight = this.temp(cx, IrType.pointer(false, ir.clone()), Rvalue.Ref {
+      mutable: false;
+      place: right;
+    }, loc);
+
+    let args: Vec<Operand> = Vec.from([referenceLeft, referenceRight]);
+
+    if (equality) {
+      let same = this.callSymbol(cx, move symbol, move args, IrType.Bool, loc);
+      this.branchOrSet(move same, order, orderUnordered(), done, loc);
+
+      return Result.Ok { value: () };
+    }
+
+    let ordering = this.orderingType(checked, mut cx, span) |> try;
+    let result = this.local(ordering.clone(), Option.None);
+    let value = this.callSymbol(cx, move symbol, move args, ordering.clone(), loc);
+    this.assign(IrPlace.ofLocal(result), Rvalue.Use { operand: value }, loc);
+
+    let held = this.temp(cx, IrType.Int { kind: IntKind.U32 }, Rvalue.Discriminant {
+      place: IrPlace.ofLocal(result);
+    }, loc);
+
+    orderingStops(mut this, cx, ordering.clone(), held.clone(), "Less", orderLess(), order, done, loc);
+    orderingStops(mut this, cx, ordering.clone(), held.clone(), "Greater", orderGreater(), order, done, loc);
+
+    return Result.Ok { value: () };
+  }
+
+  let listElement(mut this, checked: CheckedProject, mut cx: Lowerer, ty: Type, span: Span): Lowered<Option<Type>> {
+    if (ty is .Named { key: _, arguments }) {
+      if (Vec.len(arguments) > 0) {
+        let ir = this.irType(checked, mut cx, ty.clone(), span) |> try;
+
+        if (namedIndex(ir) is .Some(index)) {
+          let definition: View<TypeDef> = cx.module.types[usize.fromLossy(index)];
+          let found: View<Option<Collection>> = definition.collection;
+
+          if (found is .Some(collection)) {
+            if (collection is .List) {
+              return Result.Ok { value: Option.Some { value: arguments[0].clone() } };
+            }
+          }
+        }
+      }
+    }
+
+    return Result.Ok { value: Option.None };
+  }
+
+  let orderList(mut this, checked: CheckedProject, mut cx: Lowerer, move x: IrPlace, move y: IrPlace, element: Type, order: u32, done: u32, equality: bool, span: Span, loc: Loc): Lowered<unit> {
+    let countX = fieldOf(x, Option.None, 1);
+    let countY = fieldOf(y, Option.None, 1);
+    let position = this.local(usizeType(), Option.None);
+    this.assign(IrPlace.ofLocal(position), Rvalue.Use { operand: usizeConstant(0) }, loc);
+
+    let head = this.newBlock();
+    let inside = this.newBlock();
+    let after = this.newBlock();
+    this.terminate(TerminatorKind.Goto { target: head }, loc);
+    this.switchTo(head);
+
+    let inX = compareTemp(mut this, cx, CmpOp.Lt, Operand.Copy {
+      place: IrPlace.ofLocal(position);
+    }, Operand.Copy { place: countX.clone() }, loc);
+
+    let inY = compareTemp(mut this, cx, CmpOp.Lt, Operand.Copy {
+      place: IrPlace.ofLocal(position);
+    }, Operand.Copy { place: countY.clone() }, loc);
+
+    let both = this.temp(cx, IrType.Bool, Rvalue.Binary {
+      op: BinOp.And;
+      left: inX;
+      right: inY;
+    }, loc);
+
+    this.terminate(TerminatorKind.Branch { condition: both; then: inside; otherwise: after }, loc);
+    this.switchTo(inside);
+
+    let itemX = indexed(fieldOf(x, Option.None, 0), position);
+    let itemY = indexed(fieldOf(y, Option.None, 0), position);
+    this.orderPart(checked, mut cx, move itemX, move itemY, element, order, done, equality, span, loc) |> try;
+    advancePosition(mut this, position, loc);
+    this.terminate(TerminatorKind.Goto { target: head }, loc);
+    this.switchTo(after);
+
+    return this.orderFields(checked, cx, move countX, move countY, usizeType(), order, done, compareDepth(), equality, span, loc);
+  }
+
+  // ----- clone -------------------------------------------------------
+
+  let cloneWhole(mut this, checked: CheckedProject, mut cx: Lowerer, move subject: IrPlace, ty: IrType, move parts: Vec<(Option<String>, Vec<Part>)>, span: Span, loc: Loc): Lowered<Operand> {
+    let index = namedIndex(ty);
+    let mut isUnion = false;
+
+    if (index is .Some(found)) {
+      isUnion = isUnionIndex(cx, found);
+    }
+
+    if (!isUnion) {
+      let members = firstParts(parts);
+      let mut values: Vec<Operand> = Vec.new();
+
+      for (let member in members) {
+        if (member is (_, fieldIndex, partType)) {
+          let value = this.clonePart(checked, mut cx, fieldOf(subject, Option.None, fieldIndex), partType.clone(), span, loc) |> try;
+          Vec.push(mut values, move value);
+        }
+      }
+
+      let kind = recordKind(index);
+      let made = this.temp(cx, ty.clone(), Rvalue.Aggregate { kind: kind; operands: values }, loc);
+
+      return Result.Ok { value: made };
+    }
+
+    let unionIndex = Option.unwrapOr(index, 0u32);
+    let result = this.local(ty.clone(), Option.None);
+    let held = heldVariant(mut this, cx, subject.clone(), loc);
+    let after = this.newBlock();
+
+    for (let variant in 0..Vec.len(parts)) {
+      let entry: View<(Option<String>, Vec<Part>)> = parts[variant];
+
+      if (entry is (_, members)) {
+        this.cloneVariant(checked, mut cx, subject, held.clone(), u32.fromLossy(variant), members, unionIndex, result, after, span, loc) |> try;
+      }
+    }
+
+    this.terminate(TerminatorKind.Abort { kind: AbortKind.Unreachable }, loc);
+    this.switchTo(after);
+
+    return Result.Ok { value: Operand.Move { place: IrPlace.ofLocal(result) } };
+  }
+
+  let cloneVariant(mut this, checked: CheckedProject, mut cx: Lowerer, subject: IrPlace, held: Operand, variant: u32, members: Vec<Part>, unionIndex: u32, result: u32, after: u32, span: Span, loc: Loc): Lowered<unit> {
+    let inside = this.newBlock();
+    let other = this.newBlock();
+    branchOnVariant(mut this, cx, held, usize.fromLossy(variant), inside, other, loc);
+    this.switchTo(inside);
+
+    let mut values: Vec<Operand> = Vec.new();
+
+    for (let member in members) {
+      if (member is (_, fieldIndex, partType)) {
+        let place = fieldOf(subject, Option.Some { value: variant }, fieldIndex);
+        let value = this.clonePart(checked, mut cx, move place, partType.clone(), span, loc) |> try;
+        Vec.push(mut values, move value);
+      }
+    }
+
+    let kind = AggregateKind.Variant { ty: unionIndex; variant: variant };
+    this.assign(IrPlace.ofLocal(result), Rvalue.Aggregate { kind: kind; operands: values }, loc);
+    this.goto(after, loc);
+    this.switchTo(other);
+
+    return Result.Ok { value: () };
+  }
+
+  let clonePart(mut this, checked: CheckedProject, mut cx: Lowerer, move place: IrPlace, ty: Type, span: Span, loc: Loc): Lowered<Operand> {
+    let ir = this.irType(checked, mut cx, ty.clone(), span) |> try;
+
+    if (cx.isCopy(ir)) {
+      let copied = this.read(cx, move place, move ir, loc);
+
+      return Result.Ok { value: copied };
+    }
+
+    let owner = namedOwner(ty);
+    let own = ownOrDerivedSymbol(this, checked, mut cx, owner, ty.clone(), "clone", span) |> try;
+
+    let .Some(symbol) = own else {
+      let shown = displayType(ty);
+
+      return Result.Err { error: this.error(checked, cx, span, "a clone of `{shown}`") };
+    };
+
+    let reference = this.temp(cx, IrType.pointer(false, ir.clone()), Rvalue.Ref {
+      mutable: false;
+      place: place;
+    }, loc);
+
+    let value = this.callSymbol(cx, move symbol, Vec.from([reference]), move ir, loc);
+
+    return Result.Ok { value: value };
+  }
+
+  // ----- show --------------------------------------------------------
+
+  let showWhole(mut this, checked: CheckedProject, mut cx: Lowerer, move subject: IrPlace, ty: Type, move parts: Vec<(Option<String>, Vec<Part>)>, span: Span, loc: Loc): Lowered<unit> {
+    let mut recordName: Option<String> = Option.None;
+
+    if (ty is .Named { key, arguments: _ }) {
+      recordName = Option.Some { value: key.name.clone() };
+    }
+
+    if (!isUnionParts(parts)) {
+      return this.showParts(checked, mut cx, subject, Option.None, move recordName, firstParts(parts), span, loc);
+    }
+
+    let held = heldVariant(mut this, cx, subject.clone(), loc);
+    let after = this.newBlock();
+
+    for (let variant in 0..Vec.len(parts)) {
+      let entry: View<(Option<String>, Vec<Part>)> = parts[variant];
+
+      if (entry is (variantName, members)) {
+        this.showVariant(checked, mut cx, subject, held.clone(), u32.fromLossy(variant), variantName.clone(), members, after, span, loc) |> try;
+      }
+    }
+
+    this.goto(after, loc);
+    this.switchTo(after);
+
+    return Result.Ok { value: () };
+  }
+
+  let showVariant(mut this, checked: CheckedProject, mut cx: Lowerer, subject: IrPlace, held: Operand, variant: u32, variantName: Option<String>, members: Vec<Part>, after: u32, span: Span, loc: Loc): Lowered<unit> {
+    let inside = this.newBlock();
+    let other = this.newBlock();
+    branchOnVariant(mut this, cx, held, usize.fromLossy(variant), inside, other, loc);
+    this.switchTo(inside);
+
+    let name = Option.unwrapOr(variantName.clone(), String.new());
+
+    if (Vec.len(members) == 0) {
+      this.pushText(checked, mut cx, name, span, loc) |> try;
+    }
+    else {
+      this.showParts(checked, mut cx, subject, Option.Some { value: variant }, Option.Some {
+        value: name;
+      }, members.clone(), span, loc) |> try;
+    }
+
+    this.goto(after, loc);
+    this.switchTo(other);
+
+    return Result.Ok { value: () };
+  }
+
+  let showParts(mut this, checked: CheckedProject, mut cx: Lowerer, subject: IrPlace, variant: Option<u32>, move name: Option<String>, move parts: Vec<Part>, span: Span, loc: Loc): Lowered<unit> {
+    if (Option.isNone(name)) {
+      return this.showTuple(checked, mut cx, subject, variant, parts, span, loc);
+    }
+
+    let written = Option.unwrap(move name);
+
+    if (Vec.len(parts) == 0) {
+      return this.pushText(checked, mut cx, "{written} \{}", span, loc);
+    }
+
+    this.pushText(checked, mut cx, "{written} \{", span, loc) |> try;
+
+    for (let member in parts) {
+      if (member is (fieldName, index, partType)) {
+        let mut lead = String.from(", ");
+
+        if (index == 0) {
+          lead = String.from(" ");
+        }
+
+        let label = Option.unwrapOr(fieldName.clone(), String.new());
+        this.pushText(checked, mut cx, "{lead}{label}: ", span, loc) |> try;
+        this.showPart(checked, mut cx, fieldOf(subject, variant, index), partType.clone(), span, loc) |> try;
+      }
+    }
+
+    return this.pushText(checked, mut cx, " }", span, loc);
+  }
+
+  // A tuple's parts, in parentheses.
+  let showTuple(mut this, checked: CheckedProject, mut cx: Lowerer, subject: IrPlace, variant: Option<u32>, parts: Vec<Part>, span: Span, loc: Loc): Lowered<unit> {
+    this.pushText(checked, mut cx, "(", span, loc) |> try;
+
+    for (let member in parts) {
+      if (member is (_, index, partType)) {
+        if (index > 0) {
+          this.pushText(checked, mut cx, ", ", span, loc) |> try;
+        }
+
+        this.showPart(checked, mut cx, fieldOf(subject, variant, index), partType.clone(), span, loc) |> try;
+      }
+    }
+
+    return this.pushText(checked, mut cx, ")", span, loc);
+  }
+
+  let showPart(mut this, checked: CheckedProject, mut cx: Lowerer, move place: IrPlace, ty: Type, span: Span, loc: Loc): Lowered<unit> {
+    let mut current: Type = ty.clone();
+    let mut target = place;
+    let mut more = true;
+
+    while (more) {
+      let step = pointeeOf(current);
+
+      if (step is .Some(inner)) {
+        if (isStrReference(current)) {
+          let text = this.read(cx, target.clone(), IrType.pointer(false, IrType.Str), loc);
+
+          return this.callPrelude(checked, mut cx, "pushQuoted", move text, span, loc);
+        }
+
+        Vec.push(mut target.projections, IrProjection.Deref);
+        current = inner.clone();
+      }
+      else {
+        more = false;
+      }
+    }
+
+    if (current is .Char) {
+      let character = this.read(cx, target.clone(), IrType.Char, loc);
+
+      return this.callPrelude(checked, mut cx, "pushQuotedChar", move character, span, loc);
+    }
+
+    if (current is .Named { key, arguments: _ }) {
+      if (isPreludeType(key, "String")) {
+        let text = this.textOfString(cx, target.clone(), loc);
+
+        return this.callPrelude(checked, mut cx, "pushQuoted", move text, span, loc);
+      }
+    }
+
+    let owner = methodsOwner(current);
+    let own = ownOrDerivedSymbol(this, checked, mut cx, owner, current.clone(), "show", span) |> try;
+
+    let .Some(symbol) = own else {
+      let shown = displayType(current);
+
+      return Result.Err { error: this.error(checked, cx, span, "a `show` of `{shown}`") };
+    };
+
+    let ir = this.irType(checked, mut cx, current.clone(), span) |> try;
+
+    let reference = this.temp(cx, IrType.pointer(false, move ir), Rvalue.Ref {
+      mutable: false;
+      place: target;
+    }, loc);
+
+    let out = Operand.Copy { place: IrPlace.ofLocal(1) };
+    this.callSymbol(cx, move symbol, Vec.from([reference, out]), IrType.Unit, loc);
+
+    return Result.Ok { value: () };
+  }
+
+  // ----- hash ---------------------------------------------------------
+
+  let hashWhole(mut this, checked: CheckedProject, mut cx: Lowerer, move subject: IrPlace, move parts: Vec<(Option<String>, Vec<Part>)>, span: Span, loc: Loc): Lowered<unit> {
+    if (!isUnionParts(parts)) {
+      let members = allParts(parts);
+
+      for (let member in members) {
+        if (member is (_, index, partType)) {
+          this.hashPart(checked, mut cx, fieldOf(subject, Option.None, index), partType.clone(), span, loc) |> try;
+        }
+      }
+
+      return Result.Ok { value: () };
+    }
+
+    let held = heldVariant(mut this, cx, subject.clone(), loc);
+    let after = this.newBlock();
+
+    for (let variant in 0..Vec.len(parts)) {
+      let entry: View<(Option<String>, Vec<Part>)> = parts[variant];
+
+      if (entry is (_, members)) {
+        this.hashVariant(checked, mut cx, subject, held.clone(), u32.fromLossy(variant), members, after, span, loc) |> try;
+      }
+    }
+
+    this.goto(after, loc);
+    this.switchTo(after);
+
+    return Result.Ok { value: () };
+  }
+
+  let hashVariant(mut this, checked: CheckedProject, mut cx: Lowerer, subject: IrPlace, held: Operand, variant: u32, members: Vec<Part>, after: u32, span: Span, loc: Loc): Lowered<unit> {
+    let inside = this.newBlock();
+    let other = this.newBlock();
+    branchOnVariant(mut this, cx, held, usize.fromLossy(variant), inside, other, loc);
+    this.switchTo(inside);
+
+    let index = Operand.Const {
+      value: Constant.Int { value: i128.fromLossy(variant); kind: IntKind.U64 };
+    };
+
+    this.callPrelude(checked, mut cx, "hashWord", move index, span, loc) |> try;
+
+    for (let member in members) {
+      if (member is (_, fieldIndex, partType)) {
+        let place = fieldOf(subject, Option.Some { value: variant }, fieldIndex);
+        this.hashPart(checked, mut cx, move place, partType.clone(), span, loc) |> try;
+      }
+    }
+
+    this.goto(after, loc);
+    this.switchTo(other);
+
+    return Result.Ok { value: () };
+  }
+
+  let hashPart(mut this, checked: CheckedProject, mut cx: Lowerer, move place: IrPlace, ty: Type, span: Span, loc: Loc): Lowered<unit> {
+    let mut current: Type = ty.clone();
+    let mut target = place;
+    let mut more = true;
+
+    while (more) {
+      let step = pointeeOf(current);
+
+      if (step is .Some(inner)) {
+        Vec.push(mut target.projections, IrProjection.Deref);
+        current = inner.clone();
+      }
+      else {
+        more = false;
+      }
+    }
+
+    let owner = methodsOwner(current);
+    let own = ownOrDerivedSymbol(this, checked, mut cx, owner, current.clone(), "hash", span) |> try;
+
+    let .Some(symbol) = own else {
+      let shown = displayType(current);
+
+      return Result.Err { error: this.error(checked, cx, span, "a `hash` of `{shown}`") };
+    };
+
+    let ir = this.irType(checked, mut cx, current.clone(), span) |> try;
+
+    let reference = this.temp(cx, IrType.pointer(false, move ir), Rvalue.Ref {
+      mutable: false;
+      place: target;
+    }, loc);
+
+    let state = Operand.Copy { place: IrPlace.ofLocal(1) };
+    this.callSymbol(cx, move symbol, Vec.from([reference, state]), IrType.Unit, loc);
+
+    return Result.Ok { value: () };
+  }
+
+  let textOfString(mut this, cx: Lowerer, place: IrPlace, loc: Loc): Operand {
+    let zero = this.local(usizeType(), Option.None);
+    this.assign(IrPlace.ofLocal(zero), Rvalue.Use { operand: usizeConstant(0) }, loc);
+
+    let start = indexed(fieldOf(place, Option.None, 0), zero);
+    let length = Operand.Copy { place: fieldOf(place, Option.None, 1) };
+
+    return this.temp(cx, IrType.pointer(false, IrType.Str), Rvalue.MakeSlice {
+      kind: SliceKind.Text;
+      start: start;
+      length: length;
+    }, loc);
+  }
+
+  let pushText(mut this, checked: CheckedProject, mut cx: Lowerer, text: str, span: Span, loc: Loc): Lowered<unit> {
+    let string = preludeKey("String", SymbolKind.Type);
+    let arguments: Vec<Type> = Vec.from([preludeNamed("Global", Vec.new())]);
+    let found = cx.methodSymbol(checked, string, "push", arguments);
+    let symbol = placed(this, checked, cx, span, move found) |> try;
+    let out = Operand.Copy { place: IrPlace.ofLocal(1) };
+    let value = Operand.Const { value: Constant.Str { value: String.from(text) } };
+    this.callSymbol(cx, move symbol, Vec.from([out, value]), IrType.Unit, loc);
+
+    return Result.Ok { value: () };
+  }
+
+  let callPrelude(mut this, checked: CheckedProject, mut cx: Lowerer, name: str, move value: Operand, span: Span, loc: Loc): Lowered<unit> {
+    let key = preludeKey(name, SymbolKind.Function);
+    let found = cx.functionSymbol(checked, key, Vec.new());
+    let symbol = placed(this, checked, cx, span, move found) |> try;
+    let out = Operand.Copy { place: IrPlace.ofLocal(1) };
+    this.callSymbol(cx, move symbol, Vec.from([out, value]), IrType.Unit, loc);
+
+    return Result.Ok { value: () };
+  }
+}

@@ -1,0 +1,642 @@
+// `parallel for` (03 §10.02): the body becomes a function of its
+// environment and an index range, `(env, low, high)`, which the runtime
+// runs over parts of `0..n` on its workers (04 §11.02). The environment
+// holds a reference to each outer local the body names and the source's
+// state: a range's start, or a slice or table source's view.
+
+import lower:common(placeDeref, usizeConstant, usizeType);
+import runtime(parallelFor);
+
+
+let placeOf(local: u32): IrPlace { return IrPlace.ofLocal(local); }
+
+let readOf(local: u32): Operand { return Operand.Copy { place: IrPlace.ofLocal(local) }; }
+
+let useOf(move operand: Operand): Rvalue { return Rvalue.Use { operand: operand }; }
+
+let binary(op: BinOp, move left: Operand, move right: Operand): Rvalue {
+  return Rvalue.Binary { op: op; left: left; right: right };
+}
+
+// The text without any leading `_S.`.
+let withoutPrefix(text: String): String {
+  let mut current = text.clone();
+
+  while (current.startsWith("_S.")) {
+    let rest = String.from(Option.unwrap(current.slice(3, String.len(current))));
+    current = rest;
+  }
+
+  return current;
+}
+
+// The environment's field `at`, read through the pointer in `pointer`.
+let envField(pointer: u32, at: u32): IrPlace {
+  return IrPlace {
+    root: Root.Local { index: pointer };
+    projections: Vec.from([IrProjection.Deref, IrProjection.Field { index: at }]);
+  };
+}
+
+// The local `local` becomes in the body's function.
+let mappedLocal(map: UnorderedMap<u32, u32>, local: u32): u32 {
+  let found = UnorderedMap.get(map, local);
+
+  if (found is .Some { value: mapped }) {
+    return mapped;
+  }
+
+  panic("a local the body's function copies");
+}
+
+// Drops the entries of `stack` past `mark`.
+let truncateStack(mut stack: Vec<(u32, bool)>, mark: usize): unit {
+  while (Vec.len(stack) > mark) {
+    let last = Vec.len(stack) - 1;
+    let _ = Vec.remove(mut stack, last);
+  }
+}
+
+// Whether `found` already holds `node`.
+let holdsNode(found: Vec<NodeKey>, node: NodeKey): bool {
+  for (let candidate in found) {
+    if (u32.from(candidate.module) == u32.from(node.module) && candidate.node == node.node) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+impl FnLowerer = {
+  // `parallel for (let name in iterable) body`.
+  let parallelFor(mut this, checked: CheckedProject, mut cx: Lowerer, bindingId: NodeId, name: str, iterable: Expression, body: Block, span: Span): Lowered<bool> {
+    let loc = this.loc(checked, mut cx, span);
+    let kind: View<ExpressionKind> = iterable.kind;
+    let mut chosen: Option<(ParallelElements, u32)> = Option.None;
+
+    if (kind is .Range { start, end }) {
+      chosen = this.parallelRange(checked, mut cx, start, end, span, loc) |> try;
+    }
+    else {
+      chosen = this.parallelPlan(checked, mut cx, iterable, span, loc) |> try;
+    }
+
+    let .Some { value: pair } = chosen else { return Result.Ok { value: false }; };
+    let (elements, count) = pair;
+
+    // What the body names from outside the loop, by reference.
+    let mut outer = Outer { span: span; found: Vec.new() };
+    outer.block(checked, cx, this, body);
+
+    let mut captures: Vec<(NodeKey, IrPlace)> = Vec.new();
+
+    for (let node in Vec.drain(mut outer.found)) {
+      let place = this.localPlace(node.clone());
+
+      if (place is .Some { value: found }) {
+        Vec.push(mut captures, (node.clone(), found.clone()));
+      }
+    }
+
+    let mut state: Vec<u32> = Vec.new();
+    let shown: View<ParallelElements> = elements;
+
+    match (shown) {
+      | Range { first } => { Vec.push(mut state, first); }
+      | Plan { plan }   => { plan.locals(mut state); }
+    };
+
+    let mut fields: Vec<Field> = Vec.new();
+    let mut values: Vec<Operand> = Vec.new();
+
+    for (let entry in captures) {
+      if (entry is (node, place)) {
+        let ty = IrType.pointer(true, this.placeType(cx, place.clone()));
+
+        let value = this.temp(cx, ty.clone(), Rvalue.Ref {
+          mutable: true;
+          place: place.clone();
+        }, loc);
+
+        let number = u32.from(node.node);
+        Vec.push(mut fields, Field { name: "_{number}"; ty: ty });
+        Vec.push(mut values, move value);
+      }
+    }
+
+    let mut stateTypes: Vec<IrType> = Vec.new();
+
+    for (let local in state) {
+      Vec.push(mut stateTypes, this.chainLocalType(local));
+    }
+
+    let mut at: usize = 0;
+
+    for (let local in state) {
+      let ty = stateTypes[at].clone();
+      Vec.push(mut fields, Field { name: "_state{at}"; ty: ty });
+      Vec.push(mut values, readOf(local));
+      at = at + 1;
+    }
+
+    let owner = this.symbol.clone();
+    let number = u32.from(bindingId);
+    let symbol = "{owner}.parallel.{number}";
+    let envIndex = u32.fromLossy(Vec.len(cx.module.types));
+
+    Vec.push(mut cx.module.types, TypeDef {
+      name: withoutPrefix(symbol.clone());
+      repr: Repr.Default;
+      align: Option.None;
+      flatten: Vec.new();
+      kind: TypeDefKind.Record { fields: fields };
+      drop: Option.None;
+      collection: Option.None;
+    });
+
+    let envType = IrType.Named { index: envIndex };
+    let env = this.local(envType.clone(), Option.None);
+
+    this.assign(placeOf(env), Rvalue.Aggregate {
+      kind: AggregateKind.Record { ty: envIndex };
+      operands: values;
+    }, loc);
+
+    let function = this.parallelBody(checked, mut cx, symbol, envType.clone(), captures, state, stateTypes, move elements, bindingId, name, body, span) |> try;
+    Vec.push(mut cx.module.functions, move function);
+
+    let any = IrType.pointer(true, IrType.Unit);
+
+    let envPointer = this.temp(cx, IrType.pointer(false, move envType), Rvalue.Ref {
+      mutable: false;
+      place: placeOf(env);
+    }, loc);
+
+    let args: Vec<(Operand, IrType)> = Vec.from([
+      (Operand.Const { value: Constant.Function { symbol: symbol.clone() } }, any.clone()),
+      (envPointer, any),
+      (readOf(count), usizeType()),
+    ]);
+
+    let _ = this.runtimeCall(mut cx, parallelFor(), move args, IrType.Unit, loc);
+
+    return Result.Ok { value: true };
+  }
+
+  // `a..b`: both ends evaluated, then the count `b - a`, or none when `b`
+  // is not above `a`.
+  let parallelRange(mut this, checked: CheckedProject, mut cx: Lowerer, start: Expression, end: Expression, span: Span, loc: Loc): Lowered<Option<(ParallelElements, u32)>> {
+    let low = this.expression(checked, mut cx, start) |> try;
+    let .Some { value: lowOperand } = low else { return Result.Ok { value: Option.None }; };
+    let high = this.expression(checked, mut cx, end) |> try;
+    let .Some { value: highOperand } = high else { return Result.Ok { value: Option.None }; };
+    let first = this.usizeLocal(checked, mut cx, move lowOperand, span);
+    let last = this.usizeLocal(checked, mut cx, move highOperand, span);
+    let count = this.usizeLocal(checked, mut cx, usizeConstant(0), span);
+    let opened = this.whenBelowStart(cx, first, last, loc);
+    this.assign(placeOf(count), binary(BinOp.Sub, readOf(last), readOf(first)), loc);
+    this.whenBelowOtherwise(opened, loc);
+    this.whenBelowEnd(opened, loc);
+
+    let made: (ParallelElements, u32) = (ParallelElements.Range { first: first }, count);
+
+    return Result.Ok { value: Option.Some { value: made } };
+  }
+
+  // A slice or table source: its plan opened, and the count of parts.
+  let parallelPlan(mut this, checked: CheckedProject, mut cx: Lowerer, iterable: Expression, span: Span, loc: Loc): Lowered<Option<(ParallelElements, u32)>> {
+    let planned = this.planOf(checked, mut cx, iterable, true) |> try;
+    let .Some { value: first } = planned else { return Result.Ok { value: Option.None }; };
+    let mut plan = first;
+    let found = plan.parallelStride();
+
+    let .Some { value: stride } = found else {
+      return Result.Err {
+        error: this.unsupported(checked, cx, iterable.span, "a `parallel for` over this source");
+      };
+    };
+
+    this.open(cx, mut plan, loc);
+
+    let (_, length) = plan.cursor();
+    let mut count = length;
+
+    // One part for each whole chunk, and one for the rest.
+    if (stride is .Some { value: size }) {
+      count = this.chunkedCount(checked, mut cx, length, size, span, loc);
+    }
+
+    let made: (ParallelElements, u32) = (ParallelElements.Plan { plan: plan }, count);
+
+    return Result.Ok { value: Option.Some { value: made } };
+  }
+
+  // The count of parts of chunks of `size`: `length / size`, and one more
+  // when there is a rest.
+  let chunkedCount(mut this, checked: CheckedProject, mut cx: Lowerer, length: u32, size: u32, span: Span, loc: Loc): u32 {
+    let count = this.usizeLocal(checked, mut cx, usizeConstant(0), span);
+    this.assign(placeOf(count), binary(BinOp.Div, readOf(length), readOf(size)), loc);
+
+    let remainder = this.temp(cx, usizeType(), binary(BinOp.Rem, readOf(length), readOf(size)), loc);
+    let rest = this.usizeLocal(checked, mut cx, move remainder, span);
+    let none = this.usizeLocal(checked, mut cx, usizeConstant(0), span);
+    let opened = this.whenBelowStart(cx, none, rest, loc);
+    this.increment(count, loc);
+    this.whenBelowOtherwise(opened, loc);
+    this.whenBelowEnd(opened, loc);
+
+    return count;
+  }
+
+  // The body's function: `(env, low, high)` runs the body for each
+  // element from `low` up to `high`.
+  let parallelBody(mut this, checked: CheckedProject, mut cx: Lowerer, symbol: str, env: IrType, captures: Vec<(NodeKey, IrPlace)>, state: Vec<u32>, stateTypes: Vec<IrType>, move elements: ParallelElements, bindingId: NodeId, name: str, body: Block, span: Span): Lowered<IrFunction> {
+    let mut f = FnLowerer {
+      module: this.module;
+      function: Option.None;
+      initializer: Option.None;
+      symbol: String.from(symbol);
+      params: 3u32;
+      locals: Vec.new();
+      blocks: Vec.new();
+      current: 0u32;
+      vars: UnorderedMap.new();
+      result: IrType.Unit;
+      stack: Vec.new();
+      subst: this.subst.clone();
+      lambda: Option.None;
+      captured: UnorderedMap.new();
+      evaluated: UnorderedMap.new();
+      piped: Option.None;
+      preset: Option.None;
+      plans: UnorderedMap.new();
+      chains: Vec.new();
+      bindLog: Option.None;
+      derived: Option.None;
+      writing: false;
+    };
+
+    let loc = f.loc(checked, mut cx, span);
+    let _ = f.newBlock();
+
+    let pointer = f.local(IrType.pointer(false, env.clone()), Option.Some {
+      value: String.from("env");
+    });
+
+    let low = f.local(usizeType(), Option.Some { value: String.from("low") });
+    let high = f.local(usizeType(), Option.Some { value: String.from("high") });
+
+    for (let at in 0..Vec.len(captures)) {
+      if (captures[at] is (node, _)) {
+        let place = placeDeref(envField(pointer, u32.fromLossy(at)));
+        let _ = UnorderedMap.insert(mut f.captured, node.clone(), move place);
+      }
+    }
+
+    let mut map: UnorderedMap<u32, u32> = UnorderedMap.new();
+
+    for (let at in 0..Vec.len(state)) {
+      let ty = stateTypes[at].clone();
+      let held = f.local(move ty, Option.None);
+      let source = Operand.Copy { place: envField(pointer, u32.fromLossy(Vec.len(captures) + at)) };
+      f.assign(placeOf(held), useOf(move source), loc);
+      let _ = UnorderedMap.insert(mut map, state[at], held);
+    }
+
+    let key = f.key(checked, bindingId);
+    let shown: View<ParallelElements> = elements;
+
+    if (shown is .Range { first }) {
+      let start = mappedLocal(map, first);
+      let _ = f.parallelRangeBody(checked, mut cx, start, low, high, key.clone(), name, body, loc) |> try;
+    }
+    else if (shown is .Plan { plan }) {
+      let mut remapped = plan.clone();
+      remapped.remap(map);
+      let _ = f.parallelPlanBody(checked, mut cx, move remapped, low, high, key.clone(), name, body, span, loc) |> try;
+    }
+
+    f.terminate(TerminatorKind.Return { value: Operand.Const { value: Constant.Unit } }, loc);
+
+    return f.finish(checked, mut cx, span);
+  }
+
+  // The body over `a..b`: the element is `a + low`, which is below `b`, so
+  // it never overflows.
+  let parallelRangeBody(mut this, checked: CheckedProject, mut cx: Lowerer, first: u32, low: u32, high: u32, key: NodeKey, name: str, body: Block, loc: Loc): Lowered<bool> {
+    let header = this.newBlock();
+    this.goto(header, loc);
+    this.switchTo(header);
+
+    let more = this.temp(cx, IrType.Bool, Rvalue.Compare {
+      op: CmpOp.Lt;
+      left: readOf(low);
+      right: readOf(high);
+    }, loc);
+
+    let inside = this.newBlock();
+    let exit = this.newBlock();
+    this.terminate(TerminatorKind.Branch { condition: more; then: inside; otherwise: exit }, loc);
+    this.switchTo(inside);
+
+    let variable = this.local(usizeType(), Option.Some { value: String.from(name) });
+    let _ = UnorderedMap.insert(mut this.vars, key, variable);
+    this.assign(placeOf(variable), binary(BinOp.Add, readOf(first), readOf(low)), loc);
+
+    let done = this.block(checked, mut cx, body) |> try;
+
+    if (Option.isSome(done)) {
+      this.increment(low, loc);
+      this.goto(header, loc);
+    }
+
+    this.switchTo(exit);
+
+    return Result.Ok { value: true };
+  }
+
+  // The body over a slice or table source's plan, the part `low` up to
+  // `high` of its elements.
+  let parallelPlanBody(mut this, checked: CheckedProject, mut cx: Lowerer, move plan: LowerChainsPlan, low: u32, high: u32, key: NodeKey, name: str, body: Block, span: Span, loc: Loc): Lowered<bool> {
+    let (index, length) = plan.cursor();
+    let stride = plan.parallelStride();
+    let mut chunked: Option<u32> = Option.None;
+
+    if (stride is .Some { value: inner }) {
+      chunked = inner.clone();
+    }
+
+    if (chunked is .Some { value: size }) {
+      this.parallelChunk(checked, mut cx, index, length, size, low, high, span, loc);
+    }
+    else {
+      this.assign(placeOf(index), useOf(readOf(low)), loc);
+      this.assign(placeOf(length), useOf(readOf(high)), loc);
+    }
+
+    let head = this.newBlock();
+    let exit = this.newBlock();
+    this.goto(head, loc);
+    this.switchTo(head);
+
+    let next = this.nextOf(checked, mut cx, plan, exit, loc) |> try;
+    let (value, ty) = next;
+    let variable = this.local(ty.clone(), Option.Some { value: String.from(name) });
+    let element = this.take(cx, value, ty);
+    this.assign(placeOf(variable), useOf(move element), loc);
+    let _ = UnorderedMap.insert(mut this.vars, key, variable);
+
+    let mark = Vec.len(this.stack);
+    this.own(cx, variable, true);
+    let inside = this.block(checked, mut cx, body) |> try;
+
+    if (Option.isSome(inside)) {
+      this.closeScope(mark, loc);
+      this.goto(head, loc);
+    }
+    else {
+      truncateStack(mut this.stack, mark);
+    }
+
+    this.switchTo(exit);
+    this.close(cx, move plan, loc);
+
+    return Result.Ok { value: true };
+  }
+
+  // From chunk `low`'s first element to chunk `high`'s, or to the end for
+  // the last chunk.
+  let parallelChunk(mut this, checked: CheckedProject, mut cx: Lowerer, index: u32, length: u32, size: u32, low: u32, high: u32, span: Span, loc: Loc): unit {
+    this.assign(placeOf(index), binary(BinOp.Mul, readOf(low), readOf(size)), loc);
+
+    let whole = this.temp(cx, usizeType(), binary(BinOp.Div, readOf(length), readOf(size)), loc);
+    let wholeLocal = this.usizeLocal(checked, mut cx, move whole, span);
+
+    // Past the whole chunks, `high` is the last, short one, which ends at
+    // the length.
+    let opened = this.whenBelowStart(cx, wholeLocal, high, loc);
+    this.whenBelowOtherwise(opened, loc);
+    this.assign(placeOf(length), binary(BinOp.Mul, readOf(high), readOf(size)), loc);
+    this.whenBelowEnd(opened, loc);
+  }
+
+  // Opens the code that runs when the `usize` in `left` is below the one in
+  // `right`: the block for when it isn't, and the block both go on in.
+  let whenBelowStart(mut this, cx: Lowerer, left: u32, right: u32, loc: Loc): (u32, u32) {
+    let below = this.temp(cx, IrType.Bool, Rvalue.Compare {
+      op: CmpOp.Lt;
+      left: readOf(left);
+      right: readOf(right);
+    }, loc);
+
+    let yes = this.newBlock();
+    let no = this.newBlock();
+    let join = this.newBlock();
+    this.terminate(TerminatorKind.Branch { condition: below; then: yes; otherwise: no }, loc);
+    this.switchTo(yes);
+
+    return (no, join);
+  }
+
+  // Goes from the code for `left < right` to the code for when it isn't.
+  let whenBelowOtherwise(mut this, opened: (u32, u32), loc: Loc): unit {
+    let (no, join) = opened;
+    this.goto(join, loc);
+    this.switchTo(no);
+  }
+
+  // Closes the code `whenBelowOtherwise` opened.
+  let whenBelowEnd(mut this, opened: (u32, u32), loc: Loc): unit {
+    let (_, join) = opened;
+    this.goto(join, loc);
+    this.switchTo(join);
+  }
+}
+
+impl Outer = {
+  let block(mut this, checked: CheckedProject, cx: Lowerer, lowerer: FnLowerer, block: Block): unit {
+    for (let statement in block.statements) {
+      this.statement(checked, cx, lowerer, statement);
+    }
+
+    let tail: View<Option<Box<Expression>>> = block.tail;
+
+    if (tail is .Some { value: inner }) {
+      this.expression(checked, cx, lowerer, inner);
+    }
+  }
+
+  let statement(mut this, checked: CheckedProject, cx: Lowerer, lowerer: FnLowerer, statement: Statement): unit {
+    match (statement) {
+      | Binding { binding } => {
+          this.expression(checked, cx, lowerer, binding.value);
+        }
+      | Destructure { pattern: _, value, span: _ } => {
+          this.expression(checked, cx, lowerer, value);
+        }
+      | Function { function: _ } => {}
+      | Return { value, span: _ } => {
+          if (value is .Some { value: inner }) {
+            this.expression(checked, cx, lowerer, inner);
+          }
+        }
+      | Assignment { target, value, span: _ } => {
+          this.expression(checked, cx, lowerer, target);
+          this.expression(checked, cx, lowerer, value);
+        }
+      | CompoundAssignment { operator: _, target, value, span: _ } => {
+          this.expression(checked, cx, lowerer, target);
+          this.expression(checked, cx, lowerer, value);
+        }
+      | Expression { expression: inner, discarded: _, span: _ } => {
+          this.expression(checked, cx, lowerer, inner);
+        }
+      | Unsafe { block: inner, span: _ } => {
+          this.block(checked, cx, lowerer, inner);
+        }
+      | If { condition, thenBlock, elseBlock, span: _ } => {
+          this.expression(checked, cx, lowerer, condition);
+          this.block(checked, cx, lowerer, thenBlock);
+
+          if (elseBlock is .Some { value: inner }) {
+          this.block(checked, cx, lowerer, inner);
+        }
+        }
+      | ForEach { bindingId: _, binding: _, bindingSpan: _, mutable: _, iterable, body, isParallel: _, span: _ } => {
+          this.expression(checked, cx, lowerer, iterable);
+          this.block(checked, cx, lowerer, body);
+        }
+      | ForC { statement: inner } => {
+          this.expression(checked, cx, lowerer, inner.binding.value);
+          this.expression(checked, cx, lowerer, inner.condition);
+          this.expression(checked, cx, lowerer, inner.updateTarget);
+          this.expression(checked, cx, lowerer, inner.updateValue);
+          this.block(checked, cx, lowerer, inner.body);
+        }
+      | While { condition, body, span: _ } => {
+          this.expression(checked, cx, lowerer, condition);
+          this.block(checked, cx, lowerer, body);
+        }
+    };
+  }
+
+  let expression(mut this, checked: CheckedProject, cx: Lowerer, lowerer: FnLowerer, expression: Expression): unit {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    if (kind is .Name { name: _ }) {
+      this.visitName(checked, lowerer, expression.id);
+    }
+
+    this.children(checked, cx, lowerer, expression);
+  }
+
+  // A name of a local declared outside the loop is found once.
+  let visitName(mut this, checked: CheckedProject, lowerer: FnLowerer, id: NodeId): unit {
+    let key = lowerer.key(checked, id);
+    let target = OrderedMap.get(checked.resolved.referenceIndex, key);
+
+    if (target is .Some { value: reference }) {
+      if (reference is .Local { name: _, declaration, node }) {
+        let inside =
+          this.span.start <= declaration.startByte
+          && declaration.startByte < this.span.end;
+
+        if (!inside && !holdsNode(this.found, node.clone())) {
+          Vec.push(mut this.found, node.clone());
+        }
+      }
+    }
+  }
+
+  // The parts of an expression, in the order of the syntax tree's walk.
+  let children(mut this, checked: CheckedProject, cx: Lowerer, lowerer: FnLowerer, expression: Expression): unit {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    match (kind) {
+      | Name { name: _ } => {}
+      | Literal { literal: _ } => {}
+      | Placeholder => {}
+      | Call { callee, arguments } => {
+          this.expression(checked, cx, lowerer, callee);
+          this.expressions(checked, cx, lowerer, arguments);
+        }
+      | Unary { operator: _, operand } => {
+          this.expression(checked, cx, lowerer, operand);
+        }
+      | Field { value, name: _ } => {
+          this.expression(checked, cx, lowerer, value);
+        }
+      | Turbofish { value, arguments: _ } => {
+          this.expression(checked, cx, lowerer, value);
+        }
+      | Index { value, index } => {
+          this.expression(checked, cx, lowerer, value);
+          this.expression(checked, cx, lowerer, index);
+        }
+      | Range { start, end } => {
+          this.expression(checked, cx, lowerer, start);
+          this.expression(checked, cx, lowerer, end);
+        }
+      | Binary { operator: _, left, right } => {
+          this.expression(checked, cx, lowerer, left);
+          this.expression(checked, cx, lowerer, right);
+        }
+      | Tuple { elements } => {
+          this.expressions(checked, cx, lowerer, elements);
+        }
+      | ArrayLiteral { elements } => {
+          this.expressions(checked, cx, lowerer, elements);
+        }
+      | Record { typePath: _, fields } => {
+          this.initializers(checked, cx, lowerer, fields);
+        }
+      | If { condition, thenBlock, elseBlock } => {
+          this.expression(checked, cx, lowerer, condition);
+          this.block(checked, cx, lowerer, thenBlock);
+          this.block(checked, cx, lowerer, elseBlock);
+        }
+      | Match { scrutinee, arms } => {
+          this.expression(checked, cx, lowerer, scrutinee);
+
+          for (let arm in arms) {
+          let guard: View<Option<Expression>> = arm.guard;
+
+          if (guard is .Some { value: inner }) {
+            this.expression(checked, cx, lowerer, inner);
+          }
+
+          this.block(checked, cx, lowerer, arm.block);
+        }
+        }
+      | Variant { name: _, payload } => {
+          match (payload) {
+            | None                     => {}
+            | Positional { arguments } => { this.expressions(checked, cx, lowerer, arguments); }
+            | Record { fields }        => { this.initializers(checked, cx, lowerer, fields); }
+          };
+        }
+      | Is { value, pattern: _ } => {
+          this.expression(checked, cx, lowerer, value);
+        }
+      | Lambda { isMove: _, parameters: _, body, parameterSpans: _ } => {
+          this.block(checked, cx, lowerer, body);
+        }
+    };
+  }
+
+  let expressions(mut this, checked: CheckedProject, cx: Lowerer, lowerer: FnLowerer, list: Vec<Expression>): unit {
+    for (let item in list) {
+      this.expression(checked, cx, lowerer, item);
+    }
+  }
+
+  let initializers(mut this, checked: CheckedProject, cx: Lowerer, lowerer: FnLowerer, list: Vec<RecordInitializer>): unit {
+    for (let item in list) {
+      match (item) {
+        | Field { name: _, nameSpan: _, value } => { this.expression(checked, cx, lowerer, value); }
+        | Update { value }                      => { this.expression(checked, cx, lowerer, value); }
+      };
+    }
+  }
+}

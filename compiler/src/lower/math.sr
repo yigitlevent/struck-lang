@@ -1,0 +1,93 @@
+import lower:common(roundTo);
+import lower:memory(evaluateOperands, lowerValue, noValue, operandAt);
+
+
+// `Math`'s float functions and `abs` (02 §07.06.11): each float function
+// is a call of the C library's function for its width, which the
+// interpreter's host also calls; `abs` of an integer is inline.
+
+// The constant `Math.pi`, `Math.e` or `Math.tau`, as a float of `kind`
+// holds it.
+let mathConstant(op: MathOp, kind: FloatKind): Operand {
+  let mut value: f64 = Math.tau();
+
+  if (op == MathOp.Pi) {
+    value = Math.pi();
+  }
+
+  if (op == MathOp.E) {
+    value = Math.e();
+  }
+
+  let rounded = roundTo(value, u8.fromLossy(kind.bits()));
+
+  return Operand.Const { value: Constant.Float { value: rounded; kind: kind } };
+}
+
+impl FnLowerer = {
+  // `Math.name(arguments)`.
+  let math(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, op: MathOp, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue> {
+    let evaluated = evaluateOperands(mut this, checked, mut cx, arguments) |> try;
+    let .Some { value: values } = evaluated else { return noValue(); };
+    let ty = this.typeOf(checked, mut cx, call) |> try;
+
+    if (ty is .Int { kind }) {
+      if (op == MathOp.Abs) {
+        return mathAbs(mut this, checked, cx, call, ty, kind, values, loc);
+      }
+    }
+
+    if (ty is .Float { kind }) {
+      let wide = op.cFunction(32u8);
+
+      if (Option.isNone(wide)) {
+        return lowerValue(mathConstant(op, kind));
+      }
+
+      let function = Option.expect(op.cFunction(u8.fromLossy(kind.bits())), "every `Math` function but a constant has one");
+      let mut args: Vec<(Operand, IrType)> = Vec.new();
+
+      for (let value in values) {
+        Vec.push(mut args, (value.clone(), ty.clone()));
+      }
+
+      return lowerValue(this.runtimeCall(mut cx, function, move args, ty.clone(), loc));
+    }
+
+    return Result.Err {
+      error: this.error(checked, cx, call.span, String.from("`Math` of a type that is no float"));
+    };
+  }
+}
+
+// `Math.abs(x)` of an integer of type `ty` and `kind`.
+let mathAbs(mut lowerer: FnLowerer, checked: CheckedProject, cx: Lowerer, call: Expression, ty: IrType, kind: IntKind, values: Vec<Operand>, loc: Loc): Lowered<LowerValue> {
+  let operand = operandAt(values, 0);
+
+  let .Some { value: x } = operand else {
+    return Result.Err {
+      error: lowerer.error(checked, cx, call.span, String.from("`Math.abs` without its operand"));
+    };
+  };
+
+  // `(x ^ m) - m` with `m` the sign spread over every bit; the
+  // subtraction overflows for the smallest integer alone, which
+  // aborts as `-x` does.
+  let shift = Operand.Const {
+    value: Constant.Int { value: i128.from(kind.bits() - 1); kind: kind };
+  };
+
+  let sign = lowerer.temp(cx, ty.clone(), Rvalue.Binary {
+    op: BinOp.Shr;
+    left: x.clone();
+    right: shift.clone();
+  }, loc);
+
+  let flipped = lowerer.temp(cx, ty.clone(), Rvalue.Binary {
+    op: BinOp.Xor;
+    left: x.clone();
+    right: sign.clone();
+  }, loc);
+
+  return lowerValue(lowerer.checked(BinOp.Sub, ty.clone(), flipped.clone(), sign.clone(), loc));
+}

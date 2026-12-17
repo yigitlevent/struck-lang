@@ -1,0 +1,1587 @@
+// Lowering one function body: its blocks, its scopes and its statements
+// (04 §11.02).
+
+import lower:common(bindingAt, expandsInPlace, expressionAt, functionOf, usizeType);
+import lower:drops(elaborate);
+import ownership:build(withoutTurbofish);
+import typecheck(methodOwner);
+
+
+impl FnLowerer = {
+  let forFunction(checked: CheckedProject, mut cx: Lowerer, move queued: Queued, site: SyntaxSite): Lowered<FnLowerer> {
+    let .Some { value: function } = functionOf(checked, site) else {
+      panic("a queued function with no syntax");
+    };
+
+    let symbol = queued.symbol.clone();
+    let module = queued.module;
+    let subst = queued.subst.clone();
+
+    let mut made: FnLowerer = FnLowerer {
+      module: module;
+      function: Option.Some { value: site };
+      initializer: Option.None;
+      symbol: symbol;
+      params: u32.fromLossy(Vec.len(function.parameters));
+      locals: Vec.new();
+      blocks: Vec.new();
+      current: 0u32;
+      vars: UnorderedMap.new();
+      result: IrType.Unit;
+      stack: Vec.new();
+      subst: subst;
+      lambda: Option.None;
+      captured: UnorderedMap.new();
+      evaluated: UnorderedMap.new();
+      piped: Option.None;
+      preset: Option.None;
+      plans: UnorderedMap.new();
+      chains: Vec.new();
+      bindLog: Option.None;
+      derived: Option.None;
+      writing: false;
+    };
+
+    let key = made.key(checked, function.id);
+    let found = made.signatureOf(checked, cx, function, key) |> try;
+    let signature = made.instantiated(checked, found);
+    let name = function.name.clone();
+
+    let .Some { value: declared } = signature else {
+      return Result.Err {
+        error: made.error(checked, cx, function.span, "function `{name}` has no checked signature");
+      };
+    };
+
+    let .Function { parameters, result } = declared else {
+      return Result.Err {
+        error: made.error(checked, cx, function.span, "function `{name}` has no checked signature");
+      };
+    };
+
+    let mut index = 0usize;
+
+    while (index < Vec.len(function.parameters) && index < Vec.len(parameters)) {
+      let parameter: View<Parameter> = function.parameters[index];
+      let ty = made.irType(checked, mut cx, parameters[index].clone(), parameter.span) |> try;
+      let local = made.local(move ty, Option.Some { value: parameter.name.clone() });
+      made.own(cx, local, true);
+      let parameterKey = made.key(checked, parameter.id);
+      let _ = UnorderedMap.insert(mut made.vars, parameterKey, local);
+      index = index + 1;
+    }
+
+    made.result = made.irType(checked, mut cx, result, function.span) |> try;
+
+    return Result.Ok { value: made };
+  }
+
+  // A method's signature leaves out a declared receiver, whose type is its
+  // parameter's; a function with no checked signature has its declared one,
+  // or a global's.
+  let signatureOf(this, checked: CheckedProject, cx: Lowerer, function: Function, key: NodeKey): Lowered<Option<Type>> {
+    let types: View<TypeCheckOutput> = checked.analysis.types;
+    let method = OrderedMap.get(types.methodTypes, key);
+
+    if (method is .Some { value: declared }) {
+      if (declared is .Function { parameters, result }) {
+        let mut all: Vec<Type> = parameters.clone();
+
+        if (Option.isSome(function.declaredReceiver())) {
+          let receiver = this.receiverType(checked, cx, function) |> try;
+          Vec.insert(mut all, 0usize, move receiver);
+        }
+
+        return Result.Ok {
+          value: Option.Some {
+            value: Type.Function { parameters: all; result: Box.new(result.clone()) };
+          };
+        };
+      }
+    }
+
+    if (UnorderedMap.get(cx.index.types, key) is .Some { value: typed }) {
+      return Result.Ok { value: Option.Some { value: typed.clone() } };
+    }
+
+    return Result.Ok { value: this.globalSignature(checked) };
+  }
+
+  // The type a declared receiver takes: `this` as the signature declares it.
+  let receiverType(this, checked: CheckedProject, cx: Lowerer, function: Function): Lowered<Type> {
+    let types: View<TypeCheckOutput> = checked.analysis.types;
+    let mut found: Option<Type> = Option.None;
+
+    if (Vec.len(function.parameters) > 0) {
+      let first: View<Parameter> = function.parameters[0];
+
+      if (OrderedMap.get(types.localTypes, this.key(checked, first.id)) is .Some { value: receiver }) {
+        found = Option.Some { value: types.instantiate(receiver, this.subst) };
+      }
+    }
+
+    let .Some { value: receiver } = found else {
+      return Result.Err {
+        error: this.error(checked, cx, function.span, String.from("a receiver with no checked type"));
+      };
+    };
+
+    // A bare `this` takes `this` as the signature declares.
+    let bare = withoutReferences(receiver);
+    let mut consumes = false;
+    let mut mutates = false;
+
+    if (UnorderedMap.get(cx.receivers, this.symbol) is .Some { value: mode }) {
+      consumes = mode is .Consume;
+      mutates = mode is .Mutable;
+    }
+
+    if (consumes) {
+      return Result.Ok { value: bare };
+    }
+
+    return Result.Ok { value: Type.Reference { mutable: mutates; target: Box.new(move bare) } };
+  }
+
+  // A type with its type parameters replaced by what the instantiation
+  // being lowered gives them.
+  let instantiated(this, checked: CheckedProject, ty: Option<Type>): Option<Type> {
+    if (ty is .Some { value: found }) {
+      return Option.Some { value: checked.analysis.types.instantiate(found, this.subst) };
+    }
+
+    return Option.None;
+  }
+
+  // The function that runs a global's initializer on first use.
+  let forInitializer(checked: CheckedProject, mut cx: Lowerer, move symbol: String, module: ModuleId, binding: SyntaxSite, move global: String, move flag: String): FnLowerer {
+    let mut made = FnLowerer.forBody(checked, mut cx, move symbol, module);
+    made.initializer = Option.Some { value: (binding, global, flag) };
+
+    return made;
+  }
+
+  // A lowerer of a body that is not a function's or a lambda's: it has
+  // no parameters until its maker adds them.
+  let forBody(checked: CheckedProject, mut cx: Lowerer, move symbol: String, module: ModuleId): FnLowerer {
+    return FnLowerer {
+      module: module;
+      function: Option.None;
+      initializer: Option.None;
+      symbol: symbol;
+      params: 0u32;
+      locals: Vec.new();
+      blocks: Vec.new();
+      current: 0u32;
+      vars: UnorderedMap.new();
+      result: IrType.Unit;
+      stack: Vec.new();
+      subst: UnorderedMap.new();
+      lambda: Option.None;
+      captured: UnorderedMap.new();
+      evaluated: UnorderedMap.new();
+      piped: Option.None;
+      preset: Option.None;
+      plans: UnorderedMap.new();
+      chains: Vec.new();
+      bindLog: Option.None;
+      derived: Option.None;
+      writing: false;
+    };
+  }
+
+  // A shared `this` of a scalar (`impl Shape for i32`) is the scalar
+  // itself, as the checker types it: the method is called with `&i32`
+  // (a vtable passes a pointer), and the body reads a copy of it.
+  let scalarReceiver(mut this, checked: CheckedProject, mut cx: Lowerer, function: Function): unit {
+    if (!(function.declaredReceiver() is .Some { value: ReceiverMode.Shared })) {
+      return;
+    }
+
+    if (Vec.len(function.parameters) == 0) {
+      return;
+    }
+
+    let parameter: View<Parameter> = function.parameters[0];
+    let key = this.key(checked, parameter.id);
+    let .Some { value: held } = UnorderedMap.get(this.vars, key) else { return; };
+    let local: u32 = held;
+    let declared: IrType = this.locals[usize.fromLossy(local)].ty.clone();
+    let .Ptr { mutable: pointerMutable, target } = declared else { return; };
+
+    if (pointerMutable) {
+      return;
+    }
+
+    let scalar: IrType = target.clone();
+
+    if (!isScalar(scalar)) {
+      return;
+    }
+
+    let scalarCopy = this.local(move scalar, Option.Some { value: parameter.name.clone() });
+    let mut pointee = IrPlace.ofLocal(local);
+    Vec.push(mut pointee.projections, IrProjection.Deref);
+    let loc = this.loc(checked, mut cx, function.span);
+
+    this.assign(IrPlace.ofLocal(scalarCopy), Rvalue.Use {
+      operand: Operand.Copy { place: pointee };
+    }, loc);
+
+    let _ = UnorderedMap.insert(mut this.vars, key, scalarCopy);
+  }
+
+  let globalSignature(this, checked: CheckedProject): Option<Type> {
+    let .Some { value: site } = this.function else { return Option.None; };
+    let .Some { value: function } = functionOf(checked, site) else { return Option.None; };
+    let module: View<ResolvedModule> = checked.resolved.modules[usize.fromLossy(u32.from(this.module))];
+
+    let key = SymbolKey {
+      module: module.modulePath.clone();
+      name: function.name.clone();
+      kind: SymbolKind.Function;
+    };
+
+    if (OrderedMap.get(checked.analysis.types.symbolTypes, key) is .Some { value: found }) {
+      return Option.Some { value: found.clone() };
+    }
+
+    return Option.None;
+  }
+
+  let lower(move mut this, checked: CheckedProject, mut cx: Lowerer): Lowered<IrFunction> {
+    // A lambda called once has its entry block already.
+    if (Vec.len(this.blocks) == 0) {
+      let _ = this.newBlock();
+    }
+
+    if (this.derived is .Some { value: found }) {
+      let body: DerivedBody = found.clone();
+      this.lowerDerived(checked, mut cx, body.clone()) |> try;
+
+      return this.finish(checked, mut cx, body.span);
+    }
+
+    let span = this.lowerBody(checked, mut cx) |> try;
+
+    return this.finish(checked, mut cx, span);
+  }
+
+  // Lowers the body of a function, a lambda or a global's initializer; its
+  // span ends the function.
+  let lowerBody(mut this, checked: CheckedProject, mut cx: Lowerer): Lowered<Span> {
+    if (this.function is .Some { value: site }) {
+      let .Some { value: function } = functionOf(checked, site) else {
+        panic("a lowerer with no function syntax");
+      };
+
+      let written: View<Option<Block>> = function.body;
+      let .Some { value: body } = written else { panic("only functions with bodies are queued"); };
+      this.scalarReceiver(checked, mut cx, function);
+      let value = this.block(checked, mut cx, body) |> try;
+
+      if (value is .Some { value: operand }) {
+        let loc = this.loc(checked, mut cx, body.span);
+        this.ret(cx, operand.clone(), loc);
+      }
+
+      return Result.Ok { value: function.span };
+    }
+
+    if (this.initializer is .Some { value: found }) {
+      let (binding, global, flag) = found.clone();
+
+      return this.lowerInitializer(checked, mut cx, binding, global, flag);
+    }
+
+    let held = this.lambda.clone();
+
+    let .Some { value: lambda } = held else {
+      panic("a lowerer has a function or an initializer");
+    };
+
+    let site: SyntaxSite = lambda.expression;
+
+    let .Some { value: expression } = expressionAt(checked, site) else {
+      panic("a lambda with no syntax");
+    };
+
+    let kind: View<ExpressionKind> = expression.kind;
+
+    let .Lambda { isMove: _, parameters: _, body: lambdaBody, parameterSpans: _ } = kind else {
+      panic("a lambda's expression is a lambda");
+    };
+
+    let value = this.block(checked, mut cx, lambdaBody) |> try;
+
+    if (value is .Some { value: operand }) {
+      let loc = this.loc(checked, mut cx, lambdaBody.span);
+      this.ret(cx, operand.clone(), loc);
+    }
+
+    return Result.Ok { value: expression.span };
+  }
+
+  // Runs once: the flag is set when the value is stored.
+  let lowerInitializer(mut this, checked: CheckedProject, mut cx: Lowerer, site: SyntaxSite, global: String, flag: String): Lowered<Span> {
+    let .Some { value: binding } = bindingAt(checked, site) else {
+      panic("a global initializer with no syntax");
+    };
+
+    let loc = this.loc(checked, mut cx, binding.span);
+    let compute = this.newBlock();
+    let done = this.newBlock();
+
+    this.terminate(TerminatorKind.Branch {
+      condition: Operand.Copy { place: globalPlace(flag.clone()) };
+      then: done;
+      otherwise: compute;
+    }, loc);
+
+    this.switchTo(done);
+    this.terminate(TerminatorKind.Return { value: Operand.Const { value: Constant.Unit } }, loc);
+    this.switchTo(compute);
+    let evaluated = this.expression(checked, mut cx, binding.value) |> try;
+
+    if (evaluated is .Some { value: found }) {
+      let value = this.detach(cx, found.clone(), loc);
+      this.endStatement(0usize, loc);
+      this.assign(globalPlace(global.clone()), Rvalue.Use { operand: value }, loc);
+
+      this.assign(globalPlace(flag.clone()), Rvalue.Use {
+        operand: Operand.Const { value: Constant.Bool { value: true } };
+      }, loc);
+
+      this.terminate(TerminatorKind.Return { value: Operand.Const { value: Constant.Unit } }, loc);
+    }
+
+    return Result.Ok { value: binding.span };
+  }
+
+  // The function the blocks built so far make, its drops elaborated.
+  let finish(move mut this, checked: CheckedProject, mut cx: Lowerer, span: Span): Lowered<IrFunction> {
+    let loc = this.loc(checked, mut cx, span);
+    let mut blocks: Vec<IrBlock> = Vec.new();
+
+    for (let block in Vec.drain(mut this.blocks)) {
+      let mut terminator = IrTerminator {
+        kind: TerminatorKind.Abort { kind: AbortKind.Unreachable };
+        loc: Option.None;
+      };
+
+      if (block.terminator is .Some { value: ended }) {
+        terminator = ended.clone();
+      }
+
+      Vec.push(mut blocks, IrBlock {
+        statements: block.statements.clone();
+        terminator: terminator;
+        inlinedAt: Option.None;
+      });
+    }
+
+    let mut function = IrFunction {
+      symbol: this.symbol.clone();
+      linkage: Linkage.Internal;
+      abi: Abi.Struck;
+      params: this.params;
+      locals: this.locals.clone();
+      result: this.result.clone();
+      blocks: blocks;
+      loc: Option.Some { value: loc };
+      instance: Option.None;
+    };
+
+    let mut names: Vec<Option<String>> = Vec.new();
+
+    for (let local in function.locals) {
+      Vec.push(mut names, local.name.clone());
+    }
+
+    let made = elaborate(cx.module, mut function);
+
+    if (made is .Err { error: message }) {
+      return Result.Err {
+        error: LowerError {
+          range: Option.Some { value: cx.range(checked, this.module, span) };
+          message: message.clone();
+        };
+      };
+    }
+
+    let found = Result.unwrap(move made);
+    this.recordDrops(checked, mut cx, span, function.symbol.clone(), names, found);
+
+    return Result.Ok { value: function };
+  }
+
+  // What drop elaboration found for each named local, with the nodes that
+  // declare it.
+  let recordDrops(this, checked: CheckedProject, mut cx: Lowerer, span: Span, symbol: String, names: Vec<Option<String>>, found: Vec<(u32, DropState)>): unit {
+    let declarations = this.declarationsOf();
+
+    for (let entry in found) {
+      let (local, state) = entry;
+
+      if (names[usize.fromLossy(local)] is .Some { value: name }) {
+        let mut declared: Vec<NodeKey> = Vec.new();
+
+        if (UnorderedMap.get(declarations, local) is .Some { value: nodes }) {
+          declared = nodes.clone();
+        }
+
+        Vec.push(mut cx.localDrops, LowerLocalDrop {
+          name: name.clone();
+          declarations: declared;
+          function: cx.range(checked, this.module, span);
+          generic: UnorderedMap.len(this.subst) > 0usize;
+          calledOnce: UnorderedSet.contains(cx.calledOnce, (symbol.clone(), local));
+          state: state.clone();
+        });
+      }
+    }
+  }
+
+  // The nodes that declare each local, sorted.
+  let declarationsOf(this): UnorderedMap<u32, Vec<NodeKey>> {
+    let mut declarations: UnorderedMap<u32, Vec<NodeKey>> = UnorderedMap.new();
+
+    for (let entry in UnorderedMap.entries(this.vars)) {
+      let mut nodes: Vec<NodeKey> = Vec.new();
+
+      if (UnorderedMap.get(declarations, entry.value) is .Some { value: earlier }) {
+        nodes = earlier.clone();
+      }
+
+      Vec.push(mut nodes, entry.key.clone());
+      let _ = UnorderedMap.insert(mut declarations, entry.value, move nodes);
+    }
+
+    let mut sorted: UnorderedMap<u32, Vec<NodeKey>> = UnorderedMap.new();
+
+    for (let entry in UnorderedMap.entries(declarations)) {
+      let mut nodes: Vec<NodeKey> = entry.value.clone();
+      Vec.sort(mut nodes);
+      let _ = UnorderedMap.insert(mut sorted, entry.key.clone(), move nodes);
+    }
+
+    return sorted;
+  }
+
+  // ----- destruction -------------------------------------------------
+
+  // Records that `local` owns a value with a destructor, if its type has
+  // one.
+  let own(mut this, cx: Lowerer, local: u32, binding: bool): unit {
+    if (cx.module.needsDrop(this.locals[usize.fromLossy(local)].ty.clone())) {
+      Vec.push(mut this.stack, (local, binding));
+    }
+  }
+
+  // Whether the current block can still run statements.
+  let live(this): bool {
+    return Option.isNone(this.blocks[usize.fromLossy(this.current)].terminator);
+  }
+
+  let dropLocal(mut this, local: u32, loc: Loc): unit {
+    if (this.live()) {
+      let current = usize.fromLossy(this.current);
+
+      Vec.push(mut this.blocks[current].statements, IrStatement {
+        kind: StatementKind.Drop { place: IrPlace.ofLocal(local) };
+        loc: Option.Some { value: loc };
+      });
+    }
+  }
+
+  // Takes the entries of the scope stack from `mark` on, in order.
+  let splitStack(mut this, mark: usize): Vec<(u32, bool)> {
+    let mut made: Vec<(u32, bool)> = Vec.new();
+
+    while (Vec.len(this.stack) > mark) {
+      Vec.push(mut made, Vec.remove(mut this.stack, mark));
+    }
+
+    return made;
+  }
+
+  // Ends a statement: its temporaries since `mark` are dropped, last
+  // first; its bindings stay.
+  let endStatement(mut this, mark: usize, loc: Loc): unit {
+    let made = this.splitStack(mark);
+    let mut index = Vec.len(made);
+
+    while (index > 0usize) {
+      index = index - 1usize;
+      let (local, binding) = made[index];
+
+      if (!binding) {
+        this.dropLocal(local, loc);
+      }
+    }
+
+    for (let entry in made) {
+      let (local, binding) = entry;
+
+      if (binding) {
+        Vec.push(mut this.stack, (local, binding));
+      }
+    }
+  }
+
+  // Closes a scope: everything it owns since `mark` is dropped, last
+  // first.
+  let closeScope(mut this, mark: usize, loc: Loc): unit {
+    let made = this.splitStack(mark);
+    let mut index = Vec.len(made);
+
+    while (index > 0usize) {
+      index = index - 1usize;
+      let (local, _) = made[index];
+      this.dropLocal(local, loc);
+    }
+  }
+
+  // Moves a value that must outlive the drops about to run into a local
+  // that nothing drops; `attach` gives it an owner again.
+  let detach(mut this, cx: Lowerer, move value: Operand, loc: Loc): Operand {
+    let mut held: Option<IrPlace> = Option.None;
+
+    if (value is .Move { place }) {
+      held = Option.Some { value: place.clone() };
+    }
+
+    let .Some { value: place } = held else { return value; };
+    let ty = this.placeType(cx, place.clone());
+
+    if (!cx.module.needsDrop(ty.clone())) {
+      return value;
+    }
+
+    let local = this.local(move ty, Option.None);
+    this.assign(IrPlace.ofLocal(local), Rvalue.Use { operand: value }, loc);
+
+    return Operand.Move { place: IrPlace.ofLocal(local) };
+  }
+
+  // A detached value, owned again as a temporary of the current
+  // statement.
+  let attach(mut this, cx: Lowerer, move value: Operand): Operand {
+    if (value is .Move { place }) {
+      if (place.root is .Local { index } && Vec.len(place.projections) == 0usize) {
+        this.own(cx, index, false);
+      }
+    }
+
+    return value;
+  }
+
+  // `return value`: everything owned is dropped, last first.
+  let ret(mut this, cx: Lowerer, move value: Operand, loc: Loc): unit {
+    let kept = this.detach(cx, move value, loc);
+    let mut chains: Vec<(usize, LowerChainsPlan)> = this.chains.clone();
+    let mut index = Vec.len(this.stack);
+
+    while (index > 0usize) {
+      index = index - 1usize;
+      chains = this.closeChainsAbove(cx, move chains, Option.Some { value: index }, loc);
+      let (local, _) = this.stack[index];
+      this.dropLocal(local, loc);
+    }
+
+    chains = this.closeChainsAbove(cx, move chains, Option.None, loc);
+    this.terminate(TerminatorKind.Return { value: kept }, loc);
+  }
+
+  // Closes the chain loops of `chains`, innermost first, whose mark is past
+  // `floor` (all of them with none); the ones left are given back.
+  let closeChainsAbove(mut this, cx: Lowerer, move mut chains: Vec<(usize, LowerChainsPlan)>, floor: Option<usize>, loc: Loc): Vec<(usize, LowerChainsPlan)> {
+    let mut more = true;
+
+    while (more) {
+      let count = Vec.len(chains);
+      more = false;
+
+      if (count > 0usize) {
+        let (mark, _) = chains[count - 1usize].clone();
+
+        more = match (floor) {
+          | Option.Some { value: limit } => { mark > limit }
+          | Option.None                  => { true }
+        };
+      }
+
+      if (more) {
+        let (_, plan) = Vec.remove(mut chains, count - 1usize);
+        this.close(cx, move plan, loc);
+      }
+    }
+
+    return chains;
+  }
+
+  // The type of a place.
+  let placeType(this, cx: Lowerer, place: IrPlace): IrType {
+    let mut ty: IrType = IrType.Unit;
+
+    if (place.root is .Local { index }) {
+      ty = this.locals[usize.fromLossy(index)].ty.clone();
+    }
+
+    if (place.root is .Global { symbol }) {
+      let mut searching = true;
+
+      for (let global in cx.module.globals) {
+        if (searching && global.symbol == symbol) {
+          ty = global.ty.clone();
+          searching = false;
+        }
+      }
+    }
+
+    let mut variant: Option<u32> = Option.None;
+
+    for (let projection in place.projections) {
+      if (projection is .Variant { index }) {
+        variant = Option.Some { value: index };
+      }
+
+      if (projection is .Field { index }) {
+        ty = Option.unwrapOr(cx.fieldAt(ty.clone(), variant, index), IrType.Unit);
+        variant = Option.None;
+      }
+
+      if (projection is .Deref) {
+        ty = dereferenced(ty);
+      }
+
+      if (projection is .Index { local: _ }) {
+        ty = indexed(ty);
+      }
+    }
+
+    return ty;
+  }
+
+  // ----- building ----------------------------------------------------
+
+  let key(this, checked: CheckedProject, node: NodeId): NodeKey {
+    let module: View<ResolvedModule> = checked.resolved.modules[usize.fromLossy(u32.from(this.module))];
+
+    return module.key(node);
+  }
+
+  let loc(mut this, checked: CheckedProject, mut cx: Lowerer, span: Span): Loc {
+    return cx.loc(checked, this.module, span);
+  }
+
+  let error(this, checked: CheckedProject, cx: Lowerer, span: Span, message: String): LowerError {
+    return LowerError {
+      range: Option.Some { value: cx.range(checked, this.module, span) };
+      message: message.clone();
+    };
+  }
+
+  let unsupported(this, checked: CheckedProject, cx: Lowerer, span: Span, what: str): LowerError {
+    return this.error(checked, cx, span, "{what} (not in the native backend yet)");
+  }
+
+  // An error from finding a symbol, placed at `span` when it has no
+  // place of its own.
+  let at(this, checked: CheckedProject, cx: Lowerer, span: Span, move error: LowerError): LowerError {
+    if (Option.isSome(error.range)) {
+      return error;
+    }
+
+    let message = error.message.clone();
+
+    if (message.contains("native backend yet")) {
+      return this.error(checked, cx, span, message);
+    }
+
+    return this.unsupported(checked, cx, span, message);
+  }
+
+  let irType(mut this, checked: CheckedProject, mut cx: Lowerer, ty: Type, span: Span): Lowered<IrType> {
+    let instantiated = checked.analysis.types.instantiate(ty, this.subst);
+    let lowered = cx.irType(checked, instantiated);
+
+    if (lowered is .Err { error: message }) {
+      return Result.Err { error: this.error(checked, cx, span, message.clone()) };
+    }
+
+    return Result.Ok { value: Result.unwrap(move lowered) };
+  }
+
+  // `Square.area` named as a value (03 §09.01): the function of the
+  // method's instance, made once per type argument list, or for an
+  // operation the compiler expands, the function holding its expansion
+  // (04 §11.02.11 "Function values").
+  let methodValue(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression, qualifier: Expression, name: str): Lowered<LowerValue> {
+    let mut owner: Option<SymbolKey> = Option.None;
+    let mut typeArguments: Vec<Type> = Vec.new();
+    let mut missing = String.from("a method of no type");
+    let declared = this.parameterType(checked, cx, qualifier);
+
+    if (declared is .Some { value: found }) {
+      missing = String.from("a method of a type with none");
+
+      if (found is .Named { key, arguments }) {
+        owner = Option.Some { value: Lowerer.unionOf(key.clone()) };
+        typeArguments = arguments.clone();
+      }
+      else {
+        owner = methodOwner(found.clone());
+      }
+    }
+    else {
+      owner = this.namedType(checked, cx, qualifier);
+    }
+
+    let .Some { value: ty } = owner else {
+      return Result.Err { error: this.error(checked, cx, expression.span, String.from(missing)) };
+    };
+
+    let isRepr =
+      isReprFunction(name)
+      && !OrderedMap.contains(cx.index.methods, (ty.clone(), String.from(name)));
+
+    Vec.extend(mut typeArguments, this.typeArguments(checked, this.key(checked, expression.id)));
+    let expands = expandsInPlace(cx, ty.clone(), name);
+
+    if (!isRepr && expands) {
+      let operation = this.operationValue(checked, mut cx, expression, ty.clone(), name, typeArguments.clone()) |> try;
+
+      if (operation is .Some { value: symbol }) {
+        return Result.Ok {
+          value: Option.Some {
+            value: Operand.Const { value: Constant.Function { symbol: symbol.clone() } };
+          };
+        };
+      }
+    }
+
+    if (isRepr || expands) {
+      let tyName = ty.name.clone();
+
+      return Result.Err {
+        error: this.unsupported(checked, cx, expression.span, "the compiler-known operation `{tyName}.{name}` as a value");
+      };
+    }
+
+    let picked = this.pickedTraitArguments(checked, expression);
+    let mut holder: Vec<Vec<Type>> = Vec.new();
+
+    if (picked is .Some { value: arguments }) {
+      Vec.push(mut holder, arguments.clone());
+    }
+
+    let wanted: Option<View<Vec<Type>>> = Vec.get(holder, 0usize);
+    let found = cx.implMethodSymbol(checked, ty.clone(), name, typeArguments.clone(), wanted);
+
+    if (found is .Err { error }) {
+      return Result.Err { error: this.at(checked, cx, expression.span, error.clone()) };
+    }
+
+    let symbol = Result.unwrap(move found);
+
+    return Result.Ok {
+      value: Option.Some { value: Operand.Const { value: Constant.Function { symbol: symbol } } };
+    };
+  }
+
+  // The trait arguments of the impl the checker picked for `callee`,
+  // where the type has several impls of one generic trait with the
+  // method (01 §05.04.04 "Choosing the impl").
+  let pickedTraitArguments(this, checked: CheckedProject, callee: Expression): Option<Vec<Type>> {
+    let types: View<TypeCheckOutput> = checked.analysis.types;
+
+    if (OrderedMap.get(types.methodCalls, this.key(checked, callee.id)) is .Some { value: call }) {
+      if (Vec.len(call.traitArguments) > 0usize) {
+        let mut arguments: Vec<Type> = Vec.new();
+
+        for (let argument in call.traitArguments) {
+          Vec.push(mut arguments, types.instantiate(argument, this.subst));
+        }
+
+        return Option.Some { value: arguments };
+      }
+    }
+
+    return Option.None;
+  }
+
+  // The type a type parameter's name stands for (`M` in `M.unit()`), in
+  // the instantiation being lowered.
+  let parameterType(this, checked: CheckedProject, cx: Lowerer, expression: Expression): Option<Type> {
+    let named: View<Expression> = withoutTurbofish(expression);
+
+    if (!(named.kind is .Name { name: _ })) {
+      return Option.None;
+    }
+
+    if (OrderedMap.get(checked.resolved.referenceIndex, this.key(checked, named.id)) is .Some { value: target }) {
+      if (target is .Local { name: _, declaration: _, node }) {
+        if (UnorderedMap.get(this.subst, node) is .Some { value: found }) {
+          return Option.Some { value: found.clone() };
+        }
+      }
+    }
+
+    return Option.None;
+  }
+
+  // The checker's type of a node, in the instantiation being lowered.
+  let checkedType(this, checked: CheckedProject, cx: Lowerer, node: NodeKey): Option<Type> {
+    if (UnorderedMap.get(cx.index.types, node) is .Some { value: ty }) {
+      return Option.Some { value: checked.analysis.types.instantiate(ty, this.subst) };
+    }
+
+    return Option.None;
+  }
+
+  // The type arguments a generic use at `node` (`id` in `id(x)`) gives
+  // its parameters, in order, in the instantiation being lowered.
+  let typeArguments(this, checked: CheckedProject, node: NodeKey): Vec<Type> {
+    let mut arguments: Vec<Type> = Vec.new();
+
+    if (OrderedMap.get(checked.analysis.types.typeArguments, node) is .Some { value: found }) {
+      for (let entry in found) {
+        if (entry is (_, ty)) {
+          Vec.push(mut arguments, checked.analysis.types.instantiate(ty, this.subst));
+        }
+      }
+    }
+
+    return arguments;
+  }
+
+  // The variant a literal builds when the checker typed it as a union
+  // with that literal variant (`let word: Keyword = "ship";`): the
+  // variant's name is the literal's text, its sign included
+  // (06 §15.05).
+  let literalVariant(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression): Lowered<Option<String>> {
+    let kind: View<ExpressionKind> = expression.kind;
+    let text = literalText(kind);
+
+    let .Some { value: written } = text else { return Result.Ok { value: Option.None }; };
+    let node = this.key(checked, expression.id);
+
+    if (!(this.checkedType(checked, cx, node) is .Some { value: Type.Named { key: _, arguments: _ } })) {
+      return Result.Ok { value: Option.None };
+    }
+
+    let ty = this.typeOf(checked, mut cx, expression) |> try;
+
+    if (Option.isSome(cx.variant(ty, written))) {
+      return Result.Ok { value: Option.Some { value: written } };
+    }
+
+    return Result.Ok { value: Option.None };
+  }
+
+  // The checker's type of an expression.
+  let typeOf(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression): Lowered<IrType> {
+    let node = this.key(checked, expression.id);
+    let found = this.checkedType(checked, cx, node);
+
+    if (found is .Some { value: ty }) {
+      return this.irType(checked, mut cx, ty.clone(), expression.span);
+    }
+
+    return Result.Err {
+      error: this.error(checked, cx, expression.span, String.from("an expression with no checked type"));
+    };
+  }
+
+  let local(mut this, move ty: IrType, move name: Option<String>): u32 {
+    Vec.push(mut this.locals, Local { ty: ty; name: name });
+
+    return u32.fromLossy(Vec.len(this.locals)) - 1u32;
+  }
+
+  let newBlock(mut this): u32 {
+    Vec.push(mut this.blocks, Building { statements: Vec.new(); terminator: Option.None });
+
+    return u32.fromLossy(Vec.len(this.blocks)) - 1u32;
+  }
+
+  let switchTo(mut this, block: u32): unit {
+    this.current = block;
+  }
+
+  let assign(mut this, move place: IrPlace, move rvalue: Rvalue, loc: Loc): unit {
+    this.statementKind(StatementKind.Assign { place: place; value: rvalue }, loc);
+  }
+
+  let statementKind(mut this, move kind: StatementKind, loc: Loc): unit {
+    let current = usize.fromLossy(this.current);
+
+    Vec.push(mut this.blocks[current].statements, IrStatement {
+      kind: kind;
+      loc: Option.Some { value: loc };
+    });
+  }
+
+  let terminate(mut this, move kind: TerminatorKind, loc: Loc): unit {
+    let current = usize.fromLossy(this.current);
+
+    this.blocks[current].terminator = Option.Some {
+      value: IrTerminator { kind: kind; loc: Option.Some { value: loc } };
+    };
+  }
+
+  let goto(mut this, target: u32, loc: Loc): unit {
+    this.terminate(TerminatorKind.Goto { target: target }, loc);
+  }
+
+  // A fresh temporary holding `rvalue`: read by copy when its type is
+  // copied, and otherwise moved out of, and owned until the statement
+  // ends.
+  let temp(mut this, cx: Lowerer, move ty: IrType, move rvalue: Rvalue, loc: Loc): Operand {
+    let local = this.local(move ty, Option.None);
+    this.assign(IrPlace.ofLocal(local), move rvalue, loc);
+
+    return this.hold(cx, local);
+  }
+
+  // The operand that reads a fresh local: a scalarCopy, or a move of a
+  // temporary that is owned until the statement ends.
+  let hold(mut this, cx: Lowerer, local: u32): Operand {
+    if (cx.isCopy(this.locals[usize.fromLossy(local)].ty.clone())) {
+      return Operand.Copy { place: IrPlace.ofLocal(local) };
+    }
+
+    this.own(cx, local, false);
+
+    return Operand.Move { place: IrPlace.ofLocal(local) };
+  }
+
+  // The value at `place`, of type `ty`, copied or moved into a
+  // temporary.
+  let read(mut this, cx: Lowerer, move place: IrPlace, move ty: IrType, loc: Loc): Operand {
+    if (cx.isCopy(ty.clone())) {
+      return this.temp(cx, move ty, Rvalue.Use { operand: Operand.Copy { place: place } }, loc);
+    }
+
+    // Moving `*b` out of a box moves the box, then frees its memory
+    // (02 §07.06): the box goes to a local no drop sees. A box in an
+    // arena leaves its memory to the arena.
+    let count = Vec.len(place.projections);
+
+    if (count > 0usize && place.projections[count - 1usize] is .Deref) {
+      let mut boxed = IrPlace { root: place.root.clone(); projections: Vec.new() };
+      let mut index = 0usize;
+
+      while (index < count - 1usize) {
+        Vec.push(mut boxed.projections, place.projections[index].clone());
+        index = index + 1usize;
+      }
+
+      let boxType = this.placeType(cx, boxed.clone());
+      let global = boxType is .Box { value: _ };
+      let arena = boxType is .ArenaBox { value: _ };
+
+      if (global || arena) {
+        let holder = this.local(boxType.clone(), Option.None);
+
+        this.assign(IrPlace.ofLocal(holder), Rvalue.Use {
+          operand: Operand.Move { place: boxed };
+        }, loc);
+
+        let mut inner = IrPlace.ofLocal(holder);
+        Vec.push(mut inner.projections, IrProjection.Deref);
+
+        let value = this.temp(cx, move ty, Rvalue.Use {
+          operand: Operand.Move { place: inner };
+        }, loc);
+
+        if (global) {
+          this.statementKind(StatementKind.Free { place: IrPlace.ofLocal(holder) }, loc);
+        }
+
+        return value;
+      }
+    }
+
+    return this.temp(cx, move ty, Rvalue.Use { operand: Operand.Move { place: place } }, loc);
+  }
+
+  // Ends the current block with an abort when `condition` holds, and
+  // carries on in a new block when it doesn't.
+  let abortIf(mut this, move condition: Operand, abort: AbortKind, loc: Loc): unit {
+    let fail = this.newBlock();
+    let next = this.newBlock();
+
+    this.terminate(TerminatorKind.Branch {
+      condition: condition;
+      then: fail;
+      otherwise: next;
+    }, loc);
+
+    this.switchTo(fail);
+    this.terminate(TerminatorKind.Abort { kind: abort.clone() }, loc);
+    this.switchTo(next);
+  }
+
+  // ----- statements --------------------------------------------------
+
+  // Lowers a block in its own scope; its value is the tail's, or unit.
+  // Each statement's temporaries are dropped when it ends, the tail's
+  // after it, then the block's locals, last first.
+  let block(mut this, checked: CheckedProject, mut cx: Lowerer, block: Block): Lowered<LowerValue> {
+    let scope = Vec.len(this.stack);
+    let loc = this.loc(checked, mut cx, block.span);
+
+    for (let statement in block.statements) {
+      let mark = Vec.len(this.stack);
+      let live = this.statement(checked, mut cx, statement) |> try;
+      this.endStatement(mark, loc);
+
+      if (!live) {
+        let _ = this.splitStack(scope);
+
+        return Result.Ok { value: Option.None };
+      }
+    }
+
+    let mark = Vec.len(this.stack);
+    let mut value: LowerValue = Option.Some { value: Operand.Const { value: Constant.Unit } };
+
+    if (block.tail is .Some { value: tail }) {
+      value = this.expression(checked, mut cx, tail) |> try;
+    }
+
+    let .Some { value: produced } = value else {
+      let _ = this.splitStack(scope);
+
+      return Result.Ok { value: Option.None };
+    };
+
+    let kept = this.detach(cx, move produced, loc);
+    this.endStatement(mark, loc);
+    this.closeScope(scope, loc);
+
+    return Result.Ok { value: Option.Some { value: this.attach(cx, move kept) } };
+  }
+
+  // Lowers a statement; `false` when it diverged.
+  let statement(mut this, checked: CheckedProject, mut cx: Lowerer, statement: Statement): Lowered<bool> {
+    if (statement is .Binding { binding }) {
+      return this.binding(checked, mut cx, binding);
+    }
+
+    if (statement is .Function { function }) {
+      let parent = this.symbol.clone();
+      cx.declareNested(checked, this.module, function, parent, this.subst.clone());
+
+      return Result.Ok { value: true };
+    }
+
+    if (statement is .Return { value, span }) {
+      return this.returnStatement(checked, mut cx, value, span);
+    }
+
+    // The value, then the place; the old value is dropped before the new one
+    // is stored.
+    if (statement is .Assignment { target, value, span }) {
+      return this.assignment(checked, mut cx, target, value, span);
+    }
+
+    if (statement is .CompoundAssignment { operator, target, value, span }) {
+      return this.compound(checked, mut cx, operator, target, value, span);
+    }
+
+    if (statement is .Expression { expression, discarded: _, span: _ }) {
+      let value = this.expression(checked, mut cx, expression) |> try;
+
+      return Result.Ok { value: Option.isSome(value) };
+    }
+
+    if (statement is .Unsafe { block, span: _ }) {
+      let value = this.block(checked, mut cx, block) |> try;
+
+      return Result.Ok { value: Option.isSome(value) };
+    }
+
+    if (statement is .If { condition, thenBlock, elseBlock, span }) {
+      return this.ifStatement(checked, mut cx, condition, thenBlock, elseBlock, span);
+    }
+
+    if (statement is .While { condition, body, span }) {
+      let loc = this.loc(checked, mut cx, span);
+      let header = this.newBlock();
+      this.goto(header, loc);
+      this.switchTo(header);
+
+      return this.loopRest(checked, mut cx, condition, body, Option.None, loc);
+    }
+
+    // The loop's binding lives until the loop ends.
+    if (statement is .ForC { statement: each }) {
+      return this.forCStatement(checked, mut cx, each);
+    }
+
+    if (statement is .ForEach { bindingId, binding, bindingSpan: _, mutable: _, iterable, body, isParallel, span }) {
+      if (isParallel) {
+        return this.parallelFor(checked, mut cx, bindingId, binding, iterable, body, span);
+      }
+
+      return this.forRange(checked, mut cx, bindingId, binding, iterable, body, span);
+    }
+
+    let .Destructure { pattern, value, span } = statement else { panic("a statement of no kind"); };
+
+    return this.destructure(checked, mut cx, pattern, value, span);
+  }
+
+  let returnStatement(mut this, checked: CheckedProject, mut cx: Lowerer, value: Option<Box<Expression>>, span: Span): Lowered<bool> {
+    let mut operand: Operand = Operand.Const { value: Constant.Unit };
+
+    if (value is .Some { value: written }) {
+      let evaluated = this.expression(checked, mut cx, written) |> try;
+      let .Some { value: found } = evaluated else { return Result.Ok { value: false }; };
+      operand = found;
+    }
+
+    let loc = this.loc(checked, mut cx, span);
+    this.ret(cx, move operand, loc);
+
+    return Result.Ok { value: false };
+  }
+
+  let assignment(mut this, checked: CheckedProject, mut cx: Lowerer, target: Expression, value: Expression, span: Span): Lowered<bool> {
+    let evaluated = this.expression(checked, mut cx, value) |> try;
+    let .Some { value: operand } = evaluated else { return Result.Ok { value: false }; };
+    let flattened = this.flattenedAssign(checked, mut cx, target, operand.clone(), span) |> try;
+
+    if (flattened) {
+      return Result.Ok { value: true };
+    }
+
+    let mut place = this.target(checked, mut cx, target) |> try;
+    let loc = this.loc(checked, mut cx, span);
+    let placed = this.placeType(cx, place.clone());
+
+    // A whole `mut this` is the value its reference points at.
+    if (placed is .Ptr { mutable: true, target: pointee }) {
+      let written = this.typeOf(checked, mut cx, target) |> try;
+
+      if (pointee == written) {
+        Vec.push(mut place.projections, IrProjection.Deref);
+      }
+    }
+
+    if (cx.module.needsDrop(this.placeType(cx, place.clone()))) {
+      this.pushDrop(place.clone(), loc);
+    }
+
+    this.assign(move place, Rvalue.Use { operand: operand }, loc);
+
+    return Result.Ok { value: true };
+  }
+
+  let ifStatement(mut this, checked: CheckedProject, mut cx: Lowerer, condition: Expression, thenBlock: Block, elseBlock: Option<Box<Block>>, span: Span): Lowered<bool> {
+    let loc = this.loc(checked, mut cx, span);
+    let branches = this.branchBlocks(checked, mut cx, condition, loc) |> try;
+    let .Some { value: pair } = branches else { return Result.Ok { value: false }; };
+    let (then, otherwise) = pair;
+    let mut join: Option<u32> = Option.None;
+    this.switchTo(then);
+    let inThen = this.block(checked, mut cx, thenBlock) |> try;
+
+    if (Option.isSome(inThen)) {
+      this.join(mut join, loc);
+    }
+
+    this.switchTo(otherwise);
+    let mut reaches = true;
+
+    if (elseBlock is .Some { value: block }) {
+      let inElse = this.block(checked, mut cx, block) |> try;
+      reaches = Option.isSome(inElse);
+    }
+
+    if (reaches) {
+      this.join(mut join, loc);
+    }
+
+    return Result.Ok { value: this.continueAt(join) };
+  }
+
+  let forCStatement(mut this, checked: CheckedProject, mut cx: Lowerer, each: ForCStatement): Lowered<bool> {
+    let scope = Vec.len(this.stack);
+    let loc = this.loc(checked, mut cx, each.span);
+    let bound = this.binding(checked, mut cx, each.binding) |> try;
+
+    if (!bound) {
+      let _ = this.splitStack(scope);
+
+      return Result.Ok { value: false };
+    }
+
+    let header = this.newBlock();
+    this.goto(header, loc);
+    this.switchTo(header);
+
+    let reaches = this.loopRest(checked, mut cx, each.condition, each.body, Option.Some {
+      value: each;
+    }, loc) |> try;
+
+    if (reaches) {
+      this.closeScope(scope, loc);
+    }
+    else {
+      let _ = this.splitStack(scope);
+    }
+
+    return Result.Ok { value: reaches };
+  }
+
+  // Ends the current block with a jump to `join`, made on first use.
+  let join(mut this, mut join: Option<u32>, loc: Loc): unit {
+    let mut target = 0u32;
+
+    if (join is .Some { value: made }) {
+      target = made;
+    }
+    else {
+      target = this.newBlock();
+      join = Option.Some { value: target };
+    }
+
+    this.goto(target, loc);
+  }
+
+  // Continues in `join`; `false` when no path reached it.
+  let continueAt(mut this, join: Option<u32>): bool {
+    if (join is .Some { value: target }) {
+      this.switchTo(target);
+
+      return true;
+    }
+
+    return false;
+  }
+
+  // A loop from its header block on: the condition, the body, a C-style
+  // loop's update, and the jump back.
+  let loopRest(mut this, checked: CheckedProject, mut cx: Lowerer, condition: Expression, body: Block, each: Option<View<ForCStatement>>, loc: Loc): Lowered<bool> {
+    let header = this.current;
+    let mark = Vec.len(this.stack);
+    let tested = this.expression(checked, mut cx, condition) |> try;
+
+    let .Some { value: holds } = tested else {
+      let _ = this.splitStack(mark);
+
+      return Result.Ok { value: false };
+    };
+
+    this.endStatement(mark, loc);
+    let inside = this.newBlock();
+    let exit = this.newBlock();
+    this.terminate(TerminatorKind.Branch { condition: holds; then: inside; otherwise: exit }, loc);
+    this.switchTo(inside);
+    let ran = this.block(checked, mut cx, body) |> try;
+
+    if (Option.isSome(ran)) {
+      let updateMark = Vec.len(this.stack);
+      let updated = this.loopUpdate(checked, mut cx, each, loc) |> try;
+
+      if (updated) {
+        this.endStatement(updateMark, loc);
+        this.goto(header, loc);
+      }
+      else {
+        let _ = this.splitStack(updateMark);
+      }
+    }
+
+    this.switchTo(exit);
+
+    return Result.Ok { value: true };
+  }
+
+  // A C-style loop's update; `false` when it diverged.
+  let loopUpdate(mut this, checked: CheckedProject, mut cx: Lowerer, each: Option<View<ForCStatement>>, loc: Loc): Lowered<bool> {
+    let .Some { value: step } = each else { return Result.Ok { value: true }; };
+
+    if (step.updateOperator is .Some { value: operator }) {
+      return this.compound(checked, mut cx, operator, step.updateTarget, step.updateValue, step.span);
+    }
+
+    let evaluated = this.expression(checked, mut cx, step.updateValue) |> try;
+    let .Some { value: operand } = evaluated else { return Result.Ok { value: false }; };
+    let place = this.target(checked, mut cx, step.updateTarget) |> try;
+
+    if (cx.module.needsDrop(this.placeType(cx, place.clone()))) {
+      this.pushDrop(place.clone(), loc);
+    }
+
+    this.assign(move place, Rvalue.Use { operand: operand }, loc);
+
+    return Result.Ok { value: true };
+  }
+
+  // `for (let i in a..b)`: `a` then `b` once, each a `usize`, and the
+  // body for every index from `a` up to `b`.
+  let forRange(mut this, checked: CheckedProject, mut cx: Lowerer, bindingId: NodeId, name: str, iterable: Expression, body: Block, span: Span): Lowered<bool> {
+    let kind: View<ExpressionKind> = iterable.kind;
+
+    let .Range { start, end } = kind else {
+      return this.forEach(checked, mut cx, bindingId, name, iterable, body, span);
+    };
+
+    let lowValue = this.expression(checked, mut cx, start) |> try;
+    let .Some { value: low } = lowValue else { return Result.Ok { value: false }; };
+    let highValue = this.expression(checked, mut cx, end) |> try;
+    let .Some { value: high } = highValue else { return Result.Ok { value: false }; };
+    let loc = this.loc(checked, mut cx, span);
+    let size = usizeType();
+    let index = this.local(size.clone(), Option.None);
+    this.assign(IrPlace.ofLocal(index), Rvalue.Use { operand: low }, loc);
+    let header = this.newBlock();
+    this.goto(header, loc);
+    this.switchTo(header);
+
+    let more = this.temp(cx, IrType.Bool, Rvalue.Compare {
+      op: CmpOp.Lt;
+      left: Operand.Copy { place: IrPlace.ofLocal(index) };
+      right: high;
+    }, loc);
+
+    let inside = this.newBlock();
+    let exit = this.newBlock();
+    this.terminate(TerminatorKind.Branch { condition: more; then: inside; otherwise: exit }, loc);
+    this.switchTo(inside);
+    let variable = this.local(move size, Option.Some { value: String.from(name) });
+    let key = this.key(checked, bindingId);
+    let _ = UnorderedMap.insert(mut this.vars, key, variable);
+
+    this.assign(IrPlace.ofLocal(variable), Rvalue.Use {
+      operand: Operand.Copy { place: IrPlace.ofLocal(index) };
+    }, loc);
+
+    let ran = this.block(checked, mut cx, body) |> try;
+
+    if (Option.isSome(ran)) {
+      // The index is below `b`, so adding one never overflows.
+      this.assign(IrPlace.ofLocal(index), Rvalue.Binary {
+        op: BinOp.Add;
+        left: Operand.Copy { place: IrPlace.ofLocal(index) };
+        right: Operand.Const { value: Constant.Int { value: 1i128; kind: IntKind.Usize } };
+      }, loc);
+
+      this.goto(header, loc);
+    }
+
+    this.switchTo(exit);
+
+    return Result.Ok { value: true };
+  }
+
+  // `let name = value;`, or a borrowing `let`, whose temporary lives
+  // until the scope ends.
+  let binding(mut this, checked: CheckedProject, mut cx: Lowerer, binding: Binding): Lowered<bool> {
+    let loc = this.loc(checked, mut cx, binding.span);
+    let byValue = binding.mode == BindingMode.Value;
+
+    if (byValue) {
+      let done = this.sequenceBinding(checked, mut cx, binding.id, binding.value) |> try;
+
+      if (done is .Some { value: finished }) {
+        return Result.Ok { value: finished };
+      }
+    }
+
+    let mut value: LowerValue = Option.None;
+
+    if (byValue) {
+      value = this.expression(checked, mut cx, binding.value) |> try;
+    }
+    else {
+      value = this.borrow(checked, mut cx, binding.value, binding.mode
+        == BindingMode.MutableBorrow, true, loc) |> try;
+    }
+
+    let .Some { value: operand } = value else { return Result.Ok { value: false }; };
+    let key = this.key(checked, binding.id);
+    let ty = this.bindingType(checked, mut cx, key, binding) |> try;
+    let local = this.local(move ty, Option.Some { value: binding.name.clone() });
+    let _ = UnorderedMap.insert(mut this.vars, key, local);
+    this.assign(IrPlace.ofLocal(local), Rvalue.Use { operand: operand }, loc);
+    this.own(cx, local, true);
+
+    return Result.Ok { value: true };
+  }
+
+  // The type of a binding's local: the checker's, else its value's.
+  let bindingType(mut this, checked: CheckedProject, mut cx: Lowerer, key: NodeKey, binding: Binding): Lowered<IrType> {
+    let found = this.checkedType(checked, cx, key);
+
+    if (found is .Some { value: ty }) {
+      return this.irType(checked, mut cx, ty.clone(), binding.span);
+    }
+
+    return this.typeOf(checked, mut cx, binding.value);
+  }
+
+  // `target op= value`: the value first, then the target's current
+  // value, as the interpreter evaluates it; an abort points at `value`.
+  let compound(mut this, checked: CheckedProject, mut cx: Lowerer, op: BinaryOperator, target: Expression, value: Expression, span: Span): Lowered<bool> {
+    let evaluated = this.expression(checked, mut cx, value) |> try;
+    let .Some { value: right } = evaluated else { return Result.Ok { value: false }; };
+    let place = this.target(checked, mut cx, target) |> try;
+    let ty = this.typeOf(checked, mut cx, target) |> try;
+    let loc = this.loc(checked, mut cx, span);
+    // A user type's `addAssign(this: &mut Self, other)` and the like.
+    let (inner, innerType) = this.derefAll(place.clone(), ty.clone());
+
+    if (innerType is .Named { index: _ }) {
+      let method = op.traitMethod(true);
+
+      if (Option.isNone(method)) {
+        return Result.Err {
+          error: this.unsupported(checked, cx, span, "a compound assignment operator");
+        };
+      }
+
+      let name = String.from(Option.unwrap(method));
+
+      let receiver = this.temp(cx, IrType.pointer(true, innerType.clone()), Rvalue.Ref {
+        mutable: true;
+        place: inner;
+      }, loc);
+
+      let done = this.operatorMethod(checked, mut cx, target, target, name, Vec.from([
+        receiver.clone(),
+        right.clone(),
+      ]), IrType.Unit, loc) |> try;
+
+      return Result.Ok { value: Option.isSome(done) };
+    }
+
+    let left = this.temp(cx, ty.clone(), Rvalue.Use {
+      operand: Operand.Copy { place: place.clone() };
+    }, loc);
+
+    let at = this.loc(checked, mut cx, value.span);
+    let result = this.arithmetic(cx, op, move ty, move left, move right, at);
+    this.assign(move place, Rvalue.Use { operand: result }, loc);
+
+    return Result.Ok { value: true };
+  }
+
+  // The place an assignment writes.
+  let target(mut this, checked: CheckedProject, mut cx: Lowerer, target: Expression): Lowered<IrPlace> {
+    let outer = this.writing;
+    this.writing = true;
+    let placed = this.place(checked, mut cx, target);
+    this.writing = outer;
+    let found = placed |> try;
+
+    if (found is .Some { value: pair }) {
+      let (place, _) = pair.clone();
+
+      return Result.Ok { value: place };
+    }
+
+    return Result.Err {
+      error: this.unsupported(checked, cx, target.span, "an assignment to a temporary");
+    };
+  }
+}
+
+// A global as a place.
+let globalPlace(symbol: String): IrPlace {
+  return IrPlace { root: Root.Global { symbol: symbol.clone() }; projections: Vec.new() };
+}
+
+// Whether a value of this type is a number, a `bool` or a `char`.
+let isScalar(ty: IrType): bool {
+  return ty is .Bool || ty is .Char || ty is .Int { kind: _ } || ty is .Float { kind: _ };
+}
+
+// A type without the references around it.
+let withoutReferences(ty: Type): Type {
+  if (ty is .Reference { mutable: _, target }) {
+    return withoutReferences(target);
+  }
+
+  return ty.clone();
+}
+
+// What a dereference of a value of type `ty` gives.
+let dereferenced(ty: IrType): IrType {
+  if (ty is .Ptr { mutable: _, target }) {
+    return target.clone();
+  }
+
+  if (ty is .Box { value }) {
+    return value.clone();
+  }
+
+  if (ty is .ArenaBox { value }) {
+    return value.clone();
+  }
+
+  return ty.clone();
+}
+
+// What an index into a value of type `ty` gives.
+let indexed(ty: IrType): IrType {
+  if (ty is .Array { element, length: _ }) {
+    return element.clone();
+  }
+
+  if (ty is .Slice { element }) {
+    return element.clone();
+  }
+
+  if (ty is .Buffer { element }) {
+    return element.clone();
+  }
+
+  if (ty is .ArenaBuffer { element }) {
+    return element.clone();
+  }
+
+  if (ty is .Str) {
+    return IrType.Int { kind: IntKind.U8 };
+  }
+
+  return ty.clone();
+}
+
+// The text of a literal, or of a negated number literal, with its sign.
+let literalText(kind: ExpressionKind): Option<String> {
+  if (kind is .Literal { literal }) {
+    return Option.Some { value: literal.sourceText() };
+  }
+
+  if (kind is .Unary { operator, operand }) {
+    if (operator is .Negative) {
+      let inner: View<ExpressionKind> = operand.kind;
+
+      if (inner is .Literal { literal }) {
+        if (literal is .Integer { text }) {
+          let raw = text.clone();
+
+          return Option.Some { value: "-{raw}" };
+        }
+
+        if (literal is .Float { text }) {
+          let raw = text.clone();
+
+          return Option.Some { value: "-{raw}" };
+        }
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// The conversions to and from a type's representation, which a type may
+// declare itself.
+let isReprFunction(name: str): bool { return name == "toRepr" || name == "tryFromRepr"; }

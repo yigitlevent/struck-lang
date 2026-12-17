@@ -7,12 +7,22 @@ import typecheck(checkTypes);
 // The check the stages' tests share: a project written to a fresh folder,
 // resolved and taken through every check of `driver:analyze`.
 
-// A fresh, empty project folder named for `text`, the project's sources.
+// A fresh, empty project folder named for `text`, the project's sources, and
+// the process: tests that run at once, each a process of its own, may check
+// the same text.
 export let freshRoot(text: str): String {
-  let root = Directory.temporary().join("struck-check-{hashText(text)}").text;
+  let root = Directory.temporary().join("struck-check-{hashText(text)}-{processName()}").text;
   let _ = Directory.remove(root);
   let _ = Directory.create(root);
   return root;
+}
+
+// The number of this process, or `0` on a system with no `/proc`.
+let processName(): String {
+  return match (Path.of("/proc/self").canonical()) {
+    | Ok { value }     => { Option.unwrapOr(value.fileName(), String.from("0")) }
+    | Err { error: _ } => { String.from("0") }
+  };
 }
 
 // Writes `text` to `path` below `root`, making the folders on the way.
@@ -78,7 +88,10 @@ export let analyzeSource(types: str, source: str): DriverAnalysis {
 // `analyzeSource` for a program whose resolution gives one expected
 // `allowed` code.
 export let analyzeSourceAllowing(types: str, source: str, allowed: str): DriverAnalysis {
-  return analyzeRootAllowing(mainRoot(types, source), allowed);
+  let root = mainRoot(types, source);
+  let found = analyzeRootAllowing(root, allowed);
+  let _ = Directory.remove(root);
+  return found;
 }
 
 // `analyzeSource` for the project at `root`.
@@ -108,7 +121,9 @@ export let analyzeResolved(move project: ResolvedProject): DriverAnalysis {
 // The effects pass's output on the project of `types` and `source`, its
 // diagnostics replaced by every stage's, sorted; the project must resolve.
 export let effectsOf(types: str, source: str): EffectsResult {
-  let mut resolved = resolveRoot(mainRoot(types, source));
+  let root = mainRoot(types, source);
+  let mut resolved = resolveRoot(root);
+  let _ = Directory.remove(root);
 
   for (let diagnostic in resolved.diagnostics) {
     panic("the project does not resolve: {diagnostic.code} {diagnostic.message}");

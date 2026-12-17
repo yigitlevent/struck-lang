@@ -899,136 +899,6 @@ fn accepts_goldens_unchanged_when_the_prelude_moves() {
     assert_eq!(golden_text(&program.module), golden, "the golden moved");
 }
 
-/// The tests that sweep every fixture, sample or case, on the parallel
-/// runner: `scripts/quick.sh` skips them with `--skip sweep::`.
-mod sweep {
-    use super::*;
-
-    /// Each `name.sr`, with the schema in `name.srd` if there is one, lowers
-    /// to the IR in `name.ir`, which verifies and round-trips.
-    /// `STRUCK_BLESS=1` rewrites the goldens.
-    #[test]
-    fn accepts_source_programs_that_lower_to_their_ir_goldens() {
-        let bless = std::env::var("STRUCK_BLESS").ok().as_deref() == Some("1");
-        let mut sources: Vec<_> = std::fs::read_dir(golden_dir())
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| path.extension().is_some_and(|ext| ext == "sr"))
-            .collect();
-        sources.sort();
-        assert!(sources.len() >= 4, "the goldens are missing: {sources:?}");
-        crate::test_support::for_each_fixture(
-            &sources,
-            |source| source.display().to_string(),
-            |source| {
-                let text = std::fs::read_to_string(source).unwrap();
-                let program = match std::fs::read_to_string(source.with_extension("srd")) {
-                    Ok(schema) => {
-                        lower_project(&TempProject::with_files("lower", &schema, &text), "main")
-                    }
-                    Err(_) => lower_source(&text, "main"),
-                }
-                .unwrap_or_else(|error| panic!("{}: {error}", source.display()));
-                if let Err(errors) = crate::ir::verify(&program.module) {
-                    panic!(
-                        "{}: the lowered IR doesn't verify: {errors:?}",
-                        source.display()
-                    );
-                }
-                let printed = crate::ir::print_module(&program.module);
-                let reparsed = crate::ir::parse_module(&printed).unwrap();
-                assert_eq!(
-                    reparsed,
-                    program.module,
-                    "{}: the IR must round-trip",
-                    source.display()
-                );
-                let printed = golden_text(&program.module);
-                let golden = source.with_extension("ir");
-                if bless {
-                    std::fs::write(&golden, &printed).unwrap();
-                    return;
-                }
-                let expected = std::fs::read_to_string(&golden)
-                    .unwrap_or_else(|_| panic!("{} has no golden; bless it", source.display()));
-                assert_eq!(printed, expected, "{}: the IR changed", source.display());
-            },
-        );
-    }
-
-    #[test]
-    fn accepts_every_placeholder_sample_lowered() {
-        let failed: Vec<String> = crate::test_support::for_each_fixture(
-            PLACEHOLDER_SAMPLES,
-            |(ty, name, _)| format!("{ty}.{name}"),
-            |(ty, name, sample)| {
-                let project = TempProject::with_files(
-                    "placeholder",
-                    "type Item = { n: i64; } impl Item = { when Clone; }",
-                    &format!(
-                        "impl Item = {{ when Clone {{ let clone(this) {{ return Item {{ n: this.n; }}; }} }} }}\
-                         let main(): i64 {{\
-                           let mut v: Vec<i64> = Vec.new(); Vec.push(mut v, 1); Vec.push(mut v, 2);\
-                           let mut w: Vec<i64> = Vec.new(); Vec.push(mut w, 3);\
-                           let mut b: Vec<u8> = Vec.new(); Vec.push(mut b, 65);\
-                           let mut t: Table<Item> = Table.new(); Table.push(mut t, Item {{ n: 1; }});\
-                           {sample}\
-                           return 0;\
-                         }}"
-                    ),
-                );
-                // An asset for `Asset.bytes` to read (02 §08.02.03).
-                project.write(
-                    "struck.json",
-                    r#"{ "name": "placeholder", "version": "0.1.0", "assets": { "logo": "logo.bin" } }"#,
-                );
-                project.write_bytes("assets/logo.bin", &[1, 2, 3]);
-                lower_project(&project, "main")
-                    .err()
-                    .map(|error| format!("{ty}.{name}: {error}"))
-            },
-        )
-        .into_iter()
-        .flatten()
-        .collect();
-        assert!(failed.is_empty(), "each sample lowers {failed:#?}");
-    }
-
-    #[test]
-    fn accepts_move_analyses_that_agree_on_every_valid_fixture() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-        let mut sources = Vec::new();
-        let mut folders = vec![root.join("conformance"), root.join("benchmarks")];
-        while let Some(folder) = folders.pop() {
-            for entry in std::fs::read_dir(&folder).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    folders.push(path);
-                } else if path.ends_with("src/main.sr")
-                    && !path.to_string_lossy().contains("/invalid/")
-                {
-                    sources.push(path);
-                }
-            }
-        }
-        sources.sort();
-        let compared = crate::test_support::for_each_fixture(
-            &sources,
-            |source| source.display().to_string(),
-            |source| {
-                let project = source.parent().unwrap().parent().unwrap();
-                let differences = crosscheck::project_drop_disagreements(project)?;
-                assert!(differences.is_empty(), "{differences:#?}");
-                Some(())
-            },
-        )
-        .into_iter()
-        .flatten()
-        .count();
-        assert!(compared > 20, "only {compared} fixtures were compared");
-    }
-}
-
 // `String.len` of a `mut String` parameter reads the length of the view
 // the parameter lends (02 §07.03).
 #[test]
@@ -1131,4 +1001,243 @@ fn accepts_calling_eq_on_a_string_in_a_generic_body() {
         .err()
         .unwrap_or_default();
     assert!(errors.is_empty(), "the IR must verify: {errors:?}");
+}
+
+/// The tests that sweep every fixture, sample or case, on the parallel
+/// runner: `scripts/quick.sh` skips them with `--skip sweep::`.
+mod sweep {
+    use super::*;
+    use crate::driver::stage_compare::{
+        compare_projects, compare_stage, missing_counterparts, project_inputs, struck_compiler,
+        StageInput,
+    };
+
+    /// A project whose `main` runs `sample` over the values it names.
+    fn sample_project(sample: &str) -> TempProject {
+        let project = TempProject::with_files(
+            "placeholder",
+            "type Item = { n: i64; } impl Item = { when Clone; }",
+            &format!(
+                "impl Item = {{ when Clone {{ let clone(this) {{ return Item {{ n: this.n; }}; }} }} }}\
+                 let main(): i64 {{\
+                   let mut v: Vec<i64> = Vec.new(); Vec.push(mut v, 1); Vec.push(mut v, 2);\
+                   let mut w: Vec<i64> = Vec.new(); Vec.push(mut w, 3);\
+                   let mut b: Vec<u8> = Vec.new(); Vec.push(mut b, 65);\
+                   let mut t: Table<Item> = Table.new(); Table.push(mut t, Item {{ n: 1; }});\
+                   {sample}\
+                   return 0;\
+                 }}"
+            ),
+        );
+        // An asset for `Asset.bytes` to read (02 §08.02.03).
+        project.write(
+            "struck.json",
+            r#"{ "name": "placeholder", "version": "0.1.0", "assets": { "logo": "logo.bin" } }"#,
+        );
+        project.write_bytes("assets/logo.bin", &[1, 2, 3]);
+        project
+    }
+
+    /// Every test of the IR, lowering and the IR passes has a counterpart in
+    /// `compiler/tests/` (04 §11.01.01).
+    #[test]
+    fn accepts_a_struck_counterpart_of_every_ir_test() {
+        let pairs = [
+            (
+                include_str!("../ir/tests.rs"),
+                include_str!("../../compiler/tests/ir.tests.sr"),
+            ),
+            (
+                include_str!("tests.rs"),
+                include_str!("../../compiler/tests/lower.tests.sr"),
+            ),
+            (
+                include_str!("../opt/tests.rs"),
+                include_str!("../../compiler/tests/opt.tests.sr"),
+            ),
+        ];
+        let missing: Vec<String> = pairs
+            .iter()
+            .flat_map(|(rust, struck)| missing_counterparts(&[rust], &[struck]))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "tests with no Struck counterpart: {missing:?}"
+        );
+    }
+
+    /// The Struck IR parser, printer and verifier of `compiler/` (04
+    /// §11.01.01) give the text and the errors of these on every golden.
+    #[test]
+    fn accepts_the_struck_ir_equal_to_this_one() {
+        let Some(compiler) = struck_compiler() else {
+            return;
+        };
+        let mut inputs = Vec::new();
+        for folder in [golden_dir(), golden_dir().join("..")] {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().is_some_and(|ext| ext == "ir") {
+                    inputs.push(StageInput {
+                        name: path.display().to_string(),
+                        text: std::fs::read_to_string(&path).unwrap(),
+                        schema: false,
+                    });
+                }
+            }
+        }
+        assert!(inputs.len() > 20, "the goldens are missing");
+        let failures = compare_stage(&compiler.path, "ir", &inputs, |source| {
+            crate::driver::stage::stage_text("ir", source).unwrap()
+        });
+        assert!(
+            failures.is_empty(),
+            "the Struck IR text differs on {} of {} goldens:\n{}",
+            failures.len(),
+            inputs.len(),
+            failures.join("\n")
+        );
+    }
+
+    /// The Struck lowering of `compiler/` and its IR passes give the IR,
+    /// before and after optimization, of these on every conformance
+    /// fixture, package and example, on `compiler/`, and on the programs of
+    /// the goldens and the placeholder samples (04 §11.01.01).
+    #[test]
+    fn accepts_the_struck_lowering_equal_to_this_one() {
+        let Some(compiler) = struck_compiler() else {
+            return;
+        };
+        let mut projects: Vec<TempProject> = PLACEHOLDER_SAMPLES
+            .iter()
+            .map(|(_, _, sample)| sample_project(sample))
+            .collect();
+        for entry in std::fs::read_dir(golden_dir()).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|ext| ext == "sr") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                let schema = std::fs::read_to_string(path.with_extension("srd"));
+                projects.push(match schema {
+                    Ok(schema) => TempProject::with_files("lower", &schema, &text),
+                    Err(_) => TempProject::with_source("lower", &text),
+                });
+            }
+        }
+        let mut roots = project_inputs();
+        roots.extend(projects.iter().map(|project| project.path().to_owned()));
+        let failures = compare_projects(&compiler.path, "lower", &roots, |root| {
+            on_large_stack(|| crate::stage::lower_text(root))
+        });
+        assert!(
+            failures.is_empty(),
+            "the Struck lowering differs on {} of {} projects:\n{}",
+            failures.len(),
+            roots.len(),
+            failures.join("\n")
+        );
+    }
+
+    /// Each `name.sr`, with the schema in `name.srd` if there is one, lowers
+    /// to the IR in `name.ir`, which verifies and round-trips.
+    /// `STRUCK_BLESS=1` rewrites the goldens.
+    #[test]
+    fn accepts_source_programs_that_lower_to_their_ir_goldens() {
+        let bless = std::env::var("STRUCK_BLESS").ok().as_deref() == Some("1");
+        let mut sources: Vec<_> = std::fs::read_dir(golden_dir())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "sr"))
+            .collect();
+        sources.sort();
+        assert!(sources.len() >= 4, "the goldens are missing: {sources:?}");
+        crate::test_support::for_each_fixture(
+            &sources,
+            |source| source.display().to_string(),
+            |source| {
+                let text = std::fs::read_to_string(source).unwrap();
+                let program = match std::fs::read_to_string(source.with_extension("srd")) {
+                    Ok(schema) => {
+                        lower_project(&TempProject::with_files("lower", &schema, &text), "main")
+                    }
+                    Err(_) => lower_source(&text, "main"),
+                }
+                .unwrap_or_else(|error| panic!("{}: {error}", source.display()));
+                if let Err(errors) = crate::ir::verify(&program.module) {
+                    panic!(
+                        "{}: the lowered IR doesn't verify: {errors:?}",
+                        source.display()
+                    );
+                }
+                let printed = crate::ir::print_module(&program.module);
+                let reparsed = crate::ir::parse_module(&printed).unwrap();
+                assert_eq!(
+                    reparsed,
+                    program.module,
+                    "{}: the IR must round-trip",
+                    source.display()
+                );
+                let printed = golden_text(&program.module);
+                let golden = source.with_extension("ir");
+                if bless {
+                    std::fs::write(&golden, &printed).unwrap();
+                    return;
+                }
+                let expected = std::fs::read_to_string(&golden)
+                    .unwrap_or_else(|_| panic!("{} has no golden; bless it", source.display()));
+                assert_eq!(printed, expected, "{}: the IR changed", source.display());
+            },
+        );
+    }
+
+    #[test]
+    fn accepts_every_placeholder_sample_lowered() {
+        let failed: Vec<String> = crate::test_support::for_each_fixture(
+            PLACEHOLDER_SAMPLES,
+            |(ty, name, _)| format!("{ty}.{name}"),
+            |(ty, name, sample)| {
+                let project = sample_project(sample);
+                lower_project(&project, "main")
+                    .err()
+                    .map(|error| format!("{ty}.{name}: {error}"))
+            },
+        )
+        .into_iter()
+        .flatten()
+        .collect();
+        assert!(failed.is_empty(), "each sample lowers {failed:#?}");
+    }
+
+    #[test]
+    fn accepts_move_analyses_that_agree_on_every_valid_fixture() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let mut sources = Vec::new();
+        let mut folders = vec![root.join("conformance"), root.join("benchmarks")];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(&folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else if path.ends_with("src/main.sr")
+                    && !path.to_string_lossy().contains("/invalid/")
+                {
+                    sources.push(path);
+                }
+            }
+        }
+        sources.sort();
+        let compared = crate::test_support::for_each_fixture(
+            &sources,
+            |source| source.display().to_string(),
+            |source| {
+                let project = source.parent().unwrap().parent().unwrap();
+                let differences = crosscheck::project_drop_disagreements(project)?;
+                assert!(differences.is_empty(), "{differences:#?}");
+                Some(())
+            },
+        )
+        .into_iter()
+        .flatten()
+        .count();
+        assert!(compared > 20, "only {compared} fixtures were compared");
+    }
 }

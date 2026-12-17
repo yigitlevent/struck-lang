@@ -4,10 +4,16 @@ import driver:tree_text(quoted, treeText);
 import driver:type_text(effectsSections, ownershipSections, typecheckSections);
 import effects(checkEffects);
 import format(format);
+import ir:parse(parseModule);
+import ir:print(printModule);
+import ir:verify(verifyModule);
 import lexer(lex);
+import lower(lowerFrom, lowerTests);
+import opt(optimize);
 import ownership(analyzeSafety);
 import parser(parse);
 import parser:nesting(nestingDiagnostics);
+import project(testModule);
 import project:manifest(parseManifest);
 import project:packages(relativePath);
 import project:prelude(preludeModules);
@@ -31,6 +37,10 @@ export let stageText(stage: str, source: SourceFile): Option<String> {
 
   if (stage == "format") {
     return Option.Some { value: formatText(source) };
+  }
+
+  if (stage == "ir") {
+    return Option.Some { value: irText(source.text()) };
   }
 
   return Option.None;
@@ -403,6 +413,197 @@ export let checkText(root: String): String {
   let mut text = String.from(own);
   String.push(mut text, "prelude {lineCount(core)} {checksum(core)}\n");
   return text;
+}
+
+// The IR module `text` holds, as its printer writes it back and after every
+// IR pass, with what the verifier and the passes say.
+let irText(text: str): String {
+  return match (parseModule(text)) {
+    | Ok { value }  => { parsedText(move value) }
+    | Err { error } => { "error {error.text()}\n" }
+  };
+}
+
+let parsedText(move mut module: IrModule): String {
+  let mut printed = printModule(module);
+
+  if (verifiedText(mut printed, module)) {
+    optimizedText(mut printed, "module", mut module);
+  }
+
+  return printed;
+}
+
+// Adds `module` after every IR pass, its verifier errors and the passes'
+// remarks, one line each.
+let optimizedText(mut text: String, name: str, mut module: IrModule): unit {
+  let remarks = optimize(mut module, Passes.all());
+  String.push(mut text, "{name} optimized\n");
+  String.push(mut text, printModule(module));
+  verifiedText(mut text, module);
+
+  for (let remark in remarks) {
+    remarkText(mut text, remark);
+  }
+}
+
+let remarkText(mut text: String, remark: Remark): unit {
+  String.push(mut text, "remark {remark.pass} {remark.applied} {remark.function}");
+
+  if (remark.loc is .Some(loc)) {
+    String.push(mut text, " {loc.file}:{loc.start}..{loc.end}");
+  }
+
+  for (let check in remark.provenChecks) {
+    String.push(mut text, " bb{check}");
+  }
+
+  String.push(mut text, " {remark.message}\n");
+}
+
+// The IR of the project at `root` (04 §11.01.01) from its `main`, or from
+// its exports when it has none, then the IR of its tests: each as lowered
+// and after every pass, with what the verifier and the passes say.
+export let lowerText(root: String): String {
+  let project = match (loadProject(root)) {
+    | Ok { value }  => { value }
+    | Err { error } => { return "error {error.code()} {error.message()}\n"; }
+  };
+
+  let checked = checkProject(move project);
+  let mut errors: usize = 0;
+
+  for (let diagnostic in checked.analysis.diagnostics) {
+    if (diagnostic.severity == Severity.Error) {
+      errors = errors + 1;
+    }
+  }
+
+  if (errors > 0) {
+    return "errors {errors}\n";
+  }
+
+  let mut entry: Option<String> = Option.None;
+  let mut tests: Vec<SymbolKey> = Vec.new();
+
+  for (let module in checked.resolved.modules) {
+    let own = !module.sourcePath.startsWith("<core>/");
+    let tested = Vec.len(module.modulePath) > 0 && module.modulePath[0] == testModule();
+
+    for (let declaration in module.ast.declarations) {
+      if (declaration.kind is .Function { function }) {
+        if (own && function.name == "main") {
+          entry = Option.Some { value: String.from("main") };
+        }
+
+        if (tested && Option.isSome(function.testName)) {
+          let key = SymbolKey {
+            module: module.modulePath.clone();
+            name: function.name.clone();
+            kind: SymbolKind.Function;
+          };
+
+          Vec.push(mut tests, move key);
+        }
+      }
+    }
+  }
+
+  let mut text = String.new();
+  programText(mut text, "program", lowerFrom(checked, entry));
+
+  if (Vec.len(tests) > 0) {
+    programText(mut text, "tests", lowerTests(checked, tests));
+  }
+
+  return text;
+}
+
+let programText(mut text: String, name: str, move lowered: Lowered<Program>): unit {
+  match (lowered) {
+    | Ok { value }  => { loweredText(mut text, name, move value); }
+    | Err { error } => { String.push(mut text, "{name} error {error.text()}\n"); }
+  };
+}
+
+let loweredText(mut text: String, name: str, move mut program: Program): unit {
+  String.push(mut text, "{name}\n");
+  let entry: View<Option<String>> = program.entry;
+
+  if (entry is .Some(symbol)) {
+    String.push(mut text, "entry {symbol}\n");
+  }
+
+  for (let symbol in program.tests) {
+    String.push(mut text, "test {symbol}\n");
+  }
+
+  for (let imported in OrderedMap.entries(program.imports)) {
+    let symbol: View<String> = imported.key;
+    let at: View<SourceRange> = imported.value;
+    String.push(mut text, "import {symbol} {at.path}:{at.startByte}..{at.endByte}\n");
+  }
+
+  for (let dropped in program.localDrops) {
+    localDropText(mut text, dropped);
+  }
+
+  String.push(mut text, printModule(program.module));
+
+  if (!verifiedText(mut text, program.module)) {
+    return;
+  }
+
+  optimizedText(mut text, name, mut program.module);
+}
+
+// A named local at one of its drops, with the nodes that declare it.
+let localDropText(mut text: String, dropped: LowerLocalDrop): unit {
+  let at: View<SourceRange> = dropped.function;
+
+  let state = match (dropped.state) {
+    | Whole   => { "Whole" }
+    | Partial => { "Partial" }
+    | Moved   => { "Moved" }
+  };
+
+  String.push(mut text, "drop {dropped.name} {at.path}:{at.startByte}..{at.endByte} ");
+  String.push(mut text, "{dropped.generic} {dropped.calledOnce} {state}");
+
+  for (let key in dropped.declarations) {
+    String.push(mut text, " {u32.from(key.module)}:{u32.from(key.node)}");
+  }
+
+  String.push(mut text, "\n");
+}
+
+// Whether `module` verifies; its errors are added to `text`.
+let verifiedText(mut text: String, module: IrModule): bool {
+  return match (verifyModule(module)) {
+    | Ok => {
+        true
+      }
+    | Err { error } => {
+        for (let problem in error) {
+        String.push(mut text, "verify {verifyKindText(problem.kind)} {problem.text()}\n");
+      }
+
+        false
+      }
+  };
+}
+
+let verifyKindText(kind: VerifyErrorKind): str {
+  return match (kind) {
+    | UnknownName         => { "UnknownName" }
+    | DuplicateName       => { "DuplicateName" }
+    | TypeMismatch        => { "TypeMismatch" }
+    | BadProjection       => { "BadProjection" }
+    | UseBeforeDefinition => { "UseBeforeDefinition" }
+    | UseAfterMove        => { "UseAfterMove" }
+    | InvalidWrite        => { "InvalidWrite" }
+    | Malformed           => { "Malformed" }
+  };
 }
 
 // The project loader's text for the project at `root`: its modules,

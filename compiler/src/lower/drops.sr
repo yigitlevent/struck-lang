@@ -1,0 +1,1031 @@
+// Drop elaboration (04 §11.02): lowering drops every value its owner
+// owned when the owner's statement, scope or function ends; this pass
+// decides, for each drop, what is still there.
+//
+// A move path is a local followed by field and variant projections, and
+// dereferences of boxes, whose type has a destructor somewhere. A forward
+// dataflow finds, before each drop, which paths may be initialized and
+// which may not be. A drop of a path that is surely there stays; one of a
+// path that surely isn't goes; one of a path that is there on some paths
+// only is guarded by a flag the function keeps up to date. When part of a
+// value was moved out, its drop opens up: its remaining fields are dropped
+// one by one, last declared first, and a union's are dropped for the
+// variant it holds; a box whose value was moved out of in part drops the
+// rest and is freed.
+
+// Rewrites `function`'s drops as the module's types need.
+//
+// Returns each drop of a whole local in reachable code, with what the
+// dataflow found there, for the comparison with the ownership pass.
+export let elaborate(module: IrModule, mut function: IrFunction): Result<Vec<(u32, DropState)>, String> {
+  let mut found: Vec<(u32, DropState)> = Vec.new();
+  let paths = Paths.collect(module, function);
+
+  if (Vec.len(paths.list) == 0) {
+    return Result.Ok { value: found };
+  }
+
+  let entry = paths.dataflow(function);
+  // First the flags the drops need, then the rewrite that keeps them.
+  let mut flags: OrderedSet<usize> = OrderedSet.new();
+
+  for (let index in 0..Vec.len(function.blocks)) {
+    let block: View<IrBlock> = function.blocks[index];
+    let mut state = paths.unreachable();
+
+    if (entry[index] is .Some { value: reached }) {
+      state = reached.clone();
+    }
+
+    for (let statement in block.statements) {
+      let kind: View<StatementKind> = statement.kind;
+
+      if (kind is .Drop { place }) {
+        if (paths.find(place) is .Some { value: path }) {
+          let planned = paths.plan(module, path, state.clone(), mut flags);
+
+          if (planned is .Err { error }) {
+            return Result.Err { error: error.clone() };
+          }
+
+          let (keyLocal, keySteps) = paths.list[path].clone();
+
+          if (Option.isSome(entry[index]) && Vec.len(keySteps) == 0) {
+            Vec.push(mut found, (keyLocal, paths.dropState(path, state.clone())));
+          }
+        }
+      }
+
+      paths.statement(mut state, statement.kind);
+    }
+  }
+
+  let blockCount = Vec.len(function.blocks);
+
+  let mut rewrite = Rewrite {
+    flags: OrderedMap.new();
+    locals: Mem.replace(mut function.locals, Vec.new());
+    blocks: Vec.new();
+    current: 0usize;
+    statements: Vec.new();
+  };
+
+  for (let path in OrderedSet.items(flags)) {
+    Vec.push(mut rewrite.locals, Local { ty: IrType.Bool; name: Option.None });
+
+    let flag = u32.fromLossy(Vec.len(rewrite.locals)) - 1u32;
+    let _ = OrderedMap.insert(mut rewrite.flags, path.clone(), flag);
+  }
+
+  let old = Mem.replace(mut function.blocks, Vec.new());
+
+  for (let index in 0..blockCount) {
+    Vec.push(mut rewrite.blocks, emptyBlock());
+  }
+
+  // A call's result is there from the start of the block it returns to.
+  let mut prefix: Vec<Vec<IrStatement>> = Vec.new();
+
+  for (let index in 0..blockCount) {
+    Vec.push(mut prefix, Vec.new());
+  }
+
+  for (let block in old) {
+    let terminator: View<TerminatorKind> = block.terminator.kind;
+
+    if (terminator is .Call { callee: _, args: _, destination, next }) {
+      if (destination is .Some { value: target }) {
+        if (next is .Some { value: after }) {
+          let sets = rewrite.setFlags(paths, target, true, block.terminator.loc);
+          let mut existing = prefix[usize.fromLossy(after)].clone();
+          Vec.extend(mut existing, move sets);
+          prefix[usize.fromLossy(after)] = existing;
+        }
+      }
+    }
+  }
+
+  for (let index in 0..blockCount) {
+    let block: View<IrBlock> = old[index];
+
+    rewrite.current = index;
+
+    let mut state = paths.unreachable();
+    let mut reachable = false;
+
+    if (entry[index] is .Some { value: reached }) {
+      state = reached.clone();
+      reachable = true;
+    }
+
+    if (index == 0usize) {
+      let loc = function.loc;
+      let flagList = flagEntries(rewrite.flags);
+
+      for (let (flagPath, flagLocal) in flagList) {
+        Vec.push(mut rewrite.statements, IrStatement {
+          kind: StatementKind.Assign {
+            place: IrPlace.ofLocal(flagLocal);
+            value: Rvalue.Use {
+              operand: Operand.Const { value: Constant.Bool { value: state.init[flagPath] } };
+            };
+          };
+          loc: loc;
+        });
+      }
+    }
+
+    Vec.extend(mut rewrite.statements, prefix[index].clone());
+
+    for (let statement in block.statements) {
+      let kind: View<StatementKind> = statement.kind;
+
+      if (kind is .Drop { place }) {
+        if (paths.find(place) is .Some { value: path }) {
+          if (reachable) {
+            let mut unused: OrderedSet<usize> = OrderedSet.new();
+            let planned = paths.plan(module, path, state.clone(), mut unused) |> try;
+
+            rewrite.emit(planned, statement.loc);
+          }
+
+          let clears = rewrite.setFlags(paths, place, false, statement.loc);
+          Vec.extend(mut rewrite.statements, move clears);
+        }
+        else {
+          Vec.push(mut rewrite.statements, statement.clone());
+        }
+      }
+      else if (kind is .Free { place }) {
+        // A box whose value was moved out: only its memory is left.
+        Vec.push(mut rewrite.statements, statement.clone());
+
+        let clears = rewrite.setFlags(paths, place, false, statement.loc);
+        Vec.extend(mut rewrite.statements, move clears);
+      }
+      else if (kind is .Assign { place, value }) {
+        let moves = rvalueMoves(value);
+
+        for (let moved in moves) {
+          let clears = rewrite.setFlags(paths, moved, false, statement.loc);
+          Vec.extend(mut rewrite.statements, move clears);
+        }
+
+        let sets = rewrite.setFlags(paths, place, true, statement.loc);
+        Vec.push(mut rewrite.statements, statement.clone());
+        Vec.extend(mut rewrite.statements, move sets);
+      }
+      else {
+        // Buffer operations touch no move path.
+        Vec.push(mut rewrite.statements, statement.clone());
+      }
+
+      paths.statement(mut state, statement.kind);
+    }
+
+    let terminator: View<TerminatorKind> = block.terminator.kind;
+
+    if (terminator is .Call { callee: _, args, destination: _, next: _ }) {
+      for (let argument in args) {
+        if (argument is .Move { place: moved }) {
+          let clears = rewrite.setFlags(paths, moved, false, block.terminator.loc);
+          Vec.extend(mut rewrite.statements, move clears);
+        }
+      }
+    }
+
+    rewrite.finish(block.terminator.clone());
+  }
+
+  function.blocks = rewrite.blocks.clone();
+  function.locals = rewrite.locals.clone();
+
+  return Result.Ok { value: found };
+}
+
+// A block that goes nowhere yet.
+let emptyBlock(): IrBlock {
+  return IrBlock {
+    statements: Vec.new();
+    terminator: IrTerminator {
+      kind: TerminatorKind.Abort { kind: AbortKind.Unreachable };
+      loc: Option.None;
+    };
+    inlinedAt: Option.None;
+  };
+}
+
+// The flagged paths and their flag locals, in path order.
+let flagEntries(flags: OrderedMap<usize, u32>): Vec<(usize, u32)> {
+  let mut list: Vec<(usize, u32)> = Vec.new();
+
+  for (let entry in OrderedMap.entries(flags)) {
+    Vec.push(mut list, (entry.key.clone(), entry.value.clone()));
+  }
+
+  return list;
+}
+
+// The places an rvalue moves out of.
+let rvalueMoves(rvalue: Rvalue): Vec<IrPlace> {
+  let mut operands: Vec<Operand> = Vec.new();
+
+  if (rvalue is .Use { operand }) {
+    Vec.push(mut operands, operand.clone());
+  }
+  else if (rvalue is .Unary { op: _, operand }) {
+    Vec.push(mut operands, operand.clone());
+  }
+  else if (rvalue is .Cast { kind: _, operand, target: _ }) {
+    Vec.push(mut operands, operand.clone());
+  }
+  else if (rvalue is .Length { operand }) {
+    Vec.push(mut operands, operand.clone());
+  }
+  else if (rvalue is .Repeat { operand, count: _ }) {
+    Vec.push(mut operands, operand.clone());
+  }
+  else if (rvalue is .MakeDyn { pointer, vtable: _ }) {
+    Vec.push(mut operands, pointer.clone());
+  }
+  else if (rvalue is .AtomicRmw { op: _, place: _, operand }) {
+    Vec.push(mut operands, operand.clone());
+  }
+  else if (rvalue is .CompareExchange { place: _, expected, new }) {
+    Vec.push(mut operands, expected.clone());
+    Vec.push(mut operands, new.clone());
+  }
+  else if (rvalue is .Binary { op: _, left, right }) {
+    Vec.push(mut operands, left.clone());
+    Vec.push(mut operands, right.clone());
+  }
+  else if (rvalue is .Checked { op: _, left, right }) {
+    Vec.push(mut operands, left.clone());
+    Vec.push(mut operands, right.clone());
+  }
+  else if (rvalue is .Compare { op: _, left, right }) {
+    Vec.push(mut operands, left.clone());
+    Vec.push(mut operands, right.clone());
+  }
+  else if (rvalue is .Aggregate { kind: _, operands: parts }) {
+    for (let part in parts) {
+      Vec.push(mut operands, part.clone());
+    }
+  }
+
+  let mut places: Vec<IrPlace> = Vec.new();
+
+  for (let operand in operands) {
+    if (operand is .Move { place }) {
+      Vec.push(mut places, place.clone());
+    }
+  }
+
+  return places;
+}
+
+// A place's key, if it is a local seen through fields, variants and
+// dereferences (only a box's becomes a path: `stepType` checks the type).
+let placeKey(place: IrPlace): Option<Key> {
+  let root: View<Root> = place.root;
+  let .Local { index: local } = root else { return Option.None; };
+  let mut projections: Vec<DropsStep> = Vec.new();
+
+  for (let projection in place.projections) {
+    if (projection is .Field { index }) {
+      Vec.push(mut projections, DropsStep.Field { index: index });
+    }
+    else if (projection is .Variant { index }) {
+      Vec.push(mut projections, DropsStep.Variant { index: index });
+    }
+    else if (projection is .Deref) {
+      Vec.push(mut projections, DropsStep.Unbox);
+    }
+    else {
+      return Option.None;
+    }
+  }
+
+  return Option.Some { value: (local, projections) };
+}
+
+// The fields of a record or tuple, or of a union's variant.
+let fieldTypes(module: IrModule, ty: IrType, variant: Option<u32>): Vec<IrType> {
+  let mut out: Vec<IrType> = Vec.new();
+
+  if (ty is .Tuple { elements }) {
+    if (Option.isNone(variant)) {
+      return elements.clone();
+    }
+
+    return out;
+  }
+
+  if (ty is .Named { index }) {
+    let definition: View<TypeDef> = module.types[usize.fromLossy(index)];
+    let kind: View<TypeDefKind> = definition.kind;
+
+    if (kind is .Record { fields }) {
+      if (Option.isNone(variant)) {
+        for (let field in fields) {
+          Vec.push(mut out, field.ty.clone());
+        }
+      }
+    }
+    else if (kind is .Union { variants }) {
+      if (variant is .Some { value: chosen }) {
+        let picked: View<Variant> = variants[usize.fromLossy(chosen)];
+
+        for (let field in picked.fields) {
+          Vec.push(mut out, field.ty.clone());
+        }
+      }
+    }
+  }
+
+  return out;
+}
+
+// Whether `ty` is a union that a path views as none of its variants.
+let isUnion(module: IrModule, ty: IrType): bool {
+  if (ty is .Named { index }) {
+    let definition: View<TypeDef> = module.types[usize.fromLossy(index)];
+    let kind: View<TypeDefKind> = definition.kind;
+
+    return kind is .Union { variants: _ };
+  }
+
+  return false;
+}
+
+// A path's type one projection further.
+let stepType(module: IrModule, current: (IrType, Option<u32>), projection: DropsStep): Option<(IrType, Option<u32>)> {
+  let (ty, variant) = current.clone();
+
+  if (projection is .Unbox) {
+    if (Option.isNone(variant)) {
+      if (ty is .Box { value: target }) {
+        return Option.Some { value: (target.clone(), Option.None) };
+      }
+
+      if (ty is .ArenaBox { value: target }) {
+        return Option.Some { value: (target.clone(), Option.None) };
+      }
+    }
+
+    return Option.None;
+  }
+
+  if (projection is .Variant { index }) {
+    if (Option.isNone(variant) && isUnion(module, ty.clone())) {
+      return Option.Some { value: (ty.clone(), Option.Some { value: index }) };
+    }
+
+    return Option.None;
+  }
+
+  if (projection is .Field { index }) {
+    let all = fieldTypes(module, ty.clone(), variant);
+
+    if (usize.fromLossy(index) < Vec.len(all)) {
+      return Option.Some { value: (all[usize.fromLossy(index)].clone(), Option.None) };
+    }
+  }
+
+  return Option.None;
+}
+
+// A path's type one projection further, when that needs dropping.
+let neededStep(module: IrModule, current: (IrType, Option<u32>), projection: DropsStep): Option<(IrType, Option<u32>)> {
+  let next = stepType(module, current, projection) |> try;
+
+  if (typeNeeds(module, next)) {
+    return Option.Some { value: next };
+  }
+
+  return Option.None;
+}
+
+// Whether a value of the path's type (or of the variant's fields) has a
+// destructor somewhere.
+let typeNeeds(module: IrModule, current: (IrType, Option<u32>)): bool {
+  let (ty, variant) = current.clone();
+
+  if (Option.isNone(variant)) {
+    return module.needsDrop(ty);
+  }
+
+  let fields = fieldTypes(module, ty, variant);
+
+  for (let field in fields) {
+    if (module.needsDrop(field.clone())) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+let dropsSuccessors(kind: TerminatorKind): Vec<u32> {
+  let mut targets: Vec<u32> = Vec.new();
+
+  if (kind is .Goto { target }) {
+    Vec.push(mut targets, target);
+  }
+  else if (kind is .Branch { condition: _, then: thenBlock, otherwise }) {
+    Vec.push(mut targets, thenBlock);
+    Vec.push(mut targets, otherwise);
+  }
+  else if (kind is .Switch { value: _, cases, default: fallback }) {
+    for (let entry in cases) {
+      if (entry is (_, caseTarget)) {
+        Vec.push(mut targets, caseTarget);
+      }
+    }
+
+    Vec.push(mut targets, fallback);
+  }
+  else if (kind is .Call { callee: _, args: _, destination: _, next }) {
+    if (next is .Some { value: block }) {
+      Vec.push(mut targets, block);
+    }
+  }
+
+  return targets;
+}
+
+// Whether the key `prefix` starts the projections `whole`.
+let startsWith(whole: Vec<DropsStep>, prefix: Vec<DropsStep>): bool {
+  if (Vec.len(prefix) > Vec.len(whole)) {
+    return false;
+  }
+
+  for (let at in 0..Vec.len(prefix)) {
+    if (whole[at] != prefix[at]) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+// The first `length` steps.
+let leading(steps: Vec<DropsStep>, length: usize): Vec<DropsStep> {
+  let mut out: Vec<DropsStep> = Vec.new();
+
+  for (let at in 0..length) {
+    Vec.push(mut out, steps[at]);
+  }
+
+  return out;
+}
+
+// Whether two states are the same.
+let sameState(a: DropsState, b: DropsState): bool {
+  for (let at in 0..Vec.len(a.init)) {
+    if (a.init[at] != b.init[at] || a.uninit[at] != b.uninit[at]) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+impl Paths = {
+  let collect(module: IrModule, function: IrFunction): Paths {
+    let mut paths = Paths {
+      params: function.params;
+      list: Vec.new();
+      types: Vec.new();
+      index: OrderedMap.new();
+      below: Vec.new();
+      children: Vec.new();
+    };
+
+    for (let local in 0..Vec.len(function.locals)) {
+      let declared: View<Local> = function.locals[local];
+
+      if (module.needsDrop(declared.ty.clone())) {
+        let none: Vec<DropsStep> = Vec.new();
+
+        paths.add((u32.fromLossy(local), none), (declared.ty.clone(), Option.None));
+      }
+    }
+
+    let mut places: Vec<IrPlace> = Vec.new();
+
+    for (let block in function.blocks) {
+      for (let statement in block.statements) {
+        let kind: View<StatementKind> = statement.kind;
+
+        if (kind is .Assign { place, value }) {
+          Vec.push(mut places, place.clone());
+          Vec.extend(mut places, rvalueMoves(value));
+        }
+        else if (kind is .Drop { place }) {
+          Vec.push(mut places, place.clone());
+        }
+        else if (kind is .Free { place }) {
+          Vec.push(mut places, place.clone());
+        }
+      }
+
+      let terminator: View<TerminatorKind> = block.terminator.kind;
+
+      if (terminator is .Call { callee: _, args, destination, next: _ }) {
+        if (destination is .Some { value: target }) {
+          Vec.push(mut places, target.clone());
+        }
+
+        for (let argument in args) {
+          if (argument is .Move { place: moved }) {
+            Vec.push(mut places, moved.clone());
+          }
+        }
+      }
+    }
+
+    for (let place in places) {
+      let keyed = placeKey(place);
+
+      if (keyed is .Some { value: reached }) {
+        let (local, projections) = reached.clone();
+        let none: Vec<DropsStep> = Vec.new();
+
+        if (OrderedMap.contains(paths.index, (local, none))) {
+          let mut ty: (IrType, Option<u32>) = (function.locals[usize.fromLossy(local)].ty.clone(), Option.None);
+          let mut length = 1usize;
+          let mut more = true;
+
+          while (more && length <= Vec.len(projections)) {
+            let next = neededStep(module, ty, projections[length - 1usize]);
+
+            more = Option.isSome(next);
+
+            if (next is .Some { value: advanced }) {
+              ty = advanced.clone();
+              paths.add((local, leading(projections.clone(), length)), ty.clone());
+              length = length + 1usize;
+            }
+          }
+        }
+      }
+    }
+
+    for (let index in 0..Vec.len(paths.list)) {
+      let (oneLocal, oneSteps) = paths.list[index].clone();
+
+      for (let other in 0..Vec.len(paths.list)) {
+        let (twoLocal, twoSteps) = paths.list[other].clone();
+
+        if (oneLocal == twoLocal && startsWith(twoSteps.clone(), oneSteps.clone())) {
+          if (other != index && Vec.len(twoSteps) == Vec.len(oneSteps) + 1usize) {
+            let mut kids = paths.children[index].clone();
+            Vec.push(mut kids, other);
+            paths.children[index] = kids;
+          }
+
+          if (other != index) {
+            let mut under = paths.below[index].clone();
+            Vec.push(mut under, other);
+            paths.below[index] = under;
+          }
+        }
+      }
+    }
+
+    return paths;
+  }
+
+  let add(mut this, move key: Key, move ty: (IrType, Option<u32>)): unit {
+    if (OrderedMap.contains(this.index, key.clone())) {
+      return;
+    }
+
+    let at = Vec.len(this.list);
+    let _ = OrderedMap.insert(mut this.index, key.clone(), at);
+
+    Vec.push(mut this.below, Vec.from([at]));
+    Vec.push(mut this.children, Vec.new());
+    Vec.push(mut this.list, move key);
+    Vec.push(mut this.types, move ty);
+  }
+
+  let find(this, place: IrPlace): Option<usize> {
+    let keyed = placeKey(place);
+    let .Some { value: key } = keyed else { return Option.None; };
+
+    if (OrderedMap.get(this.index, key.clone()) is .Some { value: found }) {
+      return Option.Some { value: found };
+    }
+
+    return Option.None;
+  }
+
+  let place(this, path: usize): IrPlace {
+    let (keyLocal, keySteps) = this.list[path].clone();
+    let mut projections: Vec<IrProjection> = Vec.new();
+
+    for (let projection in keySteps) {
+      if (projection is .Field { index }) {
+        Vec.push(mut projections, IrProjection.Field { index: index });
+      }
+      else if (projection is .Variant { index }) {
+        Vec.push(mut projections, IrProjection.Variant { index: index });
+      }
+      else {
+        Vec.push(mut projections, IrProjection.Deref);
+      }
+    }
+
+    return IrPlace { root: Root.Local { index: keyLocal }; projections: projections };
+  }
+
+  // The state at a block no path reaches: nothing is there.
+  let unreachable(this): DropsState {
+    let mut init: Vec<bool> = Vec.new();
+    let mut uninit: Vec<bool> = Vec.new();
+
+    for (let at in 0..Vec.len(this.list)) {
+      Vec.push(mut init, false);
+      Vec.push(mut uninit, true);
+    }
+
+    return DropsState { init: init; uninit: uninit };
+  }
+
+  let set(this, mut state: DropsState, place: IrPlace, init: bool): unit {
+    if (this.find(place) is .Some { value: path }) {
+      for (let under in this.below[path]) {
+        state.init[under] = init;
+        state.uninit[under] = !init;
+      }
+    }
+  }
+
+  let statement(this, mut state: DropsState, kind: StatementKind): unit {
+    if (kind is .Assign { place, value }) {
+      let moves = rvalueMoves(value);
+
+      for (let moved in moves) {
+        this.set(mut state, moved, false);
+      }
+
+      this.set(mut state, place, true);
+    }
+    else if (kind is .Drop { place }) {
+      this.set(mut state, place, false);
+    }
+    else if (kind is .Free { place }) {
+      this.set(mut state, place, false);
+    }
+  }
+
+  let terminator(this, mut state: DropsState, kind: TerminatorKind): unit {
+    if (kind is .Call { callee: _, args, destination, next: _ }) {
+      for (let argument in args) {
+        if (argument is .Move { place: moved }) {
+          this.set(mut state, moved, false);
+        }
+      }
+
+      if (destination is .Some { value: target }) {
+        this.set(mut state, target, true);
+      }
+    }
+  }
+
+  // The state at the start of each block a path reaches.
+  let dataflow(this, function: IrFunction): Vec<Option<DropsState>> {
+    let mut entry: Vec<Option<DropsState>> = Vec.new();
+
+    for (let at in 0..Vec.len(function.blocks)) {
+      Vec.push(mut entry, Option.None);
+    }
+
+    let mut start = this.unreachable();
+
+    for (let path in 0..Vec.len(this.list)) {
+      let (keyLocal, _) = this.list[path].clone();
+
+      if (keyLocal < this.params) {
+        start.init[path] = true;
+        start.uninit[path] = false;
+      }
+    }
+
+    entry[0] = Option.Some { value: start };
+
+    let mut work: Vec<usize> = Vec.from([0usize]);
+
+    while (Vec.len(work) > 0usize) {
+      let index = Vec.remove(mut work, Vec.len(work) - 1usize);
+      let queued = Option.expect(entry[index].clone(), "queued blocks have a state");
+      let mut state = queued.clone();
+      let block: View<IrBlock> = function.blocks[index];
+
+      for (let statement in block.statements) {
+        this.statement(mut state, statement.kind);
+      }
+
+      this.terminator(mut state, block.terminator.kind);
+
+      let targets = dropsSuccessors(block.terminator.kind);
+
+      for (let target in targets) {
+        let next = usize.fromLossy(target);
+        let mut merged = state.clone();
+
+        if (entry[next] is .Some { value: old }) {
+          let mut init: Vec<bool> = Vec.new();
+          let mut uninit: Vec<bool> = Vec.new();
+
+          for (let at in 0..Vec.len(old.init)) {
+            Vec.push(mut init, old.init[at] || state.init[at]);
+            Vec.push(mut uninit, old.uninit[at] || state.uninit[at]);
+          }
+
+          merged = DropsState { init: init; uninit: uninit };
+        }
+
+        let mut changed = true;
+
+        if (entry[next] is .Some { value: old }) {
+          changed = !sameState(old, merged.clone());
+        }
+
+        if (changed) {
+          entry[next] = Option.Some { value: merged };
+          Vec.push(mut work, move next);
+        }
+      }
+    }
+
+    return entry;
+  }
+
+  // What `state` says of `path`, in the ownership pass's terms.
+  let dropState(this, path: usize, state: DropsState): DropState {
+    if (!state.init[path] || state.uninit[path]) {
+      return DropState.Moved;
+    }
+
+    let under: Vec<usize> = this.below[path].clone();
+
+    for (let at in 1..Vec.len(under)) {
+      if (state.uninit[under[at]]) {
+        return DropState.Partial;
+      }
+    }
+
+    return DropState.Whole;
+  }
+
+  // How to drop `path` in `state`; the paths whose flags it reads go
+  // into `flags`.
+  let plan(this, module: IrModule, path: usize, state: DropsState, mut flags: OrderedSet<usize>): Result<DropsPlan, String> {
+    if (!state.init[path]) {
+      return Result.Ok { value: DropsPlan.Nothing };
+    }
+
+    let under: Vec<usize> = this.below[path].clone();
+    let mut partial = false;
+
+    for (let at in 1..Vec.len(under)) {
+      if (state.uninit[under[at]]) {
+        partial = true;
+      }
+    }
+
+    let (_, variant) = this.types[path].clone();
+    let mut inner: DropsPlan = DropsPlan.Drop { place: this.place(path) };
+
+    if (partial || Option.isSome(variant)) {
+      inner = this.open(module, path, state.clone(), mut flags) |> try;
+    }
+
+    if (state.uninit[path]) {
+      let _ = OrderedSet.insert(mut flags, path);
+
+      return Result.Ok { value: DropsPlan.Guard { path: path; plan: Box.new(move inner) } };
+    }
+
+    return Result.Ok { value: inner };
+  }
+
+  // Drops what is left of `path`, part by part.
+  let open(this, module: IrModule, path: usize, state: DropsState, mut flags: OrderedSet<usize>): Result<DropsPlan, String> {
+    let (ty, variant) = this.types[path].clone();
+    let mut boxed: Option<IrType> = Option.None;
+    let mut inArena = false;
+
+    if (ty is .Box { value: target }) {
+      boxed = Option.Some { value: target.clone() };
+    }
+    else if (ty is .ArenaBox { value: target }) {
+      boxed = Option.Some { value: target.clone() };
+      inArena = true;
+    }
+
+    if (boxed is .Some { value: target }) {
+      let mut place = this.place(path);
+      Vec.push(mut place.projections, IrProjection.Deref);
+
+      let mut value: DropsPlan = DropsPlan.Nothing;
+
+      if (this.find(place.clone()) is .Some { value: child }) {
+        value = this.plan(module, child, state.clone(), mut flags) |> try;
+      }
+      else if (module.needsDrop(target.clone())) {
+        value = DropsPlan.Drop { place: place.clone() };
+      }
+
+      // A box in an arena leaves its memory to the arena.
+      if (inArena) {
+        return Result.Ok { value: value };
+      }
+
+      return Result.Ok {
+        value: DropsPlan.Each {
+          plans: Vec.from([value, DropsPlan.Free { place: this.place(path) }]);
+        };
+      };
+    }
+
+    if (ty is .Named { index }) {
+      if (Option.isNone(variant)) {
+        let definition: View<TypeDef> = module.types[usize.fromLossy(index)];
+
+        if (Option.isSome(definition.drop)) {
+          return Result.Err {
+            error: "a value of `{definition.name}`, which has a destructor, that is partly moved";
+          };
+        }
+
+        if (isUnion(module, ty.clone())) {
+          let mut arms: Vec<(u32, DropsPlan)> = Vec.new();
+
+          for (let child in this.children[path]) {
+            let (_, childVariant) = this.types[child].clone();
+
+            if (childVariant is .Some { value: chosen }) {
+              let armPlan = this.plan(module, child, state.clone(), mut flags) |> try;
+              Vec.push(mut arms, (chosen, armPlan));
+            }
+          }
+
+          return Result.Ok { value: DropsPlan.Switch { place: this.place(path); arms: arms } };
+        }
+      }
+    }
+
+    let mut parts: Vec<DropsPlan> = Vec.new();
+    let all = fieldTypes(module, ty.clone(), variant);
+    let mut remaining = Vec.len(all);
+
+    while (remaining > 0usize) {
+      remaining = remaining - 1usize;
+
+      let fieldType = all[remaining].clone();
+      let mut place = this.place(path);
+      Vec.push(mut place.projections, IrProjection.Field { index: u32.fromLossy(remaining) });
+
+      if (this.find(place.clone()) is .Some { value: child }) {
+        let part = this.plan(module, child, state.clone(), mut flags) |> try;
+        Vec.push(mut parts, move part);
+      }
+      else if (module.needsDrop(fieldType.clone())) {
+        Vec.push(mut parts, DropsPlan.Drop { place: place.clone() });
+      }
+    }
+
+    return Result.Ok { value: DropsPlan.Each { plans: parts } };
+  }
+}
+
+impl Rewrite = {
+  // Sets the flags of `place` and of the paths below it.
+  let setFlags(this, paths: Paths, place: IrPlace, value: bool, loc: Option<Loc>): Vec<IrStatement> {
+    let mut out: Vec<IrStatement> = Vec.new();
+    let .Some { value: path } = paths.find(place) else { return out; };
+
+    for (let under in paths.below[path]) {
+      if (OrderedMap.get(this.flags, under) is .Some { value: flag }) {
+        Vec.push(mut out, IrStatement {
+          kind: StatementKind.Assign {
+            place: IrPlace.ofLocal(flag);
+            value: Rvalue.Use { operand: Operand.Const { value: Constant.Bool { value: value } } };
+          };
+          loc: loc;
+        });
+      }
+    }
+
+    return out;
+  }
+
+  let newBlock(mut this): u32 {
+    Vec.push(mut this.blocks, emptyBlock());
+
+    return u32.fromLossy(Vec.len(this.blocks)) - 1u32;
+  }
+
+  // Ends the current block with `terminator`.
+  let finish(mut this, move terminator: IrTerminator): unit {
+    let statements = Mem.replace(mut this.statements, Vec.new());
+
+    this.blocks[this.current] = IrBlock {
+      statements: statements;
+      terminator: terminator;
+      inlinedAt: Option.None;
+    };
+  }
+
+  let end(mut this, move kind: TerminatorKind, loc: Option<Loc>, next: u32): unit {
+    this.finish(IrTerminator { kind: kind; loc: loc });
+    this.current = usize.fromLossy(next);
+  }
+
+  let emit(mut this, plan: DropsPlan, loc: Option<Loc>): unit {
+    if (plan is .Drop { place }) {
+      Vec.push(mut this.statements, IrStatement {
+        kind: StatementKind.Drop { place: place.clone() };
+        loc: loc;
+      });
+    }
+    else if (plan is .Free { place }) {
+      Vec.push(mut this.statements, IrStatement {
+        kind: StatementKind.Free { place: place.clone() };
+        loc: loc;
+      });
+    }
+    else if (plan is .Each { plans }) {
+      for (let part in plans) {
+        this.emit(part, loc);
+      }
+    }
+    else if (plan is .Guard { path, plan: inner }) {
+      let then = this.newBlock();
+      let next = this.newBlock();
+      let flag = Option.expect(OrderedMap.get(this.flags, path), "a guarded path has a flag");
+
+      this.end(TerminatorKind.Branch {
+        condition: Operand.Copy { place: IrPlace.ofLocal(flag) };
+        then: then;
+        otherwise: next;
+      }, loc, then);
+
+      this.emit(inner, loc);
+      this.end(TerminatorKind.Goto { target: next }, loc, next);
+    }
+    else if (plan is .Switch { place, arms }) {
+      Vec.push(mut this.locals, Local { ty: IrType.Int { kind: IntKind.U32 }; name: Option.None });
+
+      let held = u32.fromLossy(Vec.len(this.locals)) - 1u32;
+
+      Vec.push(mut this.statements, IrStatement {
+        kind: StatementKind.Assign {
+          place: IrPlace.ofLocal(held);
+          value: Rvalue.Discriminant { place: place.clone() };
+        };
+        loc: loc;
+      });
+
+      let join = this.newBlock();
+      let rest = this.newBlock();
+      let mut cases: Vec<(i128, u32)> = Vec.new();
+      let mut blocks: Vec<u32> = Vec.new();
+
+      for (let arm in arms) {
+        let (armIndex, _) = arm.clone();
+        let block = this.newBlock();
+
+        Vec.push(mut cases, (i128.from(armIndex), block));
+        Vec.push(mut blocks, block);
+      }
+
+      this.end(TerminatorKind.Switch {
+        value: Operand.Copy { place: IrPlace.ofLocal(held) };
+        cases: cases;
+        default: rest;
+      }, loc, rest);
+
+      Vec.push(mut this.statements, IrStatement {
+        kind: StatementKind.Drop { place: place.clone() };
+        loc: loc;
+      });
+
+      this.end(TerminatorKind.Goto { target: join }, loc, join);
+
+      for (let at in 0..Vec.len(arms)) {
+        let (_, armPlan) = arms[at].clone();
+
+        this.current = usize.fromLossy(blocks[at]);
+        this.emit(armPlan, loc);
+        this.end(TerminatorKind.Goto { target: join }, loc, join);
+      }
+
+      this.current = usize.fromLossy(join);
+    }
+  }
+}

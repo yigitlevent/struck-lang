@@ -1,0 +1,891 @@
+import lower:common(usizeConstant, usizeType);
+import project:prelude(preludeModule);
+import runtime(fixedText, floatText, panicValue);
+
+
+// Lowering what reaches the runtime (04 §11.02): `print`,
+// the global allocator behind `Box`, and text comparison, each a call to
+// a C function of `runtime/struck_rt.c` declared once per module; and
+// `RawBuffer`'s operations, which become the IR's buffer forms.
+
+// The function `panic` used as a value lowers to.
+export let panicValueName(): str { return panicValue(); }
+
+// The unit value.
+export let unitOperand(): Operand { return Operand.Const { value: Constant.Unit }; }
+
+// A lowered value.
+export let lowerValue(operand: Operand): Lowered<LowerValue> {
+  return Result.Ok { value: Option.Some { value: operand.clone() } };
+}
+
+// A lowered expression that diverged.
+export let noValue(): Lowered<LowerValue> { return Result.Ok { value: Option.None }; }
+
+// The operand at `index` of `values`, if there is one.
+export let operandAt(values: Vec<Operand>, index: usize): Option<Operand> {
+  if (Vec.get(values, index) is .Some(found)) {
+    return Option.Some { value: found.clone() };
+  }
+
+  return Option.None;
+}
+
+// The operand at `index` of `values` with its type, or unit where the
+// call gave fewer.
+export let argumentAt(values: Vec<Operand>, index: usize, ty: IrType): (Operand, IrType) {
+  let found = operandAt(values, index);
+
+  if (found is .Some { value: operand }) {
+    return (operand.clone(), ty.clone());
+  }
+
+  return (unitOperand(), ty.clone());
+}
+
+// What the type `ty` points to, if it is a pointer.
+export let pointee(ty: IrType): Option<IrType> {
+  if (ty is .Ptr { mutable: _, target }) {
+    return Option.Some { value: target.clone() };
+  }
+
+  return Option.None;
+}
+
+// The elements of a buffer type, in `Global` or in an arena.
+export let bufferElement(ty: IrType): Option<IrType> {
+  if (ty is .Buffer { element }) {
+    return Option.Some { value: element.clone() };
+  }
+
+  if (ty is .ArenaBuffer { element }) {
+    return Option.Some { value: element.clone() };
+  }
+
+  return Option.None;
+}
+
+// Evaluates `arguments` left to right; `None` when the code diverged.
+export let evaluateOperands(mut lowerer: FnLowerer, checked: CheckedProject, mut cx: Lowerer, arguments: Vec<Expression>): Lowered<Option<Vec<Operand>>> {
+  let mut values: Vec<Operand> = Vec.new();
+
+  for (let argument in arguments) {
+    let value = lowerer.expression(checked, mut cx, argument) |> try;
+
+    if (value is .None) {
+      return Result.Ok { value: Option.None };
+    }
+
+    Vec.push(mut values, Option.unwrap(move value));
+  }
+
+  return Result.Ok { value: Option.Some { value: values } };
+}
+
+// Calls the runtime function `symbol` with the `values` its call was given,
+// one for each of `parameters` in order (unit where it was given fewer).
+export let callRuntime(mut lowerer: FnLowerer, mut cx: Lowerer, symbol: str, values: Vec<Operand>, parameters: Vec<IrType>, result: IrType, loc: Loc): Operand {
+  let mut args: Vec<(Operand, IrType)> = Vec.new();
+  let mut index: usize = 0;
+
+  for (let parameter in parameters) {
+    Vec.push(mut args, argumentAt(values, index, parameter.clone()));
+    index = index + 1;
+  }
+
+  return lowerer.runtimeCall(mut cx, symbol, move args, result.clone(), loc);
+}
+
+// The symbol of the prelude function `name`, queued for lowering the first
+// time, with its type `arguments`.
+export let preludeFunctionSymbol(lowerer: FnLowerer, checked: CheckedProject, mut cx: Lowerer, name: str, arguments: Vec<Type>, span: Span): Lowered<String> {
+  let key = SymbolKey {
+    module: Vec.from([String.from(preludeModule())]);
+    name: String.from(name);
+    kind: SymbolKind.Function;
+  };
+
+  let found = cx.functionSymbol(checked, key, arguments.clone());
+
+  if (found is .Err { error }) {
+    return Result.Err { error: lowerer.at(checked, cx, span, error.clone()) };
+  }
+
+  return found;
+}
+
+impl Lowerer = {
+  // Declares the runtime function `symbol` the first time it is used.
+  let runtimeExtern(mut this, symbol: str, move params: Vec<IrType>, move result: IrType): unit {
+    for (let item in this.module.externs) {
+      if (item.symbol == symbol) {
+        return;
+      }
+    }
+
+    Vec.push(mut this.module.externs, Extern {
+      symbol: String.from(symbol);
+      abi: Abi.C;
+      signature: IrSignature { params: params; result: result };
+    });
+  }
+
+  // `panic` used as a value: a function of `signature` that calls the
+  // runtime's `struck_panic_value`, made once per module. The abort
+  // names the place that called the value, as the interpreter's does:
+  // every indirect call records its location first (04 §11.02).
+  let panicValue(mut this, move signature: IrSignature): String {
+    let symbol = String.from(panicValueName());
+
+    if (!UnorderedSet.insert(mut this.queued, symbol.clone())) {
+      return symbol;
+    }
+
+    let text = IrType.pointer(false, IrType.Str);
+    this.runtimeExtern("struck_panic_value", Vec.from([text.clone()]), IrType.Never);
+
+    let locals: Vec<Local> = Vec.from([
+      Local { ty: text.clone(); name: Option.Some { value: String.from("message") } },
+    ]);
+
+    let blocks: Vec<IrBlock> = Vec.from([
+      IrBlock {
+        statements: Vec.new();
+        terminator: IrTerminator {
+          kind: TerminatorKind.Call {
+            callee: Callee.Direct { symbol: String.from("struck_panic_value") };
+            args: Vec.from([Operand.Copy { place: IrPlace.ofLocal(0u32) }]);
+            destination: Option.None;
+            next: Option.None;
+          };
+          loc: Option.None;
+        };
+        inlinedAt: Option.None;
+      },
+    ]);
+
+    Vec.push(mut this.module.functions, IrFunction {
+      symbol: symbol.clone();
+      linkage: Linkage.Internal;
+      abi: Abi.Struck;
+      params: 1u32;
+      locals: locals;
+      result: signature.result.clone();
+      blocks: blocks;
+      loc: Option.None;
+      instance: Option.None;
+    });
+
+    return symbol;
+  }
+
+  // `print` used as a value: a function of `signature` that calls the
+  // runtime's `print`, made once per module.
+  let printValue(mut this, move signature: IrSignature): String {
+    let symbol = String.from("struck.print.value");
+
+    if (!UnorderedSet.insert(mut this.queued, symbol.clone())) {
+      return symbol;
+    }
+
+    let text = Operand.Copy { place: IrPlace.ofLocal(0u32) };
+    let message = IrType.pointer(false, IrType.Str);
+
+    let mut locals: Vec<Local> = Vec.from([
+      Local { ty: message.clone(); name: Option.Some { value: String.from("message") } },
+    ]);
+
+    this.runtimeExtern("struck_print", Vec.from([message.clone()]), IrType.Unit);
+    Vec.push(mut locals, Local { ty: IrType.Unit; name: Option.None });
+
+    let blocks: Vec<IrBlock> = Vec.from([
+      IrBlock {
+        statements: Vec.new();
+        terminator: IrTerminator {
+          kind: TerminatorKind.Call {
+            callee: Callee.Direct { symbol: String.from("struck_print") };
+            args: Vec.from([text.clone()]);
+            destination: Option.Some { value: IrPlace.ofLocal(1u32) };
+            next: Option.Some { value: 1u32 };
+          };
+          loc: Option.None;
+        };
+        inlinedAt: Option.None;
+      },
+      IrBlock {
+        statements: Vec.new();
+        terminator: IrTerminator {
+          kind: TerminatorKind.Return { value: unitOperand() };
+          loc: Option.None;
+        };
+        inlinedAt: Option.None;
+      },
+    ]);
+
+    Vec.push(mut this.module.functions, IrFunction {
+      symbol: symbol.clone();
+      linkage: Linkage.Internal;
+      abi: Abi.Struck;
+      params: 1u32;
+      locals: locals;
+      result: signature.result.clone();
+      blocks: blocks;
+      loc: Option.None;
+      instance: Option.None;
+    });
+
+    return symbol;
+  }
+}
+
+impl FnLowerer = {
+  // Calls the runtime function `symbol` and gives its result.
+  let runtimeCall(mut this, mut cx: Lowerer, symbol: str, move args: Vec<(Operand, IrType)>, move result: IrType, loc: Loc): Operand {
+    let mut params: Vec<IrType> = Vec.new();
+    let mut operands: Vec<Operand> = Vec.new();
+
+    for (let entry in args) {
+      if (entry is (operand, ty)) {
+        Vec.push(mut params, ty.clone());
+        Vec.push(mut operands, operand.clone());
+      }
+    }
+
+    cx.runtimeExtern(symbol, move params, result.clone());
+
+    let destination = this.local(result.clone(), Option.None);
+    let next = this.newBlock();
+
+    this.terminate(TerminatorKind.Call {
+      callee: Callee.Direct { symbol: String.from(symbol) };
+      args: operands;
+      destination: Option.Some { value: IrPlace.ofLocal(destination) };
+      next: Option.Some { value: next };
+    }, loc);
+
+    this.switchTo(next);
+
+    return Operand.Copy { place: IrPlace.ofLocal(destination) };
+  }
+
+  // A call of the prelude function `name`, which has no type
+  // parameters: a body written in Struck that lowering calls where it
+  // would otherwise call the runtime (04 §11.02.15).
+  let preludeCall(mut this, checked: CheckedProject, mut cx: Lowerer, name: str, move args: Vec<Operand>, move result: IrType, span: Span, loc: Loc): Lowered<Operand> {
+    let found = preludeFunctionSymbol(this, checked, mut cx, name, Vec.new(), span);
+
+    if (found is .Err { error }) {
+      return Result.Err { error: error.clone() };
+    }
+
+    let symbol = Result.unwrap(move found);
+    let destination = this.local(result.clone(), Option.None);
+    let next = this.newBlock();
+
+    this.terminate(TerminatorKind.Call {
+      callee: Callee.Direct { symbol: symbol };
+      args: args.clone();
+      destination: Option.Some { value: IrPlace.ofLocal(destination) };
+      next: Option.Some { value: next };
+    }, loc);
+
+    this.switchTo(next);
+
+    return Result.Ok { value: Operand.Copy { place: IrPlace.ofLocal(destination) } };
+  }
+
+  // `Box.new(value)` and `Box.newIn(value, &arena)`: a box in `Global`
+  // or in the arena holding the value. Their `try` forms reserve the
+  // memory first and, without it, give the value back in an
+  // `AllocError` (02 §07.06).
+  let boxNew(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, name: str, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue> {
+    let ty = this.typeOf(checked, mut cx, call) |> try;
+
+    if (Vec.len(arguments) == 0) {
+      return Result.Err {
+        error: this.error(checked, cx, call.span, "`Box.{name}` without a value");
+      };
+    }
+
+    let evaluated = this.expression(checked, mut cx, arguments[0]) |> try;
+    let .Some { value: value } = evaluated else { return noValue(); };
+    let valueType = this.typeOf(checked, mut cx, arguments[0]) |> try;
+    let mut arena: Option<Operand> = Option.None;
+
+    if (Vec.len(arguments) > 1 && name.endsWith("In")) {
+      let allocator = this.expression(checked, mut cx, arguments[1]) |> try;
+      let .Some { value: pointer } = allocator else { return noValue(); };
+      let pointerType = this.typeOf(checked, mut cx, arguments[1]) |> try;
+      let held = this.temp(cx, pointerType.clone(), Rvalue.Use { operand: pointer.clone() }, loc);
+      arena = Option.Some { value: held };
+    }
+
+    return this.boxOf(checked, cx, call.span, name, value.clone(), valueType.clone(), arena.clone(), ty.clone(), loc);
+  }
+
+  // The box `Box.name` makes of `value`, in `arena` for an `In` form;
+  // `ty` is the call's type.
+  let boxOf(mut this, checked: CheckedProject, cx: Lowerer, span: Span, name: str, move value: Operand, move valueType: IrType, move arena: Option<Operand>, move ty: IrType, loc: Loc): Lowered<LowerValue> {
+    if (!name.startsWith("try")) {
+      // A box the checker coerces to a box of a `dyn` value holds the
+      // argument's type until the coercion (`coerce`) makes it one.
+      let made = unsizedBox(ty, valueType);
+      let temporary = this.temp(cx, made.clone(), boxed(value, arena), loc);
+
+      return lowerValue(temporary);
+    }
+
+    let okVariant = cx.variant(ty, "Ok");
+    let errVariant = cx.variant(ty, "Err");
+
+    if (Option.isNone(okVariant) || Option.isNone(errVariant)) {
+      return Result.Err {
+        error: this.error(checked, cx, span, "`Box.{name}` that isn't a `Result`");
+      };
+    }
+
+    let ok = Option.unwrap(move okVariant);
+    let err = Option.unwrap(move errVariant);
+
+    let .Named { index: resultIndex } = ty.clone() else {
+      return Result.Err {
+        error: this.error(checked, cx, span, "`Box.{name}` that isn't a `Result`");
+      };
+    };
+
+    let boxType = variantFieldType(cx, resultIndex, ok);
+    let errorType = variantFieldType(cx, resultIndex, err);
+
+    let .Named { index: errorIndex } = errorType.clone() else {
+      return Result.Err {
+        error: this.error(checked, cx, span, String.from("an `AllocError` that isn't a record"));
+      };
+    };
+
+    let held = this.local(valueType.clone(), Option.None);
+    this.assign(IrPlace.ofLocal(held), Rvalue.Use { operand: value.clone() }, loc);
+
+    let room = this.temp(cx, IrType.Bool, Rvalue.Reserve {
+      ty: valueType.clone();
+      arena: arena.clone();
+    }, loc);
+
+    let result = this.local(ty.clone(), Option.None);
+    let fits = this.newBlock();
+    let full = this.newBlock();
+    let join = this.newBlock();
+
+    this.terminate(TerminatorKind.Branch {
+      condition: room.clone();
+      then: fits;
+      otherwise: full;
+    }, loc);
+
+    this.switchTo(fits);
+
+    let moved = Operand.Move { place: IrPlace.ofLocal(held) };
+    let made = this.temp(cx, boxType.clone(), boxed(moved, arena.clone()), loc);
+
+    let done = Rvalue.Aggregate {
+      kind: AggregateKind.Variant { ty: resultIndex; variant: ok };
+      operands: Vec.from([made.clone()]);
+    };
+
+    this.assign(IrPlace.ofLocal(result), move done, loc);
+    this.goto(join, loc);
+    this.switchTo(full);
+
+    let error = this.temp(cx, IrType.Named { index: errorIndex }, Rvalue.Aggregate {
+      kind: AggregateKind.Record { ty: errorIndex };
+      operands: Vec.from([Operand.Move { place: IrPlace.ofLocal(held) }]);
+    }, loc);
+
+    let failed = Rvalue.Aggregate {
+      kind: AggregateKind.Variant { ty: resultIndex; variant: err };
+      operands: Vec.from([error.clone()]);
+    };
+
+    this.assign(IrPlace.ofLocal(result), move failed, loc);
+    this.goto(join, loc);
+    this.switchTo(join);
+
+    return lowerValue(this.hold(cx, result));
+  }
+
+  // `print(message)`: the runtime writes the message as one entry.
+  let print(mut this, checked: CheckedProject, mut cx: Lowerer, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue> {
+    if (Vec.len(arguments) == 0) {
+      return lowerValue(unitOperand());
+    }
+
+    let evaluated = this.expression(checked, mut cx, arguments[0]) |> try;
+    let .Some { value: message } = evaluated else { return noValue(); };
+    let text = IrType.pointer(false, IrType.Str);
+
+    let printed = this.runtimeCall(mut cx, "struck_print", Vec.from([
+      (message.clone(), text),
+    ]), IrType.Unit, loc);
+
+    return lowerValue(printed);
+  }
+
+  // `RawBuffer.name(arguments)`: the standard library's own memory. Each
+  // operation is one IR form over the buffer the first argument points
+  // to; none checks an index.
+  let rawBuffer(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, op: BufferOp, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue> {
+    if (op == BufferOp.Empty) {
+      return bufferEmpty(mut this, checked, mut cx, call, loc);
+    }
+
+    // `emptyIn(a)`: no slots, in the allocator `a` points to.
+    if (op == BufferOp.EmptyIn) {
+      return bufferEmptyIn(mut this, checked, mut cx, call, arguments, loc);
+    }
+
+    // `scratch(n)`: `n` slots the budget doesn't count.
+    if (op == BufferOp.Scratch) {
+      return bufferScratch(mut this, checked, mut cx, call, arguments, loc);
+    }
+
+    // `emptyLike(b)`: no slots, in `b`'s allocator. Only a consuming
+    // step calls it, and a `Vec` in an arena can't be passed by value
+    // (O0005), so the allocator is `Global`.
+    if (op == BufferOp.EmptyLike) {
+      return bufferEmptyLike(mut this, checked, mut cx, call, loc);
+    }
+
+    let evaluated = evaluateOperands(mut this, checked, mut cx, arguments) |> try;
+    let .Some { value: values } = evaluated else { return noValue(); };
+
+    return bufferOperation(mut this, checked, mut cx, call, op, arguments, values, loc);
+  }
+
+  // `base[_i]`, with `index` held in a fresh `usize` local.
+  let slot(mut this, base: IrPlace, move index: Operand, loc: Loc): IrPlace {
+    let held = this.local(usizeType(), Option.None);
+    this.assign(IrPlace.ofLocal(held), Rvalue.Use { operand: index.clone() }, loc);
+
+    let mut place = base.clone();
+    Vec.push(mut place.projections, IrProjection.Index { local: held });
+
+    return place;
+  }
+}
+
+// The operands of a box: the value, then the arena of an `In` form.
+let boxed(value: Operand, arena: Option<Operand>): Rvalue {
+  let mut operands: Vec<Operand> = Vec.from([value.clone()]);
+
+  if (arena is .Some { value: held }) {
+    Vec.push(mut operands, held.clone());
+  }
+
+  return Rvalue.Aggregate { kind: AggregateKind.Box; operands: operands };
+}
+
+// `ty`, a box of a `dyn` value, as a box of the value's own type.
+let unsizedBox(ty: IrType, valueType: IrType): IrType {
+  if (ty is .Box { value: target }) {
+    if (!target.isSized()) {
+      return IrType.Box { value: Box.new(valueType.clone()) };
+    }
+  }
+
+  if (ty is .ArenaBox { value: target }) {
+    if (!target.isSized()) {
+      return IrType.ArenaBox { value: Box.new(valueType.clone()) };
+    }
+  }
+
+  return ty.clone();
+}
+
+// The type of the first field of `variant` of the union `index`, or unit.
+let variantFieldType(cx: Lowerer, index: u32, variant: u32): IrType {
+  let definition: View<TypeDef> = cx.module.types[usize.fromLossy(index)];
+  let kind: View<TypeDefKind> = definition.kind;
+
+  if (kind is .Union { variants }) {
+    return variants[usize.fromLossy(variant)].fields[0].ty.clone();
+  }
+
+  return IrType.Unit;
+}
+
+let bufferEmpty(mut lowerer: FnLowerer, checked: CheckedProject, mut cx: Lowerer, call: Expression, loc: Loc): Lowered<LowerValue> {
+  let ty = lowerer.typeOf(checked, mut cx, call) |> try;
+
+  let .Buffer { element } = ty.clone() else {
+    return Result.Err {
+      error: lowerer.error(checked, cx, call.span, String.from("`RawBuffer.empty` that isn't a buffer"));
+    };
+  };
+
+  let rvalue = Rvalue.EmptyBuffer { element: element.clone(); arena: Option.None };
+
+  return lowerValue(lowerer.temp(cx, ty.clone(), move rvalue, loc));
+}
+
+let bufferEmptyIn(mut lowerer: FnLowerer, checked: CheckedProject, mut cx: Lowerer, call: Expression, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue> {
+  let ty = lowerer.typeOf(checked, mut cx, call) |> try;
+
+  if (Vec.len(arguments) == 0) {
+    return Result.Err {
+      error: lowerer.error(checked, cx, call.span, String.from("`RawBuffer.emptyIn` without its allocator"));
+    };
+  }
+
+  let evaluated = lowerer.expression(checked, mut cx, arguments[0]) |> try;
+  let .Some { value: pointer } = evaluated else { return noValue(); };
+
+  if (ty is .Buffer { element }) {
+    let rvalue = Rvalue.EmptyBuffer { element: element.clone(); arena: Option.None };
+
+    return lowerValue(lowerer.temp(cx, ty.clone(), move rvalue, loc));
+  }
+
+  if (ty is .ArenaBuffer { element }) {
+    let rvalue = Rvalue.EmptyBuffer {
+      element: element.clone();
+      arena: Option.Some { value: pointer.clone() };
+    };
+
+    return lowerValue(lowerer.temp(cx, ty.clone(), move rvalue, loc));
+  }
+
+  return Result.Err {
+    error: lowerer.error(checked, cx, call.span, String.from("`RawBuffer.emptyIn` that isn't a buffer"));
+  };
+}
+
+let bufferScratch(mut lowerer: FnLowerer, checked: CheckedProject, mut cx: Lowerer, call: Expression, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue> {
+  let ty = lowerer.typeOf(checked, mut cx, call) |> try;
+
+  let .Buffer { element } = ty.clone() else {
+    return Result.Err {
+      error: lowerer.error(checked, cx, call.span, String.from("`RawBuffer.scratch` that isn't a buffer"));
+    };
+  };
+
+  if (Vec.len(arguments) == 0) {
+    return Result.Err {
+      error: lowerer.error(checked, cx, call.span, String.from("`RawBuffer.scratch` without its size"));
+    };
+  }
+
+  let evaluated = lowerer.expression(checked, mut cx, arguments[0]) |> try;
+  let .Some { value: slots } = evaluated else { return noValue(); };
+  let memory = lowerer.local(ty.clone(), Option.None);
+  let empty = Rvalue.EmptyBuffer { element: element.clone(); arena: Option.None };
+
+  lowerer.assign(IrPlace.ofLocal(memory), move empty, loc);
+  lowerer.counting(mut cx, false, loc);
+
+  lowerer.statementKind(StatementKind.Resize {
+    buffer: IrPlace.ofLocal(memory);
+    old: usizeConstant(0i128);
+    new: slots.clone();
+    ok: Option.None;
+  }, loc);
+
+  lowerer.counting(mut cx, true, loc);
+
+  return lowerValue(Operand.Move { place: IrPlace.ofLocal(memory) });
+}
+
+let bufferEmptyLike(mut lowerer: FnLowerer, checked: CheckedProject, mut cx: Lowerer, call: Expression, loc: Loc): Lowered<LowerValue> {
+  let ty = lowerer.typeOf(checked, mut cx, call) |> try;
+
+  let .Buffer { element } = ty.clone() else {
+    return Result.Err {
+      error: lowerer.unsupported(checked, cx, call.span, "a transformation of a `Vec` in an arena");
+    };
+  };
+
+  let rvalue = Rvalue.EmptyBuffer { element: element.clone(); arena: Option.None };
+
+  return lowerValue(lowerer.temp(cx, ty.clone(), move rvalue, loc));
+}
+
+// The operations on the buffer the first argument points to, `values`
+// being the arguments evaluated.
+let bufferOperation(mut lowerer: FnLowerer, checked: CheckedProject, mut cx: Lowerer, call: Expression, op: BufferOp, arguments: Vec<Expression>, values: Vec<Operand>, loc: Loc): Lowered<LowerValue> {
+  let pointerValue = operandAt(values, 0);
+  let secondValue = operandAt(values, 1);
+
+  if (Option.isNone(pointerValue) || Option.isNone(secondValue)) {
+    return Result.Err {
+      error: lowerer.error(checked, cx, call.span, String.from("a `RawBuffer` operation without its arguments"));
+    };
+  }
+
+  let pointer = Option.unwrap(move pointerValue);
+  let second = Option.unwrap(move secondValue);
+  let pointerType = lowerer.typeOf(checked, mut cx, arguments[0]) |> try;
+  let target = pointee(pointerType);
+
+  if (Option.isNone(target)) {
+    return Result.Err {
+      error: lowerer.error(checked, cx, call.span, String.from("a `RawBuffer` operation on a non-reference"));
+    };
+  }
+
+  let elementType = bufferElement(Option.unwrap(move target));
+
+  if (Option.isNone(elementType)) {
+    return Result.Err {
+      error: lowerer.error(checked, cx, call.span, String.from("a `RawBuffer` operation on a non-buffer"));
+    };
+  }
+
+  let element = Option.unwrap(move elementType);
+  let holder = lowerer.local(pointerType.clone(), Option.None);
+  lowerer.assign(IrPlace.ofLocal(holder), Rvalue.Use { operand: pointer.clone() }, loc);
+
+  let mut buffer = IrPlace.ofLocal(holder);
+  Vec.push(mut buffer.projections, IrProjection.Deref);
+
+  // `tryResize(b, old, new)`: `resize`, or `false` out of memory.
+  if (op == BufferOp.TryResize) {
+    let fresh = operandAt(values, 2);
+
+    if (Option.isNone(fresh)) {
+      return Result.Err {
+        error: lowerer.error(checked, cx, call.span, String.from("`RawBuffer.tryResize` without its size"));
+      };
+    }
+
+    let ok = lowerer.local(IrType.Bool, Option.None);
+
+    lowerer.statementKind(StatementKind.Resize {
+      buffer: buffer.clone();
+      old: second.clone();
+      new: Option.unwrap(move fresh);
+      ok: Option.Some { value: IrPlace.ofLocal(ok) };
+    }, loc);
+
+    return lowerValue(Operand.Copy { place: IrPlace.ofLocal(ok) });
+  }
+
+  // `freeScratch(b, n)`: `free`, uncounted as `scratch` was.
+  if (op == BufferOp.FreeScratch) {
+    lowerer.counting(mut cx, false, loc);
+
+    lowerer.statementKind(StatementKind.Resize {
+      buffer: buffer.clone();
+      old: second.clone();
+      new: usizeConstant(0i128);
+      ok: Option.None;
+    }, loc);
+
+    lowerer.counting(mut cx, true, loc);
+
+    return lowerValue(unitOperand());
+  }
+
+  if (op == BufferOp.Resize || op == BufferOp.Free) {
+    let mut fresh = usizeConstant(0i128);
+    let given = operandAt(values, 2);
+
+    if (op == BufferOp.Resize && Option.isSome(given)) {
+      fresh = Option.unwrap(move given);
+    }
+
+    lowerer.statementKind(StatementKind.Resize {
+      buffer: buffer.clone();
+      old: second.clone();
+      new: fresh;
+      ok: Option.None;
+    }, loc);
+
+    return lowerValue(unitOperand());
+  }
+
+  // `shift(b, from, to, n)`: a memmove of `n` slots.
+  if (op == BufferOp.Shift) {
+    let toValue = operandAt(values, 2);
+    let countValue = operandAt(values, 3);
+
+    if (Option.isNone(toValue) || Option.isNone(countValue)) {
+      return Result.Err {
+        error: lowerer.error(checked, cx, call.span, String.from("`RawBuffer.shift` without its arguments"));
+      };
+    }
+
+    let count = Option.unwrap(move countValue);
+    let source = lowerer.slot(buffer, second.clone(), loc);
+    let to = lowerer.slot(buffer, Option.unwrap(move toValue), loc);
+
+    lowerer.statementKind(StatementKind.MoveSlots {
+      source: source;
+      target: to;
+      count: count;
+    }, loc);
+
+    return lowerValue(unitOperand());
+  }
+
+  // `writeText(b, at, text)`: `text`'s bytes copied in.
+  if (op == BufferOp.WriteText) {
+    return bufferWriteText(mut lowerer, checked, cx, call, buffer, second, values, loc);
+  }
+
+  // `writeFloat(b, at, x, bits)`: the runtime writes the text at the slot
+  // and gives its length (04 §11.02).
+  if (op == BufferOp.WriteFloat) {
+    let xValue = operandAt(values, 2);
+    let bitsValue = operandAt(values, 3);
+
+    if (Option.isNone(xValue) || Option.isNone(bitsValue)) {
+      return Result.Err {
+        error: lowerer.error(checked, cx, call.span, String.from("`RawBuffer.writeFloat` without its arguments"));
+      };
+    }
+
+    let word = Option.unwrap(move bitsValue);
+    let x = Option.unwrap(move xValue);
+
+    let length = bufferWriteNumber(mut lowerer, mut cx, buffer, second, element, floatText(), x, word, IrType.Int {
+      kind: IntKind.U8;
+    }, loc);
+
+    return lowerValue(length);
+  }
+
+  // `writeFixed(b, at, x, decimals)`, as `writeFloat`.
+  if (op == BufferOp.WriteFixed) {
+    let xValue = operandAt(values, 2);
+    let decimalsValue = operandAt(values, 3);
+
+    if (Option.isNone(xValue) || Option.isNone(decimalsValue)) {
+      return Result.Err {
+        error: lowerer.error(checked, cx, call.span, String.from("`RawBuffer.writeFixed` without its arguments"));
+      };
+    }
+
+    let word = Option.unwrap(move decimalsValue);
+    let x = Option.unwrap(move xValue);
+    let length = bufferWriteNumber(mut lowerer, mut cx, buffer, second, element, fixedText(), x, word, usizeType(), loc);
+
+    return lowerValue(length);
+  }
+
+  return bufferSlot(mut lowerer, checked, cx, call, op, buffer, second, element, values, loc);
+}
+
+// `writeText(b, at, text)`.
+let bufferWriteText(mut lowerer: FnLowerer, checked: CheckedProject, cx: Lowerer, call: Expression, buffer: IrPlace, second: Operand, values: Vec<Operand>, loc: Loc): Lowered<LowerValue> {
+  let textValue = operandAt(values, 2);
+
+  if (Option.isNone(textValue)) {
+    return Result.Err {
+      error: lowerer.error(checked, cx, call.span, String.from("`RawBuffer.writeText` without its text"));
+    };
+  }
+
+  let text = Option.unwrap(move textValue);
+  let textType = IrType.pointer(false, IrType.Str);
+  let holder = lowerer.local(move textType, Option.None);
+  lowerer.assign(IrPlace.ofLocal(holder), Rvalue.Use { operand: text.clone() }, loc);
+
+  let count = lowerer.temp(cx, usizeType(), Rvalue.Length {
+    operand: Operand.Copy { place: IrPlace.ofLocal(holder) };
+  }, loc);
+
+  let mut bytes = IrPlace.ofLocal(holder);
+  Vec.push(mut bytes.projections, IrProjection.Deref);
+
+  let source = lowerer.slot(bytes, usizeConstant(0i128), loc);
+  let to = lowerer.slot(buffer, second.clone(), loc);
+
+  lowerer.statementKind(StatementKind.MoveSlots {
+    source: source;
+    target: to;
+    count: count.clone();
+  }, loc);
+
+  return lowerValue(unitOperand());
+}
+
+// The runtime writes the number `x` as text at slot `second` of `buffer`
+// and gives its length; `word` is its last argument, of type `wordType`.
+let bufferWriteNumber(mut lowerer: FnLowerer, mut cx: Lowerer, buffer: IrPlace, second: Operand, element: IrType, symbol: str, x: Operand, word: Operand, wordType: IrType, loc: Loc): Operand {
+  let slot = lowerer.slot(buffer, second.clone(), loc);
+  let pointerType = IrType.pointer(true, element.clone());
+  let at = lowerer.temp(cx, pointerType.clone(), Rvalue.Ref { mutable: true; place: slot }, loc);
+
+  return lowerer.runtimeCall(mut cx, symbol, Vec.from([
+    (at.clone(), pointerType.clone()),
+    (x.clone(), IrType.Float { kind: FloatKind.F64 }),
+    (word.clone(), wordType.clone()),
+  ]), usizeType(), loc);
+}
+
+// The operations on one slot of the buffer: `read`, `write`, `at`,
+// `atMut`, `slice` and `sliceMut`.
+let bufferSlot(mut lowerer: FnLowerer, checked: CheckedProject, cx: Lowerer, call: Expression, op: BufferOp, buffer: IrPlace, second: Operand, element: IrType, values: Vec<Operand>, loc: Loc): Lowered<LowerValue> {
+  let index = lowerer.local(usizeType(), Option.None);
+  lowerer.assign(IrPlace.ofLocal(index), Rvalue.Use { operand: second.clone() }, loc);
+
+  let mut slot = buffer.clone();
+  Vec.push(mut slot.projections, IrProjection.Index { local: index });
+
+  if (op == BufferOp.Read) {
+    return lowerValue(lowerer.temp(cx, element.clone(), Rvalue.Use {
+      operand: Operand.Move { place: slot.clone() };
+    }, loc));
+  }
+
+  if (op == BufferOp.Write) {
+    let valueOperand = operandAt(values, 2);
+
+    if (Option.isNone(valueOperand)) {
+      return Result.Err {
+        error: lowerer.error(checked, cx, call.span, String.from("`RawBuffer.write` without a value"));
+      };
+    }
+
+    lowerer.assign(slot.clone(), Rvalue.Use { operand: Option.unwrap(move valueOperand) }, loc);
+
+    return lowerValue(unitOperand());
+  }
+
+  if (op == BufferOp.At || op == BufferOp.AtMut) {
+    let mutable = op == BufferOp.AtMut;
+    let ty = IrType.pointer(mutable, element.clone());
+
+    return lowerValue(lowerer.temp(cx, ty.clone(), Rvalue.Ref {
+      mutable: mutable;
+      place: slot.clone();
+    }, loc));
+  }
+
+  // The first `n` slots: `second` was their count.
+  if (op == BufferOp.Slice || op == BufferOp.SliceMut) {
+    let zero = usizeConstant(0i128);
+    // The count is read before the index is set to 0.
+    let count = Operand.Copy { place: IrPlace.ofLocal(index) };
+    let length = lowerer.local(usizeType(), Option.None);
+    lowerer.assign(IrPlace.ofLocal(length), Rvalue.Use { operand: count.clone() }, loc);
+    lowerer.assign(IrPlace.ofLocal(index), Rvalue.Use { operand: zero.clone() }, loc);
+
+    let mutable = op == BufferOp.SliceMut;
+    let ty = IrType.pointer(mutable, IrType.Slice { element: Box.new(element.clone()) });
+    let mut kind: SliceKind = SliceKind.Shared;
+
+    if (mutable) {
+      kind = SliceKind.Mutable;
+    }
+
+    return lowerValue(lowerer.temp(cx, ty.clone(), Rvalue.MakeSlice {
+      kind: kind;
+      start: slot.clone();
+      length: Operand.Copy { place: IrPlace.ofLocal(length) };
+    }, loc));
+  }
+
+  // Each of the others returned before.
+  return Result.Err {
+    error: lowerer.error(checked, cx, call.span, String.from("a `RawBuffer` operation lowered twice"));
+  };
+}

@@ -1,0 +1,2490 @@
+import ir:print(typeText);
+
+
+// Checks that a module is well formed: every name it uses exists, every
+// value has the type its use needs, and every local is defined on every path
+// before it is read. Lowering's output and every pass's output must pass.
+
+impl VerifyError = {
+  let text(this): String {
+    let mut out = String.new();
+    let function: View<Option<String>> = this.function;
+
+    if (function is .Some(name)) {
+      String.push(mut out, "@{name}");
+      let at: View<Option<(u32, Option<usize>)>> = this.at;
+
+      if (at is .Some(position)) {
+        if (position is (block, statement)) {
+          if (statement is .Some(index)) {
+            String.push(mut out, " bb{block}[{index}]");
+          }
+          else {
+            String.push(mut out, " bb{block} terminator");
+          }
+        }
+      }
+
+      String.push(mut out, ": ");
+    }
+
+    String.push(mut out, this.message);
+
+    return out;
+  }
+}
+
+// Verifies a module; every error found, in order, when it is not valid.
+export let verifyModule(module: IrModule): Result<unit, Vec<VerifyError>> {
+  let mut verifier = Verifier {
+    errors: Vec.new();
+    functions: UnorderedMap.new();
+    symbol: Option.None;
+    at: Option.None;
+  };
+
+  verifier.items(module);
+
+  for (let item in module.functions) {
+    verifier.function(module, item);
+  }
+
+  if (Vec.len(verifier.errors) == 0) {
+    return Result.Ok { value: () };
+  }
+
+  let errors = Mem.replace(mut verifier.errors, Vec.new());
+
+  return Result.Err { error: errors };
+}
+
+// The signature, or a placeholder when the parameter count is wrong
+// (reported when the function is checked).
+let signatureChecked(function: IrFunction): IrSignature {
+  if (usize.fromLossy(function.params) <= Vec.len(function.locals)) {
+    return function.signature();
+  }
+
+  return IrSignature { params: Vec.new(); result: function.result.clone() };
+}
+
+let successors(kind: TerminatorKind): Vec<u32> {
+  let mut targets: Vec<u32> = Vec.new();
+
+  match (kind) {
+    | Goto { target } => {
+        Vec.push(mut targets, target);
+      }
+    | Branch { condition: _, then: thenBlock, otherwise } => {
+        Vec.push(mut targets, thenBlock);
+        Vec.push(mut targets, otherwise);
+      }
+    | Switch { value: _, cases, default: defaultBlock } => {
+        for (let entry in cases) {
+        if (entry is (_, target)) {
+          Vec.push(mut targets, target);
+        }
+      }
+
+        Vec.push(mut targets, defaultBlock);
+      }
+    | Call { callee: _, args: _, destination: _, next } => {
+        if (next is .Some(block)) {
+          Vec.push(mut targets, block);
+        }
+      }
+    | Return { value: _ } => {}
+    | Abort { kind: _ } => {}
+  };
+
+  return targets;
+}
+
+// A C function's `*mut unit` parameter is C's `void *` (04 §11.02): it takes
+// any pointer.
+let isVoidPointer(ty: IrType): bool {
+  if (ty is .Ptr { mutable: _, target }) {
+    return target == IrType.Unit;
+  }
+
+  return false;
+}
+
+// Whether a value of `ty` is one address.
+let isPointer(ty: IrType): bool {
+  if (ty is .Ptr { mutable: _, target: _ }) {
+    return true;
+  }
+
+  if (ty is .Box { value: _ }) {
+    return true;
+  }
+
+  if (ty is .ArenaBox { value: _ }) {
+    return true;
+  }
+
+  return ty is .Fn { signature: _ };
+}
+
+// A projection as Rust's `Debug` writes it.
+let projectionText(projection: IrProjection): String {
+  return match (projection) {
+    | Field { index }   => { "Field({index})" }
+    | Variant { index } => { "Variant({index})" }
+    | Deref             => { String.from("Deref") }
+    | Index { local }   => { "Index({local})" }
+  };
+}
+
+// The usize type, which an index and a count have.
+let usizeType(): IrType { return IrType.Int { kind: IntKind.Usize }; }
+
+let isNumber(ty: IrType): bool { return ty is .Int { kind: _ } || ty is .Float { kind: _ }; }
+
+let isInteger(ty: IrType): bool { return ty is .Int { kind: _ }; }
+
+// Whether `ty` is `u32`.
+let isU32(ty: IrType): bool {
+  if (ty is .Int { kind }) {
+    return kind == IntKind.U32;
+  }
+
+  return false;
+}
+
+// A pointer to a sized type, or a buffer: what the `address` cast takes.
+let isAddress(ty: IrType): bool {
+  if (ty is .Ptr { mutable: _, target }) {
+    return target.isSized();
+  }
+
+  return ty is .Buffer { element: _ };
+}
+
+// Whether `kind` turns a value of `source` into one of `target`.
+let castFits(kind: CastKind, source: IrType, target: IrType): bool {
+  return match (kind) {
+    | IntToInt     => { intToIntFits(source, target) }
+    | IntToFloat   => { isInteger(source) && target is .Float { kind: _ } }
+    | FloatToInt   => { source is .Float { kind: _ } && isInteger(target) }
+    | FloatToFloat => { source is .Float { kind: _ } && target is .Float { kind: _ } }
+    | Bits         => { bitsFit(source, target) }
+    | ArrayToSlice => { arrayToSliceFits(source, target) }
+    | Address      => { isAddress(source) && isAddress(target) }
+  };
+}
+
+let intToIntFits(source: IrType, target: IrType): bool {
+  if (target is .Int { kind: _ }) {
+    if (source is .Int { kind: _ } || source is .Bool || source is .Char) {
+      return true;
+    }
+  }
+
+  return isU32(source) && target is .Char;
+}
+
+let bitsFit(source: IrType, target: IrType): bool {
+  if (source is .Float { kind: float }) {
+    if (target is .Int { kind: int }) {
+      return int.bits() == float.bits();
+    }
+  }
+
+  return false;
+}
+
+let arrayToSliceFits(source: IrType, target: IrType): bool {
+  if (source is .Ptr { mutable: given, target: array }) {
+    if (target is .Ptr { mutable: to, target: slice }) {
+      return pointeesFit(array, slice) && (given || !to);
+    }
+  }
+
+  return false;
+}
+
+// An array and the slice of the same element type.
+let pointeesFit(array: IrType, slice: IrType): bool {
+  if (array is .Array { element: first, length: _ }) {
+    if (slice is .Slice { element: second }) {
+      return first == second;
+    }
+  }
+
+  return false;
+}
+
+// Whether `op` applies to `ty`.
+let binaryFits(op: BinOp, ty: IrType): bool {
+  return match (op) {
+    | Add => { isNumber(ty) }
+    | Sub => { isNumber(ty) }
+    | Mul => { isNumber(ty) }
+    | Div => { isNumber(ty) }
+    | Rem => { isNumber(ty) }
+    | And => { isInteger(ty) || ty is .Bool }
+    | Or  => { isInteger(ty) || ty is .Bool }
+    | Xor => { isInteger(ty) || ty is .Bool }
+    | Shl => { isInteger(ty) }
+    | Shr => { isInteger(ty) }
+  };
+}
+
+let unaryFits(op: UnOp, ty: IrType): bool {
+  return match (op) {
+    | Neg   => { negatable(ty) }
+    | Not   => { isInteger(ty) || ty is .Bool }
+    | Floor => { ty is .Float { kind: _ } }
+    | Ceil  => { ty is .Float { kind: _ } }
+    | Round => { ty is .Float { kind: _ } }
+    | Trunc => { ty is .Float { kind: _ } }
+  };
+}
+
+let negatable(ty: IrType): bool {
+  if (ty is .Float { kind: _ }) {
+    return true;
+  }
+
+  if (ty is .Int { kind }) {
+    return kind.signed();
+  }
+
+  return false;
+}
+
+// Whether two values of `ty` can be compared directly by `op`.
+let compareFits(op: CmpOp, ty: IrType): bool {
+  if (ty is .Int { kind: _ } || ty is .Float { kind: _ } || ty is .Bool || ty is .Char) {
+    return true;
+  }
+
+  if (ty is .Ptr { mutable: _, target }) {
+    if (target == IrType.Str) {
+      return op == CmpOp.Eq || op == CmpOp.Ne;
+    }
+
+    return target.isSized();
+  }
+
+  return false;
+}
+
+// Whether the parameters of a vtable method after its receiver are the
+// slot's.
+let tailEqual(actual: Vec<IrType>, expected: Vec<IrType>): bool {
+  if (Vec.len(actual) != Vec.len(expected) + 1) {
+    return false;
+  }
+
+  let mut same = true;
+
+  for (let index in 0..Vec.len(expected)) {
+    if (actual[index + 1] != expected[index]) {
+      same = false;
+    }
+  }
+
+  return same;
+}
+
+// The type and writability of the global `symbol`, the last one declared
+// with that symbol: `(type, read only)`.
+let globalInfo(module: IrModule, symbol: String): Option<(IrType, bool)> {
+  let mut found: Option<(IrType, bool)> = Option.None;
+
+  for (let global in module.globals) {
+    if (global.symbol == symbol) {
+      found = Option.Some { value: (global.ty.clone(), !global.mutable) };
+    }
+  }
+
+  return found;
+}
+
+// Whether the type at `index` is a standard collection of the kind `Arena`.
+let isArenaType(module: IrModule, ty: IrType): bool {
+  if (ty is .Named { index }) {
+    let found = Vec.get(module.types, usize.fromLossy(index));
+
+    if (found is .Some(definition)) {
+      let collection: View<Option<Collection>> = definition.collection;
+
+      if (collection is .Some(held)) {
+        return held is .Arena;
+      }
+    }
+  }
+
+  return false;
+}
+
+// Whether `ty` is a reference to an arena.
+let isArenaReference(module: IrModule, ty: IrType): bool {
+  if (ty is .Ptr { mutable: _, target }) {
+    return isArenaType(module, target);
+  }
+
+  return false;
+}
+
+// Whether `ty` is a union of the module.
+let isUnionType(module: IrModule, ty: IrType): bool {
+  if (ty is .Named { index }) {
+    let kind: View<TypeDefKind> = module.types[usize.fromLossy(index)].kind;
+
+    return kind is .Union { variants: _ };
+  }
+
+  return false;
+}
+
+// A pointer to a slice or to `str`.
+let hasLength(ty: IrType): bool {
+  if (ty is .Ptr { mutable: _, target }) {
+    let pointee: View<IrType> = target;
+
+    return pointee is .Slice { element: _ } || pointee is .Str;
+  }
+
+  return false;
+}
+
+// Whether `ty` is a `buffer u8` or an `arena_buffer u8`.
+let isByteColumns(ty: IrType): bool {
+  let bytes = IrType.Int { kind: IntKind.U8 };
+
+  if (ty is .Buffer { element }) {
+    return element == bytes;
+  }
+
+  if (ty is .ArenaBuffer { element }) {
+    return element == bytes;
+  }
+
+  return false;
+}
+
+impl Verifier = {
+  let error(mut this, kind: VerifyErrorKind, message: str): unit {
+    let named = this.symbol.clone();
+    let at = this.at.clone();
+
+    Vec.push(mut this.errors, VerifyError {
+      kind: kind;
+      function: named;
+      at: at;
+      message: String.from(message);
+    });
+  }
+
+  let items(mut this, module: IrModule): unit {
+    let mut typeNames: UnorderedSet<String> = UnorderedSet.new();
+
+    for (let def in module.types) {
+      if (!UnorderedSet.insert(mut typeNames, def.name.clone())) {
+        this.error(VerifyErrorKind.DuplicateName, "type %{def.name} is declared twice");
+      }
+
+      this.typeDef(module, def);
+    }
+
+    let mut dynNames: UnorderedSet<String> = UnorderedSet.new();
+
+    for (let def in module.dyns) {
+      if (!UnorderedSet.insert(mut dynNames, def.name.clone())) {
+        this.error(VerifyErrorKind.DuplicateName, "dyn !{def.name} is declared twice");
+      }
+
+      for (let signature in def.methods) {
+        this.signatureTypes(module, signature);
+      }
+    }
+
+    let mut symbols: UnorderedSet<String> = UnorderedSet.new();
+
+    for (let item in module.functions) {
+      this.claim(mut symbols, item.symbol);
+      let _ = UnorderedMap.insert(mut this.functions, item.symbol.clone(), signatureChecked(item));
+    }
+
+    for (let item in module.externs) {
+      this.claim(mut symbols, item.symbol);
+      this.signatureTypes(module, item.signature);
+      let _ = UnorderedMap.insert(mut this.functions, item.symbol.clone(), item.signature.clone());
+    }
+
+    for (let global in module.globals) {
+      this.claim(mut symbols, global.symbol);
+      this.valueType(module, global.ty, "a global");
+      this.globalInit(module, global);
+    }
+
+    for (let index in 0..Vec.len(module.vtables)) {
+      this.vtable(module, index, module.vtables[index]);
+    }
+
+    for (let index in 0..Vec.len(module.types)) {
+      this.typeDrop(module, index, module.types[index]);
+    }
+  }
+
+  // Records `symbol` as defined, and reports a second definition.
+  let claim(mut this, mut symbols: UnorderedSet<String>, symbol: String): unit {
+    if (!UnorderedSet.insert(mut symbols, symbol.clone())) {
+      this.error(VerifyErrorKind.DuplicateName, "symbol `{symbol}` is defined twice");
+    }
+  }
+
+  let globalInit(mut this, module: IrModule, global: IrGlobal): unit {
+    let init: View<Option<Constant>> = global.init;
+    let linkage: Linkage = global.linkage;
+
+    if (init is .Some(value)) {
+      if (linkage == Linkage.Import) {
+        this.error(VerifyErrorKind.Malformed, "imported global ${global.symbol} has an initial value");
+      }
+      else {
+        let given = this.constantType(module, value);
+
+        if (given is .Some(ty)) {
+          this.expectType(module, global.ty, ty, "${global.symbol}'s initial value");
+        }
+      }
+    }
+    else {
+      // A mutable global may start zeroed: a function stores its value on
+      // first use (a global `let` that isn't constant).
+      if (!global.mutable && linkage != Linkage.Import) {
+        this.error(VerifyErrorKind.Malformed, "global ${global.symbol} has no initial value");
+      }
+    }
+  }
+
+  // A type's destructor must be a function taking `&mut` of the type.
+  let typeDrop(mut this, module: IrModule, index: usize, def: TypeDef): unit {
+    let drop: View<Option<String>> = def.drop;
+
+    if (drop is .Some(symbol)) {
+      let expected = IrSignature {
+        params: Vec.from([IrType.pointer(true, IrType.Named { index: u32.fromLossy(index) })]);
+        result: IrType.Unit;
+      };
+
+      let actual = this.signatureOf(symbol);
+
+      if (actual is .Some(found)) {
+        if (found != expected) {
+          this.error(VerifyErrorKind.TypeMismatch, "drop @{symbol} of %{def.name} must take `&mut` of the type and return unit");
+        }
+      }
+      else {
+        this.error(VerifyErrorKind.UnknownName, "type %{def.name} names no function @{symbol} as its drop");
+      }
+    }
+  }
+
+  let typeDef(mut this, module: IrModule, def: TypeDef): unit {
+    let kind: View<TypeDefKind> = def.kind;
+    let repr: Repr = def.repr;
+
+    if (kind is .Record { fields }) {
+      if (repr is .Int { kind: _ }) {
+        this.error(VerifyErrorKind.Malformed, "record %{def.name} has an integer repr");
+      }
+
+      for (let field in fields) {
+        this.valueType(module, field.ty, "a field");
+      }
+    }
+
+    if (kind is .Union { variants }) {
+      let mut codes: UnorderedSet<i128> = UnorderedSet.new();
+
+      for (let variant in variants) {
+        for (let field in variant.fields) {
+          this.valueType(module, field.ty, "a field");
+        }
+
+        this.variantCode(def, variant, mut codes);
+      }
+    }
+  }
+
+  // A variant's code against its union's repr.
+  let variantCode(mut this, def: TypeDef, variant: Variant, mut codes: UnorderedSet<i128>): unit {
+    let code: Option<i128> = variant.code;
+    let repr: Repr = def.repr;
+
+    if (code is .Some(value)) {
+      if (repr is .Int { kind }) {
+        this.integerCode(def, variant, kind, value, mut codes);
+      }
+      else {
+        this.error(VerifyErrorKind.Malformed, "variant {variant.name} has a code, but %{def.name} has no integer repr");
+      }
+    }
+    else if (repr is .Int { kind: _ }) {
+      this.error(VerifyErrorKind.Malformed, "variant {variant.name} of %{def.name} has no code");
+    }
+  }
+
+  let integerCode(mut this, def: TypeDef, variant: Variant, kind: IntKind, code: i128, mut codes: UnorderedSet<i128>): unit {
+    if (Vec.len(variant.fields) > 0) {
+      this.error(VerifyErrorKind.Malformed, "variant {variant.name} has both fields and a code");
+    }
+
+    if (!kind.holds(code)) {
+      this.error(VerifyErrorKind.Malformed, "code {code} of {variant.name} is not a {kind.name()}");
+    }
+
+    if (!UnorderedSet.insert(mut codes, code)) {
+      this.error(VerifyErrorKind.Malformed, "code {code} is used twice in %{def.name}");
+    }
+  }
+
+  let vtable(mut this, module: IrModule, index: usize, vtable: Vtable): unit {
+    this.valueType(module, vtable.ty, "a vtable's type");
+    let found = Vec.get(module.dyns, usize.fromLossy(vtable.dynType));
+
+    if (found is .Some(def)) {
+      this.vtableMethods(module, index, vtable, def);
+      let drop: View<Option<String>> = vtable.drop;
+
+      if (drop is .Some(symbol)) {
+        this.vtableDrop(index, vtable, symbol);
+      }
+    }
+    else {
+      this.error(VerifyErrorKind.UnknownName, "vtable {index} names no dyn type");
+    }
+  }
+
+  let vtableMethods(mut this, module: IrModule, index: usize, vtable: Vtable, def: DynDef): unit {
+    if (Vec.len(def.methods) != Vec.len(vtable.methods)) {
+      this.error(VerifyErrorKind.TypeMismatch, "vtable {index} has {Vec.len(vtable.methods)} methods, but !{def.name} has {Vec.len(def.methods)}");
+    }
+
+    let count = Math.min(Vec.len(vtable.methods), Vec.len(def.methods));
+
+    for (let slot in 0..count) {
+      this.vtableSlot(index, vtable, vtable.methods[slot], def.methods[slot]);
+    }
+  }
+
+  let vtableSlot(mut this, index: usize, vtable: Vtable, symbol: String, expected: IrSignature): unit {
+    let actual = this.signatureOf(symbol);
+
+    if (actual is .Some(found)) {
+      let mut receiverFits = false;
+
+      if (Vec.len(found.params) > 0) {
+        let first: View<IrType> = found.params[0];
+
+        if (first is .Ptr { mutable: _, target }) {
+          receiverFits = target == vtable.ty;
+        }
+      }
+
+      if (!receiverFits || !tailEqual(found.params, expected.params) || found.result != expected.result) {
+        this.error(VerifyErrorKind.TypeMismatch, "@{symbol} doesn't fit its slot in vtable {index}: it must take a pointer to the vtable's type, then the slot's parameters");
+      }
+    }
+    else {
+      this.error(VerifyErrorKind.UnknownName, "vtable {index} names no function @{symbol}");
+    }
+  }
+
+  let vtableDrop(mut this, index: usize, vtable: Vtable, symbol: String): unit {
+    let expected = IrSignature {
+      params: Vec.from([IrType.pointer(true, vtable.ty.clone())]);
+      result: IrType.Unit;
+    };
+
+    let actual = this.signatureOf(symbol);
+
+    if (actual is .Some(found)) {
+      if (found != expected) {
+        this.error(VerifyErrorKind.TypeMismatch, "drop @{symbol} of vtable {index} must take `&mut` of the vtable's type and return unit");
+      }
+    }
+    else {
+      this.error(VerifyErrorKind.UnknownName, "vtable {index} names no function @{symbol}");
+    }
+  }
+
+  // The signature of a function or extern, by symbol.
+  let signatureOf(this, symbol: String): Option<IrSignature> {
+    let found = UnorderedMap.get(this.functions, symbol);
+
+    if (found is .Some(signature)) {
+      return Option.Some { value: signature.clone() };
+    }
+
+    return Option.None;
+  }
+
+  let signatureTypes(mut this, module: IrModule, signature: IrSignature): unit {
+    for (let param in signature.params) {
+      this.valueType(module, param, "a parameter");
+    }
+
+    this.resultType(module, signature.result);
+  }
+
+  let resultType(mut this, module: IrModule, ty: IrType): unit {
+    if (ty != IrType.Never) {
+      this.valueType(module, ty, "a result");
+    }
+  }
+
+  // Checks a type a value can have: every name exists, and `str`, slices and
+  // `dyn` types appear only behind a pointer.
+  let valueType(mut this, module: IrModule, ty: IrType, what: str): unit {
+    if (!ty.isSized() || ty == IrType.Never) {
+      let text = typeText(module, ty);
+      this.error(VerifyErrorKind.Malformed, "{what} can't have type `{text}`");
+    }
+
+    this.typeNames(module, ty);
+  }
+
+  let typeNames(mut this, module: IrModule, ty: IrType): unit {
+    match (ty) {
+      | Named { index } => {
+          if (usize.fromLossy(index) >= Vec.len(module.types)) {
+            this.error(VerifyErrorKind.UnknownName, "type %#{index} doesn't exist");
+          }
+        }
+      | Dyn { index } => {
+          if (usize.fromLossy(index) >= Vec.len(module.dyns)) {
+            this.error(VerifyErrorKind.UnknownName, "dyn !#{index} doesn't exist");
+          }
+        }
+      | Ptr { mutable: _, target } => {
+          this.typeNames(module, target);
+        }
+      | Box { value } => {
+          this.typeNames(module, value);
+        }
+      | ArenaBox { value } => {
+          this.typeNames(module, value);
+        }
+      | Slice { element } => {
+          this.valueType(module, element, "a slice element");
+        }
+      | Array { element, length: _ } => {
+          this.valueType(module, element, "an array element");
+        }
+      | Tuple { elements } => {
+          for (let element in elements) {
+            this.valueType(module, element, "a tuple element");
+          }
+        }
+      | Fn { signature } => {
+          this.signatureTypes(module, signature);
+        }
+      | Unit => {}
+      | Never => {}
+      | Bool => {}
+      | Char => {}
+      | Int { kind: _ } => {}
+      | Float { kind: _ } => {}
+      | Str => {}
+      | Buffer { element: _ } => {}
+      | ArenaBuffer { element: _ } => {}
+    };
+  }
+
+  let function(mut this, module: IrModule, function: IrFunction): unit {
+    this.symbol = Option.Some { value: function.symbol.clone() };
+    this.at = Option.None;
+    let linkage: Linkage = function.linkage;
+
+    if (linkage == Linkage.Import) {
+      this.error(VerifyErrorKind.Malformed, "a function can't be imported; declare an extern");
+    }
+
+    if (usize.fromLossy(function.params) > Vec.len(function.locals)) {
+      this.error(VerifyErrorKind.Malformed, "more parameters than locals");
+      this.symbol = Option.None;
+
+      return;
+    }
+
+    for (let local in function.locals) {
+      this.valueType(module, local.ty, "a local");
+    }
+
+    this.resultType(module, function.result);
+    let instance: View<Option<Instance>> = function.instance;
+
+    if (instance is .Some(held)) {
+      for (let argument in held.arguments) {
+        this.typeNames(module, argument);
+      }
+    }
+
+    if (Vec.len(function.blocks) == 0) {
+      this.error(VerifyErrorKind.Malformed, "a function needs at least one block");
+      this.symbol = Option.None;
+
+      return;
+    }
+
+    let errorsBefore = Vec.len(this.errors);
+    this.blockTypes(module, function);
+
+    // Definedness needs every name and block to exist.
+    if (Vec.len(this.errors) == errorsBefore) {
+      this.definedness(function);
+    }
+
+    this.symbol = Option.None;
+    this.at = Option.None;
+  }
+
+  // The types of every statement and terminator of `function`.
+  let blockTypes(mut this, module: IrModule, function: IrFunction): unit {
+    for (let index in 0..Vec.len(function.blocks)) {
+      let block: View<IrBlock> = function.blocks[index];
+
+      for (let statementIndex in 0..Vec.len(block.statements)) {
+        this.setAt(index, Option.Some { value: statementIndex });
+        this.statementTypes(module, function, block.statements[statementIndex].kind);
+      }
+
+      this.setAt(index, Option.None);
+      this.terminatorTypes(module, function, block.terminator.kind);
+    }
+  }
+
+  // Where errors are reported: a block, and a statement in it (`None` for
+  // the terminator).
+  let setAt(mut this, block: usize, statement: Option<usize>): unit {
+    this.at = Option.Some { value: (u32.fromLossy(block), statement) };
+  }
+
+  let localType(mut this, function: IrFunction, index: u32): Option<IrType> {
+    let found = Vec.get(function.locals, usize.fromLossy(index));
+
+    if (found is .Some(local)) {
+      return Option.Some { value: local.ty.clone() };
+    }
+
+    this.error(VerifyErrorKind.UnknownName, "local _{index} doesn't exist");
+
+    return Option.None;
+  }
+
+  let place(mut this, module: IrModule, function: IrFunction, place: IrPlace): Option<VerifyPlaceInfo> {
+    let root: View<Root> = place.root;
+    let start = this.placeRoot(module, function, root) |> try;
+    let (rootType, rootReadOnly) = start;
+    let mut readOnly = rootReadOnly;
+    let mut current = PlaceType.Value { ty: rootType };
+
+    for (let projection in place.projections) {
+      let next = this.projectStep(module, function, projection, current, mut readOnly) |> try;
+      current = next;
+    }
+
+    if (current is .Value { ty }) {
+      return Option.Some { value: VerifyPlaceInfo { ty: ty.clone(); readOnly: readOnly } };
+    }
+
+    this.badProjection("a place can't end at a variant");
+
+    return Option.None;
+  }
+
+  // The type of a place's root, and whether it is read only.
+  let placeRoot(mut this, module: IrModule, function: IrFunction, root: Root): Option<(IrType, bool)> {
+    if (root is .Local { index }) {
+      let ty = this.localType(function, index) |> try;
+
+      return Option.Some { value: (ty, false) };
+    }
+
+    if (root is .Global { symbol }) {
+      let found = globalInfo(module, symbol);
+
+      if (found is .Some(info)) {
+        return Option.Some { value: info.clone() };
+      }
+
+      this.error(VerifyErrorKind.UnknownName, "global ${symbol} doesn't exist");
+    }
+
+    return Option.None;
+  }
+
+  // One projection of a place of type `current`. `readOnly` turns on when
+  // the step goes through a `&T`.
+  let projectStep(mut this, module: IrModule, function: IrFunction, projection: IrProjection, current: PlaceType, mut readOnly: bool): Option<PlaceType> {
+    if (current is .Value { ty }) {
+      return match (projection) {
+        | Deref             => { this.projectDeref(ty, mut readOnly) }
+        | Field { index }   => { this.projectField(module, ty, index, mut readOnly) }
+        | Variant { index } => { this.projectVariant(module, ty, index) }
+        | Index { local }   => { this.projectIndex(module, function, ty, local, mut readOnly) }
+      };
+    }
+
+    if (current is .Variant { ty: unionIndex, variant }) {
+      if (projection is .Field { index }) {
+        return this.projectVariantField(module, unionIndex, variant, index);
+      }
+    }
+
+    let text = projectionText(projection);
+    this.badProjection("{text} doesn't apply here");
+
+    return Option.None;
+  }
+
+  let projectDeref(mut this, ty: IrType, mut readOnly: bool): Option<PlaceType> {
+    if (ty is .Ptr { mutable, target }) {
+      if (!mutable) {
+        readOnly = true;
+      }
+
+      return Option.Some { value: PlaceType.Value { ty: target.clone() } };
+    }
+
+    // A box's value is writable when the box is.
+    if (ty is .Box { value }) {
+      return Option.Some { value: PlaceType.Value { ty: value.clone() } };
+    }
+
+    if (ty is .ArenaBox { value }) {
+      return Option.Some { value: PlaceType.Value { ty: value.clone() } };
+    }
+
+    this.badProjection("Deref doesn't apply here");
+
+    return Option.None;
+  }
+
+  let projectField(mut this, module: IrModule, ty: IrType, field: u32, mut readOnly: bool): Option<PlaceType> {
+    if (ty is .Tuple { elements }) {
+      let found = Vec.get(elements, usize.fromLossy(field));
+
+      if (found is .Some(element)) {
+        return Option.Some { value: PlaceType.Value { ty: element.clone() } };
+      }
+
+      this.badProjection("a tuple of {Vec.len(elements)} has no field {field}");
+
+      return Option.None;
+    }
+
+    if (ty is .Named { index }) {
+      return this.projectNamedField(module, index, field, mut readOnly);
+    }
+
+    // An arena buffer's memory, without its arena.
+    if (ty is .ArenaBuffer { element }) {
+      if (field == 0) {
+        return Option.Some {
+          value: PlaceType.Value { ty: IrType.Buffer { element: Box.new(element.clone()) } };
+        };
+      }
+    }
+
+    this.badProjection("Field({field}) doesn't apply here");
+
+    return Option.None;
+  }
+
+  let projectNamedField(mut this, module: IrModule, index: u32, field: u32, mut readOnly: bool): Option<PlaceType> {
+    let found = Vec.get(module.types, usize.fromLossy(index));
+
+    if (found is .Some(def)) {
+      // A cell's fields are written through `&` (02 §06.04).
+      let collection: View<Option<Collection>> = def.collection;
+
+      if (collection is .Some(held)) {
+        if (held is .Cell) {
+          readOnly = false;
+        }
+      }
+
+      let kind: View<TypeDefKind> = def.kind;
+
+      if (kind is .Record { fields }) {
+        let wanted = Vec.get(fields, usize.fromLossy(field));
+
+        if (wanted is .Some(declared)) {
+          return Option.Some { value: PlaceType.Value { ty: declared.ty.clone() } };
+        }
+
+        this.badProjection("%{def.name} has no field {field}");
+
+        return Option.None;
+      }
+    }
+
+    this.badProjection("a field of a union needs a variant first (`:N`)");
+
+    return Option.None;
+  }
+
+  // A field of a union viewed as one of its variants.
+  let projectVariantField(mut this, module: IrModule, unionIndex: u32, variant: u32, field: u32): Option<PlaceType> {
+    let kind: View<TypeDefKind> = module.types[usize.fromLossy(unionIndex)].kind;
+
+    if (kind is .Union { variants }) {
+      let fields: View<Vec<Field>> = variants[usize.fromLossy(variant)].fields;
+      let wanted = Vec.get(fields, usize.fromLossy(field));
+
+      if (wanted is .Some(declared)) {
+        return Option.Some { value: PlaceType.Value { ty: declared.ty.clone() } };
+      }
+    }
+
+    this.badProjection("variant {variant} has no field {field}");
+
+    return Option.None;
+  }
+
+  let projectVariant(mut this, module: IrModule, ty: IrType, variant: u32): Option<PlaceType> {
+    if (ty is .Named { index }) {
+      let found = Vec.get(module.types, usize.fromLossy(index));
+
+      if (found is .Some(def)) {
+        let kind: View<TypeDefKind> = def.kind;
+
+        if (kind is .Union { variants }) {
+          if (usize.fromLossy(variant) < Vec.len(variants)) {
+            return Option.Some { value: PlaceType.Variant { ty: index; variant: variant } };
+          }
+        }
+      }
+
+      this.badProjection("no union variant {variant} here");
+
+      return Option.None;
+    }
+
+    this.badProjection("Variant({variant}) doesn't apply here");
+
+    return Option.None;
+  }
+
+  let projectIndex(mut this, module: IrModule, function: IrFunction, ty: IrType, local: u32, mut readOnly: bool): Option<PlaceType> {
+    if (ty is .Array { element, length: _ }) {
+      this.indexLocal(module, function, local) |> try;
+
+      return Option.Some { value: PlaceType.Value { ty: element.clone() } };
+    }
+
+    if (ty is .Slice { element }) {
+      this.indexLocal(module, function, local) |> try;
+
+      return Option.Some { value: PlaceType.Value { ty: element.clone() } };
+    }
+
+    // A buffer's slots are memory the standard library manages: its code
+    // reads, writes and moves them as it needs.
+    if (ty is .Buffer { element }) {
+      this.indexLocal(module, function, local) |> try;
+      readOnly = false;
+
+      return Option.Some { value: PlaceType.Value { ty: element.clone() } };
+    }
+
+    if (ty is .ArenaBuffer { element }) {
+      this.indexLocal(module, function, local) |> try;
+      readOnly = false;
+
+      return Option.Some { value: PlaceType.Value { ty: element.clone() } };
+    }
+
+    if (ty is .Str) {
+      this.indexLocal(module, function, local) |> try;
+
+      return Option.Some { value: PlaceType.Value { ty: IrType.Int { kind: IntKind.U8 } } };
+    }
+
+    this.badProjection("Index({local}) doesn't apply here");
+
+    return Option.None;
+  }
+
+  // An arena operand: a reference to a record marked `collection arena`.
+  let arenaOperand(mut this, module: IrModule, function: IrFunction, arena: Operand): unit {
+    let found = this.operandType(module, function, arena);
+
+    if (found is .Some(ty)) {
+      if (!isArenaReference(module, ty)) {
+        let text = typeText(module, ty);
+        this.error(VerifyErrorKind.TypeMismatch, "`{text}` isn't a reference to an arena");
+      }
+    }
+  }
+
+  // An index local, which must be a `usize`.
+  let indexLocal(mut this, module: IrModule, function: IrFunction, local: u32): Option<unit> {
+    let indexType = this.localType(function, local) |> try;
+
+    if (indexType != usizeType()) {
+      let text = typeText(module, indexType);
+      this.error(VerifyErrorKind.TypeMismatch, "index _{local} is `{text}`, not `usize`");
+    }
+
+    return Option.Some { value: () };
+  }
+
+  // A place that ends at an element (`[_i]`), and the element's type.
+  let elementPlace(mut this, module: IrModule, function: IrFunction, place: IrPlace, what: str): Option<VerifyPlaceInfo> {
+    let count = Vec.len(place.projections);
+
+    if (count > 0) {
+      let last: View<IrProjection> = place.projections[count - 1];
+
+      if (last is .Index { local: _ }) {
+        return this.place(module, function, place);
+      }
+    }
+
+    this.error(VerifyErrorKind.BadProjection, "{what} needs an element place (`[_i]`)");
+
+    return Option.None;
+  }
+
+  let badProjection(mut this, message: str): unit {
+    this.error(VerifyErrorKind.BadProjection, message);
+  }
+
+  // The type of a place read as a value.
+  let valuePlace(mut this, module: IrModule, function: IrFunction, place: IrPlace): Option<IrType> {
+    let info = this.place(module, function, place) |> try;
+
+    if (!info.ty.isSized()) {
+      let text = typeText(module, info.ty);
+      this.error(VerifyErrorKind.TypeMismatch, "`{text}` has no size, so it can't be read as a value");
+
+      return Option.None;
+    }
+
+    return Option.Some { value: info.ty.clone() };
+  }
+
+  let writablePlace(mut this, module: IrModule, function: IrFunction, place: IrPlace): Option<IrType> {
+    let info = this.place(module, function, place) |> try;
+
+    if (info.readOnly) {
+      this.error(VerifyErrorKind.InvalidWrite, "this place is read-only: it is reached through `&T` or is an immutable global");
+    }
+
+    return Option.Some { value: info.ty.clone() };
+  }
+
+  let operandType(mut this, module: IrModule, function: IrFunction, operand: Operand): Option<IrType> {
+    if (operand is .Copy { place }) {
+      return this.valuePlace(module, function, place);
+    }
+
+    if (operand is .Move { place }) {
+      let info = this.place(module, function, place) |> try;
+
+      if (info.readOnly) {
+        this.error(VerifyErrorKind.InvalidWrite, "can't move out of a read-only place");
+      }
+
+      return Option.Some { value: info.ty.clone() };
+    }
+
+    if (operand is .Const { value }) {
+      return this.constantType(module, value);
+    }
+
+    return Option.None;
+  }
+
+  let constantType(mut this, module: IrModule, constant: Constant): Option<IrType> {
+    return match (constant) {
+      | Unit => {
+          Option.Some { value: IrType.Unit }
+        }
+      | Bool { value: _ } => {
+          Option.Some { value: IrType.Bool }
+        }
+      | Char { value: _ } => {
+          Option.Some { value: IrType.Char }
+        }
+      | Int { value, kind } => {
+          this.integerConstantType(value, kind)
+        }
+      | Float { value: _, kind } => {
+          Option.Some { value: IrType.Float { kind: kind } }
+        }
+      | Str { value: _ } => {
+          Option.Some { value: IrType.pointer(false, IrType.Str) }
+        }
+      | Bytes { value } => {
+          Option.Some {
+            value: IrType.Array {
+              element: Box.new(IrType.Int { kind: IntKind.U8 });
+              length: u64.fromLossy(Vec.len(value));
+            };
+          }
+        }
+      | Function { symbol } => {
+          this.functionConstantType(symbol)
+        }
+    };
+  }
+
+  let integerConstantType(mut this, value: i128, kind: IntKind): Option<IrType> {
+    if (!kind.holds(value)) {
+      this.error(VerifyErrorKind.TypeMismatch, "{value} is not a {kind.name()}");
+    }
+
+    return Option.Some { value: IrType.Int { kind: kind } };
+  }
+
+  let functionConstantType(mut this, symbol: String): Option<IrType> {
+    let found = this.signatureOf(symbol);
+
+    if (found is .Some(signature)) {
+      return Option.Some { value: IrType.Fn { signature: Box.new(signature.clone()) } };
+    }
+
+    this.error(VerifyErrorKind.UnknownName, "function @{symbol} doesn't exist");
+
+    return Option.None;
+  }
+
+  let expectType(mut this, module: IrModule, expected: IrType, actual: IrType, what: str): unit {
+    if (expected != actual) {
+      let actualText = typeText(module, actual);
+      let expectedText = typeText(module, expected);
+      this.error(VerifyErrorKind.TypeMismatch, "{what} is `{actualText}`, but `{expectedText}` is needed");
+    }
+  }
+
+  let statementTypes(mut this, module: IrModule, function: IrFunction, kind: StatementKind): unit {
+    match (kind) {
+      | Assign { place, value: rvalue } => {
+          let target = this.writablePlace(module, function, place);
+          let value = this.rvalueType(module, function, rvalue);
+
+          if (target is .Some(expected)) {
+          if (value is .Some(actual)) {
+            this.expectType(module, expected, actual, "the assigned value");
+          }
+        }
+        }
+      | Drop { place } => {
+          let _ = this.writablePlace(module, function, place);
+        }
+      | AtomicStore { place, value: stored } => {
+          let target = this.atomicPlace(module, function, place, true, "`atomic_store`");
+          let value = this.operandType(module, function, stored);
+
+          if (target is .Some(expected)) {
+          if (value is .Some(actual)) {
+            this.expectType(module, expected, actual, "the stored value");
+          }
+        }
+        }
+      | Free { place } => {
+          let found = this.writablePlace(module, function, place);
+
+          if (found is .Some(ty)) {
+          if (!(ty is .Box { value: _ })) {
+            let text = typeText(module, ty);
+            this.error(VerifyErrorKind.TypeMismatch, "`free` needs a box, not `{text}`");
+          }
+        }
+        }
+      | Resize { buffer, old: oldCount, new: newCount, ok } => {
+          this.resizeTypes(module, function, buffer, oldCount, newCount, ok);
+        }
+      | MoveSlots { source, target, count } => {
+          this.moveSlotsTypes(module, function, source, target, count);
+        }
+      | TableResize { row, columns, count, old: oldCount, new: newCount, ok } => {
+          this.tableResizeTypes(module, function, row, columns, count, oldCount, newCount, ok);
+        }
+    };
+  }
+
+  let resizeTypes(mut this, module: IrModule, function: IrFunction, buffer: IrPlace, oldCount: Operand, newCount: Operand, ok: Option<IrPlace>): unit {
+    this.okPlace(module, function, ok, "a `try_resize` result");
+    let found = this.writablePlace(module, function, buffer);
+
+    if (found is .Some(ty)) {
+      if (!(ty is .Buffer { element: _ }) && !(ty is .ArenaBuffer { element: _ })) {
+        let text = typeText(module, ty);
+        this.error(VerifyErrorKind.TypeMismatch, "`resize` needs a buffer, not `{text}`");
+      }
+    }
+
+    this.usizeOperand(module, function, oldCount, "the old slot count");
+    this.usizeOperand(module, function, newCount, "the new slot count");
+  }
+
+  // The `ok` place of a resize: a `bool` it can write.
+  let okPlace(mut this, module: IrModule, function: IrFunction, ok: Option<IrPlace>, what: str): unit {
+    if (ok is .Some(place)) {
+      let found = this.writablePlace(module, function, place);
+
+      if (found is .Some(ty)) {
+        this.expectType(module, IrType.Bool, ty, what);
+      }
+    }
+  }
+
+  let moveSlotsTypes(mut this, module: IrModule, function: IrFunction, source: IrPlace, target: IrPlace, count: Operand): unit {
+    let taken = this.elementPlace(module, function, source, "`move_slots`");
+    let to = this.elementPlace(module, function, target, "`move_slots`");
+
+    if (taken is .Some(first)) {
+      if (to is .Some(second)) {
+        this.expectType(module, first.ty, second.ty, "the target slots");
+
+        if (second.readOnly) {
+          this.error(VerifyErrorKind.InvalidWrite, "`move_slots` writes a read-only place");
+        }
+      }
+    }
+
+    this.usizeOperand(module, function, count, "the slot count");
+  }
+
+  let tableResizeTypes(mut this, module: IrModule, function: IrFunction, row: u32, columns: IrPlace, count: Operand, oldCount: Operand, newCount: Operand, ok: Option<IrPlace>): unit {
+    let _ = this.rowRecord(module, row);
+    this.okPlace(module, function, ok, "a `try_table_resize` result");
+    let found = this.writablePlace(module, function, columns);
+
+    if (found is .Some(ty)) {
+      this.columnsType(module, ty);
+    }
+
+    this.usizeOperand(module, function, count, "the row count");
+    this.usizeOperand(module, function, oldCount, "the old capacity");
+    this.usizeOperand(module, function, newCount, "the new capacity");
+  }
+
+  // The fields of `row`, which a table's row type is: a record. The element
+  // types of a table's columns (a flattened field's record gives one per
+  // field).
+  let rowRecord(mut this, module: IrModule, row: u32): Option<Vec<IrType>> {
+    let columns = module.tableColumns(row);
+
+    if (columns is .Some(found)) {
+      let mut types: Vec<IrType> = Vec.new();
+
+      for (let column in found) {
+        Vec.push(mut types, column.ty.clone());
+      }
+
+      return Option.Some { value: types };
+    }
+
+    this.error(VerifyErrorKind.UnknownName, "a table's row type %#{row} isn't a record whose flattened fields are records");
+
+    return Option.None;
+  }
+
+  // A table's memory: a `buffer u8` or an `arena_buffer u8`.
+  let columnsType(mut this, module: IrModule, ty: IrType): unit {
+    if (!isByteColumns(ty)) {
+      let text = typeText(module, ty);
+      this.error(VerifyErrorKind.TypeMismatch, "a table's columns are bytes, not `{text}`");
+    }
+  }
+
+  // The type of a place an atomic form reaches: an integer, or a pointer
+  // when `pointer` allows one. A place behind `&T` may be changed atomically
+  // (04 §11.02).
+  let atomicPlace(mut this, module: IrModule, function: IrFunction, place: IrPlace, pointer: bool, what: str): Option<IrType> {
+    let ty = this.valuePlace(module, function, place) |> try;
+    let mut fits = false;
+
+    if (ty is .Int { kind: _ }) {
+      fits = true;
+    }
+
+    if (ty is .Ptr { mutable: _, target }) {
+      fits = pointer && target.isSized();
+    }
+
+    if (!fits) {
+      let extra = if (pointer) {
+        " or pointer"
+      }
+      else {
+        ""
+      };
+
+      let text = typeText(module, ty);
+      this.error(VerifyErrorKind.TypeMismatch, "{what} needs an integer{extra} place, not `{text}`");
+
+      return Option.None;
+    }
+
+    return Option.Some { value: ty };
+  }
+
+  let usizeOperand(mut this, module: IrModule, function: IrFunction, operand: Operand, what: str): unit {
+    let found = this.operandType(module, function, operand);
+
+    if (found is .Some(ty)) {
+      this.expectType(module, usizeType(), ty, what);
+    }
+  }
+
+  let rvalueType(mut this, module: IrModule, function: IrFunction, rvalue: Rvalue): Option<IrType> {
+    return match (rvalue) {
+      | Use { operand } => {
+          this.operandType(module, function, operand)
+        }
+      | AtomicLoad { place } => {
+          this.atomicPlace(module, function, place, true, "`atomic_load`")
+        }
+      | AtomicRmw { op, place, operand } => {
+          this.atomicRmwType(module, function, op, place, operand)
+        }
+      | CompareExchange { place, expected, new: replacement } => {
+          this.compareExchangeType(module, function, place, expected, replacement)
+        }
+      | Binary { op, left, right } => {
+          this.binaryType(module, function, op, left, right)
+        }
+      | Checked { op, left, right } => {
+          this.checkedType(module, function, op, left, right)
+        }
+      | Unary { op, operand } => {
+          this.unaryType(module, function, op, operand)
+        }
+      | Compare { op, left, right } => {
+          this.compareType(module, function, op, left, right)
+        }
+      | Cast { kind, operand, target } => {
+          this.castType(module, function, kind, operand, target)
+        }
+      | Ref { mutable, place } => {
+          this.refType(module, function, mutable, place)
+        }
+      | Aggregate { kind, operands } => {
+          this.aggregateOperands(module, function, kind, operands)
+        }
+      | Discriminant { place } => {
+          this.discriminantType(module, function, place)
+        }
+      | MakeDyn { pointer, vtable } => {
+          this.makeDynType(module, function, pointer, vtable)
+        }
+      | Repeat { operand, count } => {
+          this.repeatType(module, function, operand, count)
+        }
+      | Length { operand } => {
+          this.lengthType(module, function, operand)
+        }
+      | Column { row, column, columns, capacity } => {
+          this.columnType(module, function, row, column, columns, capacity)
+        }
+      | EmptyBuffer { element, arena } => {
+          this.emptyBufferType(module, function, element, arena)
+        }
+      | Reserve { ty, arena } => {
+          this.reserveType(module, function, ty, arena)
+        }
+      | MakeSlice { kind, start, length } => {
+          this.makeSliceType(module, function, kind, start, length)
+        }
+    };
+  }
+
+  let atomicRmwType(mut this, module: IrModule, function: IrFunction, op: AtomicOp, place: IrPlace, operand: Operand): Option<IrType> {
+    let ty = this.atomicPlace(module, function, place, op == AtomicOp.Xchg, "`atomic_rmw`");
+    let value = this.operandType(module, function, operand);
+
+    if (ty is .Some(held)) {
+      if (value is .Some(given)) {
+        this.expectType(module, held, given, "the operand");
+
+        return Option.Some { value: held.clone() };
+      }
+    }
+
+    return Option.None;
+  }
+
+  let compareExchangeType(mut this, module: IrModule, function: IrFunction, place: IrPlace, expected: Operand, replacement: Operand): Option<IrType> {
+    let ty = this.atomicPlace(module, function, place, true, "`cmpxchg`");
+    let expectedType = this.operandType(module, function, expected);
+    let newType = this.operandType(module, function, replacement);
+
+    if (ty is .Some(held)) {
+      if (expectedType is .Some(given)) {
+        this.expectType(module, held, given, "the expected value");
+
+        if (newType is .Some(fresh)) {
+          this.expectType(module, held, fresh, "the new value");
+
+          return Option.Some {
+            value: IrType.Tuple { elements: Vec.from([held.clone(), IrType.Bool]) };
+          };
+        }
+      }
+    }
+
+    return Option.None;
+  }
+
+  let binaryType(mut this, module: IrModule, function: IrFunction, op: BinOp, left: Operand, right: Operand): Option<IrType> {
+    let leftType = this.operandType(module, function, left) |> try;
+    let rightType = this.operandType(module, function, right) |> try;
+    this.expectType(module, leftType, rightType, "the right operand");
+
+    if (!binaryFits(op, leftType)) {
+      let text = typeText(module, leftType);
+      this.error(VerifyErrorKind.TypeMismatch, "`{op}` doesn't apply to `{text}`");
+    }
+
+    return Option.Some { value: leftType };
+  }
+
+  let checkedType(mut this, module: IrModule, function: IrFunction, op: BinOp, left: Operand, right: Operand): Option<IrType> {
+    let leftType = this.operandType(module, function, left) |> try;
+    let rightType = this.operandType(module, function, right) |> try;
+    this.expectType(module, leftType, rightType, "the right operand");
+    let arithmetic = op == BinOp.Add || op == BinOp.Sub || op == BinOp.Mul;
+
+    if (!arithmetic || !isInteger(leftType)) {
+      this.error(VerifyErrorKind.TypeMismatch, "a checked operation is an integer add, sub or mul");
+    }
+
+    return Option.Some { value: IrType.Tuple { elements: Vec.from([leftType, IrType.Bool]) } };
+  }
+
+  let unaryType(mut this, module: IrModule, function: IrFunction, op: UnOp, operand: Operand): Option<IrType> {
+    let ty = this.operandType(module, function, operand) |> try;
+
+    if (!unaryFits(op, ty)) {
+      let text = typeText(module, ty);
+      this.error(VerifyErrorKind.TypeMismatch, "`{op}` doesn't apply to `{text}`");
+    }
+
+    return Option.Some { value: ty };
+  }
+
+  let compareType(mut this, module: IrModule, function: IrFunction, op: CmpOp, left: Operand, right: Operand): Option<IrType> {
+    let leftType = this.operandType(module, function, left) |> try;
+    let rightType = this.operandType(module, function, right) |> try;
+    this.expectType(module, leftType, rightType, "the right operand");
+
+    if (!compareFits(op, leftType)) {
+      let text = typeText(module, leftType);
+      this.error(VerifyErrorKind.TypeMismatch, "`{text}` values can't be compared directly");
+    }
+
+    return Option.Some { value: IrType.Bool };
+  }
+
+  let castType(mut this, module: IrModule, function: IrFunction, kind: CastKind, operand: Operand, target: IrType): Option<IrType> {
+    let source = this.operandType(module, function, operand) |> try;
+    this.typeNames(module, target);
+
+    if (!castFits(kind, source, target)) {
+      let sourceText = typeText(module, source);
+      let targetText = typeText(module, target);
+      this.error(VerifyErrorKind.TypeMismatch, "{kind} can't turn `{sourceText}` into `{targetText}`");
+    }
+
+    return Option.Some { value: target.clone() };
+  }
+
+  let refType(mut this, module: IrModule, function: IrFunction, mutable: bool, place: IrPlace): Option<IrType> {
+    if (mutable) {
+      let ty = this.writablePlace(module, function, place) |> try;
+
+      return Option.Some { value: IrType.pointer(true, move ty) };
+    }
+
+    let info = this.place(module, function, place) |> try;
+
+    return Option.Some { value: IrType.pointer(false, info.ty.clone()) };
+  }
+
+  let aggregateOperands(mut this, module: IrModule, function: IrFunction, kind: AggregateKind, operands: Vec<Operand>): Option<IrType> {
+    let mut types: Vec<IrType> = Vec.new();
+
+    for (let operand in operands) {
+      let ty = this.operandType(module, function, operand) |> try;
+      Vec.push(mut types, move ty);
+    }
+
+    return this.aggregateType(module, kind, types);
+  }
+
+  let discriminantType(mut this, module: IrModule, function: IrFunction, place: IrPlace): Option<IrType> {
+    let info = this.place(module, function, place) |> try;
+
+    if (!isUnionType(module, info.ty)) {
+      let text = typeText(module, info.ty);
+      this.error(VerifyErrorKind.TypeMismatch, "`{text}` is not a union, so it has no discriminant");
+    }
+
+    return Option.Some { value: IrType.Int { kind: IntKind.U32 } };
+  }
+
+  let makeDynType(mut this, module: IrModule, function: IrFunction, pointer: Operand, vtable: u32): Option<IrType> {
+    let ty = this.operandType(module, function, pointer) |> try;
+    let found = Vec.get(module.vtables, usize.fromLossy(vtable));
+
+    if (found is .Some(entry)) {
+      return this.dynOf(module, ty, entry, vtable);
+    }
+
+    this.error(VerifyErrorKind.UnknownName, "vtable {vtable} doesn't exist");
+
+    return Option.None;
+  }
+
+  // The `dyn` form of a pointer or box to the vtable's type.
+  let dynOf(mut this, module: IrModule, ty: IrType, entry: Vtable, vtable: u32): Option<IrType> {
+    let dynType = IrType.Dyn { index: entry.dynType };
+
+    if (ty is .Ptr { mutable, target }) {
+      if (target == entry.ty) {
+        return Option.Some { value: IrType.pointer(mutable, move dynType) };
+      }
+    }
+
+    // A box of the type becomes a box of the `dyn` value.
+    if (ty is .Box { value }) {
+      if (value == entry.ty) {
+        return Option.Some { value: IrType.Box { value: Box.new(move dynType) } };
+      }
+    }
+
+    if (ty is .ArenaBox { value }) {
+      if (value == entry.ty) {
+        return Option.Some { value: IrType.ArenaBox { value: Box.new(move dynType) } };
+      }
+    }
+
+    let wanted = typeText(module, entry.ty);
+    let given = typeText(module, ty);
+    this.error(VerifyErrorKind.TypeMismatch, "vtable {vtable} needs a pointer to `{wanted}`, not `{given}`");
+
+    return Option.None;
+  }
+
+  let repeatType(mut this, module: IrModule, function: IrFunction, operand: Operand, count: u64): Option<IrType> {
+    let element = this.operandType(module, function, operand) |> try;
+
+    return Option.Some { value: IrType.Array { element: Box.new(move element); length: count } };
+  }
+
+  let lengthType(mut this, module: IrModule, function: IrFunction, operand: Operand): Option<IrType> {
+    let ty = this.operandType(module, function, operand) |> try;
+
+    if (!hasLength(ty)) {
+      let text = typeText(module, ty);
+      this.error(VerifyErrorKind.TypeMismatch, "`{text}` has no length: it isn't a pointer to a slice or `str`");
+    }
+
+    return Option.Some { value: usizeType() };
+  }
+
+  let columnType(mut this, module: IrModule, function: IrFunction, row: u32, column: u32, columns: Operand, capacity: Operand): Option<IrType> {
+    let given = this.operandType(module, function, columns);
+
+    if (given is .Some(ty)) {
+      this.columnsType(module, ty);
+    }
+
+    this.usizeOperand(module, function, capacity, "a table's capacity");
+    let fields = this.rowRecord(module, row) |> try;
+    let found = Vec.get(fields, usize.fromLossy(column));
+
+    if (found is .Some(field)) {
+      return Option.Some { value: IrType.Buffer { element: Box.new(field.clone()) } };
+    }
+
+    this.error(VerifyErrorKind.BadProjection, "the row type has no column {column}");
+
+    return Option.None;
+  }
+
+  let emptyBufferType(mut this, module: IrModule, function: IrFunction, element: IrType, arena: Option<Operand>): Option<IrType> {
+    if (arena is .Some(held)) {
+      this.arenaOperand(module, function, held);
+
+      return Option.Some { value: IrType.ArenaBuffer { element: Box.new(element.clone()) } };
+    }
+
+    return Option.Some { value: IrType.Buffer { element: Box.new(element.clone()) } };
+  }
+
+  let reserveType(mut this, module: IrModule, function: IrFunction, ty: IrType, arena: Option<Operand>): Option<IrType> {
+    this.valueType(module, ty, "a reserved value");
+
+    if (arena is .Some(held)) {
+      this.arenaOperand(module, function, held);
+    }
+
+    return Option.Some { value: IrType.Bool };
+  }
+
+  let makeSliceType(mut this, module: IrModule, function: IrFunction, kind: SliceKind, start: IrPlace, length: Operand): Option<IrType> {
+    this.usizeOperand(module, function, length, "the slice's length");
+    let info = this.elementPlace(module, function, start, "a slice") |> try;
+
+    if (kind == SliceKind.Shared) {
+      return Option.Some {
+        value: IrType.pointer(false, IrType.Slice { element: Box.new(info.ty.clone()) });
+      };
+    }
+
+    if (kind == SliceKind.Mutable) {
+      if (info.readOnly) {
+        this.error(VerifyErrorKind.InvalidWrite, "a `&mut` slice of a read-only place");
+      }
+
+      return Option.Some {
+        value: IrType.pointer(true, IrType.Slice { element: Box.new(info.ty.clone()) });
+      };
+    }
+
+    this.expectType(module, IrType.Int { kind: IntKind.U8 }, info.ty, "a text's bytes");
+
+    return Option.Some { value: IrType.pointer(false, IrType.Str) };
+  }
+
+  // The fields a record or variant is given: as many, of the types it
+  // declares.
+  let expectFields(mut this, module: IrModule, fields: Vec<Field>, types: Vec<IrType>, what: String): unit {
+    if (Vec.len(fields) != Vec.len(types)) {
+      this.error(VerifyErrorKind.TypeMismatch, "{what} has {Vec.len(fields)} fields, but {Vec.len(types)} values are given");
+
+      return;
+    }
+
+    for (let index in 0..Vec.len(fields)) {
+      this.expectType(module, fields[index].ty, types[index], "field `{fields[index].name}`");
+    }
+  }
+
+  let aggregateType(mut this, module: IrModule, kind: AggregateKind, types: Vec<IrType>): Option<IrType> {
+    return match (kind) {
+      | Record { ty: index } => {
+          this.recordAggregate(module, index, types)
+        }
+      | Variant { ty: index, variant } => {
+          this.variantAggregate(module, index, variant, types)
+        }
+      | Tuple => {
+          Option.Some { value: IrType.Tuple { elements: types.clone() } }
+        }
+      | Box => {
+          this.boxAggregate(module, types)
+        }
+      | Array { element } => {
+          this.arrayAggregate(module, element, types)
+        }
+    };
+  }
+
+  let recordAggregate(mut this, module: IrModule, index: u32, types: Vec<IrType>): Option<IrType> {
+    let found = Vec.get(module.types, usize.fromLossy(index));
+
+    if (found is .Some(def)) {
+      let kind: View<TypeDefKind> = def.kind;
+
+      if (kind is .Record { fields }) {
+        this.expectFields(module, fields, types, "%{def.name}");
+
+        return Option.Some { value: IrType.Named { index: index } };
+      }
+    }
+
+    this.error(VerifyErrorKind.UnknownName, "record %#{index} doesn't exist");
+
+    return Option.None;
+  }
+
+  let variantAggregate(mut this, module: IrModule, index: u32, variant: u32, types: Vec<IrType>): Option<IrType> {
+    let found = Vec.get(module.types, usize.fromLossy(index));
+
+    if (found is .Some(def)) {
+      let kind: View<TypeDefKind> = def.kind;
+
+      if (kind is .Union { variants }) {
+        let wanted = Vec.get(variants, usize.fromLossy(variant));
+
+        if (wanted is .Some(declared)) {
+          this.expectFields(module, declared.fields, types, "variant {declared.name}");
+
+          return Option.Some { value: IrType.Named { index: index } };
+        }
+      }
+    }
+
+    this.error(VerifyErrorKind.UnknownName, "union variant %#{index}:{variant} doesn't exist");
+
+    return Option.None;
+  }
+
+  let boxAggregate(mut this, module: IrModule, types: Vec<IrType>): Option<IrType> {
+    if (Vec.len(types) == 1) {
+      this.valueType(module, types[0], "a boxed value");
+
+      return Option.Some { value: IrType.Box { value: Box.new(types[0].clone()) } };
+    }
+
+    // `box(value, arena)`: a box in the arena `&Arena`.
+    if (Vec.len(types) == 2) {
+      this.valueType(module, types[0], "a boxed value");
+
+      if (!(types[1] is .Ptr { mutable: _, target: _ })) {
+        let text = typeText(module, types[1]);
+        this.error(VerifyErrorKind.TypeMismatch, "a box's arena is `{text}`, not a reference");
+      }
+
+      return Option.Some { value: IrType.ArenaBox { value: Box.new(types[0].clone()) } };
+    }
+
+    this.error(VerifyErrorKind.TypeMismatch, "a box holds one value, not {Vec.len(types)}");
+
+    return Option.None;
+  }
+
+  let arrayAggregate(mut this, module: IrModule, element: IrType, types: Vec<IrType>): Option<IrType> {
+    this.valueType(module, element, "an array element");
+
+    for (let ty in types) {
+      this.expectType(module, element, ty, "an array element");
+    }
+
+    return Option.Some {
+      value: IrType.Array {
+        element: Box.new(element.clone());
+        length: u64.fromLossy(Vec.len(types));
+      };
+    };
+  }
+
+  let blockExists(mut this, function: IrFunction, block: u32): unit {
+    if (usize.fromLossy(block) >= Vec.len(function.blocks)) {
+      this.error(VerifyErrorKind.UnknownName, "block bb{block} doesn't exist");
+    }
+  }
+
+  let terminatorTypes(mut this, module: IrModule, function: IrFunction, kind: TerminatorKind): unit {
+    match (kind) {
+      | Goto { target } => {
+          this.blockExists(function, target);
+        }
+      | Branch { condition, then: thenBlock, otherwise } => {
+          let found = this.operandType(module, function, condition);
+
+          if (found is .Some(ty)) {
+          this.expectType(module, IrType.Bool, ty, "the branch condition");
+        }
+
+          this.blockExists(function, thenBlock);
+          this.blockExists(function, otherwise);
+        }
+      | Switch { value, cases, default: defaultBlock } => {
+          this.switchTypes(module, function, value, cases, defaultBlock);
+        }
+      | Call { callee, args, destination, next } => {
+          this.callTypes(module, function, callee, args, destination, next);
+        }
+      | Return { value } => {
+          let found = this.operandType(module, function, value);
+
+          if (found is .Some(ty)) {
+          this.expectType(module, function.result, ty, "the returned value");
+        }
+        }
+      | Abort { kind: abortKind } => {
+          this.abortTypes(module, function, abortKind);
+        }
+    };
+  }
+
+  let switchTypes(mut this, module: IrModule, function: IrFunction, value: Operand, cases: Vec<(i128, u32)>, defaultBlock: u32): unit {
+    let found = this.operandType(module, function, value);
+
+    if (found is .Some(ty)) {
+      this.switchCases(module, ty, cases);
+    }
+
+    for (let entry in cases) {
+      if (entry is (_, target)) {
+        this.blockExists(function, target);
+      }
+    }
+
+    this.blockExists(function, defaultBlock);
+  }
+
+  // The cases of a switch on a value of `ty`: each a value of the type, none
+  // twice.
+  let switchCases(mut this, module: IrModule, ty: IrType, cases: Vec<(i128, u32)>): unit {
+    let mut kind: Option<IntKind> = Option.None;
+
+    if (ty is .Int { kind: held }) {
+      kind = Option.Some { value: held };
+    }
+    else if (!(ty is .Bool) && !(ty is .Char)) {
+      let text = typeText(module, ty);
+      this.error(VerifyErrorKind.TypeMismatch, "a switch needs an integer, `bool` or `char`, not `{text}`");
+    }
+
+    let mut seen: UnorderedSet<i128> = UnorderedSet.new();
+
+    for (let entry in cases) {
+      if (entry is (case, _)) {
+        if (kind is .Some(held)) {
+          if (!held.holds(case)) {
+            this.error(VerifyErrorKind.TypeMismatch, "case {case} is not a value of the switch's type");
+          }
+        }
+
+        if (!UnorderedSet.insert(mut seen, case)) {
+          this.error(VerifyErrorKind.Malformed, "case {case} appears twice");
+        }
+      }
+    }
+  }
+
+  let abortTypes(mut this, module: IrModule, function: IrFunction, kind: AbortKind): unit {
+    match (kind) {
+      | Panic { message } => {
+          let found = this.operandType(module, function, message);
+
+          if (found is .Some(ty)) {
+          this.expectType(module, IrType.pointer(false, IrType.Str), ty, "the panic message");
+        }
+        }
+      | Boundary { offset } => {
+          this.usizeOperand(module, function, offset, "a boundary report offset");
+        }
+      | Bounds { index, length } => {
+          this.usizeOperand(module, function, index, "a bounds report value");
+          this.usizeOperand(module, function, length, "a bounds report value");
+        }
+      | Overflow => {}
+      | DivideByZero => {}
+      | Unreachable => {}
+      | Assert { sides: _ } => {}
+    };
+  }
+
+  let callTypes(mut this, module: IrModule, function: IrFunction, callee: Callee, args: Vec<Operand>, destination: Option<IrPlace>, next: Option<u32>): unit {
+    let mut argTypes: Vec<Option<IrType>> = Vec.new();
+
+    for (let arg in args) {
+      let ty = this.operandType(module, function, arg);
+      Vec.push(mut argTypes, move ty);
+    }
+
+    let signature = this.calleeSignature(module, function, callee, argTypes);
+    let mut destinationType: Option<IrType> = Option.None;
+
+    if (destination is .Some(place)) {
+      destinationType = this.writablePlace(module, function, place);
+    }
+
+    if (next is .Some(block)) {
+      this.blockExists(function, block);
+    }
+
+    if (signature is .Some(found)) {
+      this.checkCall(module, callee, found, argTypes, destination, destinationType, next);
+    }
+  }
+
+  // The signature a call goes by.
+  let calleeSignature(mut this, module: IrModule, function: IrFunction, callee: Callee, argTypes: Vec<Option<IrType>>): Option<IrSignature> {
+    if (callee is .Direct { symbol }) {
+      let found = this.signatureOf(symbol);
+
+      if (found is .None) {
+        this.error(VerifyErrorKind.UnknownName, "function @{symbol} doesn't exist");
+      }
+
+      return found;
+    }
+
+    if (callee is .Indirect { pointer }) {
+      return this.indirectSignature(module, function, pointer);
+    }
+
+    if (callee is .Dynamic { slot }) {
+      return this.dynamicSignature(module, slot, argTypes);
+    }
+
+    return Option.None;
+  }
+
+  let indirectSignature(mut this, module: IrModule, function: IrFunction, pointer: Operand): Option<IrSignature> {
+    let found = this.operandType(module, function, pointer) |> try;
+
+    if (found is .Fn { signature }) {
+      return Option.Some { value: signature.clone() };
+    }
+
+    let text = typeText(module, found);
+    this.error(VerifyErrorKind.TypeMismatch, "an indirect call needs a function pointer, not `{text}`");
+
+    return Option.None;
+  }
+
+  let dynamicSignature(mut this, module: IrModule, slot: u32, argTypes: Vec<Option<IrType>>): Option<IrSignature> {
+    if (Vec.len(argTypes) > 0) {
+      let first: View<Option<IrType>> = argTypes[0];
+
+      if (first is .None) {
+        return Option.None;
+      }
+
+      if (first is .Some(receiver)) {
+        if (receiver is .Ptr { mutable: _, target }) {
+          let pointee: View<IrType> = target;
+
+          if (pointee is .Dyn { index }) {
+            return this.dynamicMethod(module, slot, receiver, index);
+          }
+        }
+      }
+    }
+
+    this.error(VerifyErrorKind.TypeMismatch, "a dynamic call's first argument must point to a `dyn` type");
+
+    return Option.None;
+  }
+
+  // The signature of method `slot` of the `dyn` type at `index`, with the
+  // receiver `receiver` first.
+  let dynamicMethod(mut this, module: IrModule, slot: u32, receiver: IrType, index: u32): Option<IrSignature> {
+    let methods: View<Vec<IrSignature>> = module.dyns[usize.fromLossy(index)].methods;
+    let found = Vec.get(methods, usize.fromLossy(slot));
+
+    if (found is .Some(method)) {
+      let mut params: Vec<IrType> = Vec.from([receiver.clone()]);
+
+      for (let param in method.params) {
+        Vec.push(mut params, param.clone());
+      }
+
+      return Option.Some { value: IrSignature { params: params; result: method.result.clone() } };
+    }
+
+    this.error(VerifyErrorKind.UnknownName, "dyn slot {slot} doesn't exist");
+
+    return Option.None;
+  }
+
+  // The arguments and the result of a call against the callee's signature.
+  let checkCall(mut this, module: IrModule, callee: Callee, signature: IrSignature, argTypes: Vec<Option<IrType>>, destination: Option<IrPlace>, destinationType: Option<IrType>, next: Option<u32>): unit {
+    if (Vec.len(signature.params) != Vec.len(argTypes)) {
+      this.error(VerifyErrorKind.TypeMismatch, "the call passes {Vec.len(argTypes)} arguments, but the callee takes {Vec.len(signature.params)}");
+    }
+    else {
+      this.checkArguments(module, callee, signature, argTypes);
+    }
+
+    this.checkResult(module, next, destination, destinationType, signature);
+  }
+
+  let checkArguments(mut this, module: IrModule, callee: Callee, signature: IrSignature, argTypes: Vec<Option<IrType>>): unit {
+    let cFunction = isCExtern(module, callee);
+
+    for (let index in 0..Vec.len(signature.params)) {
+      let arg: View<Option<IrType>> = argTypes[index];
+
+      if (arg is .Some(given)) {
+        let param: View<IrType> = signature.params[index];
+
+        if (!(cFunction && isVoidPointer(param) && isPointer(given))) {
+          this.expectType(module, param, given, "argument {index}");
+        }
+      }
+    }
+  }
+
+  let checkResult(mut this, module: IrModule, next: Option<u32>, destination: Option<IrPlace>, destinationType: Option<IrType>, signature: IrSignature): unit {
+    if (next is .None) {
+      if (signature.result != IrType.Never) {
+        this.error(VerifyErrorKind.Malformed, "a call with no `then` block must be to a function that never returns");
+      }
+      else if (destination is .Some { value: _ }) {
+        this.error(VerifyErrorKind.Malformed, "a call that never returns has no destination");
+      }
+    }
+    else if (destination is .None) {
+      if (signature.result != IrType.Unit && signature.result != IrType.Never) {
+        this.error(VerifyErrorKind.Malformed, "the call's result needs a destination");
+      }
+    }
+    else if (destinationType is .Some(ty)) {
+      this.expectType(module, ty, signature.result, "the call's result");
+    }
+  }
+
+  // Checks that every local is assigned on every path before it is read, and
+  // not read or dropped after a whole-local move or drop.
+  let definedness(mut this, function: IrFunction): unit {
+    let count = Vec.len(function.locals);
+
+    let mut entry = VerifyState {
+      defined: falses(count);
+      moved: falses(count);
+      maybe: falses(count);
+    };
+
+    for (let index in 0..usize.fromLossy(function.params)) {
+      entry.defined[index] = true;
+      entry.maybe[index] = true;
+    }
+
+    let mut states: Vec<VerifyState> = Vec.new();
+    let mut reached: Vec<bool> = Vec.new();
+
+    let mut filled = 0usize;
+
+    while (filled < Vec.len(function.blocks)) {
+      Vec.push(mut states, VerifyState { defined: Vec.new(); moved: Vec.new(); maybe: Vec.new() });
+      Vec.push(mut reached, false);
+      filled = filled + 1;
+    }
+
+    states[0] = entry;
+    reached[0] = true;
+    let mut work: Vec<usize> = Vec.from([0usize]);
+
+    // Find each block's entry state first; report on a final pass.
+    while (Vec.len(work) > 0) {
+      let index = Vec.remove(mut work, Vec.len(work) - 1);
+      let block: View<IrBlock> = function.blocks[index];
+      let mut state = states[index].clone();
+      let mut sink: VerifyProblems = Vec.new();
+
+      for (let statement in block.statements) {
+        state.statement(statement.kind, mut sink);
+      }
+
+      state.terminator(block.terminator.kind, mut sink);
+      let targets = successors(block.terminator.kind);
+
+      for (let successor in targets) {
+        if (spread(mut states, mut reached, usize.fromLossy(successor), state)) {
+          Vec.push(mut work, usize.fromLossy(successor));
+        }
+      }
+    }
+
+    for (let index in 0..Vec.len(function.blocks)) {
+      if (reached[index]) {
+        this.reportBlock(function.blocks[index], index, states[index]);
+      }
+    }
+  }
+
+  // Reports the problems of one block, from its entry state.
+  let reportBlock(mut this, block: IrBlock, index: usize, entry: VerifyState): unit {
+    let mut state = entry.clone();
+
+    for (let statementIndex in 0..Vec.len(block.statements)) {
+      let mut problems: VerifyProblems = Vec.new();
+      state.statement(block.statements[statementIndex].kind, mut problems);
+      this.setAt(index, Option.Some { value: statementIndex });
+      this.report(problems);
+    }
+
+    let mut problems: VerifyProblems = Vec.new();
+    state.terminator(block.terminator.kind, mut problems);
+    this.setAt(index, Option.None);
+    this.report(problems);
+  }
+
+  let report(mut this, problems: VerifyProblems): unit {
+    for (let problem in problems) {
+      if (problem is (kind, local)) {
+        if (kind == VerifyErrorKind.UseAfterMove) {
+          this.error(kind, "_{local} is used after it was moved or dropped on some path");
+        }
+        else {
+          this.error(kind, "_{local} is used before it is defined on some path");
+        }
+      }
+    }
+  }
+}
+
+// `count` falses.
+let falses(count: usize): Vec<bool> {
+  let mut all: Vec<bool> = Vec.new();
+
+  let mut index = 0usize;
+
+  while (index < count) {
+    Vec.push(mut all, false);
+    index = index + 1;
+  }
+
+  return all;
+}
+
+// Merges `state` into the entry state of block `slot`; whether that changed
+// it.
+let spread(mut states: Vec<VerifyState>, mut reached: Vec<bool>, slot: usize, state: VerifyState): bool {
+  if (!reached[slot]) {
+    states[slot] = state.clone();
+    reached[slot] = true;
+
+    return true;
+  }
+
+  let mut existing = states[slot].clone();
+  let changed = existing.meet(state);
+  states[slot] = existing;
+
+  return changed;
+}
+
+// Whether the callee is an extern with the C ABI.
+let isCExtern(module: IrModule, callee: Callee): bool {
+  if (callee is .Direct { symbol }) {
+    for (let item in module.externs) {
+      if (item.symbol == symbol && item.abi == Abi.C) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+impl VerifyState = {
+  // Merges another path in; whether anything changed.
+  let meet(mut this, other: VerifyState): bool {
+    let mut changed = false;
+
+    for (let index in 0..Vec.len(this.defined)) {
+      let defined = this.defined[index] && other.defined[index];
+      let moved = this.moved[index] || other.moved[index];
+      let maybe = this.maybe[index] || other.maybe[index];
+
+      if (defined != this.defined[index] || moved != this.moved[index] || maybe != this.maybe[index]) {
+        changed = true;
+      }
+
+      this.defined[index] = defined;
+      this.moved[index] = moved;
+      this.maybe[index] = maybe;
+    }
+
+    return changed;
+  }
+
+  let need(this, local: u32, mut problems: VerifyProblems): unit {
+    let index = usize.fromLossy(local);
+
+    if (!this.defined[index]) {
+      let mut kind: VerifyErrorKind = VerifyErrorKind.UseBeforeDefinition;
+
+      if (this.moved[index]) {
+        kind = VerifyErrorKind.UseAfterMove;
+      }
+
+      Vec.push(mut problems, (kind, local));
+    }
+  }
+
+  // Reads the place's root and every index local in it.
+  let readPlace(this, place: IrPlace, mut problems: VerifyProblems): unit {
+    let root: View<Root> = place.root;
+
+    if (root is .Local { index }) {
+      this.need(index, mut problems);
+    }
+
+    this.needIndexes(place, mut problems);
+  }
+
+  // Reads every index local of the place.
+  let needIndexes(this, place: IrPlace, mut problems: VerifyProblems): unit {
+    for (let projection in place.projections) {
+      if (projection is .Index { local }) {
+        this.need(local, mut problems);
+      }
+    }
+  }
+
+  // The local a place is, when it is a whole local.
+  let wholeLocal(this, place: IrPlace): Option<u32> {
+    let root: View<Root> = place.root;
+
+    if (root is .Local { index }) {
+      if (Vec.len(place.projections) == 0) {
+        return Option.Some { value: index };
+      }
+    }
+
+    return Option.None;
+  }
+
+  let end(mut this, place: IrPlace): unit {
+    let whole = this.wholeLocal(place);
+
+    if (whole is .Some(local)) {
+      let index = usize.fromLossy(local);
+      this.defined[index] = false;
+      this.moved[index] = true;
+      this.maybe[index] = false;
+    }
+  }
+
+  let write(mut this, place: IrPlace, mut problems: VerifyProblems): unit {
+    let whole = this.wholeLocal(place);
+
+    if (whole is .Some(local)) {
+      let index = usize.fromLossy(local);
+      this.defined[index] = true;
+      this.moved[index] = false;
+      this.maybe[index] = true;
+    }
+    else {
+      this.readPlace(place, mut problems);
+    }
+  }
+
+  let operand(mut this, operand: Operand, mut problems: VerifyProblems): unit {
+    if (operand is .Copy { place }) {
+      this.readPlace(place, mut problems);
+    }
+
+    if (operand is .Move { place }) {
+      this.readPlace(place, mut problems);
+      this.end(place);
+    }
+  }
+
+  // An arena operand, when there is one.
+  let optionalOperand(mut this, operand: Option<Operand>, mut problems: VerifyProblems): unit {
+    if (operand is .Some(held)) {
+      this.operand(held, mut problems);
+    }
+  }
+
+  let statement(mut this, kind: StatementKind, mut problems: VerifyProblems): unit {
+    match (kind) {
+      | Assign { place, value: rvalue } => {
+          this.rvalueReads(rvalue, mut problems);
+          this.write(place, mut problems);
+        }
+      // A drop needs its value on some path only: the drop flag that guards
+      // it is set on exactly those. A free is a drop that leaves the
+      // moved-out value alone.
+      | Drop { place } => {
+          this.dropReads(place, mut problems);
+        }
+      | Free { place } => {
+          this.dropReads(place, mut problems);
+        }
+      | Resize { buffer, old: oldCount, new: newCount, ok } => {
+          this.readPlace(buffer, mut problems);
+          this.operand(oldCount, mut problems);
+          this.operand(newCount, mut problems);
+          this.writeOptional(ok, mut problems);
+        }
+      | AtomicStore { place, value: stored } => {
+          this.readPlace(place, mut problems);
+          this.operand(stored, mut problems);
+        }
+      | MoveSlots { source, target, count } => {
+          this.readPlace(source, mut problems);
+          this.readPlace(target, mut problems);
+          this.operand(count, mut problems);
+        }
+      | TableResize { row: _, columns, count, old: oldCount, new: newCount, ok } => {
+          this.readPlace(columns, mut problems);
+          this.operand(count, mut problems);
+          this.operand(oldCount, mut problems);
+          this.operand(newCount, mut problems);
+          this.writeOptional(ok, mut problems);
+        }
+    };
+  }
+
+  let writeOptional(mut this, place: Option<IrPlace>, mut problems: VerifyProblems): unit {
+    if (place is .Some(held)) {
+      this.write(held, mut problems);
+    }
+  }
+
+  let dropReads(mut this, place: IrPlace, mut problems: VerifyProblems): unit {
+    let root: View<Root> = place.root;
+
+    if (root is .Local { index }) {
+      if (!this.maybe[usize.fromLossy(index)]) {
+        this.need(index, mut problems);
+      }
+    }
+
+    this.needIndexes(place, mut problems);
+    this.end(place);
+  }
+
+  // What an assignment's value reads.
+  let rvalueReads(mut this, rvalue: Rvalue, mut problems: VerifyProblems): unit {
+    match (rvalue) {
+      | AtomicLoad { place } => {
+          this.readPlace(place, mut problems);
+        }
+      | AtomicRmw { op: _, place, operand: value } => {
+          this.readPlace(place, mut problems);
+          this.operand(value, mut problems);
+        }
+      | CompareExchange { place, expected, new: replacement } => {
+          this.readPlace(place, mut problems);
+          this.operand(expected, mut problems);
+          this.operand(replacement, mut problems);
+        }
+      | Use { operand: value } => {
+          this.operand(value, mut problems);
+        }
+      | Unary { op: _, operand: value } => {
+          this.operand(value, mut problems);
+        }
+      | Cast { kind: _, operand: value, target: _ } => {
+          this.operand(value, mut problems);
+        }
+      | Length { operand: value } => {
+          this.operand(value, mut problems);
+        }
+      | Repeat { operand: value, count: _ } => {
+          this.operand(value, mut problems);
+        }
+      | MakeDyn { pointer, vtable: _ } => {
+          this.operand(pointer, mut problems);
+        }
+      | Binary { op: _, left, right } => {
+          this.operand(left, mut problems);
+          this.operand(right, mut problems);
+        }
+      | Checked { op: _, left, right } => {
+          this.operand(left, mut problems);
+          this.operand(right, mut problems);
+        }
+      | Compare { op: _, left, right } => {
+          this.operand(left, mut problems);
+          this.operand(right, mut problems);
+        }
+      | Aggregate { kind: _, operands } => {
+          for (let value in operands) {
+            this.operand(value, mut problems);
+          }
+        }
+      | Ref { mutable: _, place } => {
+          this.readPlace(place, mut problems);
+        }
+      | EmptyBuffer { element: _, arena } => {
+          this.optionalOperand(arena, mut problems);
+        }
+      | Reserve { ty: _, arena } => {
+          this.optionalOperand(arena, mut problems);
+        }
+      | MakeSlice { kind: _, start, length } => {
+          this.readPlace(start, mut problems);
+          this.operand(length, mut problems);
+        }
+      | Column { row: _, column: _, columns, capacity } => {
+          this.operand(columns, mut problems);
+          this.operand(capacity, mut problems);
+        }
+      | Discriminant { place } => {
+          this.discriminantReads(place, mut problems);
+        }
+    };
+  }
+
+  // Like a drop, an open drop's discriminant read needs its value on some
+  // path only: the drop flag guards it.
+  let discriminantReads(mut this, place: IrPlace, mut problems: VerifyProblems): unit {
+    let root: View<Root> = place.root;
+
+    if (root is .Local { index }) {
+      if (this.maybe[usize.fromLossy(index)]) {
+        this.needIndexes(place, mut problems);
+
+        return;
+      }
+    }
+
+    this.readPlace(place, mut problems);
+  }
+
+  let terminator(mut this, kind: TerminatorKind, mut problems: VerifyProblems): unit {
+    match (kind) {
+      | Goto { target: _ } => {}
+      | Branch { condition, then: _, otherwise: _ } => {
+          this.operand(condition, mut problems);
+        }
+      | Switch { value, cases: _, default: _ } => {
+          this.operand(value, mut problems);
+        }
+      | Call { callee, args, destination, next: _ } => {
+          this.callReads(callee, args, destination, mut problems);
+        }
+      | Return { value } => {
+          this.operand(value, mut problems);
+        }
+      | Abort { kind: abortKind } => {
+          this.abortReads(abortKind, mut problems);
+        }
+    };
+  }
+
+  let callReads(mut this, callee: Callee, args: Vec<Operand>, destination: Option<IrPlace>, mut problems: VerifyProblems): unit {
+    if (callee is .Indirect { pointer }) {
+      this.operand(pointer, mut problems);
+    }
+
+    for (let arg in args) {
+      this.operand(arg, mut problems);
+    }
+
+    this.writeOptional(destination, mut problems);
+  }
+
+  let abortReads(mut this, kind: AbortKind, mut problems: VerifyProblems): unit {
+    match (kind) {
+      | Panic { message } => {
+          this.operand(message, mut problems);
+        }
+      | Boundary { offset } => {
+          this.operand(offset, mut problems);
+        }
+      | Bounds { index, length } => {
+          this.operand(index, mut problems);
+          this.operand(length, mut problems);
+        }
+      | Assert { sides } => {
+          if (sides is .Some(pair)) {
+            if (pair is (left, right)) {
+            this.operand(left, mut problems);
+            this.operand(right, mut problems);
+          }
+          }
+        }
+      | Overflow => {}
+      | DivideByZero => {}
+      | Unreachable => {}
+    };
+  }
+}

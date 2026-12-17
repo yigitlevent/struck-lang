@@ -1,0 +1,377 @@
+import driver(checkProject);
+import driver:test_helpers(freshRoot, mainRoot, writeFile);
+import ir:layout(irLayout);
+import ir:print(printModule);
+import ir:verify(verifyModule);
+import lower(lowerFrom);
+import lower:crosscheck(dropDisagreements);
+import project:scan(loadProject);
+
+
+let checkedAt(root: str): CheckedProject {
+  let project = Result.expect(loadProject(root), "the project loads");
+  let checked = checkProject(move project);
+
+  for (let diagnostic in checked.analysis.diagnostics) {
+    if (diagnostic.severity == Severity.Error) {
+      panic("the project checks: {diagnostic.code} {diagnostic.message}");
+    }
+  }
+
+  return checked;
+}
+
+let lowerMain(checked: CheckedProject): Lowered<Program> {
+  return lowerFrom(checked, Option.Some { value: String.from("main") });
+}
+
+// The program of `types` and `source`, lowered from `main`.
+let lowerWith(types: str, source: str): Program {
+  let root = mainRoot(types, source);
+  let program = lowerAt(root);
+  let _ = Directory.remove(root);
+  return program;
+}
+
+let lowerAt(root: str): Program {
+  return match (lowerMain(checkedAt(root))) {
+    | Ok { value }  => { value }
+    | Err { error } => { panic("lowers: {error.text()}") }
+  };
+}
+
+let lowerSource(source: str): Program { return lowerWith("", source); }
+
+let lowerProblem(source: str): LowerError {
+  return match (lowerMain(checkedAt(mainRoot("", source)))) {
+    | Ok            => { panic("the program doesn't lower") }
+    | Err { error } => { error }
+  };
+}
+
+let functionSymbols(program: Program): Vec<String> {
+  let mut symbols: Vec<String> = Vec.new();
+
+  for (let function in program.module.functions) {
+    Vec.push(mut symbols, function.symbol.clone());
+  }
+
+  return symbols;
+}
+
+// The printed body of the function `name` of `source`'s program.
+let bodyOf(source: str, name: str): String {
+  let program = lowerSource(source);
+  let text = printModule(program.module);
+  let functions: Vec<str> = String.split(text, "\n}\n") |> Sequence.collect();
+
+  for (let function in functions) {
+    if (function.contains("fn @_S.main.{name}(")) {
+      return String.from(function);
+    }
+  }
+
+  panic("no function `{name}`");
+}
+
+// acceptsGoldensThatCoverEverySlice31Construct: not ported, it checks the goldens, which both compilers share.
+
+// acceptsGoldensThatCoverEverySlice32Construct: not ported, it checks the goldens, which both compilers share.
+
+// acceptsGoldensThatCoverEverySlice33Construct: not ported, it checks the goldens, which both compilers share.
+
+// acceptsGoldensThatCoverEverySlice41Construct: not ported, it checks the goldens, which both compilers share.
+
+// acceptsGoldensThatCoverEverySlice42Construct: not ported, it checks the goldens, which both compilers share.
+
+// acceptsGoldensThatCoverEverySlice43Construct: not ported, it checks the goldens, which both compilers share.
+
+// acceptsGoldensThatCoverEverySlice45Construct: not ported, it checks the goldens, which both compilers share.
+
+// acceptsGoldensThatCoverEverySlice44Construct: not ported, it checks the goldens, which both compilers share.
+
+// acceptsASampleForEveryPlaceholderBodyOfThePrelude: not ported, the samples are the Rust compiler's.
+
+// acceptsGoldensUnchangedWhenThePreludeMoves: not ported, the comparison of the `lower` stage holds each golden's program.
+
+// A chain that ends in `tryFold` still fuses (03 §09.04.02): `pick`
+// calls no `Vec` operation, and its `Err` leaves the one loop.
+test "acceptsAFusedChainThatStopsAtAnErr" {
+  let body = bodyOf("let pick(v: Slice<i32>): Result<i32, i32> \{return v |> Slice.map((x: i32) => \{ return x * 2; }) |> Vec.filter((x: i32) => \{ return x > 2; }) |> Vec.tryFold(0, (move a: i32, move x: i32) => \{ if (x > 4) \{ return .Err(x); } return .Ok(a + x); });}let main(): i32 \{let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1); Vec.push(mut v, 3);return match (pick(v)) \{ Ok \{ value: x } => \{ x } Err \{ error: x } => \{ x } };}", "pick");
+  let calls: Array<str, 4> = ["Vec.", "Slice.", "resize", "struck_alloc"];
+
+  for (let call in calls) {
+    assert(!body.contains(call));
+  }
+}
+
+// A chain with `takeWhile` lowers to one loop (03 §09.04.03): `small`
+// calls no `Sequence` operation and boxes no sequence.
+test "acceptsATakeWhileChainAsOneLoop" {
+  let body = bodyOf("let small(mut v: Vec<i32>): usize \{return Vec.drain(mut v) |> Sequence.takeWhile((x: i32) => \{ return x < 3; }) |> Sequence.count();}let main(): i32 \{let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1); Vec.push(mut v, 5); Vec.push(mut v, 2);if (small(mut v) == 1) \{ return 1; } return 0;}", "small");
+  let calls: Array<str, 3> = ["Sequence.", "box dyn", "struck_alloc"];
+
+  for (let call in calls) {
+    assert(!body.contains(call));
+  }
+}
+
+// A fused chain lowers to one loop with no intermediate allocation: its
+// function calls no `Vec` operation and resizes no buffer.
+test "acceptsAFusedChainThatAllocatesNothing" {
+  let body = bodyOf("let pick(v: Slice<i32>): Option<i32> \{return v |> Slice.map((x: i32) => \{ return x * 2; }) |> Vec.filter((x: i32) => \{ return x > 2; }) |> Vec.find((x: i32) => \{ return x > 4; });}let main(): i32 \{let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1); Vec.push(mut v, 3);return match (pick(v)) \{ Some \{ value: x } => \{ x } None => \{ 0 } };}", "pick");
+  let calls: Array<str, 4> = ["resize", "Vec.new", "Vec.push", "struck_alloc"];
+
+  for (let call in calls) {
+    assert(!body.contains(call));
+  }
+}
+
+// UTF-8 is decoded by prelude bodies, not by the C runtime (04 §11.02.15).
+test "acceptsUtf8DecodingLoweredToPreludeBodies" {
+  let program = lowerSource("let main(): usize \{let mut b: Vec<u8> = Vec.new(); Vec.push(mut b, 104u8);let lossy = String.fromUtf8Lossy(b);let count = String.chars(lossy) |> Sequence.count();return match (String.fromUtf8(move b)) \{ Ok \{ value: s } => \{ count } Err \{ error: e } => \{ 0usize } };}");
+  let text = printModule(program.module);
+  assert(!text.contains("struck_char_next"));
+  assert(!text.contains("struck_utf8_"));
+
+  let bodies: Array<str, 4> = [
+    "utf8CharNext(",
+    "utf8Valid(",
+    "utf8LossyLength(",
+    "utf8LossyWrite(",
+  ];
+
+  for (let body in bodies) {
+    assert(text.contains("@_S.core.{body}"));
+  }
+}
+
+// A `@handles` table's bookkeeping is prelude bodies, not the C runtime
+// (04 §11.02.18).
+test "acceptsHandleBookkeepingLoweredToPreludeBodies" {
+  let program = lowerWith("@handles table Point \{ x: i32; y: i64; }", "let main(): i64 \{let mut t: Table<Point> = Table.new();let h = Table.pushHandle(mut t, Point \{ x: 1; y: 2; });Table.insert(mut t, 0, Point \{ x: 3; y: 4; });Table.swapRemove(mut t, 1);Table.remove(mut t, 0);Table.sortBy(mut t, (p: Row<Point>) => \{ return p.y; });Table.clear(mut t);return match (Table.get(t, h)) \{ Some \{ value: p } => \{ p.y } None => \{ 0i64 } };}");
+  let text = printModule(program.module);
+  assert(!text.contains("struck_handles_"));
+  assert(text.contains("@_S.core.handlesIssue("));
+  assert(text.contains("@_S.core.handlesFind("));
+  assert(text.contains("fn export c @struck_handle_row("));
+}
+
+test "rejectsAnEntryFunctionThatTakesParameters" {
+  assert(lowerProblem("let main(x: i32): i32 \{ return x; }").message.contains("takes parameters"));
+}
+
+test "rejectsAMissingEntryFunction" {
+  assert(lowerProblem("let start(): i32 \{ return 1; }").message.contains("no function `main`"));
+}
+
+// A global whose initializer isn't a constant starts zeroed; a function
+// guarded by a flag stores its value on first use.
+test "acceptsAGlobalWhoseInitializerRunsOnFirstUse" {
+  let program = lowerSource("let f(): i32 \{ return 2; }\nlet G: i32 = f();\nlet main(): i32 \{ return G; }");
+  let mut globals: usize = 0;
+
+  for (let global in program.module.globals) {
+    if (global.symbol == "_S.main.G") {
+      assert(global.mutable && Option.isNone(global.init));
+      globals = globals + 1;
+    }
+
+    if (global.symbol == "_S.main.G.ready") {
+      assert(global.init == Option.Some { value: Constant.Bool { value: false } });
+      globals = globals + 1;
+    }
+  }
+
+  assert(globals == 2);
+  let text = printModule(program.module);
+  assert(text.contains("fn @_S.main.G.init("));
+  assert(Result.isOk(verifyModule(program.module)));
+}
+
+test "acceptsOnlyTheFunctionsTheEntryReaches" {
+  let program = lowerSource("let used(): i32 \{ return 1; }\nlet unused(): i32 \{ return 2; }\nlet main(): i32 \{ return used(); }");
+
+  assert(functionSymbols(program)
+    == Vec.from([String.from("_S.main.main"), String.from("_S.main.used")]));
+
+  assert(program.entry == Option.Some { value: String.from("_S.main.main") });
+}
+
+test "acceptsTwoNestedFunctionsOfOneNameUnderDistinctSymbols" {
+  let symbols = functionSymbols(lowerSource("let main(): i32 \{let a = if (true) \{ let f(): i32 \{ return 1; } f() } else \{ 0 };let b = if (true) \{ let f(): i32 \{ return 2; } f() } else \{ 0 };return a + b;}"));
+
+  let expected: Vec<String> = Vec.from([
+    String.from("_S.main.main"),
+    String.from("_S.main.main.f"),
+    String.from("_S.main.main.f.1"),
+  ]);
+
+  assert(symbols == expected);
+}
+
+// 04 §11.02 "Two move analyses": the ownership pass and drop elaboration
+// agree on every named local both drop.
+
+let guardTypes(): String {
+  return String.from("type Guard = \{ id: i32; } impl Guard = \{ let drop(mut this): unit; } type Pair = \{ a: Guard; b: Guard; }");
+}
+
+let assertMovesAgree(source: str): unit {
+  let checked = checkedAt(mainRoot(guardTypes(), source));
+
+  match (lowerMain(checked)) {
+    | Ok { value }  => { assert(Vec.len(dropDisagreements(checked, value)) == 0); }
+    | Err { error } => { panic("lowers: {error.text()}") }
+  };
+}
+
+test "acceptsMoveAnalysesThatAgreeOnWholeMovedAndPartlyMovedLocals" {
+  assertMovesAgree(String.from("impl Guard = \{ let drop(this) \{ } } let take(move g: Guard): i32 \{ return g.id; } let main(): i32 \{ let kept = Guard \{ id: 1; }; let given = Guard \{ id: 2; }; let sometimes = Guard \{ id: 3; }; let pair = Pair \{ a: Guard \{ id: 4; }; b: Guard \{ id: 5; }; }; let mut total = take(move given) + take(move pair.a); if (total > 100) \{ total = total + take(move sometimes); } return total + kept.id; }"));
+}
+
+// Two bindings of one name in one function are two locals: one with a
+// destructor moved out of, one with none (04 §11.02 "Two move analyses").
+test "acceptsMoveAnalysesThatAgreeOnTwoBindingsOfOneName" {
+  assertMovesAgree(String.from("impl Guard = \{ let drop(this) \{ } } let take(move g: Guard): i32 \{ return g.id; } let make(id: i32): Result<Guard, i32> \{ return Result.Ok \{ value: Guard \{ id: id; } }; } let count(n: i32): Result<i32, i32> \{ return Result.Ok \{ value: n }; } let main(): i32 \{ let a = match (make(1)) \{ | Result.Ok ok => \{ ok.value } | Result.Err err => \{ return 0; } }; match (count(2)) \{ | Result.Ok ok => \{} | Result.Err err => \{} }; return a.id; }"));
+}
+
+// The comparison keys a local by its declaring node, so each named local
+// drop elaboration finds carries one: a local without it would not be
+// compared (04 §11.02 "Two move analyses").
+test "acceptsNamedLocalDropsThatEachNameTheirDeclaration" {
+  let program = lowerWith(guardTypes(), String.from("impl Guard = \{ let drop(this) \{ } } let take(move g: Guard): i32 \{ return g.id; } let keep(move g: Guard, n: i32): i32 \{ return g.id + n; } let main(): i32 \{ let kept = Guard \{ id: 1; }; let pair = Pair \{ a: Guard \{ id: 4; }; b: Guard \{ id: 5; }; }; let held = keep(Guard \{ id: 3; }, $); let total = take(move pair.a) + held(4); return match (Option.Some \{ value: kept }) \{ | Option.Some some => \{ total + some.value.id } | Option.None => \{ total } }; }"));
+  let expected: Array<str, 5> = ["kept", "pair", "held", "some", "g"];
+
+  for (let name in expected) {
+    let mut found = false;
+
+    for (let dropped in program.localDrops) {
+      found = found || dropped.name == name;
+      assert(Vec.len(dropped.declarations) > 0);
+    }
+
+    assert(found);
+  }
+}
+
+// A partial application that holds an owned value is called once: its
+// call moves it for both passes (03 §09.01). The comparison found that the
+// ownership pass didn't record this move.
+test "acceptsMoveAnalysesThatAgreeOnAClosureItsCallConsumes" {
+  assertMovesAgree(String.from("impl Guard = \{ let drop(this) \{ } } let take(move g: Guard): i32 \{ return g.id; } let keep(move g: Guard, n: i32): i32 \{ return g.id + n; } let main(): i32 \{ let held = keep(Guard \{ id: 3; }, $); return held(4); }"));
+}
+
+// An operation named as a value is one function per type argument list,
+// reused by every value of that list (04 §11.02).
+test "acceptsOneFunctionPerInstanceOfAnOperationValue" {
+  let symbols = functionSymbols(lowerWith("type Pair<T> = \{ first: T; } impl<T> Pair<T> = \{ let pick<U>(this, move u: U): U; }", "impl<T> Pair<T> = \{ let pick<U>(this, move u: U): U \{ return u; } }let main(): i32 \{let p = Pair \{ first: 0; };let f = Pair.pick::<i32>; let g = Pair.pick::<i32>; let h = Pair.pick::<bool>;let flag = h(p, true);return f(p, 1) + g(p, 2);}"));
+  let mut picks: usize = 0;
+
+  for (let symbol in symbols) {
+    if (symbol.contains("pick")) {
+      picks = picks + 1;
+    }
+  }
+
+  assert(picks == 2);
+}
+
+// A table of a union is one table header per variant, in declaration
+// order: 24 bytes each on a 64-bit target, as `layout.inspect` reports
+// (02 §07.01), and the module verifies.
+test "acceptsTheHeaderOfATableOfAUnion" {
+  let program = lowerWith("table Shape | Circle \{ radius: i32; } | Rect \{ width: i32; height: i32; } | Dot;", "let main(): usize \{ let t: Table<Shape> = Table.new(); return Table.len(t); }");
+  assert(Result.isOk(verifyModule(program.module)));
+  let mut found = false;
+
+  for (let index in 0..Vec.len(program.module.types)) {
+    if (program.module.types[index].name == "core.Table<Shape, Global>") {
+      found = true;
+      let kind: View<TypeDefKind> = program.module.types[index].kind;
+
+      if (kind is .Record { fields }) {
+        assert(Vec.len(fields) == 3);
+        assert(fields[0].name == "Circle" && fields[1].name == "Rect" && fields[2].name == "Dot");
+      }
+
+      let layout = Result.unwrap(irLayout(program.module, IrType.Named {
+        index: u32.fromLossy(index);
+      }));
+
+      assert(layout.size == 72 && layout.align == 8);
+    }
+  }
+
+  assert(found);
+}
+
+test "acceptsABuildThatEmitsNothingFromTests" {
+  let root = freshRoot("lower-tests-tree");
+  writeFile(root, "src/main.sr", "let main(): i32 \{\n    return 0;\n}\n");
+  writeFile(root, "tests/main.tests.sr", "let helper(): i32 \{\n    return main() + 1;\n}\n\ntest \"main\" \{\n    let x = helper();\n}\n");
+  let program = lowerAt(root);
+  let text = printModule(program.module);
+  assert(!text.contains("test") && !text.contains("helper"));
+}
+
+// An operation the compiler expands where it is called, named as a value,
+// is one function per parameter type list, however many values name it
+// (04 §11.02.11 "Function values").
+test "acceptsOneFunctionPerCompilerExpandedOperationValue" {
+  let symbols = functionSymbols(lowerSource("let count<F: Fn(str) -> usize>(move f: F, s: str): usize \{ return f(s); }let main(): usize \{ return count(String.len, \"ab\") + count(String.len, \"cde\"); }"));
+  let mut lengths: Vec<String> = Vec.new();
+
+  for (let symbol in symbols) {
+    if (symbol.startsWith("struck.String.len")) {
+      Vec.push(mut lengths, symbol.clone());
+    }
+  }
+
+  assert(lengths == Vec.from([String.from("struck.String.len<&str>")]));
+}
+
+// 04 §11.02.15: a long `Array.filled` and `Vec.from` of an array lower to
+// a loop over the indices, so the IR doesn't grow with the length.
+test "acceptsALongArrayFilledAndVecFromLoweredAsLoops" {
+  assert(String.len(bodyOf("let main(): usize \{\n  let b: Array<u8, 4096> = Array.filled(7u8);\n  let v = Vec.from(b);\n  return Vec.len(v);\n}", "main"))
+    < 20000);
+}
+
+// `String.len` of a `mut String` parameter reads the length of the view
+// the parameter lends (02 §07.03).
+test "acceptsTheLengthOfAMutStringParameter" {
+  let program = lowerSource("let grow(mut text: String): usize \{ return String.len(text); }\nlet main(): usize \{ let mut text = String.from(\"ab\"); return grow(mut text); }");
+  assert(Result.isOk(verifyModule(program.module)));
+}
+
+// A character literal reaches lowering decoded (06 §15.16): `'\\'` is one
+// backslash, not the start of an escape.
+test "acceptsABackslashCharacterLiteral" {
+  let program = lowerSource("let main(): bool \{ let c = 'a'; return c == '\\\\' || c == '\\'' || c == '\\n'; }");
+  assert(Option.isSome(program.entry));
+}
+
+// Assigning a whole `mut` parameter or `mut this` of a record stores
+// through its reference (02 §06.01.06): the IR verifies.
+test "acceptsAssigningAWholeMutParameter" {
+  let program = lowerWith("type Pair = \{ pub a: u8; }\nimpl Pair = \{ let set(mut this, n: u8): unit; }", "impl Pair = \{ let set(mut this, n: u8): unit \{ this = Pair \{ a: n }; } }\nlet reset(mut p: Pair): unit \{ p = Pair \{ a: 7u8 }; }\nlet main(): u8 \{ let mut p = Pair \{ a: 1u8 }; p.set(2u8); reset(mut p); return p.a; }");
+  assert(Result.isOk(verifyModule(program.module)));
+}
+
+test "acceptsComparingAFieldOfAReturnedView" {
+  let program = lowerWith("type Kind =\n  | Eof\n  | Word \{ text: String }\ntype Token = \{ kind: Kind; }\ntype Holder = \{ tokens: Vec<Token>; }\nimpl Holder = \{ let current(this): View<Token>; let atEof(this): bool; }", "impl Holder = \{\nlet current(this): View<Token> \{ return this.tokens[0]; }\nlet atEof(this): bool \{ return this.current().kind == Kind.Eof; }\n}\nlet main(): i32 \{\nlet mut tokens: Vec<Token> = Vec.new();\nVec.push(mut tokens, Token \{ kind: Kind.Eof });\nlet h = Holder \{ tokens: tokens };\nif (h.atEof()) \{ return 1; }\nreturn 0;\n}");
+  assert(Result.isOk(verifyModule(program.module)));
+}
+
+test "acceptsPassingAMutReceiverToAReadParameter" {
+  let program = lowerWith("type Holder = \{ pub count: u8; }\nimpl Holder = \{ let bump(mut this): u8; }", "impl Holder = \{ let bump(mut this): u8 \{ return peek(this); } }\nlet peek(h: Holder): u8 \{ return h.count; }\nlet main(): u8 \{ let mut h = Holder \{ count: 3u8 }; return h.bump(); }");
+  assert(Result.isOk(verifyModule(program.module)));
+}
+
+// A generic body calls `eq` on a `String`, which has no `eq` method of its
+// own: the call compares as `==` does (01 §05.04.07).
+test "acceptsCallingEqOnAStringInAGenericBody" {
+  let program = lowerSource("let main(): usize \{\nlet mut names: Vec<String> = Vec.from([String.from(\"a\"), String.from(\"a\"), String.from(\"b\")]);\nVec.dedup(mut names);\nreturn Vec.len(names);\n}");
+  assert(Result.isOk(verifyModule(program.module)));
+}

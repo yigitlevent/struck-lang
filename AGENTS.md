@@ -105,6 +105,7 @@ The mistakes that cost the most when porting Rust to `compiler/`. Check with `ta
 - **Types.**
   - A string literal is `str`: a `String` parameter takes `String.from("…")`.
   - A local that holds a `str` from a call is a view (O0004): make it a `String`.
+  - A function that returns a view writes its return type out: behind a type alias it gives O0005 (row 365).
   - A variant value types as its own variant, so give the type when a local is assigned another variant later, or when a literal lists several variants: `let mut form: VariantForm = VariantForm.Named;`, `let operators: Vec<(Symbol, BinaryOperator)> = Vec.from([…]);`.
   - A `for` over an array literal needs the literal bound first: `let prefixes: Array<str, 3> = […];`. So does a `for` over a call's result (T0015): `let names = privateTypes(); for (let name in names)`.
   - A nominal type is built with `.from` (`NodeId.from(n)`).

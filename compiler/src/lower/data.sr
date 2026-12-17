@@ -1,0 +1,2837 @@
+// Lowering of data: places, fields, records, tuples, union variants,
+// references, `match` and destructuring patterns, method calls, and
+// `toRepr`/`tryFromRepr`. Each follows the interpreter's order of evaluation
+// and of destruction.
+
+import lower:common(placeField, usizeConstant, usizeType);
+import semantic:info(functionAt);
+import typecheck(isPreludeType, methodOwner, readThrough, readThroughEntry);
+import typecheck:generics(isUnsizedViewTarget);
+import typecheck:texts(unionTexts);
+
+
+let done(): Lowered<unit> { return Result.Ok { value: () }; }
+
+// `ty` with the references around it followed.
+let referencedType(ty: Type): Type {
+  if (ty is .Reference { mutable: _, target }) {
+    return referencedType(target);
+  }
+
+  return ty.clone();
+}
+
+// `ty` with the pointers around it followed.
+let underPointers(ty: IrType): IrType {
+  if (ty is .Ptr { mutable: _, target }) {
+    return underPointers(target);
+  }
+
+  return ty.clone();
+}
+
+// What a pointer points to.
+let pointerTarget(ty: IrType): Option<IrType> {
+  if (ty is .Ptr { mutable: _, target }) {
+    return Option.Some { value: target.clone() };
+  }
+
+  return Option.None;
+}
+
+// What a pointer or a box points to.
+let followTarget(ty: IrType): Option<IrType> {
+  if (ty is .Ptr { mutable: _, target }) {
+    return Option.Some { value: target.clone() };
+  }
+
+  if (ty is .Box { value }) {
+    return Option.Some { value: value.clone() };
+  }
+
+  if (ty is .ArenaBox { value }) {
+    return Option.Some { value: value.clone() };
+  }
+
+  return Option.None;
+}
+
+let isBoxType(ty: IrType): bool {
+  if (ty is .Box { value: _ }) {
+    return true;
+  }
+
+  return ty is .ArenaBox { value: _ };
+}
+
+let isMutablePointer(ty: IrType): bool {
+  if (ty is .Ptr { mutable, target: _ }) {
+    return mutable;
+  }
+
+  return false;
+}
+
+let isScalarType(ty: IrType): bool {
+  if (ty is .Int { kind: _ }) {
+    return true;
+  }
+
+  if (ty is .Float { kind: _ }) {
+    return true;
+  }
+
+  if (ty is .Bool) {
+    return true;
+  }
+
+  return ty is .Char;
+}
+
+let givesNoValue(ty: IrType): bool {
+  if (ty is .Unit) {
+    return true;
+  }
+
+  return ty is .Never;
+}
+
+let isReferenceType(ty: Option<Type>): bool {
+  if (ty is .Some { value: found }) {
+    return found is .Reference { mutable: _, target: _ };
+  }
+
+  return false;
+}
+
+let isNamedType(ty: Type): bool { return ty is .Named { key: _, arguments: _ }; }
+
+let isSliceType(ty: Option<Type>): bool {
+  if (ty is .Some { value: found }) {
+    if (found is .Named { key, arguments: _ }) {
+      return isPreludeType(key, "Slice");
+    }
+  }
+
+  return false;
+}
+
+// Whether `ty` is a prelude type that shares the value it reads through
+// to (`Rc`): `*rc` is that value (02 §06.04).
+let sharesValue(ty: Option<Type>): bool {
+  if (ty is .Some { value: found }) {
+    if (found is .Named { key, arguments: _ }) {
+      if (readThroughEntry(key) is .Some { value: entry }) {
+        return !entry.owns;
+      }
+    }
+  }
+
+  return false;
+}
+
+// Whether `ty` is a prelude type that owns the value it reads through to
+// (`Box`).
+let ownsBox(ty: Type): bool {
+  if (ty is .Named { key, arguments: _ }) {
+    if (readThroughEntry(key) is .Some { value: entry }) {
+      return entry.owns;
+    }
+  }
+
+  return false;
+}
+
+// The text after the last `.` of a symbol's name.
+let lastSegment(key: SymbolKey): String {
+  let split = key.splitMember();
+
+  if (split is .Some { value: parts }) {
+    if (parts is (owner, member)) {
+      return member.clone();
+    }
+  }
+
+  return key.name.clone();
+}
+
+// The last name of a pattern's path, or none.
+let lastName(path: Vec<String>): String {
+  let count = Vec.len(path);
+
+  if (count == 0) {
+    return String.from("");
+  }
+
+  return path[count - 1].clone();
+}
+
+// The variant a field's base names, when its checked type is one.
+let variantOfType(cx: Lowerer, ty: IrType, declared: Option<Type>): Option<u32> {
+  let .Some(found) = declared else { return Option.None; };
+  let peeled = referencedType(found);
+  let .Named { key, arguments: _ } = peeled else { return Option.None; };
+
+  if (key.kind != SymbolKind.Variant) {
+    return Option.None;
+  }
+
+  let split = key.splitMember();
+  let .Some(parts) = split else { return Option.None; };
+  let (owner, variantName) = parts;
+
+  return cx.variant(ty, variantName);
+}
+
+// The variant a checked type names when written as `Union.Variant`.
+let writtenVariantName(declared: Option<Type>): Option<String> {
+  if (declared is .Some { value: found }) {
+    if (found is .Named { key, arguments: _ }) {
+      if (key.kind == SymbolKind.Variant) {
+        return Option.Some { value: lastSegment(key) };
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+let countOf(list: Vec<String>, name: String): usize {
+  let mut count = 0usize;
+
+  for (let candidate in list) {
+    if (candidate == name) {
+      count = count + 1;
+    }
+  }
+
+  return count;
+}
+
+// Whether two lists hold the same names, in any order.
+let sameNames(have: Vec<String>, wanted: Vec<String>): bool {
+  if (Vec.len(have) != Vec.len(wanted)) {
+    return false;
+  }
+
+  for (let name in wanted) {
+    if (countOf(have, name) != countOf(wanted, name)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+let listsName(names: Vec<String>, name: String): bool {
+  for (let candidate in names) {
+    if (candidate == name) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+let variantFieldNames(variant: Variant): Vec<String> {
+  let mut names: Vec<String> = Vec.new();
+
+  for (let field in variant.fields) {
+    Vec.push(mut names, field.name.clone());
+  }
+
+  return names;
+}
+
+// The names of the fields a record literal writes.
+let writtenNames(fields: Vec<RecordInitializer>): Vec<String> {
+  let mut names: Vec<String> = Vec.new();
+
+  for (let field in fields) {
+    if (field is .Field { name, nameSpan: _, value: _ }) {
+      Vec.push(mut names, name.clone());
+    }
+  }
+
+  return names;
+}
+
+let fieldPatternNames(fields: Vec<FieldPattern>): Vec<String> {
+  let mut names: Vec<String> = Vec.new();
+
+  for (let field in fields) {
+    Vec.push(mut names, field.name.clone());
+  }
+
+  return names;
+}
+
+// Whether `values` holds a field named `name`.
+let writtenIn(values: Vec<(String, Operand)>, name: String): bool {
+  for (let entry in values) {
+    if (entry is (written, operand)) {
+      if (written == name) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+// Adds the operands of `values` written as `name` to `ordered`.
+let pushNamed(values: Vec<(String, Operand)>, name: String, mut ordered: Vec<Operand>): unit {
+  for (let entry in values) {
+    if (entry is (written, operand)) {
+      if (written == name) {
+        Vec.push(mut ordered, operand.clone());
+      }
+    }
+  }
+}
+
+// The operands of `values` in the order of the fields `declared`: a name
+// that isn't declared comes last.
+let inDeclaredOrder(declared: Vec<String>, values: Vec<(String, Operand)>): Vec<Operand> {
+  let mut ordered: Vec<Operand> = Vec.new();
+
+  for (let name in declared) {
+    pushNamed(values, name, mut ordered);
+  }
+
+  for (let entry in values) {
+    if (entry is (written, operand)) {
+      if (!listsName(declared, written)) {
+        Vec.push(mut ordered, operand.clone());
+      }
+    }
+  }
+
+  return ordered;
+}
+
+// The local a key was already shared as, if any.
+let sharedLocal(shared: Vec<(NodeKey, u32)>, key: NodeKey): Option<u32> {
+  for (let entry in shared) {
+    if (entry is (sharedKey, target)) {
+      if (sharedKey == key) {
+        return Option.Some { value: target };
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+let armGuard(arm: MatchArm): Option<View<Expression>> {
+  let guard: View<Option<Expression>> = arm.guard;
+
+  if (guard is .Some { value: found }) {
+    return Option.Some { value: found };
+  }
+
+  return Option.None;
+}
+
+// `declared` as a view of its type, if it has one.
+let asView(declared: Option<Type>): Option<View<Type>> {
+  if (declared is .Some { value: found }) {
+    return Option.Some { value: found };
+  }
+
+  return Option.None;
+}
+
+let wantedView(wanted: Option<Vec<Type>>): Option<View<Vec<Type>>> {
+  if (wanted is .Some { value: found }) {
+    return Option.Some { value: found };
+  }
+
+  return Option.None;
+}
+
+// One step through a reference, or a box or `Rc` that the type has no
+// method `name` of its own through.
+let throughReceiver(cx: Lowerer, name: str, ty: Type): Option<Type> {
+  if (ty is .Reference { mutable: _, target }) {
+    return Option.Some { value: target.clone() };
+  }
+
+  if (ty is .Named { key, arguments }) {
+    let methodKey: IndexMethodKey = (key.clone(), String.from(name));
+    let own = OrderedMap.get(cx.index.methods, methodKey);
+
+    if (Option.isSome(readThrough(key)) && Vec.len(arguments) > 0 && !Option.isSome(own)) {
+      return Option.Some { value: arguments[0].clone() };
+    }
+  }
+
+  return Option.None;
+}
+
+// A method is found through references, boxes and `Rc`s, unless the `Rc`
+// has it itself (02 §06.04, 02 §07.06).
+let receiverThrough(cx: Lowerer, name: str, declared: Option<Type>): Option<Type> {
+  let mut current: Option<Type> = declared.clone();
+  let mut more = true;
+
+  while (more) {
+    more = false;
+
+    let snapshot = current.clone();
+
+    if (snapshot is .Some { value: found }) {
+      let next = throughReceiver(cx, name, found.clone());
+
+      if (next is .Some { value: stepped }) {
+        current = Option.Some { value: stepped.clone() };
+        more = true;
+      }
+    }
+  }
+
+  return current.clone();
+}
+
+// The type that owns a method of the receiver's type and the type
+// arguments of its impl: the receiver's own (a named type, or a builtin
+// one's `impl Shape for i32`), else a blanket impl's. `None` for a scalar's
+// built-in method.
+let methodTarget(cx: Lowerer, receiverType: Type, name: str): Option<(SymbolKey, Vec<Type>)> {
+  let mut owner: Option<SymbolKey> = Option.None;
+  let mut receiverArguments: Vec<Type> = Vec.new();
+
+  if (receiverType is .Named { key, arguments }) {
+    owner = Option.Some { value: Lowerer.unionOf(key) };
+    receiverArguments = arguments.clone();
+  }
+  else {
+    owner = methodOwner(receiverType.clone());
+  }
+
+  let .Some(found) = owner else { return Option.None; };
+  let mut ty = found;
+  let entry: IndexMethodKey = (ty.clone(), String.from(name));
+
+  if (!Option.isSome(OrderedMap.get(cx.index.methods, entry))) {
+    let blanket = OrderedMap.get(cx.index.blankets, String.from(name));
+
+    if (blanket is .Some { value: traitKey }) {
+      ty = traitKey.clone();
+      receiverArguments = Vec.from([receiverType.clone()]);
+    }
+    else if (!isNamedType(receiverType)) {
+      return Option.None;
+    }
+  }
+
+  return Option.Some { value: (ty, receiverArguments) };
+}
+
+// How the method `entry` takes `this`: its signature's declared receiver,
+// else its body's.
+let methodReceiver(checked: CheckedProject, cx: Lowerer, entry: IndexMethodKey, body: Function): ReceiverMode {
+  let signature = OrderedMap.get(cx.index.signatures, entry);
+
+  if (signature is .Some { value: site }) {
+    let declared = functionAt(checked.resolved, site);
+
+    if (declared is .Some { value: signatureFunction }) {
+      let mode = signatureFunction.declaredReceiver();
+
+      if (mode is .Some { value: fromSignature }) {
+        return fromSignature;
+      }
+    }
+  }
+
+  let own = body.declaredReceiver();
+
+  if (own is .Some { value: fromBody }) {
+    return fromBody;
+  }
+
+  return ReceiverMode.Shared;
+}
+
+// Each variant of the union `ty` with its constant text, in declared order,
+// when every variant is a text.
+let unionTextsOf(checked: CheckedProject, cx: Lowerer, ty: SymbolKey): Option<Vec<(String, String)>> {
+  let found = OrderedMap.get(cx.index.typeDeclarations, ty);
+  let .Some(site) = found else { return Option.None; };
+  let module: View<ResolvedModule> = checked.resolved.modules[site.moduleIndex];
+  let declaration: View<Declaration> = module.ast.declarations[site.declarationIndex];
+  let kind: View<DeclarationKind> = declaration.kind;
+
+  if (kind is .Type { declaration: declared }) {
+    let definition: View<TypeDefinition> = declared.definition;
+
+    if (definition is .Union { variants }) {
+      let texts = unionTexts(variants);
+
+      if (texts is .Some { value: textList }) {
+        return Option.Some { value: variantTexts(variants, textList) };
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+let variantTexts(variants: Vec<VariantDeclaration>, texts: Vec<String>): Vec<(String, String)> {
+  let mut pairs: Vec<(String, String)> = Vec.new();
+  let mut count = Vec.len(variants);
+
+  if (Vec.len(texts) < count) {
+    count = Vec.len(texts);
+  }
+
+  for (let position in 0..count) {
+    Vec.push(mut pairs, (variants[position].name.clone(), texts[position].clone()));
+  }
+
+  return pairs;
+}
+
+// The type and the two variants of the `Option` that the conversion `name`
+// makes, with the union it converts to: the `Option`, the union, `Some` and
+// `None`.
+let optionParts(lowerer: FnLowerer, checked: CheckedProject, cx: Lowerer, call: Expression, resultType: IrType, unionType: IrType, name: str): Lowered<(u32, u32, u32, u32)> {
+  if (resultType is .Named { index: option }) {
+    if (unionType is .Named { index: unionIndex }) {
+      if (cx.variant(resultType, "Some") is .Some(some)) {
+        if (cx.variant(resultType, "None") is .Some(none)) {
+          return Result.Ok { value: (option, unionIndex, some, none) };
+        }
+      }
+    }
+  }
+
+  return Result.Err {
+    error: lowerer.error(checked, cx, call.span, "`{name}` that isn't an `Option`");
+  };
+}
+
+impl FnLowerer = {
+  // The type a name expression names (`Shape` in `Shape.Circle`).
+  let namedType(this, checked: CheckedProject, cx: Lowerer, expression: Expression): Option<SymbolKey> {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    if (kind is .Turbofish { value, arguments: _ }) {
+      return this.nameType(checked, value);
+    }
+
+    return this.nameType(checked, expression);
+  }
+
+  // The type `expression` names, when it is a name.
+  let nameType(this, checked: CheckedProject, expression: Expression): Option<SymbolKey> {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    if (kind is .Name { name: _ }) {
+      let key = this.key(checked, expression.id);
+      let target = OrderedMap.get(checked.resolved.referenceIndex, key);
+
+      if (target is .Some { value: found }) {
+        if (found is .Global { key: symbol }) {
+          if (symbol.kind == SymbolKind.Type) {
+            return Option.Some { value: symbol.clone() };
+          }
+        }
+      }
+    }
+
+    return Option.None;
+  }
+
+  // The place an expression names, and its type, without evaluating
+  // anything but a global's initializer: a local, a global, a field of
+  // a place (through references), or a dereference of a place.
+  let place(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression): Lowered<Option<(IrPlace, IrType)>> {
+    let key = this.key(checked, expression.id);
+    let evaluated = UnorderedMap.get(this.evaluated, key);
+
+    if (evaluated is .Some { value: entry }) {
+      return Result.Ok { value: Option.Some { value: entry.clone() } };
+    }
+
+    let kind: View<ExpressionKind> = expression.kind;
+
+    if (kind is .Name { name: _ }) {
+      return this.placeOfName(checked, mut cx, expression);
+    }
+
+    if (kind is .Field { value, name }) {
+      return this.placeOfField(checked, mut cx, expression, value, name);
+    }
+
+    if (kind is .Unary { operator, operand }) {
+      if (operator == UnaryOperator.Dereference) {
+        return this.placeOfDereference(checked, mut cx, expression, operand);
+      }
+    }
+
+    if (kind is .Index { value, index }) {
+      let whole = this.flattenedRead(checked, mut cx, expression) |> try;
+
+      if (Option.isSome(whole)) {
+        return Result.Ok { value: whole };
+      }
+
+      return this.indexPlace(checked, mut cx, expression, value, index, false);
+    }
+
+    return Result.Ok { value: Option.None };
+  }
+
+  // A name's place: a local, a captured variable or a global.
+  let placeOfName(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression): Lowered<Option<(IrPlace, IrType)>> {
+    let key = this.key(checked, expression.id);
+    let target = OrderedMap.get(checked.resolved.referenceIndex, key);
+    let .Some(found) = target else { return Result.Ok { value: Option.None }; };
+
+    if (found is .Local { name: _, declaration: _, node }) {
+      // A variable a lambda captured lives in its environment.
+      let captured = UnorderedMap.get(this.captured, node);
+
+      if (captured is .Some { value: capturedPlace }) {
+        let place = capturedPlace.clone();
+        let ty = this.placeType(cx, place);
+
+        return Result.Ok { value: Option.Some { value: (place, ty) } };
+      }
+
+      let local = UnorderedMap.get(this.vars, node);
+
+      if (local is .Some { value: index }) {
+        let ty: IrType = this.locals[usize.fromLossy(index)].ty.clone();
+
+        return Result.Ok { value: Option.Some { value: (IrPlace.ofLocal(index), ty) } };
+      }
+
+      return Result.Ok { value: Option.None };
+    }
+
+    if (found is .Global { key: symbol }) {
+      if (symbol.kind == SymbolKind.Value) {
+        return this.placeOfGlobal(checked, mut cx, expression, symbol);
+      }
+    }
+
+    return Result.Ok { value: Option.None };
+  }
+
+  // A global's place, after running its initializer if it hasn't run.
+  let placeOfGlobal(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression, symbol: SymbolKey): Lowered<Option<(IrPlace, IrType)>> {
+    let global = cx.globalSymbol(checked, symbol.clone()) |> try;
+    let initializer: View<Option<String>> = global.init;
+
+    if (initializer is .Some { value: init }) {
+      let loc = this.loc(checked, mut cx, expression.span);
+      this.callInit(init.clone(), loc);
+    }
+
+    let place = IrPlace {
+      root: Root.Global { symbol: global.symbol.clone() };
+      projections: Vec.new();
+    };
+
+    let ty = this.placeType(cx, place);
+
+    return Result.Ok { value: Option.Some { value: (place, ty) } };
+  }
+
+  // `value.name` as a place.
+  let placeOfField(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression, value: Expression, name: str): Lowered<Option<(IrPlace, IrType)>> {
+    if (Option.isSome(this.namedType(checked, cx, value))) {
+      return Result.Ok { value: Option.None };
+    }
+
+    // A flattened field's subfield, or a row view's whole flattened field
+    // (02 §07.02).
+    let subfield = this.flattenedSubfield(checked, mut cx, value, name, expression.span) |> try;
+
+    if (Option.isSome(subfield)) {
+      return Result.Ok { value: subfield };
+    }
+
+    let whole = this.flattenedRead(checked, mut cx, expression) |> try;
+
+    if (Option.isSome(whole)) {
+      return Result.Ok { value: whole };
+    }
+
+    let inner = this.place(checked, mut cx, value) |> try;
+    let .Some(pair) = inner else { return Result.Ok { value: Option.None }; };
+    let (basePlace, baseType) = pair;
+    let valueKey = this.key(checked, value.id);
+    let declared = this.checkedType(checked, cx, valueKey);
+    let loc = this.loc(checked, mut cx, expression.span);
+
+    let (read, readType) = this.readThrough(cx, move basePlace, move baseType, move declared, SharedMember.Field {
+      name: String.from(name);
+    }, loc);
+
+    // A table's column, or a row view's field (02 §07.02).
+    let expressionKey = this.key(checked, expression.id);
+    let expressionType = this.checkedType(checked, cx, expressionKey);
+    let column = isSliceType(expressionType);
+    let inTable = this.tableFieldPlace(checked, mut cx, read, readType, name, column, expression.span) |> try;
+
+    if (Option.isSome(inTable)) {
+      return Result.Ok { value: inTable };
+    }
+
+    let field = this.fieldPlace(checked, cx, move read, readType, value, name, expression.span) |> try;
+
+    return Result.Ok { value: Option.Some { value: field } };
+  }
+
+  // `*operand` as a place.
+  let placeOfDereference(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression, operand: Expression): Lowered<Option<(IrPlace, IrType)>> {
+    let inner = this.place(checked, mut cx, operand) |> try;
+    let .Some(pair) = inner else { return Result.Ok { value: Option.None }; };
+    let (found, foundType) = pair;
+    let mut place = found;
+    let mut ty = foundType;
+    let operandKey = this.key(checked, operand.id);
+    let operandType = this.checkedType(checked, cx, operandKey);
+
+    // `*rc` is the value the `Rc` shares (02 §06.04).
+    if (sharesValue(operandType)) {
+      let loc = this.loc(checked, mut cx, expression.span);
+
+      return Result.Ok { value: this.sharedValue(cx, move place, ty, loc) };
+    }
+
+    // A box receiver (`this` of an impl for `Box`) is passed by
+    // reference: `*this` reads through that reference first.
+    let pointer = pointerTarget(ty.clone());
+
+    if (pointer is .Some { value: target }) {
+      if (isBoxType(target) && !isReferenceType(operandType)) {
+        Vec.push(mut place.projections, IrProjection.Deref);
+        ty = target.clone();
+      }
+    }
+
+    let followed = followTarget(ty);
+
+    let .Some(pointee) = followed else {
+      return Result.Err {
+        error: this.error(checked, cx, expression.span, String.from("a dereference of a non-reference"));
+      };
+    };
+
+    Vec.push(mut place.projections, IrProjection.Deref);
+
+    return Result.Ok { value: Option.Some { value: (place, pointee) } };
+  }
+
+  // Runs a global's initializer if it hasn't run.
+  let callInit(mut this, move symbol: String, loc: Loc): unit {
+    let next = this.newBlock();
+
+    this.terminate(TerminatorKind.Call {
+      callee: Callee.Direct { symbol: symbol };
+      args: Vec.new();
+      destination: Option.None;
+      next: Option.Some { value: next };
+    }, loc);
+
+    this.switchTo(next);
+  }
+
+  // Follows references and boxes down to the value they point at.
+  let derefAll(this, move place: IrPlace, move ty: IrType): (IrPlace, IrType) {
+    let mut inner = place;
+    let mut current = ty;
+    let mut more = true;
+
+    while (more) {
+      more = false;
+
+      let target = followTarget(current.clone());
+
+      if (target is .Some { value: next }) {
+        if (next == IrType.Str) {
+          return (inner, IrType.Ptr { mutable: false; target: Box.new(next.clone()) });
+        }
+
+        Vec.push(mut inner.projections, IrProjection.Deref);
+        current = next.clone();
+        more = true;
+      }
+    }
+
+    return (inner, current);
+  }
+
+  // A record's or tuple's field named `name`, or a variant's when
+  // `base`'s type is one (`some.value` with `some: Option.Some<T>`).
+  let fieldPlace(this, checked: CheckedProject, cx: Lowerer, move place: IrPlace, ty: IrType, base: Expression, name: str, span: Span): Lowered<(IrPlace, IrType)> {
+    let baseKey = this.key(checked, base.id);
+    let declared = this.checkedType(checked, cx, baseKey);
+    let variant = variantOfType(cx, ty, declared);
+    let found = cx.field(ty, variant, name);
+
+    let .Some(entry) = found else {
+      return Result.Err { error: this.error(checked, cx, span, "no field `{name}` to lower") };
+    };
+
+    let (index, fieldType) = entry;
+    let mut inner = place;
+
+    if (variant is .Some { value: variantIndex }) {
+      Vec.push(mut inner.projections, IrProjection.Variant { index: variantIndex });
+    }
+
+    Vec.push(mut inner.projections, IrProjection.Field { index: index });
+
+    return Result.Ok { value: (inner, fieldType) };
+  }
+
+  // The place an operand reads: its own, or a new local for a constant.
+  let operandPlace(mut this, move operand: Operand, move ty: IrType, loc: Loc): IrPlace {
+    if (operand is .Copy { place }) {
+      return place.clone();
+    }
+
+    if (operand is .Move { place }) {
+      return place.clone();
+    }
+
+    let local = this.local(move ty, Option.None);
+    this.assign(IrPlace.ofLocal(local), Rvalue.Use { operand: operand }, loc);
+
+    return IrPlace.ofLocal(local);
+  }
+
+  // The place an expression names, or a temporary holding its value
+  // that lives until the statement ends; `None` when it diverged.
+  let placeOrTemporary(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression, loc: Loc): Lowered<Option<(IrPlace, IrType)>> {
+    let found = this.place(checked, mut cx, expression) |> try;
+
+    if (Option.isSome(found)) {
+      return Result.Ok { value: found };
+    }
+
+    // A field of a temporary is read where it is, not moved out of a
+    // view the temporary may be.
+    let kind: View<ExpressionKind> = expression.kind;
+
+    if (kind is .Field { value, name }) {
+      let named = this.namedType(checked, cx, value);
+      let parameter = this.parameterType(checked, cx, value);
+
+      if (!Option.isSome(named) && !Option.isSome(parameter)) {
+        return this.temporaryFieldPlace(checked, mut cx, expression, value, name, loc);
+      }
+    }
+
+    let evaluated = this.expression(checked, mut cx, expression) |> try;
+    let .Some(operand) = evaluated else { return Result.Ok { value: Option.None }; };
+    let ty = this.typeOf(checked, mut cx, expression) |> try;
+    let placed = this.operandPlace(move operand, ty.clone(), loc);
+
+    return Result.Ok { value: Option.Some { value: (placed, ty) } };
+  }
+
+  // `value.name`: a unit variant of a type, a field of a place, or a
+  // field moved out of a temporary whose rest lives until the statement
+  // ends.
+  let field(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression, value: Expression, name: str, loc: Loc): Lowered<LowerValue> {
+    if (Option.isSome(this.namedType(checked, cx, value))) {
+      let ty = this.typeOf(checked, mut cx, expression) |> try;
+
+      if (Option.isSome(cx.variant(ty, name))) {
+        let unit = this.unitVariant(checked, mut cx, expression, name, loc) |> try;
+
+        return Result.Ok { value: Option.Some { value: unit } };
+      }
+
+      return this.methodValue(checked, mut cx, expression, value, name);
+    }
+
+    if (Option.isSome(this.parameterType(checked, cx, value))) {
+      return this.methodValue(checked, mut cx, expression, value, name);
+    }
+
+    let found = this.place(checked, mut cx, expression) |> try;
+
+    if (found is .Some { value: pair }) {
+      let (place, ty) = pair.clone();
+      let read = this.read(cx, move place, move ty, loc);
+
+      return Result.Ok { value: Option.Some { value: read } };
+    }
+
+    let temporary = this.temporaryFieldPlace(checked, mut cx, expression, value, name, loc) |> try;
+
+    let .Some(entry) = temporary else {
+      let diverged: LowerValue = Option.None;
+
+      return Result.Ok { value: diverged };
+    };
+
+    let (place, ty) = entry;
+    let read = this.read(cx, move place, move ty, loc);
+
+    return Result.Ok { value: Option.Some { value: read } };
+  }
+
+  // The place of `value.name` where `value` is a temporary, which lives
+  // until the statement ends.
+  let temporaryFieldPlace(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression, value: Expression, name: str, loc: Loc): Lowered<Option<(IrPlace, IrType)>> {
+    let found = this.placeOrTemporary(checked, mut cx, value, loc) |> try;
+    let .Some(pair) = found else { return Result.Ok { value: Option.None }; };
+    let (valuePlace, valueType) = pair;
+    let (place, ty) = this.derefAll(move valuePlace, move valueType);
+
+    // A row view's field (`Table.row(&t, 0).x`): its slot in its column.
+    let inTable = this.tableFieldPlace(checked, mut cx, place, ty, name, false, expression.span) |> try;
+
+    if (Option.isSome(inTable)) {
+      return Result.Ok { value: inTable };
+    }
+
+    let field = this.fieldPlace(checked, cx, move place, ty, value, name, expression.span) |> try;
+
+    return Result.Ok { value: Option.Some { value: field } };
+  }
+
+  // A union's unit variant, typed as the checker typed `expression`.
+  let unitVariant(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression, name: str, loc: Loc): Lowered<Operand> {
+    let ty = this.typeOf(checked, mut cx, expression) |> try;
+    let variant = cx.variant(ty, name);
+    let named = ty.clone();
+
+    let .Named { index } = named else {
+      return Result.Err {
+        error: this.error(checked, cx, expression.span, "no variant `{name}` to lower");
+      };
+    };
+
+    let .Some(variantIndex) = variant else {
+      return Result.Err {
+        error: this.error(checked, cx, expression.span, "no variant `{name}` to lower");
+      };
+    };
+
+    let kind = AggregateKind.Variant { ty: index; variant: variantIndex };
+    let operand = this.temp(cx, move ty, Rvalue.Aggregate { kind: kind; operands: Vec.new() }, loc);
+
+    return Result.Ok { value: operand };
+  }
+
+  let tuple(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression, elements: Vec<Expression>, loc: Loc): Lowered<LowerValue> {
+    let ty = this.typeOf(checked, mut cx, expression) |> try;
+    let mut values: Vec<Operand> = Vec.new();
+
+    for (let element in elements) {
+      let evaluated = this.expression(checked, mut cx, element) |> try;
+
+      let .Some(operand) = evaluated else {
+        let diverged: LowerValue = Option.None;
+
+        return Result.Ok { value: diverged };
+      };
+
+      Vec.push(mut values, move operand);
+    }
+
+    let tupled = this.temp(cx, move ty, Rvalue.Aggregate {
+      kind: AggregateKind.Tuple;
+      operands: values;
+    }, loc);
+
+    return Result.Ok { value: Option.Some { value: tupled } };
+  }
+
+  // `[a, b, c]` (02 §07.03.01): one aggregate of `Array<T, N>`, its
+  // elements in written order.
+  let arrayLiteral(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression, elements: Vec<Expression>, loc: Loc): Lowered<LowerValue> {
+    let ty = this.typeOf(checked, mut cx, expression) |> try;
+    let arrayType = ty.clone();
+
+    let .Array { element, length: _ } = arrayType else {
+      return Result.Err {
+        error: this.error(checked, cx, expression.span, String.from("an array literal that isn't an array"));
+      };
+    };
+
+    let mut values: Vec<Operand> = Vec.new();
+
+    for (let item in elements) {
+      let evaluated = this.expression(checked, mut cx, item) |> try;
+
+      let .Some(operand) = evaluated else {
+        let diverged: LowerValue = Option.None;
+
+        return Result.Ok { value: diverged };
+      };
+
+      Vec.push(mut values, move operand);
+    }
+
+    let array = this.temp(cx, move ty, Rvalue.Aggregate {
+      kind: AggregateKind.Array { element: element.clone() };
+      operands: values;
+    }, loc);
+
+    return Result.Ok { value: Option.Some { value: array } };
+  }
+
+  // Which variant `{ ... }` builds, if its type is a union: the one it
+  // names, or the anonymous one with its field names.
+  let recordVariant(mut this, checked: CheckedProject, cx: Lowerer, expression: Expression, ty: IrType, names: Vec<String>): Lowered<Option<u32>> {
+    let key = this.key(checked, expression.id);
+    let target = OrderedMap.get(checked.resolved.referenceIndex, key);
+    let mut named: Option<String> = Option.None;
+    let mut settled = false;
+
+    if (target is .Some { value: found }) {
+      if (found is .Global { key: symbol }) {
+        if (symbol.kind != SymbolKind.Variant) {
+          return Result.Ok { value: Option.None };
+        }
+
+        named = Option.Some { value: lastSegment(symbol) };
+        settled = true;
+      }
+      else if (found is .GlobalVariant { module: _, variant }) {
+        named = Option.Some { value: variant.clone() };
+        settled = true;
+      }
+    }
+
+    if (!settled) {
+      let declared = this.checkedType(checked, cx, key);
+      named = writtenVariantName(declared);
+    }
+
+    if (named is .Some { value: variantName }) {
+      let variant = cx.variant(ty, variantName);
+
+      if (Option.isSome(variant)) {
+        return Result.Ok { value: variant };
+      }
+
+      return Result.Err {
+        error: this.error(checked, cx, expression.span, "no variant `{variantName}` to lower");
+      };
+    }
+
+    return Result.Ok { value: this.anonymousVariant(cx, ty, names) };
+  }
+
+  // The anonymous variant of a union whose fields are `names`.
+  let anonymousVariant(this, cx: Lowerer, ty: IrType, names: Vec<String>): Option<u32> {
+    let named = ty.clone();
+    let .Named { index } = named else { return Option.None; };
+    let definition: View<TypeDef> = cx.module.types[usize.fromLossy(index)];
+    let kind: View<TypeDefKind> = definition.kind;
+    let mut found: Option<u32> = Option.None;
+
+    if (kind is .Union { variants }) {
+      for (let position in 0..Vec.len(variants)) {
+        let have = variantFieldNames(variants[position]);
+
+        if (!Option.isSome(found) && Vec.len(have) > 0 && sameNames(have, names)) {
+          found = Option.Some { value: u32.fromLossy(position) };
+        }
+      }
+    }
+
+    return found;
+  }
+
+  // `T { a: x; ...base }`: the written fields in the order written,
+  // then the base's other fields taken; a base that isn't copied has
+  // its replaced fields destroyed, last declared first. The value holds
+  // its fields in declaration order.
+  let record(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression, fields: Vec<RecordInitializer>, loc: Loc): Lowered<LowerValue> {
+    // The fields first: a lambda among them makes the closure type
+    // the record's type may take as an argument (`Holder<F>`).
+    let mut values: Vec<(String, Operand)> = Vec.new();
+
+    for (let field in fields) {
+      if (field is .Field { name, nameSpan: _, value }) {
+        let evaluated = this.expression(checked, mut cx, value) |> try;
+
+        let .Some(operand) = evaluated else {
+          let diverged: LowerValue = Option.None;
+
+          return Result.Ok { value: diverged };
+        };
+
+        Vec.push(mut values, (name.clone(), operand));
+      }
+    }
+
+    let ty = this.typeOf(checked, mut cx, expression) |> try;
+    let named = ty.clone();
+
+    let .Named { index } = named else {
+      return Result.Err {
+        error: this.error(checked, cx, expression.span, String.from("a record whose type isn't named"));
+      };
+    };
+
+    let names = writtenNames(fields);
+    let variant = this.recordVariant(checked, cx, expression, ty.clone(), names.clone()) |> try;
+    let declared = cx.fieldNames(ty, variant);
+
+    for (let field in fields) {
+      if (field is .Update { value: base }) {
+        let continued = this.recordUpdate(checked, mut cx, base, ty, variant, declared, names, mut values, loc) |> try;
+
+        if (!continued) {
+          let diverged: LowerValue = Option.None;
+
+          return Result.Ok { value: diverged };
+        }
+      }
+    }
+
+    let mut kind: AggregateKind = AggregateKind.Record { ty: index };
+
+    if (variant is .Some { value: variantIndex }) {
+      kind = AggregateKind.Variant { ty: index; variant: variantIndex };
+    }
+
+    let operands = inDeclaredOrder(declared, values);
+    let built = this.temp(cx, move ty, Rvalue.Aggregate { kind: kind; operands: operands }, loc);
+
+    return Result.Ok { value: Option.Some { value: built } };
+  }
+
+  // `...base` of a record: the base's fields the literal doesn't write are
+  // taken, and a base that isn't copied has the replaced ones destroyed,
+  // last declared first. `false` when the base diverged.
+  let recordUpdate(mut this, checked: CheckedProject, mut cx: Lowerer, base: Expression, ty: IrType, variant: Option<u32>, declared: Vec<String>, names: Vec<String>, mut values: Vec<(String, Operand)>, loc: Loc): Lowered<bool> {
+    let found = this.placeOrTemporary(checked, mut cx, base, loc) |> try;
+    let .Some(pair) = found else { return Result.Ok { value: false }; };
+    let (basePlace, baseType) = pair;
+
+    // A variant's update reads the base as that variant: its type
+    // is the variant's, so it holds no other.
+    let (followed, followedType) = this.derefAll(move basePlace, move baseType);
+
+    if (followedType != ty) {
+      return Result.Err {
+        error: this.error(checked, cx, base.span, String.from("an update whose base has another type"));
+      };
+    }
+
+    let mut place = followed;
+
+    if (variant is .Some { value: variantIndex }) {
+      Vec.push(mut place.projections, IrProjection.Variant { index: variantIndex });
+    }
+
+    for (let position in 0..Vec.len(declared)) {
+      let name: View<String> = declared[position];
+
+      if (!writtenIn(values, name)) {
+        let field = placeField(place, u32.fromLossy(position));
+        let fieldType = this.placeType(cx, field);
+        let read = this.read(cx, move field, move fieldType, loc);
+        Vec.push(mut values, (name.clone(), read));
+      }
+    }
+
+    if (!cx.isCopy(followedType)) {
+      let mut position = Vec.len(declared);
+
+      while (position > 0) {
+        position = position - 1;
+
+        let field = placeField(place, u32.fromLossy(position));
+        let fieldType = this.placeType(cx, field);
+
+        if (listsName(names, declared[position]) && cx.module.needsDrop(fieldType)) {
+          this.pushDrop(move field, loc);
+        }
+      }
+    }
+
+    return Result.Ok { value: true };
+  }
+
+  let pushDrop(mut this, move place: IrPlace, loc: Loc): unit {
+    if (this.live()) {
+      let at = usize.fromLossy(this.current);
+
+      Vec.push(mut this.blocks[at].statements, IrStatement {
+        kind: StatementKind.Drop { place: place };
+        loc: Option.Some { value: loc };
+      });
+    }
+  }
+
+  // `&e` or `&mut e`: a reference to a place, or to a temporary that
+  // lives until the statement ends, or until the scope closes for a
+  // borrowing `let` (`keep`).
+  let borrow(mut this, checked: CheckedProject, mut cx: Lowerer, operand: Expression, mutable: bool, keep: bool, loc: Loc): Lowered<LowerValue> {
+    let ranged = this.rangeView(checked, mut cx, operand, mutable, keep) |> try;
+
+    if (ranged is .Some { value: view }) {
+      return Result.Ok { value: view.clone() };
+    }
+
+    let located = this.borrowPlace(checked, mut cx, operand, keep, loc) |> try;
+
+    let .Some(place) = located else {
+      let diverged: LowerValue = Option.None;
+
+      return Result.Ok { value: diverged };
+    };
+
+    // A receiver taken by reference (`this` in `let f(this)`) is a
+    // local holding `&Self` that the checker types as `Self`: `&this`
+    // is that reference, not one to the local.
+    let pointer = this.placeType(cx, place);
+    let byReference = this.borrowReference(checked, mut cx, operand, mutable, place, pointer, loc) |> try;
+
+    if (Option.isSome(byReference)) {
+      return Result.Ok { value: byReference };
+    }
+
+    // `View<str>` is `str` (02 §06.01.07): reading a `View<T>` element
+    // of a generic body at `T = str` passes the `str` itself.
+    let unsized = this.borrowUnsizedView(checked, cx, operand, mutable, place, pointer, loc);
+
+    if (Option.isSome(unsized)) {
+      return Result.Ok { value: unsized };
+    }
+
+    // An unsized place (a table's column, `*s`) is borrowed again
+    // through the view it comes from.
+    let reborrowed = this.borrowSlice(cx, mutable, place, loc);
+
+    if (Option.isSome(reborrowed)) {
+      return Result.Ok { value: reborrowed };
+    }
+
+    let target = this.placeType(cx, place);
+
+    let reference = this.temp(cx, IrType.pointer(mutable, move target), Rvalue.Ref {
+      mutable: mutable;
+      place: place;
+    }, loc);
+
+    return Result.Ok { value: Option.Some { value: reference } };
+  }
+
+  // The place `&operand` borrows: its own, or a temporary's.
+  let borrowPlace(mut this, checked: CheckedProject, mut cx: Lowerer, operand: Expression, keep: bool, loc: Loc): Lowered<Option<IrPlace>> {
+    let located = this.place(checked, mut cx, operand) |> try;
+
+    if (located is .Some { value: pair }) {
+      let (found, foundType) = pair.clone();
+
+      return Result.Ok { value: Option.Some { value: found } };
+    }
+
+    // A temporary by value the checker coerced to a `dyn` (a
+    // lambda as a `&dyn Fn`) is borrowed as it is: the checker
+    // records the coercion on the reference too, which makes
+    // the `&dyn`.
+    let uncoerced = this.uncoerced(checked, mut cx, operand) |> try;
+    let .Some(first) = uncoerced else { return Result.Ok { value: Option.None }; };
+    let ty = this.typeOf(checked, mut cx, operand) |> try;
+    let byValue = !Option.isSome(followTarget(ty.clone()));
+    let mut adjusted: LowerValue = Option.Some { value: first };
+
+    if (!byValue) {
+      let coerced = this.coerce(checked, mut cx, operand, move adjusted) |> try;
+      adjusted = coerced;
+    }
+
+    let .Some(chosen) = adjusted else { return Result.Ok { value: Option.None }; };
+    let place = this.operandPlace(move chosen, move ty, loc);
+    let root: View<Root> = place.root;
+
+    if (keep) {
+      if (root is .Local { index }) {
+        this.keepOwned(index);
+      }
+    }
+
+    return Result.Ok { value: Option.Some { value: place } };
+  }
+
+  // Marks the innermost owner of `local` on the scope stack as living
+  // until its scope closes.
+  let keepOwned(mut this, local: u32): unit {
+    let mut position = Vec.len(this.stack);
+    let mut found = false;
+
+    while (position > 0 && !found) {
+      position = position - 1;
+
+      let (owner, flag) = this.stack[position].clone();
+
+      if (owner == local) {
+        this.stack[position] = (owner, true);
+        found = true;
+      }
+    }
+  }
+
+  // A borrow of a place that holds a reference the checker types as the
+  // value it points at: the reference itself, or a shared view of a `mut`
+  // one. `None` for any other place.
+  let borrowReference(mut this, checked: CheckedProject, mut cx: Lowerer, operand: Expression, mutable: bool, place: IrPlace, pointer: IrType, loc: Loc): Lowered<Option<Operand>> {
+    let target = pointerTarget(pointer.clone());
+    let .Some(pointee) = target else { return Result.Ok { value: Option.None }; };
+    let key = this.key(checked, operand.id);
+    let declared = this.checkedType(checked, cx, key);
+    let mut byReference = false;
+
+    if (declared is .Some { value: found }) {
+      if (found is .Str) {
+        byReference = pointee == IrType.Str;
+      }
+      else if (found is .Reference { mutable: _, target: _ }) {
+        byReference = false;
+      }
+      else {
+        let converted = this.irType(checked, mut cx, found.clone(), operand.span) |> try;
+        byReference = converted == pointee;
+      }
+    }
+
+    // A shared borrow of a `mut this` reads through it.
+    if (byReference && !mutable && isMutablePointer(pointer)) {
+      let mut inner = place.clone();
+      Vec.push(mut inner.projections, IrProjection.Deref);
+
+      let shared = this.temp(cx, IrType.pointer(false, move pointee), Rvalue.Ref {
+        mutable: false;
+        place: inner;
+      }, loc);
+
+      return Result.Ok { value: Option.Some { value: shared } };
+    }
+
+    if (byReference) {
+      let copied = this.temp(cx, pointer.clone(), Rvalue.Use {
+        operand: Operand.Copy { place: place.clone() };
+      }, loc);
+
+      return Result.Ok { value: Option.Some { value: copied } };
+    }
+
+    return Result.Ok { value: Option.None };
+  }
+
+  // A shared borrow of a `View<str>`-like place: the view itself.
+  let borrowUnsizedView(mut this, checked: CheckedProject, cx: Lowerer, operand: Expression, mutable: bool, place: IrPlace, pointer: IrType, loc: Loc): Option<Operand> {
+    if (!mutable) {
+      let key = this.key(checked, operand.id);
+      let declared = this.checkedType(checked, cx, key);
+
+      if (declared is .Some { value: found }) {
+        if (found is .Reference { mutable: viewed, target }) {
+          if (!viewed && isUnsizedViewTarget(target)) {
+            let copied = this.temp(cx, pointer.clone(), Rvalue.Use {
+              operand: Operand.Copy { place: place.clone() };
+            }, loc);
+
+            return Option.Some { value: copied };
+          }
+        }
+      }
+    }
+
+    return Option.None;
+  }
+
+  // A borrow of an unsized place made through the view it comes from: its
+  // pointer's place, whose length is read and whose start is its first
+  // element.
+  let borrowSlice(mut this, cx: Lowerer, mutable: bool, place: IrPlace, loc: Loc): Option<Operand> {
+    let placed = this.placeType(cx, place);
+    let .Slice { element } = placed else { return Option.None; };
+    let count = Vec.len(place.projections);
+
+    if (count > 0) {
+      let last: View<IrProjection> = place.projections[count - 1];
+
+      if (last is .Deref) {
+        let mut view = IrPlace { root: place.root.clone(); projections: Vec.new() };
+
+        for (let position in 0..(count - 1)) {
+          Vec.push(mut view.projections, place.projections[position].clone());
+        }
+
+        let length = this.temp(cx, usizeType(), Rvalue.Length {
+          operand: Operand.Copy { place: view };
+        }, loc);
+
+        let zero = this.local(usizeType(), Option.None);
+        this.assign(IrPlace.ofLocal(zero), Rvalue.Use { operand: usizeConstant(0) }, loc);
+
+        let mut start = place.clone();
+        Vec.push(mut start.projections, IrProjection.Index { local: zero });
+
+        let mut kind: SliceKind = SliceKind.Shared;
+
+        if (mutable) {
+          kind = SliceKind.Mutable;
+        }
+
+        let slice = this.temp(cx, IrType.pointer(mutable, IrType.Slice {
+          element: element;
+        }), Rvalue.MakeSlice { kind: kind; start: start; length: length }, loc);
+
+        return Option.Some { value: slice };
+      }
+    }
+
+    return Option.None;
+  }
+
+  // `*e` read by value.
+  let dereference(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression, operand: Expression, loc: Loc): Lowered<LowerValue> {
+    let found = this.dereferenced(checked, mut cx, operand, loc) |> try;
+
+    let .Some(place) = found else {
+      let diverged: LowerValue = Option.None;
+
+      return Result.Ok { value: diverged };
+    };
+
+    let ty = this.typeOf(checked, mut cx, expression) |> try;
+    let read = this.read(cx, move place, move ty, loc);
+
+    return Result.Ok { value: Option.Some { value: read } };
+  }
+
+  // The place `*operand` names: `operand`'s own place, or a temporary
+  // holding its pointer, followed once. A dereference inside is
+  // followed the same way, so `**(&b)` reads nothing but the value.
+  let dereferenced(mut this, checked: CheckedProject, mut cx: Lowerer, operand: Expression, loc: Loc): Lowered<Option<IrPlace>> {
+    let started = this.dereferencedBase(checked, mut cx, operand, loc) |> try;
+    let .Some(base) = started else { return Result.Ok { value: Option.None }; };
+    let mut place = base;
+    let key = this.key(checked, operand.id);
+    let declared = this.checkedType(checked, cx, key);
+
+    // `*rc` is the value the `Rc` shares (02 §06.04).
+    if (sharesValue(declared)) {
+      let ty = this.typeOf(checked, mut cx, operand) |> try;
+      let shared = this.sharedValue(cx, move place, ty, loc);
+
+      if (shared is .Some { value: pair }) {
+        let (sharedPlace, sharedType) = pair.clone();
+
+        return Result.Ok { value: Option.Some { value: sharedPlace } };
+      }
+
+      return Result.Ok { value: Option.None };
+    }
+
+    Vec.push(mut place.projections, IrProjection.Deref);
+
+    return Result.Ok { value: Option.Some { value: place } };
+  }
+
+  // What `*operand` dereferences: `operand`'s place, the place of the
+  // dereference inside it, or a temporary holding its value.
+  let dereferencedBase(mut this, checked: CheckedProject, mut cx: Lowerer, operand: Expression, loc: Loc): Lowered<Option<IrPlace>> {
+    let located = this.place(checked, mut cx, operand) |> try;
+
+    if (located is .Some { value: pair }) {
+      let (found, foundType) = pair.clone();
+
+      return Result.Ok { value: Option.Some { value: found } };
+    }
+
+    let kind: View<ExpressionKind> = operand.kind;
+
+    if (kind is .Unary { operator, operand: inner }) {
+      if (operator == UnaryOperator.Dereference) {
+        return this.dereferenced(checked, mut cx, inner, loc);
+      }
+    }
+
+    let evaluated = this.expression(checked, mut cx, operand) |> try;
+    let .Some(value) = evaluated else { return Result.Ok { value: Option.None }; };
+    let pointer = this.typeOf(checked, mut cx, operand) |> try;
+    let placed = this.operandPlace(move value, move pointer, loc);
+
+    return Result.Ok { value: Option.Some { value: placed } };
+  }
+
+  // What the failure of a `try` at `place` carries: an `Err`'s `error`, or
+  // nothing for a `None`.
+  let failedFields(mut this, checked: CheckedProject, cx: Lowerer, expression: Expression, move mut place: IrPlace, ty: IrType, bad: str, loc: Loc): Lowered<Vec<Operand>> {
+    if (bad != "Err") {
+      return Result.Ok { value: Vec.new() };
+    }
+
+    let .Some(variant) = cx.variant(ty, bad) else { return Result.Ok { value: Vec.new() }; };
+
+    let .Some(entry) = cx.field(ty, Option.Some { value: variant }, "error") else {
+      return Result.Err {
+        error: this.error(checked, cx, expression.span, String.from("`try` without an `error`"));
+      };
+    };
+
+    let (index, errorType) = entry;
+    Vec.push(mut place.projections, IrProjection.Variant { index: variant });
+    Vec.push(mut place.projections, IrProjection.Field { index: index });
+
+    return Result.Ok { value: Vec.from([this.read(cx, move place, move errorType, loc)]) };
+  }
+
+  // `value |> try`: `Some` and `Ok` give their `value`; `None` returns
+  // `None`, and `Err` returns an `Err` of the function's own result
+  // type that carries the same `error`. Every path moves the whole
+  // operand, so it is never dropped.
+  let tryExpression(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression, operand: Expression, loc: Loc): Lowered<LowerValue> {
+    let ty = this.typeOf(checked, mut cx, operand) |> try;
+    let evaluated = this.expression(checked, mut cx, operand) |> try;
+
+    let .Some(value) = evaluated else {
+      let diverged: LowerValue = Option.None;
+
+      return Result.Ok { value: diverged };
+    };
+
+    let holder = this.local(ty.clone(), Option.None);
+    this.assign(IrPlace.ofLocal(holder), Rvalue.Use { operand: value }, loc);
+
+    let place = IrPlace.ofLocal(holder);
+    let someVariant = cx.variant(ty, "Some");
+    let okVariant = cx.variant(ty, "Ok");
+    let mut good = 0u32;
+    let mut bad = String.from("None");
+
+    if (someVariant is .Some { value: foundSome }) {
+      good = foundSome;
+    }
+    else if (okVariant is .Some { value: foundOk }) {
+      good = foundOk;
+      bad = String.from("Err");
+    }
+    else {
+      return Result.Err {
+        error: this.unsupported(checked, cx, expression.span, "`try` on this type");
+      };
+    }
+
+    let fail = this.newBlock();
+    this.checkVariant(cx, place.clone(), good, fail, loc);
+
+    let valueField = cx.field(ty, Option.Some { value: good }, "value");
+
+    let .Some(valueEntry) = valueField else {
+      return Result.Err {
+        error: this.error(checked, cx, expression.span, String.from("`try` without a `value`"));
+      };
+    };
+
+    let (index, valueType) = valueEntry;
+    let mut inner = place.clone();
+    Vec.push(mut inner.projections, IrProjection.Variant { index: good });
+    Vec.push(mut inner.projections, IrProjection.Field { index: index });
+
+    let readValue = this.read(cx, move inner, move valueType, loc);
+    let next = this.newBlock();
+    this.terminate(TerminatorKind.Goto { target: next }, loc);
+    this.switchTo(fail);
+
+    let result = this.result.clone();
+    let resultVariant = cx.variant(result, bad);
+    let resultNamed = result.clone();
+
+    let .Named { index: unionIndex } = resultNamed else {
+      return Result.Err {
+        error: this.unsupported(checked, cx, expression.span, "`try` in this function");
+      };
+    };
+
+    let .Some(variant) = resultVariant else {
+      return Result.Err {
+        error: this.unsupported(checked, cx, expression.span, "`try` in this function");
+      };
+    };
+
+    let fields = this.failedFields(checked, cx, expression, move place, ty, bad, loc) |> try;
+
+    let returned = this.temp(cx, move result, Rvalue.Aggregate {
+      kind: AggregateKind.Variant { ty: unionIndex; variant: variant };
+      operands: fields;
+    }, loc);
+
+    this.ret(cx, move returned, loc);
+    this.switchTo(next);
+
+    return Result.Ok { value: Option.Some { value: readValue } };
+  }
+
+  // ----- patterns ----------------------------------------------------
+
+  // `match (scrutinee) { arms }`: a place is inspected where it is, any
+  // other value is a temporary that lives until the statement ends. The
+  // first arm whose pattern matches binds in a new scope, whose
+  // bindings are destroyed after the arm's block.
+  let matchExpression(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression, scrutinee: Expression, arms: Vec<MatchArm>, loc: Loc): Lowered<LowerValue> {
+    let ty = this.typeOf(checked, mut cx, expression) |> try;
+    let located = this.placeOrTemporary(checked, mut cx, scrutinee, loc) |> try;
+
+    let .Some(pair) = located else {
+      let diverged: LowerValue = Option.None;
+
+      return Result.Ok { value: diverged };
+    };
+
+    let (place, scrutineeType) = pair;
+    let mut resultLocal: Option<u32> = Option.None;
+
+    if (!givesNoValue(ty)) {
+      resultLocal = Option.Some { value: this.local(move ty, Option.None) };
+    }
+
+    let mut joined: Option<u32> = Option.None;
+
+    for (let arm in arms) {
+      let scope = Vec.len(this.stack);
+      let fail = this.armBindings(checked, mut cx, arm.pattern, armGuard(arm), place, scrutineeType, loc) |> try;
+      let produced = this.block(checked, mut cx, arm.block) |> try;
+
+      if (produced is .Some { value: armValue }) {
+        let detached = this.detach(cx, armValue.clone(), loc);
+        this.closeScope(scope, loc);
+
+        if (resultLocal is .Some { value: target }) {
+          this.assign(IrPlace.ofLocal(target), Rvalue.Use { operand: detached }, loc);
+        }
+
+        this.join(mut joined, loc);
+      }
+      else {
+        this.truncateStack(scope);
+      }
+
+      this.switchTo(fail);
+    }
+
+    this.terminate(TerminatorKind.Abort { kind: AbortKind.Unreachable }, loc);
+
+    if (!this.continueAt(joined)) {
+      let diverged: LowerValue = Option.None;
+
+      return Result.Ok { value: diverged };
+    }
+
+    if (resultLocal is .Some { value: target }) {
+      let held = this.hold(cx, target);
+
+      return Result.Ok { value: Option.Some { value: held } };
+    }
+
+    return Result.Ok { value: Option.Some { value: Operand.Const { value: Constant.Unit } } };
+  }
+
+  // Drops the scope stack's entries above `mark`, without destroying
+  // anything.
+  let truncateStack(mut this, mark: usize): unit {
+    while (Vec.len(this.stack) > mark) {
+      let _ = Vec.remove(mut this.stack, Vec.len(this.stack) - 1);
+    }
+  }
+
+  // Tests and binds an arm's patterns at `place`, and returns the block
+  // to go on in when none matches. Each pattern of an or-pattern binds
+  // into the same locals (06 §15.05 "Or-patterns"). A guard sees copies
+  // of the bindings, which take their values only once it holds
+  // ("Guards").
+  let armBindings(mut this, checked: CheckedProject, mut cx: Lowerer, pattern: Pattern, guard: Option<View<Expression>>, place: IrPlace, ty: IrType, loc: Loc): Lowered<u32> {
+    let kind: View<PatternKind> = pattern.kind;
+    let mut alternativeCount = 1usize;
+
+    if (kind is .Or { patterns }) {
+      alternativeCount = Vec.len(patterns);
+    }
+
+    let mut body: Option<u32> = Option.None;
+
+    if (alternativeCount > 1) {
+      body = Option.Some { value: this.newBlock() };
+    }
+
+    let mut shared: Vec<(NodeKey, u32)> = Vec.new();
+    let mut fail = this.current;
+
+    if (kind is .Or { patterns: alternatives }) {
+      for (let alternative in alternatives) {
+        fail = this.armAlternative(checked, mut cx, alternative, guard, place, ty, body, mut shared, loc) |> try;
+      }
+    }
+    else {
+      fail = this.armAlternative(checked, mut cx, pattern, guard, place, ty, body, mut shared, loc) |> try;
+    }
+
+    if (body is .Some { value: bodyBlock }) {
+      this.switchTo(bodyBlock);
+
+      for (let entry in shared) {
+        if (entry is (key, target)) {
+          let _ = UnorderedMap.insert(mut this.vars, key.clone(), target);
+          this.own(cx, target, true);
+        }
+      }
+    }
+
+    return Result.Ok { value: fail };
+  }
+
+  // One pattern of an arm: tested into a new fail block, bound, and its
+  // guard checked; with an or-pattern's `body`, the bindings move on into
+  // the locals the alternatives share. Gives the block it failed to.
+  let armAlternative(mut this, checked: CheckedProject, mut cx: Lowerer, alternative: Pattern, guard: Option<View<Expression>>, place: IrPlace, ty: IrType, body: Option<u32>, mut shared: Vec<(NodeKey, u32)>, loc: Loc): Lowered<u32> {
+    let fail = this.newBlock();
+    this.testPattern(checked, cx, alternative, place.clone(), ty.clone(), fail, loc) |> try;
+
+    let scope = Vec.len(this.stack);
+    let outer = Mem.replace(mut this.bindLog, Option.Some { value: Vec.new() });
+    let guarded = Option.isSome(guard);
+    this.bind(checked, cx, alternative, place.clone(), ty.clone(), guarded, loc) |> try;
+
+    let recorded = Mem.replace(mut this.bindLog, move outer);
+    let mut log: Vec<(NodeKey, u32, Option<IrPlace>)> = Vec.new();
+
+    if (Option.isSome(recorded)) {
+      log = Option.unwrap(move recorded);
+    }
+
+    if (guard is .Some { value: guardExpression }) {
+      // The copies are only looked at: they own nothing.
+      this.truncateStack(scope);
+
+      let mark = Vec.len(this.stack);
+      let holds = this.expression(checked, mut cx, guardExpression) |> try;
+
+      let .Some(holdsOperand) = holds else {
+        this.switchTo(fail);
+
+        return Result.Ok { value: fail };
+      };
+
+      this.endStatement(mark, loc);
+      this.branchOrFail(move holdsOperand, fail, loc);
+      this.takeGuarded(cx, log, loc);
+    }
+
+    let .Some(bodyBlock) = body else { return Result.Ok { value: fail }; };
+    this.shareBindings(cx, log, mut shared, loc);
+
+    // Each binding moved on into its shared local.
+    this.truncateStack(scope);
+    this.goto(bodyBlock, loc);
+    this.switchTo(fail);
+
+    return Result.Ok { value: fail };
+  }
+
+  // Once a guard holds, each binding it saw a copy of takes its value.
+  let takeGuarded(mut this, cx: Lowerer, log: Vec<(NodeKey, u32, Option<IrPlace>)>, loc: Loc): unit {
+    for (let entry in log) {
+      if (entry is (logKey, local, before)) {
+        if (before is .Some { value: origin }) {
+          let localType: IrType = this.locals[usize.fromLossy(local)].ty.clone();
+
+          if (!cx.isCopy(localType)) {
+            this.assign(IrPlace.ofLocal(local), Rvalue.Use {
+              operand: Operand.Move { place: origin.clone() };
+            }, loc);
+          }
+
+          this.own(cx, local, true);
+        }
+      }
+    }
+  }
+
+  // Moves each binding of an or-pattern's alternative into the local all
+  // the alternatives share, made the first time.
+  let shareBindings(mut this, cx: Lowerer, log: Vec<(NodeKey, u32, Option<IrPlace>)>, mut shared: Vec<(NodeKey, u32)>, loc: Loc): unit {
+    for (let entry in log) {
+      if (entry is (key, local, origin)) {
+        let localType: IrType = this.locals[usize.fromLossy(local)].ty.clone();
+        let known = sharedLocal(shared, key);
+        let mut target = 0u32;
+
+        if (known is .Some { value: found }) {
+          target = found;
+        }
+        else {
+          let name: Option<String> = this.locals[usize.fromLossy(local)].name.clone();
+          target = this.local(localType.clone(), move name);
+          Vec.push(mut shared, (key.clone(), target));
+        }
+
+        let mut moved: Operand = Operand.Move { place: IrPlace.ofLocal(local) };
+
+        if (cx.isCopy(localType)) {
+          moved = Operand.Copy { place: IrPlace.ofLocal(local) };
+        }
+
+        this.assign(IrPlace.ofLocal(target), Rvalue.Use { operand: moved }, loc);
+      }
+    }
+  }
+
+  // Jumps to `then` when `condition` holds and to `otherwise` when it
+  // doesn't; `false` when it diverged. An `is` test binds on the way to
+  // `then`, so its bindings are set wherever they are seen (01 §05.03
+  // "`is` expressions").
+  let branchOn(mut this, checked: CheckedProject, mut cx: Lowerer, condition: Expression, then: u32, otherwise: u32, loc: Loc): Lowered<bool> {
+    let kind: View<ExpressionKind> = condition.kind;
+
+    if (kind is .Is { value, pattern }) {
+      let located = this.placeOrTemporary(checked, mut cx, value, loc) |> try;
+      let .Some(pair) = located else { return Result.Ok { value: false }; };
+      let (place, ty) = pair;
+      let fail = this.armBindings(checked, mut cx, pattern, Option.None, place, ty, loc) |> try;
+
+      this.goto(then, loc);
+      this.switchTo(fail);
+      this.goto(otherwise, loc);
+
+      return Result.Ok { value: true };
+    }
+
+    if (kind is .Binary { operator, left, right }) {
+      if ((operator == BinaryOperator.And || operator == BinaryOperator.Or) && condition.testsPattern()) {
+        let rest = this.newBlock();
+        let mut leftThen = then;
+        let mut leftOtherwise = rest;
+
+        if (operator == BinaryOperator.And) {
+          leftThen = rest;
+          leftOtherwise = otherwise;
+        }
+
+        let continued = this.branchOn(checked, mut cx, left, leftThen, leftOtherwise, loc) |> try;
+
+        if (!continued) {
+          return Result.Ok { value: false };
+        }
+
+        this.switchTo(rest);
+
+        return this.branchOn(checked, mut cx, right, then, otherwise, loc);
+      }
+    }
+
+    let evaluated = this.expression(checked, mut cx, condition) |> try;
+    let .Some(value) = evaluated else { return Result.Ok { value: false }; };
+
+    this.terminate(TerminatorKind.Branch {
+      condition: value;
+      then: then;
+      otherwise: otherwise;
+    }, loc);
+
+    return Result.Ok { value: true };
+  }
+
+  // Branches on `condition` to two new blocks, `then` first; `None`
+  // when it diverged.
+  let branchBlocks(mut this, checked: CheckedProject, mut cx: Lowerer, condition: Expression, loc: Loc): Lowered<Option<(u32, u32)>> {
+    if (condition.testsPattern()) {
+      let thenBlock = this.newBlock();
+      let otherwiseBlock = this.newBlock();
+      let finished = this.branchOn(checked, mut cx, condition, thenBlock, otherwiseBlock, loc) |> try;
+
+      if (finished) {
+        return Result.Ok { value: Option.Some { value: (thenBlock, otherwiseBlock) } };
+      }
+
+      return Result.Ok { value: Option.None };
+    }
+
+    let evaluated = this.expression(checked, mut cx, condition) |> try;
+    let .Some(value) = evaluated else { return Result.Ok { value: Option.None }; };
+    let thenBlock = this.newBlock();
+    let otherwiseBlock = this.newBlock();
+
+    this.terminate(TerminatorKind.Branch {
+      condition: value;
+      then: thenBlock;
+      otherwise: otherwiseBlock;
+    }, loc);
+
+    return Result.Ok { value: Option.Some { value: (thenBlock, otherwiseBlock) } };
+  }
+
+  // A condition with an `is` test as a `bool` value.
+  let conditionValue(mut this, checked: CheckedProject, mut cx: Lowerer, condition: Expression, loc: Loc): Lowered<LowerValue> {
+    let result = this.local(IrType.Bool, Option.None);
+    let thenBlock = this.newBlock();
+    let otherwiseBlock = this.newBlock();
+    let joinBlock = this.newBlock();
+    let finished = this.branchOn(checked, mut cx, condition, thenBlock, otherwiseBlock, loc) |> try;
+
+    if (!finished) {
+      let diverged: LowerValue = Option.None;
+
+      return Result.Ok { value: diverged };
+    }
+
+    this.switchTo(thenBlock);
+
+    this.assign(IrPlace.ofLocal(result), Rvalue.Use {
+      operand: Operand.Const { value: Constant.Bool { value: true } };
+    }, loc);
+
+    this.goto(joinBlock, loc);
+    this.switchTo(otherwiseBlock);
+
+    this.assign(IrPlace.ofLocal(result), Rvalue.Use {
+      operand: Operand.Const { value: Constant.Bool { value: false } };
+    }, loc);
+
+    this.goto(joinBlock, loc);
+    this.switchTo(joinBlock);
+
+    return Result.Ok {
+      value: Option.Some { value: Operand.Copy { place: IrPlace.ofLocal(result) } };
+    };
+  }
+
+  // `let pattern = value;`: the value moves into a holder the pattern
+  // binds from; what the pattern leaves is destroyed at once.
+  let destructure(mut this, checked: CheckedProject, mut cx: Lowerer, pattern: Pattern, value: Expression, span: Span): Lowered<bool> {
+    let loc = this.loc(checked, mut cx, span);
+    let evaluated = this.expression(checked, mut cx, value) |> try;
+    let .Some(operand) = evaluated else { return Result.Ok { value: false }; };
+    let ty = this.typeOf(checked, mut cx, value) |> try;
+    let holder = this.local(ty.clone(), Option.None);
+    this.assign(IrPlace.ofLocal(holder), Rvalue.Use { operand: operand }, loc);
+    this.bind(checked, cx, pattern, IrPlace.ofLocal(holder), ty.clone(), false, loc) |> try;
+
+    if (cx.module.needsDrop(ty)) {
+      this.pushDrop(IrPlace.ofLocal(holder), loc);
+    }
+
+    return Result.Ok { value: true };
+  }
+
+  // Whether `pattern` is a literal naming a variant of the union `ty`
+  // holds, through any views (06 §15.05).
+  let isLiteralVariant(this, cx: Lowerer, pattern: Pattern, ty: IrType): bool {
+    let kind: View<PatternKind> = pattern.kind;
+
+    if (kind is .Literal { literal }) {
+      return Option.isSome(cx.variant(underPointers(ty.clone()), literal.sourceText()));
+    }
+
+    return false;
+  }
+
+  // Whether a pattern looks through references to the value.
+  let looksThrough(pattern: Pattern): bool {
+    let kind: View<PatternKind> = pattern.kind;
+
+    if (kind is .Variant { path: _, payload: _ }) {
+      return true;
+    }
+
+    if (kind is .Record { fields: _ }) {
+      return true;
+    }
+
+    return kind is .Tuple { elements: _ };
+  }
+
+  // Continues in a new block when the value at `place` matches
+  // `pattern`, and jumps to `fail` when it doesn't.
+  let testPattern(mut this, checked: CheckedProject, cx: Lowerer, pattern: Pattern, move place: IrPlace, move ty: IrType, fail: u32, loc: Loc): Lowered<unit> {
+    let mut at = place;
+    let mut atType = ty;
+
+    if (FnLowerer.looksThrough(pattern) || this.isLiteralVariant(cx, pattern, atType.clone())) {
+      let (followed, followedType) = this.derefAll(move at, move atType);
+      at = followed;
+      atType = followedType;
+    }
+
+    let kind: View<PatternKind> = pattern.kind;
+
+    if (kind is .Variant { path, payload }) {
+      let variant = cx.variant(atType, lastName(path));
+
+      if (variant is .Some { value: found }) {
+        this.checkVariant(cx, at.clone(), found, fail, loc);
+      }
+
+      if (payload is .Record { fields }) {
+        this.testFields(checked, cx, fields, at, atType, variant, fail, loc) |> try;
+      }
+
+      return done();
+    }
+
+    if (kind is .Record { fields }) {
+      let variant = this.anonymousVariant(cx, atType.clone(), fieldPatternNames(fields));
+
+      if (variant is .Some { value: found }) {
+        this.checkVariant(cx, at.clone(), found, fail, loc);
+      }
+
+      return this.testFields(checked, cx, fields, at, atType, variant, fail, loc);
+    }
+
+    if (kind is .Literal { literal }) {
+      // A literal variant tests the tag, as a named variant does.
+      let variant = cx.variant(atType, literal.sourceText());
+
+      if (variant is .Some { value: found }) {
+        this.checkVariant(cx, move at, found, fail, loc);
+
+        return done();
+      }
+
+      return this.testLiteral(checked, cx, pattern, literal, at, atType, fail, loc);
+    }
+
+    if (kind is .Tuple { elements }) {
+      for (let index in 0..Vec.len(elements)) {
+        let inner = placeField(at, u32.fromLossy(index));
+        let innerType = this.placeType(cx, inner);
+        this.testPattern(checked, cx, elements[index], move inner, move innerType, fail, loc) |> try;
+      }
+
+      return done();
+    }
+
+    if (kind is .Move { pattern: inner }) {
+      return this.testPattern(checked, cx, inner, move at, move atType, fail, loc);
+    }
+
+    if (kind is .Copy { pattern: inner }) {
+      return this.testPattern(checked, cx, inner, move at, move atType, fail, loc);
+    }
+
+    // Only a whole pattern is an or-pattern, which `armBindings` tests one
+    // pattern at a time.
+    if (kind is .Or { patterns: _ }) {
+      return Result.Err {
+        error: this.error(checked, cx, pattern.span, String.from("an or-pattern inside a pattern"));
+      };
+    }
+
+    return done();
+  }
+
+  // A literal pattern that is not a variant: its value compared with the
+  // one at `place`.
+  let testLiteral(mut this, checked: CheckedProject, cx: Lowerer, pattern: Pattern, literal: Literal, place: IrPlace, ty: IrType, fail: u32, loc: Loc): Lowered<unit> {
+    let key = this.key(checked, pattern.id);
+    let declared = this.checkedType(checked, cx, key);
+    let found = cx.literal(checked, literal, asView(declared), this.module, pattern.span) |> try;
+    let mut constant = found.clone();
+
+    if (found is .Int { value, kind: _ }) {
+      if (ty is .Int { kind: intKind }) {
+        constant = Constant.Int { value: value; kind: intKind };
+      }
+    }
+
+    // Text compares by its bytes (`Compare` on two `&str`).
+    if (!isScalarType(ty) && ty != IrType.pointer(false, IrType.Str)) {
+      return Result.Err {
+        error: this.unsupported(checked, cx, pattern.span, "a literal pattern on this type");
+      };
+    }
+
+    let equal = this.temp(cx, IrType.Bool, Rvalue.Compare {
+      op: CmpOp.Eq;
+      left: Operand.Copy { place: place.clone() };
+      right: Operand.Const { value: constant };
+    }, loc);
+
+    this.branchOrFail(move equal, fail, loc);
+
+    return done();
+  }
+
+  let testFields(mut this, checked: CheckedProject, cx: Lowerer, fields: Vec<FieldPattern>, place: IrPlace, ty: IrType, variant: Option<u32>, fail: u32, loc: Loc): Lowered<unit> {
+    for (let field in fields) {
+      let written: View<Option<Pattern>> = field.pattern;
+
+      if (written is .Some { value: inner }) {
+        let pair = this.patternField(checked, cx, place, ty, variant, field) |> try;
+        let (innerPlace, innerType) = pair;
+        this.testPattern(checked, cx, inner, move innerPlace, move innerType, fail, loc) |> try;
+      }
+    }
+
+    return done();
+  }
+
+  // The place of a record pattern's field.
+  let patternField(this, checked: CheckedProject, cx: Lowerer, place: IrPlace, ty: IrType, variant: Option<u32>, field: FieldPattern): Lowered<(IrPlace, IrType)> {
+    let found = cx.field(ty, variant, field.name);
+
+    let .Some(entry) = found else {
+      return Result.Err {
+        error: this.error(checked, cx, field.span, "no field `{field.name}` to lower");
+      };
+    };
+
+    let (index, fieldType) = entry;
+    let mut inner = place.clone();
+
+    if (variant is .Some { value: variantIndex }) {
+      Vec.push(mut inner.projections, IrProjection.Variant { index: variantIndex });
+    }
+
+    Vec.push(mut inner.projections, IrProjection.Field { index: index });
+
+    return Result.Ok { value: (inner, fieldType) };
+  }
+
+  // Jumps to `fail` unless the union at `place` holds `variant`.
+  let checkVariant(mut this, cx: Lowerer, move place: IrPlace, variant: u32, fail: u32, loc: Loc): unit {
+    let held = this.temp(cx, IrType.Int { kind: IntKind.U32 }, Rvalue.Discriminant {
+      place: place;
+    }, loc);
+
+    let equal = this.temp(cx, IrType.Bool, Rvalue.Compare {
+      op: CmpOp.Eq;
+      left: held;
+      right: Operand.Const {
+        value: Constant.Int { value: i128.fromLossy(variant); kind: IntKind.U32 };
+      };
+    }, loc);
+
+    this.branchOrFail(move equal, fail, loc);
+  }
+
+  let branchOrFail(mut this, move condition: Operand, fail: u32, loc: Loc): unit {
+    let next = this.newBlock();
+
+    this.terminate(TerminatorKind.Branch {
+      condition: condition;
+      then: next;
+      otherwise: fail;
+    }, loc);
+
+    this.switchTo(next);
+  }
+
+  // Declares a matched pattern's bindings, each moved out of `place`,
+  // or copied when its type is copied or the pattern says `copy`.
+  let bind(mut this, checked: CheckedProject, cx: Lowerer, pattern: Pattern, move place: IrPlace, move ty: IrType, copied: bool, loc: Loc): Lowered<unit> {
+    let mut at = place;
+    let mut atType = ty;
+
+    if (FnLowerer.looksThrough(pattern)) {
+      let (followed, followedType) = this.derefAll(move at, move atType);
+      at = followed;
+      atType = followedType;
+    }
+
+    let kind: View<PatternKind> = pattern.kind;
+
+    if (kind is .Variant { path, payload }) {
+      return this.bindVariant(checked, cx, pattern, path, payload, move at, move atType, copied, loc);
+    }
+
+    if (kind is .Or { patterns: _ }) {
+      return Result.Err {
+        error: this.error(checked, cx, pattern.span, String.from("an or-pattern inside a pattern"));
+      };
+    }
+
+    if (kind is .Record { fields }) {
+      let variant = this.anonymousVariant(cx, atType.clone(), fieldPatternNames(fields));
+
+      return this.bindFields(checked, cx, fields, at, atType, variant, copied, loc);
+    }
+
+    if (kind is .Binding { name }) {
+      return this.bindLocal(checked, cx, pattern.id, name, move at, move atType, copied, loc);
+    }
+
+    if (kind is .Reference { mutable, name }) {
+      let local = this.local(IrType.pointer(mutable, move atType), Option.Some {
+        value: name.clone();
+      });
+
+      this.assign(IrPlace.ofLocal(local), Rvalue.Ref { mutable: mutable; place: at }, loc);
+
+      let key = this.key(checked, pattern.id);
+      let _ = UnorderedMap.insert(mut this.vars, key.clone(), local);
+      this.logBinding(key, local, Option.None);
+
+      return done();
+    }
+
+    if (kind is .Move { pattern: inner }) {
+      return this.bind(checked, cx, inner, move at, move atType, copied, loc);
+    }
+
+    if (kind is .Copy { pattern: inner }) {
+      return this.bind(checked, cx, inner, move at, move atType, true, loc);
+    }
+
+    if (kind is .Tuple { elements }) {
+      for (let index in 0..Vec.len(elements)) {
+        let inner = placeField(at, u32.fromLossy(index));
+        let innerType = this.placeType(cx, inner);
+        this.bind(checked, cx, elements[index], move inner, move innerType, copied, loc) |> try;
+      }
+
+      return done();
+    }
+
+    return done();
+  }
+
+  // The bindings of a variant pattern's payload.
+  let bindVariant(mut this, checked: CheckedProject, cx: Lowerer, pattern: Pattern, path: Vec<String>, payload: VariantPayload, move place: IrPlace, move ty: IrType, copied: bool, loc: Loc): Lowered<unit> {
+    if (payload is .Binding { name, id, span: _ }) {
+      return this.bindLocal(checked, cx, id, name, move place, move ty, copied, loc);
+    }
+
+    if (payload is .Record { fields }) {
+      let variant = cx.variant(ty, lastName(path));
+
+      return this.bindFields(checked, cx, fields, place, ty, variant, copied, loc);
+    }
+
+    if (payload is .Positional { patterns: _ }) {
+      return Result.Err {
+        error: this.error(checked, cx, pattern.span, String.from("a positional payload the checker didn't write out"));
+      };
+    }
+
+    return done();
+  }
+
+  let bindFields(mut this, checked: CheckedProject, cx: Lowerer, fields: Vec<FieldPattern>, place: IrPlace, ty: IrType, variant: Option<u32>, copied: bool, loc: Loc): Lowered<unit> {
+    for (let field in fields) {
+      let pair = this.patternField(checked, cx, place, ty, variant, field) |> try;
+      let (inner, innerType) = pair;
+      let written: View<Option<Pattern>> = field.pattern;
+
+      if (written is .Some { value: sub }) {
+        this.bind(checked, cx, sub, move inner, move innerType, copied, loc) |> try;
+      }
+      else {
+        this.bindLocal(checked, cx, field.id, field.name, move inner, move innerType, copied, loc) |> try;
+      }
+    }
+
+    return done();
+  }
+
+  // A pattern's binding: a new local, owned until its scope closes.
+  let bindLocal(mut this, checked: CheckedProject, cx: Lowerer, node: NodeId, name: str, move place: IrPlace, move ty: IrType, copied: bool, loc: Loc): Lowered<unit> {
+    let key = this.key(checked, node);
+    let mut logged: Option<IrPlace> = Option.None;
+
+    if (Option.isSome(this.bindLog)) {
+      logged = Option.Some { value: place.clone() };
+    }
+
+    let mut operand: Operand = Operand.Move { place: place.clone() };
+
+    if (copied || cx.isCopy(ty)) {
+      operand = Operand.Copy { place: place.clone() };
+    }
+
+    let local = this.local(move ty, Option.Some { value: String.from(name) });
+    this.assign(IrPlace.ofLocal(local), Rvalue.Use { operand: operand }, loc);
+    this.own(cx, local, true);
+
+    let _ = UnorderedMap.insert(mut this.vars, key.clone(), local);
+    this.logBinding(key, local, move logged);
+
+    return done();
+  }
+
+  // Records a binding in the log of the pattern being bound, if one is
+  // kept.
+  let logBinding(mut this, move key: NodeKey, local: u32, move origin: Option<IrPlace>): unit {
+    let logged = Mem.replace(mut this.bindLog, Option.None);
+
+    if (Option.isSome(logged)) {
+      let mut entries = Option.unwrap(move logged);
+      Vec.push(mut entries, (key, local, origin));
+      this.bindLog = Option.Some { value: entries };
+    }
+  }
+
+  // ----- methods -----------------------------------------------------
+
+  // `receiver.name(arguments)` on a user type: the receiver is a place
+  // or a temporary, followed through references; the method takes a
+  // reference to it, or the value itself, as it declares `this`.
+  let methodCall(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, receiver: Expression, callee: Expression, name: str, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue> {
+    let calleeKey = this.key(checked, callee.id);
+    let resolved = OrderedMap.get(checked.analysis.types.methodCalls, calleeKey);
+
+    let .Some(found) = resolved else {
+      return Result.Err {
+        error: this.error(checked, cx, callee.span, String.from("a method call the checker didn't resolve"));
+      };
+    };
+
+    if (found.via == MethodVia.Dynamic) {
+      return this.dynamicMethodCall(checked, mut cx, call, receiver, name, arguments, loc);
+    }
+
+    // A `String` read as its text for a `this` method of `str`
+    // (02 §07.06.15).
+    let receiverKey = this.key(checked, receiver.id);
+
+    if (OrderedSet.contains(checked.analysis.types.textReceivers, receiverKey)) {
+      return this.textReceiverCall(checked, mut cx, call, receiver, name, arguments, loc);
+    }
+
+    let checkedReceiver = this.checkedType(checked, cx, receiverKey);
+    let reached = receiverThrough(cx, name, checkedReceiver.clone());
+
+    // The impl the method comes from: the receiver type's own (a named
+    // type, or a builtin one's `impl Shape for i32`), else a blanket
+    // impl's, else a scalar's built-in method.
+    let .Some(receiverType) = reached else {
+      return Result.Err {
+        error: this.error(checked, cx, receiver.span, String.from("a receiver with no checked type"));
+      };
+    };
+
+    // A record's, a union's or a tuple's derived method (01 §05.04.07).
+    if (cx.derives(checked, receiverType.clone(), name)) {
+      return this.derivedMethodCall(checked, mut cx, call, receiver, receiverType, name, arguments, loc);
+    }
+
+    let target = methodTarget(cx, receiverType.clone(), name);
+
+    let .Some(chosen) = target else {
+      return this.scalarMethod(checked, mut cx, call, receiver, name, arguments, loc);
+    };
+
+    return this.userMethodCall(checked, mut cx, call, receiver, callee, receiverType, checkedReceiver, chosen, name, arguments, loc);
+  }
+
+  // A method with a body, called on `receiver`: `chosen` is the type that
+  // owns the method and the type arguments of its impl.
+  let userMethodCall(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, receiver: Expression, callee: Expression, receiverType: Type, checkedReceiver: Option<Type>, chosen: (SymbolKey, Vec<Type>), name: str, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue> {
+    let (owner, receiverArguments) = chosen.clone();
+    let entry: IndexMethodKey = (owner.clone(), String.from(name));
+    let method = OrderedMap.get(cx.index.methods, entry.clone());
+
+    let .Some(found) = method else {
+      // `eq` on a type with no method of that name, a `String` in a
+      // generic body: it compares as `==` does (01 §05.04.07).
+      if (name == "eq" && Vec.len(arguments) == 1) {
+        return this.compareValues(checked, mut cx, BinaryOperator.Equal, receiver, arguments[0], call, loc);
+      }
+
+      return Result.Err {
+        error: this.error(checked, cx, call.span, "the method `{owner.name}.{name}` (not in the native backend yet)");
+      };
+    };
+
+    let .Some(body) = functionAt(checked.resolved, found.body) else {
+      return Result.Err {
+        error: this.error(checked, cx, call.span, String.from("a method with no body"));
+      };
+    };
+
+    // The method's arguments: the receiver type's (which bind its
+    // impl's), then the method's own, which end the checker's list
+    // (a call through a bound has only those).
+    let calleeKey = this.key(checked, callee.id);
+    let declared = this.typeArguments(checked, calleeKey);
+    let declaredCount = Vec.len(declared);
+    let mut ownCount = Vec.len(body.typeParameters);
+
+    if (declaredCount < ownCount) {
+      ownCount = declaredCount;
+    }
+
+    let mut typeArguments = receiverArguments;
+
+    for (let position in (declaredCount - ownCount)..declaredCount) {
+      Vec.push(mut typeArguments, declared[position].clone());
+    }
+
+    let mode = methodReceiver(checked, cx, entry, body);
+
+    // The impl the checker picked, where the type has several.
+    let wanted = this.pickedTraitArguments(checked, callee);
+    let symbol = this.implSymbolAt(checked, mut cx, owner, name, typeArguments, wanted, call.span) |> try;
+    let located = this.placeOrTemporary(checked, mut cx, receiver, loc) |> try;
+
+    let .Some(pair) = located else {
+      let diverged: LowerValue = Option.None;
+
+      return Result.Ok { value: diverged };
+    };
+
+    let (place, placeType) = pair;
+
+    // A method of the box itself (`impl Show for Box<T>`) takes the
+    // box: only references are followed.
+    let (reachedPlace, reachedType) = this.receiverPlace(cx, move place, move placeType, ownsBox(receiverType), checkedReceiver, name, loc);
+    let view = this.receiverView(cx, reachedPlace.clone(), reachedType.clone());
+    let thisOperand = this.receiverArgument(cx, mode, view, move reachedPlace, move reachedType, loc);
+    let args: Vec<Operand> = Vec.from([thisOperand]);
+
+    return this.callWith(checked, mut cx, call, move symbol, move args, arguments, loc);
+  }
+
+  // `methodSymbol` of the impl a call picked, with an error placed at
+  // `span`.
+  let implSymbolAt(mut this, checked: CheckedProject, mut cx: Lowerer, ty: SymbolKey, name: str, arguments: Vec<Type>, wanted: Option<Vec<Type>>, span: Span): Lowered<String> {
+    let resolved = cx.implMethodSymbol(checked, ty, name, arguments, wantedView(wanted));
+
+    return match (resolved) {
+      | Ok { value: symbol }   => { Result.Ok { value: symbol } }
+      | Err { error: failure } => { Result.Err { error: this.at(checked, cx, span, move failure) } }
+    };
+  }
+
+  // A `String` receiver of a `this` method of `str`.
+  let textReceiverCall(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, receiver: Expression, name: str, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue> {
+    let .Some(text) = methodOwner(Type.Str) else {
+      return Result.Err {
+        error: this.error(checked, cx, receiver.span, String.from("no `str` impl"));
+      };
+    };
+
+    let symbol = this.implSymbolAt(checked, mut cx, text, name, Vec.new(), Option.None, call.span) |> try;
+    let viewed = this.stringAsStr(checked, mut cx, receiver) |> try;
+
+    let .Some(thisOperand) = viewed else {
+      let diverged: LowerValue = Option.None;
+
+      return Result.Ok { value: diverged };
+    };
+
+    let args: Vec<Operand> = Vec.from([thisOperand]);
+
+    return this.callWith(checked, mut cx, call, move symbol, move args, arguments, loc);
+  }
+
+  // A derived method of a record, a union or a tuple: it takes the
+  // receiver by shared reference.
+  let derivedMethodCall(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, receiver: Expression, receiverType: Type, name: str, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue> {
+    let symbol = cx.derivedSymbol(checked, receiverType, name, this.module, call.span) |> try;
+    let located = this.placeOrTemporary(checked, mut cx, receiver, loc) |> try;
+
+    let .Some(pair) = located else {
+      let diverged: LowerValue = Option.None;
+
+      return Result.Ok { value: diverged };
+    };
+
+    let (found, foundType) = pair;
+    let (place, placeType) = this.derefAll(move found, move foundType);
+
+    let thisOperand = this.temp(cx, IrType.pointer(false, move placeType), Rvalue.Ref {
+      mutable: false;
+      place: place;
+    }, loc);
+
+    let args: Vec<Operand> = Vec.from([thisOperand]);
+
+    return this.callWith(checked, mut cx, call, move symbol, move args, arguments, loc);
+  }
+
+  // The receiver's place as the method takes it: through the references
+  // (and boxes and `Rc`s) it has, but only the references for a method of
+  // the box itself.
+  let receiverPlace(mut this, cx: Lowerer, move place: IrPlace, move placeType: IrType, ownBox: bool, declared: Option<Type>, name: str, loc: Loc): (IrPlace, IrType) {
+    if (!ownBox) {
+      return this.readThrough(cx, move place, move placeType, declared.clone(), SharedMember.Method {
+        name: String.from(name);
+      }, loc);
+    }
+
+    let mut inner = place;
+    let mut current = placeType;
+    let mut more = true;
+
+    while (more) {
+      more = false;
+
+      if (current is .Ptr { mutable: _, target }) {
+        let next: IrType = target.clone();
+
+        Vec.push(mut inner.projections, IrProjection.Deref);
+        current = next;
+        more = true;
+      }
+    }
+
+    return (inner, current);
+  }
+
+  // `str` and `Slice<T>` are never places by value: a shared receiver of
+  // one is the view's pointer itself (`impl T for &str`).
+  let receiverView(this, cx: Lowerer, place: IrPlace, ty: IrType): Option<(IrPlace, IrType)> {
+    if (ty is .Ptr { mutable: _, target }) {
+      if (target == IrType.Str) {
+        return Option.Some { value: (place.clone(), ty.clone()) };
+      }
+    }
+
+    let count = Vec.len(place.projections);
+
+    if (ty is .Slice { element: _ } && count > 0) {
+      let last: View<IrProjection> = place.projections[count - 1];
+
+      if (last is .Deref) {
+        let mut pointer = IrPlace { root: place.root.clone(); projections: Vec.new() };
+
+        for (let position in 0..(count - 1)) {
+          Vec.push(mut pointer.projections, place.projections[position].clone());
+        }
+
+        let pointerType = this.placeType(cx, pointer);
+
+        return Option.Some { value: (pointer, pointerType) };
+      }
+    }
+
+    return Option.None;
+  }
+
+  // `this` as the method declares it: the view's pointer, a reference to
+  // the place, or the value.
+  let receiverArgument(mut this, cx: Lowerer, mode: ReceiverMode, view: Option<(IrPlace, IrType)>, move place: IrPlace, move placeType: IrType, loc: Loc): Operand {
+    if (mode == ReceiverMode.Shared) {
+      if (view is .Some { value: pair }) {
+        let (pointer, pointerType) = pair.clone();
+
+        return this.read(cx, move pointer, move pointerType, loc);
+      }
+    }
+
+    if (mode == ReceiverMode.Consume) {
+      return this.read(cx, move place, move placeType, loc);
+    }
+
+    let mutable = mode == ReceiverMode.Mutable;
+
+    return this.temp(cx, IrType.pointer(mutable, move placeType), Rvalue.Ref {
+      mutable: mutable;
+      place: place;
+    }, loc);
+  }
+
+  // The IR type of the union `ty`, with an error placed at the call.
+  let unionIrType(this, checked: CheckedProject, mut cx: Lowerer, call: Expression, ty: SymbolKey): Lowered<IrType> {
+    let resolved = cx.irType(checked, Type.Named { key: ty.clone(); arguments: Vec.new() });
+
+    return match (resolved) {
+      | Ok { value: found } => {
+          Result.Ok { value: found }
+        }
+      | Err { error: message } => {
+          Result.Err { error: this.error(checked, cx, call.span, message) }
+        }
+    };
+  }
+
+  // `Union.toRepr(value)` and `Union.tryFromRepr(code)` (06 §15.05 "Numeric codes").
+  let reprCall(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, ty: SymbolKey, name: str, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue> {
+    let known = OrderedMap.get(checked.analysis.types.unionCodes, ty.clone());
+
+    let .Some(unionCodes) = known else {
+      return Result.Err {
+        error: this.error(checked, cx, call.span, "`{ty.name}.{name}` on a union without codes");
+      };
+    };
+
+    let codes: Vec<(String, i128)> = unionCodes.codes.clone();
+
+    if (Vec.len(arguments) != 1) {
+      return Result.Err {
+        error: this.unsupported(checked, cx, call.span, "a partial application");
+      };
+    }
+
+    let argument: View<Expression> = arguments[0];
+    let argumentType = this.typeOf(checked, mut cx, argument) |> try;
+    let resultType = this.typeOf(checked, mut cx, call) |> try;
+    let evaluated = this.expression(checked, mut cx, argument) |> try;
+
+    let .Some(value) = evaluated else {
+      let diverged: LowerValue = Option.None;
+
+      return Result.Ok { value: diverged };
+    };
+
+    let unionType = this.unionIrType(checked, mut cx, call, ty) |> try;
+    let resultLocal = this.local(resultType.clone(), Option.None);
+    let joined = this.newBlock();
+    let fallback = this.newBlock();
+
+    if (name == "toRepr") {
+      this.reprToRepr(checked, cx, call, codes, move value, argumentType, resultType, unionType, resultLocal, joined, fallback, loc) |> try;
+    }
+    else {
+      this.reprTryFrom(checked, cx, call, codes, move value, resultType, unionType, resultLocal, joined, fallback, loc) |> try;
+    }
+
+    this.switchTo(joined);
+
+    return Result.Ok { value: Option.Some { value: this.hold(cx, resultLocal) } };
+  }
+
+  // `toRepr`: the integer is the code, or the tag is switched on to each
+  // variant's code.
+  let reprToRepr(mut this, checked: CheckedProject, cx: Lowerer, call: Expression, codes: Vec<(String, i128)>, move value: Operand, argumentType: IrType, resultType: IrType, unionType: IrType, resultLocal: u32, joined: u32, fallback: u32, loc: Loc): Lowered<unit> {
+    let .Int { kind } = resultType.clone() else {
+      return Result.Err {
+        error: this.error(checked, cx, call.span, String.from("`toRepr` that isn't an integer"));
+      };
+    };
+
+    if (argumentType is .Int { kind: source }) {
+      let mut converted = value;
+
+      if (source != kind) {
+        converted = this.temp(cx, resultType.clone(), Rvalue.Cast {
+          kind: CastKind.IntToInt;
+          operand: converted.clone();
+          target: resultType.clone();
+        }, loc);
+      }
+
+      this.assign(IrPlace.ofLocal(resultLocal), Rvalue.Use { operand: converted }, loc);
+      this.goto(joined, loc);
+
+      return done();
+    }
+
+    let place = this.operandPlace(move value, argumentType.clone(), loc);
+
+    let held = this.temp(cx, IrType.Int { kind: IntKind.U32 }, Rvalue.Discriminant {
+      place: place;
+    }, loc);
+
+    let switchBlock = this.current;
+    let mut cases: Vec<(i128, u32)> = Vec.new();
+
+    for (let entry in codes) {
+      if (entry is (variant, code)) {
+        let index = cx.variant(unionType.clone(), variant);
+
+        if (index is .Some { value: found }) {
+          let block = this.newBlock();
+
+          this.switchTo(block);
+
+          this.assign(IrPlace.ofLocal(resultLocal), Rvalue.Use {
+            operand: Operand.Const { value: Constant.Int { value: code; kind: kind } };
+          }, loc);
+
+          this.goto(joined, loc);
+          Vec.push(mut cases, (i128.fromLossy(found), block));
+        }
+      }
+    }
+
+    this.switchTo(switchBlock);
+    this.terminate(TerminatorKind.Switch { value: held; cases: cases; default: fallback }, loc);
+    this.switchTo(fallback);
+    this.terminate(TerminatorKind.Abort { kind: AbortKind.Unreachable }, loc);
+
+    return done();
+  }
+
+  // `tryFromRepr`: the code is switched on, each case making the `Some` of
+  // its variant, and anything else `None`.
+  let reprTryFrom(mut this, checked: CheckedProject, cx: Lowerer, call: Expression, codes: Vec<(String, i128)>, move value: Operand, resultType: IrType, unionType: IrType, resultLocal: u32, joined: u32, fallback: u32, loc: Loc): Lowered<unit> {
+    let (option, unionIndex, some, none) = optionParts(this, checked, cx, call, resultType, unionType, "tryFromRepr") |> try;
+    let switchBlock = this.current;
+    let mut cases: Vec<(i128, u32)> = Vec.new();
+
+    for (let entry in codes) {
+      if (entry is (variant, code)) {
+        let index = cx.variant(unionType.clone(), variant);
+
+        if (index is .Some { value: found }) {
+          let block = this.newBlock();
+
+          this.switchTo(block);
+          this.storeFound(unionType.clone(), unionIndex, found, option, some, resultLocal, loc);
+          this.goto(joined, loc);
+          Vec.push(mut cases, (code, block));
+        }
+      }
+    }
+
+    this.switchTo(switchBlock);
+    this.terminate(TerminatorKind.Switch { value: value; cases: cases; default: fallback }, loc);
+    this.switchTo(fallback);
+
+    this.assign(IrPlace.ofLocal(resultLocal), Rvalue.Aggregate {
+      kind: AggregateKind.Variant { ty: option; variant: none };
+      operands: Vec.new();
+    }, loc);
+
+    this.goto(joined, loc);
+
+    return done();
+  }
+
+  // Stores `Some(variant)` of the union in `resultLocal`, the variant
+  // made in a local of its own.
+  let storeFound(mut this, move unionType: IrType, unionIndex: u32, variant: u32, option: u32, some: u32, resultLocal: u32, loc: Loc): unit {
+    let found = this.local(move unionType, Option.None);
+
+    this.assign(IrPlace.ofLocal(found), Rvalue.Aggregate {
+      kind: AggregateKind.Variant { ty: unionIndex; variant: variant };
+      operands: Vec.new();
+    }, loc);
+
+    let operands: Vec<Operand> = Vec.from([Operand.Copy { place: IrPlace.ofLocal(found) }]);
+
+    this.assign(IrPlace.ofLocal(resultLocal), Rvalue.Aggregate {
+      kind: AggregateKind.Variant { ty: option; variant: some };
+      operands: operands;
+    }, loc);
+  }
+
+  // `Union.toText(value)` and `Union.tryFromText(text)` (06 §15.05.01
+  // "Text"): `toText` switches on the tag to each variant's constant
+  // text; `tryFromText` compares the text with each in declared order.
+  let textCall(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, ty: SymbolKey, name: str, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue> {
+    let texts = unionTextsOf(checked, cx, ty.clone());
+
+    let .Some(variants) = texts else {
+      return Result.Err {
+        error: this.error(checked, cx, call.span, "`{ty.name}.{name}` on a union that isn't text");
+      };
+    };
+
+    if (Vec.len(arguments) != 1) {
+      return Result.Err {
+        error: this.unsupported(checked, cx, call.span, "a partial application");
+      };
+    }
+
+    let argument: View<Expression> = arguments[0];
+    let argumentType = this.typeOf(checked, mut cx, argument) |> try;
+    let resultType = this.typeOf(checked, mut cx, call) |> try;
+    let evaluated = this.expression(checked, mut cx, argument) |> try;
+
+    let .Some(value) = evaluated else {
+      let diverged: LowerValue = Option.None;
+
+      return Result.Ok { value: diverged };
+    };
+
+    let unionType = this.unionIrType(checked, mut cx, call, ty) |> try;
+    let resultLocal = this.local(resultType.clone(), Option.None);
+    let joined = this.newBlock();
+
+    if (name == "toText") {
+      this.textToText(cx, variants, move value, argumentType, unionType, resultLocal, joined, loc);
+    }
+    else {
+      this.textTryFrom(checked, cx, call, variants, value, resultType, unionType, resultLocal, joined, loc) |> try;
+    }
+
+    this.switchTo(joined);
+
+    return Result.Ok { value: Option.Some { value: this.hold(cx, resultLocal) } };
+  }
+
+  // `toText`: the tag is switched on to each variant's constant text.
+  let textToText(mut this, cx: Lowerer, variants: Vec<(String, String)>, move value: Operand, argumentType: IrType, unionType: IrType, resultLocal: u32, joined: u32, loc: Loc): unit {
+    let place = this.operandPlace(move value, argumentType.clone(), loc);
+
+    let held = this.temp(cx, IrType.Int { kind: IntKind.U32 }, Rvalue.Discriminant {
+      place: place;
+    }, loc);
+
+    let switchBlock = this.current;
+    let mut cases: Vec<(i128, u32)> = Vec.new();
+
+    for (let entry in variants) {
+      if (entry is (variant, text)) {
+        let index = cx.variant(unionType.clone(), variant);
+
+        if (index is .Some { value: found }) {
+          let block = this.newBlock();
+
+          this.switchTo(block);
+
+          this.assign(IrPlace.ofLocal(resultLocal), Rvalue.Use {
+            operand: Operand.Const { value: Constant.Str { value: text.clone() } };
+          }, loc);
+
+          this.goto(joined, loc);
+          Vec.push(mut cases, (i128.fromLossy(found), block));
+        }
+      }
+    }
+
+    let fallback = this.newBlock();
+
+    this.switchTo(switchBlock);
+    this.terminate(TerminatorKind.Switch { value: held; cases: cases; default: fallback }, loc);
+    this.switchTo(fallback);
+    this.terminate(TerminatorKind.Abort { kind: AbortKind.Unreachable }, loc);
+  }
+
+  // `tryFromText`: the text is compared with each variant's in declared
+  // order, the first that is equal making the `Some`.
+  let textTryFrom(mut this, checked: CheckedProject, cx: Lowerer, call: Expression, variants: Vec<(String, String)>, value: Operand, resultType: IrType, unionType: IrType, resultLocal: u32, joined: u32, loc: Loc): Lowered<unit> {
+    let (option, unionIndex, some, none) = optionParts(this, checked, cx, call, resultType, unionType, "tryFromText") |> try;
+
+    for (let entry in variants) {
+      if (entry is (variant, text)) {
+        let index = cx.variant(unionType.clone(), variant);
+
+        if (index is .Some { value: found }) {
+          let same = this.temp(cx, IrType.Bool, Rvalue.Compare {
+            op: CmpOp.Eq;
+            left: value.clone();
+            right: Operand.Const { value: Constant.Str { value: text.clone() } };
+          }, loc);
+
+          let foundBlock = this.newBlock();
+          let next = this.newBlock();
+
+          this.terminate(TerminatorKind.Branch {
+            condition: same;
+            then: foundBlock;
+            otherwise: next;
+          }, loc);
+
+          this.switchTo(foundBlock);
+          this.storeFound(unionType.clone(), unionIndex, found, option, some, resultLocal, loc);
+          this.goto(joined, loc);
+          this.switchTo(next);
+        }
+      }
+    }
+
+    this.assign(IrPlace.ofLocal(resultLocal), Rvalue.Aggregate {
+      kind: AggregateKind.Variant { ty: option; variant: none };
+      operands: Vec.new();
+    }, loc);
+
+    this.goto(joined, loc);
+
+    return done();
+  }
+}

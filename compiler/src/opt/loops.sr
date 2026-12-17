@@ -1,0 +1,2067 @@
+import opt(assignParts, bareLocal, branchCondition, branchParts, bumpCount, compareParts, copyPlace, isBareLocal, makeRemark, mentioned, mentionsLocal, readPlace, rvalueOperands, statementPlaces, successors, withRvalueOperands);
+
+
+// `loops`: a checked loop's fast copy (04 §11.04).
+//
+// A counted loop `for (let i in a..n)` whose body is one straight line of
+// blocks (no call, no branch but checks, only assignments, every store an
+// element store of a scalar) gets:
+//
+// - its statements that don't change in the body moved before it, such
+//   as a `Vec`'s length or a table's column address;
+// - a test before it, `n <= length`, for each bounds check whose index is
+//   `i` and whose length is known before it. When every test holds, a
+//   copy of the loop runs without those checks; otherwise the loop runs as
+//   written, and aborts at the same iteration with the same report;
+// - when the only check left in the copy is one overflow check, the copy
+//   records whether it failed and aborts after it with its report, so its
+//   body has no branch.
+//
+// Nothing else changes: the copy does what the loop does, up to an abort
+// nothing can tell apart (03 §09.05).
+
+// The most statements a loop's body may have to be copied.
+let loopLimit(): usize { return 64; }
+
+// Runs the pass over every function of the module.
+export let loops(types: Vec<TypeDef>, mut function: IrFunction, mut remarks: Vec<Remark>): unit {
+  let mut header = 0usize;
+
+  while (header < Vec.len(function.blocks)) {
+    let found = countedLoop(function, header);
+
+    if (found is .Some(counted)) {
+      let loc = function.blocks[header].terminator.loc;
+
+      match (copyLoop(types, mut function, counted)) {
+        | Ok { value } => {
+            let (message, checks) = value;
+            let mut item = makeRemark("loops", true, function.symbol, message, loc);
+            item.provenChecks = checks;
+            Vec.push(mut remarks, move item);
+          }
+        | Err { error } => {
+            Vec.push(mut remarks, makeRemark("loops", false, function.symbol, "loop left as written: {error}", loc));
+          }
+      };
+    }
+
+    header += 1;
+  }
+}
+
+// The loop whose header is block `header`, when it has the counted form.
+let countedLoop(function: IrFunction, header: usize): Option<CountedLoop> {
+  if (Vec.len(function.blocks[header].statements) != 1) {
+    return Option.None;
+  }
+
+  let parts = assignParts(function.blocks[header].statements[0].kind) |> try;
+  let (tested, rvalue) = parts;
+  let compared = compareParts(rvalue) |> try;
+  let (op, left, bound) = compared;
+
+  if (!(op is .Lt)) {
+    return Option.None;
+  }
+
+  let counterPlace = copyPlace(left) |> try;
+  let branched = branchParts(function.blocks[header].terminator.kind) |> try;
+  let (condition, then, otherwise) = branched;
+  let conditionPlace = copyPlace(condition) |> try;
+  let testLocal = bareLocal(tested) |> try;
+  let conditionLocal = bareLocal(conditionPlace) |> try;
+
+  if (conditionLocal != testLocal) {
+    return Option.None;
+  }
+
+  let counter = bareLocal(counterPlace) |> try;
+
+  // The back edge comes from a block the body reaches; the entry doesn't.
+  let inside = reachedFrom(function, then, header);
+  let sources = predecessors(function, u32.fromLossy(header));
+  let mut entries: Vec<usize> = Vec.new();
+  let mut back = 0usize;
+
+  for (let source in sources) {
+    if (UnorderedSet.contains(inside, source)) {
+      back += 1;
+    }
+    else {
+      Vec.push(mut entries, source);
+    }
+  }
+
+  if (Vec.len(entries) != 1 || back != 1) {
+    return Option.None;
+  }
+
+  let preheader = entries[0];
+  let jump: View<TerminatorKind> = function.blocks[preheader].terminator.kind;
+
+  if (jump is .Goto { target }) {
+    if (usize.fromLossy(target) == header) {
+      return Option.Some {
+        value: CountedLoop {
+          header: header;
+          preheader: preheader;
+          counter: counter;
+          bound: bound;
+          exit: otherwise;
+          first: then;
+        };
+      };
+    }
+  }
+
+  return Option.None;
+}
+
+// The blocks reached from `start` without passing through `header`.
+let reachedFrom(function: IrFunction, start: u32, header: usize): UnorderedSet<usize> {
+  let mut seen: UnorderedSet<usize> = UnorderedSet.new();
+  let mut work: Vec<usize> = Vec.new();
+  Vec.push(mut work, usize.fromLossy(start));
+
+  while (Vec.len(work) > 0) {
+    let at = Vec.remove(mut work, Vec.len(work) - 1);
+
+    if (at != header) {
+      if (UnorderedSet.insert(mut seen, at)) {
+        let next = successors(function.blocks[at].terminator.kind);
+
+        for (let target in next) {
+          Vec.push(mut work, usize.fromLossy(target));
+        }
+      }
+    }
+  }
+
+  return seen;
+}
+
+// Whether the operand is the constant 1.
+let isOne(operand: Operand): bool {
+  if (operand is .Const { value: constant }) {
+    if (constant is .Int { value: number, kind: _ }) {
+      return number == 1i128;
+    }
+  }
+
+  return false;
+}
+
+// Whether the operand is a copy of `counter`, whole.
+let copiesLocal(operand: Operand, counter: u32): bool {
+  if (copyPlace(operand) is .Some(read)) {
+    return isBareLocal(read, counter);
+  }
+
+  return false;
+}
+
+// Whether `statement` is `counter = add counter, 1`.
+let increments(statement: IrStatement, counter: u32): bool {
+  let .Some { value: parts } = assignParts(statement.kind) else { return false; };
+  let (place, rvalue) = parts;
+
+  if (!isBareLocal(place, counter)) {
+    return false;
+  }
+
+  if (rvalue is .Binary { op, left, right }) {
+    if (op is .Add) {
+      return copiesLocal(left, counter) && isOne(right);
+    }
+  }
+
+  return false;
+}
+
+// The blocks whose terminator may go to `target`.
+let predecessors(function: IrFunction, target: u32): Vec<usize> {
+  let mut found: Vec<usize> = Vec.new();
+
+  for (let index in 0..Vec.len(function.blocks)) {
+    let next = successors(function.blocks[index].terminator.kind);
+    let mut hit = false;
+
+    for (let successor in next) {
+      if (successor == target) {
+        hit = true;
+      }
+    }
+
+    if (hit) {
+      Vec.push(mut found, index);
+    }
+  }
+
+  return found;
+}
+
+// Whether `body` has a block `index`.
+let hasBlock(body: Vec<BodyBlock>, index: usize): bool {
+  for (let entry in body) {
+    if (entry.index == index) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// The body block at `at`, entered from block `source`; `Err` names what
+// keeps the loop from being copied.
+let bodyStep(function: IrFunction, found: CountedLoop, body: Vec<BodyBlock>, at: u32, source: usize): Result<BodyBlock, String> {
+  let index = usize.fromLossy(at);
+
+  if (index == found.header || hasBlock(body, index)) {
+    return Result.Err { error: String.from("its body loops inside") };
+  }
+
+  let entered = predecessors(function, at);
+
+  if (!(Vec.len(entered) == 1 && entered[0] == source)) {
+    return Result.Err { error: String.from("its body is entered from elsewhere") };
+  }
+
+  let kind: View<TerminatorKind> = function.blocks[index].terminator.kind;
+
+  if (kind is .Goto { target }) {
+    return Result.Ok { value: BodyBlock { index: index; end: LoopsEnd.Next { block: target } } };
+  }
+
+  if (kind is .Branch { condition: _, then, otherwise }) {
+    if (aborts(function, then)) {
+      return Result.Ok {
+        value: BodyBlock { index: index; end: LoopsEnd.Check { abort: then; next: otherwise } };
+      };
+    }
+
+    return Result.Err { error: String.from("its body branches") };
+  }
+
+  if (kind is .Call { callee: _, args: _, destination: _, next: _ }) {
+    return Result.Err { error: String.from("its body has a call") };
+  }
+
+  return Result.Err { error: String.from("its body branches") };
+}
+
+// The body's blocks in order, from the header's `first` to the block that
+// jumps back to it, in `body`; `Some` names why the loop can't be copied.
+let bodyBlocks(function: IrFunction, found: CountedLoop, mut body: Vec<BodyBlock>): Option<String> {
+  let header = u32.fromLossy(found.header);
+  let mut at = found.first;
+  let mut source = found.header;
+  let mut finished = false;
+
+  while (!finished) {
+    match (bodyStep(function, found, body, at, source)) {
+      | Err { error } => {
+          return Option.Some { value: error };
+        }
+      | Ok { value: block } => {
+          let index = block.index;
+          let ending = block.end;
+          Vec.push(mut body, BodyBlock { index: index; end: ending });
+          source = index;
+
+          if (ending is .Next { block: target }) {
+          at = target;
+          finished = target == header;
+        }
+        else if (ending is .Check { abort: _, next }) {
+          at = next;
+        }
+        }
+    };
+  }
+
+  return Option.None;
+}
+
+let notStepped(): String { return String.from("its counter isn't stepped by one at its end"); }
+
+// Whether the assignment reads `counter`: through its place's projections
+// or its operands.
+let readsCounter(place: IrPlace, rvalue: Rvalue, counter: u32): bool {
+  if (Vec.len(place.projections) > 0 && mentionsLocal(place, counter)) {
+    return true;
+  }
+
+  let operands = rvalueOperands(rvalue);
+
+  for (let operand in operands) {
+    if (readPlace(operand) is .Some(read)) {
+      if (mentionsLocal(read, counter)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+// Looks at one body block for `stepAtEnd`; whether the counter is stepped
+// twice or in another way.
+let scanStepBlock(block: IrBlock, index: usize, counter: u32, mut step: Option<(usize, usize)>, mut readAfter: bool): bool {
+  for (let s in 0..Vec.len(block.statements)) {
+    let statement: View<IrStatement> = block.statements[s];
+
+    if (assignParts(statement.kind) is .Some((place, rvalue))) {
+      let reads = readsCounter(place, rvalue, counter);
+
+      if (isBareLocal(place, counter)) {
+        if (Option.isSome(step) || !increments(statement, counter)) {
+          return true;
+        }
+
+        step = Option.Some { value: (index, s) };
+      }
+      else if (Option.isSome(step) && reads) {
+        readAfter = true;
+      }
+    }
+  }
+
+  if (branchCondition(block.terminator.kind) is .Some(condition)) {
+    if (copyPlace(condition) is .Some(place)) {
+      if (Option.isSome(step) && mentionsLocal(place, counter)) {
+        readAfter = true;
+      }
+    }
+  }
+
+  return false;
+}
+
+// Moves the body's one step of `counter` to its end, when nothing after
+// the step reads it: a chain's loop steps its index right after taking
+// the element (03 §09.04). `Some` names why it can't.
+let stepAtEnd(mut function: IrFunction, body: Vec<BodyBlock>, counter: u32): Option<String> {
+  let mut step: Option<(usize, usize)> = Option.None;
+  let mut readAfter = false;
+
+  for (let entry in body) {
+    if (scanStepBlock(function.blocks[entry.index], entry.index, counter, mut step, mut readAfter)) {
+      return Option.Some { value: notStepped() };
+    }
+  }
+
+  let .Some { value: located } = step else { return Option.Some { value: notStepped() }; };
+
+  if (readAfter) {
+    return Option.Some { value: notStepped() };
+  }
+
+  let (block, at) = located;
+  let mut latch = block;
+
+  if (Vec.len(body) > 0) {
+    latch = body[Vec.len(body) - 1].index;
+  }
+
+  let statement = Vec.remove(mut function.blocks[block].statements, at);
+  Vec.push(mut function.blocks[latch].statements, move statement);
+
+  return Option.None;
+}
+
+// Whether block `index` does nothing but abort.
+let aborts(function: IrFunction, index: u32): bool {
+  let at = usize.fromLossy(index);
+
+  if (Vec.len(function.blocks[at].statements) == 0) {
+    let ending: View<TerminatorKind> = function.blocks[at].terminator.kind;
+
+    if (ending is .Abort { kind: _ }) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// Whether block `block` aborts on a failed bounds check.
+let isBoundsAbort(function: IrFunction, block: u32): bool {
+  let ending: View<TerminatorKind> = function.blocks[usize.fromLossy(block)].terminator.kind;
+
+  if (ending is .Abort { kind: reason }) {
+    return reason is .Bounds { index: _, length: _ };
+  }
+
+  return false;
+}
+
+// Whether block `block` aborts on an overflow.
+let isOverflowAbort(function: IrFunction, block: u32): bool {
+  let ending: View<TerminatorKind> = function.blocks[usize.fromLossy(block)].terminator.kind;
+
+  if (ending is .Abort { kind: reason }) {
+    return reason is .Overflow;
+  }
+
+  return false;
+}
+
+// Whether the local was assigned exactly once as a whole.
+let assignedOnce(assigned: UnorderedMap<u32, usize>, local: u32): bool {
+  if (UnorderedMap.get(assigned, local) is .Some(count)) {
+    return count == 1;
+  }
+
+  return false;
+}
+
+// Whether the place mentions a local of `written`.
+let mentionsWritten(place: IrPlace, written: UnorderedSet<u32>): bool {
+  let locals = mentioned(place);
+
+  for (let local in locals) {
+    if (UnorderedSet.contains(written, local)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// Tries to copy the loop `found`; the remark's message and the abort blocks
+// whose bounds checks the copy proved, or why not.
+let copyLoop(types: Vec<TypeDef>, mut function: IrFunction, found: CountedLoop): Result<(String, Vec<u32>), String> {
+  let mut body: Vec<BodyBlock> = Vec.new();
+
+  if (bodyBlocks(function, found, mut body) is .Some(why)) {
+    return Result.Err { error: why.clone() };
+  }
+
+  let mut statements = 0usize;
+
+  for (let entry in body) {
+    statements += Vec.len(function.blocks[entry.index].statements);
+  }
+
+  let limit = loopLimit();
+
+  if (statements > limit) {
+    return Result.Err {
+      error: "its body has {statements} statements, over the size limit of {limit}";
+    };
+  }
+
+  if (stepAtEnd(mut function, body, found.counter) is .Some(why)) {
+    return Result.Err { error: why.clone() };
+  }
+
+  let assigned = assignments(types, function);
+
+  let mut facts = LoopsFacts {
+    written: UnorderedSet.new();
+    stored: Vec.new();
+    counters: UnorderedSet.new();
+  };
+
+  if (bodyFacts(types, function, body, found, assigned, mut facts) is .Some(why)) {
+    return Result.Err { error: why.clone() };
+  }
+
+  if (copyPlace(found.bound) is .Some(place)) {
+    if (mentionsWritten(place, facts.written)) {
+      return Result.Err { error: String.from("its bound changes in its body") };
+    }
+  }
+
+  let taken = addressTaken(function);
+  forwardFields(types, mut function, body, facts, assigned, taken);
+
+  // Statements that don't change in the body, in order.
+  let mut hoisted: Vec<(usize, usize)> = Vec.new();
+  let mut moved: UnorderedSet<u32> = UnorderedSet.new();
+
+  for (let entry in body) {
+    let count = Vec.len(function.blocks[entry.index].statements);
+
+    for (let s in 0..count) {
+      let local = hoistedLocal(types, function, entry.index, s, facts, assigned, moved, taken);
+
+      if (local is .Some(target)) {
+        Vec.push(mut hoisted, (entry.index, s));
+        let _ = UnorderedSet.insert(mut moved, target);
+      }
+    }
+  }
+
+  // Bounds checks whose index is the counter and whose length is known
+  // before the loop. Their abort blocks, which the original loop alone
+  // reaches after the rewrite; the pass only adds blocks, so their numbers
+  // stay.
+  let mut provenBlocks: Vec<usize> = Vec.new();
+  let mut provenLengths: Vec<Operand> = Vec.new();
+  let mut provenAborts: Vec<u32> = Vec.new();
+
+  for (let entry in body) {
+    if (provenSite(types, function, entry, facts, moved, taken) is .Some((length, abort))) {
+      Vec.push(mut provenBlocks, entry.index);
+      Vec.push(mut provenLengths, length.clone());
+      Vec.push(mut provenAborts, abort);
+    }
+  }
+
+  let mut checked: UnorderedSet<usize> = UnorderedSet.new();
+
+  for (let block in provenBlocks) {
+    let _ = UnorderedSet.insert(mut checked, block);
+  }
+
+  let mut delayed: Option<Delayed> = Option.None;
+  let kept = delayedCheck(function, body, checked, mut delayed);
+
+  if (Vec.len(provenBlocks) == 0 && Vec.len(hoisted) == 0 && Option.isNone(delayed)) {
+    if (kept is .Some(why)) {
+      return Result.Err { error: why.clone() };
+    }
+
+    return Result.Err { error: String.from("nothing in it is known before it") };
+  }
+
+  let hoistedCount = Vec.len(hoisted);
+  let provenCount = Vec.len(provenBlocks);
+  let delays = Option.isSome(delayed);
+  rewrite(mut function, found, body, hoisted, provenBlocks, provenLengths, delayed);
+
+  let mut head = String.from("");
+
+  if (provenCount == 0 && !delays) {
+    head = "loop kept, {hoistedCount} statements moved before it";
+  }
+  else {
+    head = "loop copied: {provenCount} bounds checks tested once before it, {hoistedCount} statements moved before it";
+  }
+
+  let mut delayText = String.from("");
+
+  if (delays) {
+    delayText = String.from(", 1 overflow check recorded and tested after it");
+  }
+
+  let mut keptText = String.from("");
+
+  if (kept is .Some(why)) {
+    keptText = ", overflow checks kept: {why}";
+  }
+
+  let message = "{head}{delayText}{keptText}";
+
+  return Result.Ok { value: (message, provenAborts) };
+}
+
+// The local assigned by statement `s` of block `block` when it can move
+// before the loop: assigned once, no counter, and it can't trap while
+// everything it reads is fixed.
+let hoistedLocal(types: Vec<TypeDef>, function: IrFunction, block: usize, s: usize, facts: LoopsFacts, assigned: UnorderedMap<u32, usize>, moved: UnorderedSet<u32>, taken: UnorderedSet<u32>): Option<u32> {
+  let parts = assignParts(function.blocks[block].statements[s].kind) |> try;
+  let (place, rvalue) = parts;
+  let local = bareLocal(place) |> try;
+
+  if (!assignedOnce(assigned, local) || UnorderedSet.contains(facts.counters, local)) {
+    return Option.None;
+  }
+
+  if (speculable(types, function, rvalue, facts, moved, taken)) {
+    return Option.Some { value: local };
+  }
+
+  return Option.None;
+}
+
+// A bounds check of body block `entry` whose index is the counter and whose
+// length is known before the loop: the length and the abort block.
+let provenSite(types: Vec<TypeDef>, function: IrFunction, entry: BodyBlock, facts: LoopsFacts, moved: UnorderedSet<u32>, taken: UnorderedSet<u32>): Option<(Operand, u32)> {
+  let .Check { abort, next: _ } = entry.end else { return Option.None; };
+
+  if (!isBoundsAbort(function, abort)) {
+    return Option.None;
+  }
+
+  let condition = branchCondition(function.blocks[entry.index].terminator.kind) |> try;
+  let conditionPlace = copyPlace(condition) |> try;
+  let count = Vec.len(function.blocks[entry.index].statements);
+
+  if (count == 0) {
+    return Option.None;
+  }
+
+  let parts = assignParts(function.blocks[entry.index].statements[count - 1].kind) |> try;
+  let (tested, rvalue) = parts;
+  let compared = compareParts(rvalue) |> try;
+  let (op, left, length) = compared;
+
+  if (!(op is .Ge)) {
+    return Option.None;
+  }
+
+  let indexPlace = copyPlace(left) |> try;
+  let testLocal = bareLocal(tested) |> try;
+  let conditionLocal = bareLocal(conditionPlace) |> try;
+  let indexLocal = bareLocal(indexPlace) |> try;
+
+  if (testLocal != conditionLocal || !UnorderedSet.contains(facts.counters, indexLocal)) {
+    return Option.None;
+  }
+
+  if (knownLength(types, function, length, facts, moved, taken)) {
+    return Option.Some { value: (length, abort) };
+  }
+
+  return Option.None;
+}
+
+// Whether a bounds check's length is known before the loop.
+let knownLength(types: Vec<TypeDef>, function: IrFunction, length: Operand, facts: LoopsFacts, moved: UnorderedSet<u32>, taken: UnorderedSet<u32>): bool {
+  if (length is .Const { value: _ }) {
+    return true;
+  }
+
+  if (copyPlace(length) is .Some(place)) {
+    return invariant(types, function, place, facts, moved, taken);
+  }
+
+  return false;
+}
+
+// The copy's overflow check that can wait until the loop ends (04 §11.04):
+// it is the only check left in the copy, and no result that may have
+// wrapped becomes an index, a divisor, a shift, a length or a branch, or
+// is carried to the next iteration. `site` is set when the copy has one
+// overflow check to delay; `Some` names why the checks stay.
+let delayedCheck(function: IrFunction, body: Vec<BodyBlock>, checked: UnorderedSet<usize>, mut site: Option<Delayed>): Option<String> {
+  let mut checkedResults: UnorderedSet<u32> = UnorderedSet.new();
+
+  for (let entry in body) {
+    collectChecked(function, entry.index, mut checkedResults);
+  }
+
+  let mut sites: Vec<Delayed> = Vec.new();
+  let mut tainted: UnorderedSet<u32> = UnorderedSet.new();
+  let mut other = false;
+
+  for (let entry in body) {
+    if (uncheckedCheck(entry, checked) is .Some(abort)) {
+      let delay = delayable(function, entry.index, abort, checkedResults);
+
+      if (delay is .Some(local)) {
+        let _ = UnorderedSet.insert(mut tainted, local);
+        Vec.push(mut sites, Delayed { block: entry.index; abort: abort });
+      }
+      else {
+        other = true;
+      }
+    }
+  }
+
+  if (Vec.len(sites) == 0) {
+    return Option.None;
+  }
+
+  if (other) {
+    return Option.Some { value: String.from("another check in it may abort first") };
+  }
+
+  // Which of two checks failed first needs the iteration each failed in,
+  // and keeping the earliest costs more than the checks on x86-64 without
+  // SSE4.1 (07 §16.01 "Not vectorized").
+  if (Vec.len(sites) > 1) {
+    let count = Vec.len(sites);
+
+    return Option.Some {
+      value: "it has {count} of them, and finding the first that failed costs more than the checks";
+    };
+  }
+
+  // A wrapped result may reach later iterations through a local or an
+  // element, so the taint runs to a fixed point.
+  if (taintReach(function, body, mut tainted) is .Some(why)) {
+    return Option.Some { value: why.clone() };
+  }
+
+  // A local read before the body assigns it holds the last iteration's
+  // value. When that value may have wrapped, as a running sum's does, the
+  // loop can't be vectorized, so delaying its checks only adds work.
+  let mut assigned: UnorderedSet<u32> = UnorderedSet.new();
+
+  for (let entry in body) {
+    if (carriedInBlock(function, entry.index, tainted, mut assigned)) {
+      return Option.Some {
+        value: String.from("a result that may have wrapped is carried to the next iteration");
+      };
+    }
+  }
+
+  site = Option.Some { value: Vec.remove(mut sites, Vec.len(sites) - 1) };
+
+  return Option.None;
+}
+
+// Adds the locals that block `index` assigns from `checked` operations.
+let collectChecked(function: IrFunction, index: usize, mut found: UnorderedSet<u32>): unit {
+  for (let s in 0..Vec.len(function.blocks[index].statements)) {
+    if (assignParts(function.blocks[index].statements[s].kind) is .Some((place, rvalue))) {
+      if (rvalue is .Checked { op: _, left: _, right: _ }) {
+        if (bareLocal(place) is .Some(local)) {
+          let _ = UnorderedSet.insert(mut found, local);
+        }
+      }
+    }
+  }
+}
+
+// The abort block of a check body block that the bounds tests don't cover.
+let uncheckedCheck(entry: BodyBlock, checked: UnorderedSet<usize>): Option<u32> {
+  let .Check { abort, next: _ } = entry.end else { return Option.None; };
+
+  if (UnorderedSet.contains(checked, entry.index)) {
+    return Option.None;
+  }
+
+  return Option.Some { value: abort };
+}
+
+// The local `r` when the place is `r.1`, a checked result's flag.
+let flagOf(place: IrPlace): Option<u32> {
+  let root: View<Root> = place.root;
+
+  if (root is .Local { index }) {
+    if (Vec.len(place.projections) == 1) {
+      let first: View<IrProjection> = place.projections[0];
+
+      if (first is .Field { index: field }) {
+        if (field == 1) {
+          return Option.Some { value: index };
+        }
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// The checked result a body block's overflow check tests, when it is one
+// the copy can delay.
+let delayable(function: IrFunction, block: usize, abort: u32, checkedResults: UnorderedSet<u32>): Option<u32> {
+  if (!isOverflowAbort(function, abort)) {
+    return Option.None;
+  }
+
+  let condition = branchCondition(function.blocks[block].terminator.kind) |> try;
+  let place = copyPlace(condition) |> try;
+  let local = flagOf(place) |> try;
+
+  if (UnorderedSet.contains(checkedResults, local)) {
+    return Option.Some { value: local };
+  }
+
+  return Option.None;
+}
+
+// Whether the place reads a wrapped result: a tainted local, or, once an
+// element may hold one, anything read through an index or a pointer.
+let placeReads(place: IrPlace, tainted: UnorderedSet<u32>, memory: bool): bool {
+  let root: View<Root> = place.root;
+
+  if (root is .Local { index }) {
+    if (UnorderedSet.contains(tainted, index)) {
+      return true;
+    }
+
+    if (memory) {
+      for (let projection in place.projections) {
+        if (projection is .Index { local: _ } || projection is .Deref) {
+          return true;
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
+// Whether the place is indexed by a tainted local.
+let placeIndexes(place: IrPlace, tainted: UnorderedSet<u32>): bool {
+  for (let projection in place.projections) {
+    if (projection is .Index { local }) {
+      if (UnorderedSet.contains(tainted, local)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+// What one assignment does to the taint; `Some` names a use that keeps the
+// check from being delayed.
+let taintStatement(place: IrPlace, rvalue: Rvalue, mut tainted: UnorderedSet<u32>, mut memory: bool): Option<String> {
+  if (placeIndexes(place, tainted)) {
+    return Option.Some { value: String.from("a result that may have wrapped is an index") };
+  }
+
+  let mut read = false;
+  let mut index = false;
+  let operands = rvalueOperands(rvalue);
+
+  for (let operand in operands) {
+    if (readPlace(operand) is .Some(source)) {
+      if (placeReads(source, tainted, memory)) {
+        read = true;
+      }
+
+      if (placeIndexes(source, tainted)) {
+        index = true;
+      }
+    }
+  }
+
+  if (rvalue is .MakeSlice { kind: _, start, length: _ }) {
+    if (placeIndexes(start, tainted) || placeReads(start, tainted, memory)) {
+      index = true;
+    }
+  }
+
+  if (index) {
+    return Option.Some { value: String.from("a result that may have wrapped is an index") };
+  }
+
+  if (read) {
+    if (rvalue is .Binary { op, left: _, right: _ }) {
+      if (op is .Div || op is .Rem || op is .Shl || op is .Shr) {
+        return Option.Some {
+          value: String.from("a result that may have wrapped is a divisor or a shift");
+        };
+      }
+    }
+
+    if (rvalue is .Length { operand: _ } || rvalue is .MakeSlice { kind: _, start: _, length: _ } || rvalue is .Column { row: _, column: _, columns: _, capacity: _ }) {
+      return Option.Some { value: String.from("a result that may have wrapped is a length") };
+    }
+
+    if (bareLocal(place) is .Some(local)) {
+      let _ = UnorderedSet.insert(mut tainted, local);
+    }
+    else {
+      memory = true;
+    }
+  }
+
+  return Option.None;
+}
+
+// Runs the taint of block `index`'s assignments.
+let taintBlock(function: IrFunction, index: usize, mut tainted: UnorderedSet<u32>, mut memory: bool): Option<String> {
+  for (let s in 0..Vec.len(function.blocks[index].statements)) {
+    if (assignParts(function.blocks[index].statements[s].kind) is .Some((place, rvalue))) {
+      let verdict = taintStatement(place, rvalue, mut tainted, mut memory);
+
+      if (verdict is .Some(why)) {
+        return Option.Some { value: why.clone() };
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// The taint of the wrapped results, to a fixed point; `Some` names a use
+// that keeps the check from being delayed.
+let taintReach(function: IrFunction, body: Vec<BodyBlock>, mut tainted: UnorderedSet<u32>): Option<String> {
+  let mut memory = false;
+  let mut changed = true;
+
+  while (changed) {
+    let before = UnorderedSet.len(tainted);
+    let beforeMemory = memory;
+
+    for (let entry in body) {
+      let verdict = taintBlock(function, entry.index, mut tainted, mut memory);
+
+      if (verdict is .Some(why)) {
+        return Option.Some { value: why.clone() };
+      }
+    }
+
+    changed = UnorderedSet.len(tainted) != before || memory != beforeMemory;
+  }
+
+  return Option.None;
+}
+
+// Whether an operand of the rvalue is a tainted local not yet assigned in
+// this iteration.
+let carriesTaint(rvalue: Rvalue, tainted: UnorderedSet<u32>, assigned: UnorderedSet<u32>): bool {
+  let operands = rvalueOperands(rvalue);
+
+  for (let operand in operands) {
+    if (readPlace(operand) is .Some(read)) {
+      let root: View<Root> = read.root;
+
+      if (root is .Local { index }) {
+        if (UnorderedSet.contains(tainted, index) && !UnorderedSet.contains(assigned, index)) {
+          return true;
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
+// Whether block `index` reads a tainted local before the body assigns it.
+let carriedInBlock(function: IrFunction, index: usize, tainted: UnorderedSet<u32>, mut assigned: UnorderedSet<u32>): bool {
+  for (let s in 0..Vec.len(function.blocks[index].statements)) {
+    if (assignParts(function.blocks[index].statements[s].kind) is .Some((place, rvalue))) {
+      if (carriesTaint(rvalue, tainted, assigned)) {
+        return true;
+      }
+
+      if (bareLocal(place) is .Some(local)) {
+        let _ = UnorderedSet.insert(mut assigned, local);
+      }
+    }
+  }
+
+  return false;
+}
+
+// What the operands a record was built from are, when the record is a local
+// built from an aggregate or from a copy or move of one that was.
+let builtParts(rvalue: Rvalue, parts: UnorderedMap<u32, Vec<Operand>>): Option<Vec<Operand>> {
+  if (rvalue is .Aggregate { kind: _, operands }) {
+    return Option.Some { value: operands.clone() };
+  }
+
+  if (rvalue is .Use { operand }) {
+    if (readPlace(operand) is .Some(source)) {
+      if (bareLocal(source) is .Some(local)) {
+        if (UnorderedMap.get(parts, local) is .Some(found)) {
+          return Option.Some { value: found.clone() };
+        }
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// The part `field` of the record local `local`, when it was built.
+let partOf(parts: UnorderedMap<u32, Vec<Operand>>, local: u32, field: u32): Option<Operand> {
+  if (UnorderedMap.get(parts, local) is .Some(operands)) {
+    let at = usize.fromLossy(field);
+
+    if (at < Vec.len(operands)) {
+      return Option.Some { value: operands[at].clone() };
+    }
+  }
+
+  return Option.None;
+}
+
+// The local and field of a place `local.field…`.
+let fieldOfLocal(place: IrPlace): Option<(u32, u32)> {
+  let root: View<Root> = place.root;
+
+  if (root is .Local { index }) {
+    if (Vec.len(place.projections) > 0) {
+      let first: View<IrProjection> = place.projections[0];
+
+      if (first is .Field { index: field }) {
+        return Option.Some { value: (index, field) };
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// The operand `source`, a part of a record, in place of a read of that
+// field `place` of `operand`, when `source` is fixed in the body.
+let forwardFrom(types: Vec<TypeDef>, function: IrFunction, source: Operand, place: IrPlace, facts: LoopsFacts, taken: UnorderedSet<u32>, operand: Operand): Operand {
+  let none: UnorderedSet<u32> = UnorderedSet.new();
+
+  if (!knownLength(types, function, source, facts, none, taken)) {
+    return operand.clone();
+  }
+
+  let mut rest: Vec<IrProjection> = Vec.new();
+
+  for (let at in 1..Vec.len(place.projections)) {
+    Vec.push(mut rest, place.projections[at].clone());
+  }
+
+  if (copyPlace(source) is .Some(origin)) {
+    let mut projections: Vec<IrProjection> = Vec.new();
+
+    for (let projection in origin.projections) {
+      Vec.push(mut projections, projection.clone());
+    }
+
+    Vec.extend(mut projections, move rest);
+
+    return Operand.Copy { place: IrPlace { root: origin.root.clone(); projections: projections } };
+  }
+
+  if (Vec.len(rest) == 0) {
+    return source.clone();
+  }
+
+  return operand.clone();
+}
+
+// What a read of a field of a record built in the body reads instead.
+let forwardOne(types: Vec<TypeDef>, function: IrFunction, operand: Operand, parts: UnorderedMap<u32, Vec<Operand>>, facts: LoopsFacts, taken: UnorderedSet<u32>): Operand {
+  if (copyPlace(operand) is .Some(place)) {
+    if (fieldOfLocal(place) is .Some(at)) {
+      let (local, field) = at;
+
+      if (partOf(parts, local, field) is .Some(source)) {
+        return forwardFrom(types, function, source, place, facts, taken, operand);
+      }
+    }
+  }
+
+  return operand.clone();
+}
+
+// The statement `s` of block `block` with its reads forwarded, or `None`
+// when it isn't an assignment.
+let forwardedKind(types: Vec<TypeDef>, function: IrFunction, block: usize, s: usize, parts: UnorderedMap<u32, Vec<Operand>>, facts: LoopsFacts, taken: UnorderedSet<u32>): Option<StatementKind> {
+  let pair = assignParts(function.blocks[block].statements[s].kind) |> try;
+  let (place, rvalue) = pair;
+  let operands = rvalueOperands(rvalue);
+  let mut forwarded: Vec<Operand> = Vec.new();
+
+  for (let operand in operands) {
+    Vec.push(mut forwarded, forwardOne(types, function, operand, parts, facts, taken));
+  }
+
+  let rebuilt = withRvalueOperands(rvalue, forwarded);
+
+  return Option.Some { value: StatementKind.Assign { place: place; value: rebuilt } };
+}
+
+// Adds the operands an assignment builds its local from, when the function
+// assigns it once.
+let rememberParts(assignment: (IrPlace, Rvalue), assigned: UnorderedMap<u32, usize>, mut parts: UnorderedMap<u32, Vec<Operand>>): unit {
+  if (assignment is (place, rvalue)) {
+    if (bareLocal(place) is .Some(target)) {
+      if (assignedOnce(assigned, target)) {
+        let built = builtParts(rvalue, parts);
+
+        if (built is .Some(operands)) {
+          let _ = UnorderedMap.insert(mut parts, target, operands.clone());
+        }
+      }
+    }
+  }
+}
+
+// Reads of a record's field in the body read the operand the record was
+// built from, when that operand doesn't change in the body: a row view's
+// buffer and capacity become the table's own (02 §07.02). The record is a
+// local the function assigns once, in the body, from an aggregate or a
+// copy or move of one.
+let forwardFields(types: Vec<TypeDef>, mut function: IrFunction, body: Vec<BodyBlock>, facts: LoopsFacts, assigned: UnorderedMap<u32, usize>, taken: UnorderedSet<u32>): unit {
+  let mut parts: UnorderedMap<u32, Vec<Operand>> = UnorderedMap.new();
+
+  for (let entry in body) {
+    for (let s in 0..Vec.len(function.blocks[entry.index].statements)) {
+      if (assignParts(function.blocks[entry.index].statements[s].kind) is .Some(pair)) {
+        rememberParts(pair, assigned, mut parts);
+      }
+    }
+  }
+
+  if (UnorderedMap.len(parts) == 0) {
+    return;
+  }
+
+  for (let entry in body) {
+    let count = Vec.len(function.blocks[entry.index].statements);
+
+    for (let s in 0..count) {
+      let kind = forwardedKind(types, function, entry.index, s, parts, facts, taken);
+
+      if (kind is .Some(rebuilt)) {
+        function.blocks[entry.index].statements[s].kind = rebuilt.clone();
+      }
+    }
+  }
+}
+
+// The local a place's root is, when it is one.
+let rootLocal(place: IrPlace): Option<u32> {
+  let root: View<Root> = place.root;
+
+  if (root is .Local { index }) {
+    return Option.Some { value: index };
+  }
+
+  return Option.None;
+}
+
+// Adds what one statement assigns to `counts`.
+let countStatement(types: Vec<TypeDef>, function: IrFunction, kind: StatementKind, mut counts: UnorderedMap<u32, usize>): unit {
+  if (kind is .Assign { place, value: _ }) {
+    if (rootLocal(place) is .Some(local)) {
+      let mut weight = 0usize;
+
+      if (Vec.len(place.projections) == 0) {
+        weight = 1;
+      }
+      else if (changesLocal(types, function, place)) {
+        weight = 2;
+      }
+
+      bumpCount(mut counts, local, weight);
+    }
+  }
+  else {
+    let places = statementPlaces(kind);
+
+    for (let place in places) {
+      if (rootLocal(place) is .Some(local)) {
+        bumpCount(mut counts, local, 2);
+      }
+    }
+  }
+}
+
+// How often each local is assigned as a whole, a call's result counting
+// as two (never moved). A store through a pointer or into a buffer's slot
+// changes memory the local reaches, not the local.
+let assignments(types: Vec<TypeDef>, function: IrFunction): UnorderedMap<u32, usize> {
+  let mut counts: UnorderedMap<u32, usize> = UnorderedMap.new();
+
+  for (let at in 0..usize.fromLossy(function.params)) {
+    let _ = UnorderedMap.insert(mut counts, u32.fromLossy(at), 2usize);
+  }
+
+  for (let block in function.blocks) {
+    for (let statement in block.statements) {
+      countStatement(types, function, statement.kind, mut counts);
+    }
+
+    let ending: View<TerminatorKind> = block.terminator.kind;
+
+    if (ending is .Call { callee: _, args: _, destination, next: _ }) {
+      if (destination is .Some(place)) {
+        if (rootLocal(place) is .Some(local)) {
+          bumpCount(mut counts, local, 2);
+        }
+      }
+    }
+  }
+
+  return counts;
+}
+
+// Whether the body's assignment copies a counter.
+let copiesCounter(rvalue: Rvalue, facts: LoopsFacts): bool {
+  if (rvalue is .Use { operand }) {
+    if (copyPlace(operand) is .Some(read)) {
+      if (bareLocal(read) is .Some(source)) {
+        return UnorderedSet.contains(facts.counters, source);
+      }
+    }
+  }
+
+  return false;
+}
+
+// Whether the list holds the type.
+let hasType(list: Vec<IrType>, ty: IrType): bool {
+  for (let entry in list) {
+    if (entry == ty) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// Whether the place's last projection is an index.
+let endsInIndex(place: IrPlace): bool {
+  let count = Vec.len(place.projections);
+
+  if (count == 0) {
+    return false;
+  }
+
+  let last: View<IrProjection> = place.projections[count - 1];
+
+  return last is .Index { local: _ };
+}
+
+// What one body statement writes; `Some` names what the pass doesn't
+// handle.
+let factsStatement(types: Vec<TypeDef>, function: IrFunction, statement: IrStatement, assigned: UnorderedMap<u32, usize>, mut facts: LoopsFacts): Option<String> {
+  let .Some { value: parts } = assignParts(statement.kind) else {
+    return Option.Some { value: String.from("its body does more than assign") };
+  };
+
+  let (place, rvalue) = parts;
+
+  if (!allowed(rvalue)) {
+    return Option.Some { value: String.from("its body borrows, allocates or uses an atomic") };
+  }
+
+  if (bareLocal(place) is .Some(local)) {
+    let _ = UnorderedSet.insert(mut facts.written, local);
+
+    if (copiesCounter(rvalue, facts) && assignedOnce(assigned, local)) {
+      let _ = UnorderedSet.insert(mut facts.counters, local);
+    }
+
+    return Option.None;
+  }
+
+  if (!endsInIndex(place)) {
+    return Option.Some { value: String.from("its body writes a field") };
+  }
+
+  let mut leaves: Vec<IrType> = Vec.new();
+  let mut seen: Vec<u32> = Vec.new();
+  let stored = placeType(types, function, place);
+
+  if (stored is .Some(ty)) {
+    if (numbers(types, ty, mut leaves, mut seen)) {
+      for (let leaf in leaves) {
+        if (!hasType(facts.stored, leaf)) {
+          Vec.push(mut facts.stored, leaf.clone());
+        }
+      }
+
+      return Option.None;
+    }
+  }
+
+  return Option.Some { value: String.from("its body stores an element that isn't a number") };
+}
+
+// The body's writes and counter copies, in `facts`; `Some` names what the
+// pass doesn't handle.
+let bodyFacts(types: Vec<TypeDef>, function: IrFunction, body: Vec<BodyBlock>, found: CountedLoop, assigned: UnorderedMap<u32, usize>, mut facts: LoopsFacts): Option<String> {
+  let _ = UnorderedSet.insert(mut facts.counters, found.counter);
+
+  for (let entry in body) {
+    for (let s in 0..Vec.len(function.blocks[entry.index].statements)) {
+      let verdict = factsStatement(types, function, function.blocks[entry.index].statements[s], assigned, mut facts);
+
+      if (verdict is .Some(why)) {
+        return Option.Some { value: why.clone() };
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// The rvalues a body may compute: no borrow, allocation or atomic.
+let allowed(rvalue: Rvalue): bool {
+  return
+    rvalue is .Use { operand: _ }
+    || rvalue is .Binary { op: _, left: _, right: _ }
+    || rvalue is .Checked { op: _, left: _, right: _ }
+    || rvalue is .Unary { op: _, operand: _ }
+    || rvalue is .Compare { op: _, left: _, right: _ }
+    || rvalue is .Cast { kind: _, operand: _, target: _ }
+    || rvalue is .Aggregate { kind: _, operands: _ }
+    || rvalue is .Repeat { operand: _, count: _ }
+    || rvalue is .Length { operand: _ }
+    || rvalue is .MakeSlice { kind: _, start: _, length: _ }
+    || rvalue is .Column { row: _, column: _, columns: _, capacity: _ };
+}
+
+// Whether the operand can be computed before the loop: a constant, or a
+// copy of a place that is fixed.
+let speculableOperand(types: Vec<TypeDef>, function: IrFunction, operand: Operand, facts: LoopsFacts, moved: UnorderedSet<u32>, taken: UnorderedSet<u32>): bool {
+  return knownLength(types, function, operand, facts, moved, taken);
+}
+
+// Whether every operand is speculable.
+let speculableAll(types: Vec<TypeDef>, function: IrFunction, operands: Vec<Operand>, facts: LoopsFacts, moved: UnorderedSet<u32>, taken: UnorderedSet<u32>): bool {
+  for (let operand in operands) {
+    if (!speculableOperand(types, function, operand, facts, moved, taken)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+// Whether computing `rvalue` before the loop is safe: it can't trap, and
+// every place it reads is fixed.
+let speculable(types: Vec<TypeDef>, function: IrFunction, rvalue: Rvalue, facts: LoopsFacts, moved: UnorderedSet<u32>, taken: UnorderedSet<u32>): bool {
+  if (rvalue is .Use { operand }) {
+    return speculableOperand(types, function, operand, facts, moved, taken);
+  }
+
+  if (rvalue is .Unary { op: _, operand }) {
+    return speculableOperand(types, function, operand, facts, moved, taken);
+  }
+
+  if (rvalue is .Cast { kind: _, operand, target: _ }) {
+    return speculableOperand(types, function, operand, facts, moved, taken);
+  }
+
+  if (rvalue is .Length { operand }) {
+    return speculableOperand(types, function, operand, facts, moved, taken);
+  }
+
+  if (rvalue is .Binary { op, left, right }) {
+    if (op is .Div || op is .Rem || op is .Shl || op is .Shr) {
+      return false;
+    }
+
+    return
+      speculableOperand(types, function, left, facts, moved, taken)
+      && speculableOperand(types, function, right, facts, moved, taken);
+  }
+
+  if (rvalue is .Compare { op: _, left, right }) {
+    return
+      speculableOperand(types, function, left, facts, moved, taken)
+      && speculableOperand(types, function, right, facts, moved, taken);
+  }
+
+  if (rvalue is .Aggregate { kind: _, operands }) {
+    return speculableAll(types, function, operands, facts, moved, taken);
+  }
+
+  if (rvalue is .Repeat { operand, count: _ }) {
+    return speculableOperand(types, function, operand, facts, moved, taken);
+  }
+
+  // Address arithmetic: the start place isn't read.
+  if (rvalue is .MakeSlice { kind: _, start, length }) {
+    return
+      startFixed(types, function, start, facts, moved, taken)
+      && speculableOperand(types, function, length, facts, moved, taken);
+  }
+
+  if (rvalue is .Column { row: _, column: _, columns, capacity }) {
+    return
+      speculableOperand(types, function, columns, facts, moved, taken)
+      && speculableOperand(types, function, capacity, facts, moved, taken);
+  }
+
+  return false;
+}
+
+// Whether every local a slice's start place names is fixed.
+let startFixed(types: Vec<TypeDef>, function: IrFunction, start: IrPlace, facts: LoopsFacts, moved: UnorderedSet<u32>, taken: UnorderedSet<u32>): bool {
+  let locals = mentioned(start);
+
+  for (let local in locals) {
+    if (!invariant(types, function, IrPlace.ofLocal(local), facts, moved, taken)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+// Whether the type of a local the body assigns, and whose address is taken,
+// or a stored element type, holds a value of the type of `ty`.
+let storesInto(types: Vec<TypeDef>, function: IrFunction, ty: IrType, facts: LoopsFacts, taken: UnorderedSet<u32>): bool {
+  for (let stored in facts.stored) {
+    let mut seen: Vec<u32> = Vec.new();
+
+    if (containsType(types, ty, stored, mut seen)) {
+      return true;
+    }
+  }
+
+  // A whole local the body assigns may be what a pointer reaches.
+  let written = UnorderedSet.items(facts.written);
+
+  for (let local in written) {
+    let at = usize.fromLossy(local);
+
+    if (UnorderedSet.contains(taken, local) && at < Vec.len(function.locals)) {
+      let mut seen: Vec<u32> = Vec.new();
+
+      if (containsType(types, ty, function.locals[at].ty, mut seen)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+// Whether `place` holds the same value in every iteration: no local it
+// names is assigned in the body (or each was moved before it), and no
+// element store in the body has a type its value contains. Struck has no
+// pointer casts, so a store of an `f32` can't change a `usize`.
+let invariant(types: Vec<TypeDef>, function: IrFunction, place: IrPlace, facts: LoopsFacts, moved: UnorderedSet<u32>, taken: UnorderedSet<u32>): bool {
+  if (Option.isNone(rootLocal(place))) {
+    return false;
+  }
+
+  let locals = mentioned(place);
+
+  for (let local in locals) {
+    if (UnorderedSet.contains(facts.written, local) && !UnorderedSet.contains(moved, local)) {
+      return false;
+    }
+  }
+
+  if (Vec.len(place.projections) == 0) {
+    return true;
+  }
+
+  let .Some { value: ty } = placeType(types, function, place) else { return false; };
+
+  return !storesInto(types, function, ty, facts, taken);
+}
+
+// Locals whose address the function takes.
+let addressTaken(function: IrFunction): UnorderedSet<u32> {
+  let mut taken: UnorderedSet<u32> = UnorderedSet.new();
+
+  for (let block in function.blocks) {
+    for (let statement in block.statements) {
+      if (assignParts(statement.kind) is .Some((place, rvalue))) {
+        if (takenPlace(rvalue) is .Some(target)) {
+          if (rootLocal(target) is .Some(local)) {
+            let _ = UnorderedSet.insert(mut taken, local);
+          }
+        }
+      }
+    }
+  }
+
+  return taken;
+}
+
+// The place a borrow or a slice's start names.
+let takenPlace(rvalue: Rvalue): Option<IrPlace> {
+  if (rvalue is .Ref { mutable: _, place }) {
+    return Option.Some { value: place.clone() };
+  }
+
+  if (rvalue is .MakeSlice { kind: _, start, length: _ }) {
+    return Option.Some { value: start.clone() };
+  }
+
+  return Option.None;
+}
+
+let scalar(ty: IrType): bool {
+  return ty is .Bool || ty is .Char || ty is .Int { kind: _ } || ty is .Float { kind: _ };
+}
+
+// Whether every value in `ty`'s bytes is a number, `bool` or `char`; `ty`
+// and the types inside it go in `found`. A record, tuple or array of
+// numbers counts; a pointer or a union doesn't.
+let numbers(types: Vec<TypeDef>, ty: IrType, mut found: Vec<IrType>, mut seen: Vec<u32>): bool {
+  Vec.push(mut found, ty.clone());
+
+  if (scalar(ty)) {
+    return true;
+  }
+
+  if (ty is .Tuple { elements }) {
+    for (let part in elements) {
+      if (!numbers(types, part, mut found, mut seen)) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  if (ty is .Array { element, length: _ }) {
+    return numbers(types, element, mut found, mut seen);
+  }
+
+  if (ty is .Named { index }) {
+    return numbersNamed(types, index, mut found, mut seen);
+  }
+
+  return false;
+}
+
+// `numbers` for the named type `index`.
+let numbersNamed(types: Vec<TypeDef>, index: u32, mut found: Vec<IrType>, mut seen: Vec<u32>): bool {
+  if (hasSeen(seen, index)) {
+    return false;
+  }
+
+  Vec.push(mut seen, index);
+
+  if (Vec.get(types, usize.fromLossy(index)) is .Some(definition)) {
+    let kind: View<TypeDefKind> = definition.kind;
+
+    if (kind is .Record { fields }) {
+      for (let field in fields) {
+        if (!numbers(types, field.ty, mut found, mut seen)) {
+          return false;
+        }
+      }
+
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// Whether `seen` has the type index.
+let hasSeen(seen: Vec<u32>, index: u32): bool {
+  for (let entry in seen) {
+    if (entry == index) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// Whether a value of type `outer` holds a value of the scalar `inner`
+// anywhere in its own bytes.
+let containsType(types: Vec<TypeDef>, outer: IrType, inner: IrType, mut seen: Vec<u32>): bool {
+  if (outer == inner) {
+    return true;
+  }
+
+  if (outer is .Tuple { elements }) {
+    for (let part in elements) {
+      if (containsType(types, part, inner, mut seen)) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  if (outer is .Array { element, length: _ }) {
+    return containsType(types, element, inner, mut seen);
+  }
+
+  if (outer is .Named { index }) {
+    return containsNamed(types, index, inner, mut seen);
+  }
+
+  return false;
+}
+
+// `containsType` for the named type `index`.
+let containsNamed(types: Vec<TypeDef>, index: u32, inner: IrType, mut seen: Vec<u32>): bool {
+  if (hasSeen(seen, index)) {
+    return false;
+  }
+
+  Vec.push(mut seen, index);
+
+  let found = Vec.get(types, usize.fromLossy(index));
+
+  if (found is .Some(definition)) {
+    let kind: View<TypeDefKind> = definition.kind;
+
+    if (kind is .Record { fields }) {
+      for (let field in fields) {
+        if (containsType(types, field.ty, inner, mut seen)) {
+          return true;
+        }
+      }
+
+      return false;
+    }
+
+    if (kind is .Union { variants }) {
+      for (let variant in variants) {
+        for (let field in variant.fields) {
+          if (containsType(types, field.ty, inner, mut seen)) {
+            return true;
+          }
+        }
+      }
+
+      return false;
+    }
+  }
+
+  return true;
+}
+
+// What storing to the place `projections[..end]` is: 0 for an array, which
+// the store changes; 1 for a buffer's slot, which it doesn't change; 2 for
+// anything else, which it counts as changing.
+let baseKind(found: Option<IrType>): u32 {
+  if (found is .Some(ty)) {
+    if (ty is .Array { element: _, length: _ }) {
+      return 0;
+    }
+
+    if (ty is .Buffer { element: _ } || ty is .ArenaBuffer { element: _ }) {
+      return 1;
+    }
+  }
+
+  return 2;
+}
+
+// Whether a store to `place` changes its root local's own bytes: it
+// reaches no pointer's target and no buffer's slot on the way.
+let changesLocal(types: Vec<TypeDef>, function: IrFunction, place: IrPlace): bool {
+  for (let end in 0..Vec.len(place.projections)) {
+    let projection: View<IrProjection> = place.projections[end];
+
+    if (projection is .Deref) {
+      return false;
+    }
+
+    if (projection is .Index { local: _ }) {
+      let mut projections: Vec<IrProjection> = Vec.new();
+
+      for (let at in 0..end) {
+        Vec.push(mut projections, place.projections[at].clone());
+      }
+
+      let base = IrPlace { root: place.root.clone(); projections: projections };
+      let kind = baseKind(placeType(types, function, base));
+
+      if (kind == 1) {
+        return false;
+      }
+
+      if (kind == 2) {
+        return true;
+      }
+    }
+  }
+
+  return true;
+}
+
+// The type reached through a `Deref` of `current`.
+let derefStep(current: IrType): Option<IrType> {
+  if (current is .Ptr { mutable: _, target }) {
+    return Option.Some { value: target.clone() };
+  }
+
+  if (current is .Box { value }) {
+    return Option.Some { value: value.clone() };
+  }
+
+  if (current is .ArenaBox { value }) {
+    return Option.Some { value: value.clone() };
+  }
+
+  return Option.None;
+}
+
+// The type of field `field` of `current`, in the variant `variant` when
+// one is chosen.
+let fieldStep(types: Vec<TypeDef>, current: IrType, field: u32, variant: Option<u32>): Option<IrType> {
+  let at = usize.fromLossy(field);
+
+  if (current is .Tuple { elements }) {
+    if (Option.isNone(variant) && at < Vec.len(elements)) {
+      return Option.Some { value: elements[at].clone() };
+    }
+
+    return Option.None;
+  }
+
+  if (current is .Named { index }) {
+    return namedFieldStep(types, index, at, variant);
+  }
+
+  if (current is .ArenaBuffer { element }) {
+    if (field == 0 && Option.isNone(variant)) {
+      return Option.Some { value: IrType.Buffer { element: Box.new(element.clone()) } };
+    }
+  }
+
+  return Option.None;
+}
+
+// The type of field `at` of the named type `index`.
+let namedFieldStep(types: Vec<TypeDef>, index: u32, at: usize, variant: Option<u32>): Option<IrType> {
+  let definition = Vec.get(types, usize.fromLossy(index)) |> try;
+  let kind: View<TypeDefKind> = definition.kind;
+
+  if (kind is .Record { fields }) {
+    if (Option.isNone(variant) && at < Vec.len(fields)) {
+      return Option.Some { value: fields[at].ty.clone() };
+    }
+  }
+
+  if (kind is .Union { variants }) {
+    if (variant is .Some(chosen)) {
+      return unionFieldStep(variants, usize.fromLossy(chosen), at);
+    }
+  }
+
+  return Option.None;
+}
+
+// The type of field `at` of variant `chosen`.
+let unionFieldStep(variants: Vec<Variant>, chosen: usize, at: usize): Option<IrType> {
+  if (chosen < Vec.len(variants)) {
+    if (at < Vec.len(variants[chosen].fields)) {
+      return Option.Some { value: variants[chosen].fields[at].ty.clone() };
+    }
+  }
+
+  return Option.None;
+}
+
+// The type of an element of `current`.
+let indexStep(current: IrType): Option<IrType> {
+  if (current is .Array { element, length: _ }) {
+    return Option.Some { value: element.clone() };
+  }
+
+  if (current is .Slice { element }) {
+    return Option.Some { value: element.clone() };
+  }
+
+  if (current is .Buffer { element }) {
+    return Option.Some { value: element.clone() };
+  }
+
+  if (current is .ArenaBuffer { element }) {
+    return Option.Some { value: element.clone() };
+  }
+
+  if (current is .Str) {
+    return Option.Some { value: IrType.Int { kind: IntKind.U8 } };
+  }
+
+  return Option.None;
+}
+
+// The type after one projection, with the variant a `Variant` projection
+// chose before it.
+let placeStep(types: Vec<TypeDef>, current: IrType, projection: IrProjection, variant: Option<u32>): Option<IrType> {
+  if (projection is .Deref) {
+    if (Option.isNone(variant)) {
+      return derefStep(current);
+    }
+
+    return Option.None;
+  }
+
+  if (projection is .Field { index }) {
+    return fieldStep(types, current, index, variant);
+  }
+
+  if (projection is .Index { local: _ }) {
+    if (Option.isNone(variant)) {
+      return indexStep(current);
+    }
+  }
+
+  return Option.None;
+}
+
+// The type of `place`, as the verifier gives it.
+let placeType(types: Vec<TypeDef>, function: IrFunction, place: IrPlace): Option<IrType> {
+  let local = rootLocal(place) |> try;
+  let at = usize.fromLossy(local);
+
+  if (at >= Vec.len(function.locals)) {
+    return Option.None;
+  }
+
+  let mut current = function.locals[at].ty.clone();
+  let mut variant: Option<u32> = Option.None;
+  let mut ok = true;
+  let mut step = 0usize;
+
+  while (ok && step < Vec.len(place.projections)) {
+    let projection: View<IrProjection> = place.projections[step];
+
+    if (projection is .Variant { index: chosen }) {
+      if (current is .Named { index: _ } && Option.isNone(variant)) {
+        variant = Option.Some { value: chosen };
+      }
+      else {
+        ok = false;
+      }
+    }
+    else {
+      let next = placeStep(types, current, projection, variant);
+      variant = Option.None;
+
+      if (next is .Some(ty)) {
+        current = ty.clone();
+      }
+      else {
+        ok = false;
+      }
+    }
+
+    step += 1;
+  }
+
+  if (ok && Option.isNone(variant)) {
+    return Option.Some { value: current };
+  }
+
+  return Option.None;
+}
+
+// The new block `test` ... tests: `holds = le bound, length; branch holds,
+// next, header`.
+let testBlock(holds: u32, bound: Operand, length: Operand, next: u32, header: u32, loc: Option<Loc>, inlinedAt: Option<Loc>): IrBlock {
+  let mut statements: Vec<IrStatement> = Vec.new();
+
+  Vec.push(mut statements, IrStatement {
+    kind: StatementKind.Assign {
+      place: IrPlace.ofLocal(holds);
+      value: Rvalue.Compare { op: CmpOp.Le; left: bound.clone(); right: length.clone() };
+    };
+    loc: loc;
+  });
+
+  return IrBlock {
+    statements: statements;
+    terminator: IrTerminator {
+      kind: TerminatorKind.Branch {
+        condition: Operand.Copy { place: IrPlace.ofLocal(holds) };
+        then: next;
+        otherwise: header;
+      };
+      loc: loc;
+    };
+    inlinedAt: inlinedAt;
+  };
+}
+
+// Where a body block's jump goes in the copy.
+let copyTarget(copyOf: UnorderedMap<usize, u32>, header: usize, fastHeader: u32, next: u32): u32 {
+  if (usize.fromLossy(next) == header) {
+    return fastHeader;
+  }
+
+  if (UnorderedMap.get(copyOf, usize.fromLossy(next)) is .Some(found)) {
+    return found;
+  }
+
+  panic("a body block jumps outside the body");
+}
+
+// The copy of body block `entry`: without the statements that moved before
+// the loop and with its check taken out or delayed.
+let copiedBlock(function: IrFunction, entry: BodyBlock, skipped: UnorderedSet<(usize, usize)>, checked: UnorderedSet<usize>, copyOf: UnorderedMap<usize, u32>, header: usize, fastHeader: u32, failed: Option<u32>, delayedBlock: Option<usize>): IrBlock {
+  let original: View<IrBlock> = function.blocks[entry.index];
+  let mut statements: Vec<IrStatement> = Vec.new();
+
+  for (let s in 0..Vec.len(original.statements)) {
+    if (!UnorderedSet.contains(skipped, (entry.index, s))) {
+      Vec.push(mut statements, original.statements[s].clone());
+    }
+  }
+
+  let mut isSite = false;
+
+  if (Option.isSome(failed)) {
+    if (delayedBlock is .Some(block)) {
+      isSite = block == entry.index;
+    }
+  }
+
+  let mut kind: TerminatorKind = TerminatorKind.Goto { target: 0 };
+
+  if (entry.end is .Next { block: next }) {
+    kind = TerminatorKind.Goto { target: copyTarget(copyOf, header, fastHeader, next) };
+  }
+  else if (entry.end is .Check { abort, next }) {
+    let .Some { value: condition } = branchCondition(original.terminator.kind) else {
+      panic("a check ends in a branch");
+    };
+
+    if (isSite) {
+      let flag = Option.unwrap(failed);
+
+      Vec.push(mut statements, IrStatement {
+        kind: StatementKind.Assign {
+          place: IrPlace.ofLocal(flag);
+          value: Rvalue.Binary {
+            op: BinOp.Or;
+            left: Operand.Copy { place: IrPlace.ofLocal(flag) };
+            right: condition;
+          };
+        };
+        loc: original.terminator.loc;
+      });
+
+      kind = TerminatorKind.Goto { target: copyTarget(copyOf, header, fastHeader, next) };
+    }
+    else if (UnorderedSet.contains(checked, entry.index)) {
+      kind = TerminatorKind.Goto { target: copyTarget(copyOf, header, fastHeader, next) };
+    }
+    else {
+      kind = TerminatorKind.Branch {
+        condition: condition;
+        then: abort;
+        otherwise: copyTarget(copyOf, header, fastHeader, next);
+      };
+    }
+  }
+
+  return IrBlock {
+    statements: statements;
+    terminator: IrTerminator { kind: kind; loc: original.terminator.loc };
+    inlinedAt: original.inlinedAt;
+  };
+}
+
+// Moves the hoisted statements before the loop and, when bounds checks
+// are proven, adds the test and the fast copy.
+let rewrite(mut function: IrFunction, found: CountedLoop, body: Vec<BodyBlock>, hoisted: Vec<(usize, usize)>, provenBlocks: Vec<usize>, provenLengths: Vec<Operand>, delayed: Option<Delayed>): unit {
+  let mut moved: Vec<IrStatement> = Vec.new();
+
+  for (let entry in hoisted) {
+    let (block, statement) = entry;
+    Vec.push(mut moved, function.blocks[block].statements[statement].clone());
+  }
+
+  let headerLoc = function.blocks[found.header].terminator.loc;
+  let headerInlined = function.blocks[found.header].inlinedAt;
+
+  // Whether the delayed check failed in any iteration of the copy.
+  let mut failed: Option<u32> = Option.None;
+
+  if (Option.isSome(delayed)) {
+    let flag = freshLocal(mut function, IrType.Bool);
+
+    Vec.push(mut moved, IrStatement {
+      kind: StatementKind.Assign {
+        place: IrPlace.ofLocal(flag);
+        value: Rvalue.Use { operand: Operand.Const { value: Constant.Bool { value: false } } };
+      };
+      loc: headerLoc;
+    });
+
+    failed = Option.Some { value: flag };
+  }
+
+  // The moved statements can't trap, so they run before the tests.
+  Vec.extend(mut function.blocks[found.preheader].statements, move moved);
+
+  if (Vec.len(provenBlocks) == 0 && Option.isNone(delayed)) {
+    // Nothing else changes.
+    let mut at = Vec.len(hoisted);
+
+    while (at > 0) {
+      at -= 1;
+      let (block, statement) = hoisted[at];
+      let _ = Vec.remove(mut function.blocks[block].statements, statement);
+    }
+
+    return;
+  }
+
+  let base = u32.fromLossy(Vec.len(function.blocks));
+
+  // New blocks: the tests, the copy's header, then its body, then the
+  // delayed check.
+  let tests = u32.fromLossy(Vec.len(provenLengths));
+  let fastHeader = base + tests;
+  let mut copyOf: UnorderedMap<usize, u32> = UnorderedMap.new();
+
+  for (let n in 0..Vec.len(body)) {
+    let _ = UnorderedMap.insert(mut copyOf, body[n].index, fastHeader + 1 + u32.fromLossy(n));
+  }
+
+  let firstCopy = fastHeader + 1;
+  let mut newBlocks: Vec<IrBlock> = Vec.new();
+
+  for (let n in 0..Vec.len(provenLengths)) {
+    let holds = freshLocal(mut function, IrType.Bool);
+    let mut next = base + u32.fromLossy(n) + 1;
+
+    if (n + 1 == Vec.len(provenLengths)) {
+      next = fastHeader;
+    }
+
+    Vec.push(mut newBlocks, testBlock(holds, found.bound.clone(), provenLengths[n].clone(), next, u32.fromLossy(found.header), headerLoc, headerInlined));
+  }
+
+  let after = fastHeader + 1 + u32.fromLossy(Vec.len(body));
+  let mut header = function.blocks[found.header].clone();
+
+  if (branchParts(header.terminator.kind) is .Some((condition, then, otherwise))) {
+    let mut exit = otherwise;
+
+    if (Option.isSome(delayed)) {
+      exit = after;
+    }
+
+    header.terminator.kind = TerminatorKind.Branch {
+      condition: condition.clone();
+      then: firstCopy;
+      otherwise: exit;
+    };
+  }
+
+  Vec.push(mut newBlocks, move header);
+
+  let mut skipped: UnorderedSet<(usize, usize)> = UnorderedSet.new();
+
+  for (let entry in hoisted) {
+    let (hoistedBlock, hoistedStatement) = entry;
+    let _ = UnorderedSet.insert(mut skipped, (hoistedBlock, hoistedStatement));
+  }
+
+  let mut checked: UnorderedSet<usize> = UnorderedSet.new();
+
+  for (let block in provenBlocks) {
+    let _ = UnorderedSet.insert(mut checked, block);
+  }
+
+  let mut delayedBlock: Option<usize> = Option.None;
+
+  if (delayed is .Some(site)) {
+    delayedBlock = Option.Some { value: site.block };
+  }
+
+  for (let entry in body) {
+    Vec.push(mut newBlocks, copiedBlock(function, entry, skipped, checked, copyOf, found.header, fastHeader, failed, delayedBlock));
+  }
+
+  if (delayed is .Some(site)) {
+    if (failed is .Some(flag)) {
+      // After the copy: its report when the check failed in any iteration.
+      Vec.push(mut newBlocks, IrBlock {
+        statements: Vec.new();
+        terminator: IrTerminator {
+          kind: TerminatorKind.Branch {
+            condition: Operand.Copy { place: IrPlace.ofLocal(flag) };
+            then: site.abort;
+            otherwise: found.exit;
+          };
+          loc: headerLoc;
+        };
+        inlinedAt: headerInlined;
+      });
+    }
+  }
+
+  Vec.extend(mut function.blocks, move newBlocks);
+  function.blocks[found.preheader].terminator.kind = TerminatorKind.Goto { target: base };
+}
+
+// A new local of type `ty`.
+let freshLocal(mut function: IrFunction, ty: IrType): u32 {
+  Vec.push(mut function.locals, Local { ty: ty.clone(); name: Option.None });
+
+  return u32.fromLossy(Vec.len(function.locals) - 1);
+}

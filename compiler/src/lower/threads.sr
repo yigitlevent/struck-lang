@@ -1,0 +1,239 @@
+import lower:common(usizeConstant, usizeType);
+import lower:memory(evaluateOperands, lowerValue, noValue, operandAt, preludeFunctionSymbol, unitOperand);
+import runtime(threadCores, threadJoin, threadStart);
+
+
+// `RawThread`'s operations (03 §10.01): a thread's block is a buffer of one
+// slot holding `((handle, entry, job), result)`. The runtime fills the
+// first part when it starts the thread, which runs `threadEntry` on the
+// job (04 §11.02).
+
+// The runtime's part of a thread's block: its handle, the function it
+// runs and that function's argument.
+let header(): IrType {
+  let word = usizeType();
+
+  return IrType.Tuple { elements: Vec.from([word.clone(), word.clone(), word.clone()]) };
+}
+
+// The type arguments of the `ThreadJob` a thread's job box holds.
+let jobArguments(declared: Option<Type>): Result<Vec<Type>, String> {
+  if (declared is .Some { value: ty }) {
+    if (ty is .Named { key: _, arguments: boxed }) {
+      if (Vec.len(boxed) > 0) {
+        let inner: View<Type> = boxed[0];
+
+        if (inner is .Named { key: _, arguments }) {
+          if (Vec.len(arguments) == 2) {
+            return Result.Ok { value: arguments.clone() };
+          }
+        }
+
+        return Result.Err { error: String.from("a thread's job that isn't a `ThreadJob`") };
+      }
+    }
+  }
+
+  return Result.Err { error: String.from("a thread's job that isn't boxed") };
+}
+
+impl FnLowerer = {
+  // `RawThread.name(arguments)`.
+  let rawThread(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, op: ThreadOp, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue> {
+    let evaluated = evaluateOperands(mut this, checked, mut cx, arguments) |> try;
+    let .Some { value: values } = evaluated else { return noValue(); };
+
+    if (op == ThreadOp.Cores) {
+      let cores = this.runtimeCall(mut cx, threadCores(), Vec.new(), usizeType(), loc);
+
+      return lowerValue(cores);
+    }
+
+    if (op == ThreadOp.New) {
+      return threadNew(mut this, checked, mut cx, call, loc);
+    }
+
+    let firstValue = operandAt(values, 0);
+
+    let .Some { value: first } = firstValue else {
+      return Result.Err {
+        error: this.error(checked, cx, call.span, String.from("a `RawThread` operation without its block"));
+      };
+    };
+
+    let firstType = this.typeOf(checked, mut cx, arguments[0]) |> try;
+    let holder = this.local(firstType.clone(), Option.None);
+    this.assign(IrPlace.ofLocal(holder), Rvalue.Use { operand: first.clone() }, loc);
+
+    let mut buffer = IrPlace.ofLocal(holder);
+    let mut blockType: IrType = firstType.clone();
+
+    if (firstType is .Ptr { mutable: _, target }) {
+      Vec.push(mut buffer.projections, IrProjection.Deref);
+      let inner: View<IrType> = target;
+      blockType = inner.clone();
+    }
+
+    let .Buffer { element: slotType } = blockType.clone() else {
+      return Result.Err {
+        error: this.error(checked, cx, call.span, String.from("a `RawThread` operation on a non-block"));
+      };
+    };
+
+    let slotView: View<IrType> = slotType;
+
+    let .Tuple { elements: parts } = slotView else {
+      return Result.Err {
+        error: this.error(checked, cx, call.span, String.from("a `RawThread` block without its header"));
+      };
+    };
+
+    let mut resultType: IrType = IrType.Unit;
+
+    if (Vec.len(parts) > 1) {
+      resultType = parts[1].clone();
+    }
+
+    let slot = this.sharedSlot(buffer.clone(), loc);
+
+    return threadOperation(mut this, checked, mut cx, call, op, arguments, values, buffer, slot, resultType, loc);
+  }
+
+  // The symbol of `threadEntry::<T, F>` for the job `job`, a
+  // `Box<ThreadJob<T, F>>`.
+  let threadEntry(mut this, checked: CheckedProject, mut cx: Lowerer, job: Expression): Lowered<String> {
+    let jobKey = this.key(checked, job.id);
+    let declared = this.checkedType(checked, cx, jobKey);
+    let found = jobArguments(declared);
+
+    if (found is .Err { error: message }) {
+      return Result.Err { error: this.error(checked, cx, job.span, message.clone()) };
+    }
+
+    let typeArguments = Result.unwrap(move found);
+
+    return preludeFunctionSymbol(this, checked, mut cx, "threadEntry", typeArguments, job.span);
+  }
+}
+
+// `RawThread.new()`: a block of one slot.
+let threadNew(mut lowerer: FnLowerer, checked: CheckedProject, mut cx: Lowerer, call: Expression, loc: Loc): Lowered<LowerValue> {
+  let ty = lowerer.typeOf(checked, mut cx, call) |> try;
+
+  let .Buffer { element: slotType } = ty.clone() else {
+    return Result.Err {
+      error: lowerer.error(checked, cx, call.span, String.from("`RawThread.new` that isn't a block"));
+    };
+  };
+
+  let memory = lowerer.local(ty.clone(), Option.None);
+  let empty = Rvalue.EmptyBuffer { element: slotType.clone(); arena: Option.None };
+
+  lowerer.assign(IrPlace.ofLocal(memory), move empty, loc);
+
+  lowerer.statementKind(StatementKind.Resize {
+    buffer: IrPlace.ofLocal(memory);
+    old: usizeConstant(0i128);
+    new: usizeConstant(1i128);
+    ok: Option.None;
+  }, loc);
+
+  return lowerValue(Operand.Move { place: IrPlace.ofLocal(memory) });
+}
+
+// `start`, `put` and `join` on the block `buffer`, whose one slot is `slot`.
+let threadOperation(mut lowerer: FnLowerer, checked: CheckedProject, mut cx: Lowerer, call: Expression, op: ThreadOp, arguments: Vec<Expression>, values: Vec<Operand>, buffer: IrPlace, slot: IrPlace, resultType: IrType, loc: Loc): Lowered<LowerValue> {
+  let headerPlace = threadPart(slot, 0u32);
+  let resultPlace = threadPart(slot, 1u32);
+  let headerPointer = IrType.pointer(true, header());
+
+  if (op == ThreadOp.Start) {
+    let jobValue = operandAt(values, 1);
+    let stackValue = operandAt(values, 2);
+
+    if (Option.isNone(jobValue) || Option.isNone(stackValue)) {
+      return Result.Err {
+        error: lowerer.error(checked, cx, call.span, String.from("`RawThread.start` without its job and stack size"));
+      };
+    }
+
+    let job = Option.unwrap(move jobValue);
+    let stack = Option.unwrap(move stackValue);
+    let found = lowerer.threadEntry(checked, mut cx, arguments[1]);
+
+    if (found is .Err { error }) {
+      return Result.Err { error: error.clone() };
+    }
+
+    let entry = Result.unwrap(move found);
+
+    let at = lowerer.temp(cx, headerPointer.clone(), Rvalue.Ref {
+      mutable: true;
+      place: headerPlace.clone();
+    }, loc);
+
+    // The entry and the job reach C as `void *`.
+    let any = IrType.pointer(true, IrType.Unit);
+
+    let args: Vec<(Operand, IrType)> = Vec.from([
+      (at.clone(), headerPointer.clone()),
+      (Operand.Const { value: Constant.Function { symbol: entry.clone() } }, any.clone()),
+      (job.clone(), any.clone()),
+      (stack.clone(), usizeType()),
+    ]);
+
+    let _ = lowerer.runtimeCall(mut cx, threadStart(), move args, IrType.Unit, loc);
+
+    return lowerValue(unitOperand());
+  }
+
+  if (op == ThreadOp.Put) {
+    let given = operandAt(values, 1);
+
+    let .Some { value: value } = given else {
+      return Result.Err {
+        error: lowerer.error(checked, cx, call.span, String.from("`RawThread.put` without its value"));
+      };
+    };
+
+    lowerer.assign(resultPlace.clone(), Rvalue.Use { operand: value.clone() }, loc);
+
+    return lowerValue(unitOperand());
+  }
+
+  if (op == ThreadOp.Join) {
+    let at = lowerer.temp(cx, headerPointer.clone(), Rvalue.Ref {
+      mutable: true;
+      place: headerPlace.clone();
+    }, loc);
+
+    let _ = lowerer.runtimeCall(mut cx, threadJoin(), Vec.from([
+      (at.clone(), headerPointer.clone()),
+    ]), IrType.Unit, loc);
+
+    let result = lowerer.temp(cx, resultType.clone(), Rvalue.Use {
+      operand: Operand.Move { place: resultPlace.clone() };
+    }, loc);
+
+    lowerer.statementKind(StatementKind.Resize {
+      buffer: buffer.clone();
+      old: usizeConstant(1i128);
+      new: usizeConstant(0i128);
+      ok: Option.None;
+    }, loc);
+
+    return lowerValue(result);
+  }
+
+  return Result.Err {
+    error: lowerer.error(checked, cx, call.span, String.from("a `RawThread` operation lowered twice"));
+  };
+}
+
+// Field `index` of the block's slot.
+let threadPart(slot: IrPlace, index: u32): IrPlace {
+  let mut place = slot.clone();
+  Vec.push(mut place.projections, IrProjection.Field { index: index });
+
+  return place;
+}

@@ -1,0 +1,228 @@
+import lower:memory(argumentAt, callRuntime, evaluateOperands, lowerValue, noValue);
+import runtime(argByte, argCount, argLength, entropy, exit, processArgument, processBegin, processDrain, processExecutable, processFolder, processKill, processPipe, processPipeBuffered, processPipeClose, processPipeMove, processPipeRead, processPipeWrite, processRelease, processStart, processVariable, processWait, varByte, varLength);
+
+
+// `RawProcess`'s operations (02 §07.06.10): each is a call of the C
+// runtime, which keeps the arguments and reads the environment.
+
+impl FnLowerer = {
+  // `RawProcess.name(arguments)`.
+  let rawProcess(mut this, checked: CheckedProject, mut cx: Lowerer, op: ProcessOp, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue> {
+    let evaluated = evaluateOperands(mut this, checked, mut cx, arguments) |> try;
+    let .Some { value: values } = evaluated else { return noValue(); };
+
+    if (op == ProcessOp.End) {
+      return processEnd(mut this, mut cx, values, loc);
+    }
+
+    if (op == ProcessOp.HasVar) {
+      return hasVar(mut this, mut cx, values, loc);
+    }
+
+    if (op == ProcessOp.VarLength) {
+      return varLengthOf(mut this, mut cx, values, loc);
+    }
+
+    let value = processCall(mut this, mut cx, op, values, loc);
+
+    return lowerValue(value);
+  }
+}
+
+// The call of the runtime function behind a process operation that is
+// nothing but that call.
+let processCall(mut lowerer: FnLowerer, mut cx: Lowerer, op: ProcessOp, values: Vec<Operand>, loc: Loc): Operand {
+  let word = IrType.Int { kind: IntKind.Usize };
+  let byte = IrType.Int { kind: IntKind.U8 };
+  let text = IrType.pointer(false, IrType.Str);
+
+  if (op == ProcessOp.ArgCount) {
+    return callRuntime(mut lowerer, mut cx, argCount(), values, Vec.new(), word.clone(), loc);
+  }
+
+  if (op == ProcessOp.ArgLength) {
+    return callRuntime(mut lowerer, mut cx, argLength(), values, Vec.from([
+      word.clone(),
+    ]), word.clone(), loc);
+  }
+
+  if (op == ProcessOp.ArgByte) {
+    return callRuntime(mut lowerer, mut cx, argByte(), values, Vec.from([
+      word.clone(),
+      word.clone(),
+    ]), byte.clone(), loc);
+  }
+
+  if (op == ProcessOp.VarByte) {
+    return callRuntime(mut lowerer, mut cx, varByte(), values, Vec.from([
+      text.clone(),
+      word.clone(),
+    ]), byte.clone(), loc);
+  }
+
+  if (op == ProcessOp.Entropy) {
+    return callRuntime(mut lowerer, mut cx, entropy(), values, Vec.new(), IrType.Int {
+      kind: IntKind.U64;
+    }, loc);
+  }
+
+  if (op == ProcessOp.CommandBegin) {
+    return callRuntime(mut lowerer, mut cx, processBegin(), values, Vec.from([
+      text.clone(),
+    ]), IrType.Unit, loc);
+  }
+
+  if (op == ProcessOp.CommandArgument) {
+    return callRuntime(mut lowerer, mut cx, processArgument(), values, Vec.from([
+      text.clone(),
+    ]), IrType.Unit, loc);
+  }
+
+  if (op == ProcessOp.CommandVariable) {
+    return callRuntime(mut lowerer, mut cx, processVariable(), values, Vec.from([
+      text.clone(),
+      text.clone(),
+    ]), IrType.Unit, loc);
+  }
+
+  if (op == ProcessOp.CommandFolder) {
+    return callRuntime(mut lowerer, mut cx, processFolder(), values, Vec.from([
+      text.clone(),
+    ]), IrType.Unit, loc);
+  }
+
+  return childCall(mut lowerer, mut cx, op, values, loc);
+}
+
+// The operations on a child process or a pipe, which take a handle.
+let childCall(mut lowerer: FnLowerer, mut cx: Lowerer, op: ProcessOp, values: Vec<Operand>, loc: Loc): Operand {
+  let word = IrType.Int { kind: IntKind.Usize };
+  let byte = IrType.Int { kind: IntKind.U8 };
+  let length = IrType.Int { kind: IntKind.I64 };
+  let status = IrType.Int { kind: IntKind.I32 };
+
+  if (op == ProcessOp.Start) {
+    return callRuntime(mut lowerer, mut cx, processStart(), values, Vec.from([
+      IrType.Bool,
+    ]), length.clone(), loc);
+  }
+
+  if (op == ProcessOp.Pipe) {
+    return callRuntime(mut lowerer, mut cx, processPipe(), values, Vec.from([
+      length.clone(),
+      IrType.Int { kind: IntKind.U32 },
+    ]), length.clone(), loc);
+  }
+
+  if (op == ProcessOp.PipeRead) {
+    return callRuntime(mut lowerer, mut cx, processPipeRead(), values, Vec.from([
+      length.clone(),
+    ]), status.clone(), loc);
+  }
+
+  if (op == ProcessOp.PipeBuffered) {
+    return callRuntime(mut lowerer, mut cx, processPipeBuffered(), values, Vec.from([
+      length.clone(),
+    ]), word.clone(), loc);
+  }
+
+  if (op == ProcessOp.PipeWrite) {
+    return callRuntime(mut lowerer, mut cx, processPipeWrite(), values, Vec.from([
+      length.clone(),
+      byte.clone(),
+    ]), status.clone(), loc);
+  }
+
+  if (op == ProcessOp.PipeClose) {
+    return callRuntime(mut lowerer, mut cx, processPipeClose(), values, Vec.from([
+      length.clone(),
+    ]), status.clone(), loc);
+  }
+
+  if (op == ProcessOp.PipeMove) {
+    return callRuntime(mut lowerer, mut cx, processPipeMove(), values, Vec.from([
+      length.clone(),
+    ]), length.clone(), loc);
+  }
+
+  if (op == ProcessOp.Drain) {
+    return callRuntime(mut lowerer, mut cx, processDrain(), values, Vec.from([
+      length.clone(),
+    ]), status.clone(), loc);
+  }
+
+  if (op == ProcessOp.Wait) {
+    return callRuntime(mut lowerer, mut cx, processWait(), values, Vec.from([
+      length.clone(),
+    ]), length.clone(), loc);
+  }
+
+  if (op == ProcessOp.Kill) {
+    return callRuntime(mut lowerer, mut cx, processKill(), values, Vec.from([
+      length.clone(),
+    ]), status.clone(), loc);
+  }
+
+  if (op == ProcessOp.Release) {
+    return callRuntime(mut lowerer, mut cx, processRelease(), values, Vec.from([
+      length.clone(),
+    ]), IrType.Unit, loc);
+  }
+
+  return callRuntime(mut lowerer, mut cx, processExecutable(), values, Vec.new(), length.clone(), loc);
+}
+
+// `RawProcess.end(code)`: ends the program, so nothing follows.
+let processEnd(mut lowerer: FnLowerer, mut cx: Lowerer, values: Vec<Operand>, loc: Loc): Lowered<LowerValue> {
+  let code = argumentAt(values, 0, IrType.Int { kind: IntKind.I32 });
+
+  if (code is (operand, ty)) {
+    cx.runtimeExtern(exit(), Vec.from([ty.clone()]), IrType.Never);
+
+    lowerer.terminate(TerminatorKind.Call {
+      callee: Callee.Direct { symbol: String.from(exit()) };
+      args: Vec.from([operand.clone()]);
+      destination: Option.None;
+      next: Option.None;
+    }, loc);
+  }
+
+  return noValue();
+}
+
+// `RawProcess.hasVar(name)`: the variable's length is not negative.
+let hasVar(mut lowerer: FnLowerer, mut cx: Lowerer, values: Vec<Operand>, loc: Loc): Lowered<LowerValue> {
+  let name = argumentAt(values, 0, IrType.pointer(false, IrType.Str));
+
+  let found = lowerer.runtimeCall(mut cx, varLength(), Vec.from([name]), IrType.Int {
+    kind: IntKind.I64;
+  }, loc);
+
+  let zero = Operand.Const { value: Constant.Int { value: 0i128; kind: IntKind.I64 } };
+
+  let present = lowerer.temp(cx, IrType.Bool, Rvalue.Compare {
+    op: CmpOp.Ge;
+    left: found.clone();
+    right: zero.clone();
+  }, loc);
+
+  return lowerValue(present);
+}
+
+// `RawProcess.varLength(name)`: the variable's length as a `usize`.
+let varLengthOf(mut lowerer: FnLowerer, mut cx: Lowerer, values: Vec<Operand>, loc: Loc): Lowered<LowerValue> {
+  let word = IrType.Int { kind: IntKind.Usize };
+  let name = argumentAt(values, 0, IrType.pointer(false, IrType.Str));
+
+  let found = lowerer.runtimeCall(mut cx, varLength(), Vec.from([name]), IrType.Int {
+    kind: IntKind.I64;
+  }, loc);
+
+  let length = lowerer.temp(cx, word.clone(), Rvalue.Cast {
+    kind: CastKind.IntToInt;
+    operand: found.clone();
+    target: word.clone();
+  }, loc);
+
+  return lowerValue(length);
+}

@@ -1,0 +1,102 @@
+// Nominal types across the C ABI in lowering (04 §12.05): a nominal value
+// crosses as its base, so each argument of an imported function is unwrapped
+// to its base and its result is wrapped back.
+
+// `arg` with `layerCount` nominal layers unwrapped: the first field of the
+// record, as many times as there are layers.
+let unwrapOperand(move arg: Operand, layerCount: usize): Operand {
+  if (layerCount == 0) {
+    return arg;
+  }
+
+  let mut found: Option<IrPlace> = Option.None;
+
+  if (arg is .Copy { place }) {
+    found = Option.Some { value: place.clone() };
+  }
+  else if (arg is .Move { place: moved }) {
+    found = Option.Some { value: moved.clone() };
+  }
+
+  let .Some(source) = found else { return arg; };
+  let mut unwrapped = source;
+
+  for (let layer in 0..layerCount) {
+    Vec.push(mut unwrapped.projections, IrProjection.Field { index: 0 });
+  }
+
+  return Operand.Copy { place: unwrapped };
+}
+
+// Each of `args` unwrapped to its base, as `crossing` says.
+let unwrapArguments(move mut args: Vec<Operand>, crossing: NominalCrossing): Vec<Operand> {
+  let mut converted: Vec<Operand> = Vec.new();
+  let mut position: usize = 0;
+
+  for (let arg in Vec.drain(mut args)) {
+    let mut layerCount: usize = 0;
+
+    if (position < Vec.len(crossing.parameters)) {
+      let layers: View<Vec<u32>> = crossing.parameters[position];
+
+      layerCount = Vec.len(layers);
+    }
+
+    Vec.push(mut converted, unwrapOperand(move arg, layerCount));
+    position = position + 1;
+  }
+
+  return converted;
+}
+
+impl FnLowerer = {
+  let nominalArguments(mut this, cx: Lowerer, callee: Callee, move mut args: Vec<Operand>): (Vec<Operand>, Option<(Vec<u32>, IrType)>) {
+    if (callee is .Direct { symbol }) {
+      if (UnorderedMap.get(cx.foreignNominals, symbol.clone()) is .Some(crossing)) {
+        let mut wrapped: Option<(Vec<u32>, IrType)> = Option.None;
+
+        if (Vec.len(crossing.result) > 0) {
+          wrapped = Option.Some { value: (crossing.result.clone(), crossing.base.clone()) };
+        }
+
+        return (unwrapArguments(move args, crossing), wrapped);
+      }
+    }
+
+    return (args, Option.None);
+  }
+
+  let finishNominalCall(mut this, cx: Lowerer, move callee: Callee, move mut args: Vec<Operand>, layers: Vec<u32>, move base: IrType, loc: Loc): LowerValue {
+    let returned = this.local(move base, Option.None);
+    let next = this.newBlock();
+
+    this.terminate(TerminatorKind.Call {
+      callee: callee;
+      args: args;
+      destination: Option.Some { value: IrPlace.ofLocal(returned) };
+      next: Option.Some { value: next };
+    }, loc);
+
+    this.switchTo(next);
+
+    let mut local = returned;
+    let mut remaining = Vec.len(layers);
+
+    while (remaining > 0) {
+      remaining = remaining - 1;
+
+      let layer = layers[remaining];
+      let wrapped = this.local(IrType.Named { index: layer }, Option.None);
+      let parts: Vec<Operand> = Vec.from([Operand.Move { place: IrPlace.ofLocal(local) }]);
+
+      this.assign(IrPlace.ofLocal(wrapped), Rvalue.Aggregate {
+        kind: AggregateKind.Record { ty: layer };
+        operands: parts;
+      }, loc);
+
+      local = wrapped;
+    }
+
+    return Option.Some { value: this.hold(cx, local) };
+  }
+}

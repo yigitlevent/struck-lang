@@ -315,11 +315,11 @@ fn stage(name: &str, files: &[PathBuf]) -> ExitCode {
     for file in files {
         let path = file.display().to_string();
         // The project loader's, the resolver's, the type checker's, the
-        // ownership pass's, the effects pass's and the whole check's stages
-        // read a project's folder.
+        // ownership pass's, the effects pass's, the whole check's and
+        // lowering's stages read a project's folder.
         if matches!(
             name,
-            "project" | "resolve" | "typecheck" | "ownership" | "effects" | "check"
+            "project" | "resolve" | "typecheck" | "ownership" | "effects" | "check" | "lower"
         ) {
             let printed = match name {
                 "project" => crate::driver::stage::project_text(file),
@@ -333,6 +333,7 @@ fn stage(name: &str, files: &[PathBuf]) -> ExitCode {
                     crate::driver::on_large_stack(|| crate::driver::stage::effects_text(file))
                 }
                 "check" => crate::driver::on_large_stack(|| crate::stage::check_text(file)),
+                "lower" => crate::driver::on_large_stack(|| crate::stage::lower_text(file)),
                 _ => crate::driver::on_large_stack(|| crate::driver::stage::typecheck_text(file)),
             };
             write_stdout(format_args!("== {path}\n{printed}\n"));

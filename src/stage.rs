@@ -3,10 +3,14 @@
 //! §11.01.01). `driver::stage` holds the others: no module the driver
 //! depends on may be named there.
 
+use std::fmt::Write as _;
 use std::path::Path;
 
-use crate::driver::stage::Sections;
+use crate::diagnostic::Severity;
+use crate::driver::stage::{optimized_text, verified_text, Sections};
 use crate::driver::tree_text::quoted;
+use crate::driver::CheckedProject;
+use crate::lower::{LowerError, Program};
 
 /// The text of a whole check of the project at `root` (04 §11.01.01): the
 /// semantic model and the facts `symbol.inspect` gives of each module as
@@ -120,4 +124,121 @@ pub fn check_text(root: &Path) -> String {
     let mut text = String::new();
     sections.write(&mut text);
     text
+}
+
+/// The IR of the project at `root` from its `main`, or from its exports
+/// when it has none, then the IR of its tests: each as lowered and after
+/// every pass, with what the verifier and the passes say.
+pub fn lower_text(root: &Path) -> String {
+    let project = match crate::project::load_project(root) {
+        Ok(project) => project,
+        Err(error) => return format!("error {} {error}\n", error.code()),
+    };
+    let checked = crate::driver::check_project(project);
+    let errors = checked
+        .analysis
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == Severity::Error)
+        .count();
+    if errors > 0 {
+        return format!("errors {errors}\n");
+    }
+    let has_main = checked
+        .resolved
+        .modules
+        .iter()
+        .filter(|module| !module.source_path.starts_with("<core>/"))
+        .flat_map(|module| &module.ast.declarations)
+        .any(|declaration| {
+            matches!(&declaration.kind, crate::ast::DeclarationKind::Function(function)
+                if function.name == "main")
+        });
+    let entry = has_main.then_some("main");
+    let mut text = String::new();
+    program_text(
+        &mut text,
+        "program",
+        crate::lower::lower_from(&checked, entry),
+    );
+    let tests = test_keys(&checked);
+    if !tests.is_empty() {
+        program_text(
+            &mut text,
+            "tests",
+            crate::lower::lower_tests(&checked, &tests),
+        );
+    }
+    text
+}
+
+fn test_keys(checked: &CheckedProject) -> Vec<crate::resolver::SymbolKey> {
+    let mut keys = Vec::new();
+    for module in &checked.resolved.modules {
+        if module.module_path.first().map(String::as_str) != Some(crate::project::TEST_MODULE) {
+            continue;
+        }
+        for declaration in &module.ast.declarations {
+            let crate::ast::DeclarationKind::Function(function) = &declaration.kind else {
+                continue;
+            };
+            if function.test.is_some() {
+                keys.push(crate::resolver::SymbolKey {
+                    module: module.module_path.clone(),
+                    name: function.name.clone(),
+                    kind: crate::resolver::SymbolKind::Function,
+                });
+            }
+        }
+    }
+    keys
+}
+
+fn program_text(text: &mut String, name: &str, lowered: Result<Program, LowerError>) {
+    let mut program = match lowered {
+        Ok(program) => program,
+        Err(error) => {
+            writeln!(text, "{name} error {error}").unwrap();
+            return;
+        }
+    };
+    writeln!(text, "{name}").unwrap();
+    if let Some(entry) = &program.entry {
+        writeln!(text, "entry {entry}").unwrap();
+    }
+    for test in &program.tests {
+        writeln!(text, "test {test}").unwrap();
+    }
+    for (symbol, at) in &program.imports {
+        writeln!(
+            text,
+            "import {symbol} {}:{}..{}",
+            at.path, at.start_byte, at.end_byte
+        )
+        .unwrap();
+    }
+    for dropped in &program.local_drops {
+        let at = &dropped.function;
+        write!(
+            text,
+            "drop {} {}:{}..{} {} {} {:?}",
+            dropped.name,
+            at.path,
+            at.start_byte,
+            at.end_byte,
+            dropped.generic,
+            dropped.called_once,
+            dropped.state
+        )
+        .unwrap();
+        for key in &dropped.declarations {
+            write!(text, " {}:{}", key.module.0, key.node.0).unwrap();
+        }
+        text.push('\n');
+    }
+    text.push_str(&crate::ir::print_module(&program.module));
+    if !verified_text(text, &program.module) {
+        return;
+    }
+    optimized_text(text, name, &mut program.module);
 }

@@ -1,0 +1,1084 @@
+// Collections in lowering: `v[i]` with its bounds check, `&v[a..b]` views,
+// `&Vec`/`&Array`/`&String` passed as `&Slice`/`&str`, and `for` loops over a
+// collection's elements, each in the interpreter's order (02 §07.03–§07.04).
+
+import lower:common(placeDeref, placeField, usizeConstant, usizeType);
+import project:known(indexCheck);
+import project:prelude(preludeModule);
+import typecheck(isPreludeType);
+
+
+// The most elements `Array.filled` and `Vec.from` of an array lower one by
+// one; a longer array is a loop over its indices (04 §11.02.15).
+let unrolledLength(): u64 { return 16; }
+
+let valueOf(move operand: Operand): Lowered<LowerValue> {
+  return Result.Ok { value: Option.Some { value: operand } };
+}
+
+let diverged(): Lowered<LowerValue> { return Result.Ok { value: Option.None }; }
+
+let fail<T>(move error: LowerError): Lowered<T> { return Result.Err { error: error }; }
+
+// A call lowered here or not: not handled, handled with a value, or
+// handled but the code diverged.
+let notHandled(): Lowered<Option<LowerValue>> { return Result.Ok { value: Option.None }; }
+
+let divergedCall(): Lowered<Option<LowerValue>> {
+  return Result.Ok { value: Option.Some { value: Option.None } };
+}
+
+let wrapValue(move value: LowerValue): Lowered<Option<LowerValue>> {
+  return Result.Ok { value: Option.Some { value: value } };
+}
+
+let handled(move operand: Operand): Lowered<Option<LowerValue>> {
+  return Result.Ok { value: Option.Some { value: Option.Some { value: operand } } };
+}
+
+// `ty` copied out of a view of a box.
+let boxedClone(ty: IrType): IrType { return ty.clone(); }
+
+// The place an operand reads, if it reads one.
+let placeOfOperand(operand: Operand): Option<IrPlace> {
+  if (operand is .Copy { place }) {
+    return Option.Some { value: place.clone() };
+  }
+
+  if (operand is .Move { place: moved }) {
+    return Option.Some { value: moved.clone() };
+  }
+
+  return Option.None;
+}
+
+// What a pointer type points to.
+let pointeeOf(ty: IrType): Option<IrType> {
+  if (ty is .Ptr { mutable: _, target }) {
+    return Option.Some { value: boxedClone(target) };
+  }
+
+  return Option.None;
+}
+
+// The element type and length of an array type.
+let arrayParts(ty: IrType): Option<(IrType, u64)> {
+  if (ty is .Array { element, length }) {
+    return Option.Some { value: (boxedClone(element), length) };
+  }
+
+  return Option.None;
+}
+
+// The name and arguments of a named checked type.
+let namedParts(ty: Type): Option<(SymbolKey, Vec<Type>)> {
+  if (ty is .Named { key, arguments }) {
+    return Option.Some { value: (key.clone(), arguments.clone()) };
+  }
+
+  return Option.None;
+}
+
+// The element type of a collection's buffer field.
+let bufferElement(found: Option<IrType>): Option<IrType> {
+  if (found is .Some(inner)) {
+    if (inner is .Buffer { element }) {
+      return Option.Some { value: boxedClone(element) };
+    }
+
+    if (inner is .ArenaBuffer { element: arenaElement }) {
+      return Option.Some { value: boxedClone(arenaElement) };
+    }
+  }
+
+  return Option.None;
+}
+
+// Whether `ty` is a mutable pointer.
+let isMutablePointer(ty: IrType): bool {
+  if (ty is .Ptr { mutable, target: _ }) {
+    return mutable;
+  }
+
+  return false;
+}
+
+// Whether a read view of an element is itself a read view of text or a
+// slice: it is copied (02 §06.01.07).
+let isCopiedView(element: IrType, mutable: bool): bool {
+  if (mutable) {
+    return false;
+  }
+
+  if (element is .Ptr { mutable: elementMutable, target }) {
+    if (elementMutable) {
+      return false;
+    }
+
+    let inner: View<IrType> = target;
+
+    return inner is .Str || inner is .Slice { element: _ };
+  }
+
+  return false;
+}
+
+// Whether `kind` is a range.
+let isRange(kind: ExpressionKind): bool { return kind is .Range { start: _, end: _ }; }
+
+// The element `[_index]` of the elements at `items`.
+let elementAt(items: IrPlace, index: u32): IrPlace {
+  let mut element = items.clone();
+  Vec.push(mut element.projections, IrProjection.Index { local: index });
+
+  return element;
+}
+
+// The values and the types of a call's typed arguments.
+let splitTyped(move mut typed: Vec<(Operand, IrType)>): (Vec<Operand>, Vec<IrType>) {
+  let mut values: Vec<Operand> = Vec.new();
+  let mut types: Vec<IrType> = Vec.new();
+
+  for (let entry in Vec.drain(mut typed)) {
+    let (operand, operandType) = entry;
+
+    Vec.push(mut values, move operand);
+    Vec.push(mut types, move operandType);
+  }
+
+  return (values, types);
+}
+
+// The symbol of a method, an error placed at `span`.
+let symbolAt(owner: FnLowerer, checked: CheckedProject, mut cx: Lowerer, span: Span, owned: SymbolKey, name: str, arguments: Vec<Type>): Lowered<String> {
+  let found = cx.methodSymbol(checked, owned, name, arguments);
+
+  return match (found) {
+    | Ok { value: symbol } => { Result.Ok { value: symbol } }
+    | Err { error }        => { Result.Err { error: owner.at(checked, cx, span, move error) } }
+  };
+}
+
+// Pushes the first `count` elements of the array at `source`, one by one.
+let pushEach(mut owner: FnLowerer, checked: CheckedProject, mut cx: Lowerer, span: Span, push: String, result: IrType, out: IrPlace, source: IrPlace, count: usize, loc: Loc): unit {
+  for (let index in 0..count) {
+    let at = owner.usizeLocal(checked, mut cx, usizeConstant(i128.fromLossy(index)), span);
+
+    owner.pushElement(cx, push, result, out, source, at, loc);
+  }
+}
+
+impl FnLowerer = {
+  let collectionKind(this, cx: Lowerer, ty: IrType): Option<Collection> {
+    if (ty is .Named { index }) {
+      if (Vec.get(cx.module.types, usize.fromLossy(index)) is .Some(definition)) {
+        let collection: View<Option<Collection>> = definition.collection;
+
+        if (collection is .Some(held)) {
+          return Option.Some { value: held.clone() };
+        }
+      }
+    }
+
+    return Option.None;
+  }
+
+  let extent(mut this, checked: CheckedProject, mut cx: Lowerer, move place: IrPlace, ty: IrType, span: Span): Lowered<Extent> {
+    let loc = this.loc(checked, mut cx, span);
+
+    if (ty is .Named { index: _ }) {
+      return this.namedExtent(checked, cx, place, ty, span);
+    }
+
+    if (ty is .Array { element, length }) {
+      let found = Extent {
+        items: place.clone();
+        length: usizeConstant(i128.fromLossy(length));
+        element: boxedClone(element);
+        text: false;
+      };
+
+      return Result.Ok { value: found };
+    }
+
+    if (ty is .Slice { element }) {
+      let mut pointer = place.clone();
+      let _ = Vec.remove(mut pointer.projections, Vec.len(pointer.projections) - 1);
+
+      let length = this.temp(cx, usizeType(), Rvalue.Length {
+        operand: Operand.Copy { place: pointer };
+      }, loc);
+
+      let found = Extent {
+        items: place.clone();
+        length: length;
+        element: boxedClone(element);
+        text: false;
+      };
+
+      return Result.Ok { value: found };
+    }
+
+    // `derefAll` stops at a `&str`: its place is the pointer.
+    if (pointeeOf(ty) is .Some(pointee)) {
+      if (pointee is .Str) {
+        let length = this.temp(cx, usizeType(), Rvalue.Length {
+          operand: Operand.Copy { place: place.clone() };
+        }, loc);
+
+        let found = Extent {
+          items: placeDeref(place);
+          length: length;
+          element: IrType.Int { kind: IntKind.U8 };
+          text: true;
+        };
+
+        return Result.Ok { value: found };
+      }
+    }
+
+    return fail(this.error(checked, cx, span, String.from("an index into a value that isn't a collection")));
+  }
+
+  // The elements of the named collection at `place`.
+  let namedExtent(this, checked: CheckedProject, cx: Lowerer, place: IrPlace, ty: IrType, span: Span): Lowered<Extent> {
+    let .Some(kind) = this.collectionKind(cx, ty) else {
+      return fail(this.error(checked, cx, span, String.from("an index into a value that isn't a collection")));
+    };
+
+    let .Some(element) = bufferElement(cx.fieldAt(ty, Option.None, 0)) else {
+      return fail(this.error(checked, cx, span, String.from("a collection with no buffer")));
+    };
+
+    let found = Extent {
+      items: placeField(place, 0);
+      length: Operand.Copy { place: placeField(place, 1) };
+      element: element;
+      text: kind == Collection.Text;
+    };
+
+    return Result.Ok { value: found };
+  }
+
+  let usizeLocal(mut this, checked: CheckedProject, mut cx: Lowerer, move value: Operand, span: Span): u32 {
+    let loc = this.loc(checked, mut cx, span);
+    let local = this.local(usizeType(), Option.None);
+
+    this.assign(IrPlace.ofLocal(local), Rvalue.Use { operand: value }, loc);
+
+    return local;
+  }
+
+  let checkBounds(mut this, checked: CheckedProject, mut cx: Lowerer, index: u32, move length: Operand, strict: bool, span: Span): unit {
+    let loc = this.loc(checked, mut cx, span);
+    let mut op: CmpOp = CmpOp.Gt;
+
+    if (strict) {
+      op = CmpOp.Ge;
+    }
+
+    let outside = this.temp(cx, IrType.Bool, Rvalue.Compare {
+      op: op;
+      left: Operand.Copy { place: IrPlace.ofLocal(index) };
+      right: length.clone();
+    }, loc);
+
+    this.abortIf(move outside, AbortKind.Bounds {
+      index: Operand.Copy { place: IrPlace.ofLocal(index) };
+      length: length;
+    }, loc);
+  }
+
+  let indexPlace(mut this, checked: CheckedProject, mut cx: Lowerer, site: Expression, value: Expression, index: Expression, temporary: bool): Lowered<Option<(IrPlace, IrType)>> {
+    let indexKind: View<ExpressionKind> = index.kind;
+
+    if (isRange(indexKind)) {
+      return Result.Ok { value: Option.None };
+    }
+
+    let span = site.span;
+    let loc = this.loc(checked, mut cx, span);
+    let mut base: Option<(IrPlace, IrType)> = Option.None;
+
+    if (temporary) {
+      base = this.placeOrTemporary(checked, mut cx, value, loc) |> try;
+    }
+    else {
+      base = this.place(checked, mut cx, value) |> try;
+    }
+
+    let .Some(basePair) = base else { return Result.Ok { value: Option.None }; };
+    let (rawPlace, rawType) = basePair;
+    let (basePlace, ty) = this.derefAll(move rawPlace, move rawType);
+    let write = this.writing;
+
+    this.writing = false;
+
+    // An index that never finishes (`v[panic("x")]`) ends the block.
+    let atResult = this.expression(checked, mut cx, index);
+
+    this.writing = write;
+
+    let atValue = atResult |> try;
+    let .Some(at) = atValue else { return Result.Ok { value: Option.None }; };
+
+    if (ty is .Named { index: _ }) {
+      if (Option.isNone(this.collectionKind(cx, ty))) {
+        return this.userIndex(checked, mut cx, site, value, move basePlace, move ty, move at, write);
+      }
+    }
+
+    let atLocal = this.usizeLocal(checked, mut cx, move at, span);
+    let extent = this.extent(checked, mut cx, move basePlace, ty, span) |> try;
+
+    if (extent.text) {
+      return fail(this.error(checked, cx, span, String.from("an index into text by a single byte")));
+    }
+
+    this.checkBounds(checked, mut cx, atLocal, extent.length.clone(), true, index.span);
+
+    let mut items = extent.items.clone();
+
+    Vec.push(mut items.projections, IrProjection.Index { local: atLocal });
+
+    return Result.Ok { value: Option.Some { value: (items, extent.element.clone()) } };
+  }
+
+  let userIndex(mut this, checked: CheckedProject, mut cx: Lowerer, site: Expression, value: Expression, move base: IrPlace, move ty: IrType, move at: Operand, write: bool): Lowered<Option<(IrPlace, IrType)>> {
+    let loc = this.loc(checked, mut cx, site.span);
+    let element = this.typeOf(checked, mut cx, site) |> try;
+
+    let receiver = this.temp(cx, IrType.pointer(write, move ty), Rvalue.Ref {
+      mutable: write;
+      place: base;
+    }, loc);
+
+    let mut name = String.from("index");
+
+    if (write) {
+      name = String.from("indexMut");
+    }
+
+    let view = IrType.pointer(write, element.clone());
+    let args: Vec<Operand> = Vec.from([receiver, at]);
+    let result = this.operatorMethod(checked, mut cx, site, value, name, move args, move view, loc) |> try;
+    let .Some(operand) = result else { return Result.Ok { value: Option.None }; };
+
+    let .Some(found) = placeOfOperand(operand) else {
+      return fail(this.error(checked, cx, site.span, String.from("an `Index` impl that returned no view")));
+    };
+
+    let mut place = found;
+
+    Vec.push(mut place.projections, IrProjection.Deref);
+
+    return Result.Ok { value: Option.Some { value: (place, element) } };
+  }
+
+  let indexValue(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression, value: Expression, index: Expression): Lowered<LowerValue> {
+    let indexKind: View<ExpressionKind> = index.kind;
+
+    if (isRange(indexKind)) {
+      return fail(this.unsupported(checked, cx, expression.span, "a range index that isn't borrowed"));
+    }
+
+    // A base or index that never finishes ended the block.
+    let found = this.indexPlace(checked, mut cx, expression, value, index, true) |> try;
+    let .Some(pair) = found else { return diverged(); };
+    let (place, ty) = pair;
+    let loc = this.loc(checked, mut cx, expression.span);
+
+    if (!cx.isCopy(ty)) {
+      return fail(this.error(checked, cx, expression.span, String.from("an element moved out of a collection")));
+    }
+
+    return valueOf(this.read(cx, move place, move ty, loc));
+  }
+
+  let checkBoundary(mut this, checked: CheckedProject, mut cx: Lowerer, items: IrPlace, offset: u32, length: Operand, span: Span): unit {
+    let loc = this.loc(checked, mut cx, span);
+
+    let inside = this.temp(cx, IrType.Bool, Rvalue.Compare {
+      op: CmpOp.Lt;
+      left: Operand.Copy { place: IrPlace.ofLocal(offset) };
+      right: length.clone();
+    }, loc);
+
+    let check = this.newBlock();
+    let next = this.newBlock();
+
+    this.terminate(TerminatorKind.Branch { condition: inside; then: check; otherwise: next }, loc);
+    this.switchTo(check);
+
+    let byte = elementAt(items, offset);
+    let u8Type = IrType.Int { kind: IntKind.U8 };
+
+    let high = this.temp(cx, move u8Type, Rvalue.Binary {
+      op: BinOp.And;
+      left: Operand.Copy { place: byte };
+      right: Operand.Const { value: Constant.Int { value: 192; kind: IntKind.U8 } };
+    }, loc);
+
+    let continuation = this.temp(cx, IrType.Bool, Rvalue.Compare {
+      op: CmpOp.Eq;
+      left: high;
+      right: Operand.Const { value: Constant.Int { value: 128; kind: IntKind.U8 } };
+    }, loc);
+
+    this.abortIf(move continuation, AbortKind.Boundary {
+      offset: Operand.Copy { place: IrPlace.ofLocal(offset) };
+    }, loc);
+
+    this.goto(next, loc);
+    this.switchTo(next);
+  }
+
+  let stringAsStr(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression): Lowered<Option<Operand>> {
+    let loc = this.loc(checked, mut cx, expression.span);
+    let found = this.placeOrTemporary(checked, mut cx, expression, loc) |> try;
+    let .Some(pair) = found else { return Result.Ok { value: Option.None }; };
+    let (rawPlace, rawType) = pair;
+    let (place, ty) = this.derefAll(move rawPlace, move rawType);
+    let extent = this.extent(checked, mut cx, move place, ty, expression.span) |> try;
+    let zero = this.usizeLocal(checked, mut cx, usizeConstant(0), expression.span);
+    let length = extent.length.clone();
+    let made = this.view(checked, mut cx, extent, zero, move length, false, expression.span);
+
+    return Result.Ok { value: Option.Some { value: made } };
+  }
+
+  let view(mut this, checked: CheckedProject, mut cx: Lowerer, extent: Extent, start: u32, move length: Operand, mutable: bool, span: Span): Operand {
+    let loc = this.loc(checked, mut cx, span);
+    let items = elementAt(extent.items, start);
+
+    if (extent.text) {
+      return this.temp(cx, IrType.pointer(false, IrType.Str), Rvalue.MakeSlice {
+        kind: SliceKind.Text;
+        start: items;
+        length: length;
+      }, loc);
+    }
+
+    if (mutable) {
+      return this.temp(cx, IrType.pointer(true, IrType.Slice {
+        element: Box.new(extent.element.clone());
+      }), Rvalue.MakeSlice { kind: SliceKind.Mutable; start: items; length: length }, loc);
+    }
+
+    return this.temp(cx, IrType.pointer(false, IrType.Slice {
+      element: Box.new(extent.element.clone());
+    }), Rvalue.MakeSlice { kind: SliceKind.Shared; start: items; length: length }, loc);
+  }
+
+  let rangeView(mut this, checked: CheckedProject, mut cx: Lowerer, operand: Expression, mutable: bool, keep: bool): Lowered<Option<LowerValue>> {
+    let operandKind: View<ExpressionKind> = operand.kind;
+
+    if (operandKind is .Index { value, index }) {
+      let indexKind: View<ExpressionKind> = index.kind;
+
+      if (indexKind is .Range { start, end }) {
+        return this.rangeViewOf(checked, mut cx, operand, value, index, start, end, mutable, keep);
+      }
+    }
+
+    return notHandled();
+  }
+
+  // `&value[start..end]`, `index` being the range.
+  let rangeViewOf(mut this, checked: CheckedProject, mut cx: Lowerer, operand: Expression, value: Expression, index: Expression, start: Expression, end: Expression, mutable: bool, keep: bool): Lowered<Option<LowerValue>> {
+    let span = operand.span;
+    let loc = this.loc(checked, mut cx, span);
+    let found = this.placeOrTemporary(checked, mut cx, value, loc) |> try;
+    let .Some(pair) = found else { return divergedCall(); };
+    let (rawPlace, rawType) = pair;
+
+    if (keep) {
+      let root: View<Root> = rawPlace.root;
+
+      if (root is .Local { index: local }) {
+        this.markKept(local);
+      }
+    }
+
+    let (basePlace, ty) = this.derefAll(move rawPlace, move rawType);
+    let lowFound = this.expression(checked, mut cx, start) |> try;
+    let .Some(lowValue) = lowFound else { return divergedCall(); };
+    let low = this.usizeLocal(checked, mut cx, move lowValue, span);
+    let highFound = this.expression(checked, mut cx, end) |> try;
+    let .Some(highValue) = highFound else { return divergedCall(); };
+    let high = this.usizeLocal(checked, mut cx, move highValue, span);
+    let extent = this.extent(checked, mut cx, move basePlace, ty, span) |> try;
+
+    this.checkBounds(checked, mut cx, high, extent.length.clone(), false, index.span);
+
+    this.checkBounds(checked, mut cx, low, Operand.Copy {
+      place: IrPlace.ofLocal(high);
+    }, false, index.span);
+
+    if (extent.text) {
+      this.checkBoundary(checked, mut cx, extent.items.clone(), low, extent.length.clone(), index.span);
+      this.checkBoundary(checked, mut cx, extent.items.clone(), high, extent.length.clone(), index.span);
+    }
+
+    // `low <= high` now, so this never overflows.
+    let count = this.temp(cx, usizeType(), Rvalue.Binary {
+      op: BinOp.Sub;
+      left: Operand.Copy { place: IrPlace.ofLocal(high) };
+      right: Operand.Copy { place: IrPlace.ofLocal(low) };
+    }, loc);
+
+    let made = this.view(checked, mut cx, extent, low, move count, mutable, span);
+
+    return handled(move made);
+  }
+
+  // Marks the scope entry of `local` as one that lives until its scope
+  // closes.
+  let markKept(mut this, local: u32): unit {
+    let mut at = Vec.len(this.stack);
+    let mut done = false;
+
+    while (!done && at > 0) {
+      at = at - 1;
+
+      let (owner, flag) = this.stack[at].clone();
+
+      if (owner == local) {
+        this.stack[at] = (owner, true);
+        done = true;
+      }
+    }
+  }
+
+  let viewCoercion(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression, value: Operand): Lowered<Option<Operand>> {
+    let node = this.key(checked, expression.id);
+
+    if (!OrderedSet.contains(checked.analysis.types.viewCoercions, node)) {
+      return Result.Ok { value: Option.None };
+    }
+
+    // The checker's type here is the view's; the value is still the
+    // container's reference.
+    let mut ty: IrType = IrType.Unit;
+
+    if (placeOfOperand(value) is .Some(valuePlace)) {
+      ty = this.placeType(cx, valuePlace);
+    }
+    else {
+      ty = this.typeOf(checked, mut cx, expression) |> try;
+    }
+
+    let .Some(target) = pointeeOf(ty) else {
+      return fail(this.error(checked, cx, expression.span, String.from("a view of a value that isn't borrowed")));
+    };
+
+    let mutable = isMutablePointer(ty);
+    let loc = this.loc(checked, mut cx, expression.span);
+    let mut place = this.operandPlace(value.clone(), move ty, loc);
+
+    Vec.push(mut place.projections, IrProjection.Deref);
+
+    let extent = this.extent(checked, mut cx, move place, target, expression.span) |> try;
+    let zero = this.usizeLocal(checked, mut cx, usizeConstant(0), expression.span);
+    let length = extent.length.clone();
+    let made = this.view(checked, mut cx, extent, zero, move length, mutable, expression.span);
+
+    return Result.Ok { value: Option.Some { value: made } };
+  }
+
+  let forEach(mut this, checked: CheckedProject, mut cx: Lowerer, bindingId: NodeId, name: str, iterable: Expression, body: Block, span: Span): Lowered<bool> {
+    if (this.isChainLoop(checked, cx, iterable)) {
+      return this.chainLoop(checked, mut cx, bindingId, name, iterable, body, span);
+    }
+
+    let loc = this.loc(checked, mut cx, span);
+    let found = this.placeOrTemporary(checked, mut cx, iterable, loc) |> try;
+    let .Some(pair) = found else { return Result.Ok { value: false }; };
+    let (rawPlace, rawType) = pair;
+    let mutable = isMutablePointer(rawType);
+    let (basePlace, ty) = this.derefAll(move rawPlace, move rawType);
+    // Over a table, `x` is a view of each row (02 §07.02).
+    let rowView = this.rowViewOf(checked, mut cx, bindingId, ty, span) |> try;
+    let whole = basePlace.clone();
+    let extent = this.extent(checked, mut cx, move basePlace, ty, iterable.span) |> try;
+
+    if (extent.text) {
+      return fail(this.error(checked, cx, iterable.span, String.from("a `for` loop over text")));
+    }
+
+    let length = this.usizeLocal(checked, mut cx, extent.length.clone(), span);
+    let index = this.usizeLocal(checked, mut cx, usizeConstant(0), span);
+    let header = this.newBlock();
+
+    this.goto(header, loc);
+    this.switchTo(header);
+
+    let more = this.temp(cx, IrType.Bool, Rvalue.Compare {
+      op: CmpOp.Lt;
+      left: Operand.Copy { place: IrPlace.ofLocal(index) };
+      right: Operand.Copy { place: IrPlace.ofLocal(length) };
+    }, loc);
+
+    let inside = this.newBlock();
+    let exit = this.newBlock();
+
+    this.terminate(TerminatorKind.Branch { condition: more; then: inside; otherwise: exit }, loc);
+    this.switchTo(inside);
+
+    if (rowView is .Some(view)) {
+      let variable = this.local(IrType.Named { index: view }, Option.Some {
+        value: String.from(name);
+      });
+
+      let key = this.key(checked, bindingId);
+
+      UnorderedMap.insert(mut this.vars, key, variable);
+
+      let row = this.tableView(cx, whole, view, index, loc);
+
+      this.assign(IrPlace.ofLocal(variable), move row, loc);
+    }
+    else {
+      this.bindElement(checked, bindingId, name, extent, mutable, index, loc);
+    }
+
+    let bodyValue = this.block(checked, mut cx, body) |> try;
+
+    if (Option.isSome(bodyValue)) {
+      // The index is below the length, so adding one never overflows.
+      this.assign(IrPlace.ofLocal(index), Rvalue.Binary {
+        op: BinOp.Add;
+        left: Operand.Copy { place: IrPlace.ofLocal(index) };
+        right: usizeConstant(1);
+      }, loc);
+
+      this.goto(header, loc);
+    }
+
+    this.switchTo(exit);
+
+    return Result.Ok { value: true };
+  }
+
+  // The IR record of the row view the loop variable over a table is, if
+  // `ty` is a table.
+  let rowViewOf(mut this, checked: CheckedProject, mut cx: Lowerer, bindingId: NodeId, ty: IrType, span: Span): Lowered<Option<u32>> {
+    if (Option.isNone(cx.tableRow(ty))) {
+      return Result.Ok { value: Option.None };
+    }
+
+    let node = this.key(checked, bindingId);
+    let found = this.checkedType(checked, cx, node);
+
+    let .Some(viewType) = found else {
+      return fail(this.error(checked, cx, span, String.from("a row with no checked type")));
+    };
+
+    let view = this.irType(checked, mut cx, viewType, span) |> try;
+
+    if (view is .Named { index }) {
+      return Result.Ok { value: Option.Some { value: index } };
+    }
+
+    return Result.Ok { value: Option.None };
+  }
+
+  // Binds the loop variable to a view of the element at `index`.
+  let bindElement(mut this, checked: CheckedProject, bindingId: NodeId, name: str, extent: Extent, mutable: bool, index: u32, loc: Loc): unit {
+    // A read view of an element that is itself a read view of text or a
+    // slice is that view (02 §06.01.07): it is copied.
+    let copied = isCopiedView(extent.element, mutable);
+    let mut variableType: IrType = IrType.pointer(mutable, extent.element.clone());
+
+    if (copied) {
+      variableType = extent.element.clone();
+    }
+
+    let variable = this.local(move variableType, Option.Some { value: String.from(name) });
+    let key = this.key(checked, bindingId);
+
+    UnorderedMap.insert(mut this.vars, key, variable);
+
+    let element = elementAt(extent.items, index);
+
+    if (copied) {
+      this.assign(IrPlace.ofLocal(variable), Rvalue.Use {
+        operand: Operand.Copy { place: element };
+      }, loc);
+    }
+    else {
+      this.assign(IrPlace.ofLocal(variable), Rvalue.Ref { mutable: mutable; place: element }, loc);
+    }
+  }
+
+  let knownCollectionCall(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, ty: SymbolKey, name: str, arguments: Vec<Expression>): Lowered<Option<LowerValue>> {
+    let split = name == "splitAt" || name == "splitAtMut";
+    let swap = name == "swap";
+    let array = isPreludeType(ty, "Array") && (name == "filled" || name == "len");
+    let vecFrom = isPreludeType(ty, "Vec") && name == "from";
+    let sliceOp = isPreludeType(ty, "Slice") && (name == "len" || split || swap);
+    let textOp = isPreludeType(ty, "String") && (name == "len" || name == "byteAt");
+
+    if (!(array || vecFrom || sliceOp || textOp)) {
+      return notHandled();
+    }
+
+    let piped = this.callValues(checked, mut cx, call, arguments) |> try;
+    let .Some(typed) = piped else { return divergedCall(); };
+    let (typedValues, result) = typed;
+
+    if (array) {
+      let made = this.arrayCall(checked, mut cx, call, name, move typedValues, move result) |> try;
+
+      return wrapValue(move made);
+    }
+
+    if (vecFrom) {
+      let made = this.vecFromArray(checked, mut cx, call, move typedValues, move result) |> try;
+
+      return wrapValue(move made);
+    }
+
+    let loc = this.loc(checked, mut cx, call.span);
+    let (values, types) = splitTyped(move typedValues);
+
+    if (Vec.len(values) == 0) {
+      return fail(this.error(checked, cx, call.span, "`{name}` without its arguments"));
+    }
+
+    let pointer = values[0].clone();
+    let pointerType = types[0].clone();
+
+    if (swap) {
+      let made = this.sliceSwap(checked, mut cx, call, values, move pointerType) |> try;
+
+      return wrapValue(move made);
+    }
+
+    if (name == "byteAt") {
+      let made = this.textByte(checked, mut cx, call, values, move pointer, move pointerType) |> try;
+
+      return wrapValue(move made);
+    }
+
+    if (!split) {
+      return handled(this.viewLength(cx, move pointer, move pointerType, loc));
+    }
+
+    return this.splitAt(checked, mut cx, call, name, values, move pointer, move pointerType, loc);
+  }
+
+  // `Slice.splitAt` and `splitAtMut`: the two halves after the check `mid >
+  // len`.
+  let splitAt(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, name: str, values: Vec<Operand>, move pointer: Operand, move pointerType: IrType, loc: Loc): Lowered<Option<LowerValue>> {
+    let mut place = this.operandPlace(move pointer, pointerType.clone(), loc);
+
+    let .Some(target) = pointeeOf(pointerType) else {
+      return fail(this.error(checked, cx, call.span, String.from("a split of a value that isn't borrowed")));
+    };
+
+    Vec.push(mut place.projections, IrProjection.Deref);
+
+    let extent = this.extent(checked, mut cx, move place, target, call.span) |> try;
+
+    if (Vec.len(values) < 2) {
+      return fail(this.error(checked, cx, call.span, String.from("`splitAt` without its middle")));
+    }
+
+    let mid = this.usizeLocal(checked, mut cx, values[1].clone(), call.span);
+
+    this.checkBounds(checked, mut cx, mid, extent.length.clone(), false, call.span);
+
+    let zero = this.usizeLocal(checked, mut cx, usizeConstant(0), call.span);
+    let mutable = name == "splitAtMut";
+
+    let first = this.view(checked, mut cx, extent, zero, Operand.Copy {
+      place: IrPlace.ofLocal(mid);
+    }, mutable, call.span);
+
+    let rest = this.temp(cx, usizeType(), Rvalue.Binary {
+      op: BinOp.Sub;
+      left: extent.length.clone();
+      right: Operand.Copy { place: IrPlace.ofLocal(mid) };
+    }, loc);
+
+    let second = this.view(checked, mut cx, extent, mid, move rest, mutable, call.span);
+    let half = IrType.pointer(mutable, IrType.Slice { element: Box.new(extent.element.clone()) });
+    let halves: Vec<IrType> = Vec.from([half.clone(), half]);
+    let parts: Vec<Operand> = Vec.from([first, second]);
+
+    let pair = this.temp(cx, IrType.Tuple { elements: halves }, Rvalue.Aggregate {
+      kind: AggregateKind.Tuple;
+      operands: parts;
+    }, loc);
+
+    return handled(move pair);
+  }
+
+  let sliceSwap(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, values: Vec<Operand>, move pointerType: IrType): Lowered<LowerValue> {
+    let loc = this.loc(checked, mut cx, call.span);
+
+    if (Vec.len(values) != 3) {
+      return fail(this.error(checked, cx, call.span, String.from("`swap` without its three arguments")));
+    }
+
+    let mut place = this.operandPlace(values[0].clone(), pointerType.clone(), loc);
+
+    let .Some(target) = pointeeOf(pointerType) else {
+      return fail(this.error(checked, cx, call.span, String.from("a swap in a value that isn't borrowed")));
+    };
+
+    Vec.push(mut place.projections, IrProjection.Deref);
+
+    let extent = this.extent(checked, mut cx, move place, target, call.span) |> try;
+    let first = this.usizeLocal(checked, mut cx, values[1].clone(), call.span);
+    let second = this.usizeLocal(checked, mut cx, values[2].clone(), call.span);
+
+    this.checkBounds(checked, mut cx, first, extent.length.clone(), true, call.span);
+    this.checkBounds(checked, mut cx, second, extent.length.clone(), true, call.span);
+
+    let held = this.temp(cx, extent.element.clone(), Rvalue.Use {
+      operand: Operand.Move { place: elementAt(extent.items, first) };
+    }, loc);
+
+    this.assign(elementAt(extent.items, first), Rvalue.Use {
+      operand: Operand.Move { place: elementAt(extent.items, second) };
+    }, loc);
+
+    this.assign(elementAt(extent.items, second), Rvalue.Use { operand: held }, loc);
+
+    return valueOf(Operand.Const { value: Constant.Unit });
+  }
+
+  let vecFromArray(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, move values: Vec<(Operand, IrType)>, move result: IrType): Lowered<LowerValue> {
+    let loc = this.loc(checked, mut cx, call.span);
+
+    if (Vec.len(values) == 0) {
+      return fail(this.error(checked, cx, call.span, String.from("`Vec.from` without its argument")));
+    }
+
+    let (value, ty) = values[0].clone();
+
+    let .Some(arrayFound) = arrayParts(ty.clone()) else {
+      return fail(this.error(checked, cx, call.span, String.from("`Vec.from` of a value that isn't an array")));
+    };
+
+    let (_, count) = arrayFound;
+    let calledType = this.callType(checked, cx, call);
+
+    let .Some(called) = calledType else {
+      return fail(this.error(checked, cx, call.span, String.from("`Vec.from` with no checked type")));
+    };
+
+    let .Some(parts) = namedParts(called) else {
+      return fail(this.error(checked, cx, call.span, String.from("`Vec.from` with no checked type")));
+    };
+
+    let (vecKey, typeArguments) = parts;
+
+    let .Some(elementType) = Vec.get(typeArguments, 0) else {
+      return fail(this.error(checked, cx, call.span, String.from("`Vec.from` without its element type")));
+    };
+
+    let elementArguments: Vec<Type> = Vec.from([elementType.clone()]);
+    let withCapacity = symbolAt(this, checked, mut cx, call.span, vecKey, "withCapacity", elementArguments) |> try;
+    let push = symbolAt(this, checked, mut cx, call.span, vecKey, "push", typeArguments) |> try;
+    let source = this.operandPlace(move value, move ty, loc);
+    let room = usizeConstant(i128.fromLossy(count));
+    let roomArguments: Vec<Operand> = Vec.from([room]);
+    let created = this.callSymbol(cx, move withCapacity, move roomArguments, result.clone(), loc);
+    let out = this.operandPlace(move created, result.clone(), loc);
+
+    if (count > unrolledLength()) {
+      let opened = this.eachIndexStart(cx, count, loc);
+      let (at, head, done) = opened;
+
+      this.pushElement(cx, push, result, out, source, at, loc);
+      this.eachIndexEnd(cx, opened, loc);
+    }
+    else {
+      pushEach(mut this, checked, mut cx, call.span, push, result, out, source, usize.fromLossy(count), loc);
+    }
+
+    return valueOf(Operand.Move { place: out });
+  }
+
+  // Pushes the element at index local `at` of the array at `source` onto the
+  // `Vec` of type `result` at `out`.
+  let pushElement(mut this, cx: Lowerer, push: String, result: IrType, out: IrPlace, source: IrPlace, at: u32, loc: Loc): unit {
+    let target = this.temp(cx, IrType.pointer(true, result.clone()), Rvalue.Ref {
+      mutable: true;
+      place: out.clone();
+    }, loc);
+
+    let args: Vec<Operand> = Vec.from([target, Operand.Move { place: elementAt(source, at) }]);
+    let _ = this.callSymbol(cx, push.clone(), move args, IrType.Unit, loc);
+  }
+
+  let viewLength(mut this, cx: Lowerer, move pointer: Operand, move pointerType: IrType, loc: Loc): Operand {
+    let place = this.operandPlace(move pointer, move pointerType, loc);
+
+    return this.temp(cx, usizeType(), Rvalue.Length {
+      operand: Operand.Copy { place: place };
+    }, loc);
+  }
+
+  let textByte(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, values: Vec<Operand>, move text: Operand, move textType: IrType): Lowered<LowerValue> {
+    let loc = this.loc(checked, mut cx, call.span);
+
+    if (Vec.len(values) < 2) {
+      return fail(this.error(checked, cx, call.span, String.from("`String.byteAt` without its offset")));
+    }
+
+    let at = this.usizeLocal(checked, mut cx, values[1].clone(), call.span);
+    let place = this.operandPlace(move text, move textType, loc);
+
+    let length = this.temp(cx, usizeType(), Rvalue.Length {
+      operand: Operand.Copy { place: place.clone() };
+    }, loc);
+
+    this.checkBounds(checked, mut cx, at, move length, true, call.span);
+
+    let mut byte = place;
+
+    Vec.push(mut byte.projections, IrProjection.Deref);
+    Vec.push(mut byte.projections, IrProjection.Index { local: at });
+
+    return valueOf(this.temp(cx, IrType.Int { kind: IntKind.U8 }, Rvalue.Use {
+      operand: Operand.Copy { place: byte };
+    }, loc));
+  }
+
+  let arrayCall(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, name: str, move values: Vec<(Operand, IrType)>, move result: IrType): Lowered<LowerValue> {
+    let loc = this.loc(checked, mut cx, call.span);
+
+    if (Vec.len(values) == 0) {
+      return fail(this.error(checked, cx, call.span, "`Array.{name}` without its argument"));
+    }
+
+    let (value, ty) = values[0].clone();
+
+    if (name == "len") {
+      let .Some(pointee) = pointeeOf(ty) else {
+        return fail(this.error(checked, cx, call.span, String.from("`Array.len` of a value that isn't borrowed")));
+      };
+
+      let .Some(lengthParts) = arrayParts(pointee) else {
+        return fail(this.error(checked, cx, call.span, String.from("`Array.len` of a value that isn't an array")));
+      };
+
+      let (_, count) = lengthParts;
+
+      return valueOf(usizeConstant(i128.fromLossy(count)));
+    }
+
+    let .Some(arrayFound) = arrayParts(result.clone()) else {
+      return fail(this.error(checked, cx, call.span, String.from("`Array.filled` that isn't an array")));
+    };
+
+    let (element, count) = arrayFound;
+
+    if (count <= unrolledLength()) {
+      let mut copies: Vec<Operand> = Vec.new();
+
+      for (let at in 0..usize.fromLossy(count)) {
+        Vec.push(mut copies, value.clone());
+      }
+
+      return valueOf(this.temp(cx, move result, Rvalue.Aggregate {
+        kind: AggregateKind.Array { element: element };
+        operands: copies;
+      }, loc));
+    }
+
+    // `x` is `Copy`: each slot takes a copy of it.
+    return valueOf(this.temp(cx, move result, Rvalue.Repeat { operand: value; count: count }, loc));
+  }
+
+  let eachIndexStart(mut this, cx: Lowerer, count: u64, loc: Loc): (u32, u32, u32) {
+    let at = this.local(usizeType(), Option.None);
+
+    this.assign(IrPlace.ofLocal(at), Rvalue.Use { operand: usizeConstant(0) }, loc);
+
+    let head = this.newBlock();
+    let inside = this.newBlock();
+    let done = this.newBlock();
+
+    this.goto(head, loc);
+    this.switchTo(head);
+
+    let length = usizeConstant(i128.fromLossy(count));
+
+    let more = this.temp(cx, IrType.Bool, Rvalue.Compare {
+      op: CmpOp.Lt;
+      left: Operand.Copy { place: IrPlace.ofLocal(at) };
+      right: length;
+    }, loc);
+
+    this.terminate(TerminatorKind.Branch { condition: more; then: inside; otherwise: done }, loc);
+    this.switchTo(inside);
+
+    return (at, head, done);
+  }
+
+  let eachIndexEnd(mut this, cx: Lowerer, opened: (u32, u32, u32), loc: Loc): unit {
+    let (at, head, done) = opened;
+
+    this.increment(at, loc);
+    this.goto(head, loc);
+    this.switchTo(done);
+  }
+
+  let checkedVectorCall(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, ty: SymbolKey, name: str, symbol: str, arguments: Vec<Expression>): Lowered<Option<LowerValue>> {
+    if (Vec.len(ty.module) != 1 || ty.module[0] != preludeModule()) {
+      return notHandled();
+    }
+
+    let check = indexCheck(cx.known, ty.name, name);
+
+    if (check == IndexCheck.None) {
+      return notHandled();
+    }
+
+    let strict = check == IndexCheck.BelowLength;
+    let loc = this.loc(checked, mut cx, call.span);
+    let piped = this.callValues(checked, mut cx, call, arguments) |> try;
+    let .Some(typed) = piped else { return divergedCall(); };
+    let (typedValues, result) = typed;
+    let made = this.checkedVector(checked, mut cx, call.span, name, symbol, strict, move typedValues, move result, loc) |> try;
+
+    return wrapValue(move made);
+  }
+
+  let checkedVector(mut this, checked: CheckedProject, mut cx: Lowerer, span: Span, name: str, symbol: str, strict: bool, move typed: Vec<(Operand, IrType)>, move result: IrType, loc: Loc): Lowered<LowerValue> {
+    let (taken, types) = splitTyped(move typed);
+    let mut values = taken;
+
+    if (Vec.len(values) < 2) {
+      return fail(this.error(checked, cx, span, "`{name}` without its arguments"));
+    }
+
+    let pointerType = types[0].clone();
+
+    let .Some(target) = pointeeOf(pointerType.clone()) else {
+      return fail(this.error(checked, cx, span, String.from("a `Vec` operation on a non-reference")));
+    };
+
+    let mut place = this.operandPlace(values[0].clone(), move pointerType, loc);
+
+    values[0] = Operand.Copy { place: place.clone() };
+    Vec.push(mut place.projections, IrProjection.Deref);
+
+    let extent = this.extent(checked, mut cx, move place, target, span) |> try;
+    let at = this.usizeLocal(checked, mut cx, values[1].clone(), span);
+
+    values[1] = Operand.Copy { place: IrPlace.ofLocal(at) };
+    this.checkBounds(checked, mut cx, at, extent.length.clone(), strict, span);
+
+    return Result.Ok {
+      value: this.finishCall(cx, Callee.Direct {
+        symbol: String.from(symbol);
+      }, move values, move result, loc);
+    };
+  }
+}

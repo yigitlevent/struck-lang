@@ -20,6 +20,9 @@ use std::time::{Duration, Instant};
 const MUTANTS: usize = 400;
 /// Inputs per run of the Struck program.
 const BATCH: usize = 64;
+/// Projects per run of the Struck program: few enough that every core gets
+/// some.
+const PROJECT_BATCH: usize = 8;
 
 /// One text a stage runs on.
 pub(crate) struct StageInput {
@@ -344,7 +347,8 @@ pub(crate) fn project_inputs() -> Vec<PathBuf> {
 }
 
 /// [`compare_stage`] for a stage that reads project folders: each of
-/// `roots` is given to the Struck program as it is.
+/// `roots` is given to the Struck program as it is. The two sides of a
+/// batch run at once: on `compiler/` each takes minutes.
 pub(crate) fn compare_projects(
     program: &Path,
     stage: &str,
@@ -353,22 +357,27 @@ pub(crate) fn compare_projects(
 ) -> Vec<String> {
     let batches: Vec<Vec<usize>> = (0..roots.len())
         .collect::<Vec<_>>()
-        .chunks(BATCH)
+        .chunks(PROJECT_BATCH)
         .map(<[usize]>::to_vec)
         .collect();
     for_each_fixture(
         &batches,
         |batch| format!("projects {} to {}", batch[0], batch[batch.len() - 1]),
         |batch| {
-            let (printed, finished) = run(program, stage, batch, roots);
+            let ((printed, finished), expected) = std::thread::scope(|scope| {
+                let struck = scope.spawn(|| run(program, stage, batch, roots));
+                let expected: Vec<String> =
+                    batch.iter().map(|&index| rust(&roots[index])).collect();
+                (struck.join().unwrap(), expected)
+            });
             batch
                 .iter()
                 .enumerate()
                 .filter_map(|(at, &index)| {
                     let name = roots[index].display().to_string();
                     match &printed[at] {
-                        Some(text) => difference(&name, text, &rust(&roots[index])),
-                        None if finished => difference(&name, "", &rust(&roots[index])),
+                        Some(text) => difference(&name, text, &expected[at]),
+                        None if finished => difference(&name, "", &expected[at]),
                         None => Some(format!(
                             "{name}: the Struck program ended without finishing it"
                         )),

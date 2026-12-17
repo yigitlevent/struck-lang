@@ -15,8 +15,60 @@ pub fn stage_text(stage: &str, source: &SourceFile) -> Option<String> {
         "lex" => Some(lex_text(&lex(source))),
         "parse" => Some(parse_text(source)),
         "format" => Some(format_text(source)),
+        "ir" => Some(ir_text(source.text())),
         _ => None,
     }
+}
+
+/// The IR module `text` holds, as its printer writes it back and after every
+/// IR pass, with what the verifier and the passes say.
+fn ir_text(text: &str) -> String {
+    let mut module = match crate::ir::parse_module(text) {
+        Ok(module) => module,
+        Err(error) => return format!("error {error}\n"),
+    };
+    let mut printed = crate::ir::print_module(&module);
+    if verified_text(&mut printed, &module) {
+        optimized_text(&mut printed, "module", &mut module);
+    }
+    printed
+}
+
+/// Adds `module` after every IR pass, its verifier errors and the passes'
+/// remarks, one line each.
+pub(crate) fn optimized_text(text: &mut String, name: &str, module: &mut crate::ir::Module) {
+    use std::fmt::Write;
+    let remarks = crate::opt::optimize(module, &crate::opt::Passes::ALL);
+    writeln!(text, "{name} optimized").unwrap();
+    text.push_str(&crate::ir::print_module(module));
+    verified_text(text, module);
+    for remark in &remarks {
+        write!(
+            text,
+            "remark {} {} {}",
+            remark.pass, remark.applied, remark.function
+        )
+        .unwrap();
+        if let Some(loc) = remark.loc {
+            write!(text, " {}:{}..{}", loc.file, loc.start, loc.end).unwrap();
+        }
+        for check in &remark.proven_checks {
+            write!(text, " bb{check}").unwrap();
+        }
+        writeln!(text, " {}", remark.message).unwrap();
+    }
+}
+
+/// Whether `module` verifies; its errors are added to `text`, one line each.
+pub(crate) fn verified_text(text: &mut String, module: &crate::ir::Module) -> bool {
+    use std::fmt::Write;
+    let Err(errors) = crate::ir::verify(module) else {
+        return true;
+    };
+    for error in errors {
+        writeln!(text, "verify {:?} {error}", error.kind).unwrap();
+    }
+    false
 }
 
 /// The text of the lexer's output: a line per token, comment, diagnostic,
