@@ -611,6 +611,48 @@ pub fn ownership_text(root: &std::path::Path) -> String {
     text
 }
 
+/// The text of the effects pass's output for the project at `root`
+/// (04 §11.01.01): each function's effects and their causes, the closures',
+/// the chains, the thread and lock calls and the pass's diagnostics.
+pub fn effects_text(root: &std::path::Path) -> String {
+    use crate::resolver::resolve_project;
+    let project = match crate::project::load_project(root) {
+        Ok(project) => project,
+        Err(error) => return format!("error {} {}\n", error.code(), quoted(&error.to_string())),
+    };
+    let mut resolved = resolve_project(&project);
+    let mut types = crate::typecheck::check_types(&resolved);
+    crate::typecheck::elaborate::elaborate(&mut resolved, &mut types);
+    let lookups = crate::ownership::Lookups::new(&resolved, &types);
+    let safety = crate::ownership::analyze_safety(&lookups);
+    let effects = crate::effects::check_effects(&lookups, &safety.drops);
+    let mut sections = Sections::new(&resolved);
+    for (key, set) in &effects.known {
+        sections.line("known", format!("{key:?} {set:?}"));
+    }
+    for (key, causes) in &effects.causes {
+        sections.line("causes", format!("{key:?} {causes:?}"));
+    }
+    for key in &effects.computed {
+        sections.line("computed", format!("{key:?}"));
+    }
+    for (key, set) in &effects.closures {
+        sections.line("closures", format!("{key:?} {set:?}"));
+    }
+    for pipeline in &effects.pipelines {
+        sections.line("pipelines", format!("{pipeline:?}"));
+    }
+    for site in &effects.thread_sites {
+        sections.own_line("thread_sites", format!("{site:?}"));
+    }
+    let mut text = String::new();
+    sections.write(&mut text);
+    for diagnostic in &effects.diagnostics {
+        diagnostic_text(&mut text, diagnostic);
+    }
+    text
+}
+
 /// The text of the project loader's output for the project at `root`
 /// (04 §11.01.01): its modules, the manifest's diagnostics, the packages of
 /// its graph and what reading them found, and the prelude it loads, each

@@ -1,17 +1,18 @@
 import driver:tree_text(quoted, treeText);
-import driver:type_text(ownershipSections, typecheckSections);
-import ownership(analyzeSafety);
-import typecheck(checkTypes);
-import typecheck:elaborate(elaborate);
+import driver:type_text(effectsSections, ownershipSections, typecheckSections);
+import effects(checkEffects);
 import format(format);
+import lexer(lex);
+import ownership(analyzeSafety);
+import parser(parse);
+import parser:nesting(nestingDiagnostics);
 import project:manifest(parseManifest);
 import project:packages(relativePath);
 import project:prelude(preludeModules);
 import project:scan(loadProject);
-import lexer(lex);
-import parser(parse);
-import parser:nesting(nestingDiagnostics);
 import resolver(resolveProject);
+import typecheck(checkTypes);
+import typecheck:elaborate(elaborate);
 
 
 // The text of the stages up to `stage` on `source`, which the Rust
@@ -40,13 +41,15 @@ export let stageText(stage: str, source: SourceFile): Option<String> {
 // checksum.
 export let resolveText(root: String): String {
   let project = match (loadProject(root)) {
-    | Ok { value } => { value }
+    | Ok { value } => {
+        value
+      }
     | Err { error } => {
-      let mut failed = String.from("error {error.code()} ");
-      String.push(mut failed, quoted(error.message()));
-      String.push(mut failed, "\n");
-      return failed;
-    }
+        let mut failed = String.from("error {error.code()} ");
+        String.push(mut failed, quoted(error.message()));
+        String.push(mut failed, "\n");
+        return failed;
+      }
   };
 
   let resolved = resolveProject(project);
@@ -208,9 +211,7 @@ let sectionOf(node: NodeKey, count: usize): usize {
   return index;
 }
 
-let keyText(node: NodeKey): String {
-  return "{u32.from(node.module)}:{u32.from(node.node)}";
-}
+let keyText(node: NodeKey): String { return "{u32.from(node.module)}:{u32.from(node.node)}"; }
 
 let rangeText(range: SourceRange): String {
   return "{quoted(range.path)} {range.startByte} {range.endByte}";
@@ -248,30 +249,30 @@ let lineCount(text: str): usize {
 
 let symbolKindName(kind: SymbolKind): str {
   match (kind) {
-    | Type => { return "Type"; }
+    | Type     => { return "Type"; }
     | Function => { return "Function"; }
-    | Value => { return "Value"; }
-    | Method => { return "Method"; }
-    | Variant => { return "Variant"; }
-    | Trait => { return "Trait"; }
+    | Value    => { return "Value"; }
+    | Method   => { return "Method"; }
+    | Variant  => { return "Variant"; }
+    | Trait    => { return "Trait"; }
   };
 }
 
 let namespaceName(namespace: Namespace): str {
   match (namespace) {
-    | Type => { return "Type"; }
-    | Value => { return "Value"; }
-    | Method => { return "Method"; }
+    | Type    => { return "Type"; }
+    | Value   => { return "Value"; }
+    | Method  => { return "Method"; }
     | Variant => { return "Variant"; }
   };
 }
 
 let captureKindName(kind: CaptureKind): str {
   match (kind) {
-    | Borrow => { return "Borrow"; }
+    | Borrow        => { return "Borrow"; }
     | BorrowMutable => { return "BorrowMutable"; }
-    | Copy => { return "Copy"; }
-    | Move => { return "Move"; }
+    | Copy          => { return "Copy"; }
+    | Move          => { return "Move"; }
   };
 }
 
@@ -282,13 +283,15 @@ let captureKindName(kind: CaptureKind): str {
 // modules are their line count and checksum.
 export let typecheckText(root: String): String {
   let project = match (loadProject(root)) {
-    | Ok { value } => { value }
+    | Ok { value } => {
+        value
+      }
     | Err { error } => {
-      let mut failed = String.from("error {error.code()} ");
-      String.push(mut failed, quoted(error.message()));
-      String.push(mut failed, "\n");
-      return failed;
-    }
+        let mut failed = String.from("error {error.code()} ");
+        String.push(mut failed, quoted(error.message()));
+        String.push(mut failed, "\n");
+        return failed;
+      }
   };
 
   let mut resolved = resolveProject(project);
@@ -317,13 +320,15 @@ export let typecheckText(root: String): String {
 // name none of the project's modules are their line count and checksum.
 export let ownershipText(root: String): String {
   let project = match (loadProject(root)) {
-    | Ok { value } => { value }
+    | Ok { value } => {
+        value
+      }
     | Err { error } => {
-      let mut failed = String.from("error {error.code()} ");
-      String.push(mut failed, quoted(error.message()));
-      String.push(mut failed, "\n");
-      return failed;
-    }
+        let mut failed = String.from("error {error.code()} ");
+        String.push(mut failed, quoted(error.message()));
+        String.push(mut failed, "\n");
+        return failed;
+      }
   };
 
   let mut resolved = resolveProject(project);
@@ -341,17 +346,52 @@ export let ownershipText(root: String): String {
   return text;
 }
 
+// The effects pass's text for the project at `root` (04 §11.01.01): each
+// entry of its output as one line, then its diagnostics. The entries that
+// name none of the project's modules are their line count and checksum.
+export let effectsText(root: String): String {
+  let project = match (loadProject(root)) {
+    | Ok { value } => {
+        value
+      }
+    | Err { error } => {
+        let mut failed = String.from("error {error.code()} ");
+        String.push(mut failed, quoted(error.message()));
+        String.push(mut failed, "\n");
+        return failed;
+      }
+  };
+
+  let mut resolved = resolveProject(project);
+  let mut types = checkTypes(resolved);
+  elaborate(mut resolved, mut types);
+  let safety = analyzeSafety(resolved, types);
+  let lookups = Lookups.new(resolved, types);
+  let effects = checkEffects(lookups, resolved, types, safety.drops);
+  let (own, core) = effectsSections(resolved, effects);
+  let mut text = String.from(own);
+  String.push(mut text, "prelude {lineCount(core)} {checksum(core)}\n");
+
+  for (let diagnostic in effects.diagnostics) {
+    diagnosticText(mut text, diagnostic);
+  }
+
+  return text;
+}
+
 // The project loader's text for the project at `root`: its modules,
 // manifest, packages and lock entries, and the prelude's modules.
 export let projectText(root: String): String {
   let project = match (loadProject(root)) {
-    | Ok { value } => { value }
+    | Ok { value } => {
+        value
+      }
     | Err { error } => {
-      let mut failed = String.from("error {error.code()} ");
-      String.push(mut failed, quoted(error.message()));
-      String.push(mut failed, "\n");
-      return failed;
-    }
+        let mut failed = String.from("error {error.code()} ");
+        String.push(mut failed, quoted(error.message()));
+        String.push(mut failed, "\n");
+        return failed;
+      }
   };
 
   let mut text = String.new();
@@ -361,8 +401,6 @@ export let projectText(root: String): String {
   }
 
   manifestText(mut text, project.manifest);
-
-
 
   for (let package in project.packages.packages) {
     String.push(mut text, "package {package.name} ");
@@ -413,12 +451,12 @@ let manifestText(mut text: String, manifest: Option<SourceFile>): unit {
   String.push(mut text, "manifest {checksum(file.text())}\n");
 
   match (parseManifest(file.text())) {
-    | Ok { value: _ }       => {}
+    | Ok { value: _ } => {}
     | Err { error: found } => {
-      for (let diagnostic in found) {
-        diagnosticText(mut text, diagnostic);
+        for (let diagnostic in found) {
+          diagnosticText(mut text, diagnostic);
+        }
       }
-    }
   };
 }
 
@@ -480,7 +518,25 @@ let checksum(text: str): String {
     index = index + 1;
   }
 
-  let digits: Array<str, 16> = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"];
+  let digits: Array<str, 16> = [
+    "0",
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "9",
+    "a",
+    "b",
+    "c",
+    "d",
+    "e",
+    "f",
+  ];
+
   let mut out = String.new();
   let mut shift: u32 = 64;
 
@@ -498,29 +554,29 @@ let checksum(text: str): String {
 let formatText(source: SourceFile): String {
   match (format(source)) {
     | Ok { value } => {
-      let mut text = String.from("ok\n");
-      String.push(mut text, value);
-      return text;
-    }
+        let mut text = String.from("ok\n");
+        String.push(mut text, value);
+        return text;
+      }
     | Err { error } => {
-      match (error) {
-        | Syntax { diagnostics } => {
-          let mut text = String.from("syntax\n");
+        match (error) {
+          | Syntax { diagnostics } => {
+              let mut text = String.from("syntax\n");
 
-          for (let diagnostic in diagnostics) {
+              for (let diagnostic in diagnostics) {
             diagnosticText(mut text, diagnostic);
           }
 
-          return text;
-        }
-        | Mismatch { message } => {
-          let mut text = String.from("mismatch ");
-          String.push(mut text, quoted(message));
-          String.push(mut text, "\n");
-          return text;
-        }
-      };
-    }
+              return text;
+            }
+          | Mismatch { message } => {
+              let mut text = String.from("mismatch ");
+              String.push(mut text, quoted(message));
+              String.push(mut text, "\n");
+              return text;
+            }
+        };
+      }
   };
 }
 

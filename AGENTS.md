@@ -117,7 +117,7 @@ The mistakes that cost the most when porting Rust to `compiler/`. Check with `ta
 - **Modules.**
   - Every method in `src/<path>.sr` needs its signature in an `impl` block of `types/<path>.srd` (R0014).
   - A submodule (`parser:records`) can't read a private field of its parent's type (R0024): make the field `pub`.
-  - A function from another module is imported: `import lexer:part_format(partFormat);`, `import parser(maxNesting);`.
+  - A function from another module is imported: `import lexer:part_format(partFormat);`, `import parser(maxNesting);`. No parameter or local may have an imported name (R0010).
 - **Syntax.**
   - A statement `match` ends with `};`.
   - `{` in a string literal is `\{`.

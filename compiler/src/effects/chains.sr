@@ -1,0 +1,192 @@
+// The chain of calls an error names: from the place that refuses an effect
+// down to the call or operation where it enters (03 §09.03.05).
+
+// The facts of the body `place` runs.
+export let factsOf(facts: EffectsFacts, place: EffectsRuns): View<Vec<EffectsFact>> {
+  if (place is .Closure { closure }) {
+    return facts.closures[closure].facts;
+  }
+
+  if (place is .Function { function }) {
+    if (facts.functions[function].body is .Some { value: body }) {
+      return facts.bodies[body].facts;
+    }
+  }
+
+  panic("a link of a chain has a body");
+}
+
+// The module of the body `place` runs.
+let moduleOf(facts: EffectsFacts, place: EffectsRuns): ModuleId {
+  if (place is .Closure { closure }) {
+    return facts.closures[closure].node.module;
+  }
+
+  if (place is .Function { function }) {
+    if (facts.functions[function].body is .Some { value: body }) {
+      return facts.bodies[body].module;
+    }
+  }
+
+  panic("a link of a chain has a body");
+}
+
+// The range of `span` in the module `module`.
+let rangeIn(project: ResolvedProject, module: ModuleId, span: Span): SourceRange {
+  return project.modules[usize.fromLossy(u32.from(module))].source.range(span);
+}
+
+let linkOf(project: ResolvedProject, module: ModuleId, fact: EffectsFact, effect: Effect): EffectsLink {
+  return EffectsLink {
+    name: fact.name.clone();
+    related: RelatedLocation { message: "{fact.what} ({effect.name()})"; range: rangeIn(project, module, fact.span) };
+  };
+}
+
+// The body `fact` runs, if it names one.
+let bodyOf(fact: EffectsFact): Option<EffectsRuns> {
+  if (fact.linked) {
+    if (fact.function is .Some { value: function }) {
+      return Option.Some { value: EffectsRuns.Function { function: function } };
+    }
+  }
+
+  if (fact.closure is .Some { value: closure }) {
+    return Option.Some { value: EffectsRuns.Closure { closure: closure } };
+  }
+
+  return Option.None;
+}
+
+impl EffectsState = {
+  let chain(this, facts, project, types, module, fact, effect, start) {
+    let mut links: Vec<EffectsLink> = Vec.new();
+    Vec.push(mut links, linkOf(project, module, fact, effect));
+    let mut visited: OrderedSet<usize> = OrderedSet.new();
+    let mut seen: OrderedSet<usize> = OrderedSet.new();
+
+    if (start is .Some { value: function }) {
+      OrderedSet.insert(mut visited, function);
+    }
+
+    let mut next = bodyOf(fact);
+    let mut passed = fact.passed.clone();
+
+    while (enters(facts, next, mut visited, mut seen)) {
+      let place = Option.unwrap(move next);
+      let inside = moduleOf(facts, place);
+      let inner = factsOf(facts, place);
+      // A recursive call adds no new link.
+      let found = this.nextLink(facts, project, types, inside, inner, effect, visited, seen);
+
+      if (found is .Some { value: index }) {
+        Vec.push(mut links, linkOf(project, inside, inner[index], effect));
+        next = bodyOf(inner[index]);
+        passed = inner[index].passed.clone();
+      }
+      else {
+        // The callee only calls through its bound: the effect is the
+        // callback's, passed where the callee was called.
+        next = this.callback(passed, seen, effect);
+        passed = Vec.new();
+
+        if (next is .Some { value: callback }) {
+          if (callback is .Closure { closure }) {
+            let given: View<EffectsClosure> = facts.closures[closure];
+
+            if (given.found) {
+              Vec.push(mut links, EffectsLink {
+                name: String.from("a callback");
+                related: RelatedLocation { message: "is given a callback ({effect.name()})"; range: rangeIn(project, given.node.module, given.span) };
+              });
+            }
+          }
+        }
+      }
+    }
+
+    return links;
+  }
+
+  let callback(this, passed, seen, effect) {
+    for (let closure in passed) {
+      if (!OrderedSet.contains(seen, closure) && this.closures[closure].effects.contains(effect)) {
+        return Option.Some { value: EffectsRuns.Closure { closure: closure } };
+      }
+    }
+
+    return Option.None;
+  }
+
+  let nextLink(this, facts, project, types, module, found, effect, visited, seen) {
+    let mut index: usize = 0;
+
+    for (let fact in found) {
+      let mut fresh = true;
+
+      if (bodyOf(fact) is .Some { value: place }) {
+        fresh = match (place) {
+          | Function { function } => { !OrderedSet.contains(visited, function) }
+          | Closure { closure }   => { !OrderedSet.contains(seen, closure) }
+        };
+      }
+
+      if (fresh) {
+        if (this.factEffects(facts, project, types, module, fact).contains(effect)) {
+          return Option.Some { value: index };
+        }
+      }
+
+      index = index + 1;
+    }
+
+    return Option.None;
+  }
+
+  let valueChains(this, facts, project, types, runs, extra) {
+    let mut related: Vec<RelatedLocation> = Vec.new();
+    let mut visited: OrderedSet<usize> = OrderedSet.new();
+    let mut seen: OrderedSet<usize> = OrderedSet.new();
+
+    if (!enters(facts, runs, mut visited, mut seen)) {
+      return related;
+    }
+
+    let .Some { value: place } = runs else { return related; };
+    let module = moduleOf(facts, place);
+    let found = factsOf(facts, place);
+    let mut start: Option<usize> = Option.None;
+
+    if (place is .Function { function }) {
+      start = Option.Some { value: function };
+    }
+
+    let wanted = extra.effects();
+
+    for (let effect in wanted) {
+      if (this.nextLink(facts, project, types, module, found, effect, OrderedSet.new(), OrderedSet.new()) is .Some { value: index }) {
+        let mut links = this.chain(facts, project, types, module, found[index], effect, start);
+
+        for (let link in Vec.drain(mut links)) {
+          Vec.push(mut related, link.related.clone());
+        }
+      }
+    }
+
+    return related;
+  }
+}
+
+// Whether `next` is a body to look in: a function with one, or a closure not
+// on the chain. Marks it as on the chain.
+let enters(facts: EffectsFacts, next: Option<EffectsRuns>, mut visited: OrderedSet<usize>, mut seen: OrderedSet<usize>): bool {
+  let .Some { value: place } = next else { return false; };
+
+  return match (place) {
+    | Function { function } => {
+        OrderedSet.insert(mut visited, function);
+        Option.isSome(facts.functions[function].body)
+      }
+    | Closure { closure } => { OrderedSet.insert(mut seen, closure) && facts.closures[closure].found }
+  };
+}

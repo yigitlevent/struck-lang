@@ -1,0 +1,408 @@
+import effects:values(referentOf);
+import ownership:build(withoutTurbofish);
+import project:known(known);
+import typecheck(displayType, isNumeric);
+import typecheck:chains(stage, stageArguments, stageCall, stageSource);
+import typecheck:closures(numberBounds);
+
+// Guaranteed fusion (03 §09.04). A chain of `map`, `filter`, `zip` and
+// `enumerate` steps that ends in a consumer or a `for` loop runs as one pass
+// with no intermediate collection when its steps and the destruction of what
+// it drops have no effect but `alloc` and `panic`, and no intermediate is
+// bound to a name. A step's function has its computed effects (03
+// §09.03.05); one passed for an unstated bound has the caller's, so the
+// chain is unfused. The decision reads only the source: a fused step doesn't
+// build an intermediate, and an unfused chain gets the W0001 lint.
+
+// `expression` as a step, if it is one.
+let stepOf(catalog: Vec<ProjectKnown>, expression: Expression): Option<ChainsStage> {
+  if (stage(catalog, expression) is .Some { value: found }) {
+    if (found.isStep(catalog)) {
+      return Option.Some { value: found.clone() };
+    }
+  }
+
+  return Option.None;
+}
+
+// The names of the steps that end in `expression`, first to last, with the
+// span of each one's call.
+let stepsTo(catalog: Vec<ProjectKnown>, expression: Expression): (Vec<String>, Vec<Span>) {
+  let mut names: Vec<String> = Vec.new();
+  let mut calls: Vec<Span> = Vec.new();
+
+  if (stepOf(catalog, expression) is .Some { value: step }) {
+    let (before, spans) = stepsTo(catalog, stageSource(expression));
+    names = before;
+    calls = spans;
+    Vec.push(mut names, step.name());
+    Vec.push(mut calls, stageCall(expression).span);
+  }
+
+  return (names, calls);
+}
+
+// What the first step of the chain ending in `expression` reads.
+let firstSource(catalog: Vec<ProjectKnown>, expression: Expression): View<Expression> {
+  if (Option.isSome(stepOf(catalog, expression))) {
+    return firstSource(catalog, stageSource(expression));
+  }
+
+  return expression;
+}
+
+// Why the consumer `expression` takes its elements built: a `sum` of a type
+// that isn't a number calls the type's `sum` on a slice (02 §07.06.07).
+let sumReason(lookups: Lookups, module: ModuleId, found: ChainsStage, expression: Expression): Option<String> {
+  if (found.operation != "sum" || found.namespace == "Sequence") {
+    return Option.None;
+  }
+
+  let .Some { value: ty } = lookups.expressionType(module, expression) else { return Option.None; };
+  let mut number = isNumeric(ty);
+
+  if (ty is .Error || ty is .Variable { id: _ }) {
+    number = true;
+  }
+
+  if (ty is .Parameter { node: _, name: _, bounds }) {
+    let names = numberBounds();
+    number = false;
+
+    for (let name in names) {
+      for (let bound in bounds) {
+        if (bound == name) {
+          number = true;
+        }
+      }
+    }
+  }
+
+  if (number) {
+    return Option.None;
+  }
+
+  let shown = displayType(ty);
+  return Option.Some { value: "`{found.name()}` of `{shown}` calls `{shown}.sum` on a slice, so the elements are built first" };
+}
+
+// The argument at `index`.
+let argumentAt(arguments: Vec<View<Expression>>, index: usize): View<Expression> {
+  return arguments[index];
+}
+
+impl EffectsFacts = {
+  let bindStep(mut this, module, binding) {
+    if (!this.decides || Option.isNone(stepOf(this.catalog, binding.value))) {
+      return;
+    }
+
+    let (steps, _) = stepsTo(this.catalog, binding.value);
+    OrderedMap.insert(mut this.steps, module.key(binding.id), ChainBinding { name: binding.name.clone(); value: binding.value.id; span: binding.value.span; steps: steps });
+  }
+
+  let chainEnd(mut this, lookups, project, types, module, expression, loops) {
+    if (!this.decides) {
+      return;
+    }
+
+    let .Some { value: end } = stage(this.catalog, expression) else { return; };
+    let mut consumer = String.from("for");
+    let mut reason: Option<String> = Option.None;
+    let mut stopsEarly = true;
+
+    if (loops != end.isStep(this.catalog) || (!loops && !end.isConsumer(this.catalog))) {
+      return;
+    }
+
+    if (!loops) {
+      consumer = end.name();
+      reason = sumReason(lookups, module.id, end, expression);
+      stopsEarly = false;
+
+      if (known(this.catalog, end.namespace, end.operation) is .Some { value: operation }) {
+        stopsEarly = operation.stopsEarly;
+      }
+    }
+
+    // The innermost source: a name bound to a step is a materialized
+    // intermediate (03 §09.04.02 condition 3).
+    let mut last: View<Expression> = expression;
+
+    if (!loops) {
+      last = stageSource(expression);
+    }
+
+    this.boundIntermediate(project, module, firstSource(this.catalog, last), consumer);
+    let (steps, calls) = stepsTo(this.catalog, last);
+
+    if (Vec.len(steps) == 0) {
+      return;
+    }
+
+    let mut callbacks: Vec<ChainCallback> = Vec.new();
+    let mut drops: Vec<ChainDrop> = Vec.new();
+    this.stages(lookups, project, types, module, last, mut callbacks, mut drops);
+
+    if (!loops) {
+      this.oneStage(lookups, project, types, module, end, expression, mut callbacks, mut drops);
+    }
+
+    // A consumer that stops early destroys the elements it never reached:
+    // the source's, when the first step consumes it.
+    if (stopsEarly && steps[0].startsWith("Vec.")) {
+      this.stageDrops(lookups, project, types, module, firstSource(this.catalog, last), consumer, mut drops);
+    }
+
+    // A `for` may also leave with elements its chain built and the loop
+    // never reached: unfused, those are destroyed too.
+    if (loops) {
+      this.stageDrops(lookups, project, types, module, expression, consumer, mut drops);
+    }
+
+    Vec.push(mut this.chains, ChainFact {
+      range: module.source.range(expression.span);
+      root: module.key(expression.id);
+      steps: steps;
+      consumer: consumer;
+      calls: calls;
+      reason: reason;
+      callbacks: callbacks;
+      drops: drops;
+    });
+  }
+
+  let stages(mut this, lookups, project, types, module, expression, mut callbacks, mut drops) {
+    if (stepOf(this.catalog, expression) is .Some { value: step }) {
+      this.stages(lookups, project, types, module, stageSource(expression), mut callbacks, mut drops);
+      this.oneStage(lookups, project, types, module, step, expression, mut callbacks, mut drops);
+    }
+  }
+
+  let oneStage(mut this, lookups, project, types, module, found, expression, mut callbacks, mut drops) {
+    let name = found.name();
+    this.stageCallbacks(lookups, project, types, module, expression, name, mut callbacks);
+    let mut dropping = false;
+
+    // A `Vec` stage that destroys elements it doesn't pass on.
+    if (known(this.catalog, found.namespace, found.operation) is .Some { value: operation }) {
+      dropping = operation.dropsElements && found.namespace == "Vec";
+    }
+
+    if (!dropping) {
+      return;
+    }
+
+    this.stageDrops(lookups, project, types, module, stageSource(expression), name, mut drops);
+
+    if (found.operation == "zip") {
+      let others = stageArguments(expression);
+
+      let mut index: usize = 0;
+
+      while (index < Vec.len(others)) {
+        this.stageDrops(lookups, project, types, module, others[index], name, mut drops);
+        index = index + 1;
+      }
+    }
+  }
+
+  let boundIntermediate(mut this, project, module, source, consumer) {
+    let kind: View<ExpressionKind> = source.kind;
+
+    if (kind is .Unary { operator, operand }) {
+      if (operator == UnaryOperator.BorrowShared || operator == UnaryOperator.BorrowMutable) {
+        this.boundIntermediate(project, module, operand, consumer);
+      }
+
+      return;
+    }
+
+    if (!(kind is .Name { name: _ })) {
+      return;
+    }
+
+    let .Some { value: target } = OrderedMap.get(project.referenceIndex, module.key(source.id)) else { return; };
+    let .Local { name: _, declaration: _, node } = target else { return; };
+    let .Some { value: binding } = OrderedMap.get(this.steps, node) else { return; };
+    let last = binding.steps[Vec.len(binding.steps) - 1].clone();
+    let reason = "`{binding.name}` holds the result of `{last}`, so it is built in full before `{consumer}` reads it";
+
+    let fact = ChainFact {
+      range: module.source.range(binding.span);
+      root: module.key(binding.value);
+      steps: binding.steps.clone();
+      consumer: String.from(consumer);
+      calls: Vec.new();
+      reason: Option.Some { value: reason };
+      callbacks: Vec.new();
+      drops: Vec.new();
+    };
+
+    Vec.push(mut this.chains, move fact);
+  }
+
+  let stageCallbacks(mut this, lookups, project, types, module, expression, name, mut into) {
+    let arguments = stageArguments(expression);
+
+    let mut index: usize = 0;
+
+    while (index < Vec.len(arguments)) {
+      let argument = argumentAt(arguments, index);
+      let mut open: Option<String> = Option.None;
+
+      if (referentOf(lookups, module.id, argument) is .Some { value: ty }) {
+        if (ty is .Parameter { node, name: parameter, bounds: _ }) {
+          if (OrderedMap.get(this.fnBounds, node) is .Some { value: bound }) {
+            if (Option.isNone(bound)) {
+              open = Option.Some { value: "`{name}`'s function is the one passed for `{parameter}`, and its effects depend on the caller" };
+            }
+          }
+        }
+      }
+
+      let value = this.valueOf(lookups, project, types, module, argument);
+      Vec.push(mut into, ChainCallback { stage: String.from(name); open: open; value: value.callable.clone() });
+      index = index + 1;
+    }
+  }
+
+  let stageDrops(mut this, lookups, project, types, module, source, step, mut into) {
+    let .Some { value: ty } = referentOf(lookups, module.id, source) else { return; };
+
+    if (ty is .Named { key, arguments }) {
+      if (key.name == "Vec" && Vec.len(arguments) > 0) {
+        let id = this.dropsOf(project, types, arguments[0]);
+        Vec.push(mut into, ChainDrop { stage: String.from(step); shown: displayType(arguments[0]); drops: id });
+      }
+    }
+  }
+}
+
+impl EffectsState = {
+  let fusion(this, facts) {
+    let mut pipelines: Vec<Pipeline> = Vec.new();
+    let mut fusedCalls: OrderedSet<(ModuleId, u32, u32)> = OrderedSet.new();
+    let mut diagnostics: Vec<Diagnostic> = Vec.new();
+
+    for (let chain in facts.chains) {
+      let reason = this.chainReason(facts, chain);
+
+      if (reason is .Some { value: why }) {
+        let message = "this pipeline builds an intermediate collection: {why}";
+        let primary = chain.range.clone();
+        let mut diagnostic = Diagnostic.error("W0001", move message, move primary);
+        diagnostic.severity = Severity.Warning;
+        Vec.push(mut diagnostics, move diagnostic);
+      }
+      else {
+        for (let call in chain.calls) {
+          OrderedSet.insert(mut fusedCalls, (chain.root.module, call.start, call.end));
+        }
+      }
+
+      Vec.push(mut pipelines, Pipeline {
+        range: chain.range.clone();
+        root: chain.root;
+        steps: chain.steps.clone();
+        consumer: chain.consumer.clone();
+        fused: Option.isNone(reason);
+        reason: reason.clone();
+      });
+    }
+
+    Vec.sortBy(mut pipelines, (pipeline) => (pipeline.range.path.clone(), pipeline.range.startByte, pipeline.range.endByte));
+    Vec.sortBy(mut diagnostics, (diagnostic) => (diagnostic.primary.path.clone(), diagnostic.primary.startByte, diagnostic.primary.endByte));
+    return Fusion { pipelines: oncePerRoot(move pipelines); fusedCalls: fusedCalls; diagnostics: onceEach(move diagnostics) };
+  }
+
+  let chainReason(this, facts, chain) {
+    if (Option.isSome(chain.reason)) {
+      return chain.reason.clone();
+    }
+
+    for (let callback in chain.callbacks) {
+      let reason = this.callbackReason(facts, callback);
+
+      if (Option.isSome(reason)) {
+        return reason;
+      }
+    }
+
+    for (let drop in chain.drops) {
+      let reason = this.dropReason(facts, drop);
+
+      if (Option.isSome(reason)) {
+        return reason;
+      }
+    }
+
+    return Option.None;
+  }
+
+  let callbackReason(this, facts, callback) {
+    if (Option.isSome(callback.open)) {
+      return callback.open.clone();
+    }
+
+    let value: View<Option<EffectsCallable>> = callback.value;
+    let .Some { value: callable } = value else { return Option.None; };
+    let mut effects = this.callableEffects(facts, callable);
+    let _ = effects.remove(Effect.Panic);
+    let _ = effects.remove(Effect.Alloc);
+
+    if (effects.isEmpty()) {
+      return Option.None;
+    }
+
+    return Option.Some { value: "`{callback.stage}`'s function has `{effects.written()}`, which must run in the order written" };
+  }
+
+  let dropReason(this, facts, drop) {
+    let set: View<DropSet> = facts.drops[drop.drops];
+
+    if (OrderedSet.len(set.parameters) > 0 || OrderedSet.len(set.projections) > 0) {
+      return Option.Some { value: "`{drop.stage}` drops `{drop.shown}` elements, and what that runs depends on the type passed for a type parameter" };
+    }
+
+    let mut effects = this.dropEffects(facts, set);
+    let _ = effects.remove(Effect.Panic);
+    let _ = effects.remove(Effect.Alloc);
+
+    if (effects.isEmpty()) {
+      return Option.None;
+    }
+
+    return Option.Some { value: "`{drop.stage}` drops `{drop.shown}` elements, and dropping one has `{effects.written()}`" };
+  }
+}
+
+// `pipelines`, which are sorted, without a repeat of the one before.
+let oncePerRoot(move mut pipelines: Vec<Pipeline>): Vec<Pipeline> {
+  let mut found: Vec<Pipeline> = Vec.new();
+
+  for (let pipeline in Vec.drain(mut pipelines)) {
+    let count = Vec.len(found);
+
+    if (count == 0 || found[count - 1].root != pipeline.root) {
+      Vec.push(mut found, move pipeline);
+    }
+  }
+
+  return found;
+}
+
+// A bound intermediate read by several consumers is one warning.
+let onceEach(move mut diagnostics: Vec<Diagnostic>): Vec<Diagnostic> {
+  let mut found: Vec<Diagnostic> = Vec.new();
+
+  for (let diagnostic in Vec.drain(mut diagnostics)) {
+    let count = Vec.len(found);
+
+    if (count == 0 || found[count - 1].primary != diagnostic.primary || found[count - 1].message != diagnostic.message) {
+      Vec.push(mut found, move diagnostic);
+    }
+  }
+
+  return found;
+}

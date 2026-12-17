@@ -1,0 +1,420 @@
+import effects:calls(calledKey);
+import effects:members(referencedKey);
+import ownership:build(isPreludeModule, partialArguments, withoutTurbofish);
+
+// Function values: what says the effects of a callable, calls that name no
+// function, and the values a body takes.
+
+// `ty` without the references and `Box`es around it: calling a
+// `Box<dyn Fn>` calls what it holds.
+export let referent(ty: Type): Type {
+  if (ty is .Reference { mutable: _, target }) {
+    return referent(target);
+  }
+
+  if (ty is .Named { key, arguments }) {
+    if (key.name == "Box" && Vec.len(arguments) > 0 && isPreludeModule(key.module)) {
+      return referent(arguments[0]);
+    }
+  }
+
+  return ty.clone();
+}
+
+// The referent of the type of `expression`, when it has one.
+export let referentOf(lookups: Lookups, module: ModuleId, expression: Expression): Option<Type> {
+  if (lookups.expressionType(module, expression) is .Some { value: ty }) {
+    return Option.Some { value: referent(ty) };
+  }
+
+  return Option.None;
+}
+
+// A callable nothing is known of.
+let unknownValue(): EffectsValue {
+  return EffectsValue { callable: Option.None; runs: Option.None };
+}
+
+let closureValue(closure: usize): EffectsValue {
+  return EffectsValue {
+    callable: Option.Some { value: EffectsCallable.Closure { closure: closure } };
+    runs: Option.Some { value: EffectsRuns.Closure { closure: closure } };
+  };
+}
+
+// The operand of a borrow or the generic a turbofish gives arguments to:
+// what `expression` is a view of, if it is one.
+let wrapped(expression: Expression): Option<View<Expression>> {
+  let kind: View<ExpressionKind> = expression.kind;
+
+  if (kind is .Unary { operator, operand }) {
+    if (operator == UnaryOperator.BorrowShared || operator == UnaryOperator.BorrowMutable) {
+      return Option.Some { value: operand };
+    }
+  }
+
+  if (kind is .Turbofish { value, arguments: _ }) {
+    return Option.Some { value: value };
+  }
+
+  return Option.None;
+}
+
+// The lambda, partial application or function name a callable expression
+// is, through `&`, `Box.new` and turbofish.
+let callableIdentity(module: ResolvedModule, expression: Expression): Option<NodeKey> {
+  if (wrapped(expression) is .Some { value: inner }) {
+    return callableIdentity(module, inner);
+  }
+
+  let kind: View<ExpressionKind> = expression.kind;
+
+  if (kind is .Lambda { isMove: _, parameters: _, body: _, parameterSpans: _ } || kind is .Name { name: _ } || Option.isSome(partialArguments(expression))) {
+    return Option.Some { value: module.key(expression.id) };
+  }
+
+  if (kind is .Call { callee: _, arguments }) {
+    if (Vec.len(arguments) == 1) {
+      return callableIdentity(module, arguments[0]);
+    }
+  }
+
+  return Option.None;
+}
+
+impl EffectsFacts = {
+  let dynamicFact(mut this, lookups, module, callee, span) {
+    let kind: View<ExpressionKind> = callee.kind;
+    let ty = referentOf(lookups, module.id, callee);
+    let mut closure: Option<usize> = Option.None;
+
+    if (ty is .Some { value: found }) {
+      if (found is .Closure { lambda, parameters: _, result: _, generics: _ }) {
+        closure = Option.Some { value: this.closureId(lambda) };
+      }
+    }
+
+    if (kind is .Field { value, name }) {
+      let fact = this.dynamicMethod(referentOf(lookups, module.id, value), name, span);
+
+      if (Option.isSome(fact)) {
+        let mut method = Option.unwrap(move fact);
+        method.closure = closure;
+        return Option.Some { value: method };
+      }
+    }
+
+    let mut what = String.from("calls a function value");
+    let mut link = String.from("calls a function value");
+
+    if (kind is .Name { name }) {
+      what = "calls `{name}`";
+      link = String.from(name);
+    }
+
+    let mut fact = EffectsFact.new(span, move what, link);
+
+    // A function value's effects counted where it was taken, and a builtin
+    // method has none.
+    let .Some { value: found } = ty else { return Option.None; };
+
+    if (this.typeCallable(found) is .Some { value: callable }) {
+      if (callable is .Stated { effects }) {
+        fact.effects = effects;
+      }
+    }
+    else {
+      return Option.None;
+    }
+
+    fact.closure = closure;
+
+    if (found is .DynamicFunction { parameters: _, result: _, effects: _, capabilities: _ }) {
+      let _ = fact.effects.insert(Effect.Panic);
+    }
+
+    if (found is .Parameter { node, name: _, bounds: _ }) {
+      OrderedSet.insert(mut fact.called, node);
+    }
+
+    return Option.Some { value: fact };
+  }
+
+  let dynamicMethod(this, receiver, name, span) {
+    let mut traits: Vec<SymbolKey> = Vec.new();
+    let mut through: Option<NodeKey> = Option.None;
+
+    if (receiver is .Some { value: ty }) {
+      if (ty is .Parameter { node, name: _, bounds: _ }) {
+        through = Option.Some { value: node };
+
+        if (OrderedMap.get(this.traitBounds, node) is .Some { value: bounds }) {
+          traits = bounds.clone();
+        }
+      }
+
+      if (ty is .DynamicTrait { traitKey, arguments: _, associated: _, effects: _, capabilities: _ }) {
+        Vec.push(mut traits, traitKey.clone());
+      }
+    }
+
+    for (let traitKey in traits) {
+      if (this.traitEffects(traitKey, name) is .Some { value: stated }) {
+        let link = "{traitKey.name}.{name}";
+        let mut fact = EffectsFact.new(span, "calls `{link}`", link);
+        fact.effects = stated;
+
+        if (through is .Some { value: node }) {
+          OrderedSet.insert(mut fact.called, node);
+        }
+        else {
+          let _ = fact.effects.insert(Effect.Panic);
+        }
+
+        return Option.Some { value: fact };
+      }
+    }
+
+    // A method that resolves to no declared type's impl, such as a blanket
+    // impl's or one for a builtin type, has the effects of every trait method
+    // with its name; O0018 keeps each impl to its trait's.
+    let mut found = false;
+    let mut effects = EffectSet.empty();
+    let wanted = String.from(name);
+
+    for (let entry in OrderedMap.entries(this.traitMethods)) {
+      if (OrderedMap.get(entry.value, wanted) is .Some { value: stated }) {
+        found = true;
+        effects.add(stated);
+      }
+    }
+
+    if (!found) {
+      return Option.None;
+    }
+
+    let mut fact = EffectsFact.new(span, "calls `{name}`", name);
+    fact.effects = effects;
+    let _ = fact.effects.insert(Effect.Panic);
+    return Option.Some { value: fact };
+  }
+
+  let traitEffects(this, traitKey, name) {
+    let wanted = String.from(name);
+
+    if (OrderedMap.get(this.traitMethods, traitKey) is .Some { value: methods }) {
+      if (OrderedMap.get(methods, wanted) is .Some { value: effects }) {
+        return Option.Some { value: effects };
+      }
+    }
+
+    return Option.None;
+  }
+
+  let typeCallable(mut this, ty) {
+    if (ty is .Closure { lambda, parameters: _, result: _, generics: _ }) {
+      return Option.Some { value: EffectsCallable.Closure { closure: this.closureId(lambda) } };
+    }
+
+    if (ty is .DynamicFunction { parameters: _, result: _, effects, capabilities: _ }) {
+      return Option.Some { value: EffectsCallable.Stated { effects: effects } };
+    }
+
+    // A bound that states no effects adds none here: the call of the generic
+    // adds those of the function it was given.
+    if (ty is .Parameter { node, name: _, bounds: _ }) {
+      if (OrderedMap.get(this.fnBounds, node) is .Some { value: bound }) {
+        let mut effects = EffectSet.empty();
+
+        if (bound is .Some { value: stated }) {
+          effects = stated;
+        }
+
+        return Option.Some { value: EffectsCallable.Stated { effects: effects } };
+      }
+    }
+
+    return Option.None;
+  }
+
+  let valueOf(mut this, lookups, project, types, module, expression) {
+    if (wrapped(expression) is .Some { value: inner }) {
+      return this.valueOf(lookups, project, types, module, inner);
+    }
+
+    let kind: View<ExpressionKind> = expression.kind;
+    let key = module.key(expression.id);
+    let mut found = unknownValue();
+
+    if (kind is .Lambda { isMove: _, parameters: _, body: _, parameterSpans: _ }) {
+      return closureValue(this.closureId(key));
+    }
+
+    if (kind is .Call { callee, arguments }) {
+      if (Option.isSome(partialArguments(expression))) {
+        found.callable = Option.Some { value: EffectsCallable.Closure { closure: this.closureId(key) } };
+        return found;
+      }
+
+      // `Box.new(f)` boxes the callable it is given.
+      if (Vec.len(arguments) == 1) {
+        if (calledKey(lookups, project, module, callee) is .Some { value: called }) {
+          if (called.name == "Box.new" && isPreludeModule(called.module)) {
+            return this.valueOf(lookups, project, types, module, arguments[0]);
+          }
+        }
+      }
+    }
+
+    if (kind is .Name { name: _ }) {
+      if (OrderedMap.get(project.referenceIndex, key) is .Some { value: target }) {
+        if (target is .Global { key: named }) {
+          if (named.kind == SymbolKind.Function) {
+            let function = this.functionId(named);
+            found.callable = Option.Some { value: EffectsCallable.Function { function: function } };
+            found.runs = Option.Some { value: EffectsRuns.Function { function: function } };
+            return found;
+          }
+        }
+
+        // `let h = log;` holds what its initializer is.
+        if (target is .Local { name: _, declaration: _, node }) {
+          if (OrderedMap.get(this.bindings, node) is .Some { value: bound }) {
+            found = bound.clone();
+          }
+        }
+      }
+    }
+
+    // `Square.area` named as a value (03 §09.01): the method's effects;
+    // `S.area` through a bound has its trait's.
+    if (kind is .Field { value, name }) {
+      if (this.methodCallable(project, module, value, name) is .Some { value: callable }) {
+        found.callable = Option.Some { value: callable.clone() };
+      }
+    }
+
+    if (Option.isNone(found.callable)) {
+      if (referentOf(lookups, module.id, expression) is .Some { value: ty }) {
+        found.callable = this.typeCallable(ty);
+      }
+    }
+
+    return found;
+  }
+
+  let methodCallable(mut this, project, module, value, name) {
+    let .Some { value: target } = OrderedMap.get(project.referenceIndex, module.key(value.id)) else { return Option.None; };
+
+    if (target is .Global { key }) {
+      if (key.kind == SymbolKind.Type) {
+        let function = this.functionId(key.member(name, SymbolKind.Method));
+        return Option.Some { value: EffectsCallable.Function { function: function } };
+      }
+    }
+
+    if (target is .Local { name: _, declaration: _, node }) {
+      if (OrderedMap.get(this.traitBounds, node) is .Some { value: bounds }) {
+        for (let traitKey in bounds) {
+          if (this.traitEffects(traitKey, name) is .Some { value: effects }) {
+            return Option.Some { value: EffectsCallable.Stated { effects: effects } };
+          }
+        }
+      }
+    }
+
+    return Option.None;
+  }
+
+  let nameValue(mut this, lookups, project, types, module, expression, name) {
+    let arguments = this.writtenArguments(project, types, module, expression.id);
+    this.nameGeneric(expression, name, arguments);
+    let .Some { value: target } = referencedKey(project, module.key(expression.id)) else { return; };
+
+    // Only foreign data is a function of the facts and a value.
+    if (target.kind == SymbolKind.Value && Option.isSome(OrderedMap.get(this.functionIds, target))) {
+      let mut fact = EffectsFact.new(expression.span, "uses foreign data `{name}`", name);
+      let _ = fact.effects.insert(Effect.Unsafe);
+      this.addValue(move fact);
+    }
+
+    if (target.kind == SymbolKind.Function) {
+      let mut fact = EffectsFact.new(expression.span, "takes function `{name}`", name);
+      fact.function = Option.Some { value: this.functionId(target) };
+      fact.linked = true;
+      fact.arguments = arguments;
+      this.addValue(move fact);
+    }
+  }
+
+  let methodValue(mut this, lookups, project, types, module, expression, name) {
+    let arguments = this.writtenArguments(project, types, module, expression.id);
+    this.nameGeneric(expression, name, arguments);
+    let kind: View<ExpressionKind> = expression.kind;
+    let .Field { value, name: _ } = kind else { return; };
+
+    if (!this.namesType(project, module, value)) {
+      return;
+    }
+
+    let taken = this.valueOf(lookups, project, types, module, expression);
+    let .Some { value: callable } = taken.callable else { return; };
+    let mut fact = EffectsFact.new(expression.span, "takes method `{name}`", name);
+
+    match (callable) {
+      | Stated { effects }   => { fact.effects = effects; }
+      | Function { function } => { fact.function = Option.Some { value: function }; }
+      | Closure { closure }  => { fact.closure = Option.Some { value: closure }; }
+    };
+
+    this.addValue(move fact);
+  }
+
+  let nameGeneric(mut this, expression, name, arguments) {
+    if (Vec.len(arguments) > 0) {
+      Vec.push(mut this.named, (expression.id, EffectsInstantiation {
+        span: expression.span;
+        name: String.from(name);
+        function: Option.None;
+        arguments: arguments.clone();
+      }));
+    }
+  }
+
+  let coerce(mut this, lookups, project, types, module, expression) {
+    let key = module.key(expression.id);
+
+    if (OrderedSet.contains(this.coerced, key)) {
+      let value = this.valueOf(lookups, project, types, module, expression);
+      OrderedMap.insert(mut this.coercions, key, EffectsCoercion { value: value; identity: callableIdentity(module, expression) });
+    }
+  }
+
+  let namesType(this, project, module, value) {
+    let .Some { value: target } = OrderedMap.get(project.referenceIndex, module.key(value.id)) else { return false; };
+
+    if (target is .Global { key }) {
+      return key.kind == SymbolKind.Type;
+    }
+
+    if (target is .Local { name: _, declaration: _, node }) {
+      return Option.isSome(OrderedMap.get(this.traitBounds, node));
+    }
+
+    return false;
+  }
+
+  let namesCallee(this, project, module, callee) {
+    let kind: View<ExpressionKind> = callee.kind;
+
+    if (kind is .Name { name: _ }) {
+      return true;
+    }
+
+    if (kind is .Field { value, name: _ }) {
+      return this.namesType(project, module, value);
+    }
+
+    return false;
+  }
+}

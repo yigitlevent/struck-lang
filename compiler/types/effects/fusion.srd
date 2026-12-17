@@ -16,6 +16,46 @@ type Pipeline = {
   pub reason: Option<String>;
 }
 
+// A function a stage is given: it breaks fusion when it has an effect other
+// than `alloc` or `panic` (03 §09.04.02 condition 2).
+type ChainCallback = {
+  pub stage: String;
+  // Why it always does: it is the one passed for an unstated bound.
+  pub open: Option<String>;
+  pub value: Option<EffectsCallable>;
+}
+
+// Elements a stage may drop: they break fusion when their destructor has an
+// effect other than `panic`, or isn't known.
+type ChainDrop = {
+  pub stage: String;
+  // The element type.
+  pub shown: String;
+  pub drops: usize;
+}
+
+// A chain as its tree says it; `EffectsState.fusion` decides it.
+type ChainFact = {
+  pub range: SourceRange;
+  pub root: NodeKey;
+  pub steps: Vec<String>;
+  pub consumer: String;
+  // The call of each step.
+  pub calls: Vec<Span>;
+  // Why it is never fused, whatever its functions do.
+  pub reason: Option<String>;
+  pub callbacks: Vec<ChainCallback>;
+  pub drops: Vec<ChainDrop>;
+}
+
+// A `let` bound to a step: that intermediate is built in full.
+type ChainBinding = {
+  pub name: String;
+  pub value: NodeId;
+  pub span: Span;
+  pub steps: Vec<String>;
+}
+
 // Every chain in the project's code, with the step calls that fuse.
 type Fusion = {
   pub pipelines: Vec<Pipeline>;
@@ -23,16 +63,29 @@ type Fusion = {
   pub diagnostics: Vec<Diagnostic>;
 }
 
-// What ends a chain in a body. Rust borrows the stage and the loop's
-// iterable; here each is named by its expression's node (`NodeId`).
-type End =
-  | Consumer { expression: NodeId }
-  | For { iterable: NodeId }
+impl EffectsState = {
+  // Decides every chain (03 §09.04).
+  let fusion(this, facts: EffectsFacts): Fusion;
+  // Why `chain` isn't fused, if it isn't.
+  let chainReason(this, facts: EffectsFacts, chain: ChainFact): Option<String>;
+  // Why a function a stage is given breaks fusion.
+  let callbackReason(this, facts: EffectsFacts, callback: ChainCallback): Option<String>;
+  // Why a stage dropping elements breaks fusion.
+  let dropReason(this, facts: EffectsFacts, drop: ChainDrop): Option<String>;
+}
 
-// Finds the ends of chains and every `let` binding in a body. Rust borrows
-// each binding's name and initializer; here the name is an owned copy and
-// the initializer is named by its node.
-type Ends = {
-  ends: Vec<End>;
-  bindings: OrderedMap<NodeId, (String, NodeId)>;
+impl EffectsFacts = {
+  // Keeps the `let` of `value` when it holds a step's result.
+  let bindStep(mut this, module: ResolvedModule, binding: Binding): unit;
+  // The chain `expression` ends: as its consumer, or as the iterable of a
+  // `for`.
+  let chainEnd(mut this, lookups: Lookups, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, expression: Expression, loops: bool): unit;
+  // What every step up to `expression` is given and drops, first to last.
+  let stages(mut this, lookups: Lookups, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, expression: Expression, mut callbacks: Vec<ChainCallback>, mut drops: Vec<ChainDrop>): unit;
+  // The same for the one stage `found`, which is `expression`.
+  let oneStage(mut this, lookups: Lookups, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, found: ChainsStage, expression: Expression, mut callbacks: Vec<ChainCallback>, mut drops: Vec<ChainDrop>): unit;
+  // The chain behind `source` when it names a local bound to a step.
+  let boundIntermediate(mut this, project: ResolvedProject, module: ResolvedModule, source: Expression, consumer: str): unit;
+  let stageCallbacks(mut this, lookups: Lookups, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, expression: Expression, name: str, mut into: Vec<ChainCallback>): unit;
+  let stageDrops(mut this, lookups: Lookups, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, source: Expression, step: str, mut into: Vec<ChainDrop>): unit;
 }

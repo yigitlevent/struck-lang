@@ -1,3 +1,756 @@
-export let computeEffects(tree: Module, typing: Typing): EffectsOutput {
-  return EffectsOutput { diagnostics: Vec.new() };
+import effects:facts(dropMethod, inheritedEffects);
+import effects:members(foreignItems, membersOf, statedEffects);
+import effects:values(referent);
+import ownership(spanRange);
+import ownership:build(isPreludeModule);
+import project:known(isPlaceholderBody, knownQualified);
+import typecheck(isPreludeType);
+
+
+// The effects pass (03 §09.03) and guaranteed fusion (03 §09.04).
+
+impl EffectsSum = {
+  let new() {
+    return EffectsSum {
+      effects: EffectSet.empty();
+      parameters: OrderedSet.new();
+      projections: OrderedSet.new();
+      called: OrderedSet.new();
+    };
+  }
+
+  let add(mut this, other) {
+    let effects = this.effects.union(other.effects);
+    let mut grew = effects != this.effects;
+    this.effects = effects;
+
+    for (let parameter in OrderedSet.items(other.parameters)) {
+      if (OrderedSet.insert(mut this.parameters, parameter)) {
+        grew = true;
+      }
+    }
+
+    for (let projection in OrderedSet.items(other.projections)) {
+      if (OrderedSet.insert(mut this.projections, projection.clone())) {
+        grew = true;
+      }
+    }
+
+    for (let parameter in OrderedSet.items(other.called)) {
+      if (OrderedSet.insert(mut this.called, parameter)) {
+        grew = true;
+      }
+    }
+
+    return grew;
+  }
+}
+
+impl EffectsState = {
+  let new(facts) {
+    let mut state = EffectsState {
+      functions: Vec.new();
+      computed: Vec.new();
+      panics: Vec.new();
+      closures: Vec.new();
+      fused: OrderedSet.new();
+    };
+
+    for (let function in facts.functions) {
+      Vec.push(mut state.functions, EffectsSum.new());
+      Vec.push(mut state.computed, false);
+      Vec.push(mut state.panics, false);
+    }
+
+    for (let closure in facts.closures) {
+      Vec.push(mut state.closures, EffectsSum.new());
+    }
+
+    return state;
+  }
+
+  let functionEffects(this, facts, function) {
+    let named: View<EffectsFunction> = facts.functions[function];
+    let mut effects = named.operation;
+
+    if (this.computed[function]) {
+      effects.add(this.functions[function].effects);
+    }
+    else if (named.stated is .Some { value: stated }) {
+      effects.add(stated);
+    }
+    else if (named.derived is .Some { value: derived }) {
+      effects.add(derived);
+
+      for (let part in named.parts) {
+        effects.add(this.functionEffects(facts, part));
+      }
+    }
+
+    if (this.panics[function]) {
+      let _ = effects.insert(Effect.Panic);
+    }
+
+    return effects;
+  }
+
+  let callableEffects(this, facts, callable) {
+    return match (callable) {
+      | Stated { effects }    => { effects }
+      | Function { function } => { this.functionEffects(facts, function) }
+      | Closure { closure }   => { this.closures[closure].effects }
+    };
+  }
+
+  let passed(this, facts, function, arguments, mut into) {
+    for (let argument in arguments) {
+      // A function given for an `Fn` bound adds its effects at the call,
+      // whether or not the body calls it: a lazy step stores it
+      // (03 §09.03.03, 03 §09.04.04).
+      if (argument.callable || OrderedSet.contains(this.functions[function].called, argument.parameter)) {
+        into.effects.add(argument.passed.effects);
+
+        if (argument.passed.called is .Some { value: parameter }) {
+          OrderedSet.insert(mut into.called, parameter);
+        }
+
+        if (argument.passed.closure is .Some { value: closure }) {
+          into.effects.add(this.closures[closure].effects);
+
+          for (let parameter in OrderedSet.items(this.closures[closure].called)) {
+            OrderedSet.insert(mut into.called, parameter);
+          }
+        }
+
+        for (let method in argument.passed.methods) {
+          if (this.functionEffects(facts, method).contains(Effect.Panic)) {
+            let _ = into.effects.insert(Effect.Panic);
+          }
+        }
+      }
+    }
+  }
+
+  let instantiated(this, facts, project, types, function, arguments, mut into) {
+    let sum: View<EffectsSum> = this.functions[function];
+
+    if (OrderedSet.len(sum.parameters) > 0) {
+      for (let argument in arguments) {
+        if (OrderedSet.contains(sum.parameters, argument.parameter)) {
+          this.addDrops(facts, facts.drops[argument.drops], mut into);
+        }
+      }
+    }
+
+    // `S.Item` with `S` a `Files` is the `Item` its impl binds.
+    if (OrderedSet.len(sum.projections) > 0) {
+      let map = argumentMap(arguments);
+
+      for (let projection in OrderedSet.items(sum.projections)) {
+        let drops = facts.dropSet(project, types, types.instantiate(projection, map));
+        this.addDrops(facts, drops, mut into);
+      }
+    }
+  }
+
+  let addDrops(this, facts, drops, mut into) {
+    into.effects.add(this.dropEffects(facts, drops));
+
+    for (let parameter in OrderedSet.items(drops.parameters)) {
+      OrderedSet.insert(mut into.parameters, parameter);
+    }
+
+    for (let projection in OrderedSet.items(drops.projections)) {
+      OrderedSet.insert(mut into.projections, projection.clone());
+    }
+  }
+
+  let dropEffects(this, facts, drops) {
+    let mut effects = drops.effects;
+
+    for (let function in OrderedSet.items(drops.destructors)) {
+      effects.add(this.functionEffects(facts, function));
+    }
+
+    return effects;
+  }
+
+  let gather(this, facts, project, types, module, fact, mut into) {
+    let before = into.effects;
+    into.effects = fact.effects;
+
+    if (fact.function is .Some { value: function }) {
+      into.effects.add(this.functionEffects(facts, function));
+
+      if (Vec.len(fact.arguments) > 0) {
+        this.instantiated(facts, project, types, function, fact.arguments, mut into);
+        this.passed(facts, function, fact.arguments, mut into);
+      }
+    }
+
+    if (fact.closure is .Some { value: closure }) {
+      let _ = into.add(this.closures[closure]);
+    }
+
+    for (let parameter in OrderedSet.items(fact.parameters)) {
+      OrderedSet.insert(mut into.parameters, parameter);
+    }
+
+    for (let projection in OrderedSet.items(fact.projections)) {
+      OrderedSet.insert(mut into.projections, projection.clone());
+    }
+
+    for (let parameter in OrderedSet.items(fact.called)) {
+      OrderedSet.insert(mut into.called, parameter);
+    }
+
+    if (OrderedSet.len(this.fused) > 0 && fact.linked) {
+      if (OrderedSet.contains(this.fused, (module, fact.span.start, fact.span.end))) {
+        let _ = into.effects.remove(Effect.Alloc);
+      }
+    }
+
+    into.effects.add(before);
+  }
+
+  let factEffects(this, facts, project, types, module, fact) {
+    let mut sum = EffectsSum.new();
+    this.gather(facts, project, types, module, fact, mut sum);
+    return sum.effects;
+  }
+
+  let total(this, facts, project, types, module, found) {
+    let mut sum = EffectsSum.new();
+
+    for (let fact in found) {
+      this.gather(facts, project, types, module, fact, mut sum);
+    }
+
+    return sum;
+  }
+
+  let solve(mut this, facts, project, types) {
+    this.seedElementDrops(facts, project, types);
+    let mut changed = true;
+
+    while (changed) {
+      changed = false;
+
+      // A trait's default body is checked against its signature: only
+      // whether it panics is found here.
+      for (let body in facts.bodies) {
+        if (body.member.default && !body.builtIn && !this.panics[body.function]) {
+          let sum = this.total(facts, project, types, body.module, body.facts);
+
+          if (sum.effects.contains(Effect.Panic)) {
+            this.panics[body.function] = true;
+            changed = true;
+          }
+        }
+      }
+
+      // Every other body's effects are computed (03 §09.03.01). A
+      // compiler-implemented operation's body is a placeholder: its effects
+      // are the stated ones.
+      for (let body in facts.bodies) {
+        if (!body.member.default && !body.builtIn) {
+          let sum = this.total(facts, project, types, body.module, body.facts);
+          this.computed[body.function] = true;
+
+          if (this.functions[body.function].add(sum)) {
+            changed = true;
+          }
+        }
+      }
+
+      for (let id in facts.closureOrder) {
+        let closure: View<EffectsClosure> = facts.closures[id];
+        let sum = this.total(facts, project, types, closure.node.module, closure.facts);
+
+        if (this.closures[id].add(sum)) {
+          changed = true;
+        }
+      }
+    }
+  }
+
+  let seedElementDrops(mut this, facts, project, types) {
+    for (let body in facts.bodies) {
+      let module = body.member.module(project);
+      let key: View<SymbolKey> = facts.functions[body.function].key;
+      let mut drops = false;
+
+      if (!body.member.default && isPreludeModule(key.module)) {
+        if (knownQualified(facts.catalog, key.name) is .Some { value: known }) {
+          drops = known.dropsElements;
+        }
+      }
+
+      if (drops) {
+        for (let parameter in body.member.function(project).parameters) {
+          if (OrderedMap.get(types.localTypes, module.key(parameter.id)) is .Some { value: ty }) {
+            if (elementParameter(ty) is .Some { value: node }) {
+              OrderedSet.insert(mut this.functions[body.function].parameters, node);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  let reachesSkipped(this, facts, project, types) {
+    let mut functions: Vec<bool> = Vec.new();
+    let mut closures: Vec<bool> = Vec.new();
+    let mut any = false;
+
+    for (let function in facts.functions) {
+      Vec.push(mut functions, false);
+    }
+
+    for (let closure in facts.closures) {
+      Vec.push(mut closures, closure.found && closure.skipped);
+      any = any || (closure.found && closure.skipped);
+    }
+
+    for (let body in facts.bodies) {
+      if (body.skipped && !body.builtIn) {
+        functions[body.function] = true;
+        any = true;
+      }
+    }
+
+    if (!any) {
+      return (functions, closures);
+    }
+
+    // When a skipped function implements a trait method, a call through a
+    // bound or a `dyn` may run it, so each such call reaches skipped code.
+    let skippedImpl = implementsSkipped(facts, project, functions);
+    let mut changed = true;
+
+    while (changed) {
+      changed = false;
+
+      for (let body in facts.bodies) {
+        if (!body.builtIn && !functions[body.function]) {
+          if (this.reaches(facts, body.facts, functions, closures, skippedImpl)) {
+            functions[body.function] = true;
+            changed = true;
+          }
+        }
+      }
+
+      for (let id in facts.closureOrder) {
+        if (!closures[id]) {
+          if (this.reaches(facts, facts.closures[id].facts, functions, closures, skippedImpl)) {
+            closures[id] = true;
+            changed = true;
+          }
+        }
+      }
+    }
+
+    return (functions, closures);
+  }
+
+  let reaches(this, facts, found, functions, closures, skippedImpl) {
+    for (let fact in found) {
+      let mut reached = skippedImpl;
+
+      if (fact.closure is .Some { value: closure }) {
+        reached = closures[closure];
+      }
+
+      if (fact.linked) {
+        if (fact.function is .Some { value: function }) {
+          reached = functions[function];
+
+          // A destructor with no effect is no source of any.
+          if (fact.destructor && this.functionEffects(facts, function).isEmpty()) {
+            reached = false;
+          }
+        }
+      }
+
+      if (reached) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+}
+
+// The type passed for each parameter.
+export let argumentMap(arguments: Vec<EffectsArgument>): UnorderedMap<NodeKey, Type> {
+  let mut map: UnorderedMap<NodeKey, Type> = UnorderedMap.new();
+
+  for (let argument in arguments) {
+    UnorderedMap.insert(mut map, argument.parameter, argument.ty.clone());
+  }
+
+  return map;
+}
+
+// The type parameter `T` when `ty` is a `Vec<T>` or a `Sequence<T>`.
+let elementParameter(ty: Type): Option<NodeKey> {
+  let collection = referent(ty);
+
+  if (collection is .Named { key, arguments }) {
+    if ((isPreludeType(key, "Vec") || isPreludeType(key, "Sequence")) && Vec.len(arguments) > 0) {
+      let element: View<Type> = arguments[0];
+
+      if (element is .Parameter { node, name: _, bounds: _ }) {
+        return Option.Some { value: node };
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// Whether a method of a trait impl is one of the skipped `functions`.
+let implementsSkipped(facts: EffectsFacts, project: ResolvedProject, functions: Vec<bool>): bool {
+  let mut index: usize = 0;
+
+  for (let module in project.modules) {
+    let members = membersOf(project, index);
+
+    for (let member in members) {
+      if (Option.isSome(member.traitKey)) {
+        if (OrderedMap.get(facts.functionIds, member.key) is .Some { value: function }) {
+          if (functions[function]) {
+            return true;
+          }
+        }
+      }
+    }
+
+    index = index + 1;
+  }
+
+  return false;
+}
+
+// `effects` less `allowed` and `panic`, which is never required.
+export let extraEffects(effects: EffectSet, allowed: EffectSet): EffectSet {
+  let mut extra = effects.without(allowed);
+  let _ = extra.remove(Effect.Panic);
+  return extra;
+}
+
+// The first fact of each effect in `effects`, in source order. An effect no
+// fact names (a call through a bound that may panic) has none.
+let effectCauses(state: EffectsState, facts: EffectsFacts, project: ResolvedProject, types: TypeCheckOutput, body: EffectsBody, effects: EffectSet): Vec<EffectCause> {
+  let mut causes: Vec<EffectCause> = Vec.new();
+  let path = body.member.module(project).sourcePath.clone();
+  let mut found: Vec<EffectSet> = Vec.new();
+
+  for (let fact in body.facts) {
+    Vec.push(mut found, state.factEffects(facts, project, types, body.module, fact));
+  }
+
+  let wanted = effects.effects();
+
+  for (let effect in wanted) {
+    let mut first: Option<usize> = Option.None;
+    let mut index: usize = 0;
+
+    while (index < Vec.len(found)) {
+      if (found[index].contains(effect)) {
+        let mut sooner = true;
+
+        if (first is .Some { value: best }) {
+          let one = body.facts[index].span;
+          let other = body.facts[best].span;
+          sooner = one.start < other.start || (one.start == other.start && one.end < other.end);
+        }
+
+        if (sooner) {
+          first = Option.Some { value: index };
+        }
+      }
+
+      index = index + 1;
+    }
+
+    if (first is .Some { value: best }) {
+      let fact: View<EffectsFact> = body.facts[best];
+
+      Vec.push(mut causes, EffectCause {
+        effect: effect;
+        what: fact.what.clone();
+        range: spanRange(path, fact.span);
+      });
+    }
+  }
+
+  return causes;
+}
+
+// The file a member's `@effects` is written in.
+export let effectsFile(project: ResolvedProject, member: EffectsMember): View<ResolvedModule> {
+  let module = member.module(project);
+  let function = member.function(project);
+
+  if (Option.isSome(function.signature)) {
+    for (let candidate in project.modules) {
+      if (candidate.kind == ModuleKind.Schema && candidate.modulePath == module.modulePath) {
+        return candidate;
+      }
+    }
+  }
+
+  return module;
+}
+
+// W0006: `@effects` on a function that has a body, wherever the attribute is
+// written: its own declaration or its `.srd` signature (03 §09.03.01).
+let redundantDeclarations(facts: EffectsFacts, project: ResolvedProject, types: TypeCheckOutput, mut diagnostics: Vec<Diagnostic>): unit {
+  let mut index: usize = 0;
+
+  for (let module in project.modules) {
+    if (!types.broken.file(module.sourcePath)) {
+      let members = membersOf(project, index);
+
+      for (let member in members) {
+        if (redundant(facts, project, module, member)) {
+          let function = member.function(project);
+
+          if (function.effects is .Some { value: effects }) {
+            Vec.push(mut diagnostics, redundantDiagnostic(effectsFile(project, member), member.key, effects.span));
+          }
+        }
+      }
+    }
+
+    index = index + 1;
+  }
+}
+
+// Whether the effects of `member` are computed from a body.
+let redundant(facts: EffectsFacts, project: ResolvedProject, module: ResolvedModule, member: EffectsMember): bool {
+  let function = member.function(project);
+
+  if (member.default || Option.isNone(function.effects)) {
+    return false;
+  }
+
+  if (isPreludeModule(module.modulePath) && isPlaceholderBody(function)) {
+    return false;
+  }
+
+  if (OrderedMap.get(facts.functionIds, member.key) is .Some { value: id }) {
+    return Option.isSome(facts.functions[id].body);
+  }
+
+  return false;
+}
+
+let redundantDiagnostic(module: ResolvedModule, key: SymbolKey, span: Span): Diagnostic {
+  let message = "`{key.name}` has a body, so its effects are computed; `@effects` here is not needed";
+  let primary = module.source.range(span);
+  let mut diagnostic = Diagnostic.error("W0006", move message, move primary);
+  diagnostic.severity = Severity.Warning;
+  // Remove the attribute and the space after it.
+  let text = module.source.text();
+  let mut end = usize.fromLossy(span.end);
+  let mut removed = span.end;
+
+  while (end < String.len(text) && isSpace(String.byteAt(text, end))) {
+    end = end + 1;
+    removed = removed + 1;
+  }
+
+  let mut edits: Vec<TextEdit> = Vec.new();
+
+  Vec.push(mut edits, TextEdit {
+    range: module.source.range(Span { start: span.start; end: removed });
+    replacement: String.new();
+  });
+
+  Vec.push(mut diagnostic.repairs, Repair {
+    label: String.from("remove `@effects`");
+    certainty: RepairCertainty.Proven;
+    edits: edits;
+  });
+
+  return diagnostic;
+}
+
+// The bytes Rust's `is_ascii_whitespace` takes.
+let isSpace(byte: u8): bool {
+  return byte == b' ' || byte == b'\n' || byte == b'\t' || byte == b'\r' || byte == 12;
+}
+
+// Computes the effects of every function and closure of `project`, and
+// checks the places that limit them. `drops` is what the ownership pass
+// found each function to drop: a drop runs a destructor, and a destructor
+// has effects.
+export let checkEffects(lookups: Lookups, project: ResolvedProject, types: TypeCheckOutput, drops: Drops): EffectsResult {
+  let mut facts = EffectsFacts.collect(lookups, project, types, drops);
+  let mut state = EffectsState.new(facts);
+  state.solve(facts, project, types);
+  // Fusion reads destructor effects, which never hold `alloc` (O0008), so
+  // solving again with fused steps exempt doesn't change it.
+  let fusion = state.fusion(facts);
+
+  if (OrderedSet.len(fusion.fusedCalls) > 0) {
+    state = EffectsState.new(facts);
+    state.fused = fusion.fusedCalls.clone();
+    state.solve(facts, project, types);
+  }
+
+  let (uncertain, uncertainClosures) = state.reachesSkipped(facts, project, types);
+
+  let mut result = EffectsResult {
+    diagnostics: fusion.diagnostics.clone();
+    known: OrderedMap.new();
+    causes: OrderedMap.new();
+    computed: OrderedSet.new();
+    closures: OrderedMap.new();
+    pipelines: fusion.pipelines.clone();
+    threadSites: sortedSites(facts.sites);
+  };
+
+  let mut index: usize = 0;
+  let mut at: usize = 0;
+
+  for (let module in project.modules) {
+    let broken = types.broken.file(module.sourcePath);
+
+    if (!broken) {
+      let foreign = foreignItems(module);
+
+      for (let item in foreign) {
+        let (key, _) = item.clone();
+
+        if (OrderedMap.get(facts.functionIds, key) is .Some { value: id }) {
+          let effects = state.functionEffects(facts, id);
+          OrderedMap.insert(mut result.known, move key, effects);
+        }
+      }
+    }
+
+    while (at < Vec.len(facts.bodies) && facts.bodies[at].member.moduleIndex == index) {
+      let body: View<EffectsBody> = facts.bodies[at];
+
+      // A schema module's only bodies are its traits' defaults.
+      if (!broken && !body.skipped && (module.kind == ModuleKind.Code || body.member.default)) {
+        checkBody(state, facts, lookups, project, types, body, uncertain[body.function], mut result);
+      }
+
+      at = at + 1;
+    }
+
+    index = index + 1;
+  }
+
+  let inherited = project.inheritedMethods();
+
+  for (let method in inherited) {
+    OrderedMap.insert(mut result.known, method.key.clone(), inheritedEffects(project, method));
+  }
+
+  for (let key in OrderedMap.keys(result.known)) {
+    if (OrderedMap.get(facts.functionIds, key) is .Some { value: id }) {
+      if (state.computed[id]) {
+        OrderedSet.insert(mut result.computed, key.clone());
+      }
+    }
+  }
+
+  redundantDeclarations(facts, project, types, mut result.diagnostics);
+  state.checkCallableCoercions(facts, lookups, project, types, mut result.diagnostics);
+  state.checkDropCoercions(facts, lookups, project, types, mut result.diagnostics);
+  state.checkDynInstantiations(facts, lookups, project, types, mut result.diagnostics);
+
+  for (let id in facts.closureOrder) {
+    let sum: View<EffectsSum> = state.closures[id];
+
+    // A closure's set, like a generic's, is unknown when it drops a value of
+    // a type parameter.
+    if (!uncertainClosures[id] && OrderedSet.len(sum.parameters) == 0 && OrderedSet.len(sum.projections) == 0) {
+      OrderedMap.insert(mut result.closures, facts.closures[id].node, calledEffects(sum.effects, sum));
+    }
+  }
+
+  return result;
+}
+
+// `effects` with `panic` when `sum` calls through a bound: the call may
+// panic, whatever the call of the generic passes, so never a false "pure".
+let calledEffects(effects: EffectSet, sum: EffectsSum): EffectSet {
+  let mut all = effects;
+
+  if (OrderedSet.len(sum.called) > 0) {
+    let _ = all.insert(Effect.Panic);
+  }
+
+  return all;
+}
+
+// Checks one body and adds what is known of its function to `result`.
+let checkBody(state: EffectsState, facts: EffectsFacts, lookups: Lookups, project: ResolvedProject, types: TypeCheckOutput, body: EffectsBody, uncertain: bool, mut result: EffectsResult): unit {
+  let function = body.function;
+  let key: View<SymbolKey> = body.member.key;
+  state.checkBounded(facts, project, types, body, mut result.diagnostics);
+  state.checkEscapes(facts, lookups, project, body, mut result.diagnostics);
+  state.checkTraitMethod(facts, project, types, body, mut result.diagnostics);
+  let destructor = function < facts.destructorCount;
+
+  if (destructor) {
+    state.checkDestructor(facts, project, types, body, mut result.diagnostics);
+  }
+
+  if (body.member.default) {
+    if (!uncertain) {
+      let mut effects = statedEffects(body.member.function(project));
+      effects.add(state.total(facts, project, types, body.module, body.facts).effects);
+      OrderedMap.insert(mut result.known, key.clone(), effects);
+    }
+
+    state.checkDefault(facts, project, types, body, destructor, mut result.diagnostics);
+    return;
+  }
+
+  let sum: View<EffectsSum> = state.functions[function];
+
+  // Dropping a `T` runs what the type passed for it runs, so the set isn't
+  // known here: never report a false "pure".
+  if (!uncertain && OrderedSet.len(sum.parameters) == 0 && OrderedSet.len(sum.projections) == 0) {
+    let effects = calledEffects(state.functionEffects(facts, function), sum);
+    let causes = effectCauses(state, facts, project, types, body, effects);
+
+    if (Vec.len(causes) > 0) {
+      OrderedMap.insert(mut result.causes, key.clone(), move causes);
+    }
+
+    OrderedMap.insert(mut result.known, key.clone(), effects);
+  }
+}
+
+// The thread and lock calls in source order, each once.
+let sortedSites(sites: Vec<ThreadSiteCall>): Vec<ThreadSiteCall> {
+  let mut sorted = sites.clone();
+  Vec.sortBy(mut sorted, (site) => (site.range.path.clone(), site.range.startByte, site.range.endByte));
+  let mut found: Vec<ThreadSiteCall> = Vec.new();
+
+  for (let site in Vec.drain(mut sorted)) {
+    let count = Vec.len(found);
+    let mut repeated = false;
+
+    if (count > 0) {
+      repeated =
+        found[count - 1].range == site.range
+        && found[count - 1].operation == site.operation
+        && found[count - 1].site == site.site;
+    }
+
+    if (!repeated) {
+      Vec.push(mut found, move site);
+    }
+  }
+
+  return found;
 }

@@ -1,14 +1,16 @@
+import diagnostic(dropFollowOnErrors, sortDiagnostics);
+import effects(checkEffects);
+import ownership(analyzeSafety);
+import project:packages(isPackagePath);
 import project:scan(loadProject);
 import resolver(resolveProject);
 import typecheck(checkTypes);
 import typecheck:elaborate(elaborate);
-import ownership(analyzeSafety);
-import diagnostic(dropFollowOnErrors, sortDiagnostics);
 
 
 // The check the stages' tests share: a project written to a fresh folder,
-// resolved, type-checked and checked for ownership. Its diagnostics are
-// those stages': the later stages are not in `compiler/`.
+// resolved, type-checked and checked for ownership and effects. Its
+// diagnostics are those stages': the later stages are not in `compiler/`.
 
 // A fresh, empty project folder named for `text`, the project's sources.
 export let freshRoot(text: str): String {
@@ -85,9 +87,7 @@ export let analyzeSourceAllowing(types: str, source: str, allowed: str): SafetyA
 }
 
 // `analyzeSource` for the project at `root`.
-export let analyzeRoot(root: str): SafetyAnalysis {
-  return analyzeRootAllowing(root, "");
-}
+export let analyzeRoot(root: str): SafetyAnalysis { return analyzeRootAllowing(root, ""); }
 
 // `analyzeRoot` for a project whose resolution gives one expected `allowed`
 // code.
@@ -107,30 +107,65 @@ export let analyzeRootAllowing(root: str, allowed: str): SafetyAnalysis {
 // The ownership pass's output on `project`, its diagnostics replaced by
 // every stage's, the resolver's included, sorted.
 export let analyzeResolved(move project: ResolvedProject): SafetyAnalysis {
+  let (safety, _) = analyzeStages(move project);
+  return safety;
+}
+
+// The effects pass's output on the project of `types` and `source`, its
+// diagnostics replaced by every stage's, sorted; the project must resolve.
+export let effectsOf(types: str, source: str): EffectsResult {
+  let mut resolved = resolveRoot(mainRoot(types, source));
+
+  for (let diagnostic in resolved.diagnostics) {
+    panic("the project does not resolve: {diagnostic.code} {diagnostic.message}");
+  }
+
+  let (safety, effects) = analyzeStages(move resolved);
+  let mut result = effects;
+  result.diagnostics = safety.diagnostics.clone();
+  return result;
+}
+
+// The ownership and effects passes' outputs on `project`; the first one's
+// diagnostics are every stage's, the resolver's included, sorted, without a
+// dependency's warnings (05 §14.01.09).
+let analyzeStages(move project: ResolvedProject): (SafetyAnalysis, EffectsResult) {
   let mut resolved = project;
   let mut checked = checkTypes(resolved);
   elaborate(mut resolved, mut checked);
   let mut safety = analyzeSafety(resolved, checked);
-  let mut diagnostics = resolved.diagnostics.clone();
+  let lookups = Lookups.new(resolved, checked);
+  let mut effects = checkEffects(lookups, resolved, checked, safety.drops);
+  let mut found = resolved.diagnostics.clone();
 
   for (let diagnostic in Vec.drain(mut checked.diagnostics)) {
-    Vec.push(mut diagnostics, move diagnostic);
+    Vec.push(mut found, move diagnostic);
   }
 
   for (let diagnostic in Vec.drain(mut safety.diagnostics)) {
-    Vec.push(mut diagnostics, move diagnostic);
+    Vec.push(mut found, move diagnostic);
   }
 
-  dropFollowOnErrors(mut diagnostics);
-  sortDiagnostics(mut diagnostics);
-  safety.diagnostics = diagnostics;
-  return safety;
+  for (let diagnostic in Vec.drain(mut effects.diagnostics)) {
+    Vec.push(mut found, move diagnostic);
+  }
+
+  dropFollowOnErrors(mut found);
+  let mut shown: Vec<Diagnostic> = Vec.new();
+
+  for (let diagnostic in Vec.drain(mut found)) {
+    if (diagnostic.severity == Severity.Error || !isPackagePath(diagnostic.primary.path)) {
+      Vec.push(mut shown, move diagnostic);
+    }
+  }
+
+  sortDiagnostics(mut shown);
+  safety.diagnostics = shown;
+  return (safety, effects);
 }
 
 // The codes `checkSource` gives, in order, joined by commas.
-export let checkCodes(types: str, source: str): String {
-  return codes(checkSource(types, source));
-}
+export let checkCodes(types: str, source: str): String { return codes(checkSource(types, source)); }
 
 // The codes of `diagnostics`, in order, joined by commas.
 export let codes(diagnostics: Vec<Diagnostic>): String {
