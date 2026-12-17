@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
 # The full run before a commit: the suite (`scripts/test-all.sh`) and the
 # 60 s fuzz, on a snapshot of the tree, so work can go on while it runs.
-# The pre-commit hook accepts a commit only when the last full run passed
-# on exactly the staged tree.
 #
 #   scripts/full.sh            # the working tree (tracked and new files)
 #   scripts/full.sh --staged   # the staged files alone
+#   scripts/full.sh --status   # how far the run is: its last progress line
 #
 # The snapshot is a copy in target/full-run/src with its own build folder,
 # so edits made while it runs change nothing it tests. The result is
@@ -14,6 +13,20 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD
+
+if [[ ${1:-} == --status ]]; then
+  log=$root/target/full-run/log
+  if [[ -f $root/target/full-run/result ]]; then
+    echo "done: $(cat "$root/target/full-run/result")"
+  elif [[ -f $log ]]; then
+    # The last progress line and the long-running tests it names.
+    awk '/^progress /{ block = $0 "\n"; next } /^  still running/{ block = block $0 "\n" }
+      END { printf "%s", block == "" ? "starting: no progress line yet\n" : block }' "$log"
+  else
+    echo "no full run"
+  fi
+  exit 0
+fi
 
 [[ -n ${STRUCK_HEAVY_LOCKED:-} ]] || exec scripts/heavy.sh "$0" "$@"
 

@@ -43,9 +43,39 @@ while read -r bin; do
     >"$work/$name.json" 2>"$work/$name.err" &
   pids+=($!) names+=("$name:$bin")
 done <"$work/binaries"
+# A progress line every 30 s while they run: tests finished of all, failures,
+# and each test running for more than 5 minutes (`scripts/full.sh --status`
+# prints the last line).
+progress() {
+  local started=$SECONDS
+  : >"$work/seen"
+  while sleep 30; do
+    cat "$work"/*.json 2>/dev/null | jq -rs --argjson now $((SECONDS - started)) '
+      (map(select(.type == "suite" and .event == "started") | .test_count) | add // 0) as $total
+      | (map(select(.type == "test" and .event != "started")) ) as $ended
+      | ($ended | map(.name)) as $names
+      | "progress \($ended | length)/\($total) tests, \($ended | map(select(.event == "failed")) | length) failed, \($now / 60 | floor) min",
+        (map(select(.type == "test" and .event == "started") | .name) - $names | .[] | "running \(.)")' \
+      >"$work/now" 2>/dev/null || continue
+    head -1 "$work/now"
+    # Each running test's first sighting; one seen over 5 minutes ago is named.
+    while read -r _ name; do
+      grep -qxF "$name" <(cut -f2 "$work/seen") || printf '%s\t%s\n' "$SECONDS" "$name" >>"$work/seen"
+    done < <(grep '^running ' "$work/now")
+    while IFS=$'\t' read -r since name; do
+      if grep -qxF "running $name" "$work/now" && ((SECONDS - since > 300)); then
+        echo "  still running after $(((SECONDS - since) / 60)) min: $name"
+      fi
+    done <"$work/seen"
+  done
+}
+progress &
+progress_pid=$!
 for n in "${!pids[@]}"; do
   wait "${pids[$n]}" || failed=1
 done
+kill "$progress_pid" 2>/dev/null || true
+wait "$progress_pid" 2>/dev/null || true
 for entry in "${names[@]}"; do
   name=${entry%%:*} bin=${entry#*:}
   jq -r 'select(.type == "test" and .event == "failed") | "FAILED \(.name)\n\(.stdout // "")"' \

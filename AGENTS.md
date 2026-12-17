@@ -2,7 +2,7 @@
 
 ## Commands
 
-- Before a commit: `scripts/full.sh` (or `scripts/full.sh --staged` when only some changes go in the commit): the suite (`scripts/test-all.sh`) and the 60 s fuzz on a snapshot of the tree in `target/full-run/`, so work goes on while it runs (start it in the background). Run it once, when a plan item is implemented; see "Heavy runs".
+- Before a commit: `scripts/full.sh` (or `scripts/full.sh --staged` when only some changes go in the commit): the suite (`scripts/test-all.sh`) and the 60 s fuzz on a snapshot of the tree in `target/full-run/`, so work goes on while it runs (start it in the background). It writes a progress line every 30 s, with each test running over 5 minutes; `scripts/full.sh --status` prints the last one. Run it once, when a plan item is implemented; see "Heavy runs".
 - All tests in the working tree: `scripts/heavy.sh timeout 750 scripts/test-all.sh`: `cargo test --all-targets`. `--slow` adds the check that no test takes more than 20 s alone, which guards the suite's speed, and times each stage of `compiler/` against the Rust one on release builds (at most 1.5×): run it after adding a sweep or a slow test, or after a change to `compiler/`.
 - Between steps: `scripts/quick.sh [<conformance id prefix>,…]` (about 60 s): the lib tests without the sweeps, and the conformance fixtures the change touches.
 - Lib only: `cargo test --lib` · Conformance: `cargo test --test all conformance::`
