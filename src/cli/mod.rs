@@ -314,13 +314,16 @@ pub fn main() -> ExitCode {
 fn stage(name: &str, files: &[PathBuf]) -> ExitCode {
     for file in files {
         let path = file.display().to_string();
-        // The project loader's, the resolver's and the type checker's
-        // stages read a project's folder.
-        if name == "project" || name == "resolve" || name == "typecheck" {
+        // The project loader's, the resolver's, the type checker's and the
+        // ownership pass's stages read a project's folder.
+        if matches!(name, "project" | "resolve" | "typecheck" | "ownership") {
             let printed = match name {
                 "project" => crate::driver::stage::project_text(file),
                 "resolve" => {
                     crate::driver::on_large_stack(|| crate::driver::stage::resolve_text(file))
+                }
+                "ownership" => {
+                    crate::driver::on_large_stack(|| crate::driver::stage::ownership_text(file))
                 }
                 _ => crate::driver::on_large_stack(|| crate::driver::stage::typecheck_text(file)),
             };

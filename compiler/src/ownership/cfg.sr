@@ -1,0 +1,118 @@
+// The control-flow graph the ownership pass checks.
+//
+// A function body lowers to basic blocks of `Op`s over `Place`s. Edges come
+// from `if`, `match`, loops and `return`. Each op records one thing an
+// expression does to a place: use or move it, check an access against the
+// live loans, issue or end a loan, reinitialize or drop it.
+
+impl Graph = {
+  let disjointParts(this, a: Option<NodeKey>, b: Option<NodeKey>): bool {
+    if (a is .Some { value: left }) {
+      if (b is .Some { value: right }) {
+        if (left == right) {
+          return false;
+        }
+
+        if (OrderedMap.get(this.parts, left) is .Some { value: group }) {
+          if (OrderedMap.get(this.parts, right) is .Some { value: other }) {
+            return group == other;
+          }
+        }
+      }
+    }
+
+    return false;
+  }
+}
+
+impl Terminator = {
+  let successors(this): Vec<BlockId> {
+    return match (this) {
+      | Goto { target } => { Vec.from([target]) }
+      | Branch { targets } => { targets.clone() }
+      | Return => { Vec.new() }
+    };
+  }
+}
+
+impl Op = {
+  let uses(this, loans: Vec<LoanData>, mut out: OrderedSet<NodeKey>): unit {
+    match (this) {
+      | Use { place, range: _, moving: _ } => {
+          OrderedSet.insert(mut out, place.declaration);
+        }
+      | Inspect { place, range: _ } => {
+          OrderedSet.insert(mut out, place.declaration);
+        }
+      | Access { place, range: _, access: _, through } => {
+          OrderedSet.insert(mut out, place.declaration);
+
+          if (through is .Some { value: holder }) {
+            OrderedSet.insert(mut out, holder);
+          }
+        }
+      | Borrow { loan } => {
+          OrderedSet.insert(mut out, loans[loan].place.declaration);
+
+          let through: Option<NodeKey> = loans[loan].through;
+
+          if (through is .Some { value: holder }) {
+            OrderedSet.insert(mut out, holder);
+          }
+        }
+      | Touch { local, range: _ } => {
+          OrderedSet.insert(mut out, local);
+        }
+      | Activate { loans: _ } => {}
+      | EndLoans { loans: _, range: _, scope: _ } => {}
+      | Reinit { place: _, range: _ } => {}
+      | Drop { place: _, range: _, ty: _ } => {}
+      | DropTemporary { range: _, ty: _ } => {}
+      | DropOld { place: _, range: _, ty: _ } => {}
+      | Fact { fact: _ } => {}
+      | Bind { local: _ } => {}
+      | Rebind { local: _, keep: _ } => {}
+      | Closure { body: _ } => {}
+    };
+  }
+
+  let useRange(this, loans: Vec<LoanData>): Option<SourceRange> {
+    return match (this) {
+      | Use { place: _, range, moving: _ } => { Option.Some { value: range.clone() } }
+      | Inspect { place: _, range } => { Option.Some { value: range.clone() } }
+      | Access { place: _, range, access: _, through: _ } => { Option.Some { value: range.clone() } }
+      | Touch { local: _, range } => { Option.Some { value: range.clone() } }
+      | Borrow { loan } => { Option.Some { value: loans[loan].range.clone() } }
+      | Activate { loans: _ } => { Option.None }
+      | EndLoans { loans: _, range: _, scope: _ } => { Option.None }
+      | Reinit { place: _, range: _ } => { Option.None }
+      | Drop { place: _, range: _, ty: _ } => { Option.None }
+      | DropTemporary { range: _, ty: _ } => { Option.None }
+      | DropOld { place: _, range: _, ty: _ } => { Option.None }
+      | Fact { fact: _ } => { Option.None }
+      | Bind { local: _ } => { Option.None }
+      | Rebind { local: _, keep: _ } => { Option.None }
+      | Closure { body: _ } => { Option.None }
+    };
+  }
+
+  let defines(this): Option<NodeKey> {
+    return match (this) {
+      | Bind { local } => { Option.Some { value: local } }
+      | Rebind { local, keep: _ } => { Option.Some { value: local } }
+      | Use { place: _, range: _, moving: _ } => { Option.None }
+      | Inspect { place: _, range: _ } => { Option.None }
+      | Access { place: _, range: _, access: _, through: _ } => { Option.None }
+      | Borrow { loan: _ } => { Option.None }
+      | Activate { loans: _ } => { Option.None }
+      | EndLoans { loans: _, range: _, scope: _ } => { Option.None }
+      | Reinit { place: _, range: _ } => { Option.None }
+      | Drop { place: _, range: _, ty: _ } => { Option.None }
+      | DropTemporary { range: _, ty: _ } => { Option.None }
+      | DropOld { place: _, range: _, ty: _ } => { Option.None }
+      | Fact { fact: _ } => { Option.None }
+      | Touch { local: _, range: _ } => { Option.None }
+      | Closure { body: _ } => { Option.None }
+    };
+  }
+}

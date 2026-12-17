@@ -1,6 +1,6 @@
 import project:prelude(preludeCodePath, preludePath);
 import project:scan(loadProject);
-import driver:test_helpers(checkRoot);
+import driver:test_helpers(analyzeRoot, checkRoot);
 
 
 // A fresh, empty project folder for the test `name`.
@@ -623,9 +623,25 @@ test "acceptsLambdaCapturesRecordedByLambdaNode" {
   assert(kinds == "Borrow,Move");
 }
 
-// rejectsWritingAPrivateFieldFromAnotherModule: not ported, R0024 is given
-// by the ownership stage (it reads field access types), which the Struck
-// compiler does not have yet; the Rust test stays its check.
+// Writing a non-public field from outside its mirror module is reported. The
+// check looked up the owner's type by span with an empty path, so it never ran.
+test "rejectsWritingAPrivateFieldFromAnotherModule" {
+  let root = fresh("private-field-write");
+  write(root, "types/geo.srd", "type Point = \{ x: i32; }");
+  write(root, "src/geo.sr", "export let origin(): Point \{ return Point \{ x: 0 }; }");
+  write(root, "src/main.sr", "import geo(Point, origin); let main() \{ let mut p = origin(); p.x = 2; }");
+  let analysis = analyzeRoot(root);
+  let mut count: usize = 0;
+
+  for (let diagnostic in analysis.diagnostics) {
+    if (diagnostic.code == "R0024") {
+      count = count + 1;
+      assert(diagnostic.primary.path == "src/main.sr");
+    }
+  }
+
+  assert(count == 1);
+}
 
 // A recursive method's `this` and its own name were both keyed by the
 // method's start byte, so the name's type replaced `this`'s.
@@ -1050,19 +1066,36 @@ test "rejectsImplementingTheSealedNumberTrait" {
 
 // 06 §15.12: every `.sr` file sees every type, trait and variant
 // declared in `types/` without importing it, not only its mirror's.
-// acceptsTypesFromAnotherSchemaModuleWithoutAnImport: the Rust test runs the
-// whole checker; this port checks the resolver's half, no resolver diagnostic
-// (the type checker's half waits for the Struck type checker).
-test "acceptsTypesFromAnotherSchemaModuleWithoutAnImportInTheResolver" {
+test "acceptsTypesFromAnotherSchemaModuleWithoutAnImport" {
   let root = fresh("global-types");
   write(root, "types/shapes.srd", "type Point = \{ pub x: i32; }type Shape = | Dot | Line \{ len: i32 }trait Area = \{ let area(this): i32; }");
   write(root, "src/main.sr", "let width(move point: Point): i32 \{ return point.x; }let measure(move shape: Shape): i32 \{return match (shape) \{ Dot => \{ 0 } Line \{ len } => \{ len } };}let total<T: Area>(item: T): i32 \{ return item.area(); }let main(): i32 \{ return width(Point \{ x: 2 }) + measure(Shape.Line \{ len: 3 }); }");
-  let resolved = resolveRoot(root);
-  assert(codeList(resolved) == "");
+  let analysis = analyzeRoot(root);
+  assert(Vec.len(analysis.diagnostics) == 0);
 }
 
-// rejectsReadingAPrivateFieldWithANoteAtItsDeclaration: not ported, R0024 is
-// given by the ownership stage, which the Struck compiler does not have yet.
+// R0024's note on a private field points at the field's declaration in its
+// schema, not at the access.
+test "rejectsReadingAPrivateFieldWithANoteAtItsDeclaration" {
+  let declaration = "type Point = \{ x: i32; }";
+  let root = fresh("private-field-note");
+  write(root, "types/geo.srd", declaration);
+  write(root, "src/main.sr", "let width(point: Point): i32 \{ return point.x; }");
+  let analysis = analyzeRoot(root);
+  let mut count: usize = 0;
+
+  for (let diagnostic in analysis.diagnostics) {
+    if (diagnostic.code == "R0024") {
+      count = count + 1;
+      let note = diagnostic.related[0].range;
+      assert(note.path == "types/geo.srd");
+      let text = Option.expect(declaration.slice(usize.fromLossy(note.startByte), usize.fromLossy(note.endByte)), "the note is in the schema");
+      assert(text == "x: i32");
+    }
+  }
+
+  assert(count == 1);
+}
 
 test "acceptsAReferenceIndexWithEveryReference" {
   let resolved = resolveWith("reference-index", "type Point = \{ x: i32; }", "let origin(): Point = Point \{ x: 0 };\nlet main(): i32 = \{ let p = origin(); p.x };");

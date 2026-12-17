@@ -7,7 +7,7 @@
 ## Contents
 
 - [Index](#index): each section and its row
-- [Functional programming](#functional-programming): FP §5 and §13
+- [Functional programming](#functional-programming): FP §5
 - [Testing](#testing): Testing §5 to §9
 - [Future extensions](#future-extensions)
 - [From the codebase review](#from-the-codebase-review-rows-20-72-231-341)
@@ -17,7 +17,6 @@
 | Section | Row |
 | --- | --- |
 | [FP §5](#fp-5-variant-typed-errors-row-194) variants given to a generic parameter | 194 |
-| [FP §13](#fp-13-column-queries-on-tables-row-61) column queries | 61 |
 | [Testing §5](#testing-5-trait-laws-for-free-row-45) | 45 |
 | [Testing §6](#testing-6-the-report-row-46) | 46 |
 | [Testing §9](#testing-9-token-cost-for-agents-row-70) | 70 |
@@ -39,35 +38,9 @@ The aim is that the functional version of a program is also its shortest version
 
 `examples/calculator/` is a calculator written in a functional style: the parser is a recursion that passes the position by value and returns `(value, next)`, and one syntax tree evaluates as `i64` and as an exact fraction through a user trait. It checks with no diagnostics. The gap in FP §5 was hit while writing it, and its "today" claim was checked against the parser and checker.
 
-In this part, a bare `§N` means FP §N.
-
 ### FP §5. Variant-typed errors (row 194)
 
 **Today.** A written variant takes its union's type where a union is expected (01 §05.03), but `okOr`'s error is a type parameter, so `okOr($, CalcError.Overflow { at: at })` infers `E` as the variant `CalcError.Overflow`, and `|> try` fails with T0057; `.Overflow { at: at }` there is T0092. The calculator writes a `let e: CalcError = …;` line before each such `okOr` only to fix that. The fix is in inference: the `try`'s expected `Result<_, CalcError>`, or the function's error type, should reach the variant.
-
-### Beyond syntax
-
-§5 came from writing the calculator. §13 came from a design discussion afterwards and has not been tried on a program. It addresses a cause §5 leaves alone: data is expensive to write. Its "today" claims are taken from 03, 06 and the prelude, not from running the checker.
-
-### FP §13. Column queries on tables (row 61)
-
-**Today.** A query over a table is written as a row loop or as a chain over `Table.rows`, and a chain reads every column of each row it visits.
-
-**Proposal.** A chain over a `Table<T>` whose steps are written with field shorthand (06 §15.08) names the columns it reads. When the chain meets the fusion rule, it compiles to one loop over those columns only; the other columns are never touched.
-
-```struck
-let alive = players |> rows |> filter(.health > 0.0) |> map(.position) |> collect;
-// one pass over the `health` and `position` columns
-```
-
-**Why it matters.** This is the one place where the functional form can be faster than the loop most people write, because it states which columns it needs. The first baseline has table iteration at 3.73 times Rust (07), the weakest result of the suite, so the measurement to try it against already exists.
-
-**Rules.**
-
-- The shorthand's parameter is a `Row<T>` view of the table.
-- The columns a fused table chain reads are a fact in `symbol.inspect`'s `pipelines`.
-
-**Cost.** Lowering work in the chain code: a `Row` view that is never materialized, with each field access lowered to its column.
 
 ## Testing
 

@@ -1,11 +1,14 @@
 import project:scan(loadProject);
 import resolver(resolveProject);
 import typecheck(checkTypes);
+import typecheck:elaborate(elaborate);
+import ownership(analyzeSafety);
+import diagnostic(dropFollowOnErrors, sortDiagnostics);
 
 
 // The check the stages' tests share: a project written to a fresh folder,
-// resolved and type-checked. Its diagnostics are the resolver's and the
-// type checker's: the later stages are not in `compiler/`.
+// resolved, type-checked and checked for ownership. Its diagnostics are
+// those stages': the later stages are not in `compiler/`.
 
 // A fresh, empty project folder named for `text`, the project's sources.
 export let freshRoot(text: str): String {
@@ -66,7 +69,30 @@ export let checkSource(types: str, source: str): Vec<Diagnostic> {
 // `checkSource` for a program whose resolution gives one expected
 // `allowed` code; the other resolution diagnostics still fail the test.
 export let checkSourceAllowing(types: str, source: str, allowed: str): Vec<Diagnostic> {
-  let resolved = resolveRoot(mainRoot(types, source));
+  return analyzeSourceAllowing(types, source, allowed).diagnostics;
+}
+
+// The ownership pass's output on the project of `types` and `source`, its
+// diagnostics replaced by every stage's, sorted; the project must resolve.
+export let analyzeSource(types: str, source: str): SafetyAnalysis {
+  return analyzeSourceAllowing(types, source, "");
+}
+
+// `analyzeSource` for a program whose resolution gives one expected
+// `allowed` code.
+export let analyzeSourceAllowing(types: str, source: str, allowed: str): SafetyAnalysis {
+  return analyzeRootAllowing(mainRoot(types, source), allowed);
+}
+
+// `analyzeSource` for the project at `root`.
+export let analyzeRoot(root: str): SafetyAnalysis {
+  return analyzeRootAllowing(root, "");
+}
+
+// `analyzeRoot` for a project whose resolution gives one expected `allowed`
+// code.
+export let analyzeRootAllowing(root: str, allowed: str): SafetyAnalysis {
+  let mut resolved = resolveRoot(root);
 
   for (let diagnostic in resolved.diagnostics) {
     if (diagnostic.code != allowed) {
@@ -74,7 +100,31 @@ export let checkSourceAllowing(types: str, source: str, allowed: str): Vec<Diagn
     }
   }
 
-  return checkTypes(resolved).diagnostics;
+  resolved.diagnostics = Vec.new();
+  return analyzeResolved(move resolved);
+}
+
+// The ownership pass's output on `project`, its diagnostics replaced by
+// every stage's, the resolver's included, sorted.
+export let analyzeResolved(move project: ResolvedProject): SafetyAnalysis {
+  let mut resolved = project;
+  let mut checked = checkTypes(resolved);
+  elaborate(mut resolved, mut checked);
+  let mut safety = analyzeSafety(resolved, checked);
+  let mut diagnostics = resolved.diagnostics.clone();
+
+  for (let diagnostic in Vec.drain(mut checked.diagnostics)) {
+    Vec.push(mut diagnostics, move diagnostic);
+  }
+
+  for (let diagnostic in Vec.drain(mut safety.diagnostics)) {
+    Vec.push(mut diagnostics, move diagnostic);
+  }
+
+  dropFollowOnErrors(mut diagnostics);
+  sortDiagnostics(mut diagnostics);
+  safety.diagnostics = diagnostics;
+  return safety;
 }
 
 // The codes `checkSource` gives, in order, joined by commas.

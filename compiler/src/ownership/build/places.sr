@@ -1,0 +1,726 @@
+// Places: the place an expression names, the checks on reading, writing
+// and indexing it, and access to private fields.
+import ownership(methodTypeKey, namedTypeKey);
+import ownership:build(bothSides, isViewType, ownershipSide, typeAt);
+import project(mirroredModule);
+import project:packages:strings(joinStrings);
+import typecheck(isPreludeType, methodOwner, readThrough, readThroughEntry, unwrapReferenceType);
+import typecheck:infer(sequenceElement);
+import typecheck:tables(tableView);
+
+impl CfgBuilder = {
+  let local(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, expression: Expression): Option<Place> {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    if (!(kind is .Name { name: _ })) {
+      return Option.None;
+    }
+
+    let .Some { value: target } = OrderedMap.get(project.referenceIndex, this.key(expression.id)) else {
+      return Option.None;
+    };
+    let .Local { name: name, declaration: declaration, node: node } = target else {
+      return Option.None;
+    };
+
+    return Option.Some { value: Place { declaration: node; declaredAt: (declaration.path.clone(), declaration.startByte); name: name.clone(); projections: Vec.new() } };
+  }
+
+  // The reference local `expression` names, if any.
+  let referenceLocal(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, expression: Expression): Option<NodeKey> {
+    if (!this.isReference(context, expression)) {
+      return Option.None;
+    }
+
+    if (this.local(context, project, types, expression) is .Some { value: place }) {
+      return Option.Some { value: place.declaration };
+    }
+
+    return Option.None;
+  }
+
+  // The local of a view type (a row view or a sequence) `expression`
+  // names, if any.
+  let viewLocal(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, expression: Expression): Option<NodeKey> {
+    if (!this.isRowView(context, expression)) {
+      return Option.None;
+    }
+
+    if (this.local(context, project, types, expression) is .Some { value: place }) {
+      return Option.Some { value: place.declaration };
+    }
+
+    return Option.None;
+  }
+
+  // The closure local `expression` names, if any.
+  let closureLocal(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, expression: Expression): Option<NodeKey> {
+    let mut closure = false;
+
+    if (this.ty(context, expression) is .Some { value: found }) {
+      closure = found is .Closure { lambda: _, parameters: _, result: _, generics: _ };
+    }
+
+    if (!closure && !this.isBorrowingBox(context, expression)) {
+      return Option.None;
+    }
+
+    if (this.local(context, project, types, expression) is .Some { value: place }) {
+      return Option.Some { value: place.declaration };
+    }
+
+    return Option.None;
+  }
+
+  // The place an expression names without a dereference.
+  let place(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, expression: Expression): Option<Place> {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    if (kind is .Name { name: _ }) {
+      return this.local(context, project, types, expression);
+    }
+
+    if (kind is .Field { value: value, name: name }) {
+      let .Some { value: found } = this.place(context, project, types, value) else {
+        return Option.None;
+      };
+      let mut place = found;
+
+      if (this.readsThroughTo(context, value, name)) {
+        Vec.push(mut place.projections, Projection.Deref);
+      }
+
+      this.pushField(context, mut place, value, name);
+      return Option.Some { value: place };
+    }
+
+    if (kind is .Unary { operator: operator, operand: operand }) {
+      if (operator == UnaryOperator.Dereference && this.isBoxValue(context, project, types, operand)) {
+        let .Some { value: found } = this.place(context, project, types, operand) else {
+          return Option.None;
+        };
+        let mut place = found;
+        Vec.push(mut place.projections, Projection.Deref);
+        return Option.Some { value: place };
+      }
+    }
+
+    if (kind is .Index { value: value, index: _ }) {
+      let .Some { value: found } = this.place(context, project, types, value) else {
+        return Option.None;
+      };
+      let mut place = found;
+      Vec.push(mut place.projections, Projection.Index);
+      return Option.Some { value: place };
+    }
+
+    return Option.None;
+  }
+
+  // The place an expression reaches, seeing through `*r` and `r.field`
+  // for a reference local `r` with a known target, and the reference it
+  // goes through.
+  let borrowPlace(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, expression: Expression): Option<(Place, Option<NodeKey>)> {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    if (kind is .Name { name: _ }) {
+      if (this.local(context, project, types, expression) is .Some { value: place }) {
+        let through: Option<NodeKey> = Option.None;
+        return Option.Some { value: (place.clone(), through) };
+      }
+
+      return Option.None;
+    }
+
+    if (kind is .Field { value: value, name: name }) {
+      let .Some { value: reached } = this.targetPlace(context, project, types, value) else {
+        return Option.None;
+      };
+      let (found, through) = reached;
+      let mut place = found;
+
+      if (this.readsThroughTo(context, value, name)) {
+        Vec.push(mut place.projections, Projection.Deref);
+      }
+
+      this.pushField(context, mut place, value, name);
+      return Option.Some { value: (place, through) };
+    }
+
+    if (kind is .Unary { operator: operator, operand: operand }) {
+      if (operator == UnaryOperator.Dereference) {
+        let operandKind: View<ExpressionKind> = operand.kind;
+
+        // `*b` of a box.
+        if (this.isBoxValue(context, project, types, operand)) {
+          let .Some { value: reached } = this.targetPlace(context, project, types, operand) else {
+            return Option.None;
+          };
+          let (found, through) = reached;
+          let mut place = found;
+          Vec.push(mut place.projections, Projection.Deref);
+          return Option.Some { value: (place, through) };
+        }
+
+        // A reference held in a field: the loan is on the field's place,
+        // followed (02 §06.01.06 "Lending at a call").
+        if (operandKind is .Field { value: _, name: _ }) {
+          let .Some { value: reached } = this.borrowPlace(context, project, types, operand) else {
+            return Option.None;
+          };
+          let (found, through) = reached;
+          let mut place = found;
+          Vec.push(mut place.projections, Projection.Deref);
+          return Option.Some { value: (place, through) };
+        }
+
+        let .Some { value: local } = this.local(context, project, types, operand) else {
+          return Option.None;
+        };
+        let reference = local.declaration;
+
+        if (OrderedMap.get(this.references, reference) is .Some { value: target }) {
+          return Option.Some { value: (target.clone(), Option.Some { value: reference }) };
+        }
+
+        return Option.None;
+      }
+    }
+
+    if (kind is .Index { value: value, index: _ }) {
+      let .Some { value: reached } = this.targetPlace(context, project, types, value) else {
+        return Option.None;
+      };
+      let (found, through) = reached;
+      let mut place = found;
+      Vec.push(mut place.projections, Projection.Index);
+      return Option.Some { value: (place, through) };
+    }
+
+    return Option.None;
+  }
+
+  // The place a reference local points at, with the reference; for any
+  // other expression, its `borrowPlace`.
+  let targetPlace(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, expression: Expression): Option<(Place, Option<NodeKey>)> {
+    // A row view's field is reached through the view, which holds the
+    // table's borrow: a borrow of `r.health` keeps it (02 §07.02).
+    if (this.isRowView(context, expression)) {
+      if (this.local(context, project, types, expression) is .Some { value: local }) {
+        let declaration = local.declaration;
+        return Option.Some { value: (local.clone(), Option.Some { value: declaration }) };
+      }
+    }
+
+    if (this.isReference(context, expression)) {
+      if (this.local(context, project, types, expression) is .Some { value: local }) {
+        if (OrderedMap.get(this.references, local.declaration) is .Some { value: target }) {
+          return Option.Some { value: (target.clone(), Option.Some { value: local.declaration }) };
+        }
+      }
+    }
+
+    return this.borrowPlace(context, project, types, expression);
+  }
+
+  // Whether `expression` names a value reached through a reference: an
+  // explicit dereference `*r`, or a field or index projection whose base
+  // has a reference type (automatic dereference).
+  let isBehindReference(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, expression: Expression): bool {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    if (kind is .Unary { operator: operator, operand: operand }) {
+      if (operator == UnaryOperator.Dereference) {
+        // `*b` of a box is owned: behind a reference only if `b` is.
+        // An `Rc`'s value is shared, as behind `&T` (02 §06.04).
+        if (this.isBoxValue(context, project, types, operand)) {
+          return !this.ownsValue(context, operand) || this.isBehindReference(context, project, types, operand);
+        }
+
+        return true;
+      }
+    }
+
+    // `g[i]` is `*g.index(i)`: `Index` gives a reference.
+    if (kind is .Index { value: _, index: _ }) {
+      return true;
+    }
+
+    // A row view reaches its fields as a reference does (02 §07.02).
+    if (kind is .Field { value: value, name: name }) {
+      return this.isReference(context, value) || this.isRowView(context, value) || (this.readsThroughTo(context, value, name) && !this.ownsValue(context, value)) || this.isBehindReference(context, project, types, value);
+    }
+
+    return false;
+  }
+
+  // The record whose field `value.f` names: the row type of a table
+  // (a column) or of a row view, and the element of a flattened
+  // field's column (`t.position.x`), as well as `value`'s own type.
+  let fieldOwner(this, context: OwnershipContext, value: Expression): Option<SymbolKey> {
+    let .Some { value: found } = this.ty(context, value) else {
+      return Option.None;
+    };
+    let mut ty: Type = found.clone();
+
+    if (found is .Reference { mutable: _, target: target }) {
+      ty = target.clone();
+    }
+
+    if (ty is .Named { key: key, arguments: arguments }) {
+      if (isPreludeType(key, "Table") || isPreludeType(key, "Row") || isPreludeType(key, "RowMut") || isPreludeType(key, "Slice")) {
+        return namedTypeKey(Vec.get(arguments, 0));
+      }
+
+      return Option.Some { value: key.clone() };
+    }
+
+    return Option.None;
+  }
+
+  let pushField(this, context: OwnershipContext, mut place: Place, value: Expression, name: str): unit {
+    let field = Projection.Field { name: String.from(name) };
+
+    if (this.inColumnElement(context, value)) {
+      let mut at: Option<usize> = Option.None;
+      let mut index: usize = 0;
+
+      for (let step in place.projections) {
+        if (step is .Index) {
+          at = Option.Some { value: index };
+        }
+
+        index = index + 1;
+      }
+
+      if (at is .Some { value: found }) {
+        Vec.insert(mut place.projections, found, move field);
+        return;
+      }
+    }
+
+    Vec.push(mut place.projections, move field);
+  }
+
+  // Whether `expression` is an element of a table column (`t.f[i]`) or
+  // a field inside one (`t.f[i].x`).
+  let inColumnElement(this, context: OwnershipContext, expression: Expression): bool {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    if (kind is .Index { value: value, index: _ }) {
+      let valueKind: View<ExpressionKind> = value.kind;
+
+      if (valueKind is .Field { value: tableValue, name: _ }) {
+        if (this.ty(context, tableValue) is .Some { value: found }) {
+          if (tableView(found) is .Some { value: view }) {
+            let (shape, _) = view.clone();
+            return shape is .Table;
+          }
+        }
+      }
+
+      return false;
+    }
+
+    if (kind is .Field { value: value, name: _ }) {
+      return this.inColumnElement(context, value);
+    }
+
+    return false;
+  }
+
+  let isRowView(this, context: OwnershipContext, expression: Expression): bool {
+    if (this.ty(context, expression) is .Some { value: found }) {
+      if (found is .Named { key: key, arguments: _ }) {
+        return isViewType(key);
+      }
+    }
+
+    return false;
+  }
+
+  // Whether `expression` is, by value, a type that reads through to
+  // its value: a `Box` or an `Rc` (02 §06.04, 02 §07.06).
+  let isBoxValue(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, expression: Expression): bool {
+    return Option.isSome(this.readThroughOf(context, expression));
+  }
+
+  // `Some(writable)` when `expression` is, by value, a type that reads
+  // through to its value.
+  let readThroughOf(this, context: OwnershipContext, expression: Expression): Option<bool> {
+    if (this.ty(context, expression) is .Some { value: found }) {
+      if (found is .Named { key: key, arguments: _ }) {
+        return readThrough(key);
+      }
+    }
+
+    return Option.None;
+  }
+
+  // Whether `expression` is, by value, a box: a read-through type that
+  // owns its value, so `*b` is an owned place.
+  let ownsValue(this, context: OwnershipContext, expression: Expression): bool {
+    if (this.ty(context, expression) is .Some { value: found }) {
+      if (found is .Named { key: key, arguments: _ }) {
+        if (readThroughEntry(key) is .Some { value: entry }) {
+          return entry.owns;
+        }
+      }
+    }
+
+    return false;
+  }
+
+  // Whether `value.name` reads through `value` to its value's field:
+  // `value` reads through and has no field `name` itself.
+  let readsThroughTo(this, context: OwnershipContext, value: Expression, name: str): bool {
+    let .Some { value: found } = this.ty(context, value) else {
+      return false;
+    };
+    let .Named { key: key, arguments: _ } = found else {
+      return false;
+    };
+
+    if (Option.isNone(readThrough(key))) {
+      return false;
+    }
+
+    if (OrderedMap.get(context.recordFields, key.clone()) is .Some { value: record }) {
+      return !hasField(record.fields, name);
+    }
+
+    return true;
+  }
+
+  // Whether `expression` names a variant through its type
+  // (`Mode.Off`): a value made where it is written, not a place.
+  let namesAVariant(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, expression: Expression): bool {
+    let kind: View<ExpressionKind> = expression.kind;
+    let .Field { value: value, name: _ } = kind else {
+      return false;
+    };
+
+    if (OrderedMap.get(project.referenceIndex, this.key(value.id)) is .Some { value: target }) {
+      if (target is .Global { key: key }) {
+        return key.kind == SymbolKind.Type;
+      }
+    }
+
+    return false;
+  }
+
+  let isGlobalValue(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, expression: Expression): bool {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    if (kind is .Name { name: _ }) {
+      if (OrderedMap.get(project.referenceIndex, this.key(expression.id)) is .Some { value: target }) {
+        if (target is .Global { key: key }) {
+          return key.kind == SymbolKind.Value;
+        }
+      }
+
+      return false;
+    }
+
+    if (kind is .Field { value: value, name: _ }) {
+      return this.isGlobalValue(context, project, types, value);
+    }
+
+    if (kind is .Index { value: value, index: _ }) {
+      return this.isGlobalValue(context, project, types, value);
+    }
+
+    return false;
+  }
+
+  let receiverMode(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, receiver: Expression, method: str): Option<ReceiverMode> {
+    // A method called through a trait bound: the checker recorded it.
+    if (OrderedMap.get(types.boundReceivers, this.key(receiver.id)) is .Some { value: mode }) {
+      return Option.Some { value: mode };
+    }
+
+    let .Some { value: key } = this.methodOwnerOf(context, project, types, receiver) else {
+      return Option.None;
+    };
+
+    if (OrderedMap.get(context.receiverModes, (key, String.from(method))) is .Some { value: mode }) {
+      return Option.Some { value: mode };
+    }
+
+    return Option.None;
+  }
+
+  // The type whose impl holds `receiver.method(…)`: the receiver's type,
+  // or `str` for a `String` the checker read as its text (02 §07.06.15).
+  let methodOwnerOf(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, receiver: Expression): Option<SymbolKey> {
+    if (OrderedSet.contains(types.textReceivers, this.key(receiver.id))) {
+      return methodOwner(Type.Str);
+    }
+
+    return methodTypeKey(this.ty(context, receiver));
+  }
+
+  // Writes `target`: checks the write against the live loans, then
+  // reinitializes the place.
+  let write(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, target: Expression): unit {
+    // `v[i].x = …` evaluates `i` and checks it against `v`'s length
+    // first.
+    this.placeIndexes(context, project, types, target, bothSides());
+    this.boundsChecks(context, project, types, target);
+
+    match (this.borrowPlace(context, project, types, target)) {
+      | Some { value: reached } => {
+          let (place, through) = reached;
+          let range = this.range(project, target);
+          this.push(Op.Access { place: place; range: range; access: BorrowAccess.Write; through: through });
+        }
+      | None => {}
+    };
+
+    this.privateFieldWrite(context, project, types, target);
+    this.reinitialize(context, project, types, target);
+  }
+
+  // Evaluates every index in the place `target`, innermost first:
+  // `v[i].w[j]` evaluates `i`, then `j`.
+  let placeIndexes(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, target: Expression, sides: Sides): unit {
+    let mut indexes: Vec<View<Expression>> = Vec.new();
+    let mut step: View<Expression> = target;
+    let mut more = true;
+
+    while (more) {
+      let kind: View<ExpressionKind> = step.kind;
+
+      if (kind is .Index { value: value, index: index }) {
+        Vec.push(mut indexes, index);
+        step = value;
+      }
+      else if (kind is .Field { value: value, name: _ }) {
+        step = value;
+      }
+      else if (kind is .Unary { operator: operator, operand: operand }) {
+        if (operator == UnaryOperator.Dereference) {
+          step = operand;
+        }
+        else {
+          more = false;
+        }
+      }
+      else {
+        more = false;
+      }
+    }
+
+    let mut count = Vec.len(indexes);
+
+    while (count > 0) {
+      count = count - 1;
+      this.expression(context, project, types, this.currentModule(project), indexes[count], false, sides);
+    }
+  }
+
+  // The `bounds_check` facts of each index in the place `target`.
+  let boundsChecks(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, target: Expression): unit {
+    let mut step: View<Expression> = target;
+    let mut more = true;
+
+    while (more) {
+      this.boundsCheck(context, project, types, step);
+      let kind: View<ExpressionKind> = step.kind;
+
+      if (kind is .Field { value: value, name: _ }) {
+        step = value;
+      }
+      else if (kind is .Index { value: value, index: _ }) {
+        step = value;
+      }
+      else if (kind is .Unary { operator: operator, operand: operand }) {
+        if (operator == UnaryOperator.Dereference) {
+          step = operand;
+        }
+        else {
+          more = false;
+        }
+      }
+      else {
+        more = false;
+      }
+    }
+  }
+
+  // A `bounds_check` fact for `v[i]` or `v[a..b]` on a `Vec`, `Array`
+  // or `Slice`: it aborts out of range (02 §07.04).
+  let boundsCheck(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, expression: Expression): unit {
+    let kind: View<ExpressionKind> = expression.kind;
+    let .Index { value: value, index: _ } = kind else {
+      return;
+    };
+    let .Some { value: found } = this.ty(context, value) else {
+      return;
+    };
+
+    if (Option.isNone(sequenceElement(unwrapReferenceType(found)))) {
+      return;
+    }
+
+    let range = this.range(project, expression);
+
+    match (this.borrowPlace(context, project, types, value)) {
+      | Some { value: reached } => {
+          let (reachedPlace, _) = reached;
+          this.fact(range, Option.Some(reachedPlace), SafetyOperation.BoundsCheck, Option.None, Vec.new());
+        }
+      | None => {
+          this.fact(range, Option.None, SafetyOperation.BoundsCheck, Option.None, Vec.new());
+        }
+    };
+  }
+
+  let reinitialize(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, target: Expression): unit {
+    let kind: View<ExpressionKind> = target.kind;
+
+    if (kind is .Unary { operator: operator, operand: operand }) {
+      if (operator == UnaryOperator.Dereference) {
+        this.expression(context, project, types, this.currentModule(project), operand, false, ownershipSide());
+      }
+    }
+
+    match (this.place(context, project, types, target)) {
+      | Some { value: place } => {
+          let range = this.range(project, target);
+          this.push(Op.Reinit { place: place; range: range });
+        }
+      | None => {}
+    };
+  }
+
+  // Checks every field a place reaches, `p.a.b[i].c`: a read is a use
+  // as much as a write is (06 §15.12).
+  let checkPrivatePlace(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, expression: Expression): unit {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    if (kind is .Field { value: value, name: name }) {
+      this.checkPrivateField(context, project, types, name, expression);
+      this.checkPrivatePlace(context, project, types, value);
+    }
+    else if (kind is .Index { value: value, index: _ }) {
+      this.checkPrivatePlace(context, project, types, value);
+    }
+    else if (kind is .Unary { operator: operator, operand: operand }) {
+      if (operator == UnaryOperator.Dereference) {
+        this.checkPrivatePlace(context, project, types, operand);
+      }
+    }
+  }
+
+  let privateFieldWrite(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, target: Expression): unit {
+    let kind: View<ExpressionKind> = target.kind;
+
+    if (kind is .Field { value: _, name: name }) {
+      this.checkPrivateField(context, project, types, name, target);
+    }
+  }
+
+  // Checks that a field access on a record type is allowed for the current
+  // module. A field that isn't `pub` can only be accessed from the module
+  // that declares its type (`types/foo.srd` and `src/foo.sr` share the
+  // module path `foo`).
+  let checkPrivateField(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, fieldName: str, expression: Expression): unit {
+    let kind: View<ExpressionKind> = expression.kind;
+    let .Field { value: value, name: _ } = kind else {
+      return;
+    };
+
+    if (!OrderedSet.insert(mut this.privateChecked, this.key(expression.id))) {
+      return;
+    }
+
+    let .Some { value: key } = this.fieldOwner(context, value) else {
+      return;
+    };
+    let range = this.range(project, expression);
+    this.checkPrivateFieldOf(context, project, key, fieldName, range);
+  }
+
+  // Checks the fields a record literal writes: building a value sets
+  // its fields, so a private one is R0024 outside its module, as a read
+  // is (06 §15.12 "Visibility, paths and discovery").
+  let checkPrivateInitializers(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, record: Expression, fields: Vec<RecordInitializer>): unit {
+    let .Some { value: key } = this.fieldOwner(context, record) else {
+      return;
+    };
+
+    for (let field in fields) {
+      if (field is .Field { name: name, nameSpan: nameSpan, value: _ }) {
+        if (nameSpan.start != nameSpan.end) {
+          let range = this.currentModule(project).source.range(nameSpan);
+          this.checkPrivateFieldOf(context, project, key.clone(), name, range);
+        }
+      }
+    }
+  }
+
+  // R0024 when `fieldName` of the record `key` isn't `pub` and the
+  // current module is neither the record's nor its test module.
+  let checkPrivateFieldOf(mut this, context: OwnershipContext, project: ResolvedProject, key: SymbolKey, fieldName: str, range: SourceRange): unit {
+    let .Some { value: record } = OrderedMap.get(context.recordFields, key.clone()) else {
+      return;
+    };
+    let mut index: Option<usize> = Option.None;
+    let mut isPublic = false;
+    let mut at: usize = 0;
+
+    for (let entry in record.fields) {
+      if (entry is (name, _, publicField)) {
+        if (name == fieldName && Option.isNone(index)) {
+          index = Option.Some { value: at };
+          isPublic = publicField;
+        }
+      }
+
+      at = at + 1;
+    }
+
+    let .Some { value: found } = index else {
+      return;
+    };
+
+    // A test module reads the private fields of the module it mirrors
+    // (05 §13.08).
+    let mut mirrored = false;
+
+    if (mirroredModule(this.currentModule(project).modulePath.clone()) is .Some { value: mirror }) {
+      mirrored = key.module == mirror;
+    }
+
+    if (isPublic || key.module == this.currentModule(project).modulePath || mirrored) {
+      return;
+    }
+
+    let mut declared: SourceRange = range.clone();
+
+    if (Vec.get(record.declared, found) is .Some { value: site }) {
+      declared = site.clone();
+    }
+
+    let path = joinStrings(this.currentModule(project).modulePath.clone(), ":");
+    let mut diagnostic = Diagnostic.error("R0024", "non-public field `{fieldName}` cannot be accessed from module `{path}`", range.clone());
+    Vec.push(mut diagnostic.related, RelatedLocation { message: String.from("private field declared here"); range: declared });
+    Vec.push(mut this.diagnostics, move diagnostic);
+  }
+}
+
+// Whether a record's field list names `name`.
+let hasField(fields: Vec<(String, Option<Type>, bool)>, name: str): bool {
+  let mut found = false;
+
+  for (let entry in fields) {
+    if (entry is (field, _, _)) {
+      if (field == name) {
+        found = true;
+      }
+    }
+  }
+
+  return found;
+}

@@ -1,0 +1,74 @@
+import driver:test_helpers(checkCodes, checkSource);
+import ownership:test_helpers(checked, countCode, pTypes, pickSource, pickTypes);
+
+
+// `try` and pipelines, and the borrows their results keep.
+
+test "rejectsAResultThatMayViewTwoArgumentsKeepsBothBorrowed" {
+  let written: Array<str, 2> = ["a", "b"];
+
+  for (let name in written) {
+    let source = "{pickSource()} let main() \{ let mut a = P \{ x: 1; }; let mut b = P \{ x: 2; }; let r = pick(a, b, true); {name}.x = 3; read(r); }";
+    assert(countCode(checkSource(pickTypes(), source), "O0004") == 1);
+  }
+}
+
+// 02 §06.01 reborrowing: a `mut` parameter passed to a call whose result
+// borrows from it stays borrowed while the result lives.
+test "rejectsUsingAMutableReferenceWhileACallResultReborrowsIt" {
+  let diagnostics = checked("let pass(mut x: Bin): ViewMut<Bin> \{ return x; }let main(mut p: Bin) \{ let q = pass(p); touch(p); touch(q); }");
+  assert(countCode(diagnostics, "O0004") == 1);
+  let ended = checked("let pass(mut x: Bin): ViewMut<Bin> \{ return x; }let main(mut p: Bin) \{ let q = pass(p); touch(q); touch(p); }");
+  assert(Vec.len(ended) == 0);
+}
+
+// `try` takes its operand by value: a `Result` that isn't `Copy` moves.
+test "rejectsUsingAResultAfterTryMovedIt" {
+  let source = "let parse(n: i32): Result<i32, String> \{ return Result.Ok \{ value: n; }; }let twice(n: i32): Result<i32, String> \{let r = parse(n);let a = r |> try;let b = r |> try;return Result.Ok \{ value: a + b; };}";
+  assert(checkCodes("", source) == "O0001");
+}
+
+// `try` may return early, but the code after it is still reachable and
+// checked.
+test "rejectsAUseAfterMoveFollowingTry" {
+  let source = "let parse(n: i32): Result<i32, str> \{ return Result.Ok \{ value: n; }; }let keep(move bin: Bin): i32 \{ return bin.value; }let run(move bin: Bin): Result<i32, str> \{let a = parse(bin.value) |> try;let b = keep(move bin);return Result.Ok \{ value: keep(move bin) + a + b; };}";
+  assert(checkCodes("type Bin = \{ value: i32; }", source) == "O0001");
+}
+
+test "acceptsAnUndeclaredPanic" {
+  let source = "let fail(n: i32) \{ panic(\"no\"); }let caller(n: i32) \{ fail(n); }";
+  assert(checkCodes("", source) == "");
+}
+
+test "rejectsMutatingAValueWhileAStageResultBorrowsIt" {
+  let diagnostics = checked("let pass(mut x: Bin): ViewMut<Bin> \{ return x; }let main(mut p: Bin) \{ let q = p |> pass; touch(p); touch(q); }");
+  assert(countCode(diagnostics, "O0004") == 1);
+  let second = checked("let pass(mut x: Bin): ViewMut<Bin> \{ return x; }let main() \{ let mut bin = Bin \{ value: 1; }; let q = bin |> pass(mut $); bin.value = 2; touch(q); }");
+  assert(countCode(second, "O0004") == 1);
+  let ended = checked("let pass(mut x: Bin): ViewMut<Bin> \{ return x; }let main(mut p: Bin) \{ let q = p |> pass; touch(q); touch(p); }");
+  assert(Vec.len(ended) == 0);
+}
+
+// A result that holds an arena `Vec` or `String` keeps the arena's borrow.
+test "rejectsAnArenaCollectionEscapingInsideAResult" {
+  let source = "let f(): Result<String<Arena>, Vec<u8, Arena>> \{ let a = Arena.new(); let v: Vec<u8, Arena> = Vec.newIn(a); return String.fromUtf8(move v); }";
+  assert(countCode(checkSource("", source), "O0005") == 1);
+}
+
+// A box matched out of `Box.tryNewIn`'s `Result` keeps the arena's borrow.
+test "rejectsABoxMatchedOutOfTryNewInOutlivingItsArena" {
+  let escapes = "let f(): Box<i32, Arena> \{ let arena = Arena.new(); return match (Box.tryNewIn(1, arena)) \{ Ok \{ value: b } => \{ b } Err \{ error: e } => \{ panic(\"no\") } }; }";
+  assert(countCode(checkSource(pTypes(), escapes), "O0005") == 1);
+  let moved = "let consume(move a: Arena) \{ } let f(): i32 \{ let arena = Arena.new(); let r = Box.tryNewIn(1, arena); return match (r) \{ Ok \{ value: b } => \{ consume(move arena); b } Err \{ error: e } => \{ 0 } }; }";
+  assert(countCode(checkSource(pTypes(), moved), "O0004") == 1);
+}
+
+// 03 §09.05 rule 1: `o |> try` gives the view `o` holds, and a `let` of it
+// keeps the loan the `Option` kept.
+test "acceptsALetOfTheViewATryGivesAndKeepsItsLoan" {
+  let types = "type Book = \{ title: String; pages: i32; }";
+  let kept = "let first(books: Slice<Book>): Option<i32> \{let b = Slice.get(books, 0) |> try;let o = Slice.get(books, 1);let c = o |> try;return Option.Some \{ value: b.pages + c.pages };}";
+  assert(checkCodes(types, kept) == "");
+  let cleared = "let first(mut books: Vec<Book>): Option<i32> \{let b = Slice.get(books, 0) |> try;Vec.clear(mut books);return Option.Some \{ value: b.pages };}";
+  assert(countCode(checkSource(types, cleared), "O0004") == 1);
+}

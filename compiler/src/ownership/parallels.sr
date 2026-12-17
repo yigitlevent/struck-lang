@@ -1,0 +1,813 @@
+import ownership:method_fields(receiverTypeKey);
+
+// The iteration rule of `parallel for` (03 §10.02): a place declared
+// outside the body is only read by its iterations, or written only at the
+// element its loop index names, `c[i]`, and then reached in no other way.
+
+// O0020 and O0021 for each `parallel for` in `function`, outside the
+// functions declared in it (they're checked on their own), and the loops
+// the rule accepts.
+export let checkParallelLoops(context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, function: Function): (Vec<Diagnostic>, Vec<ParallelLoop>) {
+  let mut loops = ParallelLoops { diagnostics: Vec.new(); accepted: Vec.new() };
+
+  if (function.body is Some { value: body }) {
+    loops.visitBlock(context, project, types, module, body);
+  }
+
+  return (loops.diagnostics, loops.accepted);
+}
+
+impl ParallelLoops = {
+  let checkLoop(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, iterable: Expression, body: Block, bindingSpan: Span, span: Span): unit {
+    let mut accesses = Accesses { body: span; iterable: iterable.span; binding: bindingSpan; found: Vec.new() };
+    accesses.visitBlock(context, project, types, module, body);
+
+    let mut rejected = conflicts(module, span, accesses.found);
+
+    if (Vec.len(rejected) == 0) {
+      let mut places: Vec<(String, String)> = Vec.new();
+      let iterableKind: View<ExpressionKind> = iterable.kind;
+
+      if (!(iterableKind is Range { start: _, end: _ })) {
+        let mut name = String.new();
+
+        if (module.source.slice(bindingSpan) is Some { value: slice }) {
+          name = String.from(slice);
+        }
+
+        Vec.push(mut places, (name, String.from("element_of_iteration")));
+      }
+
+      let mut seen: Vec<(NodeKey, Vec<String>)> = Vec.new();
+
+      for (let access in accesses.found) {
+        if (!access.own && !Slice.contains(seen, (access.local.clone(), access.fields.clone()))) {
+          Vec.push(mut seen, (access.local.clone(), access.fields.clone()));
+          let mut written = false;
+
+          for (let other in accesses.found) {
+            if (other.local == access.local && other.fields == access.fields && other.write) {
+              written = true;
+            }
+          }
+
+          let mut place = access.name.clone();
+
+          for (let field in access.fields) {
+            String.push(mut place, ".");
+            String.push(mut place, field);
+          }
+
+          let mut rule = String.from("read_by_every_iteration");
+
+          if (written) {
+            rule = String.from("written_at_index");
+          }
+
+          Vec.push(mut places, (place, rule));
+        }
+      }
+
+      Vec.push(mut this.accepted, ParallelLoop { range: module.source.range(span); places: places });
+    }
+
+    for (let diagnostic in Vec.drain(mut rejected)) {
+      Vec.push(mut this.diagnostics, move diagnostic);
+    }
+  }
+
+  let visitBlock(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, block: Block): unit {
+    for (let statement in block.statements) {
+      this.visitStatement(context, project, types, module, statement);
+    }
+
+    if (block.tail is Some { value: tail }) {
+      this.visitExpression(context, project, types, module, tail);
+    }
+  }
+
+  let visitStatement(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, statement: Statement): unit {
+    if (statement is ForEach { bindingId: _, binding: _, bindingSpan: bindingSpan, mutable: _, iterable: iterable, body: body, isParallel: isParallel, span: span }) {
+      if (isParallel) {
+        this.checkLoop(context, project, types, module, iterable, body, bindingSpan.clone(), span.clone());
+      }
+    }
+
+    this.walkStatement(context, project, types, module, statement);
+  }
+
+  // A function declared in the body is not walked.
+  let walkStatement(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, statement: Statement): unit {
+    match (statement) {
+      | Binding { binding } => {
+          this.visitExpression(context, project, types, module, binding.value);
+        }
+      | Destructure { pattern: _, value, span: _ } => {
+          this.visitExpression(context, project, types, module, value);
+        }
+      | Function { function: _ } => {}
+      | Return { value, span: _ } => {
+          if (value is Some { value: inner }) {
+            this.visitExpression(context, project, types, module, inner);
+          }
+        }
+      | Assignment { target, value, span: _ } => {
+          this.visitExpression(context, project, types, module, target);
+          this.visitExpression(context, project, types, module, value);
+        }
+      | CompoundAssignment { operator: _, target, value, span: _ } => {
+          this.visitExpression(context, project, types, module, target);
+          this.visitExpression(context, project, types, module, value);
+        }
+      | Expression { expression, discarded: _, span: _ } => {
+          this.visitExpression(context, project, types, module, expression);
+        }
+      | Unsafe { block, span: _ } => {
+          this.visitBlock(context, project, types, module, block);
+        }
+      | If { condition, thenBlock, elseBlock, span: _ } => {
+          this.visitExpression(context, project, types, module, condition);
+          this.visitBlock(context, project, types, module, thenBlock);
+
+          if (elseBlock is Some { value: otherwise }) {
+            this.visitBlock(context, project, types, module, otherwise);
+          }
+        }
+      | ForEach { bindingId: _, binding: _, bindingSpan: _, mutable: _, iterable, body, isParallel: _, span: _ } => {
+          this.visitExpression(context, project, types, module, iterable);
+          this.visitBlock(context, project, types, module, body);
+        }
+      | ForC { statement: forC } => {
+          this.visitExpression(context, project, types, module, forC.binding.value);
+          this.visitExpression(context, project, types, module, forC.condition);
+          this.visitExpression(context, project, types, module, forC.updateTarget);
+          this.visitExpression(context, project, types, module, forC.updateValue);
+          this.visitBlock(context, project, types, module, forC.body);
+        }
+      | While { condition, body, span: _ } => {
+          this.visitExpression(context, project, types, module, condition);
+          this.visitBlock(context, project, types, module, body);
+        }
+    };
+  }
+
+  let visitInitializers(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, fields: Vec<RecordInitializer>): unit {
+    for (let field in fields) {
+      match (field) {
+        | Field { name: _, nameSpan: _, value } => { this.visitExpression(context, project, types, module, value); }
+        | Update { value }                      => { this.visitExpression(context, project, types, module, value); }
+      };
+    }
+  }
+
+  let visitExpression(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, expression: Expression): unit {
+    this.walkExpression(context, project, types, module, expression);
+  }
+
+  let walkExpression(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, expression: Expression): unit {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    match (kind) {
+      | Name { name: _ } => {}
+      | Literal { literal: _ } => {}
+      | Placeholder => {}
+      | Call { callee, arguments } => {
+          this.visitExpression(context, project, types, module, callee);
+
+          for (let argument in arguments) {
+            this.visitExpression(context, project, types, module, argument);
+          }
+        }
+      | Unary { operator: _, operand } => {
+          this.visitExpression(context, project, types, module, operand);
+        }
+      | Field { value, name: _ } => {
+          this.visitExpression(context, project, types, module, value);
+        }
+      | Turbofish { value, arguments: _ } => {
+          this.visitExpression(context, project, types, module, value);
+        }
+      | Index { value, index } => {
+          this.visitExpression(context, project, types, module, value);
+          this.visitExpression(context, project, types, module, index);
+        }
+      | Range { start, end } => {
+          this.visitExpression(context, project, types, module, start);
+          this.visitExpression(context, project, types, module, end);
+        }
+      | Binary { operator: _, left, right } => {
+          this.visitExpression(context, project, types, module, left);
+          this.visitExpression(context, project, types, module, right);
+        }
+      | Tuple { elements } => {
+          for (let element in elements) {
+            this.visitExpression(context, project, types, module, element);
+          }
+        }
+      | ArrayLiteral { elements } => {
+          for (let element in elements) {
+            this.visitExpression(context, project, types, module, element);
+          }
+        }
+      | Record { typePath: _, fields } => {
+          this.visitInitializers(context, project, types, module, fields);
+        }
+      | If { condition, thenBlock, elseBlock } => {
+          this.visitExpression(context, project, types, module, condition);
+          this.visitBlock(context, project, types, module, thenBlock);
+          this.visitBlock(context, project, types, module, elseBlock);
+        }
+      | Match { scrutinee, arms } => {
+          this.visitExpression(context, project, types, module, scrutinee);
+
+          for (let arm in arms) {
+            if (arm.guard is Some { value: guard }) {
+              this.visitExpression(context, project, types, module, guard);
+            }
+
+            this.visitBlock(context, project, types, module, arm.block);
+          }
+        }
+      | Variant { name: _, payload } => {
+          if (payload is Positional { arguments: arguments }) {
+            for (let argument in arguments) {
+              this.visitExpression(context, project, types, module, argument);
+            }
+          }
+
+          if (payload is Record { fields: fields }) {
+            this.visitInitializers(context, project, types, module, fields);
+          }
+        }
+      | Is { value, pattern: _ } => {
+          this.visitExpression(context, project, types, module, value);
+        }
+      | Lambda { isMove: _, parameters: _, body, parameterSpans: _ } => {
+          this.visitBlock(context, project, types, module, body);
+        }
+    };
+  }
+}
+
+// The root of a place expression: what is left once its fields, indexes and
+// dereferences are peeled off.
+let placeRoot(expression: Expression): View<Expression> {
+  let mut root: View<Expression> = expression;
+  let mut more = true;
+
+  while (more) {
+    let kind: View<ExpressionKind> = root.kind;
+    more = false;
+
+    if (kind is Field { value: value, name: _ }) {
+      root = value;
+      more = true;
+    }
+    else if (kind is Index { value: value, index: _ }) {
+      root = value;
+      more = true;
+    }
+    else if (kind is Unary { operator: operator, operand: operand }) {
+      if (operator == UnaryOperator.Dereference) {
+        root = operand;
+        more = true;
+      }
+    }
+  }
+
+  return root;
+}
+
+impl Accesses = {
+  let local(this, project: ResolvedProject, module: ResolvedModule, expression: Expression): Option<(NodeKey, String, SourceRange)> {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    if (!(kind is Name { name: _ })) {
+      return Option.None;
+    }
+
+    if (OrderedMap.get(project.referenceIndex, module.key(expression.id)) is Some { value: target }) {
+      if (target is Local { name: name, declaration: declaration, node: node }) {
+        return Option.Some((node.clone(), name.clone(), declaration.clone()));
+      }
+    }
+
+    return Option.None;
+  }
+
+  let declaredIn(this, module: ResolvedModule, declaration: SourceRange, span: Span): bool {
+    return declaration.path == module.sourcePath && span.start <= declaration.startByte && declaration.startByte < span.end;
+  }
+
+  let isBinding(this, project: ResolvedProject, module: ResolvedModule, expression: Expression): bool {
+    if (this.local(project, module, expression) is Some { value: found }) {
+      let (_, _, declaration) = found.clone();
+      return this.declaredIn(module, declaration, this.binding);
+    }
+
+    return false;
+  }
+
+  let placeSteps(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, expression: Expression, mut steps: PlaceWalk): unit {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    if (kind is Field { value: value, name: name }) {
+      this.placeSteps(context, project, types, module, value, mut steps);
+
+      if (Option.isNone(steps.indexed)) {
+        Vec.push(mut steps.fields, name.clone());
+      }
+    }
+    else if (kind is Index { value: value, index: index }) {
+      this.placeSteps(context, project, types, module, value, mut steps);
+      this.visitExpression(context, project, types, module, index);
+
+      if (Option.isNone(steps.indexed)) {
+        steps.indexed = Option.Some(this.isBinding(project, module, index));
+      }
+    }
+    else if (kind is Unary { operator: operator, operand: operand }) {
+      if (operator == UnaryOperator.Dereference) {
+        this.placeSteps(context, project, types, module, operand, mut steps);
+      }
+    }
+  }
+
+  let place(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, expression: Expression, write: bool): unit {
+    let mut steps = PlaceWalk { fields: Vec.new(); indexed: Option.None };
+    this.placeSteps(context, project, types, module, expression, mut steps);
+
+    let root = placeRoot(expression);
+
+    if (this.local(project, module, root) is Some { value: found }) {
+      let (local, name, declaration) = found.clone();
+      let own = this.declaredIn(module, declaration.clone(), this.body) && !this.declaredIn(module, declaration.clone(), this.iterable);
+      let binding = this.declaredIn(module, declaration.clone(), this.binding);
+      let mut text = String.new();
+
+      if (module.source.slice(expression.span) is Some { value: slice }) {
+        text = String.from(slice);
+      }
+
+      Vec.push(mut this.found, Access { local: local; name: name; own: own; binding: binding; fields: steps.fields.clone(); indexed: Option.unwrapOr(steps.indexed, false); write: write; range: module.source.range(expression.span); text: text });
+      return;
+    }
+
+    // A global's name, or a value such as a call's result.
+    let rootKind: View<ExpressionKind> = root.kind;
+
+    if (!(rootKind is Name { name: _ })) {
+      this.visitExpression(context, project, types, module, root);
+    }
+  }
+
+  let writesReceiver(this, context: OwnershipContext, types: TypeCheckOutput, module: ResolvedModule, receiver: Expression, method: str): bool {
+    let mut mode: Option<ReceiverMode> = Option.None;
+
+    if (OrderedMap.get(types.boundReceivers, module.key(receiver.id)) is Some { value: bound }) {
+      mode = Option.Some(bound.clone());
+    }
+    else if (OrderedMap.get(context.lookups.expressionTypes, module.key(receiver.id)) is Some { value: ty }) {
+      if (receiverTypeKey(ty) is Some { value: key }) {
+        if (OrderedMap.get(context.receiverModes, (key.clone(), String.from(method))) is Some { value: found }) {
+          mode = Option.Some(found.clone());
+        }
+      }
+    }
+
+    if (mode is Some { value: found }) {
+      return found.clone() == ReceiverMode.Mutable || found.clone() == ReceiverMode.Consume;
+    }
+
+    return false;
+  }
+
+  let visitBlock(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, block: Block): unit {
+    for (let statement in block.statements) {
+      this.visitStatement(context, project, types, module, statement);
+    }
+
+    if (block.tail is Some { value: tail }) {
+      this.visitExpression(context, project, types, module, tail);
+    }
+  }
+
+  let visitStatement(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, statement: Statement): unit {
+    match (statement) {
+      | Assignment { target, value, span: _ } => {
+          this.place(context, project, types, module, target, true);
+          this.visitExpression(context, project, types, module, value);
+        }
+      | CompoundAssignment { operator: _, target, value, span: _ } => {
+          this.place(context, project, types, module, target, true);
+          this.visitExpression(context, project, types, module, value);
+        }
+      | Binding { binding } => {
+          if (binding.mode is .MutableBorrow) {
+            this.place(context, project, types, module, binding.value, true);
+          }
+          else {
+            this.walkStatement(context, project, types, module, statement);
+          }
+        }
+      | ForC { statement: forC } => {
+          this.visitExpression(context, project, types, module, forC.binding.value);
+          this.visitExpression(context, project, types, module, forC.condition);
+          this.place(context, project, types, module, forC.updateTarget, true);
+          this.visitExpression(context, project, types, module, forC.updateValue);
+          this.visitBlock(context, project, types, module, forC.body);
+        }
+      | Destructure { pattern: _, value: _, span: _ } => { this.walkStatement(context, project, types, module, statement); }
+      | Function { function: _ } => {}
+      | Return { value: _, span: _ } => { this.walkStatement(context, project, types, module, statement); }
+      | Expression { expression: _, discarded: _, span: _ } => { this.walkStatement(context, project, types, module, statement); }
+      | Unsafe { block: _, span: _ } => { this.walkStatement(context, project, types, module, statement); }
+      | If { condition: _, thenBlock: _, elseBlock: _, span: _ } => { this.walkStatement(context, project, types, module, statement); }
+      | ForEach { bindingId: _, binding: _, bindingSpan: _, mutable: _, iterable: _, body: _, isParallel: _, span: _ } => { this.walkStatement(context, project, types, module, statement); }
+      | While { condition: _, body: _, span: _ } => { this.walkStatement(context, project, types, module, statement); }
+    };
+  }
+
+  // A function declared in the body is not walked.
+  let walkStatement(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, statement: Statement): unit {
+    match (statement) {
+      | Binding { binding } => {
+          this.visitExpression(context, project, types, module, binding.value);
+        }
+      | Destructure { pattern: _, value, span: _ } => {
+          this.visitExpression(context, project, types, module, value);
+        }
+      | Function { function: _ } => {}
+      | Return { value, span: _ } => {
+          if (value is Some { value: inner }) {
+            this.visitExpression(context, project, types, module, inner);
+          }
+        }
+      | Assignment { target, value, span: _ } => {
+          this.visitExpression(context, project, types, module, target);
+          this.visitExpression(context, project, types, module, value);
+        }
+      | CompoundAssignment { operator: _, target, value, span: _ } => {
+          this.visitExpression(context, project, types, module, target);
+          this.visitExpression(context, project, types, module, value);
+        }
+      | Expression { expression, discarded: _, span: _ } => {
+          this.visitExpression(context, project, types, module, expression);
+        }
+      | Unsafe { block, span: _ } => {
+          this.visitBlock(context, project, types, module, block);
+        }
+      | If { condition, thenBlock, elseBlock, span: _ } => {
+          this.visitExpression(context, project, types, module, condition);
+          this.visitBlock(context, project, types, module, thenBlock);
+
+          if (elseBlock is Some { value: otherwise }) {
+            this.visitBlock(context, project, types, module, otherwise);
+          }
+        }
+      | ForEach { bindingId: _, binding: _, bindingSpan: _, mutable: _, iterable, body, isParallel: _, span: _ } => {
+          this.visitExpression(context, project, types, module, iterable);
+          this.visitBlock(context, project, types, module, body);
+        }
+      | ForC { statement: forC } => {
+          this.visitExpression(context, project, types, module, forC.binding.value);
+          this.visitExpression(context, project, types, module, forC.condition);
+          this.visitExpression(context, project, types, module, forC.updateTarget);
+          this.visitExpression(context, project, types, module, forC.updateValue);
+          this.visitBlock(context, project, types, module, forC.body);
+        }
+      | While { condition, body, span: _ } => {
+          this.visitExpression(context, project, types, module, condition);
+          this.visitBlock(context, project, types, module, body);
+        }
+    };
+  }
+
+  let visitInitializers(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, fields: Vec<RecordInitializer>): unit {
+    for (let field in fields) {
+      match (field) {
+        | Field { name: _, nameSpan: _, value } => { this.visitExpression(context, project, types, module, value); }
+        | Update { value }                      => { this.visitExpression(context, project, types, module, value); }
+      };
+    }
+  }
+
+  // A call `x.m(…)`: its receiver is a place, written when the method takes
+  // it `mut` or `move`.
+  let visitCall(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, callee: Expression, arguments: Vec<Expression>): unit {
+    let calleeKind: View<ExpressionKind> = callee.kind;
+    let mut handled = false;
+
+    if (calleeKind is Field { value: value, name: name }) {
+      let valueKind: View<ExpressionKind> = value.kind;
+      let isName = valueKind is Name { name: _ };
+
+      if (Option.isSome(this.local(project, module, value)) || !isName) {
+        let write = this.writesReceiver(context, types, module, value, name);
+        this.place(context, project, types, module, value, write);
+        handled = true;
+      }
+    }
+
+    if (!handled) {
+      this.visitExpression(context, project, types, module, callee);
+    }
+
+    for (let argument in arguments) {
+      this.visitExpression(context, project, types, module, argument);
+    }
+  }
+
+  let visitExpression(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, expression: Expression): unit {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    match (kind) {
+      | Name { name: _ } => { this.place(context, project, types, module, expression, false); }
+      | Field { value: _, name: _ } => { this.place(context, project, types, module, expression, false); }
+      | Index { value: _, index: _ } => { this.place(context, project, types, module, expression, false); }
+      | Unary { operator, operand } => {
+          if (operator == UnaryOperator.Dereference) {
+            this.place(context, project, types, module, expression, false);
+          }
+          else if (operator == UnaryOperator.BorrowMutable) {
+            this.place(context, project, types, module, operand, true);
+          }
+          else if (operator == UnaryOperator.BorrowShared) {
+            this.place(context, project, types, module, operand, false);
+          }
+          else {
+            this.walkExpression(context, project, types, module, expression);
+          }
+        }
+      | Call { callee, arguments } => { this.visitCall(context, project, types, module, callee, arguments); }
+      | Literal { literal: _ } => { this.walkExpression(context, project, types, module, expression); }
+      | ArrayLiteral { elements: _ } => { this.walkExpression(context, project, types, module, expression); }
+      | Binary { operator: _, left: _, right: _ } => { this.walkExpression(context, project, types, module, expression); }
+      | Range { start: _, end: _ } => { this.walkExpression(context, project, types, module, expression); }
+      | Tuple { elements: _ } => { this.walkExpression(context, project, types, module, expression); }
+      | Record { typePath: _, fields: _ } => { this.walkExpression(context, project, types, module, expression); }
+      | Lambda { isMove: _, parameters: _, body: _, parameterSpans: _ } => { this.walkExpression(context, project, types, module, expression); }
+      | If { condition: _, thenBlock: _, elseBlock: _ } => { this.walkExpression(context, project, types, module, expression); }
+      | Match { scrutinee: _, arms: _ } => { this.walkExpression(context, project, types, module, expression); }
+      | Placeholder => {}
+      | Turbofish { value: _, arguments: _ } => { this.walkExpression(context, project, types, module, expression); }
+      | Variant { name: _, payload: _ } => { this.walkExpression(context, project, types, module, expression); }
+      | Is { value: _, pattern: _ } => { this.walkExpression(context, project, types, module, expression); }
+    };
+  }
+
+  let walkExpression(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, expression: Expression): unit {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    match (kind) {
+      | Name { name: _ } => {}
+      | Literal { literal: _ } => {}
+      | Placeholder => {}
+      | Call { callee, arguments } => {
+          this.visitExpression(context, project, types, module, callee);
+
+          for (let argument in arguments) {
+            this.visitExpression(context, project, types, module, argument);
+          }
+        }
+      | Unary { operator: _, operand } => {
+          this.visitExpression(context, project, types, module, operand);
+        }
+      | Field { value, name: _ } => {
+          this.visitExpression(context, project, types, module, value);
+        }
+      | Turbofish { value, arguments: _ } => {
+          this.visitExpression(context, project, types, module, value);
+        }
+      | Index { value, index } => {
+          this.visitExpression(context, project, types, module, value);
+          this.visitExpression(context, project, types, module, index);
+        }
+      | Range { start, end } => {
+          this.visitExpression(context, project, types, module, start);
+          this.visitExpression(context, project, types, module, end);
+        }
+      | Binary { operator: _, left, right } => {
+          this.visitExpression(context, project, types, module, left);
+          this.visitExpression(context, project, types, module, right);
+        }
+      | Tuple { elements } => {
+          for (let element in elements) {
+            this.visitExpression(context, project, types, module, element);
+          }
+        }
+      | ArrayLiteral { elements } => {
+          for (let element in elements) {
+            this.visitExpression(context, project, types, module, element);
+          }
+        }
+      | Record { typePath: _, fields } => {
+          this.visitInitializers(context, project, types, module, fields);
+        }
+      | If { condition, thenBlock, elseBlock } => {
+          this.visitExpression(context, project, types, module, condition);
+          this.visitBlock(context, project, types, module, thenBlock);
+          this.visitBlock(context, project, types, module, elseBlock);
+        }
+      | Match { scrutinee, arms } => {
+          this.visitExpression(context, project, types, module, scrutinee);
+
+          for (let arm in arms) {
+            if (arm.guard is Some { value: guard }) {
+              this.visitExpression(context, project, types, module, guard);
+            }
+
+            this.visitBlock(context, project, types, module, arm.block);
+          }
+        }
+      | Variant { name: _, payload } => {
+          if (payload is Positional { arguments: arguments }) {
+            for (let argument in arguments) {
+              this.visitExpression(context, project, types, module, argument);
+            }
+          }
+
+          if (payload is Record { fields: fields }) {
+            this.visitInitializers(context, project, types, module, fields);
+          }
+        }
+      | Is { value, pattern: _ } => {
+          this.visitExpression(context, project, types, module, value);
+        }
+      | Lambda { isMove: _, parameters: _, body, parameterSpans: _ } => {
+          this.visitBlock(context, project, types, module, body);
+        }
+    };
+  }
+}
+
+// Whether `whole` starts with every field of `prefix`.
+let startsWith(whole: Vec<String>, prefix: Vec<String>): bool {
+  if (Vec.len(prefix) > Vec.len(whole)) {
+    return false;
+  }
+
+  let mut at: usize = 0;
+
+  while (at < Vec.len(prefix)) {
+    if (whole[at] != prefix[at]) {
+      return false;
+    }
+
+    at = at + 1;
+  }
+
+  return true;
+}
+
+// The diagnostic for the local `found[at]` is rooted at, if the loop breaks
+// the rule for it: O0021 for a write every iteration makes, else O0020 for
+// an access beside a write at `c[i]` that may reach another iteration's
+// element.
+let diagnoseLocal(found: Vec<Access>, at: usize, bindingWritten: Option<usize>, repair: Repair): Option<Diagnostic> {
+  let local = found[at].local.clone();
+  let mut uses: Vec<usize> = Vec.new();
+  let mut position: usize = 0;
+
+  while (position < Vec.len(found)) {
+    if (found[position].local == local) {
+      Vec.push(mut uses, position);
+    }
+
+    position = position + 1;
+  }
+
+  let mut shared: Option<usize> = Option.None;
+  let mut cursor: usize = 0;
+
+  while (cursor < Vec.len(uses)) {
+    let member = uses[cursor];
+    let steady = found[member].indexed && Option.isNone(bindingWritten);
+
+    if (Option.isNone(shared) && found[member].write && !steady) {
+      shared = Option.Some(member);
+    }
+
+    cursor = cursor + 1;
+  }
+
+  if (shared is Some { value: sharedAt }) {
+    let write: View<Access> = found[sharedAt.clone()];
+    let mut message = String.new();
+
+    if (bindingWritten is Some { value: indexAt }) {
+      if (write.indexed) {
+        let writeText = write.text.clone();
+        let indexName = found[indexAt.clone()].name.clone();
+        message = "`{writeText}` writes the same element from many iterations of a `parallel for`: `{indexName}` is assigned in the body, so iterations no longer each own one index; keep the loop index unchanged, or run the loop in order";
+      }
+    }
+
+    if (String.len(message) == 0) {
+      let writeName = write.name.clone();
+      message = "`{writeName}` is written by every iteration of a `parallel for`, and they run at once; write an outer collection only at the loop index (`c[i] = …`), split it with `Slice.chunksMut` (02 §07.04), or give each iteration its own element and combine them after the loop";
+    }
+
+    let mut diagnostic = Diagnostic.error("O0021", move message, write.range.clone());
+    Vec.push(mut diagnostic.repairs, repair.clone());
+    return Option.Some(diagnostic);
+  }
+
+  let mut pair: Option<(usize, usize)> = Option.None;
+  cursor = 0;
+
+  while (cursor < Vec.len(uses)) {
+    let writeAt = uses[cursor];
+
+    if (found[writeAt].write && Option.isNone(pair)) {
+      let mut inner: usize = 0;
+
+      while (inner < Vec.len(uses)) {
+        let candidate = uses[inner];
+        let same = found[candidate].indexed && found[candidate].fields == found[writeAt].fields;
+        let overlaps = startsWith(found[candidate].fields.clone(), found[writeAt].fields.clone()) || startsWith(found[writeAt].fields.clone(), found[candidate].fields.clone());
+
+        if (Option.isNone(pair) && !same && overlaps) {
+          pair = Option.Some((writeAt, candidate));
+        }
+
+        inner = inner + 1;
+      }
+    }
+
+    cursor = cursor + 1;
+  }
+
+  if (pair is Some { value: chosen }) {
+    let (writeAt, otherAt) = chosen.clone();
+    let write: View<Access> = found[writeAt];
+    let other: View<Access> = found[otherAt];
+    let otherText = other.text.clone();
+    let writeText = write.text.clone();
+    let writeName = write.name.clone();
+    let message = "`{otherText}` may reach an element another iteration of a `parallel for` writes at `{writeText}`; beside that write, reach `{writeName}` only at the loop index, or run the loop in order";
+    let mut diagnostic = Diagnostic.error("O0020", move message, other.range.clone());
+    let related = relatedWrite(writeText.clone(), write.range.clone());
+    Vec.push(mut diagnostic.related, move related);
+    Vec.push(mut diagnostic.repairs, repair.clone());
+    return Option.Some(diagnostic);
+  }
+
+  return Option.None;
+}
+
+// The diagnostics of one loop's accesses: per outer local, O0021 for a write
+// every iteration makes, else O0020 for an access beside a write at `c[i]`
+// that may reach another iteration's element.
+let conflicts(module: ResolvedModule, loopSpan: Span, found: Vec<Access>): Vec<Diagnostic> {
+  let mut bindingWritten: Option<usize> = Option.None;
+  let mut at: usize = 0;
+
+  while (at < Vec.len(found)) {
+    if (found[at].binding && found[at].write && Option.isNone(bindingWritten)) {
+      bindingWritten = Option.Some(at);
+    }
+
+    at = at + 1;
+  }
+
+  let repair = keepInOrder(module, loopSpan);
+  let mut diagnostics: Vec<Diagnostic> = Vec.new();
+  let mut seen: Vec<NodeKey> = Vec.new();
+  at = 0;
+
+  while (at < Vec.len(found)) {
+    if (!found[at].own && !Slice.contains(seen, found[at].local.clone())) {
+      if (diagnoseLocal(found, at, bindingWritten, repair.clone()) is Some { value: diagnostic }) {
+        Vec.push(mut seen, found[at].local.clone());
+        Vec.push(mut diagnostics, diagnostic.clone());
+      }
+    }
+
+    at = at + 1;
+  }
+
+  return diagnostics;
+}
+
+// What the O0020 points back at: the write each iteration makes.
+let relatedWrite(text: String, range: SourceRange): RelatedLocation {
+  let message = "each iteration writes `{text}` here";
+  return RelatedLocation { message: message; range: range.clone() };
+}
+
+// Deletes `parallel ` before `for`: the loop runs in order.
+let keepInOrder(module: ResolvedModule, loopSpan: Span): Repair {
+  let mut keyword: u32 = 0;
+
+  if (module.source.slice(loopSpan) is Some { value: text }) {
+    if (text.find("for") is Some { value: found }) {
+      keyword = u32.fromLossy(found.clone());
+    }
+  }
+
+  let edit = TextEdit { range: module.source.range(Span { start: loopSpan.start; end: loopSpan.start + keyword }); replacement: String.new() };
+  let mut edits: Vec<TextEdit> = Vec.new();
+  Vec.push(mut edits, move edit);
+  return Repair { label: String.from("run the loop in order"); certainty: RepairCertainty.Suggested; edits: edits };
+}

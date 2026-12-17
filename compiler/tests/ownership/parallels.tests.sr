@@ -1,0 +1,97 @@
+import driver:test_helpers(checkCodes, checkSource, codes);
+
+
+// The iteration rule of `parallel for` (03 §10.02): each place outside the
+// body is read by every iteration, or written only as `c[i]`.
+
+let bodyTable(): str {
+  return "table Body \{ position: f32; velocity: f32; }";
+}
+
+// The O0020 and O0021 diagnostics of the project.
+let parallelCodes(types: str, source: str): Vec<Diagnostic> {
+  let mut found: Vec<Diagnostic> = Vec.new();
+
+  let all = checkSource(types, source);
+
+  for (let diagnostic in all) {
+    if (diagnostic.code == "O0020" || diagnostic.code == "O0021") {
+      Vec.push(mut found, diagnostic.clone());
+    }
+  }
+
+  return found;
+}
+
+test "acceptsWritesToTheElementAtTheLoopIndex" {
+  let source = "let fill(mut out: Vec<i64>, src: Vec<i64>) \{let n = Vec.len(src);parallel for (let i in 0..n) \{ out[i] = src[i] * 2; }}";
+  assert(checkCodes("", source) == "");
+}
+
+test "acceptsWritesToTwoColumnsAtTheLoopIndex" {
+  let source = "let step(mut bodies: Table<Body>, n: usize, dt: f32) \{parallel for (let i in 0..n) \{bodies.position[i] = bodies.position[i] + bodies.velocity[i] * dt;bodies.velocity[i] = bodies.velocity[i] * 0.5;}}";
+  assert(checkCodes(bodyTable(), source) == "");
+}
+
+test "acceptsSharedReadsOfAnotherCollectionAtAnyIndex" {
+  let source = "let blur(mut out: Vec<i64>, src: Vec<i64>) \{let n = Vec.len(src) - 1;parallel for (let i in 0..n) \{ let own = src[i] + src[i + 1]; out[i] = own; }}";
+  assert(checkCodes("", source) == "");
+}
+
+test "acceptsWritesThroughTheElementAMutableSourceBinds" {
+  let source = "let zero(mut v: Vec<i64>) \{parallel for (let c in Slice.chunksMut(v, 4)) \{ c[0] = 0; }parallel for (let x in Slice.sequenceMut(v)) \{ x = 1; }}";
+  assert(checkCodes("", source) == "");
+}
+
+test "rejectsAWriteToAnOuterLocal" {
+  let diagnostics = parallelCodes("", "let sum(src: Vec<i64>): i64 \{let mut total: i64 = 0;let n = Vec.len(src);parallel for (let i in 0..n) \{ total = total + src[i]; }return total;}");
+  assert(Vec.len(diagnostics) == 1);
+  assert(diagnostics[0].code == "O0021");
+  assert(diagnostics[0].message.contains("`total`"));
+  // The repair removes `parallel`.
+  let mut removes = false;
+
+  for (let repair in diagnostics[0].repairs) {
+    for (let edit in repair.edits) {
+      if (String.len(edit.replacement) == 0) {
+        removes = true;
+      }
+    }
+  }
+
+  assert(removes);
+}
+
+test "rejectsAReadOfANeighbourElementBesideAWrite" {
+  let diagnostics = parallelCodes("", "let shift(mut v: Vec<i64>, n: usize) \{parallel for (let i in 0..n) \{ v[i] = v[i + 1]; }}");
+  assert(Vec.len(diagnostics) == 1);
+  assert(diagnostics[0].code == "O0020");
+  // Both accesses are named.
+  assert(diagnostics[0].message.contains("`v[i + 1]`") && diagnostics[0].message.contains("`v[i]`"));
+  assert(Vec.len(diagnostics[0].related) == 1);
+}
+
+test "rejectsACallThatBorrowsTheCollectionMutably" {
+  let diagnostics = parallelCodes("", "let fill(n: usize): usize \{let mut out: Vec<usize> = Vec.new();parallel for (let i in 0..n) \{ Vec.push(mut out, i); }return Vec.len(out);}");
+  assert(codes(diagnostics) == "O0021");
+  assert(diagnostics[0].message.contains("`out`"));
+}
+
+test "rejectsAMethodCallWithAMutableReceiver" {
+  let types = "type Tally = \{ value: usize; }impl Tally = \{ let add(mut this, value: usize): unit; let get(this): usize; }";
+  let source = "impl Tally = \{let add(mut this, value: usize) \{ this.value = this.value + value; }let get(this): usize \{ return this.value; }}let count(n: usize): usize \{let mut tally = Tally \{ value: 0 };parallel for (let i in 0..n) \{ let seen = tally.get(); }parallel for (let i in 0..n) \{ tally.add(i); }return tally.get();}";
+  let diagnostics = parallelCodes(types, source);
+  assert(codes(diagnostics) == "O0021");
+  assert(diagnostics[0].message.contains("`tally`"));
+}
+
+test "rejectsAReassignedLoopIndex" {
+  let diagnostics = parallelCodes("", "let fill(mut out: Vec<i64>, n: usize) \{parallel for (let mut i in 0..n) \{ i = n - 1 - i; out[i] = 1; }}");
+  assert(codes(diagnostics) == "O0021");
+  assert(diagnostics[0].message.contains("`i`"));
+}
+
+test "acceptsReadsOfAnAtomicAndALock" {
+  let source = "let count(n: usize): usize \{let hits = AtomicUsize.new(0);let m = Mutex.new(Total \{ v: 0 });parallel for (let i in 0..n) \{ let old = hits.fetchAdd(1); let mut g = m.lock(); g.v = g.v + i; }return hits.load();}";
+  assert(checkCodes("type Total = \{ v: usize; }", source) == "");
+}

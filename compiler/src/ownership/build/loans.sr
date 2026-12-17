@@ -1,0 +1,243 @@
+// Loans and scopes: issuing a loan, binding it to the local that holds it,
+// and ending the loans of a scope that closes.
+import ownership(fact, spanRange);
+import ownership:build(bothSides, holdsArena);
+
+// The loans `owner` holds, as a new vector.
+let loansHeldBy(loansOf: OrderedMap<NodeKey, Vec<LoanId>>, owner: NodeKey): Vec<LoanId> {
+  if (OrderedMap.get(loansOf, owner) is .Some(found)) {
+    return found.clone();
+  }
+
+  return Vec.new();
+}
+
+impl CfgBuilder = {
+  let newLoan(mut this, move place: Place, mutable: bool, move range: SourceRange, through: Option<NodeKey>): LoanId {
+    Vec.push(mut this.graph.loans, LoanData { place: place; mutable: mutable; range: range; holders: OrderedSet.new(); twoPhase: false; through: through; note: Option.None });
+    return Vec.len(this.graph.loans) - 1;
+  }
+
+  // Issues a loan held by the reference local `owner` until its scope
+  // ends. A reborrow `through` a reference also keeps that reference's
+  // loans: `owner` holds them too. Called once per source, so a result
+  // borrowed `from` two arguments holds both; its target is then unknown.
+  let bindLoan(mut this, owner: NodeKey, move place: Place, mutable: bool, move range: SourceRange, through: Option<NodeKey>): unit {
+    let loan = this.newLoan(place.clone(), mutable, move range, through);
+    OrderedSet.insert(mut this.graph.loans[loan].holders, owner);
+    this.push(Op.Borrow { loan: loan });
+
+    // A reference reassigned in an inner block holds the loan until the
+    // scope that declares it ends, not the inner block.
+    let count = Vec.len(this.scopes);
+    let mut depth: usize = 0;
+    let mut scoped = false;
+
+    if (count > 0) {
+      depth = count - 1;
+      scoped = true;
+    }
+
+    if (OrderedMap.get(this.declaredIn, owner) is .Some(declared)) {
+      let (declaredBody, declaredDepth) = declared.clone();
+
+      if (declaredBody == this.body && declaredDepth < count) {
+        depth = declaredDepth;
+        scoped = true;
+      }
+    }
+
+    if (scoped) {
+      Vec.push(mut this.scopes[depth].loans, loan);
+    }
+
+    let mut held: Vec<LoanId> = Vec.from([loan]);
+
+    if (through is .Some(source)) {
+      let inherited = loansHeldBy(this.loansOf, source.clone());
+
+      for (let other in inherited) {
+        OrderedSet.insert(mut this.graph.loans[other.clone()].holders, owner);
+        Vec.push(mut held, other.clone());
+      }
+    }
+
+    this.hold(owner, move held, Option.Some(place));
+  }
+
+  // `owner` holds `loans` as well as any it already holds; `target` is what
+  // it borrows, kept only while that is a single place.
+  let hold(mut this, owner: NodeKey, move mut loans: Vec<LoanId>, move target: Option<Place>): unit {
+    let current = Mem.replace(mut this.rebinding, Option.None);
+
+    if (current is .Some(entry)) {
+      let (rebound, previous) = entry.clone();
+      let mut held = previous;
+
+      if (rebound == owner) {
+        for (let loan in loans) {
+          Vec.push(mut held, loan.clone());
+        }
+      }
+
+      this.rebinding = Option.Some((rebound, held));
+    }
+
+    if (OrderedMap.getMut(mut this.loansOf, owner) is .Some(existing)) {
+      for (let loan in Vec.drain(mut loans)) {
+        Vec.push(mut existing, loan);
+      }
+
+      OrderedMap.remove(mut this.references, owner);
+    }
+    else {
+      OrderedMap.insert(mut this.loansOf, owner, move loans);
+
+      if (target is .Some(place)) {
+        OrderedMap.insert(mut this.references, owner, place.clone());
+      }
+    }
+  }
+
+  // Makes each alias hold every loan its source may hold, wherever it was
+  // lowered: in a loop, `let s = r;` before `r = &b;` holds `&b`'s loan
+  // from the second iteration on.
+  let closeAliases(mut this): unit {
+    let mut changed = true;
+
+    while (changed) {
+      changed = false;
+      let pairs = this.aliases.clone();
+
+      for (let pair in pairs) {
+        let (aliased, source) = pair.clone();
+        let sourceLoans = loansHeldBy(this.loansOf, source);
+
+        for (let loan in sourceLoans) {
+          if (OrderedSet.insert(mut this.graph.loans[loan.clone()].holders, aliased)) {
+            if (OrderedMap.getMut(mut this.loansOf, aliased) is .Some(existing)) {
+              Vec.push(mut existing, loan.clone());
+            }
+            else {
+              OrderedMap.insert(mut this.loansOf, aliased, Vec.from([loan.clone()]));
+            }
+
+            changed = true;
+          }
+        }
+      }
+    }
+  }
+
+  // `aliased` now holds every loan `source` holds.
+  let alias(mut this, aliased: NodeKey, source: NodeKey): unit {
+    let mut captured: OrderedSet<NodeKey> = OrderedSet.new();
+
+    if (OrderedMap.get(this.capturedParameters, source) is .Some(found)) {
+      captured = found.clone();
+    }
+
+    let borrowed = OrderedMap.contains(this.borrowedParameters, source);
+
+    if (borrowed || OrderedSet.len(captured) > 0) {
+      if (!OrderedMap.contains(this.capturedParameters, aliased)) {
+        OrderedMap.insert(mut this.capturedParameters, aliased, OrderedSet.new());
+      }
+
+      if (OrderedMap.getMut(mut this.capturedParameters, aliased) is .Some(held)) {
+        for (let parameter in OrderedSet.items(captured)) {
+          OrderedSet.insert(mut held, parameter.clone());
+        }
+
+        if (borrowed) {
+          OrderedSet.insert(mut held, source);
+        }
+      }
+    }
+
+    Vec.push(mut this.aliases, (aliased, source));
+    let loans = loansHeldBy(this.loansOf, source);
+
+    for (let loan in loans) {
+      OrderedSet.insert(mut this.graph.loans[loan.clone()].holders, aliased);
+    }
+
+    let mut target: Option<Place> = Option.None;
+
+    if (OrderedMap.get(this.references, source) is .Some(found)) {
+      target = Option.Some(found.clone());
+    }
+
+    this.hold(aliased, move loans, move target);
+  }
+
+  // A `reborrow` fact: a borrow of `place` taken through the reference local
+  // `through`, whose declaration is the fact's related range.
+  let reborrowFact(mut this, context: OwnershipContext, move range: SourceRange, place: Place, mutable: bool, through: Option<NodeKey>): unit {
+    let mut related: Vec<SourceRange> = Vec.new();
+
+    if (through is .Some(reference)) {
+      if (OrderedMap.get(context.localDeclarations, reference.clone()) is .Some(declared)) {
+        Vec.push(mut related, declared.clone());
+      }
+    }
+
+    let mut state: OwnershipState = OwnershipState.BorrowedShared;
+
+    if (mutable) {
+      state = OwnershipState.BorrowedMutable;
+    }
+
+    this.push(Op.Fact { fact: fact(range, Option.Some(place), SafetyOperation.Reborrow, state, Option.None, related) });
+  }
+
+  let exitScope(mut this, scope: BuildScope): unit {
+    // Deterministic teardown: owned locals are destroyed in reverse
+    // initialization order.
+    let mut at = Vec.len(scope.locals);
+
+    while (at > 0) {
+      at = at - 1;
+      let (place, range, ty) = scope.locals[at].clone();
+
+      // Dropping a box in an arena destroys its value in the arena's
+      // memory: it uses the arena's borrow up to here.
+      if (ty is .Some(dropped)) {
+        if (holdsArena(dropped.clone())) {
+          this.push(Op.Touch { local: place.declaration; range: range.clone() });
+        }
+      }
+
+      this.push(Op.Drop { place: place; range: range; ty: ty });
+    }
+
+    if (Vec.len(scope.loans) > 0) {
+      this.push(Op.EndLoans { loans: scope.loans.clone(); range: scope.range.clone(); scope: true });
+    }
+  }
+
+  let blockScope(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, block: Block): unit {
+    this.enterBlockScope(module, block);
+    this.finishBlockScope(context, project, types, module, block);
+  }
+
+  // Opens the scope `block` is lowered in.
+  let enterBlockScope(mut this, module: ResolvedModule, block: Block): unit {
+    Vec.push(mut this.scopes, BuildScope { range: spanRange(module.sourcePath, block.span); locals: Vec.new(); loans: Vec.new() });
+  }
+
+  // Lowers the statements and the tail of `block` in the scope
+  // `enterBlockScope` opened, then closes it.
+  let finishBlockScope(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, block: Block): unit {
+    for (let statement in block.statements) {
+      this.statement(context, project, types, module, statement);
+    }
+
+    if (block.tail is .Some(tail)) {
+      this.expression(context, project, types, module, tail, true, bothSides());
+    }
+
+    let scope = Vec.remove(mut this.scopes, Vec.len(this.scopes) - 1);
+    this.exitScope(scope);
+  }
+}

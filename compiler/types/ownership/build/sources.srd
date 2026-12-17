@@ -1,0 +1,112 @@
+// The borrows a value holds: containers and callables that keep loans, and
+// the sources of a reference a call returns.
+
+impl CfgBuilder = {
+  // `o = Option.Some { value: &p }`: a container local holds what the value
+  // lends; one reached through a reference can't take a borrow (O0005), as
+  // `storeIntoContainer`.
+  let assignedContainer(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, target: Expression, value: Expression): unit;
+  // Whether `owner`, a container local, is a closure's capture that `value`
+  // would hold a view into this body through: a view of the closure's
+  // parameter or local ends when the call returns, and the captured container
+  // outlives it (02 §06.01). A view of a place the closure captured too, or
+  // of nothing in reach, stays checked where it is stored.
+  let outlivesThisBody(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, owner: NodeKey, value: Expression): bool;
+  let reportCapturedContainer(mut this, project: ResolvedProject, value: Expression): unit;
+  // The local that owns the place `target` writes without going through a
+  // reference: `o`, `v[i]` of a local `Vec`, `*b` of a local `Box`. `None` for
+  // a place reached through a reference.
+  let containerRoot(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, target: Expression): Option<NodeKey>;
+  // Whether `value` may lend a borrow: a borrow or reference, something built
+  // from one, a call or place holding one. `Option.None` and a string literal
+  // lend nothing.
+  let lends(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, value: Expression): bool;
+  // Whether the local `owner`'s type keeps loans, as `keepsLoans`.
+  let localKeepsLoans(this, types: TypeCheckOutput, owner: NodeKey): bool;
+  // `r = value` on a `let mut` reference local: `r` now holds what `value`
+  // lends, as `let r = value;` would, and the loans it held before end here
+  // unless `value` keeps them (`r = &r.inner`) or another live reference still
+  // holds them. What `r` may hold stays the union over every path, so a later
+  // alias or `return r` is checked against all of it.
+  let reassignReference(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, target: Expression, value: Expression): unit;
+  // `owner` holds what the callable `value` borrows: a lambda's captures, a
+  // partial application's borrowed arguments, a closure or reference local's
+  // loans, a boxed callable's, and those a call returning a `Box<dyn Fn>`
+  // keeps from its `from` arguments.
+  let holdCallable(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, owner: NodeKey, value: Expression): unit;
+  // Whether `expression`'s value keeps loans: it holds a borrow, as `View<P>`,
+  // `Option<View<P>>` or a closure do, or it is a box that may keep borrows.
+  let keepsLoans(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, expression: Expression): bool;
+  // Whether `expression`'s value is or holds a view, as `View<P>`,
+  // `Option<View<P>>` or `(View<P>, i32)` do.
+  let holdsReference(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, expression: Expression): bool;
+  // The container local `expression` names: one holding a reference without
+  // being one, as an `Option<View<P>>` or a `Vec<View<P>>` local does.
+  let containerLocal(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, expression: Expression): Option<NodeKey>;
+  // A standard container's operation storing a value that keeps loans
+  // (`Vec.push(mut v, p)` into a `Vec<View<P>>`): the container local holds
+  // them while it lives. A container reached through a reference can't take a
+  // borrow: it outlives this function's loans (O0005).
+  let storeIntoContainer(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, callee: Expression, arguments: Vec<View<Expression>>): unit;
+  // The container `target` takes the `stored` values that lend.
+  let keepInContainer(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, target: Expression, stored: Vec<View<Expression>>): unit;
+  // `s.spawn(f)` keeps `f` in the scope `s` (03 §10.01): `s` holds the
+  // closure's loans until the function that has `s` ends, when the scope joins
+  // the thread. So the closure may borrow only what outlives that function:
+  // what the lambda passed to `Thread.scope` captured. A local of that lambda
+  // ends first (O0005).
+  let storeIntoReceiver(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, callee: Expression, arguments: Vec<View<Expression>>): unit;
+  // The scope `receiver` keeps the `stored` closures.
+  let keepInScope(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, receiver: Expression, stored: Vec<View<Expression>>): unit;
+  // What `value`, a closure kept in a scope, borrows that the lambda passed to
+  // `Thread.scope` didn't borrow, by name: a lambda's captures that borrow or
+  // hold a borrow, or any closure value that isn't a lambda written there. A
+  // value that lambda moved in is its own, and may go when it returns, before
+  // the join.
+  let borrowsEndingInScope(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, value: Expression): Vec<String>;
+  // A returned container may hold only borrows its result may return: each
+  // reference it is built from, or the borrows a container local holds, comes
+  // from a parameter the result is `from` (or the single borrowed parameter).
+  let returnedContainer(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, value: Expression): unit;
+  // A local reference initialized from a call borrows from the arguments the
+  // callee's result comes from: those its `from` clause names, or its single
+  // borrowed parameter (02 §06.01, rules 1 and 2). A borrowed argument issues
+  // a loan the local holds; a reference name passed through shares its loans,
+  // as `let y = x;` does.
+  let borrowFromCallResult(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, call: Expression, owner: NodeKey): unit;
+  // A returned sequence keeps its steps' functions, so each is checked as a
+  // returned closure: none may borrow a local.
+  let returnedSequenceFunctions(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, value: Expression): unit;
+  // Whether `expression` is a `Sequence` value.
+  let isSequence(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, expression: Expression): bool;
+  // What a call's result borrows from: the receiver, if the callee is a
+  // method, its receiver mode, and the indices of the parameters the result
+  // comes from (a method's declared receiver is index 0). `None` sources for
+  // an unknown callee.
+  let callSources(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, callee: Expression): (Option<View<Expression>>, Option<ReceiverMode>, Option<Vec<usize>>);
+  // 02 §06.01 rule 3: a call of a generic function whose result mentions a
+  // type parameter instantiated with a borrow (`T = ViewMut<P>`) returns a
+  // borrow of every parameter whose type mentions that type parameter. `None`
+  // for a callee that isn't a generic function.
+  let genericResultSources(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, callee: Expression): Option<Vec<usize>>;
+  // The result sources of the function `callee` names.
+  let functionSources(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, callee: Expression): Option<Vec<usize>>;
+  // `owner` borrows what `argument` lends: `&x` or `&mut x` lends `x`; a
+  // `&mut` reference name is reborrowed, as `&mut *r` would be, so it stays
+  // borrowed while `owner` lives (02 §06.01, reborrowing); a shared reference
+  // name lends its own loans.
+  let borrowFromArgument(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, owner: NodeKey, argument: Expression): unit;
+  // `owner` borrows a method's receiver: a place is borrowed as the method
+  // takes it; a reference lends its own loans.
+  let borrowFromReceiver(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, owner: NodeKey, receiver: Expression, mode: Option<ReceiverMode>): unit;
+  // Reports a value made for a call that a kept result views, and forgets one
+  // a temporary result views (02 §06.05 rule 3).
+  let reportViewedTemporary(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, call: Expression): unit;
+  // Whether `expression` is static text: a string literal, a string literal
+  // union's `toText` (06 §15.05.01 "Text"), or an `if` or `match` whose every
+  // value is static text; a `str` that borrows nothing a function owns
+  // (02 §07.03).
+  let isStaticText(this, types: TypeCheckOutput, expression: Expression): bool;
+  // Static text, under any marks the checker added around it.
+  let isStaticTextThrough(this, types: TypeCheckOutput, expression: Expression): bool;
+}

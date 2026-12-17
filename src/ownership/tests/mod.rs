@@ -66,3 +66,57 @@ fn payload_moves(body: &str) -> Vec<Diagnostic> {
         ),
     )
 }
+
+mod sweep {
+    /// Every test of the ownership pass has a counterpart in
+    /// `compiler/tests/ownership/` (04 §11.01.01).
+    #[test]
+    fn accepts_a_struck_counterpart_of_every_ownership_test() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let read_folder = |folder: &str, suffix: &str| -> Vec<String> {
+            let mut paths: Vec<_> = std::fs::read_dir(root.join(folder))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.to_string_lossy().ends_with(suffix))
+                .collect();
+            paths.sort();
+            paths
+                .iter()
+                .map(|path| std::fs::read_to_string(path).unwrap())
+                .collect()
+        };
+        let rust = read_folder("src/ownership/tests", ".rs");
+        let struck = read_folder("compiler/tests/ownership", ".tests.sr");
+        let rust: Vec<&str> = rust.iter().map(String::as_str).collect();
+        let struck: Vec<&str> = struck.iter().map(String::as_str).collect();
+        let missing = crate::driver::stage_compare::missing_counterparts(&rust, &struck);
+        assert!(
+            missing.is_empty(),
+            "tests with no Struck counterpart: {missing:?}"
+        );
+    }
+
+    use crate::driver::stage::ownership_text;
+    use crate::driver::stage_compare::{compare_projects, project_inputs, struck_compiler};
+
+    /// The Struck ownership pass of `compiler/` (04 §11.01.01), built
+    /// natively, gives the facts, drops and diagnostics of this one on every
+    /// conformance fixture, package and example and on `compiler/`.
+    #[test]
+    fn accepts_the_struck_ownership_pass_equal_to_this_one() {
+        let Some(compiler) = struck_compiler() else {
+            return;
+        };
+        let roots = project_inputs();
+        let failures = compare_projects(&compiler.path, "ownership", &roots, |root| {
+            crate::driver::on_large_stack(|| ownership_text(root))
+        });
+        assert!(
+            failures.is_empty(),
+            "the Struck ownership pass differs on {} of {} projects:\n{}",
+            failures.len(),
+            roots.len(),
+            failures.join("\n")
+        );
+    }
+}

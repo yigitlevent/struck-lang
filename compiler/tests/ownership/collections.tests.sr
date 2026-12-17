@@ -1,0 +1,129 @@
+import driver:test_helpers(checkSource, hasCode);
+import ownership:test_helpers(countCode);
+
+let vecBody(text: str): String {
+  return "let main() \{ let mut v: Vec<P> = Vec.new(); Vec.push(mut v, P \{ x: 1; }); {text} }";
+}
+
+// A view of a container blocks every change to its length (02 §07.03).
+test "rejectsASliceHeldAcrossAPush" {
+  let diagnostics = checkSource(
+    "",
+    "let main(): usize \{ let mut v: Vec<i32> = Vec.new(); let s: Slice<i32> = v; Vec.push(mut v, 1); return Slice.len(s); }",
+  );
+  assert(countCode(diagnostics, "O0004") == 1);
+}
+
+// A `for` loop borrows what it iterates for the whole loop (02 §07.04), and an
+// element reference blocks every change to the container's length.
+test "rejectsChangingACollectionWhileIteratingOrHoldingAnElement" {
+  let types = "type P = \{ x: i32; }";
+  let cases: Array<(str, str), 6> = [
+    ("for (let p in v) \{ Vec.push(mut v, P \{ x: 2; }); }", "O0004"),
+    ("for (let mut p in v) \{ let s: View<Vec<P>> = v; }", "O0004"),
+    ("let r: View<P> = v[0]; Vec.push(mut v, P \{ x: 2; }); let y = r.x;", "O0004"),
+    ("let s: Slice<P> = v[0..1]; Vec.clear(mut v); let n = Slice.len(s);", "O0004"),
+    ("for (let p in v) \{ let q: P = p; }", "O0010"),
+    ("let q = v[0];", "O0010"),
+  ];
+
+  for (let (text, code) in cases) {
+    let diagnostics = checkSource(types, vecBody(text));
+    assert(countCode(diagnostics, code) == 1);
+  }
+
+  let fine = checkSource(types, vecBody("let mut total = 0; for (let p in v) \{ total = total + p.x; } for (let i in 0..Vec.len(v)) \{ Vec.push(mut v, P \{ x: 3; }); } for (let mut p in v) \{ p.x = 0; } v[0].x = 4; let r: View<P> = v[0]; let y = r.x; Vec.push(mut v, P \{ x: 5; });"));
+  assert(Vec.len(fine) == 0);
+}
+
+// A string literal is a `str` of static text: it borrows
+// nothing local, so it may be returned, passed and bound anywhere (02 §07.03).
+test "acceptsStringLiteralsAsStaticReferences" {
+  let diagnostics = checkSource(
+    "",
+    "let first(a: str): str \{ return a; }let label(c: bool): str \{ return if (c) \{ \"yes\" } else \{ \"no\" }; }let main(): str \{ let r = first(\"x\"); let s = \"y\"; let t = label(true); return s; }",
+  );
+  assert(Vec.len(diagnostics) == 0);
+}
+
+// A choice between string literals is static text too, as each value is
+// (02 §07.03); a branch that views a local `String` is not.
+test "acceptsALetBoundToAChoiceBetweenStringLiterals" {
+  let diagnostics = checkSource(
+    "",
+    "let main(): str \{let n = 7;let a = if (n > 5) \{ \"big\" } else \{ \"small\" };let b = if (n > 5) \{ \"big\" } else \{ \"small\" };let c = match (n > 5) \{ true => \{ \"big\" } false => \{ \"small\" } };print(a); print(b); print(c);return a; }",
+  );
+  assert(Vec.len(diagnostics) == 0);
+  let viewing = checkSource(
+    "",
+    "let view(s: str): str \{ return s; }let main() \{let n = 7;let owned = String.from(\"big\");let a = if (n > 5) \{ view(owned) } else \{ \"small\" };print(a); }",
+  );
+  assert(hasCode(viewing, "O0004"));
+}
+
+// A `for` over a view a call returns borrows what the view views, as a `let`
+// does (02 §07.04).
+test "rejectsChangingACollectionWhileIteratingAReturnedView" {
+  let diagnostics = checkSource(
+    "",
+    "let view(v: Vec<i32>): View<Vec<i32>> \{ return v; } let main() \{ let mut v: Vec<i32> = Vec.new(); for (let x in view(v)) \{ Vec.push(mut v, 1); } }",
+  );
+  assert(countCode(diagnostics, "O0004") == 1);
+}
+
+// A `for` through a `ViewMut` borrows its target for the loop.
+test "rejectsChangingACollectionThroughTheReferenceItIterates" {
+  let sources: Array<str, 2> = [
+    "let f(mut r: Vec<i32>): unit \{ for (let x in r) \{ Vec.clear(r); x = 2; } }",
+    "let f(): unit \{ let mut v: Vec<i32> = Vec.new(); let r: ViewMut<Vec<i32>> = v; for (let x in r) \{ Vec.clear(r); x = 2; } }",
+  ];
+
+  for (let source in sources) {
+    let diagnostics = checkSource("", source);
+    assert(countCode(diagnostics, "O0004") == 1);
+  }
+}
+
+// The loop's borrow of a reference's target, or of a call's source, ends
+// with the loop.
+test "acceptsChangingACollectionAfterIteratingAReferenceOrView" {
+  let sources: Array<str, 2> = [
+    "let f(mut r: Vec<i32>): unit \{ for (let x in r) \{ x = 2; } Vec.clear(r); }",
+    "let view(v: Vec<i32>): View<Vec<i32>> \{ return v; } let main() \{ let mut v: Vec<i32> = Vec.new(); for (let x in view(v)) \{ let y: i32 = x; } Vec.push(mut v, 1); }",
+  ];
+
+  for (let source in sources) {
+    let diagnostics = checkSource("", source);
+    assert(Vec.len(diagnostics) == 0);
+  }
+}
+
+// Text sub-slices (02 §07.03): `s[a..b]` is a `str` borrowing `s`.
+test "rejectsPushingToAStringWhileASubSliceIsLive" {
+  let source = "let f(): usize \{ let mut s = String.from(\"héllo\"); let t: str = s[0..1];String.push(mut s, \"x\"); return String.len(t); }";
+  let diagnostics = checkSource("", source);
+  assert(countCode(diagnostics, "O0004") == 1);
+}
+
+test "acceptsTextSubSlicesOfAStringAndAStr" {
+  let source = "let f(): usize \{ let mut s = String.from(\"héllo\"); let t: str = s[0..3];let u: str = t[1..3]; let n = String.len(u) + String.len(t); String.push(mut s, \"x\"); return n; }";
+  let diagnostics = checkSource("", source);
+  assert(Vec.len(diagnostics) == 0);
+}
+
+// An array literal moves each element into the array (02 §07.03.01).
+test "rejectsAStringUsedAfterItMovedIntoAnArrayLiteral" {
+  let diagnostics = checkSource(
+    "",
+    "let main(): usize \{let s = String.from(\"a\");let a = [s];let t = s;return Array.len(a); }",
+  );
+  assert(countCode(diagnostics, "O0001") == 1);
+}
+
+test "acceptsIntegersReadAfterTheyWereCopiedIntoAnArrayLiteral" {
+  let diagnostics = checkSource(
+    "",
+    "let main(): i32 \{let n = 4;let a = [n, n];return n + a[0]; }",
+  );
+  assert(Vec.len(diagnostics) == 0);
+}

@@ -1,0 +1,317 @@
+import driver:test_helpers(checkCodes, checkSource, codes);
+import ownership:test_helpers(checked, countCode);
+
+
+let binTypes(): str {
+  return "type Bin = \{ value: i32; }";
+}
+
+// The message of the first diagnostic with `code`.
+let messageOf(diagnostics: Vec<Diagnostic>, code: str): String {
+  for (let diagnostic in diagnostics) {
+    if (diagnostic.code == code) {
+      return diagnostic.message.clone();
+    }
+  }
+
+  return String.new();
+}
+
+// A closure that captures a borrow holds it while the
+// closure is used.
+test "rejectsMutatingACapturedValueWhileTheClosureIsUsed" {
+  let diagnostics = checkSource(binTypes(), "let main(): i32 \{ let mut bin = Bin \{ value: 1 }; let read = () => \{ return bin.value; }; bin.value = 2; return read(); }");
+  assert(countCode(diagnostics, "O0004") == 1);
+}
+
+test "acceptsMutatingACapturedValueAfterTheClosureIsLastUsed" {
+  let diagnostics = checkSource(binTypes(), "let main(): i32 \{ let mut bin = Bin \{ value: 1 }; let read = () => \{ return bin.value; }; let first = read(); bin.value = 2; return first + bin.value; }");
+  assert(Vec.len(diagnostics) == 0);
+}
+
+test "rejectsReadingAValueALiveClosureBorrowsMutably" {
+  let diagnostics = checkSource(binTypes(), "let main(): i32 \{ let mut bin = Bin \{ value: 1 }; let write = () => \{ bin.value = 5; }; let seen = bin.value; write(); return seen; }");
+  assert(countCode(diagnostics, "O0004") == 1);
+}
+
+test "acceptsCopyCapturesDoNotHoldBorrows" {
+  let diagnostics = checkSource("", "let main(): i32 \{ let mut count = 1; let read = () => \{ return count; }; count = 2; return read(); }");
+  assert(Vec.len(diagnostics) == 0);
+}
+
+test "rejectsUsingAValueAfterAMoveClosureTookIt" {
+  let diagnostics = checkSource(binTypes(), "let main(): i32 \{ let bin = Bin \{ value: 1 }; let take = move () => \{ return bin.value; }; let after = bin.value; return take(); }");
+  assert(countCode(diagnostics, "O0001") == 1);
+}
+
+test "acceptsAClosureCanBeCalledMoreThanOnce" {
+  let diagnostics = checkSource(binTypes(), "let main(): i32 \{ let bin = Bin \{ value: 1 }; let read = () => \{ return bin.value; }; return read() + read(); }");
+  assert(Vec.len(diagnostics) == 0);
+}
+
+test "rejectsAMovedClosureKeepsItsBorrows" {
+  let diagnostics = checkSource(binTypes(), "let main(): i32 \{ let mut bin = Bin \{ value: 1 }; let read = () => \{ return bin.value; }; let again = read; bin.value = 2; return again(); }");
+  assert(countCode(diagnostics, "O0004") == 1);
+}
+
+test "rejectsAClosureCapturingAReferenceHoldsItsLoans" {
+  let diagnostics = checkSource(binTypes(), "let main(): i32 \{ let mut bin = Bin \{ value: 1 }; let view: View<Bin> = bin; let read = () => \{ return view.value; }; bin.value = 2; return read(); }");
+  assert(countCode(diagnostics, "O0004") == 1);
+}
+
+test "acceptsAMoveClosureCopyingACopyValue" {
+  let diagnostics = checkSource("", "let main(): i32 \{ let count = 5; let read = move () => \{ return count; }; return count + read(); }");
+  assert(Vec.len(diagnostics) == 0);
+}
+
+test "rejectsAClosureThatMovesACaptureWithoutMove" {
+  let diagnostics = checkSource(binTypes(), "let main(): i32 \{ let bin = Bin \{ value: 1 }; let take = () => \{ let taken = bin; return taken.value; }; return take(); }");
+  assert(countCode(diagnostics, "O0010") == 1);
+}
+
+test "acceptsCallingAConsumingMoveClosureOnce" {
+  let diagnostics = checkSource(binTypes(), "let main(): i32 \{ let bin = Bin \{ value: 1 }; let take = move () => \{ let taken = bin; return taken.value; }; return take(); }");
+  assert(Vec.len(diagnostics) == 0);
+}
+
+test "rejectsCallingAConsumingMoveClosureTwice" {
+  let diagnostics = checkSource(binTypes(), "let main(): i32 \{ let bin = Bin \{ value: 1 }; let take = move () => \{ let taken = bin; return taken.value; }; return take() + take(); }");
+  assert(countCode(diagnostics, "O0001") == 1);
+}
+
+test "acceptsALambdaReturningItsBorrowedParameter" {
+  let diagnostics = checkSource(binTypes(), "let main(): i32 \{ let get = (bin: Bin) => \{ return bin; }; let bin = Bin \{ value: 1 }; let view = get(bin); return view.value; }");
+  assert(Vec.len(diagnostics) == 0);
+}
+
+test "acceptsReturningAClosureThatMovesALocal" {
+  let diagnostics = checkSource(binTypes(), "let main(): i32 \{ let make = () => \{ let bin = Bin \{ value: 1 }; return () => \{ return bin.value; }; }; let read = make(); return read(); }");
+  // A returned closure moves the locals it captures (02 §06.01.06 "Modes").
+  assert(Vec.len(diagnostics) == 0);
+}
+
+test "acceptsReturningAMoveClosure" {
+  let diagnostics = checkSource(binTypes(), "let main(): i32 \{ let make = () => \{ let bin = Bin \{ value: 1 }; return move () => \{ return bin.value; }; }; let read = make(); return read(); }");
+  assert(Vec.len(diagnostics) == 0);
+}
+
+// A closure passed as `&dyn Fn` is borrowed for the call.
+test "rejectsMutatingAValueABorrowedLambdaArgumentCapturesInTheSameCall" {
+  let diagnostics = checked("let run(f: dyn Fn() -> i32, mut b: Bin): i32 \{ return f(); } let main(): i32 \{ let mut b = Bin \{ value: 1; }; return run(() => \{ return b.value; }, mut b); }");
+  assert(codes(diagnostics) == "O0004");
+  assert(!diagnostics[0].message.contains("not a supported"));
+}
+
+// A returned call whose result can't hold the lambda keeps it borrowing
+// (03 §09.02 "Closures that leave their scope").
+test "acceptsAReturnedCallThatReadsWhatItsLambdaArgumentCaptures" {
+  let diagnostics = checked("let run(f: dyn Fn() -> i32, n: i32): i32 \{ return f() + n; } let main(): i32 \{ let b = Bin \{ value: 1; }; return run(() => \{ return b.value; }, b.value); }");
+  assert(Vec.len(diagnostics) == 0);
+}
+
+test "rejectsMutatingAValueABorrowedClosureArgumentCapturesInTheSameCall" {
+  let diagnostics = checked("let run(f: dyn Fn() -> i32, mut b: Bin): i32 \{ return f(); } let main(): i32 \{ let mut b = Bin \{ value: 1; }; let read = () => \{ return b.value; }; return run(read, mut b); }");
+  assert(codes(diagnostics) == "O0004");
+}
+
+test "acceptsSharingAValueWithABorrowedLambdaArgumentInTheSameCall" {
+  let diagnostics = checked("let peek(f: dyn Fn() -> i32, b: Bin): i32 \{ return f(); } let main(): i32 \{ let mut b = Bin \{ value: 1; }; let total = peek(() => \{ return b.value; }, b); b.value = 2; return total; }");
+  assert(Vec.len(diagnostics) == 0);
+}
+
+test "rejectsABorrowedLambdaArgumentWritingThroughAReferenceTheCallAlsoTakes" {
+  let diagnostics = checked("let run(f: dyn Fn(i32) -> unit, mut b: Bin) \{ f(1); } let poke(mut r: Bin) \{ run((x: i32) => \{ r.value = x; }, r); }");
+  assert(codes(diagnostics) == "O0004");
+}
+
+test "rejectsABorrowedClosureArgumentWritingThroughAReferenceTheCallAlsoTakes" {
+  let diagnostics = checked("let run(f: dyn Fn(i32) -> unit, mut b: Bin) \{ f(1); } let poke(mut r: Bin) \{ let write = (x: i32) => \{ r.value = x; }; run(write, r); }");
+  assert(codes(diagnostics) == "O0004");
+}
+
+test "acceptsUsingAReferenceAfterTheLastCallOfAClosureWritingThroughIt" {
+  let diagnostics = checked("let poke(mut r: Bin) \{ let write = (x: i32) => \{ r.value = x; }; write(1); r.value = 2; }");
+  assert(Vec.len(diagnostics) == 0);
+}
+
+test "rejectsUsingAReferenceWhileAClosureWritingThroughItIsLive" {
+  let diagnostics = checked("let poke(mut r: Bin) \{ let write = (x: i32) => \{ r.value = x; }; r.value = 2; write(1); }");
+  assert(codes(diagnostics) == "O0004");
+}
+
+// A returned box keeps what its closure captured, through a local too, and
+// the caller holds those arguments while it uses the box (02 §06.01 rule 5).
+let returnedBoxCount(reader: str, written: str): usize {
+  let source = "@effects(alloc) {reader} let main() \{ let mut x = Bin \{ value: 1; }; let mut y = Bin \{ value: 2; }; let r = reader(x, y); {written}.value = 3; r(); }";
+  let diagnostics = checked(source);
+  return countCode(diagnostics, "O0004");
+}
+
+test "rejectsWritingAParameterAReturnedBoxCaptured" {
+  let viaLocal = "let reader(a: Bin, b: Bin): Box<dyn Fn() -> i32> \{ let f = Box.new(() => \{ return b.value; }); return f; }";
+  let direct = "let reader(a: Bin, b: Bin): Box<dyn Fn() -> i32> \{ return Box.new(() => \{ return a.value + b.value; }); }";
+  assert(returnedBoxCount(viaLocal, "y") == 1);
+  assert(returnedBoxCount(viaLocal, "x") == 0);
+  assert(returnedBoxCount(direct, "x") == 1);
+}
+
+// What a returned box keeps is found through calls that return a view of
+// their arguments, both branches of a conditional, and the boxes a lambda
+// captures.
+test "rejectsAReturnedBoxKeepingABorrowThroughACallBranchOrCapture" {
+  let mk = "let mk(b: Bin): Box<dyn Fn() -> i32> \{ return Box.new(() => \{ return b.value; }); }";
+  let kept: Array<str, 3> = [
+    "let f(): Box<dyn Fn() -> i32> \{ let l = Bin \{ value: 1; }; return mk(l); }",
+    "let f(c: bool, a: Bin): Box<dyn Fn() -> i32> \{ let l = Bin \{ value: 1; }; let x: Box<dyn Fn() -> i32> = Box.new(() => \{ return a.value; }); let y: Box<dyn Fn() -> i32> = Box.new(() => \{ return l.value; }); return if (c) \{ x } else \{ y }; }",
+    "let f(): Box<dyn Fn() -> i32> \{ let l = Bin \{ value: 1; }; let x = Box.new(() => \{ return l.value; }); return Box.new(move () => \{ return x(); }); }",
+  ];
+
+  for (let body in kept) {
+    let diagnostics = checked("{mk} {body}");
+    assert(countCode(diagnostics, "O0005") == 1);
+  }
+
+  let methodTypes = "type Bin = \{ value: i32; } impl Bin = \{ let reader(this): Box<dyn Fn() -> i32>; }";
+  let method = checkSource(methodTypes, "impl Bin = \{ let reader(this): Box<dyn Fn() -> i32> \{ return Box.new(() => \{ return this.value; }); } } let f(): Box<dyn Fn() -> i32> \{ let l = Bin \{ value: 1; }; return l.reader(); } let main() \{ let mut l = Bin \{ value: 1; }; let r = l.reader(); l.value = 2; r(); }");
+  assert(countCode(method, "O0005") == 1);
+  assert(countCode(method, "O0004") == 1);
+
+  let bound = checkSource(methodTypes, "impl Bin = \{ let reader(this): Box<dyn Fn() -> i32> \{ let f = Box.new(() => \{ return this.value; }); return f; } }");
+  assert(Vec.len(bound) == 0);
+
+  let through: Array<str, 3> = [
+    "let f(a: Bin): Box<dyn Fn() -> i32> \{ return mk(a); }",
+    "let f(c: bool, a: Bin, b: Bin): Box<dyn Fn() -> i32> \{ let x: Box<dyn Fn() -> i32> = Box.new(() => \{ return a.value; }); let y: Box<dyn Fn() -> i32> = Box.new(() => \{ return b.value; }); return if (c) \{ x } else \{ y }; }",
+    "let f(a: Bin): Box<dyn Fn() -> i32> \{ let x = Box.new(() => \{ return a.value; }); return Box.new(move () => \{ return x(); }); }",
+  ];
+
+  for (let body in through) {
+    let diagnostics = checked("{mk} {body}");
+    assert(Vec.len(diagnostics) == 0);
+  }
+}
+
+// A generic body calls an `Fn`-bound value as often
+// as it likes, so a closure that can be called once can't stand in for it.
+test "acceptsClosuresPassedForAnFnBound" {
+  let diagnostics = checkSource(binTypes(), "let twice<F: Fn() -> i32>(move f: F): i32 \{ return f() + f(); } let main(): i32 \{ let mut b = Bin \{ value: 1; }; let total = twice(() => \{ return b.value; }); b.value = 2; let owned = Bin \{ value: 3; }; return total + twice(move () => \{ return owned.value; }); }");
+  assert(codes(diagnostics) == "");
+}
+
+test "rejectsAClosureCalledOnceForAnFnBound" {
+  let diagnostics = checkSource(binTypes(), "let twice<F: Fn() -> i32>(move f: F): i32 \{ return f() + f(); } let main(): i32 \{ let b = Bin \{ value: 1; }; let take = move () => \{ let inner = b; return inner.value; }; return twice(move take); }");
+  assert(codes(diagnostics) == "O0013");
+}
+
+// rejectsAClosureCopying256BytesOfCapturesWithAWarning: not ported, W0002 is
+// the semantic pass's, which is not in `compiler/`.
+
+test "acceptsClosuresUnderTheCaptureCopyThresholdOrBorrowing" {
+  let diagnostics = checkSource("type Big = \{ a: Array<i64, 32>; }", "let main(): i64 \{ let small: Array<i64, 31> = Array.filled(1); let big = Big \{ a: Array.filled(2); }; let near = (i: usize) => \{ return small[i]; }; let far = (i: usize) => \{ return big.a[i]; }; return near(1) + far(1); }");
+  assert(Vec.len(diagnostics) == 0);
+}
+
+// rejectsAMoveClosureMoving256BytesWithAWarning: not ported, W0002 is the
+// semantic pass's, which is not in `compiler/`.
+
+// A call through a method named as a value lends its reference arguments
+// as a direct call does (03 §09.01, 02 §06.01).
+test "rejectsABorrowConflictThroughAMethodValue" {
+  let diagnostics = checkSource("type Bin = \{ value: i32; } impl Bin = \{ let slot(mut this): ViewMut<i32>; }", "impl Bin = \{ let slot(mut this): ViewMut<i32> \{ return this.value; } } let main(): i32 \{ let mut bin = Bin \{ value: 1 }; let slot = Bin.slot; let r = slot(mut bin); bin.value = 2; r = 3; return bin.value; }");
+  assert(countCode(diagnostics, "O0004") == 1);
+}
+
+// A spawned thread may outlive the function that starts it, so its closure
+// holds no borrow (03 §10.01): a named closure decided its captures where
+// it was written (03 §09.02 "Closures that leave their scope").
+let spawnedBorrow(body: str) {
+  let diagnostics = checkSource("", "let main(): usize \{ {body} return JoinHandle.join(move h); }");
+  assert(countCode(diagnostics, "O0005") == 1);
+  assert(messageOf(diagnostics, "O0005").contains("thread"));
+}
+
+test "rejectsASpawnedClosureThatBorrowsALocal" {
+  spawnedBorrow("let v: Vec<i64> = Vec.new(); let job = () => \{ return Vec.len(v); }; let h = Thread.spawn(move job);");
+  spawnedBorrow("let v: Vec<i64> = Vec.new(); let r: View<Vec<i64>> = v; let h = Thread.spawn(move () => \{ return Vec.len(r); });");
+}
+
+test "rejectsTwoScopedThreadsThatWriteOneLocal" {
+  let diagnostics = checkSource("", "let main(): i64 \{ let mut n: i64 = 0; Thread.scope((s) => \{ s.spawn(() => \{ n = 1; }); s.spawn(() => \{ n = 2; }); }); return n; }");
+  assert(countCode(diagnostics, "O0004") == 1);
+  // The second closure writes `n`.
+  assert(messageOf(diagnostics, "O0004").contains("cannot mutably borrow `n`"));
+}
+
+test "rejectsAMoveOfABorrowedLocalInsideTheScope" {
+  let diagnostics = checkSource("", "let main(): usize \{ let a = AtomicUsize.new(0); Thread.scope((s) => \{ let v: Vec<i64> = Vec.new(); s.spawn(() => \{ let old = a.fetchAdd(Vec.len(v)); }); let w = v; }); return a.load(); }");
+  // `v` ends with the scope's function, before the join.
+  assert(countCode(diagnostics, "O0005") == 1);
+  assert(messageOf(diagnostics, "O0005").contains("`v`"));
+}
+
+test "rejectsAWriteAfterAScopedSpawnThatBorrowsTheLocal" {
+  let diagnostics = checkSource("", "let main(): i64 \{ let mut v: Vec<i64> = Vec.new(); let a = AtomicUsize.new(0); Thread.scope((s) => \{ s.spawn(() => \{ let old = a.fetchAdd(Vec.len(v)); }); Vec.push(mut v, 5); }); return 0; }");
+  assert(countCode(diagnostics, "O0004") == 1);
+}
+
+test "rejectsAScopedThreadThatBorrowsWhatTheScopeMovedIn" {
+  let diagnostics = checkSource("", "let main(): usize \{ let v: Vec<i64> = Vec.new(); let a = AtomicUsize.new(0); Thread.scope(move (s) => \{ s.spawn(() => \{ let old = a.fetchAdd(Vec.len(v)); }); }); return 0; }");
+  assert(countCode(diagnostics, "O0005") == 1);
+}
+
+// A `$` can't stand for a view parameter (06 §15.04): the lambda
+// borrows its argument for each call.
+let pad(): str {
+  return "let padLeft(text: str, width: usize): usize \{ return width; }\nlet cell(value: i64, width: usize): i64 \{ return value; }\n";
+}
+
+test "rejectsAViewParameterBehindAPlaceholder" {
+  let source = "{pad()}let main(): usize \{ let pad = padLeft($, 9); return pad(\"a\"); }";
+  let diagnostics = checkSource("", source);
+  let mut found: usize = 0;
+  let mut start: u32 = 0;
+  let mut end: u32 = 0;
+
+  for (let diagnostic in diagnostics) {
+    if (diagnostic.code == "O0022") {
+      found += 1;
+      start = diagnostic.primary.startByte;
+      end = diagnostic.primary.endByte;
+    }
+  }
+
+  assert(found == 1);
+  let needle = "($, 9)";
+  let at = u32.fromLossy(Option.unwrap(source.find(needle))) + 1;
+  // At the `$`.
+  assert(start == at && end == at + 1);
+  // Suggests the lambda.
+  assert(messageOf(diagnostics, "O0022").contains("(text: str) =>"));
+  assert(countCode(diagnostics, "O0004") == 0);
+}
+
+test "acceptsAByValueParameterBehindAPlaceholder" {
+  let diagnostics = checkSource("", "{pad()}let main(): i64 \{ let c = cell($, 9); return c(4); }");
+  assert(Vec.len(diagnostics) == 0);
+}
+
+test "acceptsAPipedValueIntoAReferenceParameter" {
+  let diagnostics = checkSource("", "{pad()}let main(): usize \{ return \"a\" |> padLeft($, 9); }");
+  assert(Vec.len(diagnostics) == 0);
+}
+
+// A lambda parameter that takes `mut` from the bound it meets lends what
+// it views to a call, as a written `mut` parameter does (02 §06.01.06
+// "Modes").
+test "acceptsALambdaParameterMadeMutByItsBound" {
+  let diagnostics = checkSource("", "let walk<S, F: Fn(mut S) -> usize>(move state: S, move step: F): usize \{ let mut s = state; return step(mut s); } let main(): usize \{ let v: Vec<i32> = Vec.from([1, 2, 3]); return walk(v, (held) => \{ Vec.push(mut held, 4); return Vec.len(held); }); }");
+  assert(Vec.len(diagnostics) == 0);
+}
+
+// A lambda parameter that reads, by the bound it meets, is its borrowed
+// parameter: a returned view of it is a view of the argument (02 §06.01,
+// rule 1).
+test "acceptsALambdaReturningAViewOfAParameterItsBoundReads" {
+  let diagnostics = checkSource("", "let call<C, T, F: Fn(C) -> Option<T>>(source: C, move step: F): Option<T> \{ return step(source); } let main(): i32 \{ let mut names: Vec<String> = Vec.new(); Vec.push(mut names, String.from(\"ada\")); let first: Option<View<String>> = call(names, (w) => \{ return Option.Some \{ value: w[0] }; }); return 0; }");
+  assert(Vec.len(diagnostics) == 0);
+}

@@ -1,0 +1,568 @@
+// Lambdas and their captures.
+import ownership(captureUses);
+import ownership:borrow_ops(borrowOperand);
+import ownership:build(partialArguments, withoutTurbofish, boxArguments);
+import ownership:build:boxes(joinNames);
+import project:known(known, knownTable);
+import typecheck:generics(holdsBorrow);
+
+impl CfgBuilder = {
+  let lambda(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, lambda: Expression, parameters: Vec<Parameter>, body: Block, sides: Sides): unit {
+    let key = this.key(lambda.id);
+    let captures = this.captures(context, project, types, key);
+    let uses = captureUses(captures);
+    let mut moves: Vec<(Place, SourceRange, bool)> = Vec.new();
+    let mut index: usize = 0;
+
+    while (index < Vec.len(captures)) {
+      let capture: View<Capture> = captures[index];
+      let used: View<Expression> = uses[index];
+      index = index + 1;
+      // A capture reads the variable where the lambda is made; a move
+      // capture moves it once the body is checked (a `Copy` one copies it).
+      let found = this.local(context, project, types, used);
+
+      if (Option.isSome(found)) {
+        let place = Option.unwrap(move found);
+        let range = this.range(project, used);
+
+        if (capture.kind is .Move) {
+          let moving = !this.isCopy(context, types, used) && this.mayMoveCapture(place, range, sides.ownership);
+          Vec.push(mut moves, (place, range, moving));
+        }
+        else {
+          if (sides.ownership) {
+            this.push(Op.Use { place: place.clone(); range: range.clone(); moving: false });
+          }
+
+          if (sides.borrow) {
+            if (capture.kind is .BorrowMutable) {
+              // A capture the body writes lends the variable mutably.
+              this.push(Op.Access { place: place; range: range; access: BorrowAccess.MutableBorrow; through: Option.None });
+            }
+            else {
+              this.borrowUse(move place, move range, false);
+            }
+          }
+        }
+      }
+    }
+
+    // The body is its own graph, checked from the state here; its `return`s
+    // follow the lambda's parameters.
+    let savedBody = this.body;
+    let savedBlock = this.block;
+    let savedExit = this.exit;
+    let savedScopes = Mem.replace(mut this.scopes, Vec.new());
+    let savedReturnable = Mem.replace(mut this.returnable, OrderedMap.new());
+    let savedBorrowed = Mem.replace(mut this.borrowedParameters, OrderedMap.new());
+    let savedHeld = Mem.replace(mut this.heldToEnd, Vec.new());
+    let callback = OrderedSet.contains(this.callbacks, key);
+    this.lambdaParameters(context, project, types, module, parameters, callback);
+    let mut frameCaptures: OrderedMap<NodeKey, CaptureKind> = OrderedMap.new();
+
+    for (let capture in captures) {
+      OrderedMap.insert(mut frameCaptures, capture.declaration, capture.kind);
+    }
+
+    Vec.push(mut this.lambdas, LambdaFrame { captures: frameCaptures; consumes: false });
+    Vec.push(mut this.graph.bodies, CfgBody { blocks: Vec.new() });
+    let closure = Vec.len(this.graph.bodies) - 1;
+    this.body = closure;
+    this.block = this.newBlock();
+    this.exit = this.newBlock();
+    this.blockScope(context, project, types, module, body);
+    let exitBlock = this.exit;
+    this.terminate(Terminator.Goto { target: exitBlock });
+    // A scope's threads run until the function that has the scope ends, so
+    // the loans the scope keeps last that long (03 §10.01).
+    this.block = exitBlock;
+    let mut held = Mem.replace(mut this.heldToEnd, Vec.new());
+    let lambdaRange = this.range(project, lambda);
+
+    for (let local in Vec.drain(mut held)) {
+      this.push(Op.Touch { local: local; range: lambdaRange.clone() });
+    }
+
+    let frame = Vec.remove(mut this.lambdas, Vec.len(this.lambdas) - 1);
+
+    if (frame.consumes) {
+      OrderedSet.insert(mut this.consuming, key);
+    }
+
+    this.body = savedBody;
+    this.block = savedBlock;
+    this.exit = savedExit;
+    this.scopes = savedScopes;
+    this.returnable = savedReturnable;
+    this.borrowedParameters = savedBorrowed;
+    this.heldToEnd = savedHeld;
+    this.push(Op.Closure { body: closure });
+
+    for (let entry in Vec.drain(mut moves)) {
+      let (place, range, moving) = entry;
+
+      if (sides.ownership) {
+        this.push(Op.Use { place: place.clone(); range: range.clone(); moving: moving });
+      }
+
+      if (sides.borrow) {
+        this.borrowUse(move place, move range, moving);
+      }
+    }
+  }
+
+  // The functions passed to a standard collection operation (`Slice.map`,
+  // `Vec.retain`, `Table.sortBy`, …) get references valid only for the call
+  // (02 §07.03 "Callbacks"): a lambda may not return one, and a named
+  // function whose result borrows from its parameters is O0005.
+  let markCallbacks(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, callee: Expression, arguments: Vec<View<Expression>>, sides: Sides): unit {
+    let stripped = withoutTurbofish(callee);
+    let kind: View<ExpressionKind> = stripped.kind;
+    let .Field { value: value, name: name } = kind else { return; };
+    let valueKind: View<ExpressionKind> = value.kind;
+    let .Name { name: namespace } = valueKind else { return; };
+    let catalog = knownTable();
+    let mut callsBack = false;
+
+    if (known(catalog, namespace, name) is .Some(entry)) {
+      callsBack = entry.callsBack;
+    }
+
+    if (!callsBack) {
+      return;
+    }
+
+    // The first argument is the collection; the callback follows.
+    let mut position: usize = 1;
+
+    while (position < Vec.len(arguments)) {
+      let argumentKind: View<ExpressionKind> = arguments[position].kind;
+
+      if (argumentKind is .Lambda { isMove: _, parameters: _, body: _, parameterSpans: _ }) {
+        let argumentKey = this.key(arguments[position].id);
+        OrderedSet.insert(mut this.callbacks, argumentKey);
+      }
+      else {
+        this.markCallbackFunction(context, project, types, arguments[position], sides);
+      }
+
+      position = position + 1;
+    }
+  }
+
+  // A named function passed to a collection operation: O0005 when its result
+  // borrows from its parameters.
+  let markCallbackFunction(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, argument: Expression, sides: Sides): unit {
+    let mut returnsArgument = false;
+
+    if (this.ty(context, argument) is .Some(ty)) {
+      if (ty is .Function { parameters: callbackParameters, result: result }) {
+        if (holdsBorrow(result)) {
+          for (let parameter in callbackParameters) {
+            if (holdsBorrow(parameter)) {
+              returnsArgument = true;
+            }
+          }
+        }
+      }
+    }
+
+    if (returnsArgument && sides.borrow) {
+      let range = this.range(project, argument);
+      this.report("O0005", "this function returns a borrow of its argument, but the reference a collection operation passes it is valid only for that call", move range);
+    }
+  }
+
+  // A lambda may return a borrow of its single borrowed parameter, as a
+  // function without `from` may (02 §06.01, rule 1); a callback may not.
+  let lambdaParameters(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, parameters: Vec<Parameter>, callback: bool): unit {
+    // The positions of the parameters that borrow.
+    let mut borrowed: Vec<usize> = Vec.new();
+    let mut at: usize = 0;
+
+    while (at < Vec.len(parameters)) {
+      let mut borrows = false;
+
+      if (parameters[at].ty is .Some(written)) {
+        borrows = Vec.len(written.references) > 0;
+      }
+      else if (OrderedMap.get(types.localTypes, this.key(parameters[at].id)) is .Some(local)) {
+        // With no type written, the bound it meets says whether it reads
+        // (02 §06.01.06 "Modes").
+        borrows = local is .Reference { mutable: _, target: _ };
+      }
+
+      if (borrows) {
+        Vec.push(mut borrowed, at);
+      }
+
+      at = at + 1;
+    }
+
+    for (let position in borrowed) {
+      let key = this.key(parameters[position].id);
+      let place = Place { declaration: key; declaredAt: (String.from(module.sourcePath), parameters[position].span.start); name: parameters[position].name.clone(); projections: Vec.new() };
+      OrderedMap.insert(mut this.references, key, move place);
+    }
+
+    // A view the body returns views its one read parameter; a `mut` one
+    // beside it (a state the caller lends) does not compete (03 §09.04.03).
+    let mut read: Vec<usize> = Vec.new();
+
+    for (let position in borrowed) {
+      let mut mutableReference = false;
+
+      if (OrderedMap.get(types.localTypes, this.key(parameters[position].id)) is .Some(local)) {
+        if (local is .Reference { mutable: mutable, target: _ }) {
+          mutableReference = mutable;
+        }
+      }
+
+      if (!mutableReference) {
+        Vec.push(mut read, position);
+      }
+    }
+
+    let candidates = if (Vec.len(read) == 1) { read } else { borrowed };
+
+    if (Vec.len(candidates) == 1 && !callback) {
+      OrderedMap.insert(mut this.returnable, this.key(parameters[candidates[0]].id), u32.fromLossy(candidates[0]));
+    }
+  }
+
+  // Whether the body being lowered may move `place`. A `move` lambda may
+  // move what it captures, once: calling it then moves the closure. Any
+  // other lambda only borrows its captures (O0010).
+  let mayMoveCapture(mut this, place: Place, range: SourceRange, report: bool): bool {
+    if (Vec.len(this.lambdas) == 0) {
+      return true;
+    }
+
+    let last = Vec.len(this.lambdas) - 1;
+    let mut captured: Option<CaptureKind> = Option.None;
+
+    if (OrderedMap.get(this.lambdas[last].captures, place.declaration) is .Some(found)) {
+      captured = Option.Some(found);
+    }
+
+    let .Some(kind) = captured else { return true; };
+
+    if (kind is .Move) {
+      this.lambdas[last].consumes = true;
+      return true;
+    }
+
+    if (report) {
+      let name = place.name.clone();
+      this.error("O0010", "a closure that is not `move` cannot move its capture `{name}`", range.clone());
+    }
+
+    return false;
+  }
+
+  // Whether `callee` is a closure that can be called only once.
+  let isConsumingClosure(this, context: OwnershipContext, callee: Expression): bool {
+    if (this.ty(context, callee) is .Some(ty)) {
+      if (ty is .Closure { lambda: lambda, parameters: _, result: _, generics: _ }) {
+        return OrderedSet.contains(this.consuming, lambda);
+      }
+    }
+
+    return false;
+  }
+
+  // A returned closure must not borrow: its borrows would outlive the body
+  // that returns it (O0005). That covers a lambda's borrowed captures, a
+  // partial application's borrowed arguments, and the loans a closure local
+  // holds.
+  let returnedClosure(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, value: Expression): unit {
+    let borrowed = this.closureBorrows(context, project, types, value);
+
+    if (Vec.len(borrowed) > 0) {
+      let kept = joinNames(borrowed);
+      let range = this.range(project, value);
+      this.report("O0005", "a returned closure cannot keep {kept}; capture by `move` instead", move range);
+    }
+  }
+
+  // A closure passed to an operation that runs it on another thread
+  // (`Thread.spawn`) must not borrow: the thread may outlive this function
+  // (O0005, 03 §10.01).
+  let closureForAThread(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, value: Expression): unit {
+    let borrowed = this.closureBorrows(context, project, types, value);
+    // A capture of a parameter the function only borrows can't move in (03
+    // §09.02 "How a closure captures").
+    let mut lent: Vec<String> = Vec.new();
+
+    if (this.ty(context, value) is .Some(ty)) {
+      if (ty is .Closure { lambda: lambda, parameters: _, result: _, generics: _ }) {
+        let captures = this.captures(context, project, types, lambda);
+
+        for (let capture in captures) {
+          if (!capture.owned) {
+            let name: String = "`{capture.name}`";
+
+            if (Slice.contains(borrowed, name.clone())) {
+              Vec.push(mut lent, move name);
+            }
+          }
+        }
+      }
+    }
+
+    let range = this.range(project, value);
+
+    if (Vec.len(lent) > 0 && Vec.len(lent) == Vec.len(borrowed)) {
+      let kept = joinNames(lent);
+      this.report("O0005", "a closure that runs on another thread cannot keep {kept}: the function only borrows it; take it as a `move` parameter", move range);
+    }
+    else if (Vec.len(borrowed) > 0) {
+      let kept = joinNames(borrowed);
+      this.report("O0005", "a closure that runs on another thread cannot keep {kept}; capture by `move` instead", move range);
+    }
+  }
+
+  // What the closure `value` keeps that borrows: its borrowed captures, a
+  // partial application's borrowed arguments, or the loans a closure local
+  // holds.
+  let closureBorrows(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, value: Expression): Vec<String> {
+    let mut borrowed: Vec<String> = Vec.new();
+    let .Some(ty) = this.ty(context, value) else { return borrowed; };
+    let .Closure { lambda: lambda, parameters: _, result: _, generics: _ } = ty else { return borrowed; };
+    let captures = this.captures(context, project, types, lambda);
+    let uses = captureUses(captures);
+    let mut index: usize = 0;
+
+    while (index < Vec.len(captures)) {
+      let capture: View<Capture> = captures[index];
+      let used: View<Expression> = uses[index];
+      index = index + 1;
+      let borrows = capture.kind is .Borrow || capture.kind is .BorrowMutable || Option.isSome(this.referenceLocal(context, project, types, used));
+
+      if (borrows) {
+        Vec.push(mut borrowed, "`{capture.name}`");
+      }
+    }
+
+    if (partialArguments(value) is .Some(arguments)) {
+      if (Option.isSome(this.borrowedReceiver(context, project, types, value))) {
+        Vec.push(mut borrowed, String.from("its borrowed receiver"));
+      }
+
+      let mut at: usize = 0;
+
+      while (at < Vec.len(arguments)) {
+        if (this.isBorrowedArgument(context, arguments[at])) {
+          Vec.push(mut borrowed, String.from("a borrowed argument"));
+        }
+
+        at = at + 1;
+      }
+    }
+
+    if (Vec.len(borrowed) == 0 && this.holdsLoans(context, project, types, value)) {
+      Vec.push(mut borrowed, String.from("a borrow it holds"));
+    }
+
+    return borrowed;
+  }
+
+  // Whether the closure local `value` holds a loan.
+  let holdsLoans(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, value: Expression): bool {
+    if (this.closureLocal(context, project, types, value) is .Some(local)) {
+      if (OrderedMap.get(this.loansOf, local) is .Some(loans)) {
+        return Vec.len(loans) > 0;
+      }
+    }
+
+    return false;
+  }
+
+  // Whether `expression` is a boxed callable, `Box<dyn Fn(..)>` or a box of
+  // a closure or function.
+  let isBoxedCallable(this, context: OwnershipContext, expression: Expression): bool {
+    if (this.ty(context, expression) is .Some(ty)) {
+      if (boxArguments(ty) is .Some(arguments)) {
+        if (Vec.get(arguments, 0) is .Some(first)) {
+          return first is .Closure { lambda: _, parameters: _, result: _, generics: _ } || first is .DynamicFunction { parameters: _, result: _, effects: _, capabilities: _ } || first is .Function { parameters: _, result: _ };
+        }
+      }
+    }
+
+    return false;
+  }
+
+  // The captures of the lambda `lambda`, with the type checker's kinds.
+  let captures(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, lambda: NodeKey): Vec<Capture> {
+    let mut found: Vec<Capture> = Vec.new();
+
+    if (OrderedMap.get(types.captures, lambda) is .Some(list)) {
+      for (let capture in list) {
+        Vec.push(mut found, copyCapture(capture));
+      }
+
+      return found;
+    }
+
+    if (OrderedMap.get(project.captures, lambda) is .Some(list)) {
+      for (let capture in list) {
+        Vec.push(mut found, copyCapture(capture));
+      }
+    }
+
+    return found;
+  }
+
+  // Whether `argument` is a borrow or a reference.
+  let isBorrowedArgument(this, context: OwnershipContext, argument: Expression): bool {
+    return Option.isSome(borrowOperand(argument)) || this.isReference(context, argument);
+  }
+
+  // What a lambda borrowed for one call lends it: a loan for each borrowed
+  // capture, issued with the call's other loans, and the loans of each
+  // captured reference, kept live until the call.
+  let lendCaptures(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, lambda: Expression, mut pending: Vec<(Place, bool, SourceRange, Option<NodeKey>)>, mut lent: Vec<NodeKey>): unit {
+    let captures = this.captures(context, project, types, this.key(lambda.id));
+    let uses = captureUses(captures);
+    let lambdaRange = this.range(project, lambda);
+    let mut index: usize = 0;
+
+    while (index < Vec.len(captures)) {
+      let capture: View<Capture> = captures[index];
+      let used: View<Expression> = uses[index];
+      index = index + 1;
+      let source = this.referenceLocal(context, project, types, used);
+
+      if (source is .Some(found)) {
+        Vec.push(mut lent, found);
+
+        // Through a `&mut`, the lambda reaches its target the way the
+        // capture does, like an argument the call reborrows.
+        if (this.capturedReborrow(context, capture, used) is .Some(mutable)) {
+          if (this.targetPlace(context, project, types, used) is .Some(pair)) {
+            if (pair is (place, through)) {
+              Vec.push(mut pending, (place.clone(), mutable, lambdaRange.clone(), through.clone()));
+            }
+          }
+        }
+      }
+      else {
+        this.lendCapturedPlace(context, project, types, capture, used, lambdaRange.clone(), mut pending, mut lent);
+      }
+    }
+  }
+
+  // A capture that borrows a place the lambda names directly.
+  let lendCapturedPlace(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, capture: Capture, used: Expression, lambdaRange: SourceRange, mut pending: Vec<(Place, bool, SourceRange, Option<NodeKey>)>, mut lent: Vec<NodeKey>): unit {
+    let mut lends = false;
+    let mut mutable = false;
+
+    if (capture.kind is .Borrow) {
+      lends = true;
+    }
+    else if (capture.kind is .BorrowMutable) {
+      lends = true;
+      mutable = true;
+    }
+
+    if (lends) {
+      if (this.borrowPlace(context, project, types, used) is .Some(pair)) {
+        if (pair is (place, through)) {
+          if (through is .Some(via)) {
+            Vec.push(mut lent, via);
+          }
+
+          Vec.push(mut pending, (place.clone(), mutable, lambdaRange.clone(), through.clone()));
+        }
+      }
+    }
+  }
+
+  // Whether a lambda reborrows the target of a captured `&mut` reference,
+  // and mutably: `None` for a shared reference or a capture that copies or
+  // moves it.
+  let capturedReborrow(this, context: OwnershipContext, capture: Capture, used: Expression): Option<bool> {
+    if (!this.isMutableReference(context, used)) {
+      return Option.None;
+    }
+
+    if (capture.kind is .Borrow) {
+      return Option.Some(false);
+    }
+
+    if (capture.kind is .BorrowMutable) {
+      return Option.Some(true);
+    }
+
+    return Option.None;
+  }
+
+  // A closure bound to `owner` holds a loan on each place it borrows, so
+  // the borrow lasts while the closure is used (02 §06.01 rule 5).
+  let holdCaptures(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, owner: NodeKey, lambda: Expression): unit {
+    let captures = this.captures(context, project, types, this.key(lambda.id));
+    let uses = captureUses(captures);
+    let mut index: usize = 0;
+
+    while (index < Vec.len(captures)) {
+      let capture: View<Capture> = captures[index];
+      let used: View<Expression> = uses[index];
+      index = index + 1;
+
+      if (this.borrowedParameter(context, project, types, used) is .Some(parameter)) {
+        if (!OrderedMap.contains(this.capturedParameters, owner)) {
+          OrderedMap.insert(mut this.capturedParameters, owner, OrderedSet.new());
+        }
+
+        if (OrderedMap.getMut(mut this.capturedParameters, owner) is .Some(held)) {
+          OrderedSet.insert(mut held, parameter);
+        }
+      }
+
+      let source = this.referenceLocal(context, project, types, used);
+
+      if (source is .Some(found)) {
+        // A captured reference, copied, moved or borrowed, lends its own
+        // loans (and its parameter, for a returned box). Through a `&mut`,
+        // the closure also holds its target the way the capture reaches it.
+        this.alias(owner, found);
+
+        if (this.capturedReborrow(context, capture, used) is .Some(mutable)) {
+          if (this.targetPlace(context, project, types, used) is .Some(pair)) {
+            if (pair is (place, through)) {
+              let range = this.range(project, used);
+              this.bindLoan(owner, place.clone(), mutable, range.clone(), through.clone());
+            }
+          }
+        }
+      }
+      else {
+        let mut lends = false;
+        let mut mutable = false;
+
+        if (capture.kind is .Borrow) {
+          lends = true;
+        }
+        else if (capture.kind is .BorrowMutable) {
+          lends = true;
+          mutable = true;
+        }
+
+        if (lends) {
+          if (this.borrowPlace(context, project, types, used) is .Some(pair)) {
+            if (pair is (place, through)) {
+              let range = this.range(project, used);
+              this.bindLoan(owner, place.clone(), mutable, range.clone(), through.clone());
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// A capture rebuilt from its fields: `Capture` implements no `Clone`.
+let copyCapture(capture: Capture): Capture {
+  return Capture { name: capture.name.clone(); kind: capture.kind; range: capture.range.clone(); reference: capture.reference; declaration: capture.declaration; owned: capture.owned };
+}

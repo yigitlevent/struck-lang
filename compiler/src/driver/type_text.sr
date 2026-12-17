@@ -5,14 +5,7 @@
 // The entries of `types` as lines, split in two: those that name one of
 // the project's own modules, and the rest.
 export let typecheckSections(resolved: ResolvedProject, types: TypeCheckOutput): (String, String) {
-  let mut lines = Lines { ownIds: OrderedSet.new(); ownPaths: OrderedSet.new(); own: String.new(); core: String.new() };
-
-  for (let module in resolved.modules) {
-    if (!module.sourcePath.startsWith("<core>/")) {
-      let _ = OrderedSet.insert(mut lines.ownIds, "{u32.from(module.id)}");
-      let _ = OrderedSet.insert(mut lines.ownPaths, strings(module.modulePath));
-    }
-  }
+  let mut lines = newLines(resolved);
 
   line(mut lines, "broken", brokenText(types.broken));
 
@@ -218,6 +211,251 @@ export let typecheckSections(resolved: ResolvedProject, types: TypeCheckOutput):
   }
 
   return (lines.own.clone(), lines.core.clone());
+}
+
+// No lines yet, and the project's own modules by id and by path.
+let newLines(resolved: ResolvedProject): Lines {
+  let mut lines = Lines { ownIds: OrderedSet.new(); ownPaths: OrderedSet.new(); own: String.new(); core: String.new() };
+
+  for (let module in resolved.modules) {
+    if (!module.sourcePath.startsWith("<core>/")) {
+      let _ = OrderedSet.insert(mut lines.ownIds, "{u32.from(module.id)}");
+      let _ = OrderedSet.insert(mut lines.ownPaths, strings(module.modulePath));
+    }
+  }
+
+  return lines;
+}
+
+// The entries of the ownership pass's `safety` as lines, split as
+// `typecheckSections` splits them; the safety facts, the parallel loops and
+// the index facts are the project's alone.
+export let ownershipSections(resolved: ResolvedProject, safety: SafetyAnalysis): (String, String) {
+  let mut lines = newLines(resolved);
+
+  for (let fact in safety.facts) {
+    ownLine(mut lines, "facts", safetyFactText(fact));
+  }
+
+  for (let entry in OrderedMap.entries(safety.drops)) {
+    let mut parts: Vec<String> = Vec.new();
+
+    for (let pair in entry.value) {
+      if (pair is (dropped, range)) {
+        Vec.push(mut parts, "({droppedText(dropped)}, {rangeText(range)})");
+      }
+    }
+
+    line(mut lines, "drops", "{nodeKey(entry.key)} {list(parts)}");
+  }
+
+  for (let drop in safety.localDrops) {
+    line(mut lines, "local_drops", localDropText(drop));
+  }
+
+  for (let key in OrderedSet.items(safety.calledOnce)) {
+    line(mut lines, "called_once", nodeKey(key));
+  }
+
+  for (let accepted in safety.parallelLoops) {
+    ownLine(mut lines, "parallel_loops", parallelLoopText(accepted));
+  }
+
+  for (let entry in OrderedMap.entries(safety.resultSources)) {
+    let mut parts: Vec<String> = Vec.new();
+
+    for (let index in entry.value) {
+      Vec.push(mut parts, "{index}");
+    }
+
+    line(mut lines, "result_sources", "{symbolKey(entry.key)} {list(parts)}");
+  }
+
+  for (let fact in safety.indexDisjointness) {
+    ownLine(mut lines, "index_disjointness", disjointnessText(fact));
+  }
+
+  for (let entry in OrderedMap.entries(safety.methodFields)) {
+    line(mut lines, "method_fields", "{symbolKey(entry.key)} {fieldUseText(entry.value)}");
+  }
+
+  return (lines.own.clone(), lines.core.clone());
+}
+
+// Adds the line `field entry` to the project's section.
+let ownLine(mut lines: Lines, field: str, entry: String): unit {
+  String.push(mut lines.own, "{field} {entry}\n");
+}
+
+let safetyFactText(fact: SafetyFact): String {
+  let mut place = String.from("None");
+
+  if (fact.place is .Some(info)) {
+    place = "Some(PlaceInfo \{ root: {placeRootText(info.root)}, projections: {placeProjectionsText(info.projections)} })";
+  }
+
+  let mut kind = String.from("None");
+
+  if (fact.referenceKind is .Some(reference)) {
+    kind = "Some({referenceKindText(reference)})";
+  }
+
+  let mut lifetime = String.from("None");
+
+  if (fact.lifetime is .Some(region)) {
+    lifetime = "Some({lifetimeText(region)})";
+  }
+
+  let mut related: Vec<String> = Vec.new();
+
+  for (let range in fact.related) {
+    Vec.push(mut related, rangeText(range));
+  }
+
+  return "SafetyFact \{ range: {rangeText(fact.range)}, place: {place}, operation: {safetyOperationText(fact.operation)}, state: {ownershipStateText(fact.state)}, reference_kind: {kind}, lifetime: {lifetime}, related: {list(related)} }";
+}
+
+let placeRootText(root: PlaceRoot): String {
+  match (root) {
+    | Local { name, declaration } => { return "Local \{ name: {debugString(name)}, declaration: {rangeText(declaration)} }"; }
+    | Global { module, name } => { return "Global \{ module: {debugString(module)}, name: {debugString(name)} }"; }
+    | Temporary { range } => { return "Temporary \{ range: {rangeText(range)} }"; }
+  };
+}
+
+let placeProjectionsText(projections: Vec<PlaceProjection>): String {
+  let mut parts: Vec<String> = Vec.new();
+
+  for (let projection in projections) {
+    if (projection is .Field { name }) {
+      Vec.push(mut parts, "Field \{ name: {debugString(name)} }");
+    }
+    else if (projection is .DynamicIndex) {
+      Vec.push(mut parts, String.from("DynamicIndex"));
+    }
+    else {
+      Vec.push(mut parts, String.from("Deref"));
+    }
+  }
+
+  return list(parts);
+}
+
+let safetyOperationText(operation: SafetyOperation): str {
+  match (operation) {
+    | Initialize => { return "Initialize"; }
+    | Read => { return "Read"; }
+    | Move => { return "Move"; }
+    | Write => { return "Write"; }
+    | Reinitialize => { return "Reinitialize"; }
+    | BorrowShared => { return "BorrowShared"; }
+    | BorrowMutable => { return "BorrowMutable"; }
+    | Reborrow => { return "Reborrow"; }
+    | ReturnBorrow => { return "ReturnBorrow"; }
+    | EndBorrow => { return "EndBorrow"; }
+    | Destroy => { return "Destroy"; }
+    | Allocate => { return "Allocate"; }
+    | DynamicCall => { return "DynamicCall"; }
+    | BoundsCheck => { return "BoundsCheck"; }
+    | UnsafeImpl => { return "UnsafeImpl"; }
+  };
+}
+
+let ownershipStateText(state: OwnershipState): str {
+  match (state) {
+    | Uninitialized => { return "Uninitialized"; }
+    | Initialized => { return "Initialized"; }
+    | Moved => { return "Moved"; }
+    | PartiallyMoved => { return "PartiallyMoved"; }
+    | BorrowedShared => { return "BorrowedShared"; }
+    | BorrowedMutable => { return "BorrowedMutable"; }
+    | Conflicted => { return "Conflicted"; }
+    | Unknown => { return "Unknown"; }
+  };
+}
+
+let referenceKindText(kind: SafetyReferenceKind): str {
+  match (kind) {
+    | Shared => { return "Shared"; }
+    | Mutable => { return "Mutable"; }
+  };
+}
+
+let lifetimeText(region: LifetimeRegion): String {
+  match (region) {
+    | Parameter { index } => { return "Parameter \{ index: {index} }"; }
+    | LastUse { range } => { return "LastUse \{ range: {rangeText(range)} }"; }
+    | LexicalScope { range } => { return "LexicalScope \{ range: {rangeText(range)} }"; }
+    | Call { range } => { return "Call \{ range: {rangeText(range)} }"; }
+    | Temporary { range } => { return "Temporary \{ range: {rangeText(range)} }"; }
+  };
+}
+
+let droppedText(dropped: Dropped): String {
+  match (dropped) {
+    | Value { ty } => { return "Value({typeText(ty)})"; }
+    | Destructor { key } => { return "Destructor({symbolKey(key)})"; }
+  };
+}
+
+let dropStateText(state: DropState): str {
+  match (state) {
+    | Whole => { return "Whole"; }
+    | Partial => { return "Partial"; }
+    | Moved => { return "Moved"; }
+  };
+}
+
+let localDropText(drop: FlowLocalDrop): String {
+  let (path, start) = drop.declaredAt.clone();
+  return "LocalDrop \{ name: {debugString(drop.name)}, declaration: {nodeKey(drop.declaration)}, declared_at: ({debugString(path)}, {start}), state: {dropStateText(drop.state)} }";
+}
+
+let parallelLoopText(accepted: ParallelLoop): String {
+  let mut parts: Vec<String> = Vec.new();
+
+  for (let pair in accepted.places) {
+    if (pair is (place, rule)) {
+      Vec.push(mut parts, "({debugString(place)}, {debugString(rule)})");
+    }
+  }
+
+  return "ParallelLoop \{ range: {rangeText(accepted.range)}, places: {list(parts)} }";
+}
+
+let disjointnessText(fact: DisjointnessFact): String {
+  let proof = if (fact.proof is .Proven) { "Proven" } else { "Unknown" };
+  let mut pattern = String.from("None");
+
+  if (fact.pattern is .Some(listed)) {
+    pattern = "Some({indexesPatternText(listed)})";
+  }
+
+  return "DisjointnessFact \{ range: {rangeText(fact.range)}, other: {rangeText(fact.other)}, proof: {proof}, pattern: {pattern}, evidence: {debugString(fact.evidence)} }";
+}
+
+let indexesPatternText(pattern: IndexesPattern): str {
+  match (pattern) {
+    | DistinctConstants => { return "DistinctConstants"; }
+    | ConstantOffset => { return "ConstantOffset"; }
+    | SplitRanges => { return "SplitRanges"; }
+    | GuardedInequality => { return "GuardedInequality"; }
+  };
+}
+
+// `{"a": Reach { .. }}`, as Rust prints a map.
+let reachesText(reaches: OrderedMap<String, Reach>): String {
+  let mut parts: Vec<String> = Vec.new();
+
+  for (let entry in OrderedMap.entries(reaches)) {
+    Vec.push(mut parts, "{debugString(entry.key)}: Reach \{ range: {rangeText(entry.value.range)}, through: {optionalString(entry.value.through)} }");
+  }
+
+  return set(parts);
+}
+
+let fieldUseText(uses: FieldUse): String {
+  return "FieldUse \{ reads: {reachesText(uses.reads)}, writes: {reachesText(uses.writes)}, whole: {optionalString(uses.whole)} }";
 }
 
 // Adds the line `field entry` to its section.

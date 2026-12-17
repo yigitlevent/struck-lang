@@ -387,43 +387,8 @@ pub fn typecheck_text(root: &std::path::Path) -> String {
     let mut resolved = resolve_project(&project);
     let mut types = crate::typecheck::check_types(&resolved);
     crate::typecheck::elaborate::elaborate(&mut resolved, &mut types);
-    // An entry is the project's own when it names one of the project's
-    // modules, by id or by path; the rest is the same in every project.
-    let own_ids: std::collections::BTreeSet<String> = resolved
-        .modules
-        .iter()
-        .filter(|module| !module.source_path.starts_with("<core>/"))
-        .map(|module| module.id.0.to_string())
-        .collect();
-    let own_paths: std::collections::BTreeSet<String> = resolved
-        .modules
-        .iter()
-        .filter(|module| !module.source_path.starts_with("<core>/"))
-        .map(|module| format!("{:?}", module.module_path))
-        .collect();
-    let names_own = |entry: &str| {
-        let ids = entry.match_indices("ModuleId(").any(|(at, marker)| {
-            let rest = &entry[at + marker.len()..];
-            rest.find(')')
-                .is_some_and(|end| own_ids.contains(&rest[..end]))
-        });
-        let paths = entry.match_indices("module: [").any(|(at, _)| {
-            let rest = &entry[at + "module: ".len()..];
-            rest.find(']')
-                .is_some_and(|end| own_paths.contains(&rest[..=end]))
-        });
-        ids || paths
-    };
-    let mut own = String::new();
-    let mut core = String::new();
-    let mut line = |field: &str, entry: String| {
-        let section = if names_own(&entry) {
-            &mut own
-        } else {
-            &mut core
-        };
-        writeln!(section, "{field} {entry}").unwrap();
-    };
+    let mut sections = Sections::new(&resolved);
+    let mut line = |field: &str, entry: String| sections.line(field, entry);
     macro_rules! by_key {
         ($field:ident) => {
             for (key, value) in &types.$field {
@@ -515,9 +480,132 @@ pub fn typecheck_text(root: &std::path::Path) -> String {
         )
         .unwrap();
     }
-    text.push_str(&own);
-    writeln!(text, "prelude {} {}", core.lines().count(), checksum(&core)).unwrap();
+    sections.write(&mut text);
     for diagnostic in &types.diagnostics {
+        diagnostic_text(&mut text, diagnostic);
+    }
+    text
+}
+
+/// A stage's entries as lines, split in two: those that name one of the
+/// project's modules, by id or by path, and the rest, which are the same in
+/// every project and are written as their line count and checksum.
+struct Sections {
+    own_ids: std::collections::BTreeSet<String>,
+    own_paths: std::collections::BTreeSet<String>,
+    own: String,
+    core: String,
+}
+
+impl Sections {
+    fn new(resolved: &crate::resolver::ResolvedProject) -> Self {
+        let own_modules = || {
+            resolved
+                .modules
+                .iter()
+                .filter(|module| !module.source_path.starts_with("<core>/"))
+        };
+        Self {
+            own_ids: own_modules()
+                .map(|module| module.id.0.to_string())
+                .collect(),
+            own_paths: own_modules()
+                .map(|module| format!("{:?}", module.module_path))
+                .collect(),
+            own: String::new(),
+            core: String::new(),
+        }
+    }
+
+    fn names_own(&self, entry: &str) -> bool {
+        let ids = entry.match_indices("ModuleId(").any(|(at, marker)| {
+            let rest = &entry[at + marker.len()..];
+            rest.find(')')
+                .is_some_and(|end| self.own_ids.contains(&rest[..end]))
+        });
+        let paths = entry.match_indices("module: [").any(|(at, _)| {
+            let rest = &entry[at + "module: ".len()..];
+            rest.find(']')
+                .is_some_and(|end| self.own_paths.contains(&rest[..=end]))
+        });
+        ids || paths
+    }
+
+    /// Adds the line `field entry` to its section.
+    fn line(&mut self, field: &str, entry: String) {
+        use std::fmt::Write;
+        let section = if self.names_own(&entry) {
+            &mut self.own
+        } else {
+            &mut self.core
+        };
+        writeln!(section, "{field} {entry}").unwrap();
+    }
+
+    /// Adds the line `field entry` to the project's section.
+    fn own_line(&mut self, field: &str, entry: String) {
+        use std::fmt::Write;
+        writeln!(self.own, "{field} {entry}").unwrap();
+    }
+
+    /// The project's lines, then the rest as `prelude <lines> <checksum>`.
+    fn write(&self, text: &mut String) {
+        use std::fmt::Write;
+        text.push_str(&self.own);
+        writeln!(
+            text,
+            "prelude {} {}",
+            self.core.lines().count(),
+            checksum(&self.core)
+        )
+        .unwrap();
+    }
+}
+
+/// The text of the ownership pass's output for the project at `root`
+/// (04 §11.01.01): each entry of its analysis as one line, `field` and the
+/// entry in Rust's debug form, then its diagnostics. The entries that name
+/// none of the project's modules are their line count and checksum; the
+/// safety facts are the project's alone.
+pub fn ownership_text(root: &std::path::Path) -> String {
+    use crate::resolver::resolve_project;
+    let project = match crate::project::load_project(root) {
+        Ok(project) => project,
+        Err(error) => return format!("error {} {}\n", error.code(), quoted(&error.to_string())),
+    };
+    let mut resolved = resolve_project(&project);
+    let mut types = crate::typecheck::check_types(&resolved);
+    crate::typecheck::elaborate::elaborate(&mut resolved, &mut types);
+    let lookups = crate::ownership::Lookups::new(&resolved, &types);
+    let safety = crate::ownership::analyze_safety(&lookups);
+    let mut sections = Sections::new(&resolved);
+    for fact in &safety.facts {
+        sections.own_line("facts", format!("{fact:?}"));
+    }
+    for (key, drops) in &safety.drops {
+        sections.line("drops", format!("{key:?} {drops:?}"));
+    }
+    for drop in &safety.local_drops {
+        sections.line("local_drops", format!("{drop:?}"));
+    }
+    for key in &safety.called_once {
+        sections.line("called_once", format!("{key:?}"));
+    }
+    for parallel in &safety.parallel_loops {
+        sections.own_line("parallel_loops", format!("{parallel:?}"));
+    }
+    for (key, sources) in &safety.result_sources {
+        sections.line("result_sources", format!("{key:?} {sources:?}"));
+    }
+    for fact in &safety.index_disjointness {
+        sections.own_line("index_disjointness", format!("{fact:?}"));
+    }
+    for (key, fields) in &safety.method_fields {
+        sections.line("method_fields", format!("{key:?} {fields:?}"));
+    }
+    let mut text = String::new();
+    sections.write(&mut text);
+    for diagnostic in &safety.diagnostics {
         diagnostic_text(&mut text, diagnostic);
     }
     text

@@ -40,6 +40,8 @@ type FlowLoops = {
 // A named local at one of its drops.
 type FlowLocalDrop = {
   pub name: String;
+  // The node that declares it: two bindings of one name are two locals.
+  pub declaration: NodeKey;
   // Where the local is declared: `(path, startByte)`.
   pub declaredAt: (String, u32);
   pub state: DropState;
@@ -81,12 +83,94 @@ type Analyzer = {
 
 // Where an op runs. Rust borrows the locals live there (before the op and
 // after it), the loans a lambda inherited and the loops of the body
-// (`&'p BTreeSet<NodeKey>`, `&'p Loops`); here the methods take those as
-// parameters (`live: OrderedSet<NodeKey>`, `after: OrderedSet<NodeKey>`,
-// `pinned: OrderedSet<LoanId>`, `loops: Option<FlowLoops>`).
+// (`&'p BTreeSet<NodeKey>`, `&'p Loops`); here the locals and the inherited
+// loans are copies in the point, and the methods take the loops as a
+// parameter (`loops: FlowLoops`), with `hasLoops` saying whether they are
+// known yet (they are once the fixpoint is; until then a per-iteration proof
+// holds).
 type Point = {
   // Whether to report.
   report: bool;
   body: BodyId;
   block: BlockId;
+  // The locals live before the op and after it.
+  live: Live;
+  // The loans a lambda inherited, live throughout its body.
+  pinned: OrderedSet<LoanId>;
+  hasLoops: bool;
+}
+
+impl FlowState = {
+  // Joins `other` into `this`; returns whether `this` changed.
+  let join(mut this, other: FlowState): bool;
+}
+
+// Every method that reads the project takes the same six parameters: the
+// ownership context, the resolved project, the checker's output, the graph,
+// and the module and function the graph lowers (the index prover's inputs).
+impl Analyzer = {
+  let new(hasProver: bool): Analyzer;
+  let runFunction(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, graph: Graph, module: ResolvedModule, function: Function): unit;
+  let run(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, graph: Graph, module: ResolvedModule, function: Function, body: BodyId, move entry: FlowState, pinned: OrderedSet<LoanId>): unit;
+  // An `end_borrow` fact for each loan whose references `op` uses for the
+  // last time: none of them is live after it, on any path. A loan held
+  // through a loop that outlives the loop has no such use, and a lambda's
+  // body ends none of its enclosing function's loans.
+  let endAtLastUse(mut this, graph: Graph, op: Op, state: FlowState, live: Live, outer: OrderedSet<LoanId>): unit;
+  let step(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, graph: Graph, module: ResolvedModule, function: Function, op: Op, mut state: FlowState, point: Point, loops: FlowLoops): unit;
+  // A match on a place reads which case it holds: a use only if the place
+  // or one it is part of was moved.
+  let inspect(mut this, types: TypeCheckOutput, mut state: FlowState, point: Point, place: Place, range: SourceRange): unit;
+  // Whether the live `loan` and the later borrow or access at `range`,
+  // reached `through` a reference or not, are index projections the prover
+  // shows distinct (07 §16.03).
+  let indexDisjoint(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, graph: Graph, module: ResolvedModule, function: Function, loan: LoanId, range: SourceRange, through: Option<NodeKey>, point: Point, loops: FlowLoops): bool;
+  // The borrows to compare for a borrow or access at `range`: itself when it
+  // is an index projection, else, reached through a reference, the borrows
+  // the reference holds, each with its loan.
+  let origins(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, graph: Graph, module: ResolvedModule, function: Function, range: SourceRange, through: Option<NodeKey>, own: Option<LoanId>): Vec<(SourceRange, Option<LoanId>)>;
+  let isIndexPlace(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, function: Function, range: SourceRange): bool;
+  let compare(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, function: Function, other: SourceRange, later: SourceRange): Option<Comparison>;
+  // The fact for one comparison at `point`: a per-iteration proof is unknown
+  // inside a lambda, or when one of `loans` is carried to the next iteration
+  // of a loop around it or around `point`.
+  let decide(this, comparison: Comparison, later: SourceRange, other: SourceRange, loans: Vec<Option<LoanId>>, point: Point, loops: FlowLoops): DisjointnessFact;
+  // Records what `state` says of the local `place` where it is dropped.
+  let localDrop(mut this, state: FlowState, place: Place): unit;
+  let usePlace(mut this, types: TypeCheckOutput, mut state: FlowState, point: Point, place: Place, range: SourceRange, moving: bool): unit;
+  // Checks an access to `place` against the live loans. `conflictsAs`
+  // decides what conflicts; `reportedAs` names the access in the diagnostic
+  // and fact. Returns whether it conflicts.
+  let checkAccess(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, graph: Graph, module: ResolvedModule, function: Function, state: FlowState, point: Point, loops: FlowLoops, place: Place, conflictsAs: BorrowAccess, reportedAs: BorrowAccess, through: Option<NodeKey>, range: SourceRange): bool;
+  // Adds an O0004 unless one for the same loan already covers its range; one
+  // it covers is replaced.
+  let pushConflict(mut this, move diagnostic: Diagnostic): unit;
+  // A local whose scope ends while a live reference or container declared
+  // outside the scope still borrows it would leave that holder dangling:
+  // O0004.
+  let droppedWhileBorrowed(mut this, graph: Graph, state: FlowState, point: Point, place: Place, range: SourceRange): unit;
+  let reportActivationConflict(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, graph: Graph, module: ResolvedModule, function: Function, state: FlowState, point: Point, loops: FlowLoops, loan: LoanId, later: Vec<LoanId>): unit;
+  // Gives the O0004 at a field a method call lends its own message, which
+  // names the method and the field, and the method's use of the field as a
+  // related location (02 §06.01.08).
+  let annotate(mut this, graph: Graph, loan: LoanId): unit;
+  // Issues `loan` unless its place is moved or the borrow conflicts.
+  let borrow(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, graph: Graph, module: ResolvedModule, function: Function, mut state: FlowState, point: Point, loops: FlowLoops, loan: LoanId): unit;
+  let reinitialize(mut this, mut state: FlowState, point: Point, place: Place, range: SourceRange): unit;
+  // Emits deterministic destruction facts for an owned value at scope exit:
+  // the destructor body first (if declared, linked as a related range), then
+  // the fields in reverse initialization order, recursively. Moved fields
+  // are skipped because their destruction obligation transferred to their
+  // new owner.
+  //
+  // `visiting` holds the record types of the fields being torn down around
+  // this one. A type met again is infinitely sized (already `T0030` on its
+  // declaration) and is not expanded further.
+  //
+  // Each value is also listed in `dropped`, whole unless it is partially
+  // moved; `counted` says an enclosing value was listed whole.
+  let teardown(mut this, context: OwnershipContext, types: TypeCheckOutput, place: Place, range: SourceRange, ty: Option<Type>, state: FlowState, mut visiting: Vec<SymbolKey>, counted: bool): unit;
+  // One field of a record being torn down: a record is torn down in turn,
+  // anything else is a single destroy obligation.
+  let teardownField(mut this, context: OwnershipContext, types: TypeCheckOutput, owner: SymbolKey, argumentMap: UnorderedMap<NodeKey, Type>, fieldPlace: Place, rawType: Option<Type>, range: SourceRange, state: FlowState, mut visiting: Vec<SymbolKey>, counted: bool): unit;
 }

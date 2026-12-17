@@ -1,0 +1,192 @@
+import driver:test_helpers(analyzeSource, checkSource, codes);
+import ownership:test_helpers(checked, countCode, operatorDiagnostics, payloadMoves);
+
+let dynShapesTypes(): str {
+  return "type Circle = \{ radius: f32; } type Counter = \{ count: i32; }@dyn trait Shape2d = \{ let area(this): f32; }@dyn trait Step = \{ let step(mut this): i32; }impl Circle = \{ when Shape2d; }impl Counter = \{ when Step; }";
+}
+
+let dynShapes(): str {
+  return "impl Circle = \{ when Shape2d \{ let area(this) \{ return this.radius; } } }impl Counter = \{ when Step \{ let step(this) \{ this.count = this.count + 1; return this.count; } } }";
+}
+
+test "rejectsMovingNonCopyModuleValues" {
+  let diagnostics = checkSource(
+    "type Bin = \{ value: i32; }",
+    "let SHARED_BOX: Bin = Bin \{ value: 1; };let consume(move value: Bin) \{ }let main() \{ consume(SHARED_BOX); }",
+  );
+  assert(countCode(diagnostics, "O0003") >= 1);
+}
+
+test "acceptsCopyingAValueOfACopyBoundedTypeParameter" {
+  let diagnostics = checkSource(
+    "",
+    "let keep<T>(move value: T): T \{ return value; }let twice<T: Copy>(value: T): T \{ let first = keep(value); return keep(value); }",
+  );
+  assert(Vec.len(diagnostics) == 0);
+}
+
+// 02 §06.01 rule 5: a returned `Box<dyn Fn>` that captures a borrow keeps
+// its source borrowed while the caller uses it.
+test "acceptsAReturnedBoxDynFnCapturingABorrow" {
+  let used = checked("let reader(b: Bin): Box<dyn Fn() -> i32> \{ return Box.new(() => \{ return b.value; }); }let main() \{ let mut bin = Bin \{ value: 1; }; let read = reader(bin); read(); bin.value = 2; }");
+  assert(Vec.len(used) == 0);
+  let owned = checked("let counter(start: i32): Box<dyn Fn() -> i32> \{ return Box.new(move () => \{ return start; }); }");
+  assert(Vec.len(owned) == 0);
+  let local = checked("let reader(): Box<dyn Fn() -> i32> \{ let bin = Bin \{ value: 1; }; return Box.new(() => \{ return bin.value; }); }");
+  // A returned closure moves the locals it captures (02 §06.01.06 "Modes").
+  assert(Vec.len(local) == 0);
+}
+
+// The caller holds what the returned box borrows, as long as it uses it.
+test "rejectsMutatingASourceWhileABoxDynFnBorrowingItIsLive" {
+  let bodies: Array<str, 4> = [
+    "let reader(b: Bin): Box<dyn Fn() -> i32> \{ return Box.new(() => \{ return b.value; }); }let main() \{ let mut bin = Bin \{ value: 1; }; let read = reader(bin); bin.value = 2; read(); }",
+    "let main() \{ let mut bin = Bin \{ value: 1; }; let read = Box.new(() => \{ return bin.value; }); bin.value = 2; read(); }",
+    // Every constructor's box keeps its closure's borrows, the `try`
+    // forms inside their `Result` too.
+    "let main() \{ let mut bin = Bin \{ value: 1; }; let read = Box.tryNew(() => \{ return bin.value; }); bin.value = 2; let kept = read; }",
+    "let main() \{ let mut bin = Bin \{ value: 1; }; let arena = Arena.new(); let read: Box<dyn Fn() -> i32, Arena> = Box.newIn(() => \{ return bin.value; }, arena); bin.value = 2; read(); }",
+  ];
+
+  for (let body in bodies) {
+    let diagnostics = checked(body);
+    assert(countCode(diagnostics, "O0004") == 1);
+  }
+}
+
+// Every index and sub-slice of a `Vec`, `Array` or
+// `Slice` is a bounds check, recorded as a fact so the native backend can report the
+// ones it can't remove (02 §07.04). Iterating checks nothing.
+test "acceptsReportingEachIndexAndSubSliceAsABoundsCheck" {
+  let output = analyzeSource(
+    "",
+    "let main(): i32 \{ let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1);let a: Array<i32, 2> = Array.filled(0);let x = v[0]; v[0] = 4; let r: View<i32> = v[0]; let s: Slice<i32> = v[0..1]; let y = a[1];for (let e in v) \{ } for (let i in 0..2) \{ }return x + r + y + s[0]; }",
+  );
+  assert(Vec.len(output.diagnostics) == 0);
+  let mut checks: usize = 0;
+
+  for (let fact in output.facts) {
+    if (fact.operation is SafetyOperation.BoundsCheck) {
+      checks += 1;
+    }
+  }
+
+  assert(checks == 6);
+}
+
+// User types can't hold borrows (02 §06.01 rule 5): a `Box<dyn Fn>` that keeps
+// one can't be stored in a record, passed by value or assigned, where
+// nothing would track it.
+test "rejectsABorrowingBoxDynFnStoredPassedOrAssigned" {
+  let types = "type Bin = \{ value: i32; } type H = \{ f: Box<dyn Fn() -> i32>; }";
+  let source = "let take(move f: Box<dyn Fn() -> i32>) \{ }";
+  let bodies: Array<str, 3> = [
+    "let main() \{ let bin = Bin \{ value: 1; }; let f = Box.new(() => \{ return bin.value; }); take(move f); }",
+    "let keep(b: Bin): H \{ return H \{ f: Box.new(() => \{ return b.value; }) }; }",
+    "let main() \{ let bin = Bin \{ value: 1; }; let mut f: Box<dyn Fn() -> i32> = Box.new(move () => \{ return 1; });f = Box.new(() => \{ return bin.value; }); }",
+  ];
+
+  for (let body in bodies) {
+    let diagnostics = checkSource(types, "{source} {body}");
+    assert(countCode(diagnostics, "O0005") == 1);
+  }
+
+  let owned = checkSource(types, "{source} let main() \{ let h = H \{ f: Box.new(move () => \{ return 1; }); }; take(Box.new(move () => \{ return 2; })); }");
+  assert(Vec.len(owned) == 0);
+  // A lambda in a record field moves the locals it captures (03 §09.02).
+  let moved = checkSource(types, "{source} let main() \{ let bin = Bin \{ value: 1; }; let h = H \{ f: Box.new(() => \{ return bin.value; }); }; }");
+  assert(Vec.len(moved) == 0);
+}
+
+// A method called through a trait bound takes
+// `this` the trait's way.
+test "rejectsUsingAValueAfterAConsumingMethodCalledThroughABound" {
+  let diagnostics = checkSource(
+    "trait Spend = \{ let spend(move this: Self): i32; }",
+    "let twice<T: Spend>(move value: T): i32 \{ let first = value.spend(); return first + value.spend(); }",
+  );
+  assert(codes(diagnostics) == "O0001");
+}
+
+// A `&dyn Trait` borrows like any reference, and
+// each call through `dyn Trait` is a dynamic call.
+test "acceptsReportingEachCallThroughADynTraitAsADynamicCall" {
+  let output = analyzeSource(
+    dynShapesTypes(),
+    "{dynShapes()}let main(): f32 \{ let circle: Circle = \{ radius: 2.0; }; let mut counter: Counter = \{ count: 0; }; let shape: View<dyn Shape2d> = circle; let stepper: ViewMut<dyn Step> = counter; let n = stepper.step(); return shape.area() + circle.area(); }",
+  );
+  assert(Vec.len(output.diagnostics) == 0);
+  let mut dynamic: usize = 0;
+
+  for (let fact in output.facts) {
+    if (fact.operation is SafetyOperation.DynamicCall) {
+      dynamic += 1;
+    }
+  }
+
+  assert(dynamic == 2);
+}
+
+test "rejectsMutatingAValueADynTraitReferenceBorrows" {
+  let around = checkSource(
+    dynShapesTypes(),
+    "{dynShapes()}let main(): f32 \{ let mut circle: Circle = \{ radius: 2.0; }; let shape: View<dyn Shape2d> = circle; circle.radius = 3.0; return shape.area(); }",
+  );
+  assert(codes(around) == "O0004");
+}
+
+test "rejectsUsingAValueAnOperatorMoved" {
+  assert(codes(operatorDiagnostics("let main(move a: Vec2, move b: Vec2): Vec2 \{ let c = a + b; return a + c; }")) == "O0001");
+  assert(codes(operatorDiagnostics("let main(move a: Vec2): Vec2 \{ let b = -a; return a; }")) == "O0001");
+}
+
+// A user type with `impl Copy` is copied, not moved.
+test "acceptsReusingAValueOfACopyUserType" {
+  let diagnostics = checkSource(
+    "type Point = \{ x: i32; y: i32; } impl Point = \{ when Copy; }type Dir = | Up | Down; impl Dir = \{ when Copy; }",
+    "let main(p: Point, d: Dir): i32 \{ let q = p; let e = d; let f = d; let r: View<Point> = p; let s = r.x; return p.x + q.y + s; }",
+  );
+  assert(codes(diagnostics) == "");
+}
+
+test "rejectsReusingAValueOfAUserTypeWithoutCopy" {
+  let diagnostics = checkSource(
+    "type Point = \{ x: i32; y: i32; }",
+    "let main(move p: Point): i32 \{ let q = p; return p.x; }",
+  );
+  assert(codes(diagnostics) == "O0001");
+}
+
+test "acceptsAScrutineeAfterArmsThatBindRefOrCopyFields" {
+  let diagnostics = payloadMoves("let v: View<Holder> = h; match (v) \{ Full \{ bin: b, n } => \{ read(b); let m = n; } Empty => \{} };match (v) \{ Full \{ bin: b, n: _ } => \{ read(b); } Empty => \{} };let again = h;");
+  assert(Vec.len(diagnostics) == 0);
+}
+
+test "rejectsUsingAScrutineeAfterAnArmBoundItsWholePayload" {
+  let diagnostics = payloadMoves("match (h) \{ Full f => \{ let g = f; } Empty => \{} };let again = h;");
+  assert(countCode(diagnostics, "O0001") == 1);
+}
+
+test "rejectsACopyBindingOfANonCopyField" {
+  let diagnostics = payloadMoves("match (h) \{ Full \{ bin: copy b, n: copy m } => \{ take(move b); } Empty => \{} };");
+  assert(countCode(diagnostics, "O0007") == 1);
+}
+
+test "acceptsCopyingAnArrayOfCopyElements" {
+  // 02 §07: `Array<T, N>` is `Copy` when `T` is.
+  let diagnostics = checkSource(
+    "",
+    "let main(): i64 \{ let mut a: Array<i64, 4> = Array.filled(1); let b = a; a[0] = 5; return a[0] + b[0]; }",
+  );
+  assert(Vec.len(diagnostics) == 0);
+}
+
+// A default body is checked once, with `Self` a type that
+// is not `Copy`.
+test "rejectsADefaultBodyThatMovesThisTwice" {
+  let diagnostics = checkSource(
+    "trait Eat = \{ let eat(this: Self): i32; let eatTwice(move this: Self): i32 \{ let a = this; let b = this; return 1; } }",
+    "",
+  );
+  assert(countCode(diagnostics, "O0001") == 1);
+}

@@ -1,0 +1,821 @@
+import driver:test_helpers(analyzeRoot, analyzeSource, checkCodes, checkSource, codes, freshRoot, hasCode, writeFile);
+import ownership:test_helpers(boxSource, boxTypes, checked, countCode, pTypes, pickSource, pickTypes, tables);
+
+
+// A `mut this` receiver is a two-phase borrow (02 §06.01, rule 8): the
+// arguments may read the receiver.
+let counterTypes(): str {
+  return "type Counter = \{ value: i32; } impl Counter = \{ let add(mut this, amount: i32): unit; let get(this): i32; let bump(mut this): i32; }";
+}
+
+let counterSource(): str {
+  return "impl Counter = \{ let add(mut this, amount: i32) \{ this.value = this.value + amount; } let get(this): i32 \{ return this.value; } let bump(mut this): i32 \{ this.value = this.value + 1; return this.value; } }";
+}
+
+// Two-phase borrows for every `mut` argument (02 §06.01, rule 8).
+let slotTypes(): str {
+  return "type Bin = \{ value: i32; }";
+}
+
+let slotSource(): str {
+  return "let size(b: Bin): i32 \{ return b.value; } let bump(mut b: Bin): i32 \{ b.value = b.value + 1; return b.value; } let put(mut b: Bin, value: i32) \{ b.value = value; }";
+}
+
+// A method declared in a `.srd` signature takes its view's source from its
+// `.sr` body.
+let splitPickTypes(): str {
+  return "type P = \{ x: i32; } impl P = \{ let pick(this, b: P): View<P>; let read(this): i32; }";
+}
+
+let splitPick(): str {
+  return "impl P = \{ let pick(this, b) \{ return b; } let read(this) \{ return this.x; } }";
+}
+
+// A `let mut` reference local can be pointed elsewhere. `r = &b` ends the
+// loans `r` held (unless another live reference still holds them) and holds
+// the new one until `r`'s last use, on every path.
+let rebindTypes(): str {
+  return "type Bin = \{ value: i32; }";
+}
+
+let rebindCodes(body: str): String {
+  return checkCodes(rebindTypes(), body);
+}
+
+test "rejectsSharedBorrowsButMutationWhileBorrowed" {
+  let diagnostics = checkSource("", "let main() \{ let mut value: i32 = 1; let first: View<i32> = value; let second: View<i32> = value; let cpy: i32 = first; value = 2; let unused = cpy; let alsoUnused: i32 = second; }");
+  assert(hasCode(diagnostics, "O0004"));
+}
+
+test "rejectsEnforcingMutableBorrowExclusivityAndAllowsWritesThroughIt" {
+  assert(checkCodes("", "let main() \{ let mut value: i32 = 1; let reference: ViewMut<i32> = value; reference = 2; }") == "");
+
+  let diagnostics = checkSource("", "let main() \{ let mut value: i32 = 1; let reference: ViewMut<i32> = value; let other: View<i32> = value; let copyOf: i32 = reference; let also = other; }");
+  assert(hasCode(diagnostics, "O0004"));
+}
+
+test "rejectsConflictingBorrowsInCallArgumentsAndEscapingReferences" {
+  let diagnostics = checkSource("", "let use(mut value: Vec<i32>, other: Vec<i32>) \{ } let main() \{ let mut value: Vec<i32> = Vec.new(); use(mut value, value); } let escape(): View<i32> \{ let value: i32 = 1; return value; }");
+  assert(hasCode(diagnostics, "O0004"));
+  assert(hasCode(diagnostics, "O0005"));
+}
+
+test "acceptsAReturnedViewFromAStrMethodOfAParameter" {
+  // `trim` gives a view of its receiver (02 §07.06.15), so the result
+  // views the parameter.
+  assert(checkCodes("", "let f(s: str): str \{ return s.trim(); }") == "");
+
+  let local = checkSource("", "let g(): str \{ let o = String.from(\" a \"); let t: str = o; return t.trim(); }");
+  assert(hasCode(local, "O0005"));
+}
+
+// A binding of a local view of a parameter's field views the parameter, so
+// it may be returned; one of a local's field may not (02 §06.01.01 rule 1).
+test "acceptsAReturnedBindingOfALocalViewOfAParameter" {
+  let types = "type Kind =\n  | Pair \{ left: Box<Node>; right: Box<Node> }\n  | Leaf \{ n: i32 }\ntype Node = \{ kind: Kind; }";
+  assert(checkCodes(types, "let f(node: Node): View<Node> \{ let kind: View<Kind> = node.kind; if (kind is .Pair \{ left: _, right }) \{ return right; } return node; }") == "");
+
+  // Through a local that holds a call's view of the parameter.
+  assert(checkCodes(types, "let inner(node: Node): View<Node> \{ return node; } let f(node: Node): View<Node> \{ let n = inner(node); let kind: View<Kind> = n.kind; if (kind is .Pair \{ left: _, right }) \{ return right; } return node; }") == "");
+
+  let local = checkSource(types, "let g(node: Node): View<Node> \{ let own = Node \{ kind: Kind.Leaf \{ n: 1 } }; let kind: View<Kind> = own.kind; if (kind is .Pair \{ left: _, right }) \{ return right; } return node; }");
+  assert(hasCode(local, "O0005"));
+}
+
+// The parts `split` and `lines` give view their text, so the `String`
+// can't be pushed to while their sequence lives (02 §07.06.15).
+test "rejectsAPushWhileASplitOfTheStringLives" {
+  let partsList: Array<str, 4> = [
+    "String.split(s, \",\")",
+    "String.lines(s)",
+    "s.split(\",\")",
+    "s.lines()",
+  ];
+
+  for (let parts in partsList) {
+    let source = "let main(): usize \{ let mut s = String.from(\"a,b\"); let parts = {parts}; String.push(mut s, \"x\"); return Sequence.count(move parts); }";
+    assert(hasCode(checkSource("", source), "O0004"));
+  }
+}
+
+test "rejectsDirectReturnOfTheSoleBorrowedParameter" {
+  assert(checkCodes("", "let first(value: i32): View<i32> \{ return value; }") == "");
+
+  // With two borrowed parameters the source is the one the body returns.
+  assert(checkCodes("", "let pick(value: i32, other: i32): View<i32> \{ return value; }") == "");
+
+  let local = checkSource("", "let escape(): View<i32> \{ let value: i32 = 1; return value; }");
+  assert(hasCode(local, "O0005"));
+}
+
+test "rejectsBorrowingAMovedValueAndAllowsBorrowAfterReinitialization" {
+  let diagnostics = checkSource("type Bin = \{ value: i32; }", "let moveValue(move value: Bin) \{ } let useRef(value: Bin) \{ } let main() \{ let mut owned: Bin = Bin \{ value: 1 }; moveValue(move owned); useRef(owned); }");
+  assert(hasCode(diagnostics, "O0001"));
+
+  let again = checkSource("type Bin = \{ value: i32; }", "let moveValue(move value: Bin) \{ } let useRef(value: Bin) \{ } let main() \{ let mut owned: Bin = Bin \{ value: 1 }; moveValue(move owned); owned = Bin \{ value: 2 }; useRef(owned); }");
+  assert(!(hasCode(again, "O0001") || hasCode(again, "O0004")));
+}
+
+test "rejectsMergingMovesAcrossBranchesBeforeAllowingBorrows" {
+  let diagnostics = checkSource("type Bin = \{ value: i32; }", "let moveValue(move value: Bin) \{ } let useRef(value: Bin) \{ } let main(flag: bool) \{ let mut owned: Bin = Bin \{ value: 1 }; if (flag) \{ moveValue(move owned); } useRef(owned); }");
+  assert(hasCode(diagnostics, "O0001"));
+}
+
+// A `ViewMut` passed to a call is reborrowed for the call, not
+// moved, so it is usable afterwards (02 §06.01).
+test "acceptsMutableReferencesAreLentToCallsAndUsableAfter" {
+  assert(checkCodes("", "let take(mut value: i32) \{ } let main() \{ let mut value: i32 = 1; let reference: ViewMut<i32> = value; take(reference); reference = 2; }") == "");
+}
+
+test "rejectsReferenceFlowsWithoutLifetimeTracking" {
+  let conditional = checkSource("", "let main(flag: bool) \{ let mut value: i32 = 1; let reference: View<i32> = if (flag) \{ value } else \{ value }; }");
+  assert(hasCode(conditional, "O0004"));
+
+  // A `let mut` reference can be pointed elsewhere;
+  // the first loan ends at the reassignment, so the second does not
+  // conflict with it.
+  assert(checkCodes("", "let main() \{ let mut value: i32 = 1; let mut reference: View<i32> = value; reference = value; }") == "");
+}
+
+test "rejectsTreatingImplicitMethodReceiversAsSharedBorrows" {
+  let diagnostics = checkSource("type Bin = \{ value: i32; } impl Bin = \{ let inspect(this, mut value: i32): unit; }", "impl Bin = \{ let inspect(this, mut value: i32) \{ value = this.value; } } let main() \{ let mut value: Bin = Bin \{ value: 1; }; value.inspect(mut value.value); }");
+  assert(hasCode(diagnostics, "O0004"));
+}
+
+// A method whose body uses no field of `this` lends nothing of the
+// receiver (02 §06.01.08 "At the call").
+test "acceptsAReceiverWhoseMethodUsesNoneOfItsFields" {
+  assert(checkCodes("type Bin = \{ value: i32; } impl Bin = \{ let inspect(this, mut value: i32): unit; }", "impl Bin = \{ let inspect(this, mut value: i32) \{ } } let main() \{ let mut value: Bin = Bin \{ value: 1; }; value.inspect(mut value.value); }") == "");
+}
+
+test "acceptsFieldAssignmentThroughAMutableReceiver" {
+  assert(checkCodes("type Point = \{ value: i32; } impl Point = \{ let set(mut this, value: i32): unit; }", "impl Point = \{ let set(mut this, value: i32) \{ this.value = value; } } let main() \{ let mut p: Point = Point \{ value: 1 }; p.set(2); }") == "");
+}
+
+test "rejectsFieldAssignmentThroughSharedReceivers" {
+  let cases: Array<(str, str), 2> = [
+    (
+      "type Point = \{ value: i32; } impl Point = \{ let bump(this) : Point; }",
+      "impl Point = \{ let bump(this): Point \{ this.value = 1; return this; } } let main() \{ let p: Point = Point \{ value: 1 }; p.bump(); }",
+    ),
+    (
+      "type Point = \{ value: i32; } impl Point = \{ let bump(this): unit; }",
+      "impl Point = \{ let bump(this) \{ this.value = 1; } } let main() \{ let p: Point = Point \{ value: 1 }; p.bump(); }",
+    ),
+  ];
+
+  for (let (types, source) in cases) {
+    assert(hasCode(checkSource(types, source), "T0013"));
+  }
+}
+
+test "rejectsMovingOutOfABorrowedReceiver" {
+  let diagnostics = checkSource("type Bin = \{ value: i32; } impl Bin = \{ let leak(mut this): unit; }", "let take(move value: Bin) \{ } impl Bin = \{ let leak(mut this) \{ take(move this); } } let main() \{ let mut b: Bin = Bin \{ value: 1 }; b.leak(); }");
+  assert(hasCode(diagnostics, "O0004"));
+}
+
+test "rejectsExclusiveBorrowsOfDisjointFieldsAndWholeValues" {
+  let types = "type Bin = \{ value: i32; } type Pair = \{ left: Bin; right: Bin; }";
+  let allowed = "let useBox(mut value: Bin) \{ } let usePair(mut left: Bin, mut right: Bin) \{ useBox(left); useBox(right); } let main() \{ let mut x: i32 = 1; let f(mut reference: i32) \{ } f(mut x); let mut pair: Pair = Pair \{ left: Bin \{ value: 1 }; right: Bin \{ value: 2 }; }; usePair(mut pair.left, mut pair.right); }";
+  assert(checkCodes(types, allowed) == "");
+
+  let diagnostics = checkSource(types, "let useBox(mut value: Bin) \{ } let usePair(mut left: Bin, mut right: Bin) \{ useBox(left); useBox(right); } let main() \{ let mut pair: Pair = Pair \{ left: Bin \{ value: 1 }; right: Bin \{ value: 2 }; }; usePair(mut pair.left, mut pair.left); }");
+  assert(hasCode(diagnostics, "O0004"));
+}
+
+test "rejectsMutableReceiverCallsConflictWithLiveBorrowsOfTheReceiver" {
+  let diagnostics = checkSource("type Bin = \{ value: i32; } impl Bin = \{ let increment(mut this): unit; }", "impl Bin = \{ let increment(mut this) \{ this.value = 1; } } let main() \{ let mut b: Bin = Bin \{ value: 1 }; let r: View<i32> = b.value; b.increment(); let copyOf: i32 = r; }");
+  assert(hasCode(diagnostics, "O0004"));
+
+  let allowed = checkCodes("type Bin = \{ value: i32; } impl Bin = \{ let read(this): unit; }", "impl Bin = \{ let read(this) \{ let copyOf = this.value; } } let main() \{ let mut b: Bin = Bin \{ value: 1 }; let r: View<i32> = b.value; b.read(); }");
+  assert(allowed == "");
+}
+
+test "rejectsBorrowsOfValuesMovedOnAnEarlierIteration" {
+  let diagnostics = checkSource("type Bin = \{ value: i32; }", "let consume(move value: Bin) \{ } let inspect(value: Bin) \{ } let main(move value: Bin, count: i32) \{ let mut index = 0; while (index < count) \{ inspect(value); consume(move value); index = index + 1; } }");
+  assert(countCode(diagnostics, "O0001") + countCode(diagnostics, "O0004") >= 1);
+}
+
+// Values behind a reference cannot be moved out.
+test "rejectsMovingOutOfADereferencedSharedReference" {
+  let diagnostics = checkSource("type Bin = \{ value: i32; }", "let consume(move value: Bin) \{ } let main(reference: Bin) \{ consume(reference); }");
+  assert(countCode(diagnostics, "O0010") == 1);
+}
+
+test "rejectsMovingOutOfADereferencedMutableReference" {
+  let diagnostics = checkSource("type Bin = \{ value: i32; }", "let consume(move value: Bin) \{ } let main(mut reference: Bin) \{ consume(reference); }");
+  assert(countCode(diagnostics, "O0010") == 1);
+}
+
+test "rejectsMovingAFieldOutThroughAReference" {
+  let diagnostics = checkSource("type Bin = \{ value: i32; } type Pair = \{ left: Bin; right: Bin; }", "let consume(move value: Bin) \{ } let main(pair: Pair) \{ consume(move pair.left); }");
+  assert(countCode(diagnostics, "O0010") == 1);
+}
+
+test "acceptsCopyingValuesThroughReferences" {
+  assert(checkCodes("type Bin = \{ value: i32; }", "let scalar(reference: i32): i32 \{ return reference; } let field(reference: Bin): i32 \{ return reference.value; } let nested(mut reference: Bin): i32 \{ return reference.value + 1; }") == "");
+}
+
+// A reference returned from a call borrows from the
+// call's single borrowed argument (02 §06.01, elision rule 2).
+test "acceptsALocalReferenceReturnedFromACall" {
+  assert(checkCodes("type Bin = \{ value: i32; }", "let id(b: Bin): View<Bin> \{ return b; } let main(): i32 \{ let b = Bin \{ value: 1; }; let r = id(b); return r.value; }") == "");
+}
+
+test "rejectsMovingAValueBorrowedByAReturnedReference" {
+  let diagnostics = checkSource("type Bin = \{ value: i32; }", "let id(b: Bin): View<Bin> \{ return b; } let consume(move b: Bin) \{ } let main(): i32 \{ let b = Bin \{ value: 1; }; let r = id(b); consume(move b); return r.value; }");
+  assert(countCode(diagnostics, "O0004") == 1);
+  assert(diagnostics[0].message.contains("cannot move `b`"));
+}
+
+// A returned view's source is inferred from the body (02 §06.01.07): a call
+// keeps borrowed only the arguments the body may return.
+test "rejectsWritingOnlyTheInferredSourceOfAReturnedView" {
+  let cases: Array<(str, usize), 2> = [("a", 1), ("b", 0)];
+
+  for (let (written, expected) in cases) {
+    let diagnostics = checkSource("type Bin = \{ value: i32; }", "let pick(a: Bin, b: Bin): View<Bin> \{ return a; } let main(): i32 \{ let mut a = Bin \{ value: 1; }; let mut b = Bin \{ value: 2; }; let r = pick(a, b); {written}.value = 3; return r.value; }");
+    assert(countCode(diagnostics, "O0004") == expected);
+  }
+}
+
+test "acceptsAWriteAfterTheLastUseOfAMutableBorrow" {
+  let diagnostics = checked("let main() \{ let mut b = Bin \{ value: 1; }; let r: ViewMut<Bin> = b; touch(r); b.value = 1; }");
+  assert(Vec.len(diagnostics) == 0);
+}
+
+test "rejectsAWriteBeforeTheLastUseOfAMutableBorrow" {
+  let diagnostics = checked("let main() \{ let mut b = Bin \{ value: 1; }; let r: ViewMut<Bin> = b; b.value = 1; touch(r); }");
+  assert(countCode(diagnostics, "O0004") == 1);
+}
+
+test "rejectsABorrowUsedOnOneBranchIsLiveOnlyOnThatBranch" {
+  let allowed = checked("let main(flag: bool) \{ let mut b = Bin \{ value: 1; }; let r: ViewMut<Bin> = b; if (flag) \{ touch(r); } else \{ b.value = 2; } }");
+  assert(Vec.len(allowed) == 0);
+
+  let rejected = checked("let main(flag: bool) \{ let mut b = Bin \{ value: 1; }; let r: ViewMut<Bin> = b; if (flag) \{ b.value = 2; } touch(r); }");
+  assert(countCode(rejected, "O0004") == 1);
+}
+
+test "acceptsABorrowTakenInALoopBodyEndsEachIteration" {
+  let diagnostics = checked("let main(count: i32) \{ let mut b = Bin \{ value: 1; }; let mut index = 0; while (index < count) \{ let r: ViewMut<Bin> = b; touch(r); b.value = index; index = index + 1; } }");
+  assert(Vec.len(diagnostics) == 0);
+}
+
+test "rejectsAReferenceCopiedToAnotherLocalKeepsTheBorrowLive" {
+  let diagnostics = checked("let main() \{ let mut b = Bin \{ value: 1; }; let r: ViewMut<Bin> = b; let s = r; b.value = 1; touch(s); }");
+  assert(countCode(diagnostics, "O0004") == 1);
+}
+
+test "acceptsReadingTheReceiverInAMutableMethodCallArgument" {
+  let source = "{counterSource()} let main() \{ let mut c = Counter \{ value: 1; }; c.add(c.get()); }";
+  assert(checkCodes(counterTypes(), source) == "");
+}
+
+test "rejectsMutatingTheReceiverInAMutableMethodCallArgument" {
+  let source = "{counterSource()} let main() \{ let mut c = Counter \{ value: 1; }; c.add(c.bump()); }";
+  assert(countCode(checkSource(counterTypes(), source), "O0004") == 1);
+}
+
+// Reborrowing (02 §06.01). A `mut` parameter or `ViewMut` passed to a call is lent
+// for the call and usable again afterwards; a binding still moves it.
+test "acceptsReusingAMutableReferenceAfterPassingItToCalls" {
+  let diagnostics = checked("let main(mut p: Bin) \{ touch(p); touch(p); let mut b = Bin \{ value: 1; }; let r: ViewMut<Bin> = b; touch(r); touch(r); }");
+  assert(Vec.len(diagnostics) == 0);
+}
+
+test "rejectsUsingAMutableReferenceAfterBindingMovedIt" {
+  let diagnostics = checked("let main(mut p: Bin) \{ let q = p; touch(q); touch(p); }");
+  assert(countCode(diagnostics, "O0001") == 1);
+}
+
+test "acceptsReportingEachReborrowAsASafetyFact" {
+  let output = analyzeSource(boxTypes(), "{boxSource()} let main(mut p: Bin) \{ touch(p); touch(p); touch(p); }");
+  assert(Vec.len(output.diagnostics) == 0);
+
+  let mut reborrows = 0;
+
+  for (let fact in output.facts) {
+    if (fact.operation is .Reborrow) {
+      reborrows += 1;
+    }
+  }
+
+  assert(reborrows == 3);
+}
+
+test "acceptsMethodCallsOnAMutableReference" {
+  let source = "{counterSource()} let main(mut c: Counter) \{ c.add(1); c.add(c.get()); c.add(2); }";
+  assert(checkCodes(counterTypes(), source) == "");
+}
+
+test "acceptsReadingAMutablyBorrowedArgumentInAnotherArgument" {
+  let source = "{slotSource()} let main() \{ let mut b = Bin \{ value: 1; }; put(mut b, size(b)); }";
+  assert(checkCodes(slotTypes(), source) == "");
+}
+
+test "rejectsMutatingAMutablyBorrowedArgumentInAnotherArgument" {
+  let source = "{slotSource()} let main() \{ let mut b = Bin \{ value: 1; }; put(mut b, bump(mut b)); }";
+  assert(countCode(checkSource(slotTypes(), source), "O0004") == 1);
+}
+
+test "acceptsReturningABorrowDeclaredFromItsParameters" {
+  let source = "{pickSource()} let main() \{ let a = P \{ x: 1; }; let b = P \{ x: 2; }; let r = pick(a, b, true); read(r); }";
+  assert(checkCodes(pickTypes(), source) == "");
+}
+
+test "acceptsReturningAFieldBorrowFromAParameter" {
+  assert(checkCodes("type Player = \{ health: i32; }", "let health(t: Player): View<i32> \{ return t.health; } let elided(t: Player): View<i32> \{ return t.health; } let both(t: Player, u: Player): View<i32> \{ return t.health; }") == "");
+}
+
+test "acceptsReturningAConditionalChoiceBetweenTwoSources" {
+  assert(checkCodes("type Player = \{ health: i32; }", "let pick(a: Player, b: Player): View<Player> \{ return if (a.health > b.health) \{ a } else \{ b }; }") == "");
+}
+
+test "rejectsRefMutWhileTheScrutineeIsBorrowed" {
+  let diagnostics = checkSource("type Bin = \{ value: i32; }", "let read(b: Bin): i32 \{ return b.value; } let main() \{ let mut b = Bin \{ value: 1; }; let r: View<Bin> = b; match (b) \{ mut m => \{ m.value = 2; } }; read(r); }");
+  assert(countCode(diagnostics, "O0004") == 1);
+}
+
+test "rejectsWritingAPlaceWhileItsViewIsLive" {
+  let diagnostics = checkSource("type Bin = \{ value: i32; }", "let read(b: Bin): i32 \{ return b.value; } let main() \{ let mut b = Bin \{ value: 1; }; let m: View<Bin> = b; b.value = 2; read(m); }");
+  assert(countCode(diagnostics, "O0004") == 1);
+}
+
+test "rejectsWritingTheSourceASplitMethodBodyReturns" {
+  let first = "{splitPick()} let main() \{ let a = P \{ x: 1; }; let b = P \{ x: 2; }; let r = a.pick(b); r.read(); }";
+  assert(checkCodes(splitPickTypes(), first) == "");
+
+  let cases: Array<(str, usize), 2> = [("a", 0), ("b", 1)];
+
+  for (let (written, expected) in cases) {
+    let source = "{splitPick()} let main() \{ let mut a = P \{ x: 1; }; let mut b = P \{ x: 2; }; let r = a.pick(b); {written}.x = 3; r.read(); }";
+    assert(countCode(checkSource(splitPickTypes(), source), "O0004") == expected);
+  }
+}
+
+test "rejectsMutablyBorrowingAValueAReferenceArgumentBorrowsInTheSameCall" {
+  let diagnostics = checked("let run(f: Bin, mut b: Bin): i32 \{ return 1; } let main(): i32 \{ let mut b = Bin \{ value: 1; }; let r: View<Bin> = b; return run(r, mut b); }");
+  assert(codes(diagnostics) == "O0004");
+}
+
+// A call or stage returning a reference may be
+// an argument; it lends what the inner call's result borrows.
+test "acceptsReferenceReturningCallsAndStagesAsArguments" {
+  let diagnostics = checked("let pass(mut x: Bin): ViewMut<Bin> \{ return x; } let peek(b: Bin): i32 \{ return b.value; } let view(b: Bin): View<Bin> \{ return b; } let main(mut p: Bin) \{ let q = p |> pass |> pass; touch(q); touch(p); p |> pass |> touch; touch(pass(p)); let mut bin = Bin \{ value: 1; }; touch(pass(mut bin)); let n = peek(view(bin)); bin.value = n; }");
+  assert(Vec.len(diagnostics) == 0);
+}
+
+test "rejectsAReferenceReturningArgumentThatConflictsWithABorrow" {
+  let diagnostics = checked("let pass(mut x: Bin): ViewMut<Bin> \{ return x; } let main() \{ let mut b = Bin \{ value: 1; }; let r: View<Bin> = b; touch(pass(mut b)); let n = r.value; }");
+  assert(countCode(diagnostics, "O0004") == 1);
+  // A borrow conflict, not the unsupported-argument error.
+  assert(!diagnostics[0].message.contains("direct borrows"));
+
+  // The result's loan lasts through the outer call only.
+  let both = checked("let pass(mut x: Bin): ViewMut<Bin> \{ return x; } let both(mut a: Bin, b: Bin) \{ } let main() \{ let mut b = Bin \{ value: 1; }; both(pass(mut b), b); }");
+  // `&b` is read and borrowed while the inner result's loan is live.
+  assert(Vec.len(both) > 0);
+
+  for (let diagnostic in both) {
+    assert(diagnostic.code == "O0004" && diagnostic.message.contains("while it is borrowed"));
+  }
+
+  // A local bound to a chain holds the loan of the chain's input.
+  let chain = checked("let pass(mut x: Bin): ViewMut<Bin> \{ return x; } let main(mut p: Bin) \{ let q = p |> pass |> pass; touch(p); touch(q); }");
+  assert(countCode(chain, "O0004") == 1);
+}
+
+// A reference-returning receiver keeps its
+// loans through the call.
+test "rejectsAReferenceReturningReceiverThatConflictsWithAnArgument" {
+  let types = "type Bin = \{ value: i32; } impl Bin = \{ let take(mut this, other: Bin): unit; }";
+  let prefix = "impl Bin = \{ let take(mut this, other: Bin) \{ } } let pass(mut x: Bin): ViewMut<Bin> \{ return x; } ";
+
+  let diagnostics = checkSource(types, "{prefix}let main() \{ let mut b: Bin = Bin \{ value: 1 }; pass(mut b).take(b); }");
+  assert(Vec.len(diagnostics) > 0);
+
+  for (let diagnostic in diagnostics) {
+    assert(diagnostic.code == "O0004");
+  }
+
+  let allowed = "{prefix}let main() \{ let mut b: Bin = Bin \{ value: 1 }; let c: Bin = Bin \{ value: 2 }; pass(mut b).take(c); (b |> pass(mut $)).take(c); }";
+  assert(checkCodes(types, allowed) == "");
+}
+
+// The temporary that holds a call's result is new each time the call
+// runs: its loans end at the call it is passed to, in a loop as outside one
+// (02 §06.01, rule 7).
+test "acceptsAReferenceResultPassedToACallInALoopBeforeAChange" {
+  let types = "type Bin = \{ value: i32; } impl Bin = \{ let same(this, n: i32): bool; }";
+  let prefix = "impl Bin = \{ let same(this, n) \{ return this.value == n; } } let pass(x: Bin): View<Bin> \{ return x; } let positive(x: Bin): bool \{ return x.value > 0; } let main() \{ let mut b: Bin = Bin \{ value: 1 };";
+  let bodies: Array<str, 2> = [
+    "let seen = positive(pass(b));",
+    "let seen = pass(b).same(1);",
+  ];
+
+  for (let body in bodies) {
+    let once = "{prefix} {body} b.value = 2; }";
+    assert(checkCodes(types, once) == "");
+
+    let looped = "{prefix} for (let mut k = 0; k < 2; k = k + 1) \{ {body} b.value = k; } }";
+    assert(checkCodes(types, looped) == "");
+  }
+}
+
+// A borrow conflict names the access in words, not the
+// checker's enum variant.
+test "rejectsABorrowConflictWithAMessageInWords" {
+  let first = checked("let both(mut a: Bin, b: Bin) \{ } let main() \{ let mut b = Bin \{ value: 1; }; both(mut b, b); }");
+  assert(Vec.len(first) == 1);
+  assert(first[0].message == "cannot mutably borrow `b` while it is borrowed");
+
+  let second = checked("let main() \{ let mut b = Bin \{ value: 1; }; let r: View<Bin> = b; b.value = 2; let s = r; }");
+  assert(Vec.len(second) == 1);
+  assert(second[0].message == "cannot assign to `b` while it is borrowed");
+}
+
+test "acceptsPointingAMutableReferenceLocalElsewhere" {
+  let cases: Array<str, 5> = [
+    // "best so far": the reference moves to the larger value.
+    "let main(move a: Bin, move b: Bin): i32 \{ let mut best: View<Bin> = a; if (b.value > best.value) \{ best = b; } return best.value; }",
+    // once `r` points at `y`, `x` is free again.
+    "let main(): i32 \{ let mut x = Bin \{ value: 1 }; let y = Bin \{ value: 2 }; let mut r: View<Bin> = x; r = y; x.value = 3; return r.value; }",
+    // after `r`'s last use and before it is pointed elsewhere, `x` is free.
+    "let main(): i32 \{ let mut x = Bin \{ value: 1 }; let y = Bin \{ value: 2 }; let mut r: View<Bin> = x; let n = r.value; x.value = 3; r = y; return n + r.value; }",
+    // a view name.
+    "let main(): i32 \{ let mut x = Bin \{ value: 1 }; let y = Bin \{ value: 2 }; let s: View<Bin> = y; let mut r: View<Bin> = x; r = s; x.value = 3; let n = r.value; return n; }",
+    // in a loop, each iteration points it at the current value.
+    "let main(): i32 \{ let x = Bin \{ value: 1 }; let y = Bin \{ value: 2 }; let mut r: View<Bin> = x; let mut i = 0; while (i < 3) \{ if (i == 1) \{ r = y; } else \{ r = x; } i = i + 1; } return r.value; }",
+  ];
+
+  for (let source in cases) {
+    assert(rebindCodes(source) == "");
+  }
+}
+
+test "rejectsAConflictWithWhatAPointedElsewhereReferenceMayHold" {
+  let cases: Array<str, 7> = [
+    // the new target is borrowed until `r`'s last use.
+    "let main(): i32 \{ let x = Bin \{ value: 1 }; let mut y = Bin \{ value: 2 }; let mut r: View<Bin> = x; r = y; y.value = 3; return r.value; }",
+    // reassigned on one branch only: `r` may still point at `x`.
+    "let main(c: bool): i32 \{ let mut x = Bin \{ value: 1 }; let y = Bin \{ value: 2 }; let mut r: View<Bin> = x; if (c) \{ r = y; } x.value = 3; return r.value; }",
+    // a loan taken inside a branch lasts past the branch's block.
+    "let main(c: bool): i32 \{ let x = Bin \{ value: 1 }; let mut y = Bin \{ value: 2 }; let mut r: View<Bin> = x; if (c) \{ r = y; } y.value = 3; return r.value; }",
+    // a loop that may not run leaves `r` pointing at `x`.
+    "let main(): i32 \{ let mut x = Bin \{ value: 1 }; let y = Bin \{ value: 2 }; let mut r: View<Bin> = x; let mut i = 0; while (i < 3) \{ r = y; i = i + 1; } x.value = 3; return r.value; }",
+    // another reference still holds the old loan.
+    "let main(): i32 \{ let mut x = Bin \{ value: 1 }; let y = Bin \{ value: 2 }; let mut r: View<Bin> = x; let s = r; r = y; x.value = 3; return s.value + r.value; }",
+    // in a loop, an alias made before the reassignment holds the loan
+    // the previous iteration's reassignment took.
+    "let main(c: bool): i32 \{ let a = Bin \{ value: 1 }; let mut b = Bin \{ value: 2 }; let mut r: View<Bin> = a; let mut n = 0; while (c) \{ let s = r; b.value = 5; n = s.value; r = b; } return n; }",
+    // the same through a closure that captures the reference.
+    "let main(c: bool): i32 \{ let a = Bin \{ value: 1 }; let mut b = Bin \{ value: 2 }; let mut r: View<Bin> = a; let mut n = 0; while (c) \{ let f = () => \{ return r.value; }; b.value = 5; n = f(); r = b; } return n; }",
+  ];
+
+  for (let source in cases) {
+    assert(rebindCodes(source) == "O0004");
+  }
+}
+
+test "acceptsParametersAsWhatAReferenceLocalPointsAt" {
+  let first = rebindCodes("let larger(a: Bin, b: Bin): i32 \{ let mut best = a; if (b.value > best.value) \{ best = b; } return best.value; } let main(): i32 \{ let mut x = Bin \{ value: 1 }; let y = Bin \{ value: 2 }; let n = larger(x, y); x.value = n; return x.value; }");
+  assert(first == "");
+
+  // A reference local holding only the parameter's borrow may be
+  // returned; one pointed at a local may not.
+  assert(rebindCodes("let first(a: Bin): View<Bin> \{ let r = a; return r; }") == "");
+
+  let local = rebindCodes("let first(a: Bin, c: bool): View<Bin> \{ let b = Bin \{ value: 1 }; let mut r = a; if (c) \{ r = b; } return r; }");
+  assert(local.contains("O0005"));
+}
+
+test "rejectsWhatAPointedElsewhereReferenceKeepsOrLetsEscape" {
+  let cases: Array<(str, str), 2> = [
+    // a local's borrow cannot be returned, whatever `r` held first.
+    (
+      "let keep(a: Bin): View<Bin> \{ let local = Bin \{ value: 1 }; let mut r = a; r = local; return r; }",
+      "O0005",
+    ),
+    // a closure cannot point a captured reference elsewhere.
+    (
+      "let main(): i32 \{ let x = Bin \{ value: 1 }; let y = Bin \{ value: 2 }; let mut r: View<Bin> = x; let f = () => \{ r = y; }; return r.value; }",
+      "O0004",
+    ),
+  ];
+
+  for (let (source, code) in cases) {
+    assert(rebindCodes(source).contains(code));
+  }
+}
+
+test "rejectsWritingASourceAContainerStillBorrows" {
+  let cases: Array<str, 7> = [
+    // A tuple holding `&p`.
+    "let main(): i32 \{ let mut p = P \{ x: 1; }; let rp: View<P> = p; let t = (rp, 2); p.x = 2; let (r, _) = t; return r.x; }",
+    // An `Option` built around `&p`.
+    "let main(): i32 \{ let mut p = P \{ x: 1; }; let rp: View<P> = p; let o = Option.Some \{ value: rp }; p.x = 2; return match (o) \{ Some \{ value: r } => \{ r.x } None => \{ 0 } }; }",
+    // A function's `Option<View<P>>` result, a view of its argument.
+    "let pick(p: P): Option<View<P>> \{ return Option.Some \{ value: p }; } let main(): i32 \{ let mut p = P \{ x: 1; }; let o = pick(p); p.x = 2; return match (o) \{ Some \{ value: r } => \{ r.x } None => \{ 0 } }; }",
+    // A `Vec<View<P>>` the view was pushed into.
+    "let main(): i32 \{ let mut p = P \{ x: 1; }; let mut v: Vec<View<P>> = Vec.new(); Vec.push(mut v, p); p.x = 2; let n = Vec.len(v); return 0; }",
+    // A box holding `&p`.
+    "let main(): i32 \{ let mut p = P \{ x: 1; }; let rp: View<P> = p; let b = Box.new(rp); p.x = 2; return b.x; }",
+    // `Vec.get`'s `Some` reference held across a push.
+    "let main(): i32 \{ let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1); let o = Vec.get(v, 0); Vec.push(mut v, 2); return match (o) \{ Some \{ value: r } => \{ r } None => \{ 0 } }; }",
+    // A reference matched out of the `Option` keeps the borrow.
+    "let main(): i32 \{ let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1); return match (Vec.get(v, 0)) \{ Some \{ value: r } => \{ Vec.push(mut v, 2); r } None => \{ 0 } }; }",
+  ];
+
+  for (let source in cases) {
+    assert(countCode(checkSource(pTypes(), source), "O0004") == 1);
+  }
+}
+
+test "acceptsContainersOfReferencesUsedWithinTheirSourcesBorrows" {
+  let cases: Array<str, 5> = [
+    "let pick(p: P): Option<View<P>> \{ return Option.Some \{ value: p }; } let main(): i32 \{ let mut p = P \{ x: 1; }; let o = pick(p); let n = match (o) \{ Some \{ value: r } => \{ r.x } None => \{ 0 } }; p.x = 2; return n; }",
+    "let first(o: Option<View<P>>): i32 \{ return match (o) \{ Some \{ value: r } => \{ r.x } None => \{ 0 } }; } let main(): i32 \{ let mut p = P \{ x: 1; }; let n = first(Option.Some \{ value: p }); p.x = 2; return n; }",
+    "let main(): i32 \{ let p = P \{ x: 1; }; let q = P \{ x: 2; }; let mut v: Vec<View<P>> = Vec.new(); Vec.push(mut v, p); Vec.push(mut v, q); let n = Vec.len(v); return 0; }",
+    "let main(): i32 \{ let p = P \{ x: 1; }; let q = P \{ x: 2; }; let mut b: Box<View<P>> = Box.new(p); b = q; return b.x; }",
+    "let main(): i32 \{ let p = P \{ x: 1; }; let rp: View<P> = p; let (a, b) = (rp, rp); return a.x + b.x; }",
+  ];
+
+  for (let source in cases) {
+    assert(checkCodes(pTypes(), source) == "");
+  }
+}
+
+// A returned container may hold only views of the function's parameters.
+test "rejectsReturningAContainerOfALocalBorrow" {
+  let cases: Array<(str, str), 2> = [
+    (
+      "let f(): Option<View<P>> \{ let p = P \{ x: 1; }; return Option.Some \{ value: p }; }",
+      "O0005",
+    ),
+    (
+      "let f(p: P): (View<P>, i32) \{ let q = P \{ x: 1; }; return (q, 1); }",
+      "O0005",
+    ),
+  ];
+
+  for (let (source, code) in cases) {
+    assert(countCode(checkSource(pTypes(), source), code) == 1);
+  }
+}
+
+// Only the standard containers' own operations store a reference: a user
+// function can't put a reference parameter into a container it receives,
+// nor write one through a reference (02 §07.03).
+test "rejectsStoringABorrowIntoAReceivedContainer" {
+  let cases: Array<str, 3> = [
+    "let keep(mut v: Vec<View<P>>, p: P) \{ Vec.push(v, p); }",
+    "let keep(mut o: Option<View<P>>, p: P) \{ o = Option.Some \{ value: p }; }",
+    "let keep(mut v: Vec<View<P>>) \{ let p = P \{ x: 1; }; Vec.push(v, p); }",
+  ];
+
+  for (let source in cases) {
+    assert(countCode(checkSource(pTypes(), source), "O0005") == 1);
+  }
+}
+
+// A read argument lent to a call while a `ViewMut` of the same place is
+// live is one conflict, reported once.
+test "rejectsABorrowedArgumentUnderALiveMutableBorrowOnce" {
+  let diagnostics = checkSource(pTypes(), "let read(p: P): i32 \{ return p.x; } let main(): i32 \{ let mut p = P \{ x: 1; }; let r: ViewMut<P> = p; let n = read(p); r.x = 2; return n; }");
+  assert(countCode(diagnostics, "O0004") == 1);
+  assert(Vec.len(diagnostics) == 1);
+}
+
+// A value that lends nothing (`None`) may be stored through
+// a reference; what comes out of a parameter may be returned; an
+// element of a local `Vec<View<P>>` may be re-pointed.
+test "acceptsContainerWritesAndReturnsThatKeepNoForeignBorrow" {
+  let cases: Array<str, 6> = [
+    "let keep(mut o: Option<View<P>>, p: P) \{ o = Option.None; }",
+    "let keep(mut v: Vec<Option<View<P>>>) \{ Vec.push(v, Option.None); }",
+    "let f(o: Option<View<P>>): View<P> \{ return match (o) \{ Some \{ value: r } => \{ r } None => \{ panic(\"x\") } }; }",
+    "let f(o: Option<View<P>>): Option<View<P>> \{ return match (o) \{ Some \{ value: r } => \{ Option.Some \{ value: r } } None => \{ Option.None } }; }",
+    "let f(t: (View<P>, i32)): View<P> \{ let (r, _) = t; return r; }",
+    "let main(): i32 \{ let p = P \{ x: 1; }; let q = P \{ x: 2; }; let mut v: Vec<View<P>> = Vec.new(); Vec.push(mut v, q); v[0] = p; return v[0].x; }",
+  ];
+
+  for (let source in cases) {
+    assert(checkCodes(pTypes(), source) == "");
+  }
+}
+
+// An element re-pointed in a local `Vec<View<P>>` freezes its new
+// source; one reached through a reference can't take a borrow.
+test "rejectsElementWritesThatBreakAContainersBorrow" {
+  let cases: Array<(str, str), 3> = [
+    (
+      "let main(): i32 \{ let mut p = P \{ x: 1; }; let q = P \{ x: 2; }; let mut v: Vec<View<P>> = Vec.new(); Vec.push(mut v, q); v[0] = p; p.x = 3; return v[0].x; }",
+      "O0004",
+    ),
+    ("let keep(mut v: Vec<View<P>>, p: P) \{ v[0] = p; }", "O0005"),
+    ("let keep(mut b: Box<View<P>>, p: P) \{ b = p; }", "O0005"),
+  ];
+
+  for (let (source, code) in cases) {
+    let diagnostics = checkSource(pTypes(), source);
+    assert(countCode(diagnostics, code) == 1);
+
+    for (let diagnostic in diagnostics) {
+      assert(!diagnostic.message.contains("only a reference local"));
+    }
+  }
+}
+
+test "acceptsABlockLocalBorrowedOnlyInsideItsBlock" {
+  let source = "let main(flag: bool): i32 \{ let p = P \{ x: 1; }; let mut r: View<P> = p; if (flag) \{ let q = P \{ x: 2; }; r = q; let n = r.x; r = p; } return r.x; }";
+  assert(checkCodes(pTypes(), source) == "");
+}
+
+// A returned local is checked once the function is lowered: a re-point
+// later in a loop counts.
+test "rejectsReturningALocalThatMayHoldAForeignBorrow" {
+  let source = "let f(a: P): View<P> \{ let q = P \{ x: 1; }; let mut r = a; let mut i = 0; while (i < 2) \{ if (i == 1) \{ return r; } r = q; i = i + 1; } return a; }";
+  assert(countCode(checkSource(pTypes(), source), "O0005") == 1);
+}
+
+test "rejectsASplitHalfUsedAfterItsParentIsBorrowedAgain" {
+  let cases: Array<str, 5> = [
+    "let f(mut v: Vec<f32>) \{ let (a, b) = Slice.splitAtMut(v, 1); v[0] = 1.0; a[0] = 2.0; }",
+    "let f(mut v: Vec<f32>) \{ let (a, b) = Slice.splitAtMut(v, 1); let n = v[0]; b[0] = n; }",
+    "let f(mut v: Vec<f32>) \{ let (a, b) = Slice.splitAt(v, 1); Vec.push(v, 1.0); let n = a[0]; }",
+    "let f(mut t: Table<Player>) \{ let (a, _) = Slice.splitAtMut(mut t.health, 1); let (c, _) = Slice.splitAtMut(mut t.health, 1); a[0] = c[0]; }",
+    "let f(mut v: Vec<f32>) \{ let (a, b) = Slice.splitAtMut(v, 1); let (c, d) = Slice.splitAtMut(b, 1); b[0] = 1.0; c[0] = 2.0; }",
+  ];
+
+  for (let source in cases) {
+    assert(countCode(checkSource(tables(), source), "O0004") == 1);
+  }
+}
+
+// The halves are disjoint, so one call may take both,
+// one mutably and one shared; a half lent twice, or with its parent, is
+// still a conflict (02 §07.04).
+test "acceptsSplitHalvesLentToOneCall" {
+  let source = "let f(mut v: Vec<i32>) \{ let (lo, hi) = Slice.splitAtMut(v, 1); for (let (mut x, y) in Slice.zipMut(mut lo, hi)) \{ x = y; } } let g(mut t: Table<Player>) \{ let (lo, hi) = Slice.splitAtMut(mut t.health, 1); let pairs = Slice.zipMut(hi, lo); }";
+  assert(checkCodes(tables(), source) == "");
+}
+
+test "rejectsASplitHalfLentWithItselfOrItsParent" {
+  let cases: Array<str, 3> = [
+    "let f(mut v: Vec<i32>) \{ let (lo, hi) = Slice.splitAtMut(v, 1); let p = Slice.zipMut(lo, lo); }",
+    "let f(mut v: Vec<i32>) \{ let (lo, hi) = Slice.splitAtMut(v, 1); let p = Slice.zipMut(lo, v); hi[0] = 1; }",
+    "let f(mut v: Vec<i32>) \{ let (lo, hi) = Slice.splitAtMut(v, 1); let (a, b) = Slice.splitAtMut(lo, 1); let p = Slice.zipMut(a, lo); b[0] = 1; }",
+  ];
+
+  for (let source in cases) {
+    assert(countCode(checkSource(tables(), source), "O0004") == 1);
+  }
+}
+
+// The reference a step gives its function is valid only
+// for that call (02 §07.03 "Callbacks"), so the function can't return it or
+// keep it in a capture.
+test "rejectsACallbackKeepingItsReference" {
+  let cases: Array<(str, str), 9> = [
+    (
+      "let f(v: Vec<String>): usize \{ let m = Slice.map(v, (x: String) => \{ return x; }); return Vec.len(m); }",
+      "O0005",
+    ),
+    (
+      "let f(v: Vec<i32>): i32 \{ let zero = 0; let z: View<i32> = zero; let r = Slice.fold(v, z, (acc: i32, x: i32) => \{ return x; }); return r; }",
+      "O0005",
+    ),
+    (
+      "let pass(x: i32): View<i32> \{ return x; } let f(v: Vec<i32>): usize \{ let m = Slice.map(v, pass); return Vec.len(m); }",
+      "O0005",
+    ),
+    // Piped, the same.
+    (
+      "let f(v: Vec<String>): usize \{ return v |> Slice.map((x: String) => \{ return x; }) |> Vec.count(); }",
+      "O0005",
+    ),
+    (
+      "let pass(x: i32): View<i32> \{ return x; } let f(v: Vec<i32>): usize \{ return v |> Slice.map(pass) |> Vec.count(); }",
+      "O0005",
+    ),
+    (
+      "let f(v: Vec<i32>): bool \{ let mut kept: Vec<View<i32>> = Vec.new(); return Slice.any(v, (x: i32) => \{ Vec.push(mut kept, x); return true; }); }",
+      "O0005",
+    ),
+    // Called directly, the same: the view of `x` ends with the call.
+    (
+      "let f(): usize \{ let mut kept: Vec<View<i32>> = Vec.new(); let keep = (x: i32) => \{ Vec.push(mut kept, x); }; keep(3); return Vec.len(kept); }",
+      "O0005",
+    ),
+    (
+      "let f(): usize \{ let mut kept: Vec<View<i32>> = Vec.new(); let keep = (x: i32) => \{ let y = x; Vec.push(mut kept, y); }; keep(3); return Vec.len(kept); }",
+      "O0005",
+    ),
+    (
+      "let f(v: Vec<i32>): i32 \{ let zero = 0; let mut last: View<i32> = zero; let t = Slice.any(v, (x: i32) => \{ last = x; return true; }); return last; }",
+      "O0004",
+    ),
+  ];
+
+  for (let (source, code) in cases) {
+    assert(countCode(checkSource("", source), code) == 1);
+  }
+}
+
+test "acceptsACallbackReturningWhatItDoesNotBorrowFromItsArgument" {
+  let source = "let other(v: Vec<i32>, w: Vec<i32>): usize \{ let y = 3; let m = Slice.map(v, (x: i32) => \{ return x + y; }); let k = Slice.fold(v, 0, (acc: i32, x: i32) => \{ return acc + x; }); return Vec.len(m) + Slice.count(w); }";
+  assert(checkCodes("", source) == "");
+
+  // Only a step's or consumer's function is a callback: a function value
+  // stored with `Vec.push` is just an element.
+  let stored = "let pass(x: i32): View<i32> \{ return x; } let keep(): usize \{ let mut fs = Vec.new(); Vec.push(mut fs, pass); return Vec.len(fs); }";
+  assert(checkCodes("", stored) == "");
+}
+
+test "rejectsAPrivateFieldReadOutsideItsModule" {
+  let root = freshRoot("ownership-borrow-private-field");
+  writeFile(root, "types/geo.srd", "type Point = \{ x: i32; pub y: i32; }");
+  writeFile(root, "src/main.sr", "import geo(Point); let f(p: Point): i32 \{ return p.x + p.y; } let g(move p: Point): i32 \{ let r: View<i32> = p.x; return r; }");
+
+  let diagnostics = analyzeRoot(root).diagnostics;
+  assert(countCode(diagnostics, "R0024") == 2);
+  assert(Vec.len(diagnostics) == 2);
+}
+
+test "rejectsARecordLiteralThatSetsAPrivateFieldOutsideItsModule" {
+  let root = freshRoot("ownership-borrow-private-literal");
+  writeFile(root, "types/geo.srd", "type Point = \{ x: i32; pub y: i32; }");
+  writeFile(root, "src/geo.sr", "let origin(): Point \{ return Point \{ x: 0; y: 0 }; }");
+  writeFile(root, "src/main.sr", "let f(): i32 \{ let p = Point \{ x: 1; y: 2 }; return p.y; }");
+
+  let diagnostics = analyzeRoot(root).diagnostics;
+  // Only `x` in `main`: `geo` builds its own record freely.
+  assert(countCode(diagnostics, "R0024") == 1);
+  assert(Vec.len(diagnostics) == 1);
+  assert(diagnostics[0].primary.path == "src/main.sr");
+}
+
+// A `RefCell` guard borrows its cell, as a reference does (02 §06.04): it
+// can't be returned past the cell, and the cell can't move while it lives.
+test "rejectsARefcellGuardThatOutlivesItsCell" {
+  let cases: Array<(str, str), 3> = [
+    (
+      "let leak(): Ref<i32> \{ let r = RefCell.new(1); return RefCell.borrow(r); }",
+      "O0005",
+    ),
+    (
+      "let main(): i32 \{ let r = RefCell.new(1); let g = RefCell.borrow(r); let moved = r; return g; }",
+      "O0004",
+    ),
+    (
+      "let main(): i32 \{ let first = RefCell.new(0); let mut g = RefCell.borrow(first); if (true) \{ let r = RefCell.new(1); g = RefCell.borrow(r); } return g; }",
+      "O0004",
+    ),
+  ];
+
+  for (let (source, code) in cases) {
+    assert(checkCodes("", source) == code);
+  }
+
+  assert(checkCodes("", "let main(): i32 \{ let r = RefCell.new(1); let g = RefCell.borrow(r); return g; }") == "");
+}
+
+// A borrow of a module-level `let` holds no loan, so a move out of the
+// global is still O0003 (01 §04.01).
+test "rejectsAMoveOutOfABorrowedGlobal" {
+  let diagnostics = checkSource("", "let GREETING = String.from(\"hi\"); let take(move s: String): unit \{ } let main(): unit \{ let r: View<String> = GREETING; take(GREETING); print(r); }");
+  assert(hasCode(diagnostics, "O0003"));
+}
+
+// A value made for a call is destroyed at the end of its statement
+// (02 §06.05 rule 3), so a result that views it can't be kept.
+test "rejectsKeepingAViewOfAValueMadeForTheCall" {
+  let cases: Array<str, 3> = [
+    "let same(n: P): View<P> \{ return n; } let main(): i32 \{ let w = same(P \{ x: 3; }); return w.x; }",
+    "let same(n: i32): View<i32> \{ return n; } let main(): i32 \{ let k = 2; let w = same(k + 1); return w; }",
+    "let same(n: P): View<P> \{ return n; } let main(): i32 \{ let p = P \{ x: 1; }; let mut w: View<P> = p; w = same(P \{ x: 3; }); return w.x; }",
+  ];
+
+  for (let source in cases) {
+    assert(countCode(checkSource("type P = \{ x: i32; }", source), "O0004") == 1);
+  }
+}
+
+// Used within its statement, the view is fine.
+test "acceptsAViewOfAValueMadeForTheCallUsedInItsStatement" {
+  assert(checkCodes("type P = \{ x: i32; }", "let same(n: P): View<P> \{ return n; } let read(p: P): i32 \{ return p.x; } let main(): i32 \{ return read(same(P \{ x: 3; })) + same(P \{ x: 4; }).x; }") == "");
+}
+
+// 02 §06.01.01 rule 1: a body that returns only static text views no
+// parameter, so a temporary argument may be destroyed after the call, and
+// a caller that returns the result views nothing either.
+test "acceptsATemporaryGivenToAFunctionReturningStaticText" {
+  let source = "let describe(n: Vec<i32>): str \{ return if (Vec.len(n) > 2) \{ \"many\" } else \{ \"few\" }; } let pair(a: Vec<i32>, b: Vec<i32>): str \{ return \"x\"; } let wrap(a: Vec<i32>, b: Vec<i32>): str \{ return pair(a, b); } let main() \{ let word = describe(Vec.new()); let other = wrap(Vec.new(), Vec.new()); print(word); print(other); }";
+  assert(checkCodes("", source) == "");
+}
+
+test "rejectsATemporaryKeptThroughAFunctionThatMayReturnIt" {
+  let source = "let pick(s: str, short: bool): str \{ return if (short) \{ \"x\" } else \{ s }; } let main() \{ let n = 3; let word = pick(\"n\{n}\", false); print(word); }";
+  assert(checkCodes("", source) == "O0004");
+}

@@ -1,0 +1,270 @@
+// Places and safety facts: what a borrow operation reads and reports.
+
+// The safety model's description of `place`.
+export let placeInfo(place: Place): SafetyPlaceInfo {
+  let (path, startByte) = place.declaredAt.clone();
+  let declaration = SourceRange { path: path; startByte: startByte; endByte: startByte };
+  let mut projections: Vec<PlaceProjection> = Vec.new();
+
+  for (let projection in place.projections) {
+    if (projection is .Field { name: name }) {
+      Vec.push(mut projections, PlaceProjection.Field { name: name.clone() });
+    }
+    else if (projection is .Index) {
+      Vec.push(mut projections, PlaceProjection.DynamicIndex);
+    }
+    else {
+      Vec.push(mut projections, PlaceProjection.Deref);
+    }
+  }
+
+  return SafetyPlaceInfo { root: PlaceRoot.Local { name: place.name.clone(); declaration: declaration }; projections: projections };
+}
+
+// The position of an operation in the order the model lists them.
+let operationRank(operation: SafetyOperation): u32 {
+  if (operation is .Initialize) { return 0; }
+  if (operation is .Read) { return 1; }
+  if (operation is .Move) { return 2; }
+  if (operation is .Write) { return 3; }
+  if (operation is .Reinitialize) { return 4; }
+  if (operation is .BorrowShared) { return 5; }
+  if (operation is .BorrowMutable) { return 6; }
+  if (operation is .Reborrow) { return 7; }
+  if (operation is .ReturnBorrow) { return 8; }
+  if (operation is .EndBorrow) { return 9; }
+  if (operation is .Destroy) { return 10; }
+  if (operation is .Allocate) { return 11; }
+  if (operation is .DynamicCall) { return 12; }
+  if (operation is .BoundsCheck) { return 13; }
+  return 14;
+}
+
+// The position of a state in the order the model lists them.
+let stateRank(state: OwnershipState): u32 {
+  if (state is .Uninitialized) { return 0; }
+  if (state is .Initialized) { return 1; }
+  if (state is .Moved) { return 2; }
+  if (state is .PartiallyMoved) { return 3; }
+  if (state is .BorrowedShared) { return 4; }
+  if (state is .BorrowedMutable) { return 5; }
+  if (state is .Conflicted) { return 6; }
+  return 7;
+}
+
+// The place of a fact as Rust's debug printing gives it, to order and
+// compare two facts that agree on everything before it.
+let factPlaceText(place: Option<SafetyPlaceInfo>): String {
+  let .Some { value: info } = place else { return String.from("None"); };
+  let mut text = String.from("Some(PlaceInfo \{ root: ");
+  let root: View<PlaceRoot> = info.root;
+
+  if (root is .Local { name: name, declaration: declaration }) {
+    String.push(mut text, "Local \{ name: {debugQuoted(name)}, declaration: {debugRange(declaration)} }");
+  }
+  else if (root is .Global { module: module, name: name }) {
+    String.push(mut text, "Global \{ module: {debugQuoted(module)}, name: {debugQuoted(name)} }");
+  }
+  else if (root is .Temporary { range: range }) {
+    String.push(mut text, "Temporary \{ range: {debugRange(range)} }");
+  }
+
+  String.push(mut text, ", projections: [");
+  let mut first = true;
+
+  for (let projection in info.projections) {
+    if (!first) {
+      String.push(mut text, ", ");
+    }
+
+    first = false;
+
+    if (projection is .Field { name: name }) {
+      String.push(mut text, "Field \{ name: {debugQuoted(name)} }");
+    }
+    else if (projection is .DynamicIndex) {
+      String.push(mut text, "DynamicIndex");
+    }
+    else {
+      String.push(mut text, "Deref");
+    }
+  }
+
+  String.push(mut text, "] })");
+  return text;
+}
+
+// `text` in double quotes, with `"` and `\` escaped.
+let debugQuoted(text: str): String {
+  let mut out = String.from("\"");
+
+  for (let c in String.chars(text)) {
+    if (c == '"' || c == '\\') {
+      String.push(mut out, "\\");
+    }
+
+    String.push(mut out, "{c}");
+  }
+
+  String.push(mut out, "\"");
+  return out;
+}
+
+let debugRange(range: SourceRange): String {
+  return "SourceRange \{ path: {debugQuoted(range.path)}, start_byte: {range.startByte}, end_byte: {range.endByte} }";
+}
+
+// Orders `ranges` by position and drops the repeats.
+let sortRelated(mut related: Vec<SourceRange>): unit {
+  Vec.sortBy(mut related, (range) => (range.path.clone(), range.startByte, range.endByte));
+  Vec.dedup(mut related);
+}
+
+// Sorts the facts by position and merges the ones for one operation on one
+// place: the strongest state wins, and their related places join.
+export let normalizeFacts(mut facts: Vec<SafetyFact>): unit {
+  // The text is built only for two facts equal so far.
+  Vec.sortBy(mut facts, (fact: SafetyFact) => (fact.range.path.clone(), fact.range.startByte, fact.range.endByte, operationRank(fact.operation), factPlaceText(fact.place.clone()), stateRank(fact.state)));
+
+  let mut normalized: Vec<SafetyFact> = Vec.new();
+
+  for (let next in Vec.drain(mut facts)) {
+    let mut fact = next;
+    let last = Vec.len(normalized);
+    let mut merged = false;
+
+    if (last > 0) {
+      let at = last - 1;
+      let same = normalized[at].range == fact.range && factPlaceText(normalized[at].place.clone()) == factPlaceText(fact.place.clone()) && operationRank(normalized[at].operation) == operationRank(fact.operation);
+
+      if (same) {
+        merged = true;
+
+        if (fact.state is .Conflicted || (!(normalized[at].state is .Conflicted) && stateRank(fact.state) > stateRank(normalized[at].state))) {
+          normalized[at].state = fact.state;
+        }
+
+        if (Option.isNone(normalized[at].lifetime)) {
+          normalized[at].lifetime = Mem.replace(mut fact.lifetime, Option.None);
+        }
+
+        Vec.extend(mut normalized[at].related, Mem.replace(mut fact.related, Vec.new()));
+        sortRelated(mut normalized[at].related);
+      }
+    }
+
+    if (!merged) {
+      sortRelated(mut fact.related);
+      Vec.push(mut normalized, move fact);
+    }
+  }
+
+  Vec.extend(mut facts, move normalized);
+}
+
+// The place a `&place` or `&mut place` expression borrows, and whether the
+// borrow is mutable.
+export let borrowOperand(expression: Expression): Option<(View<Expression>, bool)> {
+  let kind: View<ExpressionKind> = expression.kind;
+
+  if (kind is .Unary { operator: operator, operand: operand }) {
+    if (operator == UnaryOperator.BorrowShared) {
+      return Option.Some { value: (operand, false) };
+    }
+
+    if (operator == UnaryOperator.BorrowMutable) {
+      return Option.Some { value: (operand, true) };
+    }
+  }
+
+  return Option.None;
+}
+
+export let placesOverlap(left: Place, right: Place): bool {
+  return left.declaration == right.declaration && (isProjectionPrefix(left.projections, right.projections) || isProjectionPrefix(right.projections, left.projections));
+}
+
+export let isProjectionPrefix(prefix: Vec<Projection>, value: Vec<Projection>): bool {
+  if (Vec.len(prefix) > Vec.len(value)) {
+    return false;
+  }
+
+  let mut at: usize = 0;
+
+  while (at < Vec.len(prefix)) {
+    let left: View<Projection> = prefix[at];
+    let right: View<Projection> = value[at];
+
+    // Only a table's flattened column meets an index and a field at one
+    // step: `t.position[i]` gathers every subfield column, so it overlaps
+    // `t.position.x[j]` (02 §07.02).
+    let meets = (left is .Index && right is .Field { name: _ }) || (left is .Field { name: _ } && right is .Index);
+
+    if (!(left == right || meets)) {
+      return false;
+    }
+
+    at = at + 1;
+  }
+
+  return true;
+}
+
+// Whether `place` goes through a box.
+let hasDeref(place: Place): bool {
+  for (let projection in place.projections) {
+    if (projection is .Deref) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// The projected part of a place: `inner[]`, `left.x`. Through a box it
+// names the local too, as written: `*b`, `(*b).value`.
+export let placePath(place: Place): String {
+  if (!hasDeref(place)) {
+    let mut path = String.from("");
+
+    for (let projection in place.projections) {
+      if (projection is .Field { name: name }) {
+        if (String.len(path) != 0) {
+          String.push(mut path, ".");
+        }
+
+        String.push(mut path, name);
+      }
+      else {
+        String.push(mut path, "[]");
+      }
+    }
+
+    return path;
+  }
+
+  let mut path = place.name.clone();
+
+  for (let projection in place.projections) {
+    if (projection is .Field { name: name }) {
+      path = "{path}.{name}";
+    }
+    else if (projection is .Index) {
+      String.push(mut path, "[]");
+    }
+    else {
+      path = "(*{path})";
+    }
+  }
+
+  let size = String.len(path);
+  let count = Vec.len(place.projections);
+
+  if (count > 0 && size >= 2 && place.projections[count - 1] is .Deref) {
+    if (Option.unwrap(path.slice(0, 1)) == "(" && Option.unwrap(path.slice(size - 1, size)) == ")") {
+      return String.from(Option.unwrap(path.slice(1, size - 1)));
+    }
+  }
+
+  return path;
+}

@@ -1,5 +1,6 @@
 import project:scan(loadProject);
 import resolver(resolveProject);
+import driver:test_helpers(analyzeResolved);
 
 
 // A fresh, empty project folder for the test `name`.
@@ -102,9 +103,11 @@ let hasCode(diagnostics: Vec<Diagnostic>, code: str): bool {
   return found;
 }
 
-// The full pipeline's diagnostics in Rust; the resolver's here, since the
-// type checker and the ownership pass are not in `compiler/`.
-let checked(name: str): String { return fresh(name); }
+// Every stage's diagnostics for the project at `root`.
+let checkedRoot(root: str): Vec<Diagnostic> {
+  let project = Result.expect(loadProject(root), "the project loads");
+  return analyzeResolved(resolveProject(project)).diagnostics;
+}
 
 let shapesTypes(): String { return String.from("type Circle = \{\n    pub radius: f32;\n}\n"); }
 
@@ -113,7 +116,7 @@ let shapes(): String {
 }
 
 let shapesProject(name: str): String {
-  let root = checked(name);
+  let root = fresh(name);
   write(root, "types/shapes.srd", shapesTypes());
   write(root, "src/shapes.sr", shapes());
   return root;
@@ -159,46 +162,42 @@ test "rejectsATestOutsideTheTestsTree" {
   assert(hasCode(diagnostics, "R0025"));
 }
 
-// The next tests ran the full pipeline in Rust; the resolver's diagnostics
-// stand for it here: an accepted program has none, and a rejected one has
-// the code, which the resolver gives. The type checker's and the ownership
-// pass's diagnostics are not in `compiler/`.
 test "acceptsATestCallingAPrivateFunctionOfItsModule" {
   let root = shapesProject("acceptsATestCallingAPrivateFunctionOfItsModule");
   write(root, "tests/shapes.tests.sr", "test \"square\" \{\n    let s = square(2.0);\n}\n");
-  assert(Vec.len(resolveRoot(root)) == 0);
+  assert(Vec.len(checkedRoot(root)) == 0);
 }
 
 test "acceptsATestReadingAPrivateField" {
   let root = shapesProject("acceptsATestReadingAPrivateField");
   write(root, "tests/shapes.tests.sr", "test \"radius\" \{\n    let c = Circle \{ radius: 1.0 };\n    let r = c.radius;\n}\n");
-  assert(Vec.len(resolveRoot(root)) == 0);
+  assert(Vec.len(checkedRoot(root)) == 0);
 }
 
 test "rejectsAnUnmirroredTestFileCallingAPrivateFunction" {
   let root = shapesProject("rejectsAnUnmirroredTestFileCallingAPrivateFunction");
   write(root, "tests/integration.tests.sr", "test \"square\" \{\n    let s = square(2.0);\n}\n");
-  assert(hasCode(resolveRoot(root), "R0005"));
+  assert(hasCode(checkedRoot(root), "R0005"));
 }
 
 test "acceptsAnUnmirroredTestFileImportingAnExport" {
   let root = shapesProject("acceptsAnUnmirroredTestFileImportingAnExport");
   write(root, "tests/integration.tests.sr", "import shapes(area);\n\ntest \"area\" \{\n    let a = area(Circle \{ radius: 1.0 });\n}\n");
-  assert(Vec.len(resolveRoot(root)) == 0);
+  assert(Vec.len(checkedRoot(root)) == 0);
 }
 
 test "rejectsAnExportInATestFile" {
-  let root = checked("rejectsAnExportInATestFile");
+  let root = fresh("rejectsAnExportInATestFile");
   write(root, "src/shapes.sr", shapes().replace("Circle", "f32").replace("c.radius", "c"));
   write(root, "tests/shapes.tests.sr", "export let helper(): i32 \{\n    return 1;\n}\n");
-  assert(hasCode(resolveRoot(root), "R0026"));
+  assert(hasCode(checkedRoot(root), "R0026"));
 }
 
 test "acceptsATestInTheTestsTree" {
-  let root = checked("acceptsATestInTheTestsTree");
+  let root = fresh("acceptsATestInTheTestsTree");
   write(root, "src/main.sr", "let main(): i32 \{\n    return 0;\n}\n");
   write(root, "tests/main.tests.sr", "test \"main\" \{\n    let x = main();\n}\n");
-  assert(Vec.len(resolveRoot(root)) == 0);
+  assert(Vec.len(checkedRoot(root)) == 0);
 }
 
 test "rejectsAssertOutsideTheTestsTree" {
@@ -209,5 +208,5 @@ test "rejectsAssertOutsideTheTestsTree" {
 test "acceptsAssertWithoutAnEffect" {
   let root = shapesProject("acceptsAssertWithoutAnEffect");
   write(root, "tests/shapes.tests.sr", "test \"square\" \{\n    assert(square(2.0) == 4.0);\n    assert(true);\n}\n");
-  assert(Vec.len(resolveRoot(root)) == 0);
+  assert(Vec.len(checkedRoot(root)) == 0);
 }
