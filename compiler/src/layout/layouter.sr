@@ -1,0 +1,729 @@
+// Lays out types against one `TypeTable`: records, unions with niches and
+// numeric codes, tuples, generic instantiations with their arguments, and
+// the prelude types whose layout is specified (02 §07.05). Every fact is
+// exact; a type without a specified layout is a `B0001` error, never an
+// estimate.
+
+import layout:helpers(alignUp, parseAlignment, parseRepr, primitiveLayout);
+import project:prelude(preludeModule);
+import typecheck(layoutTypeName);
+import typecheck:nominals(zipArguments);
+
+
+export let typeLayout(ty: Type, declared: TypeTable): Result<LayoutFacts, LayoutError> {
+  let mut layouter = Layouter.new();
+
+  return layouter.layoutOf(ty, declared);
+}
+
+// The layout of a record with `fields` in order and natural alignment: a
+// closure's environment.
+export let fieldsLayout(fields: Vec<(String, Type)>, declared: TypeTable): Result<LayoutFacts, LayoutError> {
+  let mut layouter = Layouter.new();
+
+  return layouter.naturalLayout(fields, declared);
+}
+
+let inPrelude(key: SymbolKey): bool {
+  return Vec.len(key.module) == 1 && key.module[0] == preludeModule();
+}
+
+// Whether `name` is a prelude type that is declared `{}` and laid out here.
+let isOpaque(name: str): bool {
+  let names: Array<str, 17> = [
+    "Box",
+    "Vec",
+    "String",
+    "Array",
+    "Slice",
+    "Global",
+    "Arena",
+    "Table",
+    "Row",
+    "RowMut",
+    "Handle",
+    "Sequence",
+    "RawBuffer",
+    "RawShared",
+    "RawThread",
+    "Pointer",
+    "PointerMut",
+  ];
+
+  for (let opaque in names) {
+    if (opaque == name) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+let unsupported(reason: str): Result<LayoutFacts, LayoutError> {
+  return Result.Err { error: LayoutError.unsupported(reason) };
+}
+
+let overflow(): LayoutError {
+  return LayoutError.unsupported("the layout overflows the address space");
+}
+
+// A value of `size` bytes with no fields and no niche.
+let plainFacts(entry: TargetEntry, size: u64, alignment: u64): LayoutFacts {
+  return LayoutFacts {
+    target: entry.triple.clone();
+    representation: Representation.Struck;
+    size: size;
+    alignment: alignment;
+    fields: Vec.new();
+    padding: 0;
+    unionFacts: Option.None;
+    tableFacts: Option.None;
+    niche: false;
+  };
+}
+
+// `words` pointer-sized words, the first a pointer: `niche` says it is
+// never null.
+let pointerFacts(entry: TargetEntry, words: u64, niche: bool): LayoutFacts {
+  let mut facts = plainFacts(entry, entry.pointerSize * words, entry.pointerSize);
+  facts.niche = niche;
+
+  return facts;
+}
+
+// The prelude's `HandleBook`, a `@handles` table's bookkeeping
+// (04 §11.02.18): two arrays and their capacities, then two `u32` counts.
+let handleBookSize(entry: TargetEntry): u64 {
+  let size = 4 * entry.pointerSize + 8;
+  let words = (size + entry.pointerSize - 1) / entry.pointerSize;
+
+  return words * entry.pointerSize;
+}
+
+let handleField(name: str, offset: u64): LayoutField {
+  return LayoutField {
+    name: String.from(name);
+    offset: offset;
+    size: 4;
+    padding: 0;
+    alignment: 4;
+    typeName: String.from("u32");
+    fieldType: Option.Some { value: Type.Integer { signed: false; bits: 32 } };
+  };
+}
+
+// A `u32` slot and a `u32` generation that is never 0.
+let handleFacts(entry: TargetEntry): LayoutFacts {
+  let mut facts = plainFacts(entry, 8, 4);
+  Vec.push(mut facts.fields, handleField("slot", 0));
+  Vec.push(mut facts.fields, handleField("generation", 4));
+  facts.niche = true;
+
+  return facts;
+}
+
+let leafLayout(ty: Type, entry: TargetEntry): Result<LayoutFacts, LayoutError> {
+  if (ty == Type.Unit) {
+    return Result.Ok { value: plainFacts(entry, 0, 1) };
+  }
+
+  if (primitiveLayout(layoutTypeName(ty), entry) is .Some((size, alignment))) {
+    return Result.Ok { value: plainFacts(entry, size, alignment) };
+  }
+
+  return unsupported("unsupported type");
+}
+
+// Pads the record's end out to `alignment`. Field offsets don't depend on
+// the record's own alignment, so a requested alignment only changes this.
+let finishRecord(move mut facts: LayoutFacts, end: u64, alignment: u64): Result<LayoutFacts, LayoutError> {
+  let .Some(size) = alignUp(end, alignment) else { return Result.Err { error: overflow() }; };
+  facts.alignment = alignment;
+  facts.padding = facts.padding + (size - end);
+  facts.size = size;
+
+  return Result.Ok { value: facts };
+}
+
+// Maps each type parameter of `name` to its argument.
+export let instantiateArguments(name: str, parameters: Vec<NodeKey>, arguments: Vec<Type>): Result<UnorderedMap<NodeKey, Type>, LayoutError> {
+  let wanted = Vec.len(parameters);
+  let given = Vec.len(arguments);
+
+  if (wanted != given) {
+    if (given == 0) {
+      return Result.Err {
+        error: LayoutError.unsupported("`{name}` is generic: name it with its type arguments, as `{name}<…>`");
+      };
+    }
+
+    return Result.Err {
+      error: LayoutError.unsupported("`{name}` takes {wanted} type arguments, not {given}");
+    };
+  }
+
+  return Result.Ok { value: zipArguments(parameters, arguments) };
+}
+
+let requestedAlignment(requested: Option<u64>, natural: u64): Result<u64, LayoutError> {
+  if (requested is .Some(asked)) {
+    if (asked < natural) {
+      return Result.Err {
+        error: LayoutError.invalidAlignment("requested alignment {asked} is below the type's natural alignment ({natural})");
+      };
+    }
+
+    return Result.Ok { value: asked };
+  }
+
+  return Result.Ok { value: natural };
+}
+
+// Whether only a reference to `ty` is a value, making the reference a
+// pointer and a length or vtable.
+let isUnsized(ty: Type): bool {
+  if (ty is .Named { key, arguments: _ }) {
+    return inPrelude(key) && key.name == "Slice";
+  }
+
+  return
+    ty == Type.Str
+    || ty is .DynamicTrait { traitKey: _, arguments: _, associated: _, effects: _, capabilities: _ }
+    || ty is .DynamicFunction { parameters: _, result: _, effects: _, capabilities: _ };
+}
+
+// Why a type that is no value, no name and no tuple has no layout.
+let withoutLayout(ty: Type): str {
+  if (ty is .Parameter { node: _, name: _, bounds: _ }) {
+    return "a type parameter has no layout of its own";
+  }
+
+  if (ty is .Projection { base: _, traitKey: _, arguments: _, associated: _ }) {
+    return "an associated type of a type parameter has no layout of its own";
+  }
+
+  if (ty is .Never) {
+    return "`never` has no values to lay out";
+  }
+
+  if (ty is .Length { value: _ }) {
+    return "a length is not a type of values";
+  }
+
+  if (ty is .Closure { lambda: _, parameters: _, result: _, generics: _ }) {
+    return "a closure is its environment: `symbol.inspect` lays out each lambda's";
+  }
+
+  if (ty is .DynamicFunction { parameters: _, result: _, effects: _, capabilities: _ }) {
+    return "a `dyn Fn` has no size of its own; a reference to one is two pointers";
+  }
+
+  if (ty is .DynamicTrait { traitKey: _, arguments: _, associated: _, effects: _, capabilities: _ }) {
+    return "a `dyn` trait type has no size of its own";
+  }
+
+  return "unresolved or inferred types cannot be inspected";
+}
+
+let isLeaf(ty: Type): bool {
+  return
+    ty is .Unit
+    || ty is .Bool
+    || ty is .Char
+    || ty is .Str
+    || ty is .Integer { signed: _, bits: _ }
+    || ty is .Isize
+    || ty is .Usize
+    || ty is .Float { bits: _ };
+}
+
+// Whether the argument at `index` is the global allocator or left out.
+let isGlobalAt(arguments: Vec<Type>, index: usize): bool {
+  if (index >= Vec.len(arguments)) {
+    return true;
+  }
+
+  let argument: View<Type> = arguments[index];
+
+  if (argument is .Named { key, arguments: _ }) {
+    return inPrelude(key) && key.name == "Global";
+  }
+
+  return false;
+}
+
+// The size and alignment of the tag of a union with no niche.
+let tagLayout(entry: UnionEntry, representation: Representation, targetEntry: TargetEntry): Result<(u64, u64), LayoutError> {
+  let codes: View<Option<UnionCodes>> = entry.codes;
+
+  if (codes is .Some(stated)) {
+    if (primitiveLayout(layoutTypeName(stated.repr), targetEntry) is .Some((size, alignment))) {
+      return Result.Ok { value: (size, alignment) };
+    }
+
+    return Result.Err { error: LayoutError.unsupported("a numeric code type without a size") };
+  }
+
+  if (representation == Representation.C) {
+    return Result.Ok { value: (4, 4) };
+  }
+
+  let count = Vec.len(entry.variants);
+
+  if (count <= 1) {
+    return Result.Ok { value: (0, 1) };
+  }
+
+  if (count <= 256) {
+    return Result.Ok { value: (1, 1) };
+  }
+
+  if (count <= 65536) {
+    return Result.Ok { value: (2, 2) };
+  }
+
+  return Result.Ok { value: (4, 4) };
+}
+
+let larger(a: u64, b: u64): u64 {
+  if (a < b) {
+    return b;
+  }
+
+  return a;
+}
+
+impl Layouter = {
+  let new(): Layouter { return Layouter { visiting: Vec.new(); cache: OrderedMap.new() }; }
+
+  let layoutOf(mut this, ty: Type, declared: TypeTable): Result<LayoutFacts, LayoutError> {
+    if (isLeaf(ty)) {
+      return leafLayout(ty, declared.target);
+    }
+
+    if (ty is .Reference { mutable: _, target: pointee }) {
+      let mut words: u64 = 1;
+
+      if (isUnsized(pointee)) {
+        words = 2;
+      }
+
+      return Result.Ok { value: pointerFacts(declared.target, words, true) };
+    }
+
+    // A function value is the address of its code.
+    if (ty is .Function { parameters: _, result: _ }) {
+      return Result.Ok { value: pointerFacts(declared.target, 1, true) };
+    }
+
+    if (ty is .Named { key: _, arguments: _ } || ty is .Tuple { elements: _ }) {
+      return this.composite(ty, declared);
+    }
+
+    return unsupported(withoutLayout(ty));
+  }
+
+  let composite(mut this, ty: Type, declared: TypeTable): Result<LayoutFacts, LayoutError> {
+    if (OrderedMap.get(this.cache, ty.clone()) is .Some(cached)) {
+      return cached.clone();
+    }
+
+    for (let visited in this.visiting) {
+      if (visited == ty) {
+        return unsupported("`{layoutTypeName(ty)}` contains itself by value and has no finite size");
+      }
+    }
+
+    Vec.push(mut this.visiting, ty.clone());
+    let mut facts: Result<LayoutFacts, LayoutError> = unsupported("the requested type is not a plain record");
+
+    if (ty is .Tuple { elements }) {
+      facts = this.tupleLayout(elements, declared);
+    }
+    else if (ty is .Named { key, arguments }) {
+      facts = this.namedLayout(key, arguments, declared);
+    }
+
+    let last = Vec.len(this.visiting) - 1;
+    Vec.remove(mut this.visiting, last);
+    OrderedMap.insert(mut this.cache, ty.clone(), facts.clone());
+
+    return facts;
+  }
+
+  let tupleLayout(mut this, elements: Vec<Type>, declared: TypeTable): Result<LayoutFacts, LayoutError> {
+    let mut fields: Vec<(String, Type)> = Vec.new();
+
+    for (let index in 0..Vec.len(elements)) {
+      Vec.push(mut fields, ("{index}", elements[index].clone()));
+    }
+
+    return this.naturalLayout(fields, declared);
+  }
+
+  let namedLayout(mut this, key: SymbolKey, arguments: Vec<Type>, declared: TypeTable): Result<LayoutFacts, LayoutError> {
+    if (inPrelude(key) && isOpaque(key.name)) {
+      return this.preludeLayout(key.name, arguments, declared);
+    }
+
+    if (OrderedMap.get(declared.records, key.clone()) is .Some(entry)) {
+      let map = instantiateArguments(key.name, entry.parameters, arguments) |> try;
+      let fields = instantiateFields(entry.fields, map, declared);
+
+      return this.recordLayout(fields, entry.attributes, declared);
+    }
+
+    if (OrderedMap.get(declared.unions, key.clone()) is .Some(entry)) {
+      let map = instantiateArguments(key.name, entry.parameters, arguments) |> try;
+
+      return this.unionLayout(entry, map, declared);
+    }
+
+    return unsupported("the requested type is not a plain record");
+  }
+
+  let recordLayout(mut this, fields: Vec<(String, Type)>, attributes: Vec<Attribute>, declared: TypeTable): Result<LayoutFacts, LayoutError> {
+    let representation = parseRepr(attributes) |> try;
+    let requested = parseAlignment(attributes, declared.target) |> try;
+    let (natural, end) = this.packRecord(fields, declared) |> try;
+    let alignment = requestedAlignment(requested, natural.alignment) |> try;
+    let mut facts = finishRecord(move natural, end, alignment) |> try;
+    facts.representation = representation;
+
+    return Result.Ok { value: facts };
+  }
+
+  let naturalLayout(mut this, fields: Vec<(String, Type)>, declared: TypeTable): Result<LayoutFacts, LayoutError> {
+    let (natural, end) = this.packRecord(fields, declared) |> try;
+    let alignment = natural.alignment;
+
+    return finishRecord(move natural, end, alignment);
+  }
+
+  let packRecord(mut this, fields: Vec<(String, Type)>, declared: TypeTable): Result<(LayoutFacts, u64), LayoutError> {
+    let mut facts = plainFacts(declared.target, 0, 1);
+    let mut offset: u64 = 0;
+
+    for (let index in 0..Vec.len(fields)) {
+      let (name, fieldType) = fields[index].clone();
+      let field = this.layoutOf(fieldType, declared) |> try;
+
+      let .Some(start) = alignUp(offset, field.alignment) else {
+        return Result.Err { error: overflow() };
+      };
+
+      let .Some(end) = start.checkedAdd(field.size) else {
+        return Result.Err { error: overflow() };
+      };
+
+      let padding = start - offset;
+      facts.alignment = larger(facts.alignment, field.alignment);
+      facts.niche = facts.niche || field.niche;
+      facts.padding = facts.padding.saturatingAdd(padding);
+
+      Vec.push(mut facts.fields, LayoutField {
+        typeName: layoutTypeName(fieldType);
+        name: name;
+        offset: start;
+        padding: padding;
+        size: field.size;
+        alignment: field.alignment;
+        fieldType: Option.Some { value: fieldType };
+      });
+
+      offset = end;
+    }
+
+    facts.size = offset;
+
+    return Result.Ok { value: (facts, offset) };
+  }
+
+  let unionLayout(mut this, entry: UnionEntry, map: UnorderedMap<NodeKey, Type>, declared: TypeTable): Result<LayoutFacts, LayoutError> {
+    let representation = parseRepr(entry.attributes) |> try;
+    let requested = parseAlignment(entry.attributes, declared.target) |> try;
+    let mut payloadCount: usize = 0;
+    let mut payloadNiche = false;
+    let mut payloadSize: u64 = 0;
+    let mut payloadAlignment: u64 = 1;
+
+    for (let variant in entry.variants) {
+      if (variant is (_, payload)) {
+        if (payload is .Some(held)) {
+          let fields = instantiateFields(held, map, declared);
+          let facts = this.naturalLayout(fields, declared) |> try;
+          payloadCount = payloadCount + 1;
+          payloadNiche = facts.niche;
+          payloadSize = larger(payloadSize, facts.size);
+          payloadAlignment = larger(payloadAlignment, facts.alignment);
+        }
+      }
+    }
+
+    let usesNiche =
+      representation == Representation.Struck
+      && Option.isNone(entry.codes)
+      && Vec.len(entry.variants) == 2
+      && payloadCount == 1
+      && payloadNiche;
+
+    let mut tag: (u64, u64) = (0, 1);
+
+    if (!usesNiche) {
+      tag = tagLayout(entry, representation, declared.target) |> try;
+    }
+
+    let (tagSize, tagAlignment) = tag;
+    let payloadOffset = alignUp(tagSize, payloadAlignment) |> Option.okOr(overflow()) |> try;
+    let end = payloadOffset.checkedAdd(payloadSize) |> Option.okOr(overflow()) |> try;
+    let alignment = requestedAlignment(requested, larger(tagAlignment, payloadAlignment)) |> try;
+    let size = alignUp(end, alignment) |> Option.okOr(overflow()) |> try;
+    let mut facts = plainFacts(declared.target, size, alignment);
+    facts.representation = representation;
+    facts.padding = size - tagSize - payloadSize;
+
+    facts.unionFacts = Option.Some {
+      value: UnionFacts {
+        tagSize: tagSize;
+        payloadSize: payloadSize;
+        payloadOffset: payloadOffset;
+        niche: usesNiche;
+      };
+    };
+
+    return Result.Ok { value: facts };
+  }
+
+  let preludeLayout(mut this, name: str, arguments: Vec<Type>, declared: TypeTable): Result<LayoutFacts, LayoutError> {
+    let entry: View<TargetEntry> = declared.target;
+
+    if (name == "Global") {
+      return Result.Ok { value: plainFacts(entry, 0, 1) };
+    }
+
+    if (name == "Box" && isGlobalAt(arguments, 1)) {
+      let mut words: u64 = 1;
+
+      if (Vec.len(arguments) > 0 && isUnsized(arguments[0])) {
+        words = 2;
+      }
+
+      return Result.Ok { value: pointerFacts(entry, words, true) };
+    }
+
+    if ((name == "Vec" && isGlobalAt(arguments, 1)) || (name == "String" && isGlobalAt(arguments, 0))) {
+      return Result.Ok { value: pointerFacts(entry, 3, false) };
+    }
+
+    if (name == "Table" && isGlobalAt(arguments, 1)) {
+      return this.tableLayout(arguments, declared);
+    }
+
+    // An address that is never null, so `Option` of one is one word
+    // (02 §06.06).
+    if (name == "Pointer" || name == "PointerMut") {
+      return Result.Ok { value: pointerFacts(entry, 1, true) };
+    }
+
+    // A buffer's address may be null, so it gives no niche (04 §11.03
+    // "Layout rules").
+    if ((name == "RawBuffer" && isGlobalAt(arguments, 1)) || name == "RawShared" || name == "RawThread") {
+      return Result.Ok { value: pointerFacts(entry, 1, false) };
+    }
+
+    if (name == "Box" || name == "Vec" || name == "String" || name == "Table" || name == "RawBuffer") {
+      return unsupported("a `{name}` in an allocator other than `Global` has no specified layout");
+    }
+
+    if (name == "Handle") {
+      return Result.Ok { value: handleFacts(entry) };
+    }
+
+    if (name == "Array") {
+      return this.arrayLayout(arguments, declared);
+    }
+
+    if (name == "Slice") {
+      return unsupported("a slice is unsized: only a reference to one is a value");
+    }
+
+    return unsupported("`{name}` has no specified layout");
+  }
+
+  let arrayLayout(mut this, arguments: Vec<Type>, declared: TypeTable): Result<LayoutFacts, LayoutError> {
+    let mut length: Option<u64> = Option.None;
+
+    if (Vec.len(arguments) > 1) {
+      let second: View<Type> = arguments[1];
+
+      if (second is .Length { value }) {
+        length = Option.Some { value: value };
+      }
+    }
+
+    let .Some(count) = length else { return unsupported("an array needs a constant length"); };
+    let element = this.layoutOf(arguments[0], declared) |> try;
+    let size = element.size.checkedMul(count) |> Option.okOr(overflow()) |> try;
+    let mut facts = plainFacts(declared.target, size, element.alignment);
+    facts.padding = element.padding.saturatingMul(count);
+
+    return Result.Ok { value: facts };
+  }
+
+  let tableLayout(mut this, arguments: Vec<Type>, declared: TypeTable): Result<LayoutFacts, LayoutError> {
+    if (Vec.len(arguments) > 0) {
+      let row: View<Type> = arguments[0];
+
+      if (row is .Named { key, arguments: rowArguments }) {
+        if (OrderedMap.get(declared.unions, key.clone()) is .Some(entry)) {
+          return this.unionTableLayout(entry, declared);
+        }
+
+        if (OrderedMap.get(declared.records, key.clone()) is .Some(entry)) {
+          let map = instantiateArguments(key.name, entry.parameters, rowArguments) |> try;
+          let columns = this.columnsOf(entry.fields, entry.flattened, map, declared) |> try;
+          let mut facts = pointerFacts(declared.target, 3, false);
+
+          if (entry.hasHandles) {
+            facts.size = facts.size + handleBookSize(declared.target);
+          }
+
+          facts.tableFacts = Option.Some {
+            value: TableFacts {
+              storage: String.from("soa");
+              hasHandles: entry.hasHandles;
+              columns: columns;
+              variants: Vec.new();
+            };
+          };
+
+          return Result.Ok { value: facts };
+        }
+      }
+    }
+
+    return unsupported("a table's row type is a record");
+  }
+
+  let unionTableLayout(mut this, entry: UnionEntry, declared: TypeTable): Result<LayoutFacts, LayoutError> {
+    let mut variants: Vec<VariantTableFacts> = Vec.new();
+    let none: UnorderedMap<NodeKey, Type> = UnorderedMap.new();
+
+    for (let variant in entry.variants) {
+      if (variant is (name, payload)) {
+        let mut columns: Vec<ColumnFacts> = Vec.new();
+
+        if (payload is .Some(fields)) {
+          let flattened = flattenedOf(entry, name);
+          columns = this.columnsOf(fields, flattened, none, declared) |> try;
+        }
+
+        Vec.push(mut variants, VariantTableFacts { name: name.clone(); columns: columns });
+      }
+    }
+
+    let words = larger(3 * u64.from(Vec.len(variants)), 1);
+    let mut facts = pointerFacts(declared.target, words, false);
+
+    facts.tableFacts = Option.Some {
+      value: TableFacts {
+        storage: String.from("soa-per-variant");
+        hasHandles: false;
+        columns: Vec.new();
+        variants: variants;
+      };
+    };
+
+    return Result.Ok { value: facts };
+  }
+
+  let columnsOf(mut this, fields: Vec<(String, Type)>, flattenedFields: Vec<String>, map: UnorderedMap<NodeKey, Type>, declared: TypeTable): Result<Vec<ColumnFacts>, LayoutError> {
+    let mut columns: Vec<ColumnFacts> = Vec.new();
+
+    for (let field in fields) {
+      if (field is (name, written)) {
+        let ty = declared.instantiate(written, map);
+        let flattened = containsName(flattenedFields, name);
+        let parts = fieldParts(name, ty, flattened, declared) |> try;
+
+        for (let index in 0..Vec.len(parts)) {
+          let (column, columnType) = parts[index].clone();
+          let element = this.layoutOf(columnType, declared) |> try;
+
+          Vec.push(mut columns, ColumnFacts {
+            name: column;
+            size: element.size;
+            alignment: element.alignment;
+            padding: element.padding;
+            flattened: flattened;
+            typeName: layoutTypeName(columnType);
+          });
+        }
+      }
+    }
+
+    return Result.Ok { value: columns };
+  }
+}
+
+// `fields` with the type's parameters replaced by `map`.
+export let instantiateFields(fields: Vec<(String, Type)>, map: UnorderedMap<NodeKey, Type>, declared: TypeTable): Vec<(String, Type)> {
+  let mut instantiated: Vec<(String, Type)> = Vec.new();
+
+  for (let field in fields) {
+    if (field is (name, ty)) {
+      Vec.push(mut instantiated, (name.clone(), declared.instantiate(ty, map)));
+    }
+  }
+
+  return instantiated;
+}
+
+export let containsName(names: Vec<String>, wanted: str): bool {
+  for (let name in names) {
+    if (name == wanted) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// The fields of the variant `name` marked `@flatten`.
+export let flattenedOf(entry: UnionEntry, name: String): Vec<String> {
+  if (OrderedMap.get(entry.flattened, name) is .Some(names)) {
+    return names.clone();
+  }
+
+  return Vec.new();
+}
+
+// The columns one field of a row makes: itself, or a `@flatten` field's
+// parts, `position.x` (02 §07.01).
+export let fieldParts(name: str, ty: Type, flattened: bool, declared: TypeTable): Result<Vec<(String, Type)>, LayoutError> {
+  let mut parts: Vec<(String, Type)> = Vec.new();
+
+  if (flattened) {
+    if (ty is .Named { key, arguments }) {
+      let .Some(entry) = OrderedMap.get(declared.records, key.clone()) else {
+        return Result.Err { error: LayoutError.unsupported("a flattened field is a record") };
+      };
+
+      let map = instantiateArguments(key.name, entry.parameters, arguments) |> try;
+
+      let instantiated = instantiateFields(entry.fields, map, declared);
+
+      for (let part in instantiated) {
+        if (part is (partName, partType)) {
+          Vec.push(mut parts, ("{name}.{partName}", partType.clone()));
+        }
+      }
+
+      return Result.Ok { value: parts };
+    }
+  }
+
+  Vec.push(mut parts, (String.from(name), ty.clone()));
+
+  return Result.Ok { value: parts };
+}

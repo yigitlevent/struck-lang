@@ -1,10 +1,11 @@
 // Lambdas and their captures.
 import ownership(captureUses);
 import ownership:borrow_ops(borrowOperand);
-import ownership:build(partialArguments, withoutTurbofish, boxArguments);
+import ownership:build(boxArguments, partialArguments, withoutTurbofish);
 import ownership:build:boxes(joinNames);
 import project:known(known, knownTable);
 import typecheck:generics(holdsBorrow);
+
 
 impl CfgBuilder = {
   let lambda(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, lambda: Expression, parameters: Vec<Parameter>, body: Block, sides: Sides): unit {
@@ -27,7 +28,10 @@ impl CfgBuilder = {
         let range = this.range(project, used);
 
         if (capture.kind is .Move) {
-          let moving = !this.isCopy(context, types, used) && this.mayMoveCapture(place, range, sides.ownership);
+          let moving =
+            !this.isCopy(context, types, used)
+            && this.mayMoveCapture(place, range, sides.ownership);
+
           Vec.push(mut moves, (place, range, moving));
         }
         else {
@@ -38,7 +42,12 @@ impl CfgBuilder = {
           if (sides.borrow) {
             if (capture.kind is .BorrowMutable) {
               // A capture the body writes lends the variable mutably.
-              this.push(Op.Access { place: place; range: range; access: BorrowAccess.MutableBorrow; through: Option.None });
+              this.push(Op.Access {
+                place: place;
+                range: range;
+                access: BorrowAccess.MutableBorrow;
+                through: Option.None;
+              });
             }
             else {
               this.borrowUse(move place, move range, false);
@@ -202,7 +211,14 @@ impl CfgBuilder = {
 
     for (let position in borrowed) {
       let key = this.key(parameters[position].id);
-      let place = Place { declaration: key; declaredAt: (String.from(module.sourcePath), parameters[position].span.start); name: parameters[position].name.clone(); projections: Vec.new() };
+
+      let place = Place {
+        declaration: key;
+        declaredAt: (String.from(module.sourcePath), parameters[position].span.start);
+        name: parameters[position].name.clone();
+        projections: Vec.new();
+      };
+
       OrderedMap.insert(mut this.references, key, move place);
     }
 
@@ -224,7 +240,12 @@ impl CfgBuilder = {
       }
     }
 
-    let candidates = if (Vec.len(read) == 1) { read } else { borrowed };
+    let candidates = if (Vec.len(read) == 1) {
+      read
+    }
+    else {
+      borrowed
+    };
 
     if (Vec.len(candidates) == 1 && !callback) {
       OrderedMap.insert(mut this.returnable, this.key(parameters[candidates[0]].id), u32.fromLossy(candidates[0]));
@@ -329,7 +350,11 @@ impl CfgBuilder = {
   let closureBorrows(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, value: Expression): Vec<String> {
     let mut borrowed: Vec<String> = Vec.new();
     let .Some(ty) = this.ty(context, value) else { return borrowed; };
-    let .Closure { lambda: lambda, parameters: _, result: _, generics: _ } = ty else { return borrowed; };
+
+    let .Closure { lambda: lambda, parameters: _, result: _, generics: _ } = ty else {
+      return borrowed;
+    };
+
     let captures = this.captures(context, project, types, lambda);
     let uses = captureUses(captures);
     let mut index: usize = 0;
@@ -338,7 +363,11 @@ impl CfgBuilder = {
       let capture: View<Capture> = captures[index];
       let used: View<Expression> = uses[index];
       index = index + 1;
-      let borrows = capture.kind is .Borrow || capture.kind is .BorrowMutable || Option.isSome(this.referenceLocal(context, project, types, used));
+
+      let borrows =
+        capture.kind is .Borrow
+        || capture.kind is .BorrowMutable
+        || Option.isSome(this.referenceLocal(context, project, types, used));
 
       if (borrows) {
         Vec.push(mut borrowed, "`{capture.name}`");
@@ -385,7 +414,10 @@ impl CfgBuilder = {
     if (this.ty(context, expression) is .Some(ty)) {
       if (boxArguments(ty) is .Some(arguments)) {
         if (Vec.get(arguments, 0) is .Some(first)) {
-          return first is .Closure { lambda: _, parameters: _, result: _, generics: _ } || first is .DynamicFunction { parameters: _, result: _, effects: _, capabilities: _ } || first is .Function { parameters: _, result: _ };
+          return
+            first is .Closure { lambda: _, parameters: _, result: _, generics: _ }
+            || first is .DynamicFunction { parameters: _, result: _, effects: _, capabilities: _ }
+            || first is .Function { parameters: _, result: _ };
         }
       }
     }
@@ -564,5 +596,12 @@ impl CfgBuilder = {
 
 // A capture rebuilt from its fields: `Capture` implements no `Clone`.
 let copyCapture(capture: Capture): Capture {
-  return Capture { name: capture.name.clone(); kind: capture.kind; range: capture.range.clone(); reference: capture.reference; declaration: capture.declaration; owned: capture.owned };
+  return Capture {
+    name: capture.name.clone();
+    kind: capture.kind;
+    range: capture.range.clone();
+    reference: capture.reference;
+    declaration: capture.declaration;
+    owned: capture.owned;
+  };
 }

@@ -1,12 +1,13 @@
+import project:prelude(preludeModule);
 import typecheck(callableParts, displayType, floatSuffix, globalReference, integerLimits, integerLiteralValue, integerSuffix, isBox, isBoxConstructorName, isPreludeType, readThrough, unresolvedVariables, unwrapReferenceType);
 import typecheck:bits(isShift, shiftAmount);
+import typecheck:closures(isCopyType);
 import typecheck:conversions(conversionNames, roundingNames);
 import typecheck:generics(isUnsizedViewTarget);
-import typecheck:closures(isCopyType);
 import typecheck:names(unsizedName, withReceiver);
 import typecheck:operators(arithmeticTrait, preludeTrait, takesOperatorTraits);
 import typecheck:tables(tableView);
-import project:prelude(preludeModule);
+
 
 // Expression inference: the type of every form, by one method for each
 // form that `inferExpression` names (04 §11.01 "Type checker phases").
@@ -76,7 +77,9 @@ let referenceTarget(ty: Type): Option<Type> {
 
 // Whether `ty` is a function or a closure.
 let isFunctionOrClosure(ty: Type): bool {
-  return ty is .Function { parameters: _, result: _ } || ty is .Closure { lambda: _, parameters: _, result: _, generics: _ };
+  return
+    ty is .Function { parameters: _, result: _ }
+    || ty is .Closure { lambda: _, parameters: _, result: _, generics: _ };
 }
 
 // Whether `ty` is a `dyn Fn`.
@@ -212,7 +215,8 @@ let floatDigits(raw: str): String {
   let mut digits = String.from(raw);
 
   if (floatSuffix(raw) is .Some { value: suffix }) {
-    digits = String.from(raw.slice(0, String.len(raw) - String.len(suffix)) |> Option.unwrapOr(raw));
+    digits = String.from(raw.slice(0, String.len(raw) - String.len(suffix))
+      |> Option.unwrapOr(raw));
   }
 
   let mut start: usize = 0;
@@ -230,7 +234,9 @@ let floatDigits(raw: str): String {
 // is kept in `early` for `inferExpression` to return.
 let settle(result: Result<Type, Type>, mut early: Option<Type>): Type {
   match (result) {
-    | Ok { value } => { return value.clone(); }
+    | Ok { value } => {
+        return value.clone();
+      }
     | Err { error } => {
         early = Option.Some { value: error.clone() };
         return error.clone();
@@ -242,7 +248,12 @@ impl TypeChecker = {
   // Records the type of the expression `id` of `module`.
   let recordType(mut this, module: ResolvedModule, id: NodeId, span: Span, ty: Type): unit {
     UnorderedMap.insert(mut this.output.expressionTypes, module.key(id), ty.clone());
-    Vec.push(mut this.output.expressions, TypedExpression { node: module.key(id); range: module.source.range(span); ty: ty.clone() });
+
+    Vec.push(mut this.output.expressions, TypedExpression {
+      node: module.key(id);
+      range: module.source.range(span);
+      ty: ty.clone();
+    });
   }
 
   // Infers `expression` as the base or the receiver of the expression
@@ -280,28 +291,64 @@ impl TypeChecker = {
     else {
       inferred = match (kind) {
         // A `$` has the type of the parameter it stands for.
-        | Placeholder => { Option.unwrapOr(expected.clone(), Type.Error) }
-        | Literal { literal } => { this.inferLiteral(project, moduleIndex, expression, literal, expected.clone()) }
-        | Name { name: _ } => { this.nameType(project, moduleIndex, expression.id, expression.span, Option.None) }
+        | Placeholder => {
+            Option.unwrapOr(expected.clone(), Type.Error)
+          }
+        | Literal { literal } => {
+            this.inferLiteral(project, moduleIndex, expression, literal, expected.clone())
+          }
+        | Name { name: _ } => {
+            this.nameType(project, moduleIndex, expression.id, expression.span, Option.None)
+          }
         // `(a, b)`: each element against the expected one, if any.
-        | Tuple { elements } => { this.inferTuple(project, moduleIndex, elements, expected.clone()) }
-        | ArrayLiteral { elements } => { this.inferArrayLiteral(project, moduleIndex, expression, elements, expected.clone()) }
+        | Tuple { elements } => {
+            this.inferTuple(project, moduleIndex, elements, expected.clone())
+          }
+        | ArrayLiteral { elements } => {
+            this.inferArrayLiteral(project, moduleIndex, expression, elements, expected.clone())
+          }
         // `f::<A, B>`: a generic function with explicit type arguments.
-        | Turbofish { value, arguments } => { this.inferTurbofish(project, moduleIndex, expression, value, arguments) }
-        | Unary { operator, operand } => { this.inferUnaryForm(project, moduleIndex, expression, operator, operand, expected.clone()) }
-        | Binary { operator, left, right } => { this.inferBinary(project, moduleIndex, expression, operator, left, right, expected.clone()) }
-        | Call { callee, arguments } => { this.inferCall(project, moduleIndex, expression, callee, arguments, expected.clone()) }
-        | Field { value, name } => { settle(this.inferFieldForm(project, moduleIndex, expression, value, name, expected.clone()), mut early) }
+        | Turbofish { value, arguments } => {
+            this.inferTurbofish(project, moduleIndex, expression, value, arguments)
+          }
+        | Unary { operator, operand } => {
+            this.inferUnaryForm(project, moduleIndex, expression, operator, operand, expected.clone())
+          }
+        | Binary { operator, left, right } => {
+            this.inferBinary(project, moduleIndex, expression, operator, left, right, expected.clone())
+          }
+        | Call { callee, arguments } => {
+            this.inferCall(project, moduleIndex, expression, callee, arguments, expected.clone())
+          }
+        | Field { value, name } => {
+            settle(this.inferFieldForm(project, moduleIndex, expression, value, name, expected.clone()), mut early)
+          }
         // `v[a..b]`: a sub-slice, an unsized place read or written
         // through a `Slice<T>` or `SliceMut<T>` (02 §07.03).
-        | Index { value, index } => { settle(this.inferIndexForm(project, moduleIndex, expression, value, index, expected.clone()), mut early) }
-        | Range { start, end } => { this.inferRange(project, moduleIndex, expression, start, end) }
-        | Record { typePath, fields } => { this.inferRecord(project, moduleIndex, expression, typePath, fields, expected.clone()) }
-        | If { condition, thenBlock, elseBlock } => { this.inferIf(project, moduleIndex, expression, condition, thenBlock, elseBlock, expected.clone()) }
-        | Match { scrutinee, arms } => { this.inferMatch(project, moduleIndex, scrutinee, arms, expected.clone()) }
-        | Variant { name, payload } => { this.inferDotVariant(project, moduleIndex, expression, name, payload, expected.clone()) }
-        | Is { value, pattern } => { this.inferIs(project, moduleIndex, expression, value, pattern) }
-        | Lambda { isMove: _, parameters, body, parameterSpans: _ } => { this.inferLambda(project, moduleIndex, expression, parameters, body, expected.clone()) }
+        | Index { value, index } => {
+            settle(this.inferIndexForm(project, moduleIndex, expression, value, index, expected.clone()), mut early)
+          }
+        | Range { start, end } => {
+            this.inferRange(project, moduleIndex, expression, start, end)
+          }
+        | Record { typePath, fields } => {
+            this.inferRecord(project, moduleIndex, expression, typePath, fields, expected.clone())
+          }
+        | If { condition, thenBlock, elseBlock } => {
+            this.inferIf(project, moduleIndex, expression, condition, thenBlock, elseBlock, expected.clone())
+          }
+        | Match { scrutinee, arms } => {
+            this.inferMatch(project, moduleIndex, scrutinee, arms, expected.clone())
+          }
+        | Variant { name, payload } => {
+            this.inferDotVariant(project, moduleIndex, expression, name, payload, expected.clone())
+          }
+        | Is { value, pattern } => {
+            this.inferIs(project, moduleIndex, expression, value, pattern)
+          }
+        | Lambda { isMove: _, parameters, body, parameterSpans: _ } => {
+            this.inferLambda(project, moduleIndex, expression, parameters, body, expected.clone())
+          }
       };
     }
 
@@ -404,7 +451,10 @@ impl TypeChecker = {
     }
 
     let .Some { value: wanted } = expected else { return Option.None; };
-    let .Variable { id: unknown } = this.resolveType(project, wanted.clone()) else { return Option.None; };
+
+    let .Variable { id: unknown } = this.resolveType(project, wanted.clone()) else {
+      return Option.None;
+    };
 
     if (OrderedMap.contains(this.deferred.literalVariables, unknown)) {
       return Option.None;
@@ -437,8 +487,9 @@ impl TypeChecker = {
     for (let element in elements) {
       let hint: Option<Type> = match (Vec.get(wanted, index)) {
         | Some { value: ty } => { Option.Some { value: ty.clone() } }
-        | None => { Option.None }
+        | None               => { Option.None }
       };
+
       Vec.push(mut types, this.inferExpression(project, moduleIndex, element, hint));
       index = index + 1;
     }
@@ -468,11 +519,14 @@ impl TypeChecker = {
 
     let element = match (expectedElement) {
       | Some { value } => { value.clone() }
-      | None => { this.freshVariable() }
+      | None           => { this.freshVariable() }
     };
 
     for (let value in elements) {
-      let ty = this.inferExpression(project, moduleIndex, value, Option.Some { value: element.clone() });
+      let ty = this.inferExpression(project, moduleIndex, value, Option.Some {
+        value: element.clone();
+      });
+
       let range = project.modules[moduleIndex].source.range(value.span);
       this.unify(project, element.clone(), move ty, move range, "array element");
     }
@@ -489,7 +543,10 @@ impl TypeChecker = {
     let valueKind: View<ExpressionKind> = value.kind;
 
     if (valueKind is .Name { name: _ }) {
-      let ty = this.nameType(project, moduleIndex, value.id, expression.span, Option.Some { value: arguments.clone() });
+      let ty = this.nameType(project, moduleIndex, value.id, expression.span, Option.Some {
+        value: arguments.clone();
+      });
+
       // The name has the instantiated type too.
       this.recordType(module, value.id, value.span, ty.clone());
       return ty;
@@ -501,7 +558,9 @@ impl TypeChecker = {
         let receiver = this.inferExpression(project, moduleIndex, qualifier, Option.None);
         let mut ty: Type = Type.Error;
 
-        if (this.inferMethodValue(project, moduleIndex, value, receiver.clone(), name, Option.None, Option.Some { value: arguments.clone() }) is .Some { value: found }) {
+        if (this.inferMethodValue(project, moduleIndex, value, receiver.clone(), name, Option.None, Option.Some {
+          value: arguments.clone();
+        }) is .Some { value: found }) {
           ty = found.clone();
         }
         else {
@@ -575,7 +634,9 @@ impl TypeChecker = {
 
     // `&(move () => …)` coerced to a `&dyn Fn` is borrowed: its owner drops
     // it, not the `dyn` (O0019).
-    let borrowed = operator == UnaryOperator.BorrowShared || operator == UnaryOperator.BorrowMutable;
+    let borrowed =
+      operator == UnaryOperator.BorrowShared
+      || operator == UnaryOperator.BorrowMutable;
 
     if (borrowed) {
       this.state.unifyBorrowed = this.state.unifyBorrowed + 1;
@@ -625,7 +686,10 @@ impl TypeChecker = {
 
     if (borrowed) {
       if (OrderedSet.contains(this.output.argumentLambdas, module.key(expression.id))) {
-        return Type.Reference { mutable: operator == UnaryOperator.BorrowMutable; target: Box.new(operandType.clone()) };
+        return Type.Reference {
+          mutable: operator == UnaryOperator.BorrowMutable;
+          target: Box.new(operandType.clone());
+        };
       }
 
       return this.borrowType(project, moduleIndex, operator, operand, operandType.clone());
@@ -706,23 +770,25 @@ impl TypeChecker = {
     let found = this.inferField(project, moduleIndex, expression, value, name, expected.clone());
 
     match (found) {
-      | Ok { value: ty } => { return Result.Ok { value: ty.clone() }; }
+      | Ok { value: ty } => {
+          return Result.Ok { value: ty.clone() };
+        }
       | Err { error: ty } => {
           // A subfield column lent to a call is borrowed after the check
           // (02 §06.01.06).
           if (OrderedSet.contains(this.output.flattenedColumns, module.key(value.id))) {
-            let mut lent = this.state.argument == Option.Some { value: module.key(expression.id) };
+          let mut lent = this.state.argument == Option.Some { value: module.key(expression.id) };
 
-            if (!lent) {
-              if (expected is .Some { value: wanted }) {
-                lent = this.resolveType(project, wanted.clone()) is .Reference { mutable: _, target: _ };
-              }
-            }
-
-            if (lent) {
-              return Result.Ok { value: ty.clone() };
+          if (!lent) {
+            if (expected is .Some { value: wanted }) {
+              lent = this.resolveType(project, wanted.clone()) is .Reference { mutable: _, target: _ };
             }
           }
+
+          if (lent) {
+            return Result.Ok { value: ty.clone() };
+          }
+        }
 
           return Result.Err { error: ty.clone() };
         }
@@ -744,7 +810,9 @@ impl TypeChecker = {
 
     // `t.f.x`: a subfield column of a flattened field.
     if (OrderedSet.contains(this.output.flattenedColumns, valueKey)) {
-      return Result.Err { error: this.flattenedSubcolumn(project, moduleIndex, expression, receiver.clone(), name) };
+      return Result.Err {
+        error: this.flattenedSubcolumn(project, moduleIndex, expression, receiver.clone(), name);
+      };
     }
 
     // `Square.area`: a method named as a value (03 §09.01).
@@ -968,7 +1036,14 @@ impl TypeChecker = {
   // fit its type.
   let checkIntegerLiteral(mut this, project: ResolvedProject, moduleIndex: usize, raw: str, negative: bool, ty: Type, span: Span): unit {
     if (Option.isSome(this.pendingLiteral(project, ty.clone()))) {
-      Vec.push(mut this.deferred.pendingLiteralChecks, PendingLiteralCheck.Integer { moduleIndex: moduleIndex; raw: String.from(raw); negative: negative; ty: ty.clone(); span: span });
+      Vec.push(mut this.deferred.pendingLiteralChecks, PendingLiteralCheck.Integer {
+        moduleIndex: moduleIndex;
+        raw: String.from(raw);
+        negative: negative;
+        ty: ty.clone();
+        span: span;
+      });
+
       return;
     }
 
@@ -1009,7 +1084,13 @@ impl TypeChecker = {
   // A sign does not change whether it fits.
   let checkFloatLiteral(mut this, project: ResolvedProject, moduleIndex: usize, raw: str, ty: Type, span: Span): unit {
     if (Option.isSome(this.pendingLiteral(project, ty.clone()))) {
-      Vec.push(mut this.deferred.pendingLiteralChecks, PendingLiteralCheck.Float { moduleIndex: moduleIndex; raw: String.from(raw); ty: ty.clone(); span: span });
+      Vec.push(mut this.deferred.pendingLiteralChecks, PendingLiteralCheck.Float {
+        moduleIndex: moduleIndex;
+        raw: String.from(raw);
+        ty: ty.clone();
+        span: span;
+      });
+
       return;
     }
 
@@ -1171,8 +1252,14 @@ impl TypeChecker = {
 
     // A view of a value that isn't `Copy` compares with the value it views,
     // in place (02 §06.01.06 "Modes").
-    let leftViewed = this.lookedThrough(project, left.clone()) != this.resolveType(project, left.clone());
-    let rightViewed = this.lookedThrough(project, right.clone()) != this.resolveType(project, right.clone());
+    let leftViewed =
+      this.lookedThrough(project, left.clone())
+      != this.resolveType(project, left.clone());
+
+    let rightViewed =
+      this.lookedThrough(project, right.clone())
+      != this.resolveType(project, right.clone());
+
     let mut leftSide = left.clone();
     let mut rightSide = right.clone();
 
@@ -1198,7 +1285,9 @@ impl TypeChecker = {
       OrderedMap.insert(mut this.output.elaborations, key.clone(), Elaboration.Read);
     }
     else if (views > 1) {
-      OrderedMap.insert(mut this.output.elaborations, key.clone(), Elaboration.ReadThrough { count: views });
+      OrderedMap.insert(mut this.output.elaborations, key.clone(), Elaboration.ReadThrough {
+        count: views;
+      });
     }
   }
 
@@ -1282,7 +1371,18 @@ impl TypeChecker = {
   // operands, an arithmetic operator passes its own expected type down:
   // `let k: u64 = 2 * 3;`.
   let inferOperands(mut this, project: ResolvedProject, moduleIndex: usize, operator: BinaryOperator, left: Expression, right: Expression, expected: Option<Type>, reads: bool): (Type, Type) {
-    let arithmetic = operator == BinaryOperator.Add || operator == BinaryOperator.Subtract || operator == BinaryOperator.Multiply || operator == BinaryOperator.Divide || operator == BinaryOperator.Remainder || operator == BinaryOperator.BitAnd || operator == BinaryOperator.BitOr || operator == BinaryOperator.BitXor || operator == BinaryOperator.ShiftLeft || operator == BinaryOperator.ShiftRight;
+    let arithmetic =
+      operator == BinaryOperator.Add
+      || operator == BinaryOperator.Subtract
+      || operator == BinaryOperator.Multiply
+      || operator == BinaryOperator.Divide
+      || operator == BinaryOperator.Remainder
+      || operator == BinaryOperator.BitAnd
+      || operator == BinaryOperator.BitOr
+      || operator == BinaryOperator.BitXor
+      || operator == BinaryOperator.ShiftLeft
+      || operator == BinaryOperator.ShiftRight;
+
     let equality = operator == BinaryOperator.Equal || operator == BinaryOperator.NotEqual;
     // A literal compared with a reference is compared with the value it
     // reads (02 §06.01.06).
@@ -1327,14 +1427,22 @@ impl TypeChecker = {
 
     if ((isNumberLiteral(left) || leftVariant) && !(isNumberLiteral(right) || rightVariant)) {
       let rightType = this.inferOperand(project, moduleIndex, right, Option.None, reads);
-      let leftHint = this.operandHint(project, operator, left, Option.Some { value: rightType.clone() }, outer.clone());
+
+      let leftHint = this.operandHint(project, operator, left, Option.Some {
+        value: rightType.clone();
+      }, outer.clone());
+
       let leftType = this.inferOperand(project, moduleIndex, left, leftHint, reads);
       return (leftType, rightType);
     }
 
     let leftHint = this.operandHint(project, operator, left, Option.None, outer.clone());
     let leftType = this.inferOperand(project, moduleIndex, left, leftHint, reads);
-    let rightHint = this.operandHint(project, operator, right, Option.Some { value: leftType.clone() }, outer.clone());
+
+    let rightHint = this.operandHint(project, operator, right, Option.Some {
+      value: leftType.clone();
+    }, outer.clone());
+
     let rightType = this.inferOperand(project, moduleIndex, right, rightHint, reads);
     return (leftType, rightType);
   }
@@ -1395,7 +1503,9 @@ impl TypeChecker = {
       let valueKind: View<ExpressionKind> = value.kind;
 
       if (valueKind is .Field { value: _, name: _ }) {
-        return this.inferCallParts(project, moduleIndex, call, value, Option.Some { value: written.clone() }, arguments, expected.clone());
+        return this.inferCallParts(project, moduleIndex, call, value, Option.Some {
+          value: written.clone();
+        }, arguments, expected.clone());
       }
     }
 
@@ -1412,11 +1522,14 @@ impl TypeChecker = {
     let mut calleeType: Type = Type.Error;
 
     match (settled) {
-      | Ok { value } => { calleeType = value.clone(); }
+      | Ok { value }  => { calleeType = value.clone(); }
       | Err { error } => { return error.clone(); }
     };
 
-    let .Some { value: signature } = this.callSignature(project, moduleIndex, callee, calleeType.clone(), arguments) else { return Type.Error; };
+    let .Some { value: signature } = this.callSignature(project, moduleIndex, callee, calleeType.clone(), arguments) else {
+      return Type.Error;
+    };
+
     let (parameters, result) = signature.clone();
 
     if (Vec.len(parameters) != Vec.len(arguments)) {
@@ -1446,7 +1559,12 @@ impl TypeChecker = {
       return result;
     }
 
-    return Type.Closure { lambda: module.key(call.id); parameters: placeholders; result: Box.new(result.clone()); generics: this.enclosingGenericArguments() };
+    return Type.Closure {
+      lambda: module.key(call.id);
+      parameters: placeholders;
+      result: Box.new(result.clone());
+      generics: this.enclosingGenericArguments();
+    };
   }
 
   // The type of a call's callee: `Ok` to go on checking the call, `Err` with
@@ -1535,7 +1653,9 @@ impl TypeChecker = {
     if (Slice.contains(conversionNames(), name)) {
       if (this.namesNumberType(project, module, value) is .Some { value: target }) {
         if (Option.isNone(this.methodType(project, target.clone(), name))) {
-          return Option.Some { value: this.inferConversionValue(project, moduleIndex, expression, name, target.clone(), expected.clone()) };
+          return Option.Some {
+            value: this.inferConversionValue(project, moduleIndex, expression, name, target.clone(), expected.clone());
+          };
         }
       }
     }
@@ -1546,7 +1666,7 @@ impl TypeChecker = {
       let mut ty: Type = Type.Error;
 
       match (built) {
-        | Ok { value: found } => { ty = found.clone(); }
+        | Ok { value: found }  => { ty = found.clone(); }
         | Err { error: found } => { ty = found.clone(); }
       };
 
@@ -1562,12 +1682,19 @@ impl TypeChecker = {
   // the only ways to build a box (02 §07.06).
   let boxConstructorType(mut this, project: ResolvedProject, moduleIndex: usize, callee: Expression, value: Expression, name: str): Result<Type, Type> {
     let module = project.modules[moduleIndex];
-    let .Some(target) = this.references.get(project.referenceIndex, module.key(value.id)) else { return Result.Err { error: Type.Error }; };
+
+    let .Some(target) = this.references.get(project.referenceIndex, module.key(value.id)) else {
+      return Result.Err { error: Type.Error };
+    };
+
     let .Some(found) = globalReference(target) else { return Result.Err { error: Type.Error }; };
     let key = found.clone();
     let range = module.source.range(callee.span);
     let boxed = this.instantiateNamed(project, key.clone(), range.clone());
-    let .Named { key: _, arguments } = boxed.clone() else { return Result.Err { error: Type.Error }; };
+
+    let .Named { key: _, arguments } = boxed.clone() else {
+      return Result.Err { error: Type.Error };
+    };
 
     if (Vec.len(arguments) != 2) {
       return Result.Err { error: Type.Error };
@@ -1586,7 +1713,10 @@ impl TypeChecker = {
     Vec.push(mut parameters, element.clone());
 
     if (inAllocator) {
-      Vec.push(mut parameters, Type.Reference { mutable: false; target: Box.new(allocator.clone()) });
+      Vec.push(mut parameters, Type.Reference {
+        mutable: false;
+        target: Box.new(allocator.clone());
+      });
     }
 
     let mut allocated = preludeType("Global", Vec.new());
@@ -1595,7 +1725,12 @@ impl TypeChecker = {
       allocated = allocator.clone();
     }
 
-    OrderedMap.insert(mut this.output.allocations, module.key(callee.id), Allocation { range: module.source.range(callee.span); allocator: allocated; fallible: name.startsWith("try") });
+    OrderedMap.insert(mut this.output.allocations, module.key(callee.id), Allocation {
+      range: module.source.range(callee.span);
+      allocator: allocated;
+      fallible: name.startsWith("try");
+    });
+
     let mut result = boxed.clone();
 
     if (name.startsWith("try")) {
@@ -1607,7 +1742,9 @@ impl TypeChecker = {
       result = preludeType("Result", resultArguments);
     }
 
-    return Result.Ok { value: Type.Function { parameters: parameters; result: Box.new(result.clone()) } };
+    return Result.Ok {
+      value: Type.Function { parameters: parameters; result: Box.new(result.clone()) };
+    };
   }
 
   // The parameters and result of a callee of type `calleeType`. Nothing
@@ -1637,7 +1774,12 @@ impl TypeChecker = {
       }
 
       let result = this.freshVariable();
-      this.bindVariable(variable, Type.Function { parameters: parameters.clone(); result: Box.new(result.clone()) });
+
+      this.bindVariable(variable, Type.Function {
+        parameters: parameters.clone();
+        result: Box.new(result.clone());
+      });
+
       return Option.Some { value: (parameters, result) };
     }
 
@@ -1731,8 +1873,13 @@ impl TypeChecker = {
       let mut ty: Type = Type.Error;
 
       if (this.lentTemporary(project, argument, parameter.clone()) is .Some { value: target }) {
-        ty = this.inferExpression(project, moduleIndex, argument, Option.Some { value: target.clone() });
-        OrderedMap.insert(mut this.output.elaborations, module.key(argument.id), Elaboration.Borrow { mutable: false });
+        ty = this.inferExpression(project, moduleIndex, argument, Option.Some {
+          value: target.clone();
+        });
+
+        OrderedMap.insert(mut this.output.elaborations, module.key(argument.id), Elaboration.Borrow {
+          mutable: false;
+        });
       }
       else {
         ty = this.inferExpression(project, moduleIndex, argument, parameter.clone());
@@ -1777,14 +1924,23 @@ impl TypeChecker = {
   // "Modes").
   let lentTemporary(this, project: ResolvedProject, argument: Expression, parameter: Option<Type>): Option<Type> {
     let .Some { value: declared } = parameter else { return Option.None; };
-    let .Reference { mutable: false, target } = this.resolveType(project, declared.clone()) else { return Option.None; };
 
-    if (Option.isSome(this.literalVariantType(project, argument, Option.Some { value: target.clone() }))) {
+    let .Reference { mutable: false, target } = this.resolveType(project, declared.clone()) else {
+      return Option.None;
+    };
+
+    if (Option.isSome(this.literalVariantType(project, argument, Option.Some {
+      value: target.clone();
+    }))) {
       return Option.Some { value: target.clone() };
     }
 
     let kind: View<ExpressionKind> = argument.kind;
-    let builds = kind is .Record { typePath: _, fields: _ } || kind is .Tuple { elements: _ } || kind is .Lambda { isMove: _, parameters: _, body: _, parameterSpans: _ };
+
+    let builds =
+      kind is .Record { typePath: _, fields: _ }
+      || kind is .Tuple { elements: _ }
+      || kind is .Lambda { isMove: _, parameters: _, body: _, parameterSpans: _ };
 
     if (!builds) {
       return Option.None;
@@ -1792,7 +1948,11 @@ impl TypeChecker = {
 
     let targetType: View<Type> = target;
     let resolved = this.resolveType(project, targetType.clone());
-    let unsizedTarget = isDynamicFunction(resolved) || resolved is .DynamicTrait { traitKey: _, arguments: _, associated: _, effects: _, capabilities: _ } || resolved == Type.Str;
+
+    let unsizedTarget =
+      isDynamicFunction(resolved)
+      || resolved is .DynamicTrait { traitKey: _, arguments: _, associated: _, effects: _, capabilities: _ }
+      || resolved == Type.Str;
 
     if (unsizedTarget) {
       return Option.None;
@@ -1833,7 +1993,10 @@ impl TypeChecker = {
     }
 
     let typeQualifier = this.isTypeQualifier(project, module, value);
-    let mut resolved = this.unwrapPointerTypeFor(project, this.resolveType(project, receiver.clone()), Keeps.Method { name: String.from(name) });
+
+    let mut resolved = this.unwrapPointerTypeFor(project, this.resolveType(project, receiver.clone()), Keeps.Method {
+      name: String.from(name);
+    });
 
     if (!typeQualifier && this.reachesTextMethod(resolved.clone(), name)) {
       OrderedSet.insert(mut this.output.textReceivers, module.key(value.id));
@@ -1884,7 +2047,9 @@ impl TypeChecker = {
         return Result.Ok { value: candidate.ty.clone() };
       }
 
-      return Result.Err { error: this.inferOverloadedCall(project, moduleIndex, call, callee, name, candidates, arguments) };
+      return Result.Err {
+        error: this.inferOverloadedCall(project, moduleIndex, call, callee, name, candidates, arguments);
+      };
     }
 
     // Through a `dyn Trait`, or the one a `Box` holds (01 §05.04.05).
@@ -1911,7 +2076,9 @@ impl TypeChecker = {
         return Result.Ok { value: candidate.ty.clone() };
       }
 
-      return Result.Err { error: this.inferOverloadedCall(project, moduleIndex, call, callee, name, candidates, arguments) };
+      return Result.Err {
+        error: this.inferOverloadedCall(project, moduleIndex, call, callee, name, candidates, arguments);
+      };
     }
 
     // A generic impl or method, a blanket impl, or impls told apart by the
@@ -1931,10 +2098,14 @@ impl TypeChecker = {
     }
 
     if (this.implOverloads(resolved.clone(), name) is .Some { value: candidates }) {
-      return Result.Err { error: this.inferOverloadedCall(project, moduleIndex, call, callee, name, candidates.clone(), arguments) };
+      return Result.Err {
+        error: this.inferOverloadedCall(project, moduleIndex, call, callee, name, candidates.clone(), arguments);
+      };
     }
 
-    if (!typeQualifier && this.implReceiverMode(resolved.clone(), name) == Option.Some { value: ReceiverMode.Mutable }) {
+    if (!typeQualifier && this.implReceiverMode(resolved.clone(), name) == Option.Some {
+      value: ReceiverMode.Mutable;
+    }) {
       this.checkMutableReceiver(project, moduleIndex, value, name);
     }
 
@@ -1955,7 +2126,14 @@ impl TypeChecker = {
 
     if (this.concreteMethod(project, resolved.clone(), name) is .Some { value: found }) {
       let (foundVia, foundOrigin) = found.clone();
-      this.recordMethodCall(project, moduleIndex, callee, Candidate { origin: foundOrigin; ty: Type.Error; receiver: Option.None; via: foundVia; arguments: Vec.new() });
+
+      this.recordMethodCall(project, moduleIndex, callee, Candidate {
+        origin: foundOrigin;
+        ty: Type.Error;
+        receiver: Option.None;
+        via: foundVia;
+        arguments: Vec.new();
+      });
     }
 
     let mut ty: Type = Type.Error;
@@ -1984,7 +2162,10 @@ impl TypeChecker = {
     if (!typeQualifier && Vec.len(this.deferred.fieldConstraints) > deferred) {
       let facts = this.receiverFacts(project, moduleIndex, value);
       let last = Vec.len(this.deferred.fieldConstraints) - 1;
-      this.deferred.fieldConstraints[last].call = Option.Some { value: DeferredCall { site: module.key(callee.id); receiver: facts } };
+
+      this.deferred.fieldConstraints[last].call = Option.Some {
+        value: DeferredCall { site: module.key(callee.id); receiver: facts };
+      };
     }
 
     return Result.Ok { value: ty };
@@ -2009,7 +2190,9 @@ impl TypeChecker = {
     if (wantedType is .Reference { mutable: false, target: inner }) {
       let innerType: View<Type> = inner;
 
-      if (this.state.argument == Option.Some { value: call.clone() } && resultType is .Variable { id: _ } && !isUnsizedViewTarget(innerType.clone())) {
+      if (this.state.argument == Option.Some {
+        value: call.clone();
+      } && resultType is .Variable { id: _ } && !isUnsizedViewTarget(innerType.clone())) {
         target = innerType.clone();
       }
     }
@@ -2092,7 +2275,9 @@ impl TypeChecker = {
     let mut explicit: Option<Type> = Option.None;
 
     if (explicitKey is .Some { value: key }) {
-      explicit = Option.Some { value: this.instantiateNamed(project, key.clone(), module.source.range(expression.span)) };
+      explicit = Option.Some {
+        value: this.instantiateNamed(project, key.clone(), module.source.range(expression.span));
+      };
     }
 
     // `b = Bin { … }` on a `Box<Bin>` writes the boxed value (02 §06.02).
@@ -2260,27 +2445,29 @@ impl TypeChecker = {
 
       if (anonymous is .Some { value: found }) {
         match (found) {
-          | Ok { value: variantFields } => { fields = Option.Some { value: variantFields.clone() }; }
+          | Ok { value: variantFields } => {
+              fields = Option.Some { value: variantFields.clone() };
+            }
           | Err { error: _ } => {
               let mut names: Vec<String> = Vec.new();
 
               for (let initializer in initializers) {
-                if (initializer is .Field { name, nameSpan: _, value: _ }) {
-                  Vec.push(mut names, "`{name}`");
-                }
+              if (initializer is .Field { name, nameSpan: _, value: _ }) {
+                Vec.push(mut names, "`{name}`");
               }
+            }
 
               let mut listed = String.new();
               let mut first = true;
 
               for (let name in names) {
-                if (!first) {
-                  String.push(mut listed, ", ");
-                }
-
-                String.push(mut listed, name);
-                first = false;
+              if (!first) {
+                String.push(mut listed, ", ");
               }
+
+              String.push(mut listed, name);
+              first = false;
+            }
 
               this.error("T0008", "no anonymous record variant of `{displayType(recordType)}` has exactly the fields {listed}", module.source.range(expression.span));
               this.inferInitializers(project, moduleIndex, initializers);
@@ -2459,7 +2646,10 @@ impl TypeChecker = {
       return Option.None;
     }
 
-    let .Some { value: found } = OrderedMap.get(this.declarations.typeDefinitions, key.clone()) else { return Option.None; };
+    let .Some { value: found } = OrderedMap.get(this.declarations.typeDefinitions, key.clone()) else {
+      return Option.None;
+    };
+
     let (foundModule, foundEntry) = found.clone();
     let definition: View<TypeDefinition> = foundEntry.definition;
     let .Union { variants } = definition else { return Option.None; };

@@ -1,0 +1,99 @@
+// Extern/FFI validation for the single supported ABI, `"C"` (04 §12.05).
+//
+// Runs after type checking and ownership analysis. Per `extern` block it
+// validates the ABI string (A0002), `@link_name` overrides (A0001), and the
+// C mapping of every item: scalars cross by value, records only as
+// references to a `@repr(C)` layout, `str` parameters as
+// pointer-plus-length but never as results (A0001/B0001), and parameter
+// types must be annotated (T0001). Every `export` item must match a source
+// declaration (R0005/T0002/T0013). A whole-program walk rejects foreign
+// calls and foreign data reads outside an `unsafe` block (U0001) and
+// rejects foreign data access in destructors (O0008).
+
+import diagnostic(sortDiagnostics);
+import ffi:checkers(checkExternDeclaration);
+import layout(typeTable);
+import target(defaultTarget);
+
+
+// Every `extern` declaration and foreign use of a project, for the default
+// target.
+export let validateFfi(project: ResolvedProject, types: TypeCheckOutput): Vec<Diagnostic> {
+  return validateFfiFor(project, types, defaultTarget());
+}
+
+// Every `extern` declaration and foreign use of a project, for `entry`: an
+// `extern` names one of its C ABIs.
+export let validateFfiFor(project: ResolvedProject, types: TypeCheckOutput, entry: TargetEntry): Vec<Diagnostic> {
+  let declared = typeTable(project, types);
+  let foreign = foreignImportSymbols(project);
+  let mut walk = UnsafeBoundaries.new();
+  let mut found: Vec<Diagnostic> = Vec.new();
+
+  for (let module in project.modules) {
+    if (!types.broken.file(module.sourcePath)) {
+      for (let declaration in module.ast.declarations) {
+        let kind: View<DeclarationKind> = declaration.kind;
+
+        if (kind is .Extern { declaration: externDeclaration }) {
+          checkExternDeclaration(module, entry, externDeclaration, project.referenceIndex, declared, types, mut found);
+        }
+      }
+
+      walk.checkBodies(module, project.referenceIndex, foreign, mut found);
+    }
+  }
+
+  // What an error switched off (04 §11.01): nothing is said of a function
+  // the checker couldn't type.
+  let mut diagnostics: Vec<Diagnostic> = Vec.new();
+
+  for (let diagnostic in Vec.drain(mut found)) {
+    if (!types.broken.at(diagnostic.primary.path, diagnostic.primary.startByte)) {
+      Vec.push(mut diagnostics, move diagnostic);
+    }
+  }
+
+  sortDiagnostics(mut diagnostics);
+
+  return diagnostics;
+}
+
+let foreignImportSymbols(project: ResolvedProject): ForeignImports {
+  let mut foreign = ForeignImports { functions: OrderedSet.new(); data: OrderedSet.new() };
+
+  for (let module in project.modules) {
+    for (let declaration in module.ast.declarations) {
+      let kind: View<DeclarationKind> = declaration.kind;
+
+      if (kind is .Extern { declaration: externDeclaration }) {
+        for (let item in externDeclaration.items) {
+          addImport(mut foreign, module, item);
+        }
+      }
+    }
+  }
+
+  return foreign;
+}
+
+let addImport(mut foreign: ForeignImports, module: ResolvedModule, item: ExternItem): unit {
+  if (item is .Function { function }) {
+    if (function.direction == ExternDirection.Import) {
+      OrderedSet.insert(mut foreign.functions, SymbolKey {
+        module: module.modulePath.clone();
+        name: function.name.clone();
+        kind: SymbolKind.Function;
+      });
+    }
+  }
+  else if (item is .Data { data }) {
+    if (data.direction == ExternDirection.Import) {
+      OrderedSet.insert(mut foreign.data, SymbolKey {
+        module: module.modulePath.clone();
+        name: data.name.clone();
+        kind: SymbolKind.Value;
+      });
+    }
+  }
+}

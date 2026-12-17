@@ -7,6 +7,7 @@ import ownership:method_fields(lentFields);
 import project:known(known, knownTable);
 import typecheck(isBox, sourceType, unwrapReferenceType);
 
+
 // Whether `expression` is a `$` argument.
 let isPlaceholder(expression: Expression): bool {
   let kind: View<ExpressionKind> = expression.kind;
@@ -39,7 +40,13 @@ impl CfgBuilder = {
       this.callFact(context, project, types, call, target);
     }
 
-    let mut held = CallLoans { loans: Vec.new(); twoPhase: Vec.new(); lent: Vec.new(); pending: Vec.new() };
+    let mut held = CallLoans {
+      loans: Vec.new();
+      twoPhase: Vec.new();
+      lent: Vec.new();
+      pending: Vec.new();
+    };
+
     this.callee(context, project, types, target, sides, mut held);
     // Borrowed arguments, and `&mut` references lent to the call: their
     // operands are read against the loans from before the call, then all
@@ -83,9 +90,7 @@ impl CfgBuilder = {
   // `callee` names under (`Thread`, `spawn`), when it names one.
   let knownCalleeName(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, callee: Expression): Option<(String, String)> {
     let kind: View<ExpressionKind> = callee.kind;
-    let .Field { value: value, name: name } = kind else {
-      return Option.None;
-    };
+    let .Field { value: value, name: name } = kind else { return Option.None; };
 
     if (OrderedMap.get(project.referenceIndex, this.key(value.id)) is .Some { value: target }) {
       if (target is .Global { key: key }) {
@@ -157,7 +162,10 @@ impl CfgBuilder = {
         this.expression(context, project, types, this.currentModule(project), callee, true, sides);
       }
       else {
-        this.expression(context, project, types, this.currentModule(project), callee, false, Sides { ownership: false; borrow: sides.borrow });
+        this.expression(context, project, types, this.currentModule(project), callee, false, Sides {
+          ownership: false;
+          borrow: sides.borrow;
+        });
       }
     }
     else {
@@ -201,43 +209,48 @@ impl CfgBuilder = {
             let valueRange = this.range(project, value);
 
             if (consumes) {
-              // The ownership side moves the receiver; the move must not
-              // conflict with a live loan.
-              this.push(Op.Access { place: place; range: valueRange; access: BorrowAccess.Move; through: through.clone() });
-            }
-            else if (this.receiverFields(context, project, types, value, name) is .Some { value: fields }) {
-              // Only the fields the method uses (02 §06.01.08).
-              let mut shown = String.from(name);
+            // The ownership side moves the receiver; the move must not
+            // conflict with a live loan.
+            this.push(Op.Access {
+              place: place;
+              range: valueRange;
+              access: BorrowAccess.Move;
+              through: through.clone();
+            });
+          }
+          else if (this.receiverFields(context, project, types, value, name) is .Some { value: fields }) {
+            // Only the fields the method uses (02 §06.01.08).
+            let mut shown = String.from(name);
 
-              if (this.currentModule(project).source.slice(callee.span) is .Some { value: written }) {
-                shown = String.from(written);
-              }
-
-              for (let entry in fields) {
-                this.receiverField(context, project, types, shown.clone(), entry, place.clone(), through.clone(), valueRange.clone(), mut held);
-              }
+            if (this.currentModule(project).source.slice(callee.span) is .Some { value: written }) {
+              shown = String.from(written);
             }
-            else {
-              if (Option.isSome(through)) {
-                this.reborrowFact(context, valueRange.clone(), place, mutableMode, through.clone());
-              }
 
-              this.reserve(context, project, types, mut held, move place, mutableMode, move valueRange, through.clone());
+            for (let entry in fields) {
+              this.receiverField(context, project, types, shown.clone(), entry, place.clone(), through.clone(), valueRange.clone(), mut held);
             }
+          }
+          else {
+            if (Option.isSome(through)) {
+              this.reborrowFact(context, valueRange.clone(), place, mutableMode, through.clone());
+            }
+
+            this.reserve(context, project, types, mut held, move place, mutableMode, move valueRange, through.clone());
+          }
 
             if (through is .Some { value: reference }) {
-              Vec.push(mut held.lent, reference);
-            }
+            Vec.push(mut held.lent, reference);
+          }
           }
         | None => {
             // `pass(mut b).take(b)`: the receiver's result keeps its loans
             // until the call, as an argument's.
             if (Option.isSome(callParts(value)) && this.isReference(context, value)) {
-              let temporary = this.key(value.id);
-              this.push(Op.Bind { local: temporary });
-              this.borrowFromCallResult(context, project, types, value, temporary);
-              Vec.push(mut held.lent, temporary);
-            }
+            let temporary = this.key(value.id);
+            this.push(Op.Bind { local: temporary });
+            this.borrowFromCallResult(context, project, types, value, temporary);
+            Vec.push(mut held.lent, temporary);
+          }
           }
       };
     }
@@ -262,7 +275,12 @@ impl CfgBuilder = {
     }
 
     let message = "`{shown}` {verb} `{field}`{throughNote}, which is borrowed here";
-    let related = RelatedLocation { message: "`{field}` is {action} here"; range: reach.range.clone() };
+
+    let related = RelatedLocation {
+      message: "`{field}` is {action} here";
+      range: reach.range.clone();
+    };
+
     let mut part = place.clone();
     Vec.push(mut part.projections, Projection.Field { name: field.clone() });
 
@@ -289,9 +307,8 @@ impl CfgBuilder = {
       return Option.None;
     }
 
-    let .Some { value: owner } = this.typeKey(context, value) else {
-      return Option.None;
-    };
+    let .Some { value: owner } = this.typeKey(context, value) else { return Option.None; };
+
     let .Some { value: uses } = OrderedMap.get(context.methodFields, owner.member(name, SymbolKind.Method)) else {
       return Option.None;
     };
@@ -415,18 +432,18 @@ impl CfgBuilder = {
           let (place, through) = found;
 
           if (!lentReference) {
-            this.expression(context, project, types, this.currentModule(project), operand, false, borrowSide());
-          }
+          this.expression(context, project, types, this.currentModule(project), operand, false, borrowSide());
+        }
 
           let argumentRange = this.range(project, argument);
 
           if (Option.isSome(through)) {
-            this.reborrowFact(context, argumentRange.clone(), place, mutable, through.clone());
-          }
+          this.reborrowFact(context, argumentRange.clone(), place, mutable, through.clone());
+        }
 
           if (through is .Some { value: reference }) {
-            Vec.push(mut held.lent, reference);
-          }
+          Vec.push(mut held.lent, reference);
+        }
 
           Vec.push(mut held.pending, (place, mutable, argumentRange, through));
         }
@@ -436,17 +453,17 @@ impl CfgBuilder = {
           let global = !mutable && this.isGlobalValue(context, project, types, operand);
 
           if (!global) {
-            // A value made for the call (`area(Shape.Square { side: 2 })`
-            // given to a read parameter) is lent to it alone: no other name
-            // reaches it (02 §06.01.06 "Modes").
-            if (!mutable && (isTemporary(operand) || this.namesAVariant(context, project, types, operand))) {
-              this.expression(context, project, types, this.currentModule(project), operand, false, borrowSide());
-            }
-            else {
-              this.report("O0004", "borrow target is not a supported local place", this.range(project, argument));
-              this.expression(context, project, types, this.currentModule(project), operand, false, borrowSide());
-            }
+          // A value made for the call (`area(Shape.Square { side: 2 })`
+          // given to a read parameter) is lent to it alone: no other name
+          // reaches it (02 §06.01.06 "Modes").
+          if (!mutable && (isTemporary(operand) || this.namesAVariant(context, project, types, operand))) {
+            this.expression(context, project, types, this.currentModule(project), operand, false, borrowSide());
           }
+          else {
+            this.report("O0004", "borrow target is not a supported local place", this.range(project, argument));
+            this.expression(context, project, types, this.currentModule(project), operand, false, borrowSide());
+          }
+        }
         }
     };
 
@@ -485,7 +502,9 @@ impl CfgBuilder = {
     // An element of a container of read views (`parts[1]` of a
     // `Slice<str>`) is a read view, copied as a name's is
     // (02 §06.01.07).
-    let readViewPlace = (kind is .Index { value: _, index: _ } || kind is .Field { value: _, name: _ }) && !this.isMutableReference(context, argument);
+    let readViewPlace =
+      (kind is .Index { value: _, index: _ } || kind is .Field { value: _, name: _ })
+      && !this.isMutableReference(context, argument);
 
     if (sides.borrow && this.isReference(context, argument) && !(kind is .Name { name: _ }) && !readViewPlace && !this.isStaticText(types, argument)) {
       this.report("O0004", "reference arguments must be direct borrows or reference names", this.range(project, argument));
@@ -541,9 +560,8 @@ impl CfgBuilder = {
     let .Some { value: target } = OrderedMap.get(project.referenceIndex, this.key(callee.id)) else {
       return Option.None;
     };
-    let .Global { key: key } = target else {
-      return Option.None;
-    };
+
+    let .Global { key: key } = target else { return Option.None; };
     let mut found: Option<String> = Option.None;
 
     for (let candidate in project.modules) {
@@ -629,14 +647,10 @@ impl CfgBuilder = {
   // The receiver of the method call `call` and how the method takes it,
   // when it borrows it (`this: &Self` or `this: &mut Self`).
   let borrowedReceiver(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, call: Expression): Option<(View<Expression>, ReceiverMode)> {
-    let .Some { value: parts } = callParts(call) else {
-      return Option.None;
-    };
+    let .Some { value: parts } = callParts(call) else { return Option.None; };
     let (callee, _) = parts;
     let kind: View<ExpressionKind> = callee.kind;
-    let .Field { value: value, name: name } = kind else {
-      return Option.None;
-    };
+    let .Field { value: value, name: name } = kind else { return Option.None; };
 
     if (this.receiverMode(context, project, types, value, name) is .Some { value: mode }) {
       if (mode is .Shared) {
@@ -766,7 +780,10 @@ export let isTemporary(expression: Expression): bool {
 
   // `-x`, `+x` and `!x` make a new value (02 §06.01.06 "Lending at a call").
   if (kind is .Unary { operator: operator, operand: _ }) {
-    return operator == UnaryOperator.Negative || operator == UnaryOperator.Positive || operator == UnaryOperator.Not;
+    return
+      operator == UnaryOperator.Negative
+      || operator == UnaryOperator.Positive
+      || operator == UnaryOperator.Not;
   }
 
   if (kind is .Name { name: _ } || kind is .Field { value: _, name: _ } || kind is .Index { value: _, index: _ } || kind is .Placeholder) {
@@ -806,9 +823,7 @@ let declarationParameter(project: ResolvedProject, candidate: ResolvedModule, de
 }
 
 let methodParameter(project: ResolvedProject, candidate: ResolvedModule, implementation: ImplDeclaration, key: SymbolKey, count: usize, index: usize): Option<String> {
-  let .Some { value: split } = key.splitMember() else {
-    return Option.None;
-  };
+  let .Some { value: split } = key.splitMember() else { return Option.None; };
   let (owner, member) = split.clone();
   let mut owns = false;
 

@@ -28,6 +28,7 @@ pub mod safety;
 pub mod sai;
 pub mod semantic;
 pub mod source;
+pub mod stage;
 pub mod target;
 pub mod typecheck;
 pub mod verify;

@@ -490,7 +490,7 @@ pub fn typecheck_text(root: &std::path::Path) -> String {
 /// A stage's entries as lines, split in two: those that name one of the
 /// project's modules, by id or by path, and the rest, which are the same in
 /// every project and are written as their line count and checksum.
-struct Sections {
+pub(crate) struct Sections {
     own_ids: std::collections::BTreeSet<String>,
     own_paths: std::collections::BTreeSet<String>,
     own: String,
@@ -498,7 +498,7 @@ struct Sections {
 }
 
 impl Sections {
-    fn new(resolved: &crate::resolver::ResolvedProject) -> Self {
+    pub(crate) fn new(resolved: &crate::resolver::ResolvedProject) -> Self {
         let own_modules = || {
             resolved
                 .modules
@@ -532,7 +532,7 @@ impl Sections {
     }
 
     /// Adds the line `field entry` to its section.
-    fn line(&mut self, field: &str, entry: String) {
+    pub(crate) fn line(&mut self, field: &str, entry: String) {
         use std::fmt::Write;
         let section = if self.names_own(&entry) {
             &mut self.own
@@ -543,13 +543,22 @@ impl Sections {
     }
 
     /// Adds the line `field entry` to the project's section.
-    fn own_line(&mut self, field: &str, entry: String) {
+    pub(crate) fn own_line(&mut self, field: &str, entry: String) {
         use std::fmt::Write;
         writeln!(self.own, "{field} {entry}").unwrap();
     }
 
+    /// Adds the line `field value`, the value as JSON, to the library's
+    /// section when `core`, else to the project's.
+    pub(crate) fn json_line(&mut self, core: bool, field: &str, value: &impl serde::Serialize) {
+        use std::fmt::Write;
+        let section = if core { &mut self.core } else { &mut self.own };
+        let json = serde_json::to_string(value).expect("the model is written as JSON");
+        writeln!(section, "{field} {json}").unwrap();
+    }
+
     /// The project's lines, then the rest as `prelude <lines> <checksum>`.
-    fn write(&self, text: &mut String) {
+    pub(crate) fn write(&self, text: &mut String) {
         use std::fmt::Write;
         text.push_str(&self.own);
         writeln!(

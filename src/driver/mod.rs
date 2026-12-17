@@ -8,7 +8,7 @@ pub use crate::diagnostic::sort_diagnostics;
 
 mod index;
 pub mod stage;
-mod tree_text;
+pub(crate) mod tree_text;
 use crate::diagnostic::Diagnostic;
 use crate::project::Project;
 use crate::resolver::{resolve_project, ResolvedProject};

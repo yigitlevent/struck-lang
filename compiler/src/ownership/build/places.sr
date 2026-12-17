@@ -8,6 +8,7 @@ import typecheck(isPreludeType, methodOwner, readThrough, readThroughEntry, unwr
 import typecheck:infer(sequenceElement);
 import typecheck:tables(tableView);
 
+
 impl CfgBuilder = {
   let local(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, expression: Expression): Option<Place> {
     let kind: View<ExpressionKind> = expression.kind;
@@ -19,11 +20,19 @@ impl CfgBuilder = {
     let .Some { value: target } = OrderedMap.get(project.referenceIndex, this.key(expression.id)) else {
       return Option.None;
     };
+
     let .Local { name: name, declaration: declaration, node: node } = target else {
       return Option.None;
     };
 
-    return Option.Some { value: Place { declaration: node; declaredAt: (declaration.path.clone(), declaration.startByte); name: name.clone(); projections: Vec.new() } };
+    return Option.Some {
+      value: Place {
+        declaration: node;
+        declaredAt: (declaration.path.clone(), declaration.startByte);
+        name: name.clone();
+        projections: Vec.new();
+      };
+    };
   }
 
   // The reference local `expression` names, if any.
@@ -84,6 +93,7 @@ impl CfgBuilder = {
       let .Some { value: found } = this.place(context, project, types, value) else {
         return Option.None;
       };
+
       let mut place = found;
 
       if (this.readsThroughTo(context, value, name)) {
@@ -99,6 +109,7 @@ impl CfgBuilder = {
         let .Some { value: found } = this.place(context, project, types, operand) else {
           return Option.None;
         };
+
         let mut place = found;
         Vec.push(mut place.projections, Projection.Deref);
         return Option.Some { value: place };
@@ -109,6 +120,7 @@ impl CfgBuilder = {
       let .Some { value: found } = this.place(context, project, types, value) else {
         return Option.None;
       };
+
       let mut place = found;
       Vec.push(mut place.projections, Projection.Index);
       return Option.Some { value: place };
@@ -136,6 +148,7 @@ impl CfgBuilder = {
       let .Some { value: reached } = this.targetPlace(context, project, types, value) else {
         return Option.None;
       };
+
       let (found, through) = reached;
       let mut place = found;
 
@@ -156,6 +169,7 @@ impl CfgBuilder = {
           let .Some { value: reached } = this.targetPlace(context, project, types, operand) else {
             return Option.None;
           };
+
           let (found, through) = reached;
           let mut place = found;
           Vec.push(mut place.projections, Projection.Deref);
@@ -168,6 +182,7 @@ impl CfgBuilder = {
           let .Some { value: reached } = this.borrowPlace(context, project, types, operand) else {
             return Option.None;
           };
+
           let (found, through) = reached;
           let mut place = found;
           Vec.push(mut place.projections, Projection.Deref);
@@ -177,6 +192,7 @@ impl CfgBuilder = {
         let .Some { value: local } = this.local(context, project, types, operand) else {
           return Option.None;
         };
+
         let reference = local.declaration;
 
         if (OrderedMap.get(this.references, reference) is .Some { value: target }) {
@@ -191,6 +207,7 @@ impl CfgBuilder = {
       let .Some { value: reached } = this.targetPlace(context, project, types, value) else {
         return Option.None;
       };
+
       let (found, through) = reached;
       let mut place = found;
       Vec.push(mut place.projections, Projection.Index);
@@ -234,7 +251,9 @@ impl CfgBuilder = {
         // `*b` of a box is owned: behind a reference only if `b` is.
         // An `Rc`'s value is shared, as behind `&T` (02 §06.04).
         if (this.isBoxValue(context, project, types, operand)) {
-          return !this.ownsValue(context, operand) || this.isBehindReference(context, project, types, operand);
+          return
+            !this.ownsValue(context, operand)
+            || this.isBehindReference(context, project, types, operand);
         }
 
         return true;
@@ -248,7 +267,11 @@ impl CfgBuilder = {
 
     // A row view reaches its fields as a reference does (02 §07.02).
     if (kind is .Field { value: value, name: name }) {
-      return this.isReference(context, value) || this.isRowView(context, value) || (this.readsThroughTo(context, value, name) && !this.ownsValue(context, value)) || this.isBehindReference(context, project, types, value);
+      return
+        this.isReference(context, value)
+        || this.isRowView(context, value)
+        || (this.readsThroughTo(context, value, name) && !this.ownsValue(context, value))
+        || this.isBehindReference(context, project, types, value);
     }
 
     return false;
@@ -258,9 +281,7 @@ impl CfgBuilder = {
   // (a column) or of a row view, and the element of a flattened
   // field's column (`t.position.x`), as well as `value`'s own type.
   let fieldOwner(this, context: OwnershipContext, value: Expression): Option<SymbolKey> {
-    let .Some { value: found } = this.ty(context, value) else {
-      return Option.None;
-    };
+    let .Some { value: found } = this.ty(context, value) else { return Option.None; };
     let mut ty: Type = found.clone();
 
     if (found is .Reference { mutable: _, target: target }) {
@@ -374,12 +395,8 @@ impl CfgBuilder = {
   // Whether `value.name` reads through `value` to its value's field:
   // `value` reads through and has no field `name` itself.
   let readsThroughTo(this, context: OwnershipContext, value: Expression, name: str): bool {
-    let .Some { value: found } = this.ty(context, value) else {
-      return false;
-    };
-    let .Named { key: key, arguments: _ } = found else {
-      return false;
-    };
+    let .Some { value: found } = this.ty(context, value) else { return false; };
+    let .Named { key: key, arguments: _ } = found else { return false; };
 
     if (Option.isNone(readThrough(key))) {
       return false;
@@ -396,9 +413,7 @@ impl CfgBuilder = {
   // (`Mode.Off`): a value made where it is written, not a place.
   let namesAVariant(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, expression: Expression): bool {
     let kind: View<ExpressionKind> = expression.kind;
-    let .Field { value: value, name: _ } = kind else {
-      return false;
-    };
+    let .Field { value: value, name: _ } = kind else { return false; };
 
     if (OrderedMap.get(project.referenceIndex, this.key(value.id)) is .Some { value: target }) {
       if (target is .Global { key: key }) {
@@ -472,7 +487,13 @@ impl CfgBuilder = {
       | Some { value: reached } => {
           let (place, through) = reached;
           let range = this.range(project, target);
-          this.push(Op.Access { place: place; range: range; access: BorrowAccess.Write; through: through });
+
+          this.push(Op.Access {
+          place: place;
+          range: range;
+          access: BorrowAccess.Write;
+          through: through;
+        });
         }
       | None => {}
     };
@@ -552,12 +573,8 @@ impl CfgBuilder = {
   // or `Slice`: it aborts out of range (02 §07.04).
   let boundsCheck(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, expression: Expression): unit {
     let kind: View<ExpressionKind> = expression.kind;
-    let .Index { value: value, index: _ } = kind else {
-      return;
-    };
-    let .Some { value: found } = this.ty(context, value) else {
-      return;
-    };
+    let .Index { value: value, index: _ } = kind else { return; };
+    let .Some { value: found } = this.ty(context, value) else { return; };
 
     if (Option.isNone(sequenceElement(unwrapReferenceType(found)))) {
       return;
@@ -627,17 +644,13 @@ impl CfgBuilder = {
   // module path `foo`).
   let checkPrivateField(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, fieldName: str, expression: Expression): unit {
     let kind: View<ExpressionKind> = expression.kind;
-    let .Field { value: value, name: _ } = kind else {
-      return;
-    };
+    let .Field { value: value, name: _ } = kind else { return; };
 
     if (!OrderedSet.insert(mut this.privateChecked, this.key(expression.id))) {
       return;
     }
 
-    let .Some { value: key } = this.fieldOwner(context, value) else {
-      return;
-    };
+    let .Some { value: key } = this.fieldOwner(context, value) else { return; };
     let range = this.range(project, expression);
     this.checkPrivateFieldOf(context, project, key, fieldName, range);
   }
@@ -646,9 +659,7 @@ impl CfgBuilder = {
   // its fields, so a private one is R0024 outside its module, as a read
   // is (06 §15.12 "Visibility, paths and discovery").
   let checkPrivateInitializers(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, record: Expression, fields: Vec<RecordInitializer>): unit {
-    let .Some { value: key } = this.fieldOwner(context, record) else {
-      return;
-    };
+    let .Some { value: key } = this.fieldOwner(context, record) else { return; };
 
     for (let field in fields) {
       if (field is .Field { name: name, nameSpan: nameSpan, value: _ }) {
@@ -666,6 +677,7 @@ impl CfgBuilder = {
     let .Some { value: record } = OrderedMap.get(context.recordFields, key.clone()) else {
       return;
     };
+
     let mut index: Option<usize> = Option.None;
     let mut isPublic = false;
     let mut at: usize = 0;
@@ -681,9 +693,7 @@ impl CfgBuilder = {
       at = at + 1;
     }
 
-    let .Some { value: found } = index else {
-      return;
-    };
+    let .Some { value: found } = index else { return; };
 
     // A test module reads the private fields of the module it mirrors
     // (05 §13.08).
@@ -705,7 +715,12 @@ impl CfgBuilder = {
 
     let path = joinStrings(this.currentModule(project).modulePath.clone(), ":");
     let mut diagnostic = Diagnostic.error("R0024", "non-public field `{fieldName}` cannot be accessed from module `{path}`", range.clone());
-    Vec.push(mut diagnostic.related, RelatedLocation { message: String.from("private field declared here"); range: declared });
+
+    Vec.push(mut diagnostic.related, RelatedLocation {
+      message: String.from("private field declared here");
+      range: declared;
+    });
+
     Vec.push(mut this.diagnostics, move diagnostic);
   }
 }

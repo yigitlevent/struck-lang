@@ -3,59 +3,65 @@ type IndexMethodKey = (SymbolKey, String);
 
 // A method with a body: where the body is, and its `.srd` signature when it
 // has one. Rust borrows the body, the signature and the impl's type
-// parameters (`&'a Function`, `Option<&'a Function>`, `&'a [TypeParameter]`);
-// here the body and the signature are named by their nodes in `module`
-// (`NodeId`), and the impl's type parameters are read from the impl that
-// `target` names, in the module's tree.
+// parameters; here each is a `DeclarationSite`, which `functionAt` reads.
 type Method = {
-  module: ModuleId;
-  body: NodeId;
-  signature: Option<NodeId>;
-  // Its impl's target type expression (the checker's `impl_patterns` key),
-  // which binds the impl's type parameters from the type the method is
+  pub module: ModuleId;
+  pub body: DeclarationSite;
+  pub signature: Option<DeclarationSite>;
+  // Its impl, whose type parameters and target type expression (the
+  // checker's `implPatterns` key) bind them from the type the method is
   // called on.
-  target: NodeKey;
+  pub implementation: DeclarationSite;
+  pub target: NodeKey;
 }
 
 impl Method = {
   when Copy;
 }
 
-// What lowering and the effects pass know about where everything in the
-// program is. Rust borrows the reference index and every declaration
-// (`&'a BTreeMap<..>`, `&'a Function`, `&'a Binding`, `&'a TypeDeclaration`,
-// `&'a ExternFunction`, `&'a ExternData`, `&'a Type`); here the functions
-// take the checked project as a parameter (`checked: CheckedProject`), the
-// references are `checked.resolved.referenceIndex`, and each declaration is
-// named by its module and node (`(ModuleId, NodeId)`), which the reader
-// finds in that module's tree.
+// What lowering and the interpreter know about where everything in the
+// program is. Rust borrows the reference index and every declaration; here
+// the functions take the checked project as a parameter
+// (`checked: CheckedProject`), the references are
+// `checked.resolved.referenceIndex`, and each declaration is named by its
+// place, whose module is `checked.resolved.modules[site.moduleIndex]`.
 type ProgramIndex = {
   // The type of each expression, and of each local without one: an owned
   // copy of the checker's type.
-  types: UnorderedMap<NodeKey, Type>;
-  functions: OrderedMap<SymbolKey, (ModuleId, NodeId)>;
-  globals: OrderedMap<SymbolKey, (ModuleId, NodeId)>;
-  typeDeclarations: OrderedMap<SymbolKey, (ModuleId, NodeId)>;
+  pub types: UnorderedMap<NodeKey, Type>;
+  pub functions: OrderedMap<SymbolKey, DeclarationSite>;
+  pub globals: OrderedMap<SymbolKey, DeclarationSite>;
+  pub typeDeclarations: OrderedMap<SymbolKey, DeclarationSite>;
   // Each imported C function and value (04 §12.05), by its symbol.
-  foreign: OrderedMap<SymbolKey, (ModuleId, NodeId)>;
-  foreignData: OrderedMap<SymbolKey, (ModuleId, NodeId)>;
+  pub foreign: OrderedMap<SymbolKey, DeclarationSite>;
+  pub foreignData: OrderedMap<SymbolKey, DeclarationSite>;
   // The C name of each function and value an `extern` block exports.
-  exports: OrderedMap<SymbolKey, String>;
+  pub exports: OrderedMap<SymbolKey, String>;
   // Each method with a body. An inherited default is here under the impl's
   // key, with the trait's body.
-  methods: OrderedMap<IndexMethodKey, Method>;
+  pub methods: OrderedMap<IndexMethodKey, Method>;
   // Every impl's method of a type and name, where more than one impl has it
   // (`impl<T> Show for Tagged<T, i32>` and `… Tagged<T, bool>`): a call
   // takes the one whose target its receiver's type matches.
-  overloads: OrderedMap<IndexMethodKey, Vec<Method>>;
+  pub overloads: OrderedMap<IndexMethodKey, Vec<Method>>;
   // The trait of the blanket impl (`impl<T: Show> Describe for T`) that has
   // each method name; its methods are keyed by the trait, as the checker
   // names them.
-  blankets: OrderedMap<String, SymbolKey>;
-  // Each method's `.srd` signature, by its node in the module `Method`
-  // names for it.
-  signatures: OrderedMap<IndexMethodKey, (ModuleId, NodeId)>;
+  pub blankets: OrderedMap<String, SymbolKey>;
+  // Each method's `.srd` signature.
+  pub signatures: OrderedMap<IndexMethodKey, DeclarationSite>;
   // The roots of the chains the effects pass fused (03 §09.04): consumer
   // stages and `for` loop iterables.
-  fused: UnorderedSet<NodeKey>;
+  pub fused: UnorderedSet<NodeKey>;
+}
+
+impl ProgramIndex = {
+  let new(checked: CheckedProject): ProgramIndex;
+  let addDeclarations(mut this, resolved: ResolvedProject, moduleIndex: usize): unit;
+  let addExtern(mut this, module: ResolvedModule, item: ExternItem, site: DeclarationSite): unit;
+  let addImplementation(mut this, resolved: ResolvedProject, module: ResolvedModule, implementation: ImplDeclaration, site: DeclarationSite): unit;
+  let addInherited(mut this, resolved: ResolvedProject, inherited: InheritedMethod): unit;
+  let addOverload(mut this, entry: IndexMethodKey, found: Method): unit;
+  // Gives each written method its `.srd` signature.
+  let linkSignatures(mut this): unit;
 }

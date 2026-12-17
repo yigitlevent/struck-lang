@@ -1,0 +1,362 @@
+// The checks of one `extern` block: its ABI, its names and the C mapping of
+// each item (04 §12.05, §12.06).
+
+import ffi:bodies(pushAbi, pushRecord);
+import ffi:rules(checkDataType, checkExportData, checkExportFunction, isCallable, isScalar, isUnknown, recordCrossingCode, resolveTypeExpression);
+import layout:c_columns(cTable);
+import typecheck(crossingHandle, crossingRawPointer, crossingTable, layoutTypeName);
+import typecheck:nominals(crossingBase);
+
+
+export let checkExternDeclaration(module: ResolvedModule, entry: TargetEntry, declaration: ExternDeclaration, references: OrderedMap<NodeKey, ReferenceTarget>, declared: TypeTable, types: TypeCheckOutput, mut diagnostics: Vec<Diagnostic>): unit {
+  let mut supported = false;
+  let mut abis = String.from("");
+
+  for (let abi in entry.cAbis) {
+    supported = supported || abi == declaration.abi;
+
+    if (String.len(abis) > 0) {
+      String.push(mut abis, " or ");
+    }
+
+    String.push(mut abis, "\"{abi}\"");
+  }
+
+  if (!supported) {
+    pushRecord(module, declaration.span, "A0002", "only the {abis} ABI has a supported C mapping on this target; `\"{declaration.abi}\"` cannot be linked", mut diagnostics);
+
+    return;
+  }
+
+  for (let item in declaration.items) {
+    if (item is .Function { function }) {
+      checkLinkName(module, function.linkNameSpan, function.span, function.linkName, mut diagnostics);
+      checkFunctionItem(module, function, references, declared, types, mut diagnostics);
+    }
+    else if (item is .Data { data }) {
+      checkLinkName(module, data.linkNameSpan, data.span, data.linkName, mut diagnostics);
+      checkDataItem(module, data, references, declared.records, types, mut diagnostics);
+    }
+  }
+}
+
+let checkLinkName(module: ResolvedModule, written: Option<Span>, item: Span, linkName: Option<String>, mut diagnostics: Vec<Diagnostic>): unit {
+  if (linkName is .Some(name)) {
+    if (!isCIdentifier(name)) {
+      let mut span = item;
+
+      if (written is .Some(attribute)) {
+        span = attribute;
+      }
+
+      pushAbi(module, span, "`@link_name(\"{name}\")` is not a valid C identifier", mut diagnostics);
+    }
+  }
+}
+
+let isCIdentifier(name: str): bool {
+  let characters = String.bytes(name);
+  let mut first = true;
+
+  for (let character in characters) {
+    let letter =
+      (character >= b'a' && character <= b'z')
+      || (character >= b'A' && character <= b'Z')
+      || character == b'_';
+
+    let digit = character >= b'0' && character <= b'9';
+
+    if (!letter && (first || !digit)) {
+      return false;
+    }
+
+    first = false;
+  }
+
+  return !first;
+}
+
+// The type a foreign function's parameter passes: a `mut` parameter passes a
+// pointer, a record read a pointer to a constant (04 §12.05).
+let passedType(mode: ParameterMode, written: Type): Type {
+  if (mode == ParameterMode.Mut) {
+    if (written is .Reference { mutable: _, target: _ }) {
+      return written.clone();
+    }
+
+    return Type.Reference { mutable: true; target: Box.new(written.clone()) };
+  }
+
+  // A raw pointer is itself the address (02 §06.06), and a handle is a
+  // `u64` (04 §12.06).
+  if (Option.isSome(crossingRawPointer(written)) || crossingHandle(written)) {
+    return written.clone();
+  }
+
+  if (written is .Named { key: _, arguments: _ }) {
+    return Type.Reference { mutable: false; target: Box.new(written.clone()) };
+  }
+
+  return written.clone();
+}
+
+// The type behind a parameter's reference: a `mut` parameter's type may be
+// written `&mut Table<T>` already.
+let behindReference(ty: Type): Type {
+  if (ty is .Reference { mutable: _, target: pointee }) {
+    let held: View<Type> = pointee;
+
+    return held.clone();
+  }
+
+  return ty.clone();
+}
+
+let checkFunctionItem(module: ResolvedModule, function: ExternFunction, references: OrderedMap<NodeKey, ReferenceTarget>, declared: TypeTable, types: TypeCheckOutput, mut diagnostics: Vec<Diagnostic>): unit {
+  let mut parameterTypes: Vec<Type> = Vec.new();
+  let mut tables = false;
+
+  for (let parameter in function.parameters) {
+    let stated: View<Option<TypeExpression>> = parameter.ty;
+    let mut resolved: Option<Type> = Option.None;
+
+    if (stated is .Some(expression)) {
+      // A nominal type crosses as its base (01 §05.07).
+      resolved = Option.Some {
+        value: crossingBase(resolveTypeExpression(module, references, types.aliasExpansions, expression), types.copyTypes);
+      };
+    }
+
+    let .Some(written) = resolved else {
+      pushRecord(module, parameter.span, "T0001", "foreign function parameter `{parameter.name}` of `{function.name}` must declare its type", mut diagnostics);
+
+      return;
+    };
+
+    let bare = behindReference(written);
+    let crossing = crossingTable(bare);
+
+    if (parameter.mode == ParameterMode.Move) {
+      pushAbi(module, parameter.span, "`move {parameter.name}`: foreign code can't take ownership of a Struck value; pass it as a read or `mut` parameter", mut diagnostics);
+    }
+    else if (crossing is .Some((how, row))) {
+      tables = true;
+      checkTableParameter(module, function, parameter, how, row, bare, declared, mut diagnostics);
+
+      Vec.push(mut parameterTypes, Type.Reference {
+        mutable: parameter.mode == ParameterMode.Mut;
+        target: Box.new(bare.clone());
+      });
+    }
+    else {
+      let ty = passedType(parameter.mode, written);
+      let mut text = parameter.name.clone();
+
+      if (module.source.slice(parameter.span) is .Some(source)) {
+        text = String.from(source);
+      }
+
+      checkCrossingType(module, function.span, "parameter", "parameter `{text}`", ty, false, declared.records, mut diagnostics);
+      Vec.push(mut parameterTypes, move ty);
+    }
+  }
+
+  let result = crossingBase(resolveTypeExpression(module, references, types.aliasExpansions, function.result), types.copyTypes);
+  let mut text = layoutTypeName(result);
+
+  if (module.source.slice(function.result.span) is .Some(source)) {
+    text = String.from(source);
+  }
+
+  checkCrossingType(module, function.span, "result", "result `{text}`", result, true, declared.records, mut diagnostics);
+
+  // A table in an exported function is A0001 already.
+  if (function.direction == ExternDirection.Export && !tables) {
+    let signature = Type.Function { parameters: parameterTypes; result: Box.new(move result) };
+    checkExportFunction(module, function, signature, types, mut diagnostics);
+  }
+}
+
+let checkDataItem(module: ResolvedModule, data: ExternData, references: OrderedMap<NodeKey, ReferenceTarget>, records: OrderedMap<SymbolKey, RecordEntry>, types: TypeCheckOutput, mut diagnostics: Vec<Diagnostic>): unit {
+  let ty = crossingBase(resolveTypeExpression(module, references, types.aliasExpansions, data.ty), types.copyTypes);
+  checkDataType(module, data.name, data.span, ty, records, mut diagnostics);
+
+  if (data.direction == ExternDirection.Export) {
+    checkExportData(module, data, ty, types, mut diagnostics);
+  }
+}
+
+// `str`, or a view of one.
+let isText(ty: Type): bool {
+  if (ty is .Reference { mutable: _, target: pointee }) {
+    let held: View<Type> = pointee;
+
+    return held is .Str;
+  }
+
+  return ty is .Str;
+}
+
+// One scalar, record or data type crossing the C boundary. `asResult`
+// switches on the str-result ban and permits `void`. `label` is `parameter`
+// or `result`, and `subject` names it as the program writes it
+// (`parameter `mut v: Vec2``), never with the `&` of its mode
+// (02 §06.01.06).
+let checkCrossingType(module: ResolvedModule, span: Span, label: str, subject: str, ty: Type, asResult: bool, records: OrderedMap<SymbolKey, RecordEntry>, mut diagnostics: Vec<Diagnostic>): unit {
+  if (isUnknown(ty) || ty is .Length { value: _ }) {
+    // Type checking already diagnosed this; avoid noise here.
+    return;
+  }
+
+  if (ty is .Unit) {
+    if (!asResult) {
+      pushAbi(module, span, "`{label}` type `()` cannot cross the C ABI by value", mut diagnostics);
+    }
+  }
+  else if (ty == (Type.Float { bits: 16 })) {
+    // An `f16` crosses only as a field of a `@repr(C)` record (04 §12.05).
+    pushAbi(module, span, "{subject} crosses the C ABI only as a field of a `@repr(C)` record", mut diagnostics);
+  }
+  else if (ty is .Never) {
+    // As a result: a C function that doesn't return (`_Noreturn`).
+    if (!asResult) {
+      pushAbi(module, span, "`{label}` type `never` has no values to pass", mut diagnostics);
+    }
+  }
+  else if (isScalar(ty)) {
+    return;
+  }
+  else if (isText(ty)) {
+    // `&str` crosses as a pointer plus a `usize` byte length, and no
+    // foreign function returns either (04 §12.05). A `str` parameter is
+    // typecheck's when bare (T0061).
+    if (asResult) {
+      pushAbi(module, span, String.from("a foreign function cannot return `str`"), mut diagnostics);
+    }
+  }
+  else if (ty is .Reference { mutable: _, target: pointee }) {
+    checkReferenced(module, span, subject, pointee, records, mut diagnostics);
+  }
+  else if (ty is .Named { key: _, arguments: _ }) {
+    checkNamed(module, span, label, ty, records, mut diagnostics);
+  }
+  else if (ty is .DynamicTrait { traitKey: _, arguments: _, associated: _, effects: _, capabilities: _ }) {
+    pushAbi(module, span, "`dyn` trait types cannot cross the C ABI in a {label}", mut diagnostics);
+  }
+  else if (ty is .Tuple { elements: _ }) {
+    pushAbi(module, span, "tuple types cannot cross the C ABI in a {label}", mut diagnostics);
+  }
+  else if (isCallable(ty)) {
+    pushAbi(module, span, "function types cannot cross the C ABI in a {label}", mut diagnostics);
+  }
+}
+
+let checkReferenced(module: ResolvedModule, span: Span, subject: str, pointee: Type, records: OrderedMap<SymbolKey, RecordEntry>, mut diagnostics: Vec<Diagnostic>): unit {
+  if (isScalar(pointee)) {
+    return;
+  }
+
+  if (pointee is .Named { key, arguments }) {
+    if (Vec.len(arguments) == 0) {
+      let .Some(entry) = OrderedMap.get(records, key.clone()) else {
+        pushAbi(module, span, "{subject} must be a `@repr(C)` record", mut diagnostics);
+
+        return;
+      };
+
+      if (recordCrossingCode(entry, records) is .Some(code)) {
+        pushRecord(module, span, code, "{subject} requires a deterministic C layout", mut diagnostics);
+      }
+
+      return;
+    }
+  }
+
+  pushAbi(module, span, "{subject} cannot cross the C ABI", mut diagnostics);
+}
+
+let checkNamed(module: ResolvedModule, span: Span, label: str, ty: Type, records: OrderedMap<SymbolKey, RecordEntry>, mut diagnostics: Vec<Diagnostic>): unit {
+  if (crossingHandle(ty)) {
+    return;
+  }
+
+  if (Option.isSome(crossingTable(ty))) {
+    pushAbi(module, span, "a foreign function can't give `{layoutTypeName(ty)}`: C can't make a table or a row view (04 §12.06)", mut diagnostics);
+  }
+  else if (crossingRawPointer(ty) is .Some((_, pointee))) {
+    checkPointee(module, span, label, ty, pointee, records, mut diagnostics);
+  }
+  else {
+    pushAbi(module, span, "{label} record `{layoutTypeName(ty)}` must cross the C ABI by reference, not by value", mut diagnostics);
+  }
+}
+
+// What a raw pointer crossing to C points at: a scalar, or a `@repr(C)`
+// record (02 §06.06).
+let checkPointee(module: ResolvedModule, span: Span, label: str, ty: Type, pointee: Type, records: OrderedMap<SymbolKey, RecordEntry>, mut diagnostics: Vec<Diagnostic>): unit {
+  if (isUnknown(pointee) || isScalar(pointee)) {
+    return;
+  }
+
+  if (pointee is .Named { key, arguments }) {
+    if (Vec.len(arguments) == 0) {
+      if (OrderedMap.get(records, key.clone()) is .Some(entry)) {
+        if (recordCrossingCode(entry, records) is .Some(code)) {
+          pushRecord(module, span, code, "{label} `{layoutTypeName(ty)}` requires a deterministic C layout", mut diagnostics);
+        }
+
+        return;
+      }
+    }
+  }
+
+  pushAbi(module, span, "{label} `{layoutTypeName(ty)}` points at `{layoutTypeName(pointee)}`, which has no C mapping", mut diagnostics);
+}
+
+// A table or row view parameter (04 §12.06): read or `mut` in an imported
+// function, a row view read only, and at least one column that crosses.
+// Each column left out of the record gets a note (A0003).
+let checkTableParameter(module: ResolvedModule, function: ExternFunction, parameter: Parameter, crossing: TableCrossing, row: Type, written: Type, declared: TypeTable, mut diagnostics: Vec<Diagnostic>): unit {
+  let span = parameter.span;
+  let name = layoutTypeName(written);
+
+  if (function.direction == ExternDirection.Export) {
+    pushAbi(module, span, "exported `{function.name}` can't take `{name}`: C can't make a table or a row view (04 §12.06)", mut diagnostics);
+
+    return;
+  }
+
+  if (crossing != TableCrossing.Table && parameter.mode == ParameterMode.Mut) {
+    pushAbi(module, span, "`mut {parameter.name}`: a row view crosses as a read parameter; a `RowMut` already lets C write the row", mut diagnostics);
+
+    return;
+  }
+
+  let mapped = cTable(row, declared);
+
+  if (mapped is .Err(error)) {
+    pushAbi(module, span, "`{name}` has no C mapping: {error.reason}", mut diagnostics);
+  }
+  else if (mapped is .Ok(record)) {
+    let columns = record.columns();
+    let mut crosses = false;
+
+    for (let column in columns) {
+      crosses = crosses || Option.isSome(column.cType);
+    }
+
+    if (!crosses) {
+      pushAbi(module, span, "`{name}` has no column C can read: each is a type with no C mapping", mut diagnostics);
+
+      return;
+    }
+
+    for (let column in columns) {
+      if (Option.isNone(column.cType)) {
+        let mut note = Diagnostic.error("A0003", "column `{column.name}` of `{layoutTypeName(row)}` has no C mapping, so `{record.name()}` leaves it out", module.source.range(span));
+        note.severity = Severity.Note;
+        Vec.push(mut diagnostics, move note);
+      }
+    }
+  }
+}

@@ -1,6 +1,7 @@
 import driver:test_helpers(analyzeSource, checkSource, codes);
 import ownership:test_helpers(checked, countCode, operatorDiagnostics, payloadMoves);
 
+
 let dynShapesTypes(): str {
   return "type Circle = \{ radius: f32; } type Counter = \{ count: i32; }@dyn trait Shape2d = \{ let area(this): f32; }@dyn trait Step = \{ let step(mut this): i32; }impl Circle = \{ when Shape2d; }impl Counter = \{ when Step; }";
 }
@@ -10,18 +11,12 @@ let dynShapes(): str {
 }
 
 test "rejectsMovingNonCopyModuleValues" {
-  let diagnostics = checkSource(
-    "type Bin = \{ value: i32; }",
-    "let SHARED_BOX: Bin = Bin \{ value: 1; };let consume(move value: Bin) \{ }let main() \{ consume(SHARED_BOX); }",
-  );
+  let diagnostics = checkSource("type Bin = \{ value: i32; }", "let SHARED_BOX: Bin = Bin \{ value: 1; };let consume(move value: Bin) \{ }let main() \{ consume(SHARED_BOX); }");
   assert(countCode(diagnostics, "O0003") >= 1);
 }
 
 test "acceptsCopyingAValueOfACopyBoundedTypeParameter" {
-  let diagnostics = checkSource(
-    "",
-    "let keep<T>(move value: T): T \{ return value; }let twice<T: Copy>(value: T): T \{ let first = keep(value); return keep(value); }",
-  );
+  let diagnostics = checkSource("", "let keep<T>(move value: T): T \{ return value; }let twice<T: Copy>(value: T): T \{ let first = keep(value); return keep(value); }");
   assert(Vec.len(diagnostics) == 0);
 }
 
@@ -58,14 +53,11 @@ test "rejectsMutatingASourceWhileABoxDynFnBorrowingItIsLive" {
 // `Slice` is a bounds check, recorded as a fact so the native backend can report the
 // ones it can't remove (02 §07.04). Iterating checks nothing.
 test "acceptsReportingEachIndexAndSubSliceAsABoundsCheck" {
-  let output = analyzeSource(
-    "",
-    "let main(): i32 \{ let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1);let a: Array<i32, 2> = Array.filled(0);let x = v[0]; v[0] = 4; let r: View<i32> = v[0]; let s: Slice<i32> = v[0..1]; let y = a[1];for (let e in v) \{ } for (let i in 0..2) \{ }return x + r + y + s[0]; }",
-  );
+  let output = analyzeSource("", "let main(): i32 \{ let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1);let a: Array<i32, 2> = Array.filled(0);let x = v[0]; v[0] = 4; let r: View<i32> = v[0]; let s: Slice<i32> = v[0..1]; let y = a[1];for (let e in v) \{ } for (let i in 0..2) \{ }return x + r + y + s[0]; }");
   assert(Vec.len(output.diagnostics) == 0);
   let mut checks: usize = 0;
 
-  for (let fact in output.facts) {
+  for (let fact in output.safetyFacts) {
     if (fact.operation is SafetyOperation.BoundsCheck) {
       checks += 1;
     }
@@ -80,6 +72,7 @@ test "acceptsReportingEachIndexAndSubSliceAsABoundsCheck" {
 test "rejectsABorrowingBoxDynFnStoredPassedOrAssigned" {
   let types = "type Bin = \{ value: i32; } type H = \{ f: Box<dyn Fn() -> i32>; }";
   let source = "let take(move f: Box<dyn Fn() -> i32>) \{ }";
+
   let bodies: Array<str, 3> = [
     "let main() \{ let bin = Bin \{ value: 1; }; let f = Box.new(() => \{ return bin.value; }); take(move f); }",
     "let keep(b: Bin): H \{ return H \{ f: Box.new(() => \{ return b.value; }) }; }",
@@ -101,24 +94,18 @@ test "rejectsABorrowingBoxDynFnStoredPassedOrAssigned" {
 // A method called through a trait bound takes
 // `this` the trait's way.
 test "rejectsUsingAValueAfterAConsumingMethodCalledThroughABound" {
-  let diagnostics = checkSource(
-    "trait Spend = \{ let spend(move this: Self): i32; }",
-    "let twice<T: Spend>(move value: T): i32 \{ let first = value.spend(); return first + value.spend(); }",
-  );
+  let diagnostics = checkSource("trait Spend = \{ let spend(move this: Self): i32; }", "let twice<T: Spend>(move value: T): i32 \{ let first = value.spend(); return first + value.spend(); }");
   assert(codes(diagnostics) == "O0001");
 }
 
 // A `&dyn Trait` borrows like any reference, and
 // each call through `dyn Trait` is a dynamic call.
 test "acceptsReportingEachCallThroughADynTraitAsADynamicCall" {
-  let output = analyzeSource(
-    dynShapesTypes(),
-    "{dynShapes()}let main(): f32 \{ let circle: Circle = \{ radius: 2.0; }; let mut counter: Counter = \{ count: 0; }; let shape: View<dyn Shape2d> = circle; let stepper: ViewMut<dyn Step> = counter; let n = stepper.step(); return shape.area() + circle.area(); }",
-  );
+  let output = analyzeSource(dynShapesTypes(), "{dynShapes()}let main(): f32 \{ let circle: Circle = \{ radius: 2.0; }; let mut counter: Counter = \{ count: 0; }; let shape: View<dyn Shape2d> = circle; let stepper: ViewMut<dyn Step> = counter; let n = stepper.step(); return shape.area() + circle.area(); }");
   assert(Vec.len(output.diagnostics) == 0);
   let mut dynamic: usize = 0;
 
-  for (let fact in output.facts) {
+  for (let fact in output.safetyFacts) {
     if (fact.operation is SafetyOperation.DynamicCall) {
       dynamic += 1;
     }
@@ -128,32 +115,26 @@ test "acceptsReportingEachCallThroughADynTraitAsADynamicCall" {
 }
 
 test "rejectsMutatingAValueADynTraitReferenceBorrows" {
-  let around = checkSource(
-    dynShapesTypes(),
-    "{dynShapes()}let main(): f32 \{ let mut circle: Circle = \{ radius: 2.0; }; let shape: View<dyn Shape2d> = circle; circle.radius = 3.0; return shape.area(); }",
-  );
+  let around = checkSource(dynShapesTypes(), "{dynShapes()}let main(): f32 \{ let mut circle: Circle = \{ radius: 2.0; }; let shape: View<dyn Shape2d> = circle; circle.radius = 3.0; return shape.area(); }");
   assert(codes(around) == "O0004");
 }
 
 test "rejectsUsingAValueAnOperatorMoved" {
-  assert(codes(operatorDiagnostics("let main(move a: Vec2, move b: Vec2): Vec2 \{ let c = a + b; return a + c; }")) == "O0001");
-  assert(codes(operatorDiagnostics("let main(move a: Vec2): Vec2 \{ let b = -a; return a; }")) == "O0001");
+  assert(codes(operatorDiagnostics("let main(move a: Vec2, move b: Vec2): Vec2 \{ let c = a + b; return a + c; }"))
+    == "O0001");
+
+  assert(codes(operatorDiagnostics("let main(move a: Vec2): Vec2 \{ let b = -a; return a; }"))
+    == "O0001");
 }
 
 // A user type with `impl Copy` is copied, not moved.
 test "acceptsReusingAValueOfACopyUserType" {
-  let diagnostics = checkSource(
-    "type Point = \{ x: i32; y: i32; } impl Point = \{ when Copy; }type Dir = | Up | Down; impl Dir = \{ when Copy; }",
-    "let main(p: Point, d: Dir): i32 \{ let q = p; let e = d; let f = d; let r: View<Point> = p; let s = r.x; return p.x + q.y + s; }",
-  );
+  let diagnostics = checkSource("type Point = \{ x: i32; y: i32; } impl Point = \{ when Copy; }type Dir = | Up | Down; impl Dir = \{ when Copy; }", "let main(p: Point, d: Dir): i32 \{ let q = p; let e = d; let f = d; let r: View<Point> = p; let s = r.x; return p.x + q.y + s; }");
   assert(codes(diagnostics) == "");
 }
 
 test "rejectsReusingAValueOfAUserTypeWithoutCopy" {
-  let diagnostics = checkSource(
-    "type Point = \{ x: i32; y: i32; }",
-    "let main(move p: Point): i32 \{ let q = p; return p.x; }",
-  );
+  let diagnostics = checkSource("type Point = \{ x: i32; y: i32; }", "let main(move p: Point): i32 \{ let q = p; return p.x; }");
   assert(codes(diagnostics) == "O0001");
 }
 
@@ -174,19 +155,13 @@ test "rejectsACopyBindingOfANonCopyField" {
 
 test "acceptsCopyingAnArrayOfCopyElements" {
   // 02 §07: `Array<T, N>` is `Copy` when `T` is.
-  let diagnostics = checkSource(
-    "",
-    "let main(): i64 \{ let mut a: Array<i64, 4> = Array.filled(1); let b = a; a[0] = 5; return a[0] + b[0]; }",
-  );
+  let diagnostics = checkSource("", "let main(): i64 \{ let mut a: Array<i64, 4> = Array.filled(1); let b = a; a[0] = 5; return a[0] + b[0]; }");
   assert(Vec.len(diagnostics) == 0);
 }
 
 // A default body is checked once, with `Self` a type that
 // is not `Copy`.
 test "rejectsADefaultBodyThatMovesThisTwice" {
-  let diagnostics = checkSource(
-    "trait Eat = \{ let eat(this: Self): i32; let eatTwice(move this: Self): i32 \{ let a = this; let b = this; return 1; } }",
-    "",
-  );
+  let diagnostics = checkSource("trait Eat = \{ let eat(this: Self): i32; let eatTwice(move this: Self): i32 \{ let a = this; let b = this; return 1; } }", "");
   assert(countCode(diagnostics, "O0001") == 1);
 }

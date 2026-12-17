@@ -1,16 +1,11 @@
-import diagnostic(dropFollowOnErrors, sortDiagnostics);
-import effects(checkEffects);
-import ownership(analyzeSafety);
-import project:packages(isPackagePath);
+import driver(analyze);
 import project:scan(loadProject);
 import resolver(resolveProject);
 import typecheck(checkTypes);
-import typecheck:elaborate(elaborate);
 
 
 // The check the stages' tests share: a project written to a fresh folder,
-// resolved, type-checked and checked for ownership and effects. Its
-// diagnostics are those stages': the later stages are not in `compiler/`.
+// resolved and taken through every check of `driver:analyze`.
 
 // A fresh, empty project folder named for `text`, the project's sources.
 export let freshRoot(text: str): String {
@@ -74,24 +69,24 @@ export let checkSourceAllowing(types: str, source: str, allowed: str): Vec<Diagn
   return analyzeSourceAllowing(types, source, allowed).diagnostics;
 }
 
-// The ownership pass's output on the project of `types` and `source`, its
-// diagnostics replaced by every stage's, sorted; the project must resolve.
-export let analyzeSource(types: str, source: str): SafetyAnalysis {
+// What every check found on the project of `types` and `source`; the project
+// must resolve.
+export let analyzeSource(types: str, source: str): DriverAnalysis {
   return analyzeSourceAllowing(types, source, "");
 }
 
 // `analyzeSource` for a program whose resolution gives one expected
 // `allowed` code.
-export let analyzeSourceAllowing(types: str, source: str, allowed: str): SafetyAnalysis {
+export let analyzeSourceAllowing(types: str, source: str, allowed: str): DriverAnalysis {
   return analyzeRootAllowing(mainRoot(types, source), allowed);
 }
 
 // `analyzeSource` for the project at `root`.
-export let analyzeRoot(root: str): SafetyAnalysis { return analyzeRootAllowing(root, ""); }
+export let analyzeRoot(root: str): DriverAnalysis { return analyzeRootAllowing(root, ""); }
 
 // `analyzeRoot` for a project whose resolution gives one expected `allowed`
 // code.
-export let analyzeRootAllowing(root: str, allowed: str): SafetyAnalysis {
+export let analyzeRootAllowing(root: str, allowed: str): DriverAnalysis {
   let mut resolved = resolveRoot(root);
 
   for (let diagnostic in resolved.diagnostics) {
@@ -104,11 +99,10 @@ export let analyzeRootAllowing(root: str, allowed: str): SafetyAnalysis {
   return analyzeResolved(move resolved);
 }
 
-// The ownership pass's output on `project`, its diagnostics replaced by
-// every stage's, the resolver's included, sorted.
-export let analyzeResolved(move project: ResolvedProject): SafetyAnalysis {
-  let (safety, _) = analyzeStages(move project);
-  return safety;
+// What every check found on `project`, the resolver's diagnostics included.
+export let analyzeResolved(move project: ResolvedProject): DriverAnalysis {
+  let mut resolved = project;
+  return analyze(mut resolved);
 }
 
 // The effects pass's output on the project of `types` and `source`, its
@@ -120,48 +114,17 @@ export let effectsOf(types: str, source: str): EffectsResult {
     panic("the project does not resolve: {diagnostic.code} {diagnostic.message}");
   }
 
-  let (safety, effects) = analyzeStages(move resolved);
-  let mut result = effects;
-  result.diagnostics = safety.diagnostics.clone();
-  return result;
-}
+  let found = analyzeResolved(move resolved);
 
-// The ownership and effects passes' outputs on `project`; the first one's
-// diagnostics are every stage's, the resolver's included, sorted, without a
-// dependency's warnings (05 §14.01.09).
-let analyzeStages(move project: ResolvedProject): (SafetyAnalysis, EffectsResult) {
-  let mut resolved = project;
-  let mut checked = checkTypes(resolved);
-  elaborate(mut resolved, mut checked);
-  let mut safety = analyzeSafety(resolved, checked);
-  let lookups = Lookups.new(resolved, checked);
-  let mut effects = checkEffects(lookups, resolved, checked, safety.drops);
-  let mut found = resolved.diagnostics.clone();
-
-  for (let diagnostic in Vec.drain(mut checked.diagnostics)) {
-    Vec.push(mut found, move diagnostic);
-  }
-
-  for (let diagnostic in Vec.drain(mut safety.diagnostics)) {
-    Vec.push(mut found, move diagnostic);
-  }
-
-  for (let diagnostic in Vec.drain(mut effects.diagnostics)) {
-    Vec.push(mut found, move diagnostic);
-  }
-
-  dropFollowOnErrors(mut found);
-  let mut shown: Vec<Diagnostic> = Vec.new();
-
-  for (let diagnostic in Vec.drain(mut found)) {
-    if (diagnostic.severity == Severity.Error || !isPackagePath(diagnostic.primary.path)) {
-      Vec.push(mut shown, move diagnostic);
-    }
-  }
-
-  sortDiagnostics(mut shown);
-  safety.diagnostics = shown;
-  return (safety, effects);
+  return EffectsResult {
+    diagnostics: found.diagnostics;
+    known: found.effects;
+    causes: found.effectCauses;
+    computed: found.computedEffects;
+    closures: found.closureEffects;
+    pipelines: found.pipelines;
+    threadSites: found.threadSites;
+  };
 }
 
 // The codes `checkSource` gives, in order, joined by commas.

@@ -41,8 +41,16 @@ impl ResolvedProject = {
           }
 
           if (hasDefault) {
-            let key = SymbolKey { module: module.modulePath.clone(); name: declared.name.clone(); kind: SymbolKind.Trait };
-            OrderedMap.insert(mut traits, move key, TraitSite { moduleIndex: moduleIndex; declarationIndex: declarationIndex });
+            let key = SymbolKey {
+              module: module.modulePath.clone();
+              name: declared.name.clone();
+              kind: SymbolKind.Trait;
+            };
+
+            OrderedMap.insert(mut traits, move key, TraitSite {
+              moduleIndex: moduleIndex;
+              declarationIndex: declarationIndex;
+            });
           }
         }
 
@@ -145,37 +153,54 @@ let collectInherited(project: ResolvedProject, mut inherited: Vec<InheritedMetho
 // leaves out.
 let inheritFrom(project: ResolvedProject, mut inherited: Vec<InheritedMethod>, written: WrittenMethods, moduleIndex: usize, implIndex: usize, implementation: ImplDeclaration, traitRef: TypeExpression, traitKey: SymbolKey, site: TraitSite, declared: TraitDeclaration): unit {
   let module: View<ResolvedModule> = project.modules[moduleIndex];
-    let implTrait = Option.Some { value: traitRef.written() };
-    let writtenKey = (moduleId(module.modulePath.clone()), implementation.target.written(), implTrait.clone());
-    let mut writtenNames: Vec<String> = Vec.new();
+  let implTrait = Option.Some { value: traitRef.written() };
+  let writtenKey = (moduleId(module.modulePath.clone()), implementation.target.written(), implTrait.clone());
+  let mut writtenNames: Vec<String> = Vec.new();
 
-    if (OrderedMap.get(written, writtenKey) is .Some(list)) {
-      for (let name in list) {
-        Vec.push(mut writtenNames, name.clone());
-      }
+  if (OrderedMap.get(written, writtenKey) is .Some(list)) {
+    for (let name in list) {
+      Vec.push(mut writtenNames, name.clone());
+    }
+  }
+
+  // The target type's module and name (a builtin's by its written
+  // name).
+  let mut targetModule = module.modulePath.clone();
+  let mut targetName = implementation.target.written();
+  let targetNode = NodeKey { module: module.id; node: implementation.target.id };
+
+  if (OrderedMap.get(project.referenceIndex, targetNode) is .Some(reached)) {
+    if (reached is Global { key: targetKey }) {
+      targetModule = targetKey.module.clone();
+      targetName = targetKey.name.clone();
+    }
+  }
+
+  let mut methodIndex: usize = 0;
+
+  for (let method in declared.methods) {
+    if (Option.isSome(method.body) && !Slice.contains(writtenNames, method.name.clone())) {
+      let key = SymbolKey {
+        module: targetModule.clone();
+        name: SymbolKey.memberName(targetName, method.name);
+        kind: SymbolKind.Method;
+      };
+
+      Vec.push(mut inherited, InheritedMethod {
+        implModule: module.modulePath.clone();
+        implTarget: implementation.target.written();
+        implTrait: implTrait.clone();
+        traitKey: traitKey.clone();
+        methodName: method.name.clone();
+        key: key;
+        moduleIndex: moduleIndex;
+        implIndex: implIndex;
+        traitModuleIndex: site.moduleIndex;
+        traitIndex: site.declarationIndex;
+        methodIndex: methodIndex;
+      });
     }
 
-    // The target type's module and name (a builtin's by its written
-    // name).
-    let mut targetModule = module.modulePath.clone();
-    let mut targetName = implementation.target.written();
-    let targetNode = NodeKey { module: module.id; node: implementation.target.id };
-
-    if (OrderedMap.get(project.referenceIndex, targetNode) is .Some(reached)) {
-      if (reached is Global { key: targetKey }) {
-        targetModule = targetKey.module.clone();
-        targetName = targetKey.name.clone();
-      }
-    }
-
-    let mut methodIndex: usize = 0;
-
-    for (let method in declared.methods) {
-      if (Option.isSome(method.body) && !Slice.contains(writtenNames, method.name.clone())) {
-        let key = SymbolKey { module: targetModule.clone(); name: SymbolKey.memberName(targetName, method.name); kind: SymbolKind.Method };
-        Vec.push(mut inherited, InheritedMethod { implModule: module.modulePath.clone(); implTarget: implementation.target.written(); implTrait: implTrait.clone(); traitKey: traitKey.clone(); methodName: method.name.clone(); key: key; moduleIndex: moduleIndex; implIndex: implIndex; traitModuleIndex: site.moduleIndex; traitIndex: site.declarationIndex; methodIndex: methodIndex });
-      }
-
-      methodIndex = methodIndex + 1;
-    }
+    methodIndex = methodIndex + 1;
+  }
 }

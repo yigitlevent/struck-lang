@@ -6,33 +6,39 @@
 // where control flow meets. A last pass visits each reachable block once
 // from its fixpoint state and reports diagnostics and safety facts.
 
-import ownership(fact, borrowDiagnostic);
-import ownership:borrow_ops(placesOverlap, isProjectionPrefix, placePath);
+import ownership(borrowDiagnostic, fact);
+import ownership:borrow_ops(isProjectionPrefix, placePath, placesOverlap);
 import ownership:indexes(proverCompare, proverIsIndexPlace);
+
 
 // Whether `outer` holds all of `inner`: an argument's mark and its place.
 let covers(outer: SourceRange, inner: SourceRange): bool {
-  return outer.path == inner.path && outer.startByte <= inner.startByte && inner.endByte <= outer.endByte;
+  return
+    outer.path == inner.path
+    && outer.startByte <= inner.startByte
+    && inner.endByte <= outer.endByte;
 }
 
 // Whether one range holds the other.
 let nests(a: SourceRange, b: SourceRange): bool {
-  return a.path == b.path
-    && ((a.startByte <= b.startByte && b.endByte <= a.endByte) || (b.startByte <= a.startByte && a.endByte <= b.endByte));
+  return
+    a.path == b.path
+    && ((a.startByte <= b.startByte && b.endByte <= a.endByte)
+      || (b.startByte <= a.startByte && a.endByte <= b.endByte));
 }
 
 // Whether `moved` is a move of `place` itself or of what contains it.
 let movedWithin(outer: Place, inner: Place): bool {
-  return outer.declaration == inner.declaration && isProjectionPrefix(outer.projections, inner.projections);
+  return
+    outer.declaration == inner.declaration
+    && isProjectionPrefix(outer.projections, inner.projections);
 }
 
 let emptyState(): FlowState {
   return FlowState { moved: OrderedMap.new(); loans: OrderedMap.new(); refused: OrderedSet.new() };
 }
 
-let emptyLoops(): FlowLoops {
-  return FlowLoops { loops: Vec.new(); issued: OrderedMap.new() };
-}
+let emptyLoops(): FlowLoops { return FlowLoops { loops: Vec.new(); issued: OrderedMap.new() }; }
 
 let loanActive(loans: OrderedMap<LoanId, bool>, loan: LoanId): bool {
   if (OrderedMap.get(loans, loan) is .Some { value: active }) {
@@ -97,7 +103,10 @@ let heldThrough(holders: OrderedSet<NodeKey>, through: Option<NodeKey>): bool {
 let isLive(graph: Graph, loan: LoanId, live: OrderedSet<NodeKey>, pinned: OrderedSet<LoanId>): bool {
   let holders: View<OrderedSet<NodeKey>> = graph.loans[loan].holders;
 
-  return OrderedSet.contains(pinned, loan) || OrderedSet.len(holders) == 0 || holdsAny(holders, live);
+  return
+    OrderedSet.contains(pinned, loan)
+    || OrderedSet.len(holders) == 0
+    || holdsAny(holders, live);
 }
 
 let borrowedState(mutable: bool): OwnershipState {
@@ -509,7 +518,15 @@ impl Analyzer = {
       let ops: View<Vec<Op>> = blocks[index].ops;
 
       for (let at in 0..Vec.len(ops)) {
-        let point = Point { report: false; body: body; block: index; live: live[index][at].clone(); pinned: pinned.clone(); hasLoops: false };
+        let point = Point {
+          report: false;
+          body: body;
+          block: index;
+          live: live[index][at].clone();
+          pinned: pinned.clone();
+          hasLoops: false;
+        };
+
         this.step(context, project, types, graph, module, function, ops[at], mut state, point, noLoops);
       }
 
@@ -549,7 +566,15 @@ impl Analyzer = {
         let ops: View<Vec<Op>> = blocks[index].ops;
 
         for (let at in 0..Vec.len(ops)) {
-          let point = Point { report: true; body: body; block: index; live: live[index][at].clone(); pinned: pinned.clone(); hasLoops: true };
+          let point = Point {
+            report: true;
+            body: body;
+            block: index;
+            live: live[index][at].clone();
+            pinned: pinned.clone();
+            hasLoops: true;
+          };
+
           this.step(context, project, types, graph, module, function, ops[at], mut state, point, foundLoops);
           this.endAtLastUse(graph, ops[at], state, live[index][at], outer);
         }
@@ -563,11 +588,18 @@ impl Analyzer = {
     if (found is .Some { value: range }) {
       for (let loan in OrderedMap.keys(state.loans)) {
         let data: View<LoanData> = graph.loans[loan];
-        let held = OrderedSet.len(data.holders) > 0 && holdsAny(data.holders, live.before) && !holdsAny(data.holders, live.after);
+
+        let held =
+          OrderedSet.len(data.holders) > 0
+          && holdsAny(data.holders, live.before)
+          && !holdsAny(data.holders, live.after);
 
         if (held && !OrderedSet.contains(outer, loan)) {
           OrderedSet.insert(mut this.lastUsed, loan);
-          Vec.push(mut this.facts, fact(range.clone(), Option.Some(data.place), SafetyOperation.EndBorrow, borrowedState(data.mutable), Option.Some { value: LifetimeRegion.LastUse { range: range.clone() } }, Vec.from([data.range.clone()])));
+
+          Vec.push(mut this.facts, fact(range.clone(), Option.Some(data.place), SafetyOperation.EndBorrow, borrowedState(data.mutable), Option.Some {
+            value: LifetimeRegion.LastUse { range: range.clone() };
+          }, Vec.from([data.range.clone()])));
         }
       }
     }
@@ -589,49 +621,51 @@ impl Analyzer = {
         }
       | Activate { loans } => {
           for (let index in 0..Vec.len(loans)) {
-            let loan: LoanId = loans[index];
+          let loan: LoanId = loans[index];
 
-            if (OrderedMap.contains(state.loans, loan)) {
-              if (point.report) {
-                // A later loan of the same call reports the conflict when it
-                // is activated.
-                let mut later: Vec<LoanId> = Vec.new();
+          if (OrderedMap.contains(state.loans, loan)) {
+            if (point.report) {
+              // A later loan of the same call reports the conflict when it
+              // is activated.
+              let mut later: Vec<LoanId> = Vec.new();
 
-                for (let rest in (index + 1)..Vec.len(loans)) {
-                  Vec.push(mut later, loans[rest]);
-                }
-
-                this.reportActivationConflict(context, project, types, graph, module, function, state, point, loops, loan, later);
+              for (let rest in (index + 1)..Vec.len(loans)) {
+                Vec.push(mut later, loans[rest]);
               }
 
-              OrderedMap.insert(mut state.loans, loan, true);
+              this.reportActivationConflict(context, project, types, graph, module, function, state, point, loops, loan, later);
             }
+
+            OrderedMap.insert(mut state.loans, loan, true);
           }
+        }
         }
       | EndLoans { loans, range, scope } => {
           for (let loan in loans) {
-            let removed = Option.isSome(OrderedMap.remove(mut state.loans, loan));
+          let removed = Option.isSome(OrderedMap.remove(mut state.loans, loan));
 
-            if (removed && point.report) {
-              let data: View<LoanData> = graph.loans[loan];
-              let mut region: LifetimeRegion = LifetimeRegion.Call { range: range.clone() };
+          if (removed && point.report) {
+            let data: View<LoanData> = graph.loans[loan];
+            let mut region: LifetimeRegion = LifetimeRegion.Call { range: range.clone() };
 
-              if (scope) {
-                region = LifetimeRegion.LexicalScope { range: range.clone() };
-              }
+            if (scope) {
+              region = LifetimeRegion.LexicalScope { range: range.clone() };
+            }
 
-              let end = fact(range.clone(), Option.Some(data.place), SafetyOperation.EndBorrow, borrowedState(data.mutable), Option.Some { value: region }, Vec.from([data.range.clone()]));
+            let end = fact(range.clone(), Option.Some(data.place), SafetyOperation.EndBorrow, borrowedState(data.mutable), Option.Some {
+              value: region;
+            }, Vec.from([data.range.clone()]));
 
-              // A reference's last use ends its loan earlier, if it has
-              // one: decided once every block is reported.
-              if (scope && OrderedSet.len(data.holders) > 0) {
-                Vec.push(mut this.scopeEnds, (loan, end));
-              }
-              else {
-                Vec.push(mut this.facts, move end);
-              }
+            // A reference's last use ends its loan earlier, if it has
+            // one: decided once every block is reported.
+            if (scope && OrderedSet.len(data.holders) > 0) {
+              Vec.push(mut this.scopeEnds, (loan, end));
+            }
+            else {
+              Vec.push(mut this.facts, move end);
             }
           }
+        }
         }
       | Reinit { place, range } => {
           this.reinitialize(mut state, point, place, range);
@@ -642,9 +676,9 @@ impl Analyzer = {
             this.localDrop(state, place);
 
             if (!OrderedMap.contains(state.moved, place.clone())) {
-              let mut visiting: Vec<SymbolKey> = Vec.new();
-              this.teardown(context, types, place, range, ty.clone(), state, mut visiting, false);
-            }
+            let mut visiting: Vec<SymbolKey> = Vec.new();
+            this.teardown(context, types, place, range, ty.clone(), state, mut visiting, false);
+          }
           }
         }
       | DropOld { place, range, ty } => {
@@ -652,8 +686,8 @@ impl Analyzer = {
             this.localDrop(state, place);
 
             if (!OrderedMap.contains(state.moved, place.clone())) {
-              Vec.push(mut this.dropped, (Dropped.Value { ty: ty.clone() }, range.clone()));
-            }
+            Vec.push(mut this.dropped, (Dropped.Value { ty: ty.clone() }, range.clone()));
+          }
           }
         }
       | DropTemporary { range, ty } => {
@@ -672,29 +706,29 @@ impl Analyzer = {
           let old = Mem.replace(mut state.moved, OrderedMap.new());
 
           for (let entry in OrderedMap.entries(old)) {
-            if (entry.key.declaration != local) {
-              OrderedMap.insert(mut state.moved, entry.key.clone(), entry.value.clone());
-            }
+          if (entry.key.declaration != local) {
+            OrderedMap.insert(mut state.moved, entry.key.clone(), entry.value.clone());
           }
+        }
         }
       | Rebind { local, keep } => {
           let old = Mem.replace(mut state.loans, OrderedMap.new());
 
           for (let entry in OrderedMap.entries(old)) {
-            let loan: LoanId = entry.key;
-            let holders: View<OrderedSet<NodeKey>> = graph.loans[loan].holders;
-            let mut other = false;
+          let loan: LoanId = entry.key;
+          let holders: View<OrderedSet<NodeKey>> = graph.loans[loan].holders;
+          let mut other = false;
 
-            for (let holder in OrderedSet.items(holders)) {
-              if (holder != local && OrderedSet.contains(point.live.after, holder)) {
-                other = true;
-              }
-            }
-
-            if (!OrderedSet.contains(holders, local) || vecHas(keep, loan) || OrderedSet.contains(point.pinned, loan) || other) {
-              OrderedMap.insert(mut state.loans, loan, entry.value);
+          for (let holder in OrderedSet.items(holders)) {
+            if (holder != local && OrderedSet.contains(point.live.after, holder)) {
+              other = true;
             }
           }
+
+          if (!OrderedSet.contains(holders, local) || vecHas(keep, loan) || OrderedSet.contains(point.pinned, loan) || other) {
+            OrderedMap.insert(mut state.loans, loan, entry.value);
+          }
+        }
         }
       | Touch { local: _, range: _ } => {}
       | Closure { body } => {
@@ -702,10 +736,10 @@ impl Analyzer = {
             let mut inherited: OrderedSet<LoanId> = OrderedSet.new();
 
             for (let loan in OrderedMap.keys(state.loans)) {
-              if (isLive(graph, loan, point.live.before, point.pinned)) {
-                OrderedSet.insert(mut inherited, loan);
-              }
+            if (isLive(graph, loan, point.live.before, point.pinned)) {
+              OrderedSet.insert(mut inherited, loan);
             }
+          }
 
             this.run(context, project, types, graph, module, function, body, state.clone(), inherited);
           }
@@ -749,7 +783,11 @@ impl Analyzer = {
     }
 
     let data: View<LoanData> = graph.loans[loan];
-    let left = this.origins(context, project, types, graph, module, function, data.range, data.through, Option.Some { value: loan });
+
+    let left = this.origins(context, project, types, graph, module, function, data.range, data.through, Option.Some {
+      value: loan;
+    });
+
     let right = this.origins(context, project, types, graph, module, function, range, through, Option.None);
 
     if (Vec.len(left) == 0 || Vec.len(right) == 0) {
@@ -810,7 +848,9 @@ impl Analyzer = {
         else if (via is .Some { value: holder }) {
           for (let id in 0..Vec.len(graph.loans)) {
             if (OrderedSet.contains(graph.loans[id].holders, holder)) {
-              Vec.push(mut pending, (graph.loans[id].range.clone(), graph.loans[id].through, Option.Some { value: id }));
+              Vec.push(mut pending, (graph.loans[id].range.clone(), graph.loans[id].through, Option.Some {
+                value: id;
+              }));
             }
           }
         }
@@ -868,10 +908,14 @@ impl Analyzer = {
       let mut refused: Option<String> = Option.None;
 
       if (point.body != 0) {
-        refused = Option.Some { value: String.from("a variable the indexes use may have another value at another call of the lambda") };
+        refused = Option.Some {
+          value: String.from("a variable the indexes use may have another value at another call of the lambda");
+        };
       }
       else if (point.hasLoops && isCarried(loops, loans, point.block)) {
-        refused = Option.Some { value: String.from("a borrow is still live where a loop around it starts its next iteration, which may give the variable another value") };
+        refused = Option.Some {
+          value: String.from("a borrow is still live where a loop around it starts its next iteration, which may give the variable another value");
+        };
       }
 
       if (refused is .Some { value: reason }) {
@@ -912,7 +956,12 @@ impl Analyzer = {
       found = DropState.Partial;
     }
 
-    Vec.push(mut this.localDrops, FlowLocalDrop { name: place.name.clone(); declaration: place.declaration; declaredAt: place.declaredAt.clone(); state: found });
+    Vec.push(mut this.localDrops, FlowLocalDrop {
+      name: place.name.clone();
+      declaration: place.declaration;
+      declaredAt: place.declaredAt.clone();
+      state: found;
+    });
   }
 
   let usePlace(mut this, types: TypeCheckOutput, mut state: FlowState, point: Point, place: Place, range: SourceRange, moving: bool): unit {
@@ -928,7 +977,10 @@ impl Analyzer = {
       let (movedPlace, movedAt) = pair.clone();
 
       if (point.report) {
-        Vec.push(mut this.facts, fact(range.clone(), Option.Some(place), operation, OwnershipState.Moved, Option.None, Vec.from([movedAt.clone()])));
+        Vec.push(mut this.facts, fact(range.clone(), Option.Some(place), operation, OwnershipState.Moved, Option.None, Vec.from([
+          movedAt.clone(),
+        ])));
+
         let mut diagnostic = Diagnostic.error("O0001", "use of moved value `{place.name}`", range.clone());
         let mut message = String.from("the value was moved here");
 
@@ -936,7 +988,11 @@ impl Analyzer = {
           message = "the value was moved here (at `{placePath(movedPlace)}`)";
         }
 
-        Vec.push(mut diagnostic.related, RelatedLocation { message: message; range: movedAt.clone() });
+        Vec.push(mut diagnostic.related, RelatedLocation {
+          message: message;
+          range: movedAt.clone();
+        });
+
         let note = moveNote(types, movedAt);
 
         if (note is .Some { value: found }) {
@@ -956,7 +1012,10 @@ impl Analyzer = {
             }
           }
 
-          let redundant = seen.message == "cannot borrow a moved value" && covers(seen.primary, range) && sameMove;
+          let redundant =
+            seen.message == "cannot borrow a moved value"
+            && covers(seen.primary, range)
+            && sameMove;
 
           if (!redundant) {
             Vec.push(mut this.diagnostics, move seen);
@@ -1044,7 +1103,14 @@ impl Analyzer = {
       }
 
       let loan: View<LoanData> = graph.loans[id];
-      let mut diagnostic = borrowDiagnostic("O0004", "cannot {reportedAs.verb()} `{place.name}` while it is borrowed", range.clone(), Option.Some { value: RelatedLocation { message: "{borrowKind(loan.mutable)} borrow begins here"; range: loan.range.clone() } });
+
+      let mut diagnostic = borrowDiagnostic("O0004", "cannot {reportedAs.verb()} `{place.name}` while it is borrowed", range.clone(), Option.Some {
+        value: RelatedLocation {
+          message: "{borrowKind(loan.mutable)} borrow begins here";
+          range: loan.range.clone();
+        };
+      });
+
       let note = viewNote(types, loan.range);
 
       if (note is .Some { value: found }) {
@@ -1056,7 +1122,11 @@ impl Analyzer = {
       // reads `p` before borrowing it: one conflict with one loan is
       // reported once, at the outer range.
       this.pushConflict(move diagnostic);
-      Vec.push(mut this.facts, fact(range.clone(), Option.Some(place), operation, OwnershipState.Conflicted, Option.None, Vec.from([loan.range.clone()])));
+
+      Vec.push(mut this.facts, fact(range.clone(), Option.Some(place), operation, OwnershipState.Conflicted, Option.None, Vec.from([
+        loan.range.clone(),
+      ])));
+
       return true;
     }
 
@@ -1092,7 +1162,10 @@ impl Analyzer = {
     let mut old = Mem.replace(mut this.diagnostics, Vec.new());
 
     for (let other in Vec.drain(mut old)) {
-      let replaced = other.code == diagnostic.code && sameRelated(other.related, diagnostic.related) && covers(diagnostic.primary, other.primary);
+      let replaced =
+        other.code == diagnostic.code
+        && sameRelated(other.related, diagnostic.related)
+        && covers(diagnostic.primary, other.primary);
 
       if (!replaced) {
         Vec.push(mut this.diagnostics, move other);
@@ -1114,7 +1187,9 @@ impl Analyzer = {
     }
 
     if (borrowed is .Some { value: at }) {
-      this.pushConflict(borrowDiagnostic("O0004", "`{place.name}` is destroyed here, at the end of its block, while it is still borrowed", range.clone(), Option.Some { value: RelatedLocation { message: String.from("borrow begins here"); range: at.clone() } }));
+      this.pushConflict(borrowDiagnostic("O0004", "`{place.name}` is destroyed here, at the end of its block, while it is still borrowed", range.clone(), Option.Some {
+        value: RelatedLocation { message: String.from("borrow begins here"); range: at.clone() };
+      }));
     }
   }
 
@@ -1138,13 +1213,18 @@ impl Analyzer = {
       }
     }
 
-    let .Some { value: otherId } = found else {
-      return;
-    };
+    let .Some { value: otherId } = found else { return; };
 
     let other: View<LoanData> = graph.loans[otherId];
     let mutableBorrow = BorrowAccess.MutableBorrow;
-    let mut diagnostic = borrowDiagnostic("O0004", "cannot {mutableBorrow.verb()} `{data.place.name}` while it is borrowed", data.range.clone(), Option.Some { value: RelatedLocation { message: "{borrowKind(other.mutable)} borrow begins here"; range: other.range.clone() } });
+
+    let mut diagnostic = borrowDiagnostic("O0004", "cannot {mutableBorrow.verb()} `{data.place.name}` while it is borrowed", data.range.clone(), Option.Some {
+      value: RelatedLocation {
+        message: "{borrowKind(other.mutable)} borrow begins here";
+        range: other.range.clone();
+      };
+    });
+
     let note = viewNote(types, other.range);
 
     if (note is .Some { value: extra }) {
@@ -1152,7 +1232,11 @@ impl Analyzer = {
     }
 
     Vec.push(mut this.diagnostics, move diagnostic);
-    Vec.push(mut this.facts, fact(data.range.clone(), Option.Some(data.place), SafetyOperation.BorrowMutable, OwnershipState.Conflicted, Option.None, Vec.from([other.range.clone()])));
+
+    Vec.push(mut this.facts, fact(data.range.clone(), Option.Some(data.place), SafetyOperation.BorrowMutable, OwnershipState.Conflicted, Option.None, Vec.from([
+      other.range.clone(),
+    ])));
+
     this.annotate(graph, loan);
   }
 
@@ -1206,7 +1290,9 @@ impl Analyzer = {
 
     if (movedAt is .Some { value: at }) {
       if (point.report) {
-        Vec.push(mut this.facts, fact(data.range.clone(), Option.Some(data.place), access.operation(), OwnershipState.Conflicted, Option.None, Vec.from([at.clone()])));
+        Vec.push(mut this.facts, fact(data.range.clone(), Option.Some(data.place), access.operation(), OwnershipState.Conflicted, Option.None, Vec.from([
+          at.clone(),
+        ])));
 
         // A use that already gave O0001 is one conflict, reported once
         // (02 §06.01.03 rule 9).
@@ -1219,7 +1305,12 @@ impl Analyzer = {
         }
 
         if (!used) {
-          Vec.push(mut this.diagnostics, borrowDiagnostic("O0004", String.from("cannot borrow a moved value"), data.range.clone(), Option.Some { value: RelatedLocation { message: String.from("the value was moved here"); range: at.clone() } }));
+          Vec.push(mut this.diagnostics, borrowDiagnostic("O0004", String.from("cannot borrow a moved value"), data.range.clone(), Option.Some {
+            value: RelatedLocation {
+              message: String.from("the value was moved here");
+              range: at.clone();
+            };
+          }));
         }
       }
 
@@ -1257,9 +1348,17 @@ impl Analyzer = {
 
     if (movedAt is .Some { value: at }) {
       if (point.report) {
-        Vec.push(mut this.facts, fact(range.clone(), Option.Some(place), SafetyOperation.Reinitialize, OwnershipState.PartiallyMoved, Option.None, Vec.from([at.clone()])));
+        Vec.push(mut this.facts, fact(range.clone(), Option.Some(place), SafetyOperation.Reinitialize, OwnershipState.PartiallyMoved, Option.None, Vec.from([
+          at.clone(),
+        ])));
+
         let mut diagnostic = Diagnostic.error("O0002", "cannot reinitialize `{place.name}` field-by-field after moving the whole value", range.clone());
-        Vec.push(mut diagnostic.related, RelatedLocation { message: String.from("the containing value was moved here"); range: at.clone() });
+
+        Vec.push(mut diagnostic.related, RelatedLocation {
+          message: String.from("the containing value was moved here");
+          range: at.clone();
+        });
+
         Vec.push(mut this.diagnostics, move diagnostic);
       }
 

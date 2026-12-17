@@ -1,0 +1,298 @@
+// The index of a checked program the backends share: where each function,
+// global and method is, and the type of every expression. The interpreter
+// and lowering both run from it, so a new kind of declaration is registered
+// once.
+
+import ast(joinTexts);
+
+
+let ownKey(module: ResolvedModule, name: String, kind: SymbolKind): SymbolKey {
+  return SymbolKey { module: module.modulePath.clone(); name: name.clone(); kind: kind };
+}
+
+// Whether the impl's target is a type parameter: a blanket impl, or an impl
+// whose target is some other local name.
+let blanketsOf(resolved: ResolvedProject, module: ResolvedModule, implementation: ImplDeclaration): bool {
+  if (OrderedMap.get(resolved.referenceIndex, module.key(implementation.target.id)) is .Some(reference)) {
+    return reference is .Local { name: _, declaration: _, node: _ };
+  }
+
+  return false;
+}
+
+let declaresParameter(module: ResolvedModule, implementation: ImplDeclaration, node: NodeKey): bool {
+  for (let parameter in implementation.typeParameters) {
+    if (module.key(parameter.id) == node) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// The key an impl's methods are under: its target type, or its trait for a
+// blanket impl. `anyLocal` takes any local target as a blanket impl's;
+// otherwise the target must be one of the impl's own type parameters.
+let ownerOf(resolved: ResolvedProject, module: ResolvedModule, implementation: ImplDeclaration, anyLocal: bool): Option<SymbolKey> {
+  let .Some(reference) = OrderedMap.get(resolved.referenceIndex, module.key(implementation.target.id)) else {
+    return Option.None;
+  };
+
+  if (reference is .Global { key: target }) {
+    return Option.Some { value: target.clone() };
+  }
+
+  if (reference is .Local { name: _, declaration: _, node }) {
+    let written: View<Option<TypeExpression>> = implementation.traitRef;
+
+    if (anyLocal || declaresParameter(module, implementation, node)) {
+      if (written is .Some(traitRef)) {
+        return Option.Some {
+          value: SymbolKey {
+            module: module.modulePath.clone();
+            name: joinTexts(traitRef.path, ".");
+            kind: SymbolKind.Type;
+          };
+        };
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+let linkedName(linkName: Option<String>, name: String): String {
+  if (linkName is .Some(written)) {
+    return written.clone();
+  }
+
+  return name.clone();
+}
+
+impl ProgramIndex = {
+  let new(checked: CheckedProject): ProgramIndex {
+    let resolved: View<ResolvedProject> = checked.resolved;
+
+    let mut index = ProgramIndex {
+      types: UnorderedMap.new();
+      functions: OrderedMap.new();
+      globals: OrderedMap.new();
+      typeDeclarations: OrderedMap.new();
+      foreign: OrderedMap.new();
+      foreignData: OrderedMap.new();
+      exports: OrderedMap.new();
+      methods: OrderedMap.new();
+      overloads: OrderedMap.new();
+      blankets: OrderedMap.new();
+      signatures: OrderedMap.new();
+      fused: UnorderedSet.new();
+    };
+
+    for (let expression in checked.analysis.types.expressions) {
+      UnorderedMap.insert(mut index.types, expression.node, expression.ty.clone());
+    }
+
+    for (let entry in OrderedMap.entries(checked.analysis.types.localTypes)) {
+      if (!UnorderedMap.contains(index.types, entry.key)) {
+        UnorderedMap.insert(mut index.types, entry.key, entry.value.clone());
+      }
+    }
+
+    for (let chain in checked.analysis.pipelines) {
+      if (chain.fused) {
+        UnorderedSet.insert(mut index.fused, chain.root);
+      }
+    }
+
+    for (let moduleIndex in 0..Vec.len(resolved.modules)) {
+      index.addDeclarations(resolved, moduleIndex);
+    }
+
+    index.linkSignatures();
+    // The defaults impls inherit: the trait's body under the impl's key,
+    // with the trait's signature.
+    let defaults = resolved.inheritedMethods();
+
+    for (let inherited in defaults) {
+      index.addInherited(resolved, inherited);
+    }
+
+    let mut several: OrderedMap<IndexMethodKey, Vec<Method>> = OrderedMap.new();
+
+    for (let entry in OrderedMap.entries(index.overloads)) {
+      if (Vec.len(entry.value) > 1) {
+        OrderedMap.insert(mut several, entry.key.clone(), entry.value.clone());
+      }
+    }
+
+    index.overloads = several;
+    return index;
+  }
+
+  let addDeclarations(mut this, resolved: ResolvedProject, moduleIndex: usize): unit {
+    let module = resolved.modules[moduleIndex];
+
+    for (let declarationIndex in 0..Vec.len(module.ast.declarations)) {
+      let kind: View<DeclarationKind> = module.ast.declarations[declarationIndex].kind;
+
+      let site = DeclarationSite {
+        moduleIndex: moduleIndex;
+        declarationIndex: declarationIndex;
+        itemIndex: Option.None;
+      };
+
+      if (kind is .Function { function }) {
+        if (Option.isSome(function.body)) {
+          OrderedMap.insert(mut this.functions, ownKey(module, function.name, SymbolKind.Function), site);
+        }
+      }
+      else if (kind is .Binding { binding }) {
+        OrderedMap.insert(mut this.globals, ownKey(module, binding.name, SymbolKind.Value), site);
+      }
+      else if (kind is .Type { declaration: declared }) {
+        OrderedMap.insert(mut this.typeDeclarations, ownKey(module, declared.name, SymbolKind.Type), site);
+      }
+      else if (kind is .Extern { declaration: block }) {
+        for (let itemIndex in 0..Vec.len(block.items)) {
+          this.addExtern(module, block.items[itemIndex], itemSite(site, itemIndex));
+        }
+      }
+      else if (kind is .Impl { declaration: implementation }) {
+        this.addImplementation(resolved, module, implementation, site);
+      }
+    }
+  }
+
+  let addExtern(mut this, module: ResolvedModule, item: ExternItem, site: DeclarationSite): unit {
+    match (item) {
+      | .Function { function } => {
+          let at = ownKey(module, function.name, SymbolKind.Function);
+
+          if (function.direction == ExternDirection.Import) {
+          OrderedMap.insert(mut this.foreign, move at, site);
+        }
+        else {
+          OrderedMap.insert(mut this.exports, move at, linkedName(function.linkName, function.name));
+        }
+        }
+      | .Data { data } => {
+          let at = ownKey(module, data.name, SymbolKind.Value);
+
+          if (data.direction == ExternDirection.Import) {
+          OrderedMap.insert(mut this.foreignData, move at, site);
+        }
+        else {
+          OrderedMap.insert(mut this.exports, move at, linkedName(data.linkName, data.name));
+        }
+        }
+    };
+  }
+
+  let addImplementation(mut this, resolved: ResolvedProject, module: ResolvedModule, implementation: ImplDeclaration, site: DeclarationSite): unit {
+    let .Some(owner) = ownerOf(resolved, module, implementation, false) else { return; };
+    let blanket = blanketsOf(resolved, module, implementation);
+
+    for (let itemIndex in 0..Vec.len(implementation.methods)) {
+      let method = implementation.methods[itemIndex];
+      let entry: IndexMethodKey = (owner.clone(), method.name.clone());
+      let methodSite = itemSite(site, itemIndex);
+
+      if (blanket) {
+        OrderedMap.insert(mut this.blankets, method.name.clone(), owner.clone());
+      }
+
+      if (Option.isSome(method.body)) {
+        this.addOverload(entry, Method {
+          module: module.id;
+          body: methodSite;
+          signature: Option.None;
+          implementation: site;
+          target: module.key(implementation.target.id);
+        });
+      }
+      else if (!OrderedMap.contains(this.signatures, entry.clone())) {
+        OrderedMap.insert(mut this.signatures, entry.clone(), methodSite);
+      }
+    }
+  }
+
+  let addOverload(mut this, entry: IndexMethodKey, found: Method): unit {
+    if (!OrderedMap.contains(this.overloads, entry.clone())) {
+      OrderedMap.insert(mut this.overloads, entry.clone(), Vec.new());
+    }
+
+    match (OrderedMap.getMut(mut this.overloads, entry.clone())) {
+      | Some { value: listed } => { Vec.push(mut listed, found); }
+      | None                   => {}
+    };
+
+    if (!OrderedMap.contains(this.methods, entry.clone())) {
+      OrderedMap.insert(mut this.methods, entry.clone(), found);
+    }
+  }
+
+  let linkSignatures(mut this): unit {
+    for (let signature in OrderedMap.entries(this.signatures)) {
+      match (OrderedMap.getMut(mut this.methods, signature.key.clone())) {
+        | Some { value: method } => { method.signature = Option.Some { value: signature.value }; }
+        | None                   => {}
+      };
+
+      match (OrderedMap.getMut(mut this.overloads, signature.key.clone())) {
+        | Some { value: listed } => { linkAll(mut listed, signature.value); }
+        | None                   => {}
+      };
+    }
+  }
+
+  let addInherited(mut this, resolved: ResolvedProject, inherited: InheritedMethod): unit {
+    let module = resolved.modules[inherited.moduleIndex];
+    let kind: View<DeclarationKind> = module.ast.declarations[inherited.implIndex].kind;
+
+    if (kind is .Impl { declaration: implementation }) {
+      let .Some(owner) = ownerOf(resolved, module, implementation, true) else { return; };
+
+      if (blanketsOf(resolved, module, implementation)) {
+        OrderedMap.insert(mut this.blankets, inherited.methodName.clone(), owner.clone());
+      }
+
+      let body = DeclarationSite {
+        moduleIndex: inherited.traitModuleIndex;
+        declarationIndex: inherited.traitIndex;
+        itemIndex: Option.Some { value: inherited.methodIndex };
+      };
+
+      let entry: IndexMethodKey = (owner.clone(), inherited.methodName.clone());
+
+      if (!OrderedMap.contains(this.signatures, entry.clone())) {
+        OrderedMap.insert(mut this.signatures, entry.clone(), body);
+      }
+
+      this.addOverload(entry, Method {
+        module: resolved.modules[inherited.traitModuleIndex].id;
+        body: body;
+        signature: Option.Some { value: body };
+        implementation: DeclarationSite {
+          moduleIndex: inherited.moduleIndex;
+          declarationIndex: inherited.implIndex;
+          itemIndex: Option.None;
+        };
+        target: module.key(implementation.target.id);
+      });
+    }
+  }
+}
+
+let itemSite(site: DeclarationSite, itemIndex: usize): DeclarationSite {
+  return DeclarationSite {
+    moduleIndex: site.moduleIndex;
+    declarationIndex: site.declarationIndex;
+    itemIndex: Option.Some { value: itemIndex };
+  };
+}
+
+let linkAll(mut listed: Vec<Method>, signature: DeclarationSite): unit {
+  for (let index in 0..Vec.len(listed)) {
+    listed[index].signature = Option.Some { value: signature };
+  }
+}
