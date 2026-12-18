@@ -13,7 +13,7 @@ use crate::source::SourceFile;
 use crate::test_support::{for_each_fixture, Rng, TempProject};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 /// Fuzz mutants among the inputs, unless `STRUCK_FUZZ_CASES` says otherwise.
@@ -88,36 +88,56 @@ fn camel_case(name: &str) -> String {
 }
 
 /// A native program built from a Struck project, in a directory removed
-/// with it.
+/// with it when it has one.
 pub(crate) struct StageProgram {
-    _directory: TempProject,
+    _directory: Option<TempProject>,
     pub path: PathBuf,
 }
 
 /// `compiler/` built natively at `-O2`; `None` without `clang`. Each stage
 /// comparison checks the prelude again for every project, and `-O0` takes
-/// 3.4 times as long. The sweeps that run at the same time share one
-/// build, which is removed when the last of them ends.
-pub(crate) fn struck_compiler() -> Option<Arc<StageProgram>> {
-    static BUILT: Mutex<Weak<StageProgram>> = Mutex::new(Weak::new());
-    let mut built = BUILT.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(program) = built.upgrade() {
-        return Some(program);
-    }
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("compiler");
-    let program = Arc::new(build_program(&root, "-O2")?);
-    *built = Arc::downgrade(&program);
-    Some(program)
+/// 3.4 times as long. Every test of a run shares one build, kept in
+/// `target/stage-compiler/` until the next run replaces it: the native
+/// tests compare their programs' LLVM text throughout a run, and a build
+/// takes minutes.
+pub(crate) fn struck_compiler() -> Option<&'static StageProgram> {
+    static BUILT: OnceLock<Option<StageProgram>> = OnceLock::new();
+    BUILT
+        .get_or_init(|| {
+            let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+            let folder = manifest.join("target/stage-compiler");
+            std::fs::create_dir_all(&folder).unwrap();
+            // Built under a name of its own, then renamed, so a run that
+            // starts meanwhile never reads half a file.
+            let building = folder.join(format!("program-{}", std::process::id()));
+            build_at(&manifest.join("compiler"), "-O2", &building)?;
+            let path = folder.join("program");
+            std::fs::rename(&building, &path).unwrap();
+            Some(StageProgram {
+                _directory: None,
+                path,
+            })
+        })
+        .as_ref()
 }
 
 /// The project at `root` built natively with `optimize`; `None` without
 /// `clang`. Its `print` writes plain lines.
 pub(crate) fn build_program(root: &Path, optimize: &str) -> Option<StageProgram> {
+    let directory = TempProject::new("stage-program");
+    let path = directory.path().join("program");
+    build_at(root, optimize, &path)?;
+    Some(StageProgram {
+        _directory: Some(directory),
+        path,
+    })
+}
+
+/// [`build_program`] into the file `path`.
+fn build_at(root: &Path, optimize: &str, path: &Path) -> Option<()> {
     if !crate::native::clang_available() {
         return None;
     }
-    let directory = TempProject::new("stage-program");
-    let path = directory.path().join("program");
     let loaded = crate::project::load_project(root).unwrap();
     let options = crate::native::BuildOptions {
         optimize: optimize.to_owned(),
@@ -125,7 +145,7 @@ pub(crate) fn build_program(root: &Path, optimize: &str) -> Option<StageProgram>
         ..crate::native::BuildOptions::default()
     };
     let built = super::on_large_stack({
-        let path = path.clone();
+        let path = path.to_owned();
         move || {
             let checked = super::check_project(loaded);
             crate::native::build_for(&checked, Some("main"), &options, &path)
@@ -136,10 +156,7 @@ pub(crate) fn build_program(root: &Path, optimize: &str) -> Option<StageProgram>
         "{} builds natively: {built:?}",
         root.display()
     );
-    Some(StageProgram {
-        _directory: directory,
-        path,
-    })
+    Some(())
 }
 
 /// The inputs every stage is compared on: each `.sr` and `.srd` file of the
@@ -389,6 +406,22 @@ pub(crate) fn compare_projects(
     .into_iter()
     .flatten()
     .collect()
+}
+
+/// How the Struck compiler's `stage` text of the project at `root`
+/// differs from `rust`'s; `None` when they agree or without `clang`.
+pub(crate) fn struck_difference(stage: &str, root: &Path, rust: &str) -> Option<String> {
+    let compiler = struck_compiler()?;
+    let roots = [root.to_owned()];
+    let (printed, finished) = run(&compiler.path, stage, &[0], &roots);
+    let name = root.display().to_string();
+    match &printed[0] {
+        Some(text) => difference(&name, text, rust),
+        None if finished => difference(&name, "", rust),
+        None => Some(format!(
+            "{name}: the Struck program ended without finishing it"
+        )),
+    }
 }
 
 /// Runs `program stage <stage>` on the inputs of `batch`: the text it

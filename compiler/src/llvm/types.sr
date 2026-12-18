@@ -1,0 +1,600 @@
+// LLVM types and the C ABI: how an IR type is written, passed and
+// returned, and how constants are spelled.
+
+// A symbol, quoted: Struck symbols hold dots.
+export let quote(symbol: str): String { return "\"{symbol}\""; }
+
+// Whether values of `ty` live in memory, as bytes, rather than in SSA
+// registers.
+export let isMemory(ty: IrType): bool {
+  if (ty is .Named { index: _ }) {
+    return true;
+  }
+
+  if (ty is .Tuple { elements: _ }) {
+    return true;
+  }
+
+  return ty is .Array { element: _, length: _ };
+}
+
+// The LLVM type of a value of IR type `ty` held in a register.
+export let llvmType(ty: IrType): Result<String, String> {
+  if (ty is .Unit) {
+    return Result.Ok { value: String.from("\{}") };
+  }
+
+  if (ty is .Bool) {
+    return Result.Ok { value: String.from("i1") };
+  }
+
+  if (ty is .Char) {
+    return Result.Ok { value: String.from("i32") };
+  }
+
+  if (ty is .Int { kind }) {
+    return Result.Ok { value: "i{kind.bits()}" };
+  }
+
+  if (ty is .Float { kind }) {
+    return Result.Ok { value: floatTypeName(kind) };
+  }
+
+  if (ty is .Ptr { mutable: _, target }) {
+    return Result.Ok { value: pointerType(target) };
+  }
+
+  if (ty is .Box { value }) {
+    return Result.Ok { value: boxType(value) };
+  }
+
+  if (ty is .ArenaBox { value }) {
+    return Result.Ok { value: boxType(value) };
+  }
+
+  if (ty is .Buffer { element: _ }) {
+    return Result.Ok { value: String.from("ptr") };
+  }
+
+  if (ty is .ArenaBuffer { element: _ }) {
+    return Result.Ok { value: String.from("\{ ptr, ptr }") };
+  }
+
+  if (ty is .Fn { signature: _ }) {
+    return Result.Ok { value: String.from("ptr") };
+  }
+
+  if (ty is .Never) {
+    return Result.Err { error: String.from("a value of type `never`") };
+  }
+
+  return Result.Err {
+    error: "values of IR type `{typeKey(ty)}` in a register (not in the native backend yet)";
+  };
+}
+
+let floatTypeName(kind: FloatKind): String {
+  return match (kind) {
+    | F16 => { String.from("half") }
+    | F32 => { String.from("float") }
+    | F64 => { String.from("double") }
+  };
+}
+
+// A pointer: an address, with a length or a vtable next to it when its
+// target is unsized.
+let pointerType(target: IrType): String {
+  if (target.isSized()) {
+    return String.from("ptr");
+  }
+
+  if (target == IrType.Str) {
+    return String.from("\{ ptr, i64 }");
+  }
+
+  if (target is .Slice { element: _ }) {
+    return String.from("\{ ptr, i64 }");
+  }
+
+  if (target is .Dyn { index: _ }) {
+    return String.from("\{ ptr, ptr }");
+  }
+
+  return String.from("ptr");
+}
+
+// A box: an address, with a vtable next to it when its value is unsized.
+let boxType(value: IrType): String {
+  if (!value.isSized()) {
+    return String.from("\{ ptr, ptr }");
+  }
+
+  return String.from("ptr");
+}
+
+// How a parameter of type `ty` is passed: by address when it lives in
+// memory.
+export let paramType(ty: IrType): Result<String, String> {
+  if (isMemory(ty)) {
+    return Result.Ok { value: String.from("ptr") };
+  }
+
+  return llvmType(ty);
+}
+
+// Whether `ty` is `&str` or `&mut str`, which C sees as a pointer and a
+// byte length.
+export let isText(ty: IrType): bool {
+  if (ty is .Ptr { mutable: _, target }) {
+    return target == IrType.Str;
+  }
+
+  return false;
+}
+
+// Whether `ty` is a `Handle`.
+let isHandle(ty: IrType, module: IrModule): bool {
+  if (ty is .Named { index }) {
+    if (Vec.get(module.types, usize.fromLossy(index)) is .Some(definition)) {
+      return definition.collection == Option.Some { value: Collection.Handle };
+    }
+  }
+
+  return false;
+}
+
+// Whether a union has a variant with a handle field.
+let unionHoldsHandle(variants: Vec<Variant>, module: IrModule): bool {
+  for (let variant in variants) {
+    for (let field in variant.fields) {
+      if (isHandle(field.ty, module)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+// The one word a value in memory crosses to C as: a `u64` for a handle
+// or `Option` of one, 0 for `None` (04 §12.06), and otherwise `Option` of
+// a raw pointer's address, null for `None` (02 §06.06).
+export let cWord(ty: IrType, module: IrModule): String {
+  if (ty is .Named { index }) {
+    if (Vec.get(module.types, usize.fromLossy(index)) is .Some(definition)) {
+      let kind: View<TypeDefKind> = definition.kind;
+      let mut holdsHandle = false;
+
+      if (kind is .Union { variants }) {
+        holdsHandle = unionHoldsHandle(variants, module);
+      }
+
+      if (kind is .Record { fields: _ }) {
+        holdsHandle = isHandle(ty, module);
+      }
+
+      if (holdsHandle) {
+        return String.from("i64");
+      }
+    }
+  }
+
+  return String.from("ptr");
+}
+
+// A C-ABI parameter's LLVM types and attributes: `&str` is two, a
+// pointer and a length; every other bridge type is one. A value in
+// memory crosses by value as one word (`cWord`).
+export let cParams(ty: IrType, module: IrModule, extends: bool): Result<Vec<String>, String> {
+  let mut words: Vec<String> = Vec.new();
+
+  if (isText(ty)) {
+    Vec.push(mut words, String.from("ptr"));
+    Vec.push(mut words, String.from("i64"));
+    return Result.Ok { value: words };
+  }
+
+  if (isMemory(ty)) {
+    Vec.push(mut words, cWord(ty, module));
+    return Result.Ok { value: words };
+  }
+
+  let text = llvmType(ty) |> try;
+  let extension = cExtension(ty, extends);
+  Vec.push(mut words, "{text}{extension}");
+  return Result.Ok { value: words };
+}
+
+// A C-ABI result's LLVM type, its attribute first: `void` for `()`.
+export let cResult(ty: IrType, module: IrModule, extends: bool): Result<String, String> {
+  if (ty is .Unit || ty is .Never) {
+    return Result.Ok { value: String.from("void") };
+  }
+
+  if (isMemory(ty)) {
+    return Result.Ok { value: cWord(ty, module) };
+  }
+
+  let text = llvmType(ty) |> try;
+  let extension = cExtension(ty, extends);
+
+  if (String.len(extension) == 0) {
+    return Result.Ok { value: text };
+  }
+
+  let trimmed = String.from(str.trimStart(extension));
+  return Result.Ok { value: "{trimmed} {text}" };
+}
+
+// The C attribute of a narrow integer or `bool` (04 §12.05): System V
+// extends it to 32 bits by its signedness, which the side that receives it
+// may rely on; AAPCS64 on Linux extends nothing (`extends` false).
+export let cExtension(ty: IrType, extends: bool): String {
+  if (!extends) {
+    return String.new();
+  }
+
+  if (ty is .Bool) {
+    return String.from(" zeroext");
+  }
+
+  if (ty is .Int { kind }) {
+    if (kind.bits() < 32 && kind.signed()) {
+      return String.from(" signext");
+    }
+
+    if (kind.bits() < 32) {
+      return String.from(" zeroext");
+    }
+  }
+
+  return String.new();
+}
+
+// A function's LLVM result type: `void` for one that never returns.
+export let resultType(ty: IrType): Result<String, String> {
+  if (ty is .Never) {
+    return Result.Ok { value: String.from("void") };
+  }
+
+  return llvmType(ty);
+}
+
+// A Struck function's LLVM result type: `void` when it writes its result
+// through the pointer it takes first.
+export let returnType(ty: IrType): Result<String, String> {
+  if (isMemory(ty)) {
+    return Result.Ok { value: String.from("void") };
+  }
+
+  return resultType(ty);
+}
+
+// An integer constant in LLVM's text, which reads it as signed.
+export let intText(value: i128, kind: IntKind): String {
+  let bits = kind.bits();
+
+  if (bits == 128) {
+    return "{value}";
+  }
+
+  let modulus = 1i128 << bits;
+  let mut wrapped = value % modulus;
+
+  if (wrapped < 0) {
+    wrapped += modulus;
+  }
+
+  let mut signed = wrapped;
+
+  if (wrapped >= modulus / 2) {
+    signed = wrapped - modulus;
+  }
+
+  return "{signed}";
+}
+
+// The printable ASCII characters, from the space (32) to `~` (126).
+let printableAscii(): str {
+  return " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz\{|}~";
+}
+
+// The character of the printable ASCII byte `byte` (32 to 126).
+export let asciiChar(byte: u8): String {
+  let characters = String.from(printableAscii());
+  let at = usize.fromLossy(byte) - 32;
+
+  return String.from(Option.unwrapOr(characters.slice(at, at + 1), "?"));
+}
+
+// Bytes as an LLVM `c"..."` string.
+export let bytesText(bytes: Slice<u8>): String {
+  let mut text = String.from("c\"");
+
+  for (let byte in bytes) {
+    let plain = byte > 32 && byte < 127 && byte != 34 && byte != 92 || byte == 32;
+
+    if (plain) {
+      String.push(mut text, asciiChar(byte));
+    }
+    else {
+      let digits = hexText(u64.fromLossy(byte), 2);
+      String.push(mut text, "\\{digits}");
+    }
+  }
+
+  String.push(mut text, "\"");
+  return text;
+}
+
+// The path of the module's first file, `program` when it has none.
+export let firstFile(module: IrModule): String {
+  if (Vec.get(module.files, 0) is .Some(path)) {
+    return path.clone();
+  }
+
+  return String.from("program");
+}
+
+// The name a value of a named type shows: the source type's own name,
+// without its module or arguments (`core.Option<i32>` shows `Option`).
+export let shownName(name: str): String {
+  let mut end = String.len(name);
+
+  if (name.find("<") is .Some(at)) {
+    end = at;
+  }
+
+  let base = String.from(Option.unwrapOr(name.slice(0, end), name));
+  let mut start: usize = 0;
+
+  for (let at in 0..end) {
+    if (String.byteAt(base, at) == 46) {
+      start = at + 1;
+    }
+  }
+
+  return String.from(Option.unwrapOr(base.slice(start, end), base));
+}
+
+// `value` in upper-case hexadecimal, padded with zeros to `digits` digits.
+export let hexText(value: u64, digits: usize): String {
+  let hexDigits = "0123456789ABCDEF";
+  let mut text = String.new();
+  let mut rest = value;
+
+  while (rest > 0) {
+    let nibble = usize.fromLossy(rest & 15);
+    let digit = String.from(Option.unwrapOr(hexDigits.slice(nibble, nibble + 1), "?"));
+    text = String.withText(move digit, text);
+    rest = rest >> 4;
+  }
+
+  while (String.len(text) < digits) {
+    text = String.withText(String.from("0"), text);
+  }
+
+  return text;
+}
+
+// The bits of the `f16` whose value `value` is exactly (06 §15.09.06).
+export let halfBits(value: f64): u16 {
+  let mut sign: u16 = 0;
+
+  if (isNegative(value)) {
+    sign = 0x8000;
+  }
+
+  let magnitude = Math.abs(value);
+
+  if (magnitude != magnitude) {
+    return 0x7e00;
+  }
+
+  if (magnitude - magnitude != 0.0 || magnitude > 65504.0) {
+    return sign | 0x7c00;
+  }
+
+  // A subnormal is a count of 2^-24.
+  if (magnitude < powerOfTwo(-14)) {
+    return sign | u16.fromLossy(magnitude * 16777216.0);
+  }
+
+  let biased = i64.fromLossy((doubleBits(magnitude) >> 52) & 0x7ff);
+  let exponent = biased - 1023;
+  let fraction = (magnitude / powerOfTwo(exponent) - 1.0) * 1024.0;
+  let field = u16.fromLossy(exponent + 15);
+  return sign | (field << 10) | u16.fromLossy(fraction);
+}
+
+// Whether the sign bit of `value` is set; NaN counts as positive.
+let isNegative(value: f64): bool {
+  if (value < 0.0) {
+    return true;
+  }
+
+  return value == 0.0 && 1.0 / value < 0.0;
+}
+
+// 2^`exponent`, exactly, for an exponent a double holds.
+let powerOfTwo(exponent: i64): f64 {
+  let mut result = 1.0;
+  let mut left = exponent;
+
+  while (left > 0) {
+    result = result * 2.0;
+    left -= 1;
+  }
+
+  while (left < 0) {
+    result = result / 2.0;
+    left += 1;
+  }
+
+  return result;
+}
+
+// The bits of the `f64` `value`, worked out by arithmetic: every finite
+// value exactly, subnormals included; an infinity with its sign; NaN as
+// 0x7ff8000000000000.
+export let doubleBits(value: f64): u64 {
+  if (value != value) {
+    return 0x7ff8000000000000;
+  }
+
+  let mut sign: u64 = 0;
+
+  if (isNegative(value)) {
+    sign = 0x8000000000000000;
+  }
+
+  let magnitude = Math.abs(value);
+
+  if (magnitude - magnitude != 0.0) {
+    return sign | 0x7ff0000000000000;
+  }
+
+  if (magnitude == 0.0) {
+    return sign;
+  }
+
+  // The exponent `e` with 2^e <= magnitude < 2^(e+1), found by scaling
+  // `magnitude` into [1, 2) with exact steps.
+  let mut scaled = magnitude;
+  let mut exponent: i64 = 0;
+
+  while (scaled >= 18446744073709551616.0) {
+    scaled = scaled / 18446744073709551616.0;
+    exponent += 64;
+  }
+
+  while (scaled >= 2.0) {
+    scaled = scaled / 2.0;
+    exponent += 1;
+  }
+
+  while (scaled < 5.421010862427522e-20) {
+    scaled = scaled * 18446744073709551616.0;
+    exponent -= 64;
+  }
+
+  while (scaled < 1.0) {
+    scaled = scaled * 2.0;
+    exponent -= 1;
+  }
+
+  // A subnormal is a count of 2^-1074, less than 2^52 of them.
+  if (exponent < -1022) {
+    let half = magnitude * powerOfTwo(537);
+    return sign | u64.fromLossy(half * powerOfTwo(537));
+  }
+
+  let mantissa = u64.fromLossy((scaled - 1.0) * 4503599627370496.0);
+  let field = u64.fromLossy(exponent + 1023);
+  return sign | (field << 52) | mantissa;
+}
+
+// A text of `ty` that needs no module: two types give the same text exactly
+// when they are equal, so it keys the emitter's tables by type.
+export let typeKey(ty: IrType): String {
+  return match (ty) {
+    | Unit => {
+        String.from("unit")
+      }
+    | Never => {
+        String.from("never")
+      }
+    | Bool => {
+        String.from("bool")
+      }
+    | Char => {
+        String.from("char")
+      }
+    | Int { kind } => {
+        String.from(kind.name())
+      }
+    | Float { kind } => {
+        String.from(kind.name())
+      }
+    | Ptr { mutable, target } => {
+        "&{mutText(mutable)}{typeKey(target)}"
+      }
+    | Array { element, length } => {
+        "[{typeKey(element)}; {length}]"
+      }
+    | Slice { element } => {
+        "[{typeKey(element)}]"
+      }
+    | Str => {
+        String.from("str")
+      }
+    | Tuple { elements } => {
+        "({typeKeys(elements)})"
+      }
+    | Fn { signature } => {
+        "fn({typeKeys(signature.params)}) -> {typeKey(signature.result)}"
+      }
+    | Named { index } => {
+        "%{index}"
+      }
+    | Box { value } => {
+        "box {typeKey(value)}"
+      }
+    | Buffer { element } => {
+        "buffer {typeKey(element)}"
+      }
+    | ArenaBox { value } => {
+        "arena_box {typeKey(value)}"
+      }
+    | ArenaBuffer { element } => {
+        "arena_buffer {typeKey(element)}"
+      }
+    | Dyn { index } => {
+        "dyn #{index}"
+      }
+  };
+}
+
+let mutText(mutable: bool): str {
+  if (mutable) {
+    return "mut ";
+  }
+
+  return "";
+}
+
+// `types` keyed one by one, each followed by a comma.
+let typeKeys(types: Vec<IrType>): String {
+  let mut text = String.new();
+
+  for (let ty in types) {
+    text = "{text}{typeKey(ty)},";
+  }
+
+  return text;
+}
+
+// The name of `rvalue`'s form, for a message.
+export let rvalueName(rvalue: Rvalue): String {
+  return match (rvalue) {
+    | Use { operand: _ }                                    => { String.from("Use") }
+    | Binary { op: _, left: _, right: _ }                   => { String.from("Binary") }
+    | Checked { op: _, left: _, right: _ }                  => { String.from("Checked") }
+    | Unary { op: _, operand: _ }                           => { String.from("Unary") }
+    | Compare { op: _, left: _, right: _ }                  => { String.from("Compare") }
+    | Cast { kind: _, operand: _, target: _ }               => { String.from("Cast") }
+    | Ref { mutable: _, place: _ }                          => { String.from("Ref") }
+    | Aggregate { kind: _, operands: _ }                    => { String.from("Aggregate") }
+    | Repeat { operand: _, count: _ }                       => { String.from("Repeat") }
+    | Discriminant { place: _ }                             => { String.from("Discriminant") }
+    | MakeDyn { pointer: _, vtable: _ }                     => { String.from("MakeDyn") }
+    | Length { operand: _ }                                 => { String.from("Length") }
+    | EmptyBuffer { element: _, arena: _ }                  => { String.from("EmptyBuffer") }
+    | Reserve { ty: _, arena: _ }                           => { String.from("Reserve") }
+    | MakeSlice { kind: _, start: _, length: _ }            => { String.from("MakeSlice") }
+    | AtomicLoad { place: _ }                               => { String.from("AtomicLoad") }
+    | AtomicRmw { op: _, place: _, operand: _ }             => { String.from("AtomicRmw") }
+    | CompareExchange { place: _, expected: _, new: _ }     => { String.from("CompareExchange") }
+    | Column { row: _, column: _, columns: _, capacity: _ } => { String.from("Column") }
+  };
+}

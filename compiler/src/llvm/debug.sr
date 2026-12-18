@@ -1,0 +1,318 @@
+import ast(joinTexts);
+import llvm(escapeMetadata);
+import llvm:types(firstFile, typeKey);
+
+
+// DWARF debug information as LLVM metadata (04 §11.02): source places,
+// types and subprograms.
+
+// The number after the last `:` of `text` that ends before `before`.
+let lastColon(text: str, before: usize): Option<usize> {
+  let mut found: Option<usize> = Option.None;
+
+  for (let at in 0..before) {
+    if (String.byteAt(text, at) == 58) {
+      found = Option.Some { value: at };
+    }
+  }
+
+  return found;
+}
+
+// `text` as a number, if it is one.
+let parseNumber(text: str): Option<u32> {
+  if (u32.parse(text) is .Ok { value }) {
+    return Option.Some { value: value };
+  }
+
+  return Option.None;
+}
+
+// The line and the column of a `path:line:column` text.
+let parsePlace(text: str): Option<(u32, u32)> {
+  let end = String.len(text);
+  let last = lastColon(text, end) |> try;
+  let before = lastColon(text, last) |> try;
+  let columnText = String.from(Option.unwrapOr(text.slice(last + 1, end), ""));
+  let lineText = String.from(Option.unwrapOr(text.slice(before + 1, last), ""));
+  let column = parseNumber(columnText) |> try;
+  let line = parseNumber(lineText) |> try;
+
+  return Option.Some { value: (line, column) };
+}
+
+// The `!DIBasicType` node text of a type called `name`.
+let basicType(name: str, encoding: str, bits: u32): String {
+  return "!DIBasicType(name: \"{name}\", size: {bits}, encoding: {encoding})";
+}
+
+// The node of `ty` as `!N`, or `null` for a type without a value.
+let typeReference(node: Option<usize>): String {
+  if (node is .Some(found)) {
+    return "!{found}";
+  }
+
+  return String.from("null");
+}
+
+// The text of the pointer type `name`, whose target is `target`.
+let pointerTypeText(mut emitter: Emitter, module: IrModule, name: str, target: IrType): Result<String, String> {
+  // A pointer to `unit` points at no value: `void *`.
+  let node = emitter.debugType(module, target) |> try;
+  let mut base = String.from(", baseType: null");
+
+  if (node is .Some(found)) {
+    base = ", baseType: !{found}";
+  }
+
+  return Result.Ok {
+    value: "!DIDerivedType(tag: DW_TAG_pointer_type, name: \"{name}\"{base}, size: 64)";
+  };
+}
+
+// The members of a record or tuple, one per field with a value, each at
+// its offset.
+let memberNodes(mut emitter: Emitter, module: IrModule, fields: Vec<(IrType, u64)>, mut members: Vec<String>): Result<unit, String> {
+  let mut index: usize = 0;
+
+  for (let entry in fields) {
+    if (entry is (field, offset)) {
+      let layout = emitter.layout(module, field) |> try;
+      let size = layout.size * 8;
+      // A `unit` field has no value to show.
+      let node = emitter.debugType(module, field) |> try;
+
+      if (node is .Some(found)) {
+        let bits = offset * 8;
+        let member = emitter.debug.node("!DIDerivedType(tag: DW_TAG_member, name: \"_{index}\", baseType: !{found}, size: {size}, offset: {bits})");
+        Vec.push(mut members, "!{member}");
+      }
+    }
+
+    index += 1;
+  }
+
+  return Result.Ok { value: () };
+}
+
+// The structure type `name` of a record, a union, a tuple or an array.
+let compositeTypeText(mut emitter: Emitter, module: IrModule, name: str, ty: IrType): Result<String, String> {
+  let layout = emitter.layout(module, ty) |> try;
+  // A record's or tuple's fields, at their offsets; a union's and an
+  // array's bytes stay opaque.
+  let mut members: Vec<String> = Vec.new();
+
+  if (!(ty is .Array { element: _, length: _ })) {
+    if (emitter.fields(module, ty, Option.None) is .Ok { value: fields }) {
+      memberNodes(mut emitter, module, fields, mut members) |> try;
+    }
+  }
+
+  let joined = joinTexts(members, ", ");
+  let elements = emitter.debug.node("!\{{joined}}");
+  let size = layout.size * 8;
+  let align = Math.max(layout.align, 1) * 8;
+
+  return Result.Ok {
+    value: "!DICompositeType(tag: DW_TAG_structure_type, name: \"{name}\", size: {size}, align: {align}, elements: !{elements})";
+  };
+}
+
+// The structure type `name` of a type that stays opaque.
+let opaqueTypeText(mut emitter: Emitter, module: IrModule, name: str, ty: IrType): String {
+  let mut bits: u64 = 64;
+
+  if (emitter.layout(module, ty) is .Ok { value: layout }) {
+    bits = layout.size * 8;
+  }
+
+  return "!DICompositeType(tag: DW_TAG_structure_type, name: \"{name}\", size: {bits}, elements: !\{})";
+}
+
+// The text of the debug node of `ty` called `name`, or `None` for a type
+// without a value.
+let typeNodeText(mut emitter: Emitter, module: IrModule, name: str, ty: IrType): Result<Option<String>, String> {
+  if (ty is .Unit || ty is .Never) {
+    return Result.Ok { value: Option.None };
+  }
+
+  if (ty is .Bool) {
+    return Result.Ok { value: Option.Some { value: basicType(name, "DW_ATE_boolean", 8) } };
+  }
+
+  if (ty is .Char) {
+    return Result.Ok { value: Option.Some { value: basicType(name, "DW_ATE_UTF", 32) } };
+  }
+
+  if (ty is .Int { kind }) {
+    let mut encoding = String.from("DW_ATE_unsigned");
+
+    if (kind.signed()) {
+      encoding = String.from("DW_ATE_signed");
+    }
+
+    return Result.Ok { value: Option.Some { value: basicType(name, encoding, kind.bits()) } };
+  }
+
+  if (ty is .Float { kind }) {
+    return Result.Ok { value: Option.Some { value: basicType(name, "DW_ATE_float", kind.bits()) } };
+  }
+
+  if (ty is .Ptr { mutable: _, target }) {
+    if (target.isSized()) {
+      let text = pointerTypeText(mut emitter, module, name, target) |> try;
+      return Result.Ok { value: Option.Some { value: text } };
+    }
+  }
+
+  if (ty is .Named { index: _ } || ty is .Tuple { elements: _ } || ty is .Array { element: _, length: _ }) {
+    let text = compositeTypeText(mut emitter, module, name, ty) |> try;
+    return Result.Ok { value: Option.Some { value: text } };
+  }
+
+  return Result.Ok { value: Option.Some { value: opaqueTypeText(mut emitter, module, name, ty) } };
+}
+
+// The name of the type `index`, or `type<index>` when there is none.
+let namedDebugName(module: IrModule, index: u32): String {
+  if (Vec.get(module.types, usize.fromLossy(index)) is .Some(definition)) {
+    return definition.name.clone();
+  }
+
+  return "type{index}";
+}
+
+// The names of `items`, separated by commas.
+let debugNames(emitter: Emitter, module: IrModule, items: Vec<IrType>): String {
+  let mut names: Vec<String> = Vec.new();
+
+  for (let item in items) {
+    Vec.push(mut names, emitter.debugName(module, item));
+  }
+
+  return joinTexts(names, ", ");
+}
+
+// The text `&` or `&mut ` that starts a pointer's name.
+let pointerPrefix(mutable: bool): str {
+  if (mutable) {
+    return "&mut ";
+  }
+
+  return "&";
+}
+
+impl Emitter = {
+  // `loc`'s file node, line and column (0 where the source map has
+  // none, as in the prelude).
+  let sourcePlace(mut this, module: IrModule, loc: Loc): (usize, u32, u32) {
+    let mut path = String.from("program");
+
+    if (Vec.get(module.files, usize.fromLossy(loc.file)) is .Some(known)) {
+      path = known.clone();
+    }
+
+    let file = this.debug.file(path);
+    let text = this.locator.place(loc);
+
+    if (parsePlace(text) is .Some(found)) {
+      let place = found.clone();
+      let (line, column) = place;
+      return (file, line, column);
+    }
+
+    return (file, 0, 0);
+  }
+
+  // The `, !dbg !N` suffix of an instruction at `loc` in `scope`.
+  let debugLocation(mut this, module: IrModule, scope: usize, loc: Loc): String {
+    let (file, line, column) = this.sourcePlace(module, loc);
+    let node = this.debug.node("!DILocation(line: {line}, column: {column}, scope: !{scope})");
+
+    return ", !dbg !{node}";
+  }
+
+  // A readable name for `ty` in the debugger.
+  let debugName(this, module: IrModule, ty: IrType): String {
+    return match (ty) {
+      | Unit                      => { String.from("unit") }
+      | Never                     => { String.from("never") }
+      | Bool                      => { String.from("bool") }
+      | Char                      => { String.from("char") }
+      | Int { kind }              => { String.from(kind.name()) }
+      | Float { kind }            => { String.from(kind.name()) }
+      | Str                       => { String.from("str") }
+      | Ptr { mutable, target }   => { "{pointerPrefix(mutable)}{this.debugName(module, target)}" }
+      | Array { element, length } => { "[{this.debugName(module, element)}; {length}]" }
+      | Slice { element }         => { "[{this.debugName(module, element)}]" }
+      | Tuple { elements }        => { "({debugNames(this, module, elements)})" }
+      | Fn { signature: _ }       => { String.from("fn") }
+      | Named { index }           => { namedDebugName(module, index) }
+      | Box { value }             => { "Box<{this.debugName(module, value)}>" }
+      | ArenaBox { value }        => { "Box<{this.debugName(module, value)}>" }
+      | Dyn { index }             => { "dyn{index}" }
+      | Buffer { element }        => { "RawBuffer<{this.debugName(module, element)}>" }
+      | ArenaBuffer { element }   => { "RawBuffer<{this.debugName(module, element)}>" }
+    };
+  }
+
+  // The debug type node of `ty`: `None` for `unit`, which has no value.
+  let debugType(mut this, module: IrModule, ty: IrType): Result<Option<usize>, String> {
+    if (UnorderedMap.get(this.debug.types, typeKey(ty)) is .Some(known)) {
+      return Result.Ok { value: known.clone() };
+    }
+
+    let name = escapeMetadata(this.debugName(module, ty));
+    let text = typeNodeText(mut this, module, name, ty) |> try;
+    let mut node: Option<usize> = Option.None;
+
+    if (text is .Some(found)) {
+      node = Option.Some { value: this.debug.node(found.clone()) };
+    }
+
+    let _ = UnorderedMap.insert(mut this.debug.types, typeKey(ty), node.clone());
+    return Result.Ok { value: node };
+  }
+
+  // The subprogram node of `function`, with its source name, line and
+  // type. It has no linkage name: debuggers then show the source name
+  // (`main.double`), not the symbol.
+  let subprogram(mut this, module: IrModule, function: IrFunction): Result<usize, String> {
+    let mut file: usize = 0;
+    let mut line: u32 = 0;
+
+    if (function.loc is .Some(loc)) {
+      let (found, row, column) = this.sourcePlace(module, loc);
+      file = found;
+      line = row;
+    }
+    else {
+      file = this.debug.file(firstFile(module));
+    }
+
+    let result = this.debugType(module, function.result) |> try;
+    let mut types: Vec<String> = Vec.new();
+    Vec.push(mut types, typeReference(result));
+
+    for (let index in 0..usize.fromLossy(function.params)) {
+      let ty = function.locals[index].ty.clone();
+      let node = this.debugType(module, ty) |> try;
+      Vec.push(mut types, typeReference(node));
+    }
+
+    let joined = joinTexts(types, ", ");
+    let typeList = this.debug.node("!\{{joined}}");
+    let subroutine = this.debug.node("!DISubroutineType(types: !{typeList})");
+    let mut name = function.symbol.clone();
+
+    if (function.symbol.startsWith("_S.")) {
+      name = String.from(Option.unwrapOr(function.symbol.slice(3, String.len(function.symbol)), ""));
+    }
+
+    let escaped = escapeMetadata(name);
+    let compileUnit = this.debug.unit;
+    let node = this.debug.node("distinct !DISubprogram(name: \"{escaped}\", scope: !{file}, file: !{file}, line: {line}, type: !{subroutine}, scopeLine: {line}, spFlags: DISPFlagDefinition, unit: !{compileUnit})");
+
+    return Result.Ok { value: node };
+  }
+}

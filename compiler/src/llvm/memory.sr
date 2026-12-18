@@ -1,0 +1,156 @@
+import ir:print(typeText);
+
+
+// Calls into the runtime's allocator: boxes and the buffers of collections
+// and tables (02 §06.03).
+
+impl FnEmitter = {
+  // `place = box(value)`: memory from the runtime, which reports running
+  // out at `loc`, with the value moved in.
+  let boxNew(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, place: IrPlace, operands: Vec<Operand>, loc: Option<Loc>): Result<unit, String> {
+    let count = Vec.len(operands);
+
+    if (count != 1 && count != 2) {
+      return Result.Err { error: String.from("a box holds one value") };
+    }
+
+    let operand: View<Operand> = operands[0];
+    let arena: Option<View<Operand>> = Vec.get(operands, 1usize);
+    let ty = this.operandType(mut emitter, module, function, operand) |> try;
+    let layout = emitter.layout(module, ty) |> try;
+    let at = this.allocationSite(mut emitter, module, function, loc);
+    let mut pointer = String.new();
+
+    if (arena is .Some(held)) {
+      let (arenaValue, _) = this.operand(mut emitter, module, function, held) |> try;
+
+      pointer = this.value("call ptr @struck_arena_alloc(ptr {arenaValue}, i64 {layout.size}, i64 {layout.align}, ptr {at})");
+    }
+    else {
+      pointer = this.value("call ptr @struck_alloc(i64 {layout.size}, i64 {layout.align}, ptr {at})");
+    }
+
+    this.write(mut emitter, module, function, operand, pointer, ty) |> try;
+
+    let (address, _) = this.address(mut emitter, module, function, place) |> try;
+
+    this.line("store ptr {pointer}, ptr {address}");
+    return Result.Ok { value: () };
+  }
+
+  // `resize buffer, old, size`: the runtime moves the slots to memory for
+  // `size`, and reports running out at `loc`.
+  // With `ok`, it reports running out there instead (`try_resize`).
+  let resize(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, buffer: IrPlace, old: Operand, size: Operand, ok: Option<IrPlace>, loc: Option<Loc>): Result<unit, String> {
+    let (address, ty) = this.address(mut emitter, module, function, buffer) |> try;
+    let mut element: IrType = IrType.Unit;
+    let mut arena: Option<String> = Option.None;
+
+    if (ty is .Buffer { element: plain }) {
+      element = plain.clone();
+    }
+    else if (ty is .ArenaBuffer { element: arenaElement }) {
+      // An arena buffer's arena follows its address.
+      let following = this.body.offset(address, 8);
+      let loaded = this.value("load ptr, ptr {following}");
+
+      element = arenaElement.clone();
+      arena = Option.Some { value: loaded };
+    }
+    else {
+      return Result.Err { error: "`resize` of a `{typeText(module, ty)}`" };
+    }
+
+    let layout = emitter.layout(module, element) |> try;
+    let elementSize = layout.size;
+    let mut align = layout.align;
+
+    if (align < 1) {
+      align = 1u64;
+    }
+
+    let (oldValue, _) = this.operand(mut emitter, module, function, old) |> try;
+    let (newValue, _) = this.operand(mut emitter, module, function, size) |> try;
+
+    if (ok is .Some(flagPlace)) {
+      return this.tryResize(mut emitter, module, function, flagPlace, address, arena, oldValue, newValue, elementSize, align);
+    }
+
+    let at = this.allocationSite(mut emitter, module, function, loc);
+    let pointer = this.value("load ptr, ptr {address}");
+    let mut moved = String.new();
+
+    if (arena is .Some(arenaValue)) {
+      moved = this.value("call ptr @struck_arena_resize(ptr {arenaValue}, ptr {pointer}, i64 {oldValue}, i64 {newValue}, i64 {elementSize}, i64 {align}, ptr {at})");
+    }
+    else {
+      moved = this.value("call ptr @struck_resize(ptr {pointer}, i64 {oldValue}, i64 {newValue}, i64 {elementSize}, i64 {align}, ptr {at})");
+    }
+
+    this.line("store ptr {moved}, ptr {address}");
+    return Result.Ok { value: () };
+  }
+
+  // The `ok` form of `resize`: stores whether the buffer could grow.
+  let tryResize(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, flagPlace: IrPlace, address: str, arena: Option<String>, oldValue: str, newValue: str, elementSize: u64, align: u64): Result<unit, String> {
+    let mut done = String.new();
+
+    if (arena is .Some(arenaValue)) {
+      done = this.value("call i8 @struck_arena_try_resize(ptr {arenaValue}, ptr {address}, i64 {oldValue}, i64 {newValue}, i64 {elementSize}, i64 {align})");
+    }
+    else {
+      done = this.value("call i8 @struck_try_resize(ptr {address}, i64 {oldValue}, i64 {newValue}, i64 {elementSize}, i64 {align})");
+    }
+
+    let flag = this.value("trunc i8 {done} to i1");
+    let (target, _) = this.address(mut emitter, module, function, flagPlace) |> try;
+
+    this.line("store i1 {flag}, ptr {target}");
+    return Result.Ok { value: () };
+  }
+
+  // A table's memory from `old` rows of capacity to `size`, keeping the
+  // first `count` rows of each column: the runtime lays it out again.
+  let tableResize(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, row: u32, columns: IrPlace, count: Operand, old: Operand, size: Operand, ok: Option<IrPlace>, loc: Option<Loc>): Result<unit, String> {
+    let (address, ty) = this.address(mut emitter, module, function, columns) |> try;
+    let isPlain = ty is .Buffer { element: _ };
+    let mut arena = String.from("null");
+
+    if (ty is .ArenaBuffer { element: _ }) {
+      let following = this.body.offset(address, 8);
+
+      arena = this.value("load ptr, ptr {following}");
+    }
+    else if (!isPlain) {
+      return Result.Err { error: "a table's memory of type `{typeText(module, ty)}`" };
+    }
+
+    let (layoutName, columnCount) = emitter.tableLayout(module, row) |> try;
+    let (countValue, _) = this.operand(mut emitter, module, function, count) |> try;
+    let (oldValue, _) = this.operand(mut emitter, module, function, old) |> try;
+    let (newValue, _) = this.operand(mut emitter, module, function, size) |> try;
+    let common = "ptr {address}, ptr {arena}, i64 {countValue}, i64 {oldValue}, i64 {newValue}, ptr {layoutName}, i64 {columnCount}";
+
+    if (ok is .Some(flagPlace)) {
+      let done = this.value("call i8 @struck_table_try_resize({common})");
+      let flag = this.value("trunc i8 {done} to i1");
+      let (target, _) = this.address(mut emitter, module, function, flagPlace) |> try;
+
+      this.line("store i1 {flag}, ptr {target}");
+      return Result.Ok { value: () };
+    }
+
+    let at = this.allocationSite(mut emitter, module, function, loc);
+
+    this.line("call void @struck_table_resize({common}, ptr {at})");
+    return Result.Ok { value: () };
+  }
+
+  // Frees a box's memory at `pointer`, holding a `target`.
+  let free(mut this, mut emitter: Emitter, module: IrModule, pointer: str, target: IrType): Result<unit, String> {
+    let layout = emitter.layout(module, target) |> try;
+
+    this.line("call void @struck_free(ptr {pointer}, i64 {layout.size}, i64 {layout.align})");
+    return Result.Ok { value: () };
+  }
+}

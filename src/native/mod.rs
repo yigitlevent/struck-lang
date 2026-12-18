@@ -284,6 +284,33 @@ fn llvm_ir_at(checked: &CheckedProject, entry: &str, level: &str) -> Result<Stri
     program_ir(checked, entry, Passes::for_level(level)).map(|(ir, _)| ir)
 }
 
+/// The LLVM text of `checked` from `entry`, or from its exports without
+/// one, with every IR pass or none, as `struck stage llvm` prints it.
+pub fn stage_ir(
+    checked: &CheckedProject,
+    entry: Option<&str>,
+    optimized: bool,
+) -> Result<String, NativeError> {
+    let passes = if optimized { Passes::ALL } else { Passes::NONE };
+    program_ir_for(checked, entry, passes, crate::layout::default_target()).map(|(ir, _)| ir)
+}
+
+/// The LLVM text of the program of `tests` (05 §13.08), as `struck stage
+/// llvm` prints it; the error's text otherwise.
+pub fn stage_tests_ir(
+    checked: &CheckedProject,
+    tests: &[crate::resolver::SymbolKey],
+) -> Result<String, String> {
+    let program = prepare_tests(checked, tests).map_err(|error| error.to_string())?;
+    let locate = locator(checked, &program.module.files);
+    crate::llvm::emit_tests(
+        &program.module,
+        &program.tests,
+        &locate,
+        crate::layout::default_target(),
+    )
+}
+
 /// [`llvm_ir`], with where each imported C symbol is declared.
 fn program_ir(
     checked: &CheckedProject,

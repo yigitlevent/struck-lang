@@ -1,0 +1,569 @@
+import ir:parse(parseModule);
+import llvm(emitFor);
+import llvm:types(bytesText, intText, llvmType, paramType);
+import project:packages:strings(textBytes);
+import target(defaultTarget, target);
+
+
+// The module of the IR text `text`.
+let parsed(text: str): IrModule {
+  return match (parseModule(text)) {
+    | Ok { value }  => { value }
+    | Err { error } => { panic("parses: {error.message}") }
+  };
+}
+
+// Names a location in `src/main.sr`, whose third line starts at byte 3.
+let mainLocator(): Locator {
+  let mut sources: Vec<SourceFile> = Vec.new();
+  Vec.push(mut sources, Result.unwrap(SourceFile.new(String.from("src/main.sr"), String.from("a\n\nbcdefghij"))));
+  let files: Vec<String> = Vec.from([String.from("src/main.sr")]);
+
+  return Locator {
+    files: files;
+    map: Option.Some { value: Result.unwrap(SourceMap.fromSources(move sources)) };
+  };
+}
+
+// The LLVM text of `module` from `entry` for `target`.
+let emittedFor(module: IrModule, entry: str, chosen: TargetEntry): Result<String, String> {
+  return emitFor(module, Option.Some { value: String.from(entry) }, mainLocator(), chosen);
+}
+
+// The LLVM text of `module` from `entry` for the default target.
+let emitted(module: IrModule, entry: str): Result<String, String> {
+  return emittedFor(module, entry, defaultTarget());
+}
+
+// Whether `text` holds every one of `needed`.
+let holdsAll(text: str, needed: Vec<String>): bool {
+  for (let part in needed) {
+    if (!text.contains(part)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+test "acceptsIntegerConstantsInLlvmsSignedReading" {
+  assert(intText(255, IntKind.U8) == "-1");
+  assert(intText(127, IntKind.U8) == "127");
+  assert(intText(-1, IntKind.I32) == "-1");
+  assert(intText(4294967295, IntKind.U32) == "-1");
+
+  assert(intText(-170141183460469231731687303715884105727 - 1, IntKind.I128)
+    == "-170141183460469231731687303715884105728");
+}
+
+test "acceptsBytesEscapedForLlvmStrings" {
+  assert(bytesText(textBytes("a \"b\"\\\n\0")) == "c\"a \\22b\\22\\5C\\0A\\00\"");
+}
+
+test "acceptsScalarAndStringTypes" {
+  assert(Result.unwrap(llvmType(IrType.Bool)) == "i1");
+  assert(Result.unwrap(llvmType(IrType.Int { kind: IntKind.Usize })) == "i64");
+  assert(Result.unwrap(llvmType(IrType.pointer(false, IrType.Str))) == "\{ ptr, i64 }");
+  let empty: Vec<IrType> = Vec.new();
+
+  assert(Result.isErr(llvmType(IrType.Named { index: 0 }))
+    && Result.isErr(llvmType(IrType.Tuple { elements: empty })));
+
+  assert(Result.unwrap(paramType(IrType.Named { index: 0 })) == "ptr");
+}
+
+test "acceptsAModuleWithItsIntrinsicsAndAbortLocations" {
+  let takes = parsed("fn @f(_0: i32) -> i32 \{\n  let _1: (i32, bool)\nbb0:\n  _1 = checked add copy _0, const i32 1 at 0:3..8\n  branch copy _1.1, bb1, bb2\nbb1:\n  abort overflow at 0:3..8\nbb2:\n  return copy _1.0\n}\n");
+
+  match (emitted(takes, "f")) {
+    | Ok { value: _ } => { panic("an entry that takes parameters is refused"); }
+    | Err { error }   => { assert(error.contains("takes parameters")); }
+  };
+
+  let module = parsed("fn @g() -> i32 \{\n  let _0: (i32, bool)\nbb0:\n  _0 = checked mul const i32 2, const i32 3 at 0:3..8\n  branch copy _0.1, bb1, bb2\nbb1:\n  abort overflow at 0:3..8\nbb2:\n  return copy _0.0\n}\n");
+  let text = Result.unwrap(emitted(module, "g"));
+
+  let needed: Vec<String> = Vec.from([
+    String.from("declare \{ i32, i1 } @llvm.smul.with.overflow.i32(i32, i32)"),
+    String.from("c\"src/main.sr:3:1\\00\""),
+    String.from("call void @struck_abort(i32 0,"),
+    String.from("define i32 @struck_entry()"),
+    String.from("ret i32 %"),
+    String.from("call void @struck_w_begin(i32 82)"),
+    String.from("call void @struck_w_int(i128 %v1, i32 1)"),
+  ]);
+
+  assert(holdsAll(text, needed));
+}
+
+test "acceptsTheTargetTripleFromTheTargetTable" {
+  let module = parsed("fn @g() -> i32 \{\nbb0:\n  return const i32 7\n}\n");
+  let text = Result.unwrap(emitted(module, "g"));
+  let triple = defaultTarget().triple;
+  assert(text.contains("target triple = \"{triple}\""));
+  // ARM64 Linux's text is x86-64 Linux's with its own triple.
+  let arm = Option.unwrap(target("aarch64-unknown-linux-gnu"));
+  let armText = Result.unwrap(emittedFor(module, "g", arm));
+  assert(armText == text.replace(triple, "aarch64-unknown-linux-gnu"));
+  // Another 64-bit entry needs no backend change; a 32-bit one does.
+  let mut other = defaultTarget();
+  other.triple = String.from("test-other");
+  assert(Result.unwrap(emittedFor(module, "g", other)).contains("target triple = \"test-other\""));
+  let mut narrow = defaultTarget();
+  narrow.triple = String.from("test-narrow");
+  narrow.pointerSize = 4;
+
+  match (emittedFor(module, "g", narrow)) {
+    | Ok { value: _ } => { panic("a 32-bit target is refused"); }
+    | Err { error }   => { assert(error.contains("64-bit")); }
+  };
+}
+
+// 04 §12.05: System V extends a narrow integer or `bool` crossing to C, and
+// the callee may rely on it; AAPCS64 on Linux extends nothing, so the ARM64
+// text claims no extension.
+test "acceptsNarrowCValuesExtendedOnlyWhereTheAbiExtendsThem" {
+  let module = parsed("extern c @narrow(i8, bool) -> u16\nfn @g() -> u16 \{\n  let _0: u16\nbb0:\n  call @narrow(const i8 1, const true) -> _0 then bb1 at 0:1..2\nbb1:\n  return copy _0\n}\n");
+  let x86 = Result.unwrap(emitted(module, "g"));
+  assert(x86.contains("declare zeroext i16 @\"narrow\"(i8 signext, i1 zeroext)"));
+  let arm = Result.unwrap(emittedFor(module, "g", Option.unwrap(target("aarch64-unknown-linux-gnu"))));
+  assert(arm.contains("declare i16 @\"narrow\"(i8, i1)"));
+  assert(!arm.contains("signext") && !arm.contains("zeroext"));
+}
+
+test "acceptsAtomicFormsAsOneLlvmInstructionEach" {
+  let module = parsed("fn @g() -> u64 \{\n  let _0: u64\n  let _1: &u64\n  let _2: u64\n  let _3: (u64, bool)\nbb0:\n  _0 = const u64 1\n  _1 = ref _0\n  atomic_store _1.*, const u64 5\n  _2 = atomic_rmw add _1.*, const u64 2\n  _3 = cmpxchg _1.*, const u64 7, const u64 9\n  _2 = atomic_load _1.*\n  return copy _2\n}\n");
+  let text = Result.unwrap(emitted(module, "g"));
+
+  let needed: Vec<String> = Vec.from([
+    String.from("store atomic i64 5, ptr %"),
+    String.from(" seq_cst, align 8"),
+    String.from("atomicrmw add ptr %"),
+    String.from("cmpxchg ptr %"),
+    String.from("i64 7, i64 9 seq_cst seq_cst"),
+    String.from("load atomic i64, ptr %"),
+  ]);
+
+  assert(holdsAll(text, needed));
+}
+
+test "acceptsTheTagAsTheDiscriminantWhenCodesCountFromZero" {
+  let module = parsed("type %m.E = union repr(i32) \{ A = 0, B = 1, C = 2 }\nfn @g() -> u32 \{\n  let _0: %m.E\n  let _1: u32\nbb0:\n  _0 = variant %m.E B()\n  _1 = discriminant _0\n  return copy _1\n}\n");
+  let text = Result.unwrap(emitted(module, "g"));
+  let mut found = false;
+
+  for (let part in text.split("define")) {
+    if (part.contains("@\"g\"()")) {
+      found = true;
+      assert(!part.contains("select"));
+    }
+  }
+
+  assert(found);
+}
+
+// The native backend's tests (04 §11.01.01). Every one builds or runs a
+// program with `clang`, which a Struck test can't start, so each names what
+// replaces it.
+
+// acceptsABoxBehindAReferenceNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsABoxOfDynKeptWhenItLeaves: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAFieldMovedOutOfABoxNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsALocalBoxWhoseDestructorStillRuns: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsANativeRunThatFinishesWhereTheInterpreterRanOutOfMemory: not ported, it checks how the Rust harness compares a native run with an interpreted one, which has no Struck counterpart.
+// acceptsANativeRunThatRunsOutOfMemoryLater: not ported, it checks how the Rust harness compares a native run with an interpreted one, which has no Struck counterpart.
+// acceptsANativeRunWhoseTryFormSucceededWhereTheInterpreterRanShort: not ported, it checks how the Rust harness compares a native run with an interpreted one, which has no Struck counterpart.
+// acceptsARecursiveTypeThroughABoxNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAValueReplacedInAWritablePlaceNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAWritableBoxBindingGivenForItsValueNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAWritableBoxGivenForItsValueNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAnOptionalMapNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsBoxesInAnArenaNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsBoxesNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsEqualityOfBoxesAndVectorsNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsPartialApplicationsOfNumberMethodsNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsVectorsAndStringsInAnArenaNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// rejectsANativeRunThatPrintedDifferentlyBeforeRunningOut: not ported, it checks how the Rust harness compares a native run with an interpreted one, which has no Struck counterpart.
+// rejectsANativeRunThatReturnsAnotherValue: not ported, it checks how the Rust harness compares a native run with an interpreted one, which has no Struck counterpart.
+// rejectsANativeRunThatRunsOutOfMemoryWhereTheInterpreterReturned: not ported, it checks how the Rust harness compares a native run with an interpreted one, which has no Struck counterpart.
+// acceptsAnAtomicPointerSwappedFromTwoThreads: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAtomicBoolOperations: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAtomicCompareExchangeAsOkOrTheValueItFound: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAtomicFetchAddWrappingAtTheMaximum: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAtomicFetchAndAndFetchOr: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAtomicFetchSubWrappingAtTheMinimum: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAtomicLoadAndStore: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAtomicPointerOperationsNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAtomicSwapGivingTheOldValue: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsABorrowedCopyReceiverReadAsAValue: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsANativeRunGivenItsInputs: not ported, it builds with `clang` and links or inspects the result, which a Struck test can't start; the LLVM text harness compares the Struck compiler's text on every fixture.
+// acceptsANestedFunctionCallingASiblingNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAProgramComparedWithGivenInputs: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAbortReportsWithTheCallsThatLedToThem: not ported, it builds with `clang` and links or inspects the result, which a Struck test can't start; the LLVM text harness compares the Struck compiler's text on every fixture.
+// acceptsBuildsThatGiveTheSameBytes: not ported, it builds with `clang` and links or inspects the result, which a Struck test can't start; the LLVM text harness compares the Struck compiler's text on every fixture.
+// acceptsDebugInformationThatMapsCodeBackToStruckLines: not ported, it builds with `clang` and links or inspects the result, which a Struck test can't start; the LLVM text harness compares the Struck compiler's text on every fixture.
+// acceptsLocalsDestroyedInReverseDeclarationOrderNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsMethodsAndStaticCallsNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsMovesThatLeaveNothingToDestroyNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsNestedValuesDestroyedAfterTheirOwnerNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsReadingAnAssetNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsRecordsWithAnAlignmentNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsReferencesAndDereferencesNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsReprCLayoutsThatACCompilerAgreesWith: not ported, it builds with `clang` and links or inspects the result, which a Struck test can't start; the LLVM text harness compares the Struck compiler's text on every fixture.
+// rejectsALinkWithoutAnImportedSymbolOrLibrary: not ported, it builds with `clang` and links or inspects the result, which a Struck test can't start; the LLVM text harness compares the Struck compiler's text on every fixture.
+// acceptsAShiftByTheWidthAbortingNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAssignmentOperatorsOnAUserTypeNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsBitOperatorsOnEveryWidthFromBothBackends: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsABorrowedLambdaAsADynFnNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAClosureCalledOnceThatMovesACaptureOut: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAGenericRecordHoldingAClosureNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsALambdaInARecordFieldCalledAfterItsFunctionNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAProgramWithAThreadLinkedWithTheThreadCode: not ported, it builds with `clang` and links or inspects the result, which a Struck test can't start; the LLVM text harness compares the Struck compiler's text on every fixture.
+// acceptsAProgramWithoutThreadsLinkedWithoutTheThreadCode: not ported, it builds with `clang` and links or inspects the result, which a Struck test can't start; the LLVM text harness compares the Struck compiler's text on every fixture.
+// acceptsAReturnedClosureThatMovesALocalNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsATupleTypedLambdaParameterAndDestructuringAnOwnedForElementNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAnIndexCheckOfAnOperationValueNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAnObjectFileThatACProgramLinks: not ported, it builds with `clang` and links or inspects the result, which a Struck test can't start; the LLVM text harness compares the Struck compiler's text on every fixture.
+// acceptsArenaNewAsAValueNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsBuildingOperationsAsValuesNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsCallingABoxedClosureThroughAFieldNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsClosuresAndTheirEnvironmentsNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsCompilerExpandedOperationsAsValuesNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsConversionsBoxNewAndArrayLenAsValuesNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsMappingStrsWithAStrFunctionNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsMethodValuesNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsPointerOperationsAsValuesNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsRecordingTheCaptureCopyCosts: not ported, it builds with `clang` and links or inspects the result, which a Struck test can't start; the LLVM text harness compares the Struck compiler's text on every fixture.
+// rejectsAnExecutableWithoutAnEntry: not ported, it builds with `clang` and links or inspects the result, which a Struck test can't start; the LLVM text harness compares the Struck compiler's text on every fixture.
+// rejectsAnUnsupportedConstructWithAnActionableMessage: not ported, it builds with `clang` and links or inspects the result, which a Struck test can't start; the LLVM text harness compares the Struck compiler's text on every fixture.
+// rejectsPlanJargonInBackendMessages: not ported, it builds with `clang` and links or inspects the result, which a Struck test can't start; the LLVM text harness compares the Struck compiler's text on every fixture.
+// acceptsALongArrayFilledAndVecFromNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAUnionThatHoldsItselfThroughAVecOfRecords: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAVecFromAnArrayLiteralNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAnElementReadWhileItsTypeIsOpenNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAnOutOfMemoryAbortInAPreludeBodyNamingTheCallNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsArrayLiteralsNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsArraysNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsClearingAndRemovingGuardsNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsIndexesRangesAndLoopsOverVectorsNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsIndexingAUserTypeNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsSliceMutWritesNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsStrEqualToString: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsStringEqualToStr: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsStringEqualityNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsStringsAndTextViewsNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsVecMapAndSortByWithinTheInterpretersBudgetNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsVecSortByAndRetainNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsVecTransformationsAloneInTheInterpretersOrderNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsVectorSliceAndStringOperationsNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsVectorsInOrderNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsVectorsNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// rejectsATryInsertPastTheEndNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// rejectsAnIndexPastTheEndNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// rejectsVectorAndSplitIndexesPastTheEndNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAClonedBoxAndATreeThatHoldsOne: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAComparisonOfVecsOfATypeThatHoldsAVecOfItself: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsADerivedCloneInsideAVecClone: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsADerivedComparisonOfATypeThatHoldsAVecOfItself: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsADerivedHash: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsADerivedRecord: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsADerivedTuple: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsADerivedUnion: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAWrittenImplInsideADerivedOne: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAnOrderedBoxAndATreeThatHoldsOne: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsDerivedGenericAndRecursiveTypes: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsFloatCmpOverNanInARecordAndASortNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsOrderedBoolsAndARecordThatHoldsOne: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsABorrowOfAFieldOfAModuleLevelRecord: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsABorrowOfAModuleLevelString: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsADestructorThatSeesAndChangesItsValueNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAGlobalInitializerThatAbortsOnFirstUseNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAPartlyBuiltRecordDestroyedInReverseNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAnAbortThatRunsNoDestructorsNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAnInterpolatedLiteralAtModuleLevel: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAssignmentsAndTemporariesDestroyedInOrderNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsDropsOnEveryExitPathNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsGlobalsInitializedOnFirstUseNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAHeaderWrittenAndReadBackNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsEachDecodeErrorNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsEachSignedWidthInBothByteOrdersNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsEachUnsignedWidthInBothByteOrdersNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsEveryByteRoundTripNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsTheRfc4648VectorsNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsCCodeThatReadsAndWritesATablesColumns: not ported, it builds with `clang` and links or inspects the result, which a Struck test can't start; the LLVM text harness compares the Struck compiler's text on every fixture.
+// acceptsEachFileFixtureNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAFunctionReadingACopyValueWhereABoundReadsItThroughAReferenceNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAGenericRecordWithAUnitFieldNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsALambdaReadingACopyValueThroughTwoReferencesNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAnImplTakingByValueACopyTypeTheTraitReadsNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsComparingGenericValuesThatAreScalarsNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsFunctionValuesNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsGenericFunctionsOncePerTypeNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsMethodsAndDestructorsOfGenericTypesNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsTurbofishNestedAndStaticGenericCallsNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsTwoImplsOfAGenericTraitOnOneTypeNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsReadingBytesThroughAReaderNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsReadingConsoleBytesAfterALineNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsReadingConsoleLinesNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsStandardErrorApartFromStandardOutputOfAStandaloneProgram: not ported, it builds with `clang` and links or inspects the result, which a Struck test can't start; the LLVM text harness compares the Struck compiler's text on every fixture.
+// acceptsStandardOutputAndErrorNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsTheErrorsOfAShortInputAndALineNotUtf8Natively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsWritingIntoAVecAndABufferedWriterNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// rejectsAnUnflushedBufferedWriterNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsEachJsonFixtureNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsEachManifestWrittenBackUnchanged: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsACharConvertedIntoAnIntegerNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsACompoundAssignmentOverflowAtItsValueNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAForLoopOverARangeNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsALiteralFromASpawnedClosureTypedByItsJoinNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsANegationOverflowAbortNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAStringLiteralUnionFromAndToTextNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsATemporaryStringLentAsStrNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAUnitLiteralNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAnEarlyReturnFromALoopNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAnOverflowAbortNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsBoolCharAndUnitResultsNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsCheckedNegOnIntegers: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsDivisionAbortsNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsF16RoundingNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsFloatArithmeticAndComparisonsNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsFloatToIntegerRoundingNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsGlobalConstantsNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsIntegerArithmeticAndCallsNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsLeftToRightEvaluationNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsLiteralsTypedByALaterUseNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsLoopsConditionsAndCompoundAssignmentNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsMethodsOfNumbersAndWrappingAndSaturatingNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsNumberConversionsNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsRecordsFieldsAndRecordUpdatesNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsRecursionAndNestedFunctionsNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsRoundingsAtTheBoundsOfEachIntegerTypeNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsShortCircuitingNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsTheLargestU128Literal: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsU128ArithmeticAcross2Pow127: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsWideIntegersNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// rejectsRoundingInfinityNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// rejectsU128OverflowAtTheRealBound: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsALoopCopyReturningWhatTheInterpreterDoes: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsALoopIndexAndAnOffsetLentTogetherNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsALoopOverStrsNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsARowsLoopWithACall: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsARowsLoopWritingOneColumnFromAnother: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// rejectsAShorterSecondVectorWithTheSameReport: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// rejectsAnOverflowInOneIterationWithTheReportOfO0: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// rejectsTwoOverflowingSitesWithTheEarlierIteration: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAnOrderedMapAgainstAListNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAnOrderedMapDestroyingEachValueOnceNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAnOrderedMapWalkedInKeyOrderNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsClonedMapsAndSetsNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsDerivedKeysNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsDestroyingEachValueOnceNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsInsertingFindingAndRemovingNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsKeysThatAllHashAlikeNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsRandomChangesThatAgreeWithAListNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsSetOperationsNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsStringKeysInOrderNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsTextKeysNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsTheOrderedSetOperationsNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAConstantLentToAParameterThatReadsItNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAbsOfTheSmallestIntegerAbortingNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsTheSameDigitsFromBothBackendsOnOneMachine: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsANominalTypeAcrossTheCBridge: not ported, it builds with `clang` and links or inspects the result, which a Struck test can't start; the LLVM text harness compares the Struck compiler's text on every fixture.
+// acceptsNominalTypesNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAProgramWithADependencyNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAParallelForInsideAParallelFor: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAParallelForOverManyElements: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsEachParallelRunFixtureWithOneTwoAndEightWorkers: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsOneAbortReportWhenAnIterationAborts: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsALiteralVariantInEachPlaceAValueGoesNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsALoopUpdateThatReplacesAValueNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsARecordUpdateThatBuildsAUnionVariantNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsATuplePatternThroughAViewNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAUnionMixingLiteralAndNamedVariantsNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAUnionMovedWholeOnOnePathAndInPartOnAnotherNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsBuildingAndMatchingAStringLiteralVariantNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsEachKindOfLiteralVariantNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsEqualityAndOrderingOfRecordsAndUnionsNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsLetElseNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsRecordUpdatesMatchBindingsAndDestructuringThatDestroyNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsTextComparisonAndMatchOnTextNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsTuplesAndDestructuringNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsUnionMethodsCalledOnAValueTypedAsOneVariant: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsUnionMethodsCalledOnAVariantWrittenAsAPath: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsUnionsAndMatchNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsUnionsWithCodesAndANicheNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsABoundsCheckWithAnIndexKnownOnlyAtRunTimeAsKept: not ported, it runs `clang` for LLVM's remarks or the benchmarks; the Struck performance report is compared with `struck inspect performance` when the command line is ported.
+// acceptsAPerformanceReportWithEachKindOfFact: not ported, it runs `clang` for LLVM's remarks or the benchmarks; the Struck performance report is compared with `struck inspect performance` when the command line is ported.
+// acceptsAPerformanceTextGroupedByFunctionWithTotals: not ported, it runs `clang` for LLVM's remarks or the benchmarks; the Struck performance report is compared with `struck inspect performance` when the command line is ported.
+// acceptsAPushOnATableOfAUnionAsOneAllocationSitePerSubTable: not ported, it runs `clang` for LLVM's remarks or the benchmarks; the Struck performance report is compared with `struck inspect performance` when the command line is ported.
+// acceptsAVectorizedLoopWithOneOverflowCheck: not ported, it runs `clang` for LLVM's remarks or the benchmarks; the Struck performance report is compared with `struck inspect performance` when the command line is ported.
+// acceptsAnInlinedSiteAtTheCallThatInlinedIt: not ported, it runs `clang` for LLVM's remarks or the benchmarks; the Struck performance report is compared with `struck inspect performance` when the command line is ported.
+// acceptsEveryBenchmarkWithOneChecksumInEveryMode: not ported, it runs `clang` for LLVM's remarks or the benchmarks; the Struck performance report is compared with `struck inspect performance` when the command line is ported.
+// acceptsEveryRustTwinWithTheStruckChecksum: not ported, it runs `clang` for LLVM's remarks or the benchmarks; the Struck performance report is compared with `struck inspect performance` when the command line is ported.
+// acceptsRcNewAndArcNewAsAllocationsInTheReport: not ported, it runs `clang` for LLVM's remarks or the benchmarks; the Struck performance report is compared with `struck inspect performance` when the command line is ported.
+// acceptsRecordingTheBenchmarkBaselines: not ported, it runs `clang` for LLVM's remarks or the benchmarks; the Struck performance report is compared with `struck inspect performance` when the command line is ported.
+// acceptsSizeRewritesOfStruckAndRustPrograms: not ported, it runs `clang` for LLVM's remarks or the benchmarks; the Struck performance report is compared with `struck inspect performance` when the command line is ported.
+// acceptsSourceNamesInThePerformanceFacts: not ported, it runs `clang` for LLVM's remarks or the benchmarks; the Struck performance report is compared with `struck inspect performance` when the command line is ported.
+// acceptsTheColumnLoopBoundsChecksAsTestedOnce: not ported, it runs `clang` for LLVM's remarks or the benchmarks; the Struck performance report is compared with `struck inspect performance` when the command line is ported.
+// acceptsThePassesRemarksAndCodeSizesInTheReport: not ported, it runs `clang` for LLVM's remarks or the benchmarks; the Struck performance report is compared with `struck inspect performance` when the command line is ported.
+// acceptsThePerformanceReportOfARemovedAllocation: not ported, it runs `clang` for LLVM's remarks or the benchmarks; the Struck performance report is compared with `struck inspect performance` when the command line is ported.
+// acceptsTheSameSemanticReportFromTwoBuilds: not ported, it runs `clang` for LLVM's remarks or the benchmarks; the Struck performance report is compared with `struck inspect performance` when the command line is ported.
+// acceptsTheVectorizerRemarksOfTheSimdBenchmark: not ported, it runs `clang` for LLVM's remarks or the benchmarks; the Struck performance report is compared with `struck inspect performance` when the command line is ported.
+// acceptsTheVectorizerRemarksOfTheTableBenchmark: not ported, it runs `clang` for LLVM's remarks or the benchmarks; the Struck performance report is compared with `struck inspect performance` when the command line is ported.
+// acceptsANumberConversionAsAPipelineStageNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAPartialApplicationHoldingAnOwnedValueNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsPipelinesIntoClosuresAndPartialMethodsNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsPipelinesNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsUtf8ConversionsAndPipelinesIntoAtCallOperationsNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsACBufferThatTheProgramWalksAndFrees: not ported, it builds with `clang` and links or inspects the result, which a Struck test can't start; the LLVM text harness compares the Struck compiler's text on every fixture.
+// acceptsExportedFunctionsThatTakeAndGiveOptionalPointers: not ported, it builds with `clang` and links or inspects the result, which a Struck test can't start; the LLVM text harness compares the Struck compiler's text on every fixture.
+// acceptsAChildKilledAndWaitedForAsSignalNine: not ported, it builds a standalone program that starts processes; the Struck compiler's build of it has the same LLVM text, which the native-run harness compares on the process fixtures.
+// acceptsAPipeWrittenToARealProgramAndReadBack: not ported, it builds a standalone program that starts processes; the Struck compiler's build of it has the same LLVM text, which the native-run harness compares on the process fixtures.
+// acceptsAProgramThatIsNotFoundAsNotFoundInAStandaloneProgram: not ported, it builds a standalone program that starts processes; the Struck compiler's build of it has the same LLVM text, which the native-run harness compares on the process fixtures.
+// acceptsAProgramThatStartsItselfThroughItsOwnPath: not ported, it builds a standalone program that starts processes; the Struck compiler's build of it has the same LLVM text, which the native-run harness compares on the process fixtures.
+// acceptsARealProgramRunAndItsOutputReadByAStandaloneProgram: not ported, it builds a standalone program that starts processes; the Struck compiler's build of it has the same LLVM text, which the native-run harness compares on the process fixtures.
+// acceptsAnExitThatWritesWhatWasPrintedNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsDifferentEntropyInTwoRunsOfAStandaloneProgram: not ported, it builds a standalone program that starts processes; the Struck compiler's build of it has the same LLVM text, which the native-run harness compares on the process fixtures.
+// acceptsEachProcessFixtureNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsEntropyFromTheRunInputNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsMainAndExitAsTheExitStatusOfAStandaloneProgram: not ported, it builds a standalone program that starts processes; the Struck compiler's build of it has the same LLVM text, which the native-run harness compares on the process fixtures.
+// acceptsTheArgumentsAndEnvironmentNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsTheExitCodeOfARealProgramInAStandaloneProgram: not ported, it builds a standalone program that starts processes; the Struck compiler's build of it has the same LLVM text, which the native-run harness compares on the process fixtures.
+// acceptsTheHarnessVariablesHiddenNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsTheProgramNameAsTheFirstArgumentNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsTheStatusOfAChildThatPanics: not ported, it builds a standalone program that starts processes; the Struck compiler's build of it has the same LLVM text, which the native-run harness compares on the process fixtures.
+// acceptsVariablesAndAFolderGivenToARealProgram: not ported, it builds a standalone program that starts processes; the Struck compiler's build of it has the same LLVM text, which the native-run harness compares on the process fixtures.
+// acceptsAKeptProgramForTheSameBuildAndNoneForAnother: not ported, it checks the Rust tests' cache of built programs, which the Struck compiler doesn't keep.
+// acceptsTheSameRunFromAKeptProgram: not ported, it checks the Rust tests' cache of built programs, which the Struck compiler doesn't keep.
+// acceptsOneRuntimeCompileForTwoBuildsAndAnotherForAChangedRuntime: not ported, it counts `clang` runs of the C runtime, which a Struck test can't start.
+// acceptsAReturnOutOfALoopOverOwnedChainElementsNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAnUnfoldedCounterNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAnUnfoldedSequenceReturnedFromItsFunctionNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAnUnfoldedSequenceThatStopsEarlyNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAnUnfoldedWalkOverAVecNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsFloatSumsFoldsAndLoopsOverChainsNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsMutableSequencesAndASumOverflowNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsOwnedElementsThroughChainsAndSequencesNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsRangesAsSequencesNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsSequencesMadeElsewhereAndPassedAsValuesNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsTextSequencesChunksAndZipsNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsTryFoldsThatStopAChainNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAGraphWhoseParentLinksAreWeak: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAGraphWhoseParentLinksAreWeakArcs: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAPanicOnAConflictingRefcellBorrow: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsASecondBorrowAfterTheGuardIsDropped: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsArcBlocksFreedWhenTheirOwnersGo: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsArcCloneAndDropInAnyOrder: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsArcGetMutOnlyWithOneOwner: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsArcTryNewGivingTheValueBackOutOfMemory: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsCellGetAndSetThroughASharedReference: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsRcBlocksFreedWhenTheirOwnersGo: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsRcCloneAndDropInAnyOrder: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsRcGetMutOnlyWithOneOwner: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsRcTryNewGivingTheValueBackOutOfMemory: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsReadingAFieldAndCallingAMethodThroughArc: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsReadingAFieldAndCallingAMethodThroughRc: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsTwoSharedRefcellBorrows: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsWeakArcUpgradeBeforeAndAfterTheLastOwnerIsDropped: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsWeakUpgradeBeforeAndAfterTheLastOwnerIsDropped: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAnInterpolatedString: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsIoErrorShownAndComparedNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsPartsEvaluatedLeftToRight: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsShowForAProjectType: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsShowForBoolCharAndText: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsShowForEveryIntegerType: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsShowForFloats: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsShowThroughAReferenceAndABox: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsStringOfAndWith: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAFieldOfAReturnedRowViewNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsARowClonedOutOfItsTableNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsARowWithADerivedCloneOwnedNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsATableOfAUnionNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsATableWithAFlattenedFieldNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsEachTableRunFixtureNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsHandlesShownAndHeldInAnOptionNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsSortedTableFixturesNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsSubTablesOfAUnionDestroyedInOrderNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsSubTablesOfAUnionNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsTableIndexesPastTheEndAsAbortsNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsTableMutationKeepingRowsAndHandlesTogetherNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsTablePushesColumnsAndRowsNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsTableRowsDestroyedInTheInterpretersOrderNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsTablesInAnArenaAndTryFormsPastTheBudgetNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsWholeFlattenedElementsReadAndWrittenNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAProgramBuiltForArm64LinuxUnderItsEmulator: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsEveryPinnedRunOnArm64Linux: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// rejectsAForeignBuildWithoutItsCLibraryNamingIt: not ported, it builds with `clang` and links or inspects the result, which a Struck test can't start; the LLVM text harness compares the Struck compiler's text on every fixture.
+// acceptsAFloatRoundTripNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAFloatRoundTripOfTenThousandPatternsNatively: not ported, it builds with `clang` and links or inspects the result, which a Struck test can't start; the LLVM text harness compares the Struck compiler's text on every fixture.
+// acceptsAMatchedOptionalViewNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsFloatParsingNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsIntegerParsingNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsReplaceRepeatCaseAndJoinNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsSearchesNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsSplitAndLinesNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsStrMethodsOnAStringNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsTheByteAtAnOffsetNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsTrimAndSliceNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsUtf8DecodingOfValidInvalidAndTruncatedBytesNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// rejectsABytePastTheEndNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// rejectsAnEmptyPatternNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// rejectsAnEmptySeparatorNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsACounterBehindAMutexFromFourThreads: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsALambdaSpawnedThroughTwoFunctionsNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsALocalUsedAgainAfterTheScope: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAScopedThreadWithAStackSize: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsASpawnedThreadAndItsJoinedResult: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAThreadThatOwnsAVecAndGivesItBack: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsManyReadersAndOneWriter: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsOneAbortReportWhenTwoThreadsAbort: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsOneCoreInAHarnessRun: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsRecursionPastTheDefaultStackInAThreadWithALargerOne: not ported, it builds a program with `clang` and runs it under a race or stack check, which a Struck test can't start; the native-run harness compares the Struck build of the thread fixtures.
+// acceptsScopedThreadsThatWriteTheTwoHalvesOfASplitSlice: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsTheSameInterpreterRunTwice: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsThreadProgramsWithoutDataRaces: not ported, it builds a program with `clang` and runs it under a race or stack check, which a Struck test can't start; the native-run harness compares the Struck build of the thread fixtures.
+// acceptsTryLockAsNoneWhileTheLockIsHeld: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsTwoScopedThreadsThatReadOneLocal: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// rejectsRecursionPastTheStackWithAStackOverflowReport: not ported, it builds a program with `clang` and runs it under a race or stack check, which a Struck test can't start; the native-run harness compares the Struck build of the thread fixtures.
+// acceptsACheckedExpressionNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsACopyFieldReadFromATemporaryNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAFloatBoundForBothFloatTypesNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAProjectImplForASliceReference: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAProjectImplForAStrReference: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAProjectImplForString: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAStaticCallOfATraitImplMethod: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAStaticCallOfAnInherentMethod: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAStaticCallOfAnInheritedDefaultMethod: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAStaticMethodAsAFunctionValue: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAStaticTraitCallOnABuiltinTypeParameterNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsATextChainWithEveryKindOfPart: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAnImplForARecordReferenceNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAnOperatorOnABorrowedThisNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsBoxesOfDynDestroyedThroughTheirVtablesNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsDynCallsThroughVtablesNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsImplsOfEveryFormNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsInheritedDefaultMethodsNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsOperatorsWithTwoImplsOfOneTraitNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsPartialApplicationsNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsPartialApplicationsOfDynMethodsNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsProjectionTypesNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsSameNamedMethodsOfTwoPartlyFixedImplsNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsSelfAsTheHeadOfAnExpressionPathNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsSelfCallInAnInheritedDefaultBodyNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsStaticTraitCallsThroughATypeParameterNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsTraitCallsThroughBoundsNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAGlobalWithADestructorThatIsNeverDestroyedNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAPanicInANestedCallNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsAnIndexThatNeverFinishesNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsEveryLowerableConformanceRunNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsMethodsOfOptionAndResultNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsPanicAsAValueNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsPrintAsAValueNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsPrintNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsProgramsCallingCAndCalledFromCNatively: not ported, it builds with `clang` and links or inspects the result, which a Struck test can't start; the LLVM text harness compares the Struck compiler's text on every fixture.
+// acceptsReportingAFailedUnwrapAtItsCallNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsTryBoxesPastTheBudgetNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsTryCollectionOperationsPastTheBudgetNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsTryFromInAndOutOfRangeNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsTryOnAnErrorBuiltFromAVariantNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).
+// acceptsTryOnOptionsAndResultsNatively: not ported, it builds and runs a program with `clang`, which a Struck test can't start; the Rust test also compares the Struck compiler's LLVM text of the program with its own (04 §11.01.01).

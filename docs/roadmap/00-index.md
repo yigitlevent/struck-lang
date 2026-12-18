@@ -37,7 +37,7 @@ The work still to do, in order. The design documents in [`docs/design/`](../desi
 | Tooling | [Interop](07-tooling.md#interop) | Declarations written from or for C, Rust and TypeScript. | 3 |
 | Tooling | [Compiler internals](07-tooling.md#compiler-internals) | Check time, the interpreter, what lowering covers and the codebase graph: no change to the language. | 5 |
 | Tooling | [Editor and formatting](07-tooling.md#editor-and-formatting) | Editor features served over the semantic model, a recheck when files change outside the editor, the inferred and tree views, other editors, and formatter rules. | 4 |
-| Bugs | [Bugs](08-bugs.md) | Defects with no feature to fix them in. | 2 |
+| Bugs | [Bugs](08-bugs.md) | Defects with no feature to fix them in. | 3 |
 | Self-hosting | [Self-hosting](12-self-hosting.md) | Parts of the runtime and the compiler written in Struck. | 6 |
 | **Total** | | | **145** |
 

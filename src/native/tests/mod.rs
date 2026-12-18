@@ -416,6 +416,13 @@ fn compare_checked_on(
             "{level}: the files the run made or changed"
         );
     }
+    // The Struck compiler of `compiler/` gives this program the same LLVM
+    // text, so `clang` builds it the same (04 §11.01.01).
+    let root = &checked.project.root;
+    let text = crate::stage::llvm_text(root);
+    if let Some(failure) = crate::driver::stage_compare::struck_difference("llvm", root, &text) {
+        panic!("the Struck LLVM text differs: {failure}");
+    }
     Some((expected, run.destroyed, run.printed))
 }
 

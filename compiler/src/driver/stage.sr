@@ -8,7 +8,9 @@ import ir:parse(parseModule);
 import ir:print(printModule);
 import ir:verify(verifyModule);
 import lexer(lex);
+import llvm(emitTests);
 import lower(lowerFrom, lowerTests);
+import native(buildAndRun, locator, prepareTests, programIrFor);
 import opt(optimize);
 import ownership(analyzeSafety);
 import parser(parse);
@@ -19,6 +21,7 @@ import project:packages(relativePath);
 import project:prelude(preludeModules);
 import project:scan(loadProject);
 import resolver(resolveProject);
+import target(defaultTarget);
 import typecheck(checkTypes);
 import typecheck:elaborate(elaborate);
 
@@ -461,13 +464,12 @@ let remarkText(mut text: String, remark: Remark): unit {
   String.push(mut text, " {remark.message}\n");
 }
 
-// The IR of the project at `root` (04 §11.01.01) from its `main`, or from
-// its exports when it has none, then the IR of its tests: each as lowered
-// and after every pass, with what the verifier and the passes say.
-export let lowerText(root: String): String {
+// A project ready to lower: its entry, `main` when it has one, and its
+// tests. The text of what stops it otherwise.
+let loweredInput(root: String): Result<LoweredInput, String> {
   let project = match (loadProject(root)) {
     | Ok { value }  => { value }
-    | Err { error } => { return "error {error.code()} {error.message()}\n"; }
+    | Err { error } => { return Result.Err { error: "error {error.code()} {error.message()}\n" }; }
   };
 
   let checked = checkProject(move project);
@@ -480,7 +482,7 @@ export let lowerText(root: String): String {
   }
 
   if (errors > 0) {
-    return "errors {errors}\n";
+    return Result.Err { error: "errors {errors}\n" };
   }
 
   let mut entry: Option<String> = Option.None;
@@ -509,14 +511,63 @@ export let lowerText(root: String): String {
     }
   }
 
-  let mut text = String.new();
-  programText(mut text, "program", lowerFrom(checked, entry));
+  return Result.Ok { value: LoweredInput { checked: checked; entry: entry; tests: tests } };
+}
 
-  if (Vec.len(tests) > 0) {
-    programText(mut text, "tests", lowerTests(checked, tests));
+// The IR of the project at `root` (04 §11.01.01) from its `main`, or from
+// its exports when it has none, then the IR of its tests: each as lowered
+// and after every pass, with what the verifier and the passes say.
+export let lowerText(root: String): String {
+  let input = match (loweredInput(root)) {
+    | Ok { value }  => { value }
+    | Err { error } => { return error; }
+  };
+
+  let mut text = String.new();
+  programText(mut text, "program", lowerFrom(input.checked, input.entry));
+
+  if (Vec.len(input.tests) > 0) {
+    programText(mut text, "tests", lowerTests(input.checked, input.tests));
   }
 
   return text;
+}
+
+// The LLVM text (04 §11.01.01) of the project at `root` from its `main`, or
+// from its exports when it has none, before and after the IR passes, then
+// that of its tests.
+export let llvmText(root: String): String {
+  let input = match (loweredInput(root)) {
+    | Ok { value }  => { value }
+    | Err { error } => { return error; }
+  };
+
+  let mut text = String.new();
+  llvmProgramText(mut text, "program", programIrFor(input.checked, input.entry, Passes.none(), defaultTarget()));
+  llvmProgramText(mut text, "optimized", programIrFor(input.checked, input.entry, Passes.all(), defaultTarget()));
+
+  if (Vec.len(input.tests) > 0) {
+    match (prepareTests(input.checked, input.tests)) {
+      | Ok { value }  => { llvmTestsText(mut text, input.checked, value); }
+      | Err { error } => { String.push(mut text, "tests error {error.text()}\n"); }
+    };
+  }
+
+  return text;
+}
+
+let llvmProgramText(mut text: String, name: str, emitted: Result<NativeIr, NativeError>): unit {
+  match (emitted) {
+    | Ok { value }  => { String.push(mut text, "{name}\n{value.text}"); }
+    | Err { error } => { String.push(mut text, "{name} error {error.text()}\n"); }
+  };
+}
+
+let llvmTestsText(mut text: String, checked: CheckedProject, program: Program): unit {
+  match (emitTests(program.module, program.tests, locator(checked, program.module.files), defaultTarget())) {
+    | Ok { value }  => { String.push(mut text, "tests\n{value}"); }
+    | Err { error } => { String.push(mut text, "tests error {error}\n"); }
+  };
 }
 
 let programText(mut text: String, name: str, move lowered: Lowered<Program>): unit {
@@ -917,4 +968,53 @@ let optional(value: Option<String>): String {
     | Some { value: text } => { text.clone() }
     | None                 => { String.from("-") }
   };
+}
+
+// What the project at `root`'s `main` does when built at `-O2` and run
+// (04 §11.01.01): its exit status, or the signal that stopped it, and its
+// output.
+export let nativeText(root: String): String {
+  let input = match (loweredInput(root)) {
+    | Ok { value }  => { value }
+    | Err { error } => { return error; }
+  };
+
+  if (Option.isNone(input.entry)) {
+    return String.from("no main\n");
+  }
+
+  return match (buildAndRun(input.checked, "main", "-O2", Option.None)) {
+    | Ok { value }  => { runText(value) }
+    | Err { error } => { "error {error.text()}\n" }
+  };
+}
+
+let runText(run: NativeRun): String {
+  let mut text = String.new();
+  let status: View<Option<i32>> = run.status;
+
+  if (status is .Some(code)) {
+    String.push(mut text, "status {code}\n");
+  }
+  else {
+    String.push(mut text, String.from("signal\n"));
+  }
+
+  // A program that prints its own path names its scratch folder, which
+  // differs on every run.
+  let mut stdout = run.stdout.clone();
+
+  if (stdout.contains("/struck-native-")) {
+    stdout = String.from("(names its scratch folder)");
+  }
+
+  String.push(mut text, "stdout\n{stdout}\nstderr\n{run.stderr}\n");
+
+  for (let entry in run.changedFiles) {
+    if (entry is (path, contents)) {
+      String.push(mut text, "file {path}\n{contents}\n");
+    }
+  }
+
+  return text;
 }

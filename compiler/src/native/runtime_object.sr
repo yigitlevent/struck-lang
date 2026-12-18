@@ -1,0 +1,188 @@
+import ast(joinTexts);
+import driver:type_text(debugString);
+import project:packages(userCache);
+import project:packages:strings(ioMessage, joinPath, textBytes);
+
+
+// The C runtime compiled once and kept (04 §11.02.03 "Emission and
+// output"): every program links the same object for the same runtime text,
+// `clang` and flags, so the runtime is compiled once per cache, not once per
+// build.
+
+impl Fnv = {
+  let new(): Fnv { return Fnv { value: 0xcbf29ce484222325u64 }; }
+
+  let add(mut this, bytes: Slice<u8>): unit {
+    let mut size = u64.fromLossy(Slice.len(bytes));
+    let mut index: usize = 0;
+
+    // The length, as eight little-endian bytes.
+    while (index < 8) {
+      this.value = mixed(this.value, u8.fromLossy(size & 255u64));
+      size = size >> 8u32;
+      index = index + 1;
+    }
+
+    for (let byte in bytes) {
+      this.value = mixed(this.value, byte);
+    }
+  }
+}
+
+// `value` with `byte` folded in: xor, then the FNV prime, wrapping.
+let mixed(value: u64, byte: u8): u64 {
+  return (value ^ u64.from(byte)).wrappingMul(0x100000001b3u64);
+}
+
+// `clang`'s version line: a new `clang` compiles the runtime again. It is
+// read on each call, as Struck has no static to keep it in.
+export let clangVersion(): String {
+  let output = Command.new("clang").arg("--version").output();
+
+  if (output is .Ok(found)) {
+    let text = String.fromUtf8Lossy(found.stdout);
+
+    for (let line in text.lines()) {
+      return String.from(line);
+    }
+  }
+
+  return String.new();
+}
+
+// The name of this process's folder in `/proc`: its id.
+export let processId(): String {
+  let resolved = Path.canonical(Path.of("/proc/self"));
+
+  if (resolved is .Ok(found)) {
+    if (Path.fileName(found) is .Some(name)) {
+      return name.clone();
+    }
+  }
+
+  return String.from("0");
+}
+
+// Where the runtime objects are kept: the `runtime` folder of the per-user
+// cache.
+let cacheFolder(): String { return joinPath(userCache(), "runtime"); }
+
+// `value` in lower-case hexadecimal, padded with zeros to 16 digits.
+let hexSixteen(value: u64): String {
+  let digits: Array<str, 16> = [
+    "0",
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "9",
+    "a",
+    "b",
+    "c",
+    "d",
+    "e",
+    "f",
+  ];
+
+  let mut out = String.new();
+  let mut shift: u32 = 64;
+
+  while (shift > 0) {
+    shift = shift - 4;
+    String.push(mut out, digits[usize.fromLossy((value >> shift) & 15u64)]);
+  }
+
+  return out;
+}
+
+// `flags` as Rust's `{:?}` writes a list of texts.
+let flagsText(flags: Vec<String>): String {
+  let mut quoted: Vec<String> = Vec.new();
+
+  for (let flag in flags) {
+    Vec.push(mut quoted, debugString(flag));
+  }
+
+  let joined = joinTexts(quoted, ", ");
+  return "[{joined}]";
+}
+
+let toolFailure(message: String): NativeError {
+  return NativeError.Tool { message: message.clone() };
+}
+
+// The object of the runtime `text` compiled with `flags`, from the cache
+// when it is there, else compiled into it; and whether this call compiled
+// it. The program compiles on one thread, so no in-process lock guards the
+// compile; the rename keeps another process from seeing half of an object.
+export let runtimeObject(text: str, flags: Vec<String>): Result<(String, bool), NativeError> {
+  let mut hash = Fnv.new();
+  let textBytesOf = textBytes(text);
+  hash.add(textBytesOf);
+  let versionBytes = textBytes(clangVersion());
+  hash.add(versionBytes);
+
+  for (let flag in flags) {
+    let flagBytes = textBytes(flag);
+    hash.add(flagBytes);
+  }
+
+  let folder = cacheFolder();
+  let digest = hexSixteen(hash.value);
+  let object = joinPath(folder, "struck_rt-{digest}.o");
+
+  if (File.exists(object)) {
+    return Result.Ok { value: (object, false) };
+  }
+
+  if (Directory.create(folder) is .Err(error)) {
+    return Result.Err { error: toolFailure("couldn't make {folder}: {ioMessage(error)}") };
+  }
+
+  // Compiled under a name of this process, then renamed: another process
+  // compiling the same object at once never sees half of it.
+  let unique = "{processId()}-{digest}";
+  let source = joinPath(folder, "struck_rt-{unique}.c");
+  let partial = joinPath(folder, "struck_rt-{unique}.o.partial");
+
+  if (File.writeText(source, text) is .Err(error)) {
+    return Result.Err { error: toolFailure("couldn't write {source}: {ioMessage(error)}") };
+  }
+
+  let mut command = Command.new("clang").arg("-c");
+
+  for (let flag in flags) {
+    command = command.arg(flag);
+  }
+
+  command = command.arg("-o").arg(partial).arg(source);
+  let output = command.output();
+  let removedSource = File.remove(source);
+
+  if (output is .Err(error)) {
+    return Result.Err {
+      error: toolFailure("couldn't run `clang` ({ioMessage(error)}); install clang and put it on PATH");
+    };
+  }
+
+  let finished = Result.expect(move output, "the clang run was checked");
+
+  if (!finished.status.success()) {
+    let removedPartial = File.remove(partial);
+    let report = String.fromUtf8Lossy(finished.stderr);
+
+    return Result.Err {
+      error: toolFailure("compiling the runtime with {flagsText(flags)} failed:\n{report}");
+    };
+  }
+
+  if (File.rename(partial, object) is .Err(error)) {
+    return Result.Err { error: toolFailure("couldn't keep {object}: {ioMessage(error)}") };
+  }
+
+  return Result.Ok { value: (object, true) };
+}

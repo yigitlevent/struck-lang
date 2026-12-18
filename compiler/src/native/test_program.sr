@@ -1,0 +1,77 @@
+import llvm(emitTests);
+import native(compile, locator, prepareTests);
+import project:packages:strings(ioMessage);
+import target(defaultTarget);
+
+
+// A project's tests as one native program (05 §13.08): it runs the test
+// whose index `STRUCK_TEST` holds, so each test runs in a child process of
+// its own and a panic or a crash ends only that test.
+
+impl TestProgram = {
+  // Builds `tests`, functions of `checked`'s test modules, into one program
+  // at `-O1`, linking `link`'s files and libraries.
+  let build(checked: CheckedProject, tests: Vec<SymbolKey>, link: Link): Result<TestProgram, NativeError> {
+    let program = prepareTests(checked, tests) |> try;
+    let locate = locator(checked, program.module.files);
+    let emitted = emitTests(program.module, program.tests, move locate, defaultTarget());
+    let mut ir = String.new();
+
+    match (emitted) {
+      | Ok { value }  => { ir = value; }
+      | Err { error } => { return Result.Err { error: NativeError.Emit { message: error } }; }
+    };
+
+    let folder = Scratch.create() |> try;
+    let exe = folder.join("tests");
+    let mut options = BuildOptions.standard();
+    options.optimize = String.from("-O1");
+    options.link = link.clone();
+    compile(ir, program.imports, options, exe) |> try;
+    return Result.Ok { value: TestProgram { folder: folder; exe: exe } };
+  }
+
+  // Runs test `index`, the order `build` was given, in the folder `root`
+  // with the caller's environment; with the signal that stopped it, if one
+  // did.
+  let run(this, index: usize, root: str): Result<(NativeRun, Option<i32>), NativeError> {
+    let command = Command.new(this.exe).folder(root).env("STRUCK_TEST", "{index}");
+
+    return match (command.output()) {
+      | Ok { value } => {
+          finishedRun(value)
+        }
+      | Err { error } => {
+          Result.Err {
+            error: NativeError.Tool { message: "couldn't run {this.exe}: {ioMessage(error)}" };
+          }
+        }
+    };
+  }
+
+  // Removes the program's folder.
+  let remove(this): unit {
+    this.folder.remove();
+  }
+}
+
+// What a finished test run did, and the signal that stopped it, if one did.
+let finishedRun(output: Output): Result<(NativeRun, Option<i32>), NativeError> {
+  let mut status: Option<i32> = Option.None;
+  let mut signal: Option<i32> = Option.None;
+  let ended: View<ExitStatus> = output.status;
+
+  match (ended) {
+    | Exited { code }              => { status = Option.Some { value: code }; }
+    | Signaled { signal: stopped } => { signal = Option.Some { value: stopped }; }
+  };
+
+  let finished = NativeRun {
+    status: status;
+    stdout: String.fromUtf8Lossy(output.stdout);
+    stderr: String.fromUtf8Lossy(output.stderr);
+    changedFiles: Vec.new();
+  };
+
+  return Result.Ok { value: (finished, signal) };
+}

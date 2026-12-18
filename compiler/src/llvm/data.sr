@@ -1,0 +1,396 @@
+import ast(joinTexts);
+import ir:layout(irLayout);
+import ir:print(typeText);
+import llvm:types(bytesText, doubleBits, halfBits, hexText, intText, quote, typeKey);
+import project:packages:strings(textBytes);
+
+
+// The bytes of values: layouts, table columns, constants, copies, and the
+// discriminants and fields of records and unions.
+
+// Whether `codes` count from zero, so each is its variant's index.
+let codesAreIndices(codes: Vec<i128>): bool {
+  for (let at in 0..Vec.len(codes)) {
+    if (codes[at] != i128.fromLossy(at)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+// `tag`, an integer of `bits` bits, as an `i32`.
+let widenTag(mut body: LlvmBody, tag: String, bits: u32): String {
+  if (bits == 32) {
+    return tag.clone();
+  }
+
+  return body.value("zext i{bits} {tag} to i32");
+}
+
+// The index of the variant whose code is `tag`, found by comparing it with
+// each code.
+let indexOfCode(mut body: LlvmBody, tag: String, bits: u32, kind: IntKind, codes: Vec<i128>): String {
+  let mut index = String.from("0");
+
+  for (let at in 0..Vec.len(codes)) {
+    let code = intText(codes[at], kind);
+    let same = body.value("icmp eq i{bits} {tag}, {code}");
+    index = body.value("select i1 {same}, i32 {at}, i32 {index}");
+  }
+
+  return index;
+}
+
+// The variant an integer tag at `address` holds: its index, or the index of
+// the variant with its code.
+let integerDiscriminant(mut body: LlvmBody, address: str, kind: IntKind, codes: Option<Vec<i128>>): String {
+  let bits = kind.bits();
+  let tag = body.value("load i{bits}, ptr {address}");
+
+  if (codes is .Some(list)) {
+    // Codes that count from zero are the indices.
+    if (!codesAreIndices(list)) {
+      return indexOfCode(mut body, tag, bits, kind, list);
+    }
+  }
+
+  return widenTag(mut body, tag, bits);
+}
+
+// The variant a niche holds: `empty` when the pointer at `offset` is null.
+let nicheDiscriminant(mut body: LlvmBody, address: str, offset: u64, empty: u32, full: u32): String {
+  let at = body.offset(address, offset);
+  let pointer = body.value("load ptr, ptr {at}, align 1");
+  let isNull = body.value("icmp eq ptr {pointer}, null");
+
+  return body.value("select i1 {isNull}, i32 {empty}, i32 {full}");
+}
+
+// The types of the fields of a value of type `ty`, or of its variant
+// `variant`.
+let fieldTypesOf(module: IrModule, ty: IrType, variant: Option<u32>): Result<Vec<IrType>, String> {
+  let mut types: Vec<IrType> = Vec.new();
+
+  if (ty is .Tuple { elements }) {
+    if (Option.isNone(variant)) {
+      for (let element in elements) {
+        Vec.push(mut types, element.clone());
+      }
+
+      return Result.Ok { value: types };
+    }
+  }
+
+  if (ty is .Named { index }) {
+    if (Vec.get(module.types, usize.fromLossy(index)) is .Some(definition)) {
+      let kind: View<TypeDefKind> = definition.kind;
+
+      if (kind is .Record { fields }) {
+        if (Option.isNone(variant)) {
+          for (let field in fields) {
+            Vec.push(mut types, field.ty.clone());
+          }
+
+          return Result.Ok { value: types };
+        }
+      }
+
+      if (kind is .Union { variants }) {
+        if (variant is .Some(chosen)) {
+          let picked: View<Variant> = variants[usize.fromLossy(chosen)];
+
+          for (let field in picked.fields) {
+            Vec.push(mut types, field.ty.clone());
+          }
+
+          return Result.Ok { value: types };
+        }
+      }
+    }
+  }
+
+  let text = typeText(module, ty);
+  return Result.Err { error: "the fields of `{text}`" };
+}
+
+// The offsets of the fields of a value of type `ty` with `layout`, or of
+// its variant `variant`.
+let fieldOffsetsOf(module: IrModule, layout: Layout, ty: IrType, variant: Option<u32>): Result<Vec<u64>, String> {
+  let shape: View<LayoutShape> = layout.shape;
+
+  if (shape is .Fields { offsets }) {
+    if (Option.isNone(variant)) {
+      return Result.Ok { value: offsets.clone() };
+    }
+  }
+
+  if (shape is .Union { layout: form }) {
+    if (variant is .Some(chosen)) {
+      let mut offsets: Vec<u64> = Vec.new();
+
+      let picked: View<Vec<u64>> = form.variants[usize.fromLossy(chosen)];
+
+      for (let offset in picked) {
+        Vec.push(mut offsets, form.payloadOffset + offset);
+      }
+
+      return Result.Ok { value: offsets };
+    }
+  }
+
+  let text = typeText(module, ty);
+  return Result.Err { error: "the field offsets of `{text}`" };
+}
+
+impl Emitter = {
+  let layout(mut this, module: IrModule, ty: IrType): Result<Layout, String> {
+    if (UnorderedMap.get(this.layouts, typeKey(ty)) is .Some(known)) {
+      return Result.Ok { value: known.clone() };
+    }
+
+    let layout = irLayout(module, ty) |> try;
+    let _ = UnorderedMap.insert(mut this.layouts, typeKey(ty), layout.clone());
+    return Result.Ok { value: layout };
+  }
+
+  let needsDrop(this, module: IrModule, ty: IrType): bool { return module.needsDrop(ty); }
+
+  // The size and alignment of each column of a table of `row`, a
+  // record: one per field (02 §07.01).
+  let columns(mut this, module: IrModule, row: u32): Result<Vec<(IrType, u64, u64)>, String> {
+    let found = module.tableColumns(row);
+
+    if (Option.isNone(found)) {
+      return Result.Err { error: "a table whose row type %#{row} isn't a record" };
+    }
+
+    let columns = Option.unwrap(move found);
+    let mut types: Vec<IrType> = Vec.new();
+
+    for (let column in columns) {
+      Vec.push(mut types, column.ty.clone());
+    }
+
+    let mut result: Vec<(IrType, u64, u64)> = Vec.new();
+
+    for (let ty in types) {
+      let layout = this.layout(module, ty) |> try;
+      Vec.push(mut result, (ty.clone(), layout.size, Math.max(layout.align, 1)));
+    }
+
+    return Result.Ok { value: result };
+  }
+
+  // The constant the runtime lays a table of `row` out by: each
+  // column's size, then alignment. Its name and the column count.
+  let tableLayout(mut this, module: IrModule, row: u32): Result<(String, usize), String> {
+    if (UnorderedMap.get(this.rowLayouts, row) is .Some(known)) {
+      return Result.Ok { value: known.clone() };
+    }
+
+    let columns = this.columns(module, row) |> try;
+    let name = "@.t{row}";
+    let mut words: Vec<String> = Vec.new();
+
+    for (let entry in columns) {
+      if (entry is (ty, size, align)) {
+        Vec.push(mut words, "i64 {size}");
+        Vec.push(mut words, "i64 {align}");
+      }
+    }
+
+    let joined = joinTexts(words, ", ");
+    let count = Vec.len(words);
+    Vec.push(mut this.constants, "{name} = private unnamed_addr constant [{count} x i64] [{joined}]");
+    let found = (name.clone(), Vec.len(columns));
+    let _ = UnorderedMap.insert(mut this.rowLayouts, row, found.clone());
+    return Result.Ok { value: found };
+  }
+
+  // The address of column `column` in a table of `row` whose memory is
+  // at `memory` and holds `capacity` rows: each column starts where the
+  // one before ends, rounded up to its alignment (04 §11.02).
+  let columnAddress(mut this, module: IrModule, mut body: LlvmBody, row: u32, column: u32, memory: str, capacity: str): Result<String, String> {
+    let columns = this.columns(module, row) |> try;
+    let mut offset = String.from("0");
+    let mut at: usize = 0;
+
+    for (let entry in columns) {
+      if (entry is (ty, size, align)) {
+        if (align > 1) {
+          let mask = align - 1;
+          let up = body.value("add i64 {offset}, {mask}");
+          let negative = -i128.fromLossy(align);
+          offset = body.value("and i64 {up}, {negative}");
+        }
+
+        if (at == usize.fromLossy(column)) {
+          return Result.Ok {
+            value: body.value("getelementptr inbounds i8, ptr {memory}, i64 {offset}");
+          };
+        }
+
+        let bytes = body.value("mul i64 {capacity}, {size}");
+        offset = body.value("add i64 {offset}, {bytes}");
+      }
+
+      at += 1;
+    }
+
+    return Result.Err { error: "a table's row type has no column {column}" };
+  }
+
+  // A private byte array; returns its name.
+  let bytes(mut this, bytes: Slice<u8>): String {
+    let count = Vec.len(this.constants);
+    let name = "@.c{count}";
+    let length = Slice.len(bytes);
+    let text = bytesText(bytes);
+    Vec.push(mut this.constants, "{name} = private unnamed_addr constant [{length} x i8] {text}");
+    return name;
+  }
+
+  // A constant's value in LLVM's text.
+  let constant(mut this, constant: Constant): Result<String, String> {
+    if (constant is .Unit) {
+      return Result.Ok { value: String.from("zeroinitializer") };
+    }
+
+    if (constant is .Bool { value }) {
+      return Result.Ok { value: "{value}" };
+    }
+
+    if (constant is .Char { value }) {
+      return Result.Ok { value: "{u32.from(value)}" };
+    }
+
+    if (constant is .Int { value, kind }) {
+      return Result.Ok { value: intText(value, kind) };
+    }
+
+    if (constant is .Float { value, kind }) {
+      // LLVM writes `half` as its own bits and the other float types
+      // as the bits of a `double`.
+      if (kind == FloatKind.F16) {
+        let digits = hexText(u64.fromLossy(halfBits(value)), 4);
+        return Result.Ok { value: "0xH{digits}" };
+      }
+
+      let digits = hexText(doubleBits(value), 16);
+      return Result.Ok { value: "0x{digits}" };
+    }
+
+    if (constant is .Str { value }) {
+      let name = this.bytes(textBytes(value));
+      let length = String.len(value);
+      return Result.Ok { value: "\{ ptr {name}, i64 {length} }" };
+    }
+
+    if (constant is .Bytes { value }) {
+      return Result.Ok { value: bytesText(value) };
+    }
+
+    if (constant is .Function { symbol }) {
+      let quoted = quote(symbol);
+      return Result.Ok { value: "@{quoted}" };
+    }
+
+    return Result.Err { error: String.from("a constant of no kind") };
+  }
+
+  // Copies `size` bytes.
+  let copyValue(mut this, module: IrModule, mut body: LlvmBody, to: str, source: str, ty: IrType): Result<unit, String> {
+    let layout = this.layout(module, ty) |> try;
+    let size = layout.size;
+
+    if (size > 0) {
+      body.line("call void @llvm.memcpy.p0.p0.i64(ptr {to}, ptr {source}, i64 {size}, i1 false)");
+    }
+
+    return Result.Ok { value: () };
+  }
+
+  // Which variant the union of type `ty` at `address` holds: its index,
+  // an `i32`.
+  let discriminant(mut this, module: IrModule, mut body: LlvmBody, address: str, ty: IrType): Result<String, String> {
+    let layout = this.layout(module, ty) |> try;
+    let shape: View<LayoutShape> = layout.shape;
+
+    if (shape is .Union { layout: form }) {
+      let tag: View<Tag> = form.tag;
+
+      if (tag is .Int { kind, codes }) {
+        return Result.Ok { value: integerDiscriminant(mut body, address, kind, codes) };
+      }
+
+      if (tag is .Niche { offset, empty, full }) {
+        return Result.Ok { value: nicheDiscriminant(mut body, address, offset, empty, full) };
+      }
+
+      return Result.Ok { value: String.from("0") };
+    }
+
+    let text = typeText(module, ty);
+    return Result.Err { error: "the discriminant of `{text}`, which isn't a union" };
+  }
+
+  // Writes which variant the union of type `ty` at `address` holds.
+  let setVariant(mut this, module: IrModule, mut body: LlvmBody, address: str, ty: IrType, variant: u32): Result<unit, String> {
+    let layout = this.layout(module, ty) |> try;
+    let shape: View<LayoutShape> = layout.shape;
+
+    if (shape is .Union { layout: form }) {
+      let tag: View<Tag> = form.tag;
+
+      if (tag is .Int { kind, codes }) {
+        let mut value = i128.fromLossy(variant);
+
+        if (codes is .Some(list)) {
+          value = list[usize.fromLossy(variant)];
+        }
+
+        let bits = kind.bits();
+        let text = intText(value, kind);
+        body.line("store i{bits} {text}, ptr {address}");
+      }
+
+      if (tag is .Niche { offset, empty, full: _ }) {
+        if (variant == empty) {
+          let at = body.offset(address, offset);
+          body.line("store ptr null, ptr {at}, align 1");
+        }
+      }
+
+      return Result.Ok { value: () };
+    }
+
+    let text = typeText(module, ty);
+    return Result.Err { error: "a variant of `{text}`, which isn't a union" };
+  }
+
+  // The fields of a value of type `ty`, or of its variant `variant`:
+  // each one's type and offset from the value's start.
+  let fields(mut this, module: IrModule, ty: IrType, variant: Option<u32>): Result<Vec<(IrType, u64)>, String> {
+    let layout = this.layout(module, ty) |> try;
+    let types = fieldTypesOf(module, ty, variant) |> try;
+    let offsets = fieldOffsetsOf(module, layout, ty, variant) |> try;
+    let mut fields: Vec<(IrType, u64)> = Vec.new();
+    let count = shorter(Vec.len(types), Vec.len(offsets));
+
+    for (let at in 0..count) {
+      Vec.push(mut fields, (types[at].clone(), offsets[at]));
+    }
+
+    return Result.Ok { value: fields };
+  }
+}
+
+// The smaller of two counts.
+let shorter(a: usize, b: usize): usize {
+  if (a < b) {
+    return a;
+  }
+
+  return b;
+}

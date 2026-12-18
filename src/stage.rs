@@ -126,14 +126,11 @@ pub fn check_text(root: &Path) -> String {
     text
 }
 
-/// The IR of the project at `root` from its `main`, or from its exports
-/// when it has none, then the IR of its tests: each as lowered and after
-/// every pass, with what the verifier and the passes say.
-pub fn lower_text(root: &Path) -> String {
-    let project = match crate::project::load_project(root) {
-        Ok(project) => project,
-        Err(error) => return format!("error {} {error}\n", error.code()),
-    };
+/// A project ready to lower and its entry, `main` when it has one; the text
+/// of what stops it otherwise.
+fn lowered_input(root: &Path) -> Result<(CheckedProject, Option<&'static str>), String> {
+    let project = crate::project::load_project(root)
+        .map_err(|error| format!("error {} {error}\n", error.code()))?;
     let checked = crate::driver::check_project(project);
     let errors = checked
         .analysis
@@ -142,7 +139,7 @@ pub fn lower_text(root: &Path) -> String {
         .filter(|diagnostic| diagnostic.severity == Severity::Error)
         .count();
     if errors > 0 {
-        return format!("errors {errors}\n");
+        return Err(format!("errors {errors}\n"));
     }
     let has_main = checked
         .resolved
@@ -154,7 +151,17 @@ pub fn lower_text(root: &Path) -> String {
             matches!(&declaration.kind, crate::ast::DeclarationKind::Function(function)
                 if function.name == "main")
         });
-    let entry = has_main.then_some("main");
+    Ok((checked, has_main.then_some("main")))
+}
+
+/// The IR of the project at `root` from its `main`, or from its exports
+/// when it has none, then the IR of its tests: each as lowered and after
+/// every pass, with what the verifier and the passes say.
+pub fn lower_text(root: &Path) -> String {
+    let (checked, entry) = match lowered_input(root) {
+        Ok(input) => input,
+        Err(text) => return text,
+    };
     let mut text = String::new();
     program_text(
         &mut text,
@@ -168,6 +175,63 @@ pub fn lower_text(root: &Path) -> String {
             "tests",
             crate::lower::lower_tests(&checked, &tests),
         );
+    }
+    text
+}
+
+/// The LLVM text of the project at `root` from its `main`, or from its
+/// exports when it has none, before and after the IR passes, then that of
+/// its tests.
+pub fn llvm_text(root: &Path) -> String {
+    let (checked, entry) = match lowered_input(root) {
+        Ok(input) => input,
+        Err(text) => return text,
+    };
+    let mut text = String::new();
+    for (name, optimized) in [("program", false), ("optimized", true)] {
+        match crate::native::stage_ir(&checked, entry, optimized) {
+            Ok(ir) => write!(text, "{name}\n{ir}").unwrap(),
+            Err(error) => writeln!(text, "{name} error {error}").unwrap(),
+        }
+    }
+    let tests = test_keys(&checked);
+    if !tests.is_empty() {
+        match crate::native::stage_tests_ir(&checked, &tests) {
+            Ok(ir) => write!(text, "tests\n{ir}").unwrap(),
+            Err(error) => writeln!(text, "tests error {error}").unwrap(),
+        }
+    }
+    text
+}
+
+/// What the project at `root`'s `main` does when built at `-O2` and run:
+/// its exit status, or the signal that stopped it, and its output.
+pub fn native_text(root: &Path) -> String {
+    let (checked, entry) = match lowered_input(root) {
+        Ok(input) => input,
+        Err(text) => return text,
+    };
+    if entry.is_none() {
+        return "no main\n".to_owned();
+    }
+    let run = match crate::native::build_and_run(&checked, "main", "-O2", None) {
+        Ok(run) => run,
+        Err(error) => return format!("error {error}\n"),
+    };
+    let mut text = match run.status {
+        Some(code) => format!("status {code}\n"),
+        None => "signal\n".to_owned(),
+    };
+    // A program that prints its own path names its scratch folder, which
+    // differs on every run.
+    let stdout = if run.stdout.contains("/struck-native-") {
+        "(names its scratch folder)"
+    } else {
+        run.stdout.as_str()
+    };
+    write!(text, "stdout\n{stdout}\nstderr\n{}\n", run.stderr).unwrap();
+    for (path, contents) in &run.changed_files {
+        write!(text, "file {path}\n{contents}\n").unwrap();
     }
     text
 }

@@ -204,3 +204,96 @@ fn accepts_the_tag_as_the_discriminant_when_codes_count_from_zero() {
         .unwrap();
     assert!(!body.contains("select"), "no select chain in:\n{body}");
 }
+
+mod sweep {
+    use crate::driver::on_large_stack;
+    use crate::driver::stage_compare::{
+        compare_projects, missing_counterparts, project_inputs, struck_compiler,
+    };
+    use crate::test_support::TempProject;
+
+    /// Every project the harness reads, and the programs of the lowering
+    /// goldens, kept alive while the comparison runs.
+    fn roots() -> (Vec<std::path::PathBuf>, Vec<TempProject>) {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ir/source");
+        let mut projects = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|ext| ext == "sr") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                let schema = std::fs::read_to_string(path.with_extension("srd"));
+                projects.push(match schema {
+                    Ok(schema) => TempProject::with_files("llvm", &schema, &text),
+                    Err(_) => TempProject::with_source("llvm", &text),
+                });
+            }
+        }
+        let mut roots = project_inputs();
+        roots.extend(projects.iter().map(|project| project.path().to_owned()));
+        (roots, projects)
+    }
+
+    /// Every test of the LLVM text and the native build has a counterpart
+    /// or a named replacement in `compiler/tests/llvm.tests.sr` (04
+    /// §11.01.01).
+    #[test]
+    fn accepts_a_struck_counterpart_of_every_llvm_and_native_test() {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let struck =
+            std::fs::read_to_string(manifest.join("compiler/tests/llvm.tests.sr")).unwrap();
+        let mut rust = vec![std::fs::read_to_string(manifest.join("src/llvm/tests.rs")).unwrap()];
+        for entry in std::fs::read_dir(manifest.join("src/native/tests")).unwrap() {
+            rust.push(std::fs::read_to_string(entry.unwrap().path()).unwrap());
+        }
+        let rust: Vec<&str> = rust.iter().map(String::as_str).collect();
+        let missing = missing_counterparts(&rust, &[&struck]);
+        assert!(
+            missing.is_empty(),
+            "tests with no Struck counterpart: {missing:?}"
+        );
+    }
+
+    /// The Struck LLVM text of `compiler/` is this one's, before and after
+    /// the IR passes and for the tests, on every project the harness reads
+    /// and on the programs of the lowering goldens (04 §11.01.01).
+    #[test]
+    fn accepts_the_struck_llvm_text_equal_to_this_one() {
+        let Some(compiler) = struck_compiler() else {
+            return;
+        };
+        let (roots, _projects) = roots();
+        let failures = compare_projects(&compiler.path, "llvm", &roots, |root| {
+            on_large_stack(|| crate::stage::llvm_text(root))
+        });
+        assert!(
+            failures.is_empty(),
+            "the Struck LLVM text differs on {} of {} projects:\n{}",
+            failures.len(),
+            roots.len(),
+            failures.join("\n")
+        );
+    }
+
+    /// A program the Struck compiler builds runs as this one's does, `main`
+    /// at `-O2`, on the same projects (04 §11.01.01).
+    #[test]
+    fn accepts_the_struck_native_runs_equal_to_these() {
+        let Some(compiler) = struck_compiler() else {
+            return;
+        };
+        if !crate::native::clang_available() {
+            return;
+        }
+        let (roots, _projects) = roots();
+        let failures = compare_projects(&compiler.path, "native", &roots, |root| {
+            on_large_stack(|| crate::stage::native_text(root))
+        });
+        assert!(
+            failures.is_empty(),
+            "the Struck native runs differ on {} of {} projects:\n{}",
+            failures.len(),
+            roots.len(),
+            failures.join("\n")
+        );
+    }
+}
