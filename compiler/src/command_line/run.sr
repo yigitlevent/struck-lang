@@ -1,0 +1,137 @@
+// `struck run`: a script from the nearest `struck.json`.
+
+import command_line:check(render);
+import project:manifest(manifestFile, parseManifest);
+
+
+export let runScript(script: str, arguments: Vec<String>): i32 {
+  let start = match (Directory.current()) {
+    | Ok { value } => { value }
+    | Err { error } => {
+        Console.error("struck run: can't read the working directory: {error}");
+        return 1;
+      }
+  };
+
+  let .Some(root) = nearestManifest(start.clone()) else {
+    Console.error("struck run: no `{manifestFile()}` in `{start.text}` or above it; `struck init <name>` makes a project");
+    return 1;
+  };
+
+  let file = root.join(manifestFile());
+
+  let text = match (File.readText(file.text)) {
+    | Ok { value } => { value }
+    | Err { error } => {
+        Console.error("struck run: can't read `{file.text}`: {error}");
+        return 1;
+      }
+  };
+
+  let manifest = match (parseManifest(text)) {
+    | Ok { value } => { value }
+    | Err { error } => {
+        for (let diagnostic in error) {
+          Console.error(render(root.text.clone(), diagnostic));
+        }
+
+        return 1;
+      }
+  };
+
+  let .Some(command) = commandOf(manifest.scripts, script) else {
+    Console.error("struck run: `{manifestFile()}` has no script `{script}`; {known(manifest.scripts)}");
+    return 1;
+  };
+
+  // `"$@"` appends the arguments to the command as separate words, each
+  // exactly as given; `sh` is `$0`.
+  let mut process = Command.new("sh").arg("-c").arg("{command} \"$@\"").arg("sh");
+
+  for (let argument in arguments) {
+    process = process.arg(argument);
+  }
+
+  process = process.folder(root.text);
+
+  return match (process.status()) {
+    | Ok { value } => { exitCode(value) }
+    | Err { error } => {
+        Console.error("struck run: can't start `sh`: {error}");
+        1
+      }
+  };
+}
+
+// The command of the script `name`.
+let commandOf(scripts: Vec<(String, String)>, name: str): Option<String> {
+  for (let entry in scripts) {
+    if (entry is (scriptName, command) && scriptName == name) {
+      return Option.Some { value: command.clone() };
+    }
+  }
+
+  return Option.None;
+}
+
+// What the manifest has, for the message of a missing script.
+let known(scripts: Vec<(String, String)>): String {
+  let mut names: Vec<String> = Vec.new();
+
+  for (let entry in scripts) {
+    if (entry is (name, command)) {
+      Vec.push(mut names, name.clone());
+    }
+  }
+
+  if (Vec.len(names) == 0) {
+    return String.from("it has none");
+  }
+
+  Vec.sort(mut names);
+  let mut text = String.from("it has ");
+
+  for (let index in 0..Vec.len(names)) {
+    if (index > 0) {
+      String.push(mut text, ", ");
+    }
+
+    String.push(mut text, names[index]);
+  }
+
+  return text;
+}
+
+// The directory of the nearest `struck.json`, from `start` upward.
+let nearestManifest(start: Path): Option<Path> {
+  let mut directory = start.clone();
+  let mut searching = true;
+
+  while (searching) {
+    let candidate = directory.join(manifestFile());
+
+    if (File.exists(candidate.text)) {
+      return Option.Some { value: directory.clone() };
+    }
+
+    let parent = directory.parent();
+
+    if (parent is .Some(next)) {
+      directory = next.clone();
+    }
+    else {
+      searching = false;
+    }
+  }
+
+  return Option.None;
+}
+
+// The script's exit code; 128 plus the signal when a signal ended it, as a
+// shell reports it.
+let exitCode(status: ExitStatus): i32 {
+  return match (status) {
+    | Exited { code } => { if (code >= 0 && code <= 255) { code } else { 1 } }
+    | Signaled { signal } => { if (128 + signal <= 255) { 128 + signal } else { 1 } }
+  };
+}

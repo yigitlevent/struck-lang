@@ -1,0 +1,362 @@
+// `struck inspect graph`: SAI `symbol.graph` with every page joined, as
+// SAI's JSON or as `dot` (05 §13.04 "Symbol graph").
+import command_line(projectRoot, usageError, writeStdout);
+import project:packages:strings(joinPath, joinStrings, stripPrefix, stripSuffix);
+import project:path(normalizeSourcePath);
+import sai(maximumMaxBytes, maximumMaxItems, saiError);
+
+
+export let runGraph(arguments: GraphArgs): i32 {
+  let root = match (projectRoot(arguments.root.clone(), "inspect graph")) {
+    | Ok { value } => { value }
+    | Err { error } => { return error; }
+  };
+
+  let sai = Sai.newest(root.clone());
+  let mut target: GraphTarget = GraphTarget.Project;
+
+  if (arguments.target is .Some(text)) {
+    match (targetOf(sai, root, text)) {
+      | Ok { value } => { target = value; }
+      | Err { error } => {
+          Console.error("struck inspect graph: {error}");
+          return usageError();
+        }
+    };
+  }
+
+  let result = match (whole(sai, arguments, target)) {
+    | Ok { value } => { value }
+    | Err { error } => {
+        Console.error("struck inspect graph: {error}");
+        return usageError();
+      }
+  };
+
+  if (arguments.format == Format.Dot) {
+    writeStdout(dot(result.edges));
+    return 0;
+  }
+
+  match (result.toJson().write()) {
+    | Ok { value } => { writeStdout("{value}\n"); }
+    | Err { error: _ } => {
+        Console.error("struck inspect graph: the result holds a number JSON can't write");
+        return 1;
+      }
+  };
+
+  return 0;
+}
+
+let edgeKind(edge: EdgeArg): EdgeKind {
+  return match (edge) {
+    | Call => { EdgeKind.Call }
+    | Value => { EdgeKind.Value }
+    | TypeUse => { EdgeKind.TypeUse }
+    | Field => { EdgeKind.Field }
+    | Implements => { EdgeKind.Implements }
+    | Variant => { EdgeKind.Variant }
+    | Instantiation => { EdgeKind.Instantiation }
+    | Import => { EdgeKind.Import }
+  };
+}
+
+let directionOf(direction: DirectionArg): Direction {
+  return match (direction) {
+    | In => { Direction.In }
+    | Out => { Direction.Out }
+    | Both => { Direction.Both }
+  };
+}
+
+// `text` with each `old` replaced by `to`.
+let replaceText(text: str, old: str, to: str): String {
+  return String.from(text).replace(old, to);
+}
+
+// The module a source path of the project belongs to, as `a:b`.
+let moduleOf(path: str): Option<String> {
+  let mut rest: Option<str> = stripPrefix(path, "src/");
+
+  if (Option.isNone(rest)) {
+    rest = stripPrefix(path, "types/");
+  }
+
+  let .Some(inside) = rest else { return Option.None; };
+  let mut name: Option<str> = stripSuffix(inside, ".sr");
+
+  if (Option.isNone(name)) {
+    name = stripSuffix(inside, ".srd");
+  }
+
+  let .Some(bare) = name else { return Option.None; };
+  return Option.Some { value: replaceText(bare, "/", ":") };
+}
+
+// The offset of the last `byte` in `text`.
+let lastIndexOf(text: str, byte: u8): Option<usize> {
+  let mut found: Option<usize> = Option.None;
+  let mut index: usize = 0;
+
+  for (let current in String.bytes(text)) {
+    if (current == byte) {
+      found = Option.Some { value: index };
+    }
+
+    index = index + 1;
+  }
+
+  return found;
+}
+
+// What the command's argument names: a folder is the project, a file its
+// module, anything else a symbol, `module:name` or a bare name the project
+// declares once.
+export let targetOf(sai: Sai, root: str, target: str): Result<GraphTarget, String> {
+  let path = joinPath(root, target);
+
+  if (Directory.exists(path)) {
+    return Result.Ok(GraphTarget.Project);
+  }
+
+  if (File.exists(path)) {
+    let invalid = "`{target}` is not a source file of the project";
+
+    let relative = match (normalizeSourcePath(target)) {
+      | Ok { value } => { value }
+      | Err { error: _ } => { return Result.Err(invalid.clone()); }
+    };
+
+    let .Some(module) = moduleOf(relative) else { return Result.Err(invalid.clone()); };
+    return Result.Ok(GraphTarget.Module { name: module });
+  }
+
+  let mut module: Option<String> = Option.None;
+  let mut name = String.from(target);
+
+  if (lastIndexOf(target, b':') is .Some(colon)) {
+    module = Option.Some { value: String.from(Option.unwrap(target.slice(0, colon))) };
+    name = String.from(Option.unwrap(target.slice(colon + 1, String.len(target))));
+  }
+
+  let mut last = name.clone();
+
+  for (let part in String.split(name, ".")) {
+    last = String.from(part);
+  }
+
+  let unique = search(sai, module, name, last) |> try;
+
+  if (Vec.len(unique) == 1) {
+    if (Vec.get(unique, 0) is .Some(only)) {
+      return Result.Ok(GraphTarget.Symbol { symbol: only.clone() });
+    }
+  }
+
+  if (Vec.len(unique) == 0) {
+    return Result.Err("no symbol `{target}` in the project");
+  }
+
+  return Result.Err("`{target}` names {Vec.len(unique)} symbols; write it as `module:name`");
+}
+
+// The project's symbols named `name` (found by `last`, its last part), in
+// `module` when one is given, by module then name, each once.
+let search(sai: Sai, module: Option<String>, name: str, last: String): Result<Vec<SymbolRef>, String> {
+  let request = SaiRequest.SymbolSearch {
+    params: SymbolSearchParams {
+      query: last.clone();
+      limit: Option.Some { value: maximumMaxItems() };
+      sources: Option.None;
+    };
+  };
+
+  let response: SaiResponse = match (sai.call(move request)) {
+    | Ok { value } => { value }
+    | Err { error } => { return Result.Err(saiError(error)); }
+  };
+
+  let mut matching: Vec<SymbolRef> = Vec.new();
+
+  if (response is .SymbolSearch(found)) {
+    for (let item in found.symbols) {
+      if (askedFor(item, module, name) is .Some(symbol)) {
+        Vec.push(mut matching, symbol.clone());
+      }
+    }
+  }
+
+  Vec.sortBy(mut matching, (symbol) => (symbol.module.clone(), symbol.name.clone()));
+  let mut unique: Vec<SymbolRef> = Vec.new();
+
+  for (let symbol in matching) {
+    if (!repeats(unique, symbol)) {
+      Vec.push(mut unique, symbol.clone());
+    }
+  }
+
+  return Result.Ok(unique);
+}
+
+// Whether the last of `kept` is `symbol`.
+let repeats(kept: Vec<SymbolRef>, symbol: SymbolRef): bool {
+  if (Vec.len(kept) == 0) {
+    return false;
+  }
+
+  if (Vec.get(kept, Vec.len(kept) - 1) is .Some(before)) {
+    return before.module == symbol.module && before.name == symbol.name && before.kind == symbol.kind;
+  }
+
+  return false;
+}
+
+// The symbol a search found, when it is the one asked for.
+let askedFor(found: FoundSymbol, module: Option<String>, name: str): Option<SymbolRef> {
+  let .Some(symbol) = symbolOf(found) else { return Option.None; };
+
+  if (named(symbol, module, name)) {
+    return Option.Some { value: symbol };
+  }
+
+  return Option.None;
+}
+
+// Whether the symbol is `name`, in `module` when one is given.
+let named(symbol: SymbolRef, module: Option<String>, name: str): bool {
+  if (symbol.name != name) {
+    return false;
+  }
+
+  if (module is .Some(wanted)) {
+    return wanted == symbol.module;
+  }
+
+  return true;
+}
+
+// The symbol a search found, as SAI names it.
+let symbolOf(found: FoundSymbol): Option<SymbolRef> {
+  let .Some(module) = moduleOf(found.nameRange.path) else { return Option.None; };
+  let mut kind: SemanticSymbolKind = SemanticSymbolKind.Type;
+
+  match (found.kind) {
+    | Type => { kind = SemanticSymbolKind.Type; }
+    | Function => { kind = SemanticSymbolKind.Function; }
+    | Value => { kind = SemanticSymbolKind.Value; }
+    | Method => { kind = SemanticSymbolKind.Method; }
+    | Variant => { kind = SemanticSymbolKind.Variant; }
+    | Trait => { kind = SemanticSymbolKind.Trait; }
+    | Local => { return Option.None; }
+    | Field => { return Option.None; }
+    | Test => { return Option.None; }
+  };
+
+  let mut name = found.name.clone();
+
+  if (found.container is .Some(container)) {
+    name = "{container}.{found.name}";
+  }
+
+  return Option.Some { value: SymbolRef { module: module; name: name; kind: kind } };
+}
+
+// One page of the graph.
+let page(sai: Sai, arguments: GraphArgs, target: GraphTarget, continuation: Option<String>): Result<SymbolGraphResult, String> {
+  let mut edges: Option<Vec<EdgeKind>> = Option.None;
+
+  if (Vec.len(arguments.edges) > 0) {
+    let mut kinds: Vec<EdgeKind> = Vec.new();
+
+    for (let edge in arguments.edges) {
+      Vec.push(mut kinds, edgeKind(edge));
+    }
+
+    edges = Option.Some { value: kinds };
+  }
+
+  let mut direction: Option<Direction> = Option.None;
+
+  if (arguments.direction is .Some(chosen)) {
+    direction = Option.Some { value: directionOf(chosen) };
+  }
+
+  let mut symbol: Option<SymbolRef> = Option.None;
+  let mut module = arguments.module.clone();
+
+  match (target) {
+    | Project => {}
+    | Module { name } => { module = Option.Some { value: name.clone() }; }
+    | Symbol { symbol: chosen } => { symbol = Option.Some { value: chosen.clone() }; }
+  };
+
+  let request = SaiRequest.SymbolGraph {
+    params: SymbolGraphParams {
+      symbol: symbol;
+      module: module;
+      depth: arguments.depth;
+      direction: direction;
+      edges: edges;
+      sources: Option.None;
+      outputBudget: Option.Some {
+        value: OutputBudgetRequest {
+          maxBytes: Option.Some { value: maximumMaxBytes() };
+          maxItems: Option.Some { value: maximumMaxItems() };
+        };
+      };
+      continuation: continuation.clone();
+      expectedSnapshot: Option.None;
+    };
+  };
+
+  let response: SaiResponse = match (sai.call(move request)) {
+    | Ok { value } => { value }
+    | Err { error } => { return Result.Err(saiError(error)); }
+  };
+
+  let .SymbolGraph { result } = response else {
+    return Result.Err(String.from("SAI answered another method"));
+  };
+
+  return Result.Ok(result);
+}
+
+// The graph with every page joined.
+let whole(sai: Sai, arguments: GraphArgs, target: GraphTarget): Result<SymbolGraphResult, String> {
+  let mut result = page(sai, arguments, target.clone(), Option.None) |> try;
+  let mut next = result.meta.continuation.clone();
+
+  while (Option.isSome(next)) {
+    let mut more = page(sai, arguments, target.clone(), next.clone()) |> try;
+    next = more.meta.continuation.clone();
+    Vec.extend(mut result.edges, Mem.replace(mut more.edges, Vec.new()));
+    result.meta = Mem.replace(mut more.meta, ResultMeta { truncated: false; continuation: Option.None; snapshot: Option.None });
+  }
+
+  return Result.Ok(result);
+}
+
+let quote(text: str): String {
+  let slashed = replaceText(text, "\\", "\\\\");
+  let escaped = replaceText(slashed, "\"", "\\\"");
+  return "\"{escaped}\"";
+}
+
+// The edges as a Graphviz `digraph`.
+let dot(edges: Vec<GraphEdge>): String {
+  let mut text = String.from("digraph struck \{\n");
+
+  for (let edge in edges) {
+    let mut label = String.from(edge.kind.name());
+
+    if (edge.label is .Some(extra)) {
+      label = "{label} {extra}";
+    }
+
+    String.push(mut text, "  {quote(edge.source.label())} -> {quote(edge.destination.label())} [label={quote(label)}];\n");
+  }
+
+  String.push(mut text, "}\n");
+  return text;
+}

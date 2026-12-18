@@ -249,6 +249,19 @@ test "rejectsElidingABoxInAFunctionThatCallsItself" {
   assert(fates[0].contains("call itself"));
 }
 
+// The functions on a call cycle: directly, through each other, through a
+// function value whose address is taken, and through a destructor.
+test "acceptsTheFunctionsThatMayCallThemselves" {
+  let module = parsed("file \"src/main.sr\"\ntype %main.T = record \{ x: i32 } drop @_S.main.dropT\nfn @_S.main.own() -> unit \{\nbb0:\n  call @_S.main.own() then bb1\nbb1:\n  return const unit\n}\nfn @_S.main.ping() -> unit \{\nbb0:\n  call @_S.main.pong() then bb1\nbb1:\n  return const unit\n}\nfn @_S.main.pong() -> unit \{\nbb0:\n  call @_S.main.ping() then bb1\nbb1:\n  return const unit\n}\nfn @_S.main.value() -> unit \{\n  let _0: fn() -> unit\nbb0:\n  _0 = const fn @_S.main.value\n  call indirect copy _0() then bb1\nbb1:\n  return const unit\n}\nfn @_S.main.dropT(_0: %main.T \"t\") -> unit \{\n  let _1: %main.T\nbb0:\n  drop _1\n  return const unit\n}\nfn @_S.main.leaf() -> unit \{\nbb0:\n  call @_S.main.own() then bb1\nbb1:\n  return const unit\n}\n");
+  let recursive = mayRecurse(module);
+  assert(UnorderedSet.len(recursive) == 5);
+  assert(UnorderedSet.contains(recursive, String.from("_S.main.own")));
+  assert(UnorderedSet.contains(recursive, String.from("_S.main.ping")));
+  assert(UnorderedSet.contains(recursive, String.from("_S.main.pong")));
+  assert(UnorderedSet.contains(recursive, String.from("_S.main.value")));
+  assert(UnorderedSet.contains(recursive, String.from("_S.main.dropT")));
+}
+
 // ----- elide on lowered programs ---------------------------------------
 
 let elided(source: str): (IrModule, Vec<Remark>) {

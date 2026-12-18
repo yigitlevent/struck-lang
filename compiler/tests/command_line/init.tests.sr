@@ -1,0 +1,289 @@
+import command_line:tests(collect, human);
+import command_line:test_helpers(defaultOptions);
+import driver(checkProject);
+import driver:test_helpers(freshRoot, writeFile);
+import format(format);
+import project:manifest(parseManifest);
+import project:packages(compilerLine, compilerVersion);
+import project:scan(loadProject);
+
+
+// `struck init` (05 §14.01.01).
+
+// The `struck-types` (1), `struck` (2) and `struck-tests` (3) code blocks of
+// a Markdown text, each with its kind, in order.
+let guideBlockList(markdown: str): Vec<(u8, String)> {
+  let mut blocks: Vec<(u8, String)> = Vec.new();
+  let mut text = String.new();
+  // 0 outside a block, then the kind of the block.
+  let mut current: u8 = 0;
+
+  for (let line in String.lines(markdown)) {
+    let trimmed = line.trimEnd();
+
+    if (current == 0) {
+      if (trimmed == "```struck-types") {
+        current = 1;
+      }
+      else if (trimmed == "```struck") {
+        current = 2;
+      }
+      else if (trimmed == "```struck-tests") {
+        current = 3;
+      }
+    }
+    else if (trimmed == "```") {
+      Vec.push(mut blocks, (current, Mem.replace(mut text, String.new())));
+      current = 0;
+    }
+    else {
+      String.push(mut text, line);
+      String.push(mut text, "\n");
+    }
+  }
+
+  return blocks;
+}
+
+// The blocks of each kind joined in order: types, code and tests.
+let guideBlocks(markdown: str): (String, String, String) {
+  let mut types = String.new();
+  let mut code = String.new();
+  let mut tests = String.new();
+  let blocks = guideBlockList(markdown);
+
+  for (let block in blocks) {
+    if (block is (kind, text)) {
+      if (kind == 1) {
+        String.push(mut types, text);
+      }
+      else if (kind == 2) {
+        String.push(mut code, text);
+      }
+      else {
+        String.push(mut tests, text);
+      }
+    }
+  }
+
+  return (types, code, tests);
+}
+
+// Writes the text files of `entries` below `root`; the icons are left out.
+let writeEntries(root: str, entries: Vec<(String, Vec<u8>)>): unit {
+  for (let entry in entries) {
+    if (entry is (path, bytes)) {
+      if (!path.startsWith("assets/")) {
+        writeFile(root, path, String.fromUtf8Lossy(bytes));
+      }
+    }
+  }
+}
+
+// `path` below `root`.
+let fileAt(root: str, path: str): String {
+  return Path.of(root).join(path).text.clone();
+}
+
+// The text of the file at `path` in `entries`.
+let entryText(entries: Vec<(String, Vec<u8>)>, path: str): Option<String> {
+  for (let entry in entries) {
+    if (entry is (name, bytes) && name == path) {
+      return Option.Some { value: String.fromUtf8Lossy(bytes) };
+    }
+  }
+
+  return Option.None;
+}
+
+// The report line of `struck test` for the project at `root`.
+let testSummary(root: str): String {
+  let report = Result.expect(collect(root, Option.None, defaultOptions()), "the project checks");
+  assert(report.exitCode() == 0);
+  return human(report);
+}
+
+let sameBytes(read: Vec<u8>, built: Slice<u8>): bool {
+  if (Vec.len(read) != Slice.len(built)) {
+    return false;
+  }
+
+  for (let index in 0..Vec.len(read)) {
+    if (Slice.get(built, index) is .Some(byte) && byte != read[index]) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+test "acceptsEveryCodeBlockOfTheAgentsTemplate" {
+  let guide = agentsGuide("demo");
+  let (types, code, tests) = guideBlocks(guide);
+  assert(types.contains("type Shape") && code.contains("match") && tests.contains("assert"));
+  let root = freshRoot("command-line-agents-template");
+  writeFile(root, "types/main.srd", types);
+  writeFile(root, "src/main.sr", code);
+  writeFile(root, "tests/main.tests.sr", tests);
+  let loaded = Result.expect(loadProject(root), "loads");
+  let checked = checkProject(move loaded);
+  assert(Vec.len(checked.analysis.diagnostics) == 0);
+  assert(testSummary(root).endsWith("ran 2 · failed 0 · not run 0\n"));
+}
+
+test "acceptsTheInitFilesWithTheirTestsPassing" {
+  let root = freshRoot("command-line-init-files");
+  writeEntries(root, files("demo"));
+  assert(testSummary(root).endsWith("ran 1 · failed 0 · not run 0\n"));
+}
+
+test "acceptsTheGeneratedManifest" {
+  let entries = files("demo");
+  let manifest = Option.unwrap(entryText(entries, "struck.json"));
+  let parsed = match (parseManifest(manifest)) {
+    | Ok { value } => { value }
+    | Err { error } => { panic("the manifest validates") }
+  };
+
+  assert(parsed.name == "demo");
+  assert(parsed.kind == ProjectKind.Binary);
+  let mut hasCheck = false;
+  let mut start: Option<String> = Option.None;
+
+  for (let script in parsed.scripts) {
+    if (script is (name, command)) {
+      if (name == "check") {
+        hasCheck = true;
+      }
+
+      if (name == "start") {
+        start = Option.Some { value: command.clone() };
+      }
+    }
+  }
+
+  assert(hasCheck);
+  assert(start == Option.Some { value: String.from("struck build && ./.out/x86_64-unknown-linux-gnu/debug/demo") });
+  let guide = agentsGuide("demo");
+  assert(guide.startsWith("# demo — agent guide") && !guide.contains("\{\{"));
+}
+
+test "acceptsTheInitFilesAndAgentsExamplesFormatted" {
+  let mut sources: Vec<(String, String)> = Vec.new();
+
+  let generated = files("demo");
+
+  for (let entry in generated) {
+    if (entry is (path, bytes) && (path.endsWith(".sr") || path.endsWith(".srd"))) {
+      Vec.push(mut sources, (path.clone(), String.fromUtf8Lossy(bytes)));
+    }
+  }
+
+  // Each code block on its own, as `struck fmt` lays out a file.
+  let blocks = guideBlockList(agentsGuide("demo"));
+
+  for (let block in blocks) {
+    if (block is (kind, text)) {
+      let path = if (kind == 1) { "types/main.srd" } else if (kind == 2) { "src/main.sr" } else { "tests/main.tests.sr" };
+      Vec.push(mut sources, (String.from(path), text.clone()));
+    }
+  }
+
+  assert(Vec.len(sources) > 4);
+
+  for (let entry in sources) {
+    if (entry is (path, text)) {
+      let source = Result.expect(SourceFile.new(path.clone(), text.clone()), "small");
+
+      match (format(source)) {
+        | Ok { value } => {
+            assert(value == text.clone());
+          }
+        | Err { error } => {
+            panic("{path} is not formatted");
+          }
+      };
+    }
+  }
+}
+
+// 05 §14.01.01: a new project has `assets/` with the Struck icon, from
+// `branding/`, and an empty `assets` field, so it checks clean.
+test "acceptsANewProjectWithAnAssetsFolder" {
+  let root = fileAt(freshRoot("command-line-init-assets"), "demo");
+  assert(Result.isOk(write(root, files("demo"))));
+  let svg = Result.expect(File.readBytes(fileAt(root, "assets/struck.svg")), "the file is there");
+  let png = Result.expect(File.readBytes(fileAt(root, "assets/struck.png")), "the file is there");
+  assert(Vec.len(svg) > 0 && sameBytes(svg, Asset.bytes("branding/struck.svg")));
+  assert(Vec.len(png) > 0 && sameBytes(png, Asset.bytes("branding/struck.png")));
+  let manifest = Result.expect(File.readText(fileAt(root, "struck.json")), "text");
+  let parsed = match (parseManifest(manifest)) {
+    | Ok { value } => { value }
+    | Err { error } => { panic("the manifest validates") }
+  };
+
+  assert(Vec.len(parsed.assets) == 0);
+  assert(manifest.contains("\"assets\": \{}"));
+  let loaded = Result.expect(loadProject(root), "loads");
+  let checked = checkProject(move loaded);
+  assert(Vec.len(checked.analysis.diagnostics) == 0);
+}
+
+// 05 §14.01.01: `--kind library` writes a library with no `main` and no
+// `start` script, which checks and tests clean.
+test "acceptsALibraryInitThatChecksAndTestsClean" {
+  let root = fileAt(freshRoot("command-line-init-library"), "shapes");
+  assert(Result.isOk(write(root, filesOf("shapes", InitKind.Library, false))));
+  let manifest = Result.expect(File.readText(fileAt(root, "struck.json")), "a manifest");
+  let parsed = match (parseManifest(manifest)) {
+    | Ok { value } => { value }
+    | Err { error } => { panic("the manifest validates") }
+  };
+
+  assert(parsed.kind == ProjectKind.Library);
+
+  for (let script in parsed.scripts) {
+    if (script is (name, command)) {
+      assert(name != "start");
+    }
+  }
+
+  assert(!File.exists(fileAt(root, "src/main.sr")));
+  assert(!Directory.exists(fileAt(root, ".github")));
+  let loaded = Result.expect(loadProject(root), "loads");
+  let checked = checkProject(move loaded);
+  assert(Vec.len(checked.analysis.diagnostics) == 0);
+  assert(testSummary(root).endsWith("ran 1 · failed 0 · not run 0\n"));
+}
+
+// 05 §14.01.01: both kinds state the running compiler's line in `struck`.
+test "acceptsTheRunningCompilerLineInEachKind" {
+  let kinds: Array<InitKind, 2> = [InitKind.Binary, InitKind.Library];
+
+  for (let kind in kinds) {
+    let entries = filesOf("demo", kind, false);
+    let mut manifest = String.new();
+
+    if (entries[0] is (path, bytes)) {
+      manifest = String.fromUtf8Lossy(bytes);
+    }
+
+    let parsed = match (parseManifest(manifest)) {
+      | Ok { value } => { value }
+      | Err { error } => { panic("the manifest validates") }
+    };
+
+    assert(parsed.struckLine is .Some((line, range)) && line == compilerLine());
+  }
+}
+
+// 05 §14.01.01: `-g` writes the release workflow, which installs the
+// version of `struck` that ran `init`.
+test "acceptsAReleaseWorkflowWithTheRunningVersion" {
+  let entries = filesOf("shapes", InitKind.Library, true);
+  let workflow = Option.unwrap(entryText(entries, ".github/workflows/release.yml"));
+  let version = compilerVersion();
+  assert(workflow.contains("STRUCK_VERSION: {version}\n"));
+  assert(workflow.contains("run: struck package install"));
+  assert(workflow.contains("gh release create"));
+}

@@ -44,83 +44,135 @@ pub(super) struct BoxFate {
 /// The functions that may call themselves, directly or through others.
 /// An indirect or `dyn` call may reach any function whose address is
 /// taken (a function value or a vtable slot), and a `drop` any destructor.
+///
+/// The call graph has a node for each function, then one that calls every
+/// function whose address is taken and one that calls every destructor. A
+/// function calls itself when it is on a cycle: in a group of nodes that
+/// all reach each other, or a callee of its own.
 pub(super) fn may_recurse(module: &Module) -> HashSet<String> {
-    let mut address_taken: Vec<String> = Vec::new();
-    let mut destructors: Vec<String> = module
-        .types
-        .iter()
-        .filter_map(|ty| ty.drop.clone())
-        .collect();
+    let mut numbers: HashMap<&str, usize> = HashMap::new();
+    for function in &module.functions {
+        let next = numbers.len();
+        numbers.entry(function.symbol.as_str()).or_insert(next);
+    }
+    let taken = numbers.len();
+    let destructors = taken + 1;
+    let mut calls: Vec<Vec<usize>> = vec![Vec::new(); taken + 2];
+    let push = |callees: &mut Vec<usize>, symbol: &str| {
+        if let Some(&number) = numbers.get(symbol) {
+            callees.push(number);
+        }
+    };
     for vtable in &module.vtables {
-        address_taken.extend(vtable.methods.iter().cloned());
-        destructors.extend(vtable.drop.iter().cloned());
+        for method in &vtable.methods {
+            push(&mut calls[taken], method);
+        }
+        if let Some(drop) = &vtable.drop {
+            push(&mut calls[destructors], drop);
+        }
+    }
+    for ty in &module.types {
+        if let Some(drop) = &ty.drop {
+            push(&mut calls[destructors], drop);
+        }
     }
     for global in &module.globals {
         if let Some(Constant::Function(symbol)) = &global.init {
-            address_taken.push(symbol.clone());
+            push(&mut calls[taken], symbol);
         }
     }
-    let mut calls: HashMap<&str, Vec<String>> = HashMap::new();
-    let mut indirect: HashSet<&str> = HashSet::new();
-    let mut drops: HashSet<&str> = HashSet::new();
     for function in &module.functions {
+        let number = numbers[function.symbol.as_str()];
         let mut body = function.clone();
         super::each_operand(&mut body, &mut |operand| {
             if let Operand::Const(Constant::Function(symbol)) = operand {
-                address_taken.push(symbol.clone());
+                push(&mut calls[taken], symbol);
             }
         });
-        let callees = calls.entry(function.symbol.as_str()).or_default();
+        let mut indirect = false;
+        let mut drops = false;
         for block in &function.blocks {
-            if block
+            drops |= block
                 .statements
                 .iter()
-                .any(|statement| matches!(statement.kind, StatementKind::Drop(_)))
-            {
-                drops.insert(function.symbol.as_str());
-            }
+                .any(|statement| matches!(statement.kind, StatementKind::Drop(_)));
             if let TerminatorKind::Call { callee, .. } = &block.terminator.kind {
                 match callee {
-                    Callee::Direct(symbol) => callees.push(symbol.clone()),
-                    Callee::Indirect(_) | Callee::Dynamic(_) => {
-                        indirect.insert(function.symbol.as_str());
-                    }
+                    Callee::Direct(symbol) => push(&mut calls[number], symbol),
+                    Callee::Indirect(_) | Callee::Dynamic(_) => indirect = true,
                 }
             }
         }
-    }
-    for (caller, callees) in &mut calls {
-        if indirect.contains(caller) {
-            callees.extend(address_taken.iter().cloned());
+        if indirect {
+            calls[number].push(taken);
         }
-        if drops.contains(caller) {
-            callees.extend(destructors.iter().cloned());
+        if drops {
+            calls[number].push(destructors);
         }
     }
-    let mut recursive = HashSet::new();
-    for function in &module.functions {
-        let start = function.symbol.as_str();
-        let mut seen: HashSet<&str> = HashSet::new();
-        let mut stack: Vec<&str> = calls
-            .get(start)
-            .into_iter()
-            .flatten()
-            .map(String::as_str)
-            .collect();
-        while let Some(next) = stack.pop() {
-            if next == start {
-                recursive.insert(function.symbol.clone());
-                break;
-            }
-            if seen.insert(next) {
-                stack.extend(calls.get(next).into_iter().flatten().map(String::as_str));
-            }
-        }
-    }
-    recursive
+    let cyclic = on_cycles(&calls);
+    module
+        .functions
+        .iter()
+        .filter(|function| cyclic[numbers[function.symbol.as_str()]])
+        .map(|function| function.symbol.clone())
+        .collect()
 }
 
-/// The fate of each `box` statement of `function`, in block order.
+/// Whether each node is on a cycle: a callee of its own, or in a group of
+/// two or more nodes that all reach each other.
+fn on_cycles(edges: &[Vec<usize>]) -> Vec<bool> {
+    let count = edges.len();
+    let mut ended = Vec::with_capacity(count);
+    let mut seen = vec![false; count];
+    for start in 0..count {
+        walk_from(edges, start, &mut seen, &mut ended);
+    }
+    let mut back = vec![Vec::new(); count];
+    let mut cyclic = vec![false; count];
+    for (node, nexts) in edges.iter().enumerate() {
+        for &next in nexts {
+            back[next].push(node);
+            if next == node {
+                cyclic[node] = true;
+            }
+        }
+    }
+    let mut grouped = vec![false; count];
+    for &start in ended.iter().rev() {
+        let mut group = Vec::new();
+        walk_from(&back, start, &mut grouped, &mut group);
+        if group.len() > 1 {
+            for member in group {
+                cyclic[member] = true;
+            }
+        }
+    }
+    cyclic
+}
+
+/// Adds to `ended` the nodes reached from `start` and not `seen`, each
+/// after the nodes its walk reached.
+fn walk_from(edges: &[Vec<usize>], start: usize, seen: &mut [bool], ended: &mut Vec<usize>) {
+    if seen[start] {
+        return;
+    }
+    seen[start] = true;
+    let mut path = vec![(start, 0usize)];
+    while let Some(&mut (node, ref mut edge)) = path.last_mut() {
+        if let Some(&next) = edges[node].get(*edge) {
+            *edge += 1;
+            if !seen[next] {
+                seen[next] = true;
+                path.push((next, 0));
+            }
+        } else {
+            path.pop();
+            ended.push(node);
+        }
+    }
+}
+
 pub(super) fn box_fates(module: &Module, function: &Function, recursive: bool) -> Vec<BoxFate> {
     let boxes: HashMap<u32, IrType> = function
         .locals

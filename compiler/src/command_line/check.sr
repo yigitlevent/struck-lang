@@ -1,0 +1,281 @@
+// `struck check`: SAI `code.check` on the project.
+
+import command_line(projectRoot, usageError, writeLine);
+import command_line:fmt(absolute, unformatted);
+import diagnostic:render(renderHuman);
+import project:prelude(preludeText);
+import sai(jsonObject, jsonPut, jsonSet, jsonTexts, saiError);
+
+
+export let runCheck(root: Option<String>, json: bool, format: bool): i32 {
+  let checked = match (projectRoot(root, "check")) {
+    | Ok { value } => { value }
+    | Err { error } => { return error; }
+  };
+
+  let sai = Sai.new(checked.clone());
+  let mut unformattedFiles: Vec<String> = Vec.new();
+
+  if (format) {
+    let place = match (absolute(checked.clone(), "check")) {
+      | Ok { value } => { value }
+      | Err { error } => { return error; }
+    };
+
+    match (unformatted(Sai.new(place))) {
+      | Ok { value } => { unformattedFiles = value; }
+      | Err { error } => { return fail(saiError(error)); }
+    };
+  }
+
+  if (json) {
+    return printJson(sai, format, unformattedFiles);
+  }
+
+  let all = match (allDiagnostics(sai)) {
+    | Ok { value } => { value }
+    | Err { error } => { return fail(error); }
+  };
+
+  let (found, testsLeft) = all;
+
+  for (let diagnostic in found) {
+    writeLine(render(checked, diagnostic));
+  }
+
+  for (let path in unformattedFiles) {
+    writeLine("{path}: not formatted");
+  }
+
+  writeLine(summary(found));
+
+  if (testsLeft > 0) {
+    let tests = if (testsLeft == 1) { "test" } else { "tests" };
+    writeLine("{testsLeft} {tests} left to `struck test`");
+  }
+
+  let errors = hasError(found) || Vec.len(unformattedFiles) > 0;
+  return if (errors) { 1 } else { 0 };
+}
+
+// `--json`: the SAI `code.check` result, with the unformatted files when
+// `format` asks for them.
+let printJson(sai: Sai, format: bool, unformattedFiles: Vec<String>): i32 {
+  let params = jsonObject(Vec.new());
+
+  let mut result = match (sai.dispatch("code.check", move params)) {
+    | Ok { value } => { value }
+    | Err { error } => { return fail(saiError(error)); }
+  };
+
+  if (format) {
+    result = jsonSet(move result, "format", jsonTexts(unformattedFiles.clone()));
+  }
+
+  let errors = jsonHasError(result);
+  let text = Result.expect(result.write(), "SAI results hold no float");
+  writeLine(text);
+  return if (errors || Vec.len(unformattedFiles) > 0) { 1 } else { 0 };
+}
+
+// Whether the `diagnostics` of a `code.check` result has an error.
+let jsonHasError(result: Json): bool {
+  let .Some(diagnostics) = result.get("diagnostics") else { return false; };
+  let mut index: usize = 0;
+
+  while (Option.isSome(diagnostics.at(index))) {
+    let diagnostic = Option.unwrap(diagnostics.at(index));
+
+    if (diagnostic.get("severity") is .Some(severity) && severity.asText() == Option.Some { value: "error" }) {
+      return true;
+    }
+
+    index = index + 1;
+  }
+
+  return false;
+}
+
+let fail(message: String): i32 {
+  Console.error("struck check: {message}");
+  return usageError();
+}
+
+let hasError(diagnostics: Vec<Diagnostic>): bool {
+  for (let diagnostic in diagnostics) {
+    if (diagnostic.severity == Severity.Error) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// Every diagnostic, following `code.check`'s continuations past its output
+// budget, and the pure tests left to `struck test`.
+let allDiagnostics(sai: Sai): Result<(Vec<Diagnostic>, usize), String> {
+  let mut diagnostics: Vec<Diagnostic> = Vec.new();
+  let mut continuation: Json = Json.Null;
+  let mut more = true;
+  let mut testsLeft: usize = 0;
+
+  while (more) {
+    let mut params: Vec<JsonField> = Vec.new();
+    jsonPut(mut params, "continuation", move continuation);
+    continuation = Json.Null;
+
+    let answer = match (sai.dispatch("code.check", jsonObject(move params))) {
+      | Ok { value } => { value }
+      | Err { error } => { return Result.Err { error: saiError(error) }; }
+    };
+
+    let mut result = match (CodeCheckResult.fromJson(answer)) {
+      | Ok { value } => { value }
+      | Err { error } => { return Result.Err { error: error }; }
+    };
+
+    testsLeft = result.testsLeft;
+    more = false;
+
+    if (result.meta.continuation is .Some(next) && result.meta.truncated) {
+      continuation = Json.Text { value: next.clone() };
+      more = true;
+    }
+
+    for (let diagnostic in Vec.drain(mut result.diagnostics)) {
+      Vec.push(mut diagnostics, move diagnostic);
+    }
+  }
+
+  return Result.Ok { value: (diagnostics, testsLeft) };
+}
+
+// The text of the file at `path`: the prelude's, or the file's under `root`.
+let sourceText(root: str, path: str): Option<String> {
+  if (preludeText(path) is .Some(text)) {
+    return Option.Some { value: text.clone() };
+  }
+
+  let place = Path.of(root).join(path);
+  return Result.ok(File.readText(place.text));
+}
+
+// Puts the file of `range` into `sources` when it can be read.
+let addSource(mut sources: SourceMap, root: str, range: SourceRange): unit {
+  if (Option.isSome(sources.get(range.path))) {
+    return;
+  }
+
+  if (sourceText(root, range.path) is .Some(text)) {
+    match (SourceFile.new(range.path.clone(), text.clone())) {
+      | Ok { value } => {
+          let _ = sources.insert(move value);
+        }
+      | Err { error: _ } => {}
+    };
+  }
+}
+
+// The diagnostic as `renderHuman` writes it, from the files on disk; when a
+// file can't be read, its location is `path@byte`.
+export let render(root: str, diagnostic: Diagnostic): String {
+  let mut sources = SourceMap.new();
+  addSource(mut sources, root, diagnostic.primary);
+
+  for (let related in diagnostic.related) {
+    addSource(mut sources, root, related.range);
+  }
+
+  // A related place that still can't be read is left out.
+  let mut shown = Diagnostic {
+    code: diagnostic.code.clone();
+    severity: severityOf(diagnostic.severity);
+    message: diagnostic.message.clone();
+    rule: diagnostic.rule.clone();
+    primary: diagnostic.primary.clone();
+    related: Vec.new();
+    repairs: Vec.new();
+  };
+
+  let primaryReadable = Option.isSome(sources.slice(diagnostic.primary));
+
+  for (let related in diagnostic.related) {
+    if (!primaryReadable || Option.isSome(sources.slice(related.range))) {
+      Vec.push(mut shown.related, RelatedLocation { message: related.message.clone(); range: related.range.clone() });
+    }
+  }
+
+  return match (renderHuman(shown, sources)) {
+    | Ok { value } => { value }
+    | Err { error } => { renderUnreadable(diagnostic) }
+  };
+}
+
+// The text of a diagnostic whose file can't be read.
+let renderUnreadable(diagnostic: Diagnostic): String {
+  let severity = severityName(diagnostic.severity);
+  let mut place = String.new();
+
+  // A diagnostic about the command line has no file.
+  if (diagnostic.primary.path != "") {
+    place = "{rangeAt(diagnostic.primary)}: ";
+  }
+
+  let mut text = "{place}{severity}[{diagnostic.code}]: {diagnostic.message}";
+
+  for (let related in diagnostic.related) {
+    String.push(mut text, "\n  = {rangeAt(related.range)}: {related.message}");
+  }
+
+  return text;
+}
+
+let rangeAt(range: SourceRange): String {
+  return "{range.path}@{range.startByte}";
+}
+
+let severityOf(severity: Severity): Severity {
+  return match (severity) {
+    | Error   => { Severity.Error }
+    | Warning => { Severity.Warning }
+    | Note    => { Severity.Note }
+  };
+}
+
+let severityName(severity: Severity): str {
+  return match (severity) {
+    | Error   => { "error" }
+    | Warning => { "warning" }
+    | Note    => { "note" }
+  };
+}
+
+let count(diagnostics: Vec<Diagnostic>, severity: Severity): usize {
+  let mut found: usize = 0;
+
+  for (let diagnostic in diagnostics) {
+    if (diagnostic.severity == severity) {
+      found = found + 1;
+    }
+  }
+
+  return found;
+}
+
+let plural(n: usize, word: str): String {
+  return if (n == 1) { "{n} {word}" } else { "{n} {word}s" };
+}
+
+// `no errors`, or `N errors`, with the warnings counted when there are any.
+export let summary(diagnostics: Vec<Diagnostic>): String {
+  let errors = count(diagnostics, Severity.Error);
+  let warnings = count(diagnostics, Severity.Warning);
+  let head = if (errors == 0) { String.from("no errors") } else { plural(errors, "error") };
+
+  if (warnings == 0) {
+    return head;
+  }
+
+  let counted = plural(warnings, "warning");
+  return "{head}, {counted}";
+}

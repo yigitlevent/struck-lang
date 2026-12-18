@@ -352,6 +352,34 @@ fn rejects_eliding_a_box_in_a_function_that_calls_itself() {
     );
 }
 
+/// The functions on a call cycle: directly, through each other, through
+/// a function value whose address is taken, and through a destructor.
+#[test]
+fn accepts_the_functions_that_may_call_themselves() {
+    let text = "file \"src/main.sr\"\n\
+        type %main.T = record { x: i32 } drop @_S.main.dropT\n\
+        fn @_S.main.own() -> unit {\nbb0:\n  call @_S.main.own() then bb1\nbb1:\n  return const unit\n}\n\
+        fn @_S.main.ping() -> unit {\nbb0:\n  call @_S.main.pong() then bb1\nbb1:\n  return const unit\n}\n\
+        fn @_S.main.pong() -> unit {\nbb0:\n  call @_S.main.ping() then bb1\nbb1:\n  return const unit\n}\n\
+        fn @_S.main.value() -> unit {\n  let _0: fn() -> unit\nbb0:\n  _0 = const fn @_S.main.value\n  call indirect copy _0() then bb1\nbb1:\n  return const unit\n}\n\
+        fn @_S.main.dropT(_0: %main.T \"t\") -> unit {\n  let _1: %main.T\nbb0:\n  drop _1\n  return const unit\n}\n\
+        fn @_S.main.leaf() -> unit {\nbb0:\n  call @_S.main.own() then bb1\nbb1:\n  return const unit\n}\n";
+    let module = crate::ir::parse_module(text).unwrap_or_else(|error| panic!("{error:?}"));
+    let mut recursive: Vec<String> = super::elide::may_recurse(&module).into_iter().collect();
+    recursive.sort();
+    assert_eq!(
+        recursive,
+        [
+            "_S.main.dropT",
+            "_S.main.own",
+            "_S.main.ping",
+            "_S.main.pong",
+            "_S.main.value"
+        ],
+        "every function but `leaf` is on a cycle"
+    );
+}
+
 // ----- elide on lowered programs ---------------------------------------
 
 fn elided(source: &str) -> (Module, Vec<Remark>) {

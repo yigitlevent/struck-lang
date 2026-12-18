@@ -63,7 +63,7 @@ fn accepts_every_method_of_the_executable_over_protocol_only_stdout() {
         .map(Value::to_string)
         .collect::<Vec<_>>()
         .join("\n");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_struck"))
+    let mut child = Command::new(common::struck_binary())
         .arg("--stdio")
         .current_dir(&project.0)
         .stdin(Stdio::piped())
@@ -194,7 +194,7 @@ fn accepts_deeply_nested_code_without_a_crash() {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_struck"))
+    let mut child = Command::new(common::struck_binary())
         .arg("--stdio")
         .current_dir(&project.0)
         .stdin(Stdio::piped())

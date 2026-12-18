@@ -1,0 +1,320 @@
+// `struck api diff`: SAI `change.analyze` between two states of the project,
+// each change with its compatibility rule (05 §13.07 "Compatibility"). Exits
+// 0 when the API is compatible, 1 when a change breaks it, 2 on a usage
+// error or a base it can't read.
+import command_line(projectRoot, usageError, writeStdout);
+import project:packages:strings(ioMessage, joinPath, joinStrings);
+import sai(saiError);
+
+
+export let runApi(what: ApiWhat): i32 {
+  return match (what) {
+    | Diff { arguments } => {
+        diff(arguments)
+      }
+  };
+}
+
+// The text of a path made absolute, or the path as it was.
+let canonicalOr(path: str): String {
+  return match (Path.canonical(Path.of(path))) {
+    | Ok { value } => { value.text }
+    | Err { error: _ } => { String.from(path) }
+  };
+}
+
+// The base and the head folders the arguments name; each revision's replica is
+// pushed to `copies`.
+let statesOf(arguments: DiffArgs, root: str, mut copies: Vec<String>): Result<(String, String), String> {
+  if (arguments.range is .Some(range)) {
+    if (Option.isNone(arguments.baseRoot)) {
+      return revisionStates(range, root, mut copies);
+    }
+  }
+
+  if (arguments.baseRoot is .Some(baseRoot)) {
+    if (Option.isNone(arguments.range)) {
+      if (!Directory.exists(baseRoot)) {
+        return Result.Err("the base root `{baseRoot}` is not a directory");
+      }
+
+      return Result.Ok((canonicalOr(baseRoot), String.from(root)));
+    }
+  }
+
+  return Result.Err(String.from("give a revision range (`main..feature`) or `--base-root`"));
+}
+
+// The copies of `base..head`; with no head, the project on disk.
+let revisionStates(range: str, root: str, mut copies: Vec<String>): Result<(String, String), String> {
+  let mut base = String.from(range);
+  let mut head: Option<String> = Option.None;
+
+  if (range.find("..") is .Some(dots)) {
+    base = String.from(Option.unwrap(range.slice(0, dots)));
+    let after = Option.unwrap(range.slice(dots + 2, String.len(range)));
+
+    if (String.len(after) > 0) {
+      head = Option.Some { value: String.from(after) };
+    }
+  }
+
+  let baseCopy = revision(root, base) |> try;
+  Vec.push(mut copies, baseCopy.clone());
+  let mut headRoot = String.from(root);
+
+  if (head is .Some(name)) {
+    let headCopy = revision(root, name) |> try;
+    Vec.push(mut copies, headCopy.clone());
+    headRoot = headCopy;
+  }
+
+  return Result.Ok((baseCopy, headRoot));
+}
+
+let diff(arguments: DiffArgs): i32 {
+  let rooted = match (projectRoot(arguments.root.clone(), "api diff")) {
+    | Ok { value } => { value }
+    | Err { error } => { return error; }
+  };
+
+  let root = canonicalOr(rooted);
+  let mut copies: Vec<String> = Vec.new();
+
+  let states = match (statesOf(arguments, root, mut copies)) {
+    | Ok { value } => { value }
+    | Err { error } => {
+        remove(copies);
+        return usage(error);
+      }
+  };
+
+  let (base, head) = states;
+  let analyzed = whole(Sai.newest(head), base);
+  remove(copies);
+
+  let result = match (analyzed) {
+    | Ok { value } => { value }
+    | Err { error } => { return usage(error); }
+  };
+
+  if (arguments.json) {
+    match (result.toJson().write()) {
+      | Ok { value } => { writeStdout("{value}\n"); }
+      | Err { error: _ } => { return usage(String.from("the result holds a number JSON can't write")); }
+    };
+  }
+  else {
+    writeStdout(render(result));
+  }
+
+  if (result.apiCompatible) {
+    return 0;
+  }
+
+  return 1;
+}
+
+let usage(message: str): i32 {
+  Console.error("struck api diff: {message}");
+  return usageError();
+}
+
+export let remove(copies: Vec<String>): unit {
+  for (let replica in copies) {
+    let removed = Directory.remove(replica);
+  }
+}
+
+// `git -C root` with `arguments`: its standard output, or why it failed.
+let git(root: str, arguments: Vec<String>): Result<Vec<u8>, String> {
+  let mut command = Command.new("git").arg("-C").arg(root);
+
+  for (let argument in arguments) {
+    command = command.arg(argument);
+  }
+
+  let result = command.output();
+
+  if (result is .Err(error)) {
+    return Result.Err("can't run `git`: {ioMessage(error)}");
+  }
+
+  let mut finished = Result.expect(move result, "the git run was checked");
+
+  if (!finished.status.success()) {
+    let stderr = String.fromUtf8Lossy(finished.stderr);
+    let shown = joinStrings(arguments.clone(), " ");
+    return Result.Err("`git {shown}` failed: {stderr.trim()}");
+  }
+
+  return Result.Ok(Mem.replace(mut finished.stdout, Vec.new()));
+}
+
+// The name as a folder-name part: each character that isn't an ASCII letter
+// or digit is an underscore.
+let sanitized(name: str): String {
+  let mut text = String.new();
+  let mut index: usize = 0;
+
+  for (let byte in String.bytes(name)) {
+    let alphanumeric =
+      (byte >= b'0' && byte <= b'9')
+      || (byte >= b'a' && byte <= b'z')
+      || (byte >= b'A' && byte <= b'Z');
+
+    if (alphanumeric) {
+      String.push(mut text, Option.unwrap(name.slice(index, index + 1)));
+    }
+    else if (byte < 128 || byte >= 192) {
+      String.push(mut text, "_");
+    }
+
+    index = index + 1;
+  }
+
+  return text;
+}
+
+// A replica of the project at `root` as the git revision `name` has it, in a
+// new temporary folder.
+export let revision(root: str, name: str): Result<String, String> {
+  let mut listing: Vec<String> = Vec.new();
+  Vec.push(mut listing, String.from("ls-tree"));
+  Vec.push(mut listing, String.from("-r"));
+  Vec.push(mut listing, String.from("--name-only"));
+  Vec.push(mut listing, String.from("-z"));
+  Vec.push(mut listing, String.from(name));
+  let listed = git(root, listing) |> try;
+  let mut random = Random.fromEntropy();
+  let stamp = random.next();
+  let temporary = Directory.temporary();
+  let replica = joinPath(temporary.text, "struck-api-{stamp}-{sanitized(name)}");
+  let written = copyRevision(root, name, String.fromUtf8Lossy(listed), replica);
+
+  if (written is .Err(error)) {
+    let removed = Directory.remove(replica);
+    return Result.Err(error.clone());
+  }
+
+  return Result.Ok(replica);
+}
+
+let io(result: Result<unit, IoError>): Result<unit, String> {
+  return match (result) {
+    | Ok { value: _ } => { Result.Ok(()) }
+    | Err { error } => { Result.Err(ioMessage(error)) }
+  };
+}
+
+// Writes each of the `\0`-separated `paths` as `name` has it into `replica`.
+let copyRevision(root: str, name: str, paths: str, replica: str): Result<unit, String> {
+  io(Directory.create(replica)) |> try;
+
+  for (let path in paths.split("\0")) {
+    if (String.len(path) > 0) {
+      let mut arguments: Vec<String> = Vec.new();
+      Vec.push(mut arguments, String.from("show"));
+      Vec.push(mut arguments, "{name}:./{path}");
+      let bytes = git(root, arguments) |> try;
+      let target = joinPath(replica, path);
+
+      if (Path.parent(Path.of(target)) is .Some(parent)) {
+        io(Directory.create(parent.text)) |> try;
+      }
+
+      io(File.writeBytes(target, bytes)) |> try;
+    }
+  }
+
+  return Result.Ok(());
+}
+
+// Every page of `change.analyze` against `base`, joined.
+let whole(sai: Sai, base: str): Result<ChangeAnalyzeResult, String> {
+  let mut result = page(sai, base, Option.None) |> try;
+  let mut next = result.meta.continuation.clone();
+
+  while (Option.isSome(next)) {
+    let mut more = page(sai, base, next.clone()) |> try;
+    next = more.meta.continuation.clone();
+    Vec.extend(mut result.baseDiagnostics, Mem.replace(mut more.baseDiagnostics, Vec.new()));
+    Vec.extend(mut result.diagnostics, Mem.replace(mut more.diagnostics, Vec.new()));
+    Vec.extend(mut result.changes, Mem.replace(mut more.changes, Vec.new()));
+    Vec.extend(mut result.impact, Mem.replace(mut more.impact, Vec.new()));
+  }
+
+  result.meta.truncated = false;
+  result.meta.continuation = Option.None;
+  return Result.Ok(result);
+}
+
+let page(sai: Sai, base: str, continuation: Option<String>): Result<ChangeAnalyzeResult, String> {
+  let request = SaiRequest.ChangeAnalyze {
+    params: ChangeAnalyzeParams {
+      base: Option.Some { value: ChangeBase { root: Option.Some { value: String.from(base) }; sources: Option.None; } };
+      symbols: Option.None;
+      sources: Option.None;
+      target: Option.None;
+      outputBudget: Option.None;
+      continuation: continuation.clone();
+      expectedSnapshot: Option.None;
+    };
+  };
+
+  let response: SaiResponse = match (sai.call(move request)) {
+    | Ok { value } => { value }
+    | Err { error } => { return Result.Err(saiError(error)); }
+  };
+
+  let .ChangeAnalyze { result } = response else {
+    return Result.Err(String.from("SAI answered another method"));
+  };
+
+  return Result.Ok(result);
+}
+
+let kindName(kind: ChangeKind): String {
+  let json = kind.toJson();
+
+  if (json.asText() is .Some(text)) {
+    return String.from(text);
+  }
+
+  return String.new();
+}
+
+// One line per change, then the verdict.
+let render(result: ChangeAnalyzeResult): String {
+  let mut text = String.new();
+  let mut breaking: usize = 0;
+
+  for (let change in result.changes) {
+    let mut mark = String.from("compatible");
+
+    if (change.breaking) {
+      mark = String.from("breaking  ");
+      breaking = breaking + 1;
+    }
+
+    let kind = kindName(change.change);
+    String.push(mut text, "{mark} {change.symbol.module}:{change.symbol.name} {kind} ({change.rule})\n");
+  }
+
+  if (Vec.len(result.baseDiagnostics) > 0) {
+    String.push(mut text, "note: the base has {Vec.len(result.baseDiagnostics)} errors; what they hide is not compared\n");
+  }
+
+  if (Vec.len(result.diagnostics) > 0) {
+    String.push(mut text, "note: the project has {Vec.len(result.diagnostics)} errors; what they hide is not compared\n");
+  }
+
+  let mut verdict = String.from("broken");
+
+  if (result.apiCompatible) {
+    verdict = String.from("compatible");
+  }
+
+  String.push(mut text, "{Vec.len(result.changes)} changes, {breaking} breaking: the API is {verdict}\n");
+  return text;
+}

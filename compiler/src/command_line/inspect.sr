@@ -1,0 +1,215 @@
+// `struck inspect`. `performance` prints SAI `performance.inspect`'s report
+// (04 §11.04): guaranteed facts, estimates, optimizer remarks and
+// unavailable data, each in its own section, as text or JSON. `graph` prints
+// SAI `symbol.graph` (05 §13.04 "Symbol graph").
+import command_line(projectRoot, usageError, writeStdout);
+import command_line:check(render, summary);
+import command_line:graph(runGraph);
+import project:scan(loadProject);
+import sai(jsonDiagnostics, jsonObject, jsonPut, jsonText, jsonTexts, saiError);
+
+
+export let runInspect(what: InspectWhat): i32 {
+  return match (what) {
+    | Performance { root, entry, level, json } => {
+        performance(root.clone(), entry, level, json)
+      }
+    | Graph { arguments } => {
+        runGraph(arguments)
+      }
+  };
+}
+
+let performance(rootArgument: Option<String>, entry: str, level: str, json: bool): i32 {
+  let root = match (projectRoot(rootArgument, "inspect performance")) {
+    | Ok { value } => { value }
+    | Err { error } => { return error; }
+  };
+
+  if (loadProject(root) is .Err(error)) {
+    Console.error("struck inspect performance: {error.message()}");
+    return usageError();
+  }
+
+  let mut optimization: OptimizationLevel = OptimizationLevel.O0;
+
+  if (level == "-O2") {
+    optimization = OptimizationLevel.O2;
+  }
+
+  let built: Result<PerformanceReport, Failure> = match (whole(Sai.newest(root.clone()), entry, optimization)) {
+    | Ok { value } => {
+        let mut result = value;
+
+        if (Vec.len(result.diagnostics) == 0) {
+          Result.Ok(PerformanceReport {
+            entry: Mem.replace(mut result.entry, String.new());
+            level: Mem.replace(mut result.level, String.new());
+            guaranteed: Mem.replace(mut result.guaranteed, Vec.new());
+            estimates: Mem.replace(mut result.estimates, Vec.new());
+            optimizer: Mem.replace(mut result.optimizer, Vec.new());
+            unavailable: Mem.replace(mut result.unavailable, Vec.new());
+          })
+        }
+        else {
+          Result.Err(Failure.Diagnostics { diagnostics: Mem.replace(mut result.diagnostics, Vec.new()) })
+        }
+      }
+    | Err { error } => {
+        if (backendFailure(error) is .Some(message)) {
+          Result.Err(Failure.Backend { message: message.clone() })
+        }
+        else {
+          Console.error("struck inspect performance: {saiError(error)}");
+          return 1;
+        }
+      }
+  };
+
+  return match (built) {
+    | Ok { value } => {
+        printReport(value, json)
+      }
+    | Err { error } => {
+        printFailure(error, json, root)
+      }
+  };
+}
+
+// The message of a `build.failed` error.
+let backendFailure(error: SaiCallError): Option<String> {
+  if (error is .Operation(failure)) {
+    if (failure.saiCode == "build.failed") {
+      return Option.Some { value: messageOf(failure.details) };
+    }
+  }
+
+  return Option.None;
+}
+
+let messageOf(details: Json): String {
+  if (details.get("message") is .Some(found)) {
+    if (found.asText() is .Some(text)) {
+      return String.from(text);
+    }
+  }
+
+  return String.new();
+}
+
+let factsJson(facts: Vec<Fact>): Json {
+  let mut items: Vec<Json> = Vec.new();
+
+  for (let fact in facts) {
+    Vec.push(mut items, fact.toJson());
+  }
+
+  return Json.Array { items: items };
+}
+
+let printReport(report: PerformanceReport, json: bool): i32 {
+  if (!json) {
+    writeStdout(report.text());
+    return 0;
+  }
+
+  let mut fields: Vec<JsonField> = Vec.new();
+  jsonPut(mut fields, "entry", jsonText(report.entry));
+  jsonPut(mut fields, "level", jsonText(report.level));
+  jsonPut(mut fields, "guaranteed", factsJson(report.guaranteed));
+  jsonPut(mut fields, "estimates", factsJson(report.estimates));
+  jsonPut(mut fields, "optimizer", factsJson(report.optimizer));
+  jsonPut(mut fields, "unavailable", jsonTexts(report.unavailable.clone()));
+
+  return match (jsonObject(move fields).write()) {
+    | Ok { value } => {
+        writeStdout("{value}\n");
+        0
+      }
+    | Err { error: _ } => {
+        Console.error("struck inspect performance: the report holds a number JSON can't write");
+        1
+      }
+  };
+}
+
+let printFailure(failure: Failure, json: bool, root: str): i32 {
+  if (json) {
+    let mut diagnostics: Vec<Diagnostic> = Vec.new();
+    let mut errors: Vec<String> = Vec.new();
+
+    match (failure) {
+      | Diagnostics { diagnostics: found } => { diagnostics = found.clone(); }
+      | Backend { message } => { Vec.push(mut errors, message.clone()); }
+    };
+
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "diagnostics", jsonDiagnostics(diagnostics));
+    jsonPut(mut fields, "errors", jsonTexts(errors));
+
+    match (jsonObject(move fields).write()) {
+      | Ok { value } => { writeStdout("{value}\n"); }
+      | Err { error: _ } => {
+          Console.error("struck inspect performance: the report holds a number JSON can't write");
+        }
+    };
+
+    return 1;
+  }
+
+  match (failure) {
+    | Diagnostics { diagnostics } => {
+        for (let diagnostic in diagnostics) {
+          writeStdout("{render(root, diagnostic)}\n");
+        }
+
+        writeStdout("{summary(diagnostics.clone())}\n");
+      }
+    | Backend { message } => {
+        writeStdout("error: {message}\n");
+      }
+  };
+
+  return 1;
+}
+
+// One page of `performance.inspect`.
+let page(sai: Sai, entry: str, level: OptimizationLevel, continuation: Option<String>): Result<PerformanceInspectResult, SaiCallError> {
+  let request = SaiRequest.PerformanceInspect {
+    params: PerformanceInspectParams {
+      entry: Option.Some { value: String.from(entry) };
+      level: Option.Some { value: level };
+      function: Option.None;
+      sources: Option.None;
+      outputBudget: Option.None;
+      continuation: continuation.clone();
+      expectedSnapshot: Option.None;
+    };
+  };
+
+  let response: SaiResponse = sai.call(move request) |> try;
+
+  let .PerformanceInspect { result } = response else {
+    return Result.Err(SaiCallError.Internal { message: String.from("SAI answered another method") });
+  };
+
+  return Result.Ok(result);
+}
+
+// Every page of `performance.inspect`, joined.
+let whole(sai: Sai, entry: str, level: OptimizationLevel): Result<PerformanceInspectResult, SaiCallError> {
+  let mut result = page(sai, entry, level, Option.None) |> try;
+  let mut next = result.meta.continuation.clone();
+
+  while (Option.isSome(next)) {
+    let mut more = page(sai, entry, level, next.clone()) |> try;
+    next = more.meta.continuation.clone();
+    Vec.extend(mut result.diagnostics, Mem.replace(mut more.diagnostics, Vec.new()));
+    Vec.extend(mut result.guaranteed, Mem.replace(mut more.guaranteed, Vec.new()));
+    Vec.extend(mut result.estimates, Mem.replace(mut more.estimates, Vec.new()));
+    Vec.extend(mut result.optimizer, Mem.replace(mut more.optimizer, Vec.new()));
+    Vec.extend(mut result.unavailable, Mem.replace(mut more.unavailable, Vec.new()));
+  }
+
+  return Result.Ok(result);
+}

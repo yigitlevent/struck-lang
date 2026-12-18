@@ -5,7 +5,7 @@ use std::io::Write;
 use std::process::{Command, Output, Stdio};
 
 fn struck(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_struck"))
+    Command::new(common::struck_binary())
         .args(args)
         .output()
         .expect("the struck binary runs")
@@ -87,7 +87,7 @@ fn accepts_an_sai_initialize_over_stdio() {
     let root = std::env::temp_dir().join(format!("struck-cli-{}", std::process::id()));
     std::fs::create_dir_all(root.join("src")).expect("project folder");
     std::fs::write(root.join("src/main.sr"), "let main() { }").expect("source");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_struck"))
+    let mut child = Command::new(common::struck_binary())
         .arg("--stdio")
         .current_dir(&root)
         .stdin(Stdio::piped())
@@ -144,7 +144,7 @@ fn accepts_a_clean_project_with_exit_0() {
 #[test]
 fn accepts_check_in_the_working_directory() {
     let project = TempProject::with_source("cli-cwd", "let main() { }");
-    let output = Command::new(env!("CARGO_BIN_EXE_struck"))
+    let output = Command::new(common::struck_binary())
         .arg("check")
         .current_dir(&project.0)
         .output()
@@ -213,7 +213,7 @@ fn rejects_a_missing_root_with_exit_2() {
 
 #[test]
 fn accepts_a_closed_stdout_without_a_panic() {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_struck"))
+    let mut child = Command::new(common::struck_binary())
         .args(["explain", "O0008"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -360,7 +360,7 @@ fn accepts_a_relative_root_for_the_sai_commands() {
 // `struck init`.
 
 fn struck_in(dir: &std::path::Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_struck"))
+    Command::new(common::struck_binary())
         .args(args)
         .current_dir(dir)
         .output()
@@ -1224,7 +1224,7 @@ fn accepts_init_check_build_and_run_end_to_end() {
 fn accepts_an_lsp_initialize_shutdown_and_exit_over_stdio() {
     let root = std::env::temp_dir().join(format!("struck-cli-lsp-{}", std::process::id()));
     std::fs::create_dir_all(&root).expect("project folder");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_struck"))
+    let mut child = Command::new(common::struck_binary())
         .arg("--lsp")
         .current_dir(&root)
         .stdin(Stdio::piped())
@@ -1631,4 +1631,61 @@ fn accepts_the_struck_compiler_checked_and_tested() {
         text(&tested.stdout),
         text(&tested.stderr)
     );
+}
+
+mod sweep {
+    use super::{fixture_root, struck, text};
+    use std::process::Command;
+
+    /// The compiler written in Struck gives every command of these tests
+    /// the output and exit status they pin. Only with `STRUCK_COMPARE=1`:
+    /// building it takes minutes.
+    #[test]
+    fn accepts_the_struck_command_line_outputs_equal_to_these() {
+        if std::env::var("STRUCK_COMPARE").as_deref() != Ok("1")
+            || std::env::var_os("STRUCK_CLI_BINARY").is_some()
+        {
+            return;
+        }
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let folder = manifest.join("target/stage-compiler");
+        std::fs::create_dir_all(&folder).unwrap();
+        let program = folder.join(format!("cli-{}", std::process::id()));
+        let program_text = program.to_string_lossy().into_owned();
+        let root = fixture_root("compiler");
+        let built = struck(&[
+            "build",
+            "--mode",
+            "release",
+            "--root",
+            &root,
+            "--out",
+            &program_text,
+        ]);
+        assert!(
+            built.status.success(),
+            "compiler/ builds: {}{}",
+            text(&built.stdout),
+            text(&built.stderr)
+        );
+        let rerun = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "cli::",
+                "jsonrpc_stdio::",
+                "--skip",
+                "sweep::",
+                "--skip",
+                "accepts_the_struck_compiler_checked_and_tested",
+            ])
+            .env("STRUCK_CLI_BINARY", &program)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(&program);
+        let _ = std::fs::remove_file(program.with_extension("stamp"));
+        assert!(
+            rerun.status.success(),
+            "the Struck command line passes these tests: {}",
+            text(&rerun.stdout)
+        );
+    }
 }

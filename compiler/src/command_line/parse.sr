@@ -1,0 +1,568 @@
+// The command line of `struck`, read as `clap` reads it: its flags, its
+// commands and their options, and the usage errors it gives.
+
+import cli(Args, ArgSpec);
+import command_line:help(commandHelp, topHelp, usageOf);
+
+
+let helpSpec(): ArgSpec { return ArgSpec.flag("--help", "-h"); }
+
+let failure(message: str, command: str): CliLine {
+  return CliLine.Failure { message: String.from(message); usage: usageOf(command) };
+}
+
+let helpLine(command: str): CliLine {
+  return CliLine.Text { text: commandHelp(command); failed: false };
+}
+
+let unexpected(word: str, command: str): CliLine {
+  return failure("unexpected argument '{word}' found", command);
+}
+
+// The words of `words` from `from` on.
+let tail(words: Vec<String>, start: usize): Vec<String> {
+  let mut rest: Vec<String> = Vec.new();
+
+  for (let index in start..Vec.len(words)) {
+    Vec.push(mut rest, words[index].clone());
+  }
+
+  return rest;
+}
+
+// `words`, the command's name first, read with `specs`, or the help or the
+// usage error it asks for.
+let readArgs(command: str, words: Vec<String>, specs: Vec<ArgSpec>): Result<Args, CliLine> {
+  let parsed = Args.parseWith(words, specs);
+
+  match (parsed) {
+    | Ok { value } => {
+        if (value.has("--help")) {
+          return Result.Err { error: helpLine(command) };
+        }
+
+        return Result.Ok { value: value };
+      }
+    | Err { error } => {
+        return Result.Err { error: failure(error.clone(), command) };
+      }
+  };
+}
+
+// No more than `count` positional arguments.
+let atMost(args: Args, count: usize, command: str): Result<unit, CliLine> {
+  if (Vec.len(args.positional) > count) {
+    let extra = args.positional[count].clone();
+    return Result.Err { error: unexpected(extra, command) };
+  }
+
+  return Result.Ok { value: () };
+}
+
+// The positional argument `index`, which the command requires.
+let required(args: Args, index: usize, label: str, command: str): Result<String, CliLine> {
+  if (index >= Vec.len(args.positional)) {
+    return Result.Err { error: failure("the following required arguments were not provided:\n  <{label}>", command) };
+  }
+
+  return Result.Ok { value: args.positional[index].clone() };
+}
+
+let oneOf(value: str, possible: str): bool {
+  for (let part in possible.split(", ")) {
+    if (part == value) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// The value of `option`, which must be one of `possible`, or `fallback`
+// when none is given.
+let choice(args: Args, option: str, meta: str, possible: str, fallback: str, command: str): Result<String, CliLine> {
+  let given = args.value(option);
+
+  if (given is .Some(value)) {
+    if (!oneOf(value, possible)) {
+      return Result.Err { error: failure("invalid value '{value}' for '{option} <{meta}>'\n  [possible values: {possible}]", command) };
+    }
+
+    return Result.Ok { value: value.clone() };
+  }
+
+  return Result.Ok { value: String.from(fallback) };
+}
+
+let parseCheck(words: Vec<String>): Result<CliCommand, CliLine> {
+  let specs = Vec.from([helpSpec(), ArgSpec.value("--root", ""), ArgSpec.flag("--json", ""), ArgSpec.flag("--format", "")]);
+  let args = readArgs("check", words, specs) |> try;
+  atMost(args, 0, "check") |> try;
+  return Result.Ok { value: CliCommand.Check { root: args.value("--root"); json: args.has("--json"); format: args.has("--format") } };
+}
+
+let parseFix(words: Vec<String>): Result<CliCommand, CliLine> {
+  let specs = Vec.from([helpSpec(), ArgSpec.value("--root", "")]);
+  let args = readArgs("fix", words, specs) |> try;
+  atMost(args, 0, "fix") |> try;
+  return Result.Ok { value: CliCommand.Fix { root: args.value("--root") } };
+}
+
+let parseFmt(words: Vec<String>): Result<CliCommand, CliLine> {
+  let specs = Vec.from([helpSpec(), ArgSpec.value("--root", ""), ArgSpec.flag("--check", "")]);
+  let args = readArgs("fmt", words, specs) |> try;
+  return Result.Ok { value: CliCommand.Fmt { root: args.value("--root"); paths: args.positional.clone(); check: args.has("--check") } };
+}
+
+let parseInit(words: Vec<String>): Result<CliCommand, CliLine> {
+  let specs = Vec.from([helpSpec(), ArgSpec.value("--kind", "-k"), ArgSpec.flag("--github-workflow", "-g")]);
+  let args = readArgs("init", words, specs) |> try;
+  let name = required(args, 0, "NAME", "init") |> try;
+  atMost(args, 1, "init") |> try;
+  let kind = choice(args, "--kind", "KIND", "binary, library", "binary", "init") |> try;
+  let chosen = if (kind == "library") { InitKind.Library } else { InitKind.Binary };
+  return Result.Ok { value: CliCommand.Init { name: name; kind: chosen; githubWorkflow: args.has("--github-workflow") } };
+}
+
+let parseBuild(words: Vec<String>): Result<CliCommand, CliLine> {
+  let specs = Vec.from([
+    helpSpec(),
+    ArgSpec.value("--root", ""),
+    ArgSpec.value("--target", ""),
+    ArgSpec.value("--mode", ""),
+    ArgSpec.value("--emit", ""),
+    ArgSpec.value("--out", ""),
+    ArgSpec.value("--link", ""),
+    ArgSpec.value("-l", "-l"),
+    ArgSpec.flag("--json", ""),
+    ArgSpec.flag("--clean", ""),
+  ]);
+  let args = readArgs("build", words, specs) |> try;
+  atMost(args, 0, "build") |> try;
+  let mode = choice(args, "--mode", "MODE", "debug, release, small", "debug", "build") |> try;
+  let emit = choice(args, "--emit", "EMIT", "exe, obj", "", "build") |> try;
+  let mut chosen: NativeMode = NativeMode.Debug;
+
+  if (mode == "release") {
+    chosen = NativeMode.Release;
+  }
+  else if (mode == "small") {
+    chosen = NativeMode.Small;
+  }
+
+  let mut written: Option<Emit> = Option.None;
+
+  if (emit == "exe") {
+    written = Option.Some { value: Emit.Exe };
+  }
+  else if (emit == "obj") {
+    written = Option.Some { value: Emit.Obj };
+  }
+
+  return Result.Ok { value: CliCommand.Build {
+    root: args.value("--root");
+    target: args.value("--target");
+    mode: chosen;
+    emit: written;
+    out: args.value("--out");
+    link: args.valuesOf("--link");
+    libraries: args.valuesOf("-l");
+    json: args.has("--json");
+    clean: args.has("--clean");
+  } };
+}
+
+let parseApiDiff(words: Vec<String>): Result<CliCommand, CliLine> {
+  let specs = Vec.from([helpSpec(), ArgSpec.value("--root", ""), ArgSpec.value("--base-root", ""), ArgSpec.flag("--json", "")]);
+  let args = readArgs("api diff", words, specs) |> try;
+  atMost(args, 1, "api diff") |> try;
+  let range = if (Vec.len(args.positional) > 0) { Option.Some { value: args.positional[0].clone() } } else { Option.None };
+  let baseRoot = args.value("--base-root");
+
+  if (Option.isSome(range) && Option.isSome(baseRoot)) {
+    return Result.Err { error: failure("the argument '[RANGE]' cannot be used with '--base-root <BASE_ROOT>'", "api diff") };
+  }
+
+  let diff = DiffArgs { range: range; root: args.value("--root"); baseRoot: baseRoot; json: args.has("--json") };
+  return Result.Ok { value: CliCommand.Api { what: ApiWhat.Diff { arguments: diff } } };
+}
+
+let parseContext(words: Vec<String>): Result<CliCommand, CliLine> {
+  let specs = Vec.from([
+    helpSpec(),
+    ArgSpec.value("--root", ""),
+    ArgSpec.value("--symbol", ""),
+    ArgSpec.value("--module", ""),
+    ArgSpec.optionalValue("--changed", "HEAD"),
+    ArgSpec.flag("--json", ""),
+  ]);
+  let args = readArgs("context", words, specs) |> try;
+  atMost(args, 1, "context") |> try;
+  let path = if (Vec.len(args.positional) > 0) { Option.Some { value: args.positional[0].clone() } } else { Option.None };
+  let context = ContextArgs {
+    path: path;
+    root: args.value("--root");
+    symbol: args.value("--symbol");
+    module: args.value("--module");
+    changed: args.value("--changed");
+    json: args.has("--json");
+  };
+  return Result.Ok { value: CliCommand.Context { arguments: context } };
+}
+
+let parsePerformance(words: Vec<String>): Result<CliCommand, CliLine> {
+  let specs = Vec.from([helpSpec(), ArgSpec.value("--root", ""), ArgSpec.value("--entry", ""), ArgSpec.hyphenValue("--level"), ArgSpec.flag("--json", "")]);
+  let args = readArgs("inspect performance", words, specs) |> try;
+  atMost(args, 0, "inspect performance") |> try;
+  let level = choice(args, "--level", "LEVEL", "-O0, -O2", "-O0", "inspect performance") |> try;
+  let entry = Option.unwrapOr(args.value("--entry"), String.from("main"));
+  let what = InspectWhat.Performance { root: args.value("--root"); entry: entry; level: level; json: args.has("--json") };
+  return Result.Ok { value: CliCommand.Inspect { what: what } };
+}
+
+// The edge kinds `--edges` names, each as the text before its comma.
+let edgeKinds(args: Args): Result<Vec<EdgeArg>, CliLine> {
+  let mut edges: Vec<EdgeArg> = Vec.new();
+  let possible = "call, value, type-use, field, implements, variant, instantiation, import";
+
+  let given = args.valuesOf("--edges");
+
+  for (let one in given) {
+    for (let part in one.split(",")) {
+      if (!oneOf(part, possible)) {
+        return Result.Err { error: failure("invalid value '{part}' for '--edges <EDGES>'\n  [possible values: {possible}]", "inspect graph") };
+      }
+
+      Vec.push(mut edges, edgeKind(part));
+    }
+  }
+
+  return Result.Ok { value: edges };
+}
+
+let edgeKind(name: str): EdgeArg {
+  if (name == "call") { return EdgeArg.Call; }
+  if (name == "value") { return EdgeArg.Value; }
+  if (name == "type-use") { return EdgeArg.TypeUse; }
+  if (name == "field") { return EdgeArg.Field; }
+  if (name == "implements") { return EdgeArg.Implements; }
+  if (name == "variant") { return EdgeArg.Variant; }
+  if (name == "instantiation") { return EdgeArg.Instantiation; }
+  return EdgeArg.Import;
+}
+
+let parseGraph(words: Vec<String>): Result<CliCommand, CliLine> {
+  let specs = Vec.from([
+    helpSpec(),
+    ArgSpec.value("--root", ""),
+    ArgSpec.value("--module", ""),
+    ArgSpec.value("--depth", ""),
+    ArgSpec.value("--direction", ""),
+    ArgSpec.value("--edges", ""),
+    ArgSpec.value("--format", ""),
+  ]);
+  let args = readArgs("inspect graph", words, specs) |> try;
+  atMost(args, 1, "inspect graph") |> try;
+  let target = if (Vec.len(args.positional) > 0) { Option.Some { value: args.positional[0].clone() } } else { Option.None };
+  let mut depth: Option<u32> = Option.None;
+
+  if (args.value("--depth") is .Some(text)) {
+    match (u32.parse(text)) {
+      | Ok { value } => { depth = Option.Some { value: value }; }
+      | Err { error: _ } => {
+          return Result.Err { error: failure("invalid value '{text}' for '--depth <DEPTH>': invalid digit found in string", "inspect graph") };
+        }
+    };
+  }
+
+  let direction = choice(args, "--direction", "DIRECTION", "in, out, both", "", "inspect graph") |> try;
+  let format = choice(args, "--format", "FORMAT", "json, dot", "json", "inspect graph") |> try;
+  let edges = edgeKinds(args) |> try;
+  let mut chosen: Option<DirectionArg> = Option.None;
+
+  if (direction == "in") {
+    chosen = Option.Some { value: DirectionArg.In };
+  }
+  else if (direction == "out") {
+    chosen = Option.Some { value: DirectionArg.Out };
+  }
+  else if (direction == "both") {
+    chosen = Option.Some { value: DirectionArg.Both };
+  }
+
+  let shape = if (format == "dot") { Format.Dot } else { Format.Json };
+  let graph = GraphArgs {
+    target: target;
+    root: args.value("--root");
+    module: args.value("--module");
+    depth: depth;
+    direction: chosen;
+    edges: edges;
+    format: shape;
+  };
+  return Result.Ok { value: CliCommand.Inspect { what: InspectWhat.Graph { arguments: graph } } };
+}
+
+let parsePackageAdd(words: Vec<String>): Result<CliCommand, CliLine> {
+  let specs = Vec.from([helpSpec(), ArgSpec.value("--version", ""), ArgSpec.value("--commit", ""), ArgSpec.flag("--dev", ""), ArgSpec.value("--root", "")]);
+  let args = readArgs("package add", words, specs) |> try;
+  let target = required(args, 0, "TARGET", "package add") |> try;
+  atMost(args, 1, "package add") |> try;
+
+  if (Option.isSome(args.value("--version")) && Option.isSome(args.value("--commit"))) {
+    return Result.Err { error: failure("the argument '--version <VERSION>' cannot be used with '--commit <COMMIT>'", "package add") };
+  }
+
+  let what = PackageWhat.Add { target: target; version: args.value("--version"); commit: args.value("--commit"); dev: args.has("--dev"); root: args.value("--root") };
+  return Result.Ok { value: CliCommand.Package { what: what } };
+}
+
+let parsePackageRemove(words: Vec<String>): Result<CliCommand, CliLine> {
+  let specs = Vec.from([helpSpec(), ArgSpec.value("--root", "")]);
+  let args = readArgs("package remove", words, specs) |> try;
+  let target = required(args, 0, "TARGET", "package remove") |> try;
+  atMost(args, 1, "package remove") |> try;
+  return Result.Ok { value: CliCommand.Package { what: PackageWhat.Remove { target: target; root: args.value("--root") } } };
+}
+
+let parsePackageUpdate(words: Vec<String>): Result<CliCommand, CliLine> {
+  let specs = Vec.from([helpSpec(), ArgSpec.value("--mode", "-m"), ArgSpec.value("--root", "")]);
+  let args = readArgs("package update", words, specs) |> try;
+  atMost(args, 1, "package update") |> try;
+  let name = if (Vec.len(args.positional) > 0) { Option.Some { value: args.positional[0].clone() } } else { Option.None };
+  let given = Option.unwrapOr(args.value("--mode"), String.from("safe"));
+  let mut mode: UpdateMode = UpdateMode.Safe;
+
+  if (given == "minor" || given == "m") {
+    mode = UpdateMode.Minor;
+  }
+  else if (given == "breaking" || given == "b") {
+    mode = UpdateMode.Breaking;
+  }
+  else if (given != "safe" && given != "s") {
+    return Result.Err { error: failure("invalid value '{given}' for '--mode <MODE>'\n  [possible values: safe, minor, breaking]", "package update") };
+  }
+
+  return Result.Ok { value: CliCommand.Package { what: PackageWhat.Update { name: name; mode: mode; root: args.value("--root") } } };
+}
+
+let parsePackageInstall(words: Vec<String>): Result<CliCommand, CliLine> {
+  let specs = Vec.from([helpSpec(), ArgSpec.value("--root", "")]);
+  let args = readArgs("package install", words, specs) |> try;
+  atMost(args, 0, "package install") |> try;
+  return Result.Ok { value: CliCommand.Package { what: PackageWhat.Install { root: args.value("--root") } } };
+}
+
+let parseRun(words: Vec<String>): Result<CliCommand, CliLine> {
+  if (Vec.len(words) < 2) {
+    return Result.Err { error: failure("the following required arguments were not provided:\n  <SCRIPT>", "run") };
+  }
+
+  let script = words[1].clone();
+
+  if (script == "-h" || script == "--help") {
+    return Result.Err { error: helpLine("run") };
+  }
+
+  if (script.startsWith("-")) {
+    return Result.Err { error: unexpected(script, "run") };
+  }
+
+  return Result.Ok { value: CliCommand.Run { script: script; arguments: tail(words, 2) } };
+}
+
+let parseTest(words: Vec<String>): Result<CliCommand, CliLine> {
+  let specs = Vec.from([
+    helpSpec(),
+    ArgSpec.value("--root", ""),
+    ArgSpec.flag("--json", ""),
+    ArgSpec.flag("--native", ""),
+    ArgSpec.value("--link", ""),
+    ArgSpec.value("-l", "-l"),
+  ]);
+  let args = readArgs("test", words, specs) |> try;
+  atMost(args, 1, "test") |> try;
+  let path = if (Vec.len(args.positional) > 0) { Option.Some { value: args.positional[0].clone() } } else { Option.None };
+  return Result.Ok { value: CliCommand.Test {
+    root: args.value("--root");
+    path: path;
+    json: args.has("--json");
+    native: args.has("--native");
+    link: args.valuesOf("--link");
+    libraries: args.valuesOf("-l");
+  } };
+}
+
+let parseExplain(words: Vec<String>): Result<CliCommand, CliLine> {
+  let specs = Vec.from([helpSpec(), ArgSpec.flag("--examples", ""), ArgSpec.value("--root", ""), ArgSpec.flag("--json", "")]);
+  let args = readArgs("explain", words, specs) |> try;
+  let code = required(args, 0, "CODE", "explain") |> try;
+  atMost(args, 2, "explain") |> try;
+  let name = if (Vec.len(args.positional) > 1) { Option.Some { value: args.positional[1].clone() } } else { Option.None };
+  return Result.Ok { value: CliCommand.Explain { code: code; name: name; examples: args.has("--examples"); root: args.value("--root"); json: args.has("--json") } };
+}
+
+let parseStage(words: Vec<String>): Result<CliCommand, CliLine> {
+  let args = readArgs("stage", words, Vec.from([helpSpec()])) |> try;
+  let name = required(args, 0, "NAME", "stage") |> try;
+  return Result.Ok { value: CliCommand.Stage { name: name; files: tail(args.positional, 1) } };
+}
+
+// The words of a command that has commands of its own, `words[1]` naming
+// one of `names` (separated by `, `).
+let parseGroup(group: str, names: str, words: Vec<String>): Result<CliCommand, CliLine> {
+  if (Vec.len(words) < 2) {
+    return Result.Err { error: failure("'struck {group}' requires a subcommand but one was not provided\n  [subcommands: {names}, help]", group) };
+  }
+
+  let sub = words[1].clone();
+
+  if (sub == "-h" || sub == "--help" || sub == "help") {
+    return Result.Err { error: helpLine(group) };
+  }
+
+  if (sub.startsWith("-")) {
+    return Result.Err { error: unexpected(sub, group) };
+  }
+
+  if (!oneOf(sub, names)) {
+    return Result.Err { error: failure("unrecognized subcommand '{sub}'", group) };
+  }
+
+  let rest = tail(words, 1);
+
+  if (group == "api") {
+    return parseApiDiff(rest);
+  }
+
+  if (group == "inspect") {
+    return if (sub == "graph") { parseGraph(rest) } else { parsePerformance(rest) };
+  }
+
+  if (sub == "add") { return parsePackageAdd(rest); }
+  if (sub == "remove") { return parsePackageRemove(rest); }
+  if (sub == "update") { return parsePackageUpdate(rest); }
+  return parsePackageInstall(rest);
+}
+
+// The command `words[0]` names, with its options.
+let parseCommand(words: Vec<String>): Result<CliCommand, CliLine> {
+  let name = words[0].clone();
+
+  if (name == "check") { return parseCheck(words); }
+  if (name == "fix") { return parseFix(words); }
+  if (name == "fmt") { return parseFmt(words); }
+  if (name == "init") { return parseInit(words); }
+  if (name == "build") { return parseBuild(words); }
+  if (name == "api") { return parseGroup("api", "diff", words); }
+  if (name == "context") { return parseContext(words); }
+  if (name == "inspect") { return parseGroup("inspect", "performance, graph", words); }
+  if (name == "package") { return parseGroup("package", "add, remove, update, install", words); }
+  if (name == "run") { return parseRun(words); }
+  if (name == "test") { return parseTest(words); }
+  if (name == "explain") { return parseExplain(words); }
+  return parseStage(words);
+}
+
+let isCommand(word: str): bool {
+  return oneOf(word, "check, fix, fmt, init, build, api, context, inspect, package, run, test, explain, stage");
+}
+
+// `struck help [COMMAND]…`: the help of the command named, or of `struck`.
+let helpFor(words: Vec<String>): CliLine {
+  let mut name = String.new();
+
+  for (let index in 1..Vec.len(words)) {
+    if (index > 1) {
+      String.push(mut name, " ");
+    }
+
+    String.push(mut name, words[index]);
+  }
+
+  if (name == "" || !isHelpTopic(name)) {
+    return CliLine.Text { text: topHelp(); failed: false };
+  }
+
+  return helpLine(name);
+}
+
+let isHelpTopic(name: str): bool {
+  return oneOf(name, "check, fix, fmt, init, build, api, api diff, context, inspect, inspect performance, inspect graph, package, package add, package remove, package update, package install, run, test, explain");
+}
+
+// The words of a command line that begins with flags: `--version`,
+// `--stdio`, `--lsp`, which no command goes with.
+let parseFlags(args: Vec<String>): CliLine {
+  let mut line: Option<CliLine> = Option.None;
+  let mut version = false;
+  let mut stdio = false;
+  let mut lsp = false;
+  let mut index: usize = 1;
+
+  while (index < Vec.len(args) && Option.isNone(line)) {
+    let word = args[index].clone();
+    index = index + 1;
+
+    if (word == "-h" || word == "--help") {
+      line = Option.Some { value: CliLine.Text { text: topHelp(); failed: false } };
+    }
+    else if (word == "-V" || word == "--version") {
+      version = true;
+    }
+    else if (word == "--stdio") {
+      stdio = true;
+    }
+    else if (word == "--lsp") {
+      lsp = true;
+    }
+    else if (word.startsWith("-")) {
+      line = Option.Some { value: unexpected(word, "") };
+    }
+    else {
+      line = Option.Some { value: failure("unrecognized subcommand '{word}'", "") };
+    }
+
+    if (Option.isNone(line) && ((version && (stdio || lsp)) || (stdio && lsp))) {
+      line = Option.Some { value: failure("the arguments cannot be used together", "") };
+    }
+  }
+
+  if (Option.isSome(line)) {
+    return Option.unwrap(move line);
+  }
+
+  if (version) {
+    return CliLine.Version;
+  }
+
+  return if (stdio) { CliLine.Stdio } else { CliLine.Lsp };
+}
+
+// What the command line `args`, the program's name first, asks for.
+export let parseLine(args: Vec<String>): CliLine {
+  if (Vec.len(args) <= 1) {
+    return CliLine.Text { text: topHelp(); failed: true };
+  }
+
+  let first = args[1].clone();
+
+  if (first == "help") {
+    return helpFor(tail(args, 1));
+  }
+
+  if (isCommand(first)) {
+    let words = tail(args, 1);
+
+    return match (parseCommand(words)) {
+      | Ok { value } => { CliLine.Command { command: value } }
+      | Err { error } => { error }
+    };
+  }
+
+  if (first.startsWith("-")) {
+    return parseFlags(args);
+  }
+
+  return failure("unrecognized subcommand '{first}'", "");
+}

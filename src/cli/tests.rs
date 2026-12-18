@@ -557,3 +557,31 @@ fn accepts_the_same_struck_test_json_with_native() {
         "both ways give one report"
     );
 }
+
+mod sweep {
+    use crate::driver::stage_compare::missing_counterparts;
+    use std::fs;
+
+    /// Every test here has a Struck counterpart in
+    /// `compiler/tests/command_line/`, or a comment naming why not.
+    #[test]
+    fn accepts_a_struck_counterpart_of_every_command_line_test() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let rust = fs::read_to_string(root.join("src/cli/tests.rs")).unwrap();
+        let mut paths: Vec<_> = fs::read_dir(root.join("compiler/tests/command_line"))
+            .map(|entries| entries.map(|entry| entry.unwrap().path()).collect())
+            .unwrap_or_default();
+        paths.retain(|path: &std::path::PathBuf| path.to_string_lossy().ends_with(".tests.sr"));
+        paths.sort();
+        let struck: Vec<String> = paths
+            .iter()
+            .map(|path| fs::read_to_string(path).unwrap())
+            .collect();
+        let struck: Vec<&str> = struck.iter().map(String::as_str).collect();
+        let missing = missing_counterparts(&[rust.as_str()], &struck);
+        assert!(
+            missing.is_empty(),
+            "tests with no Struck counterpart: {missing:?}"
+        );
+    }
+}
