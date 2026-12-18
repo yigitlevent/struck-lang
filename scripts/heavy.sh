@@ -8,6 +8,10 @@
 #   scripts/heavy.sh timeout 300 cargo test --test all conformance::
 #   scripts/heavy.sh --status      # who holds the lock, if anyone
 #
+# The run gets every core but 4 (`STRUCK_CORES=<n>` for another count), at a
+# lower priority, so the desktop stays usable: `available_parallelism`, and
+# so every sweep and test thread pool, sees only those cores.
+#
 # A second run waits, printing who holds the lock, then starts. Put a
 # `timeout` after heavy.sh, not before it, so the wait doesn't count.
 # bless.sh and fuzz.sh take the lock themselves; inside a locked run, a
@@ -44,4 +48,9 @@ if ! flock -n 9; then
 fi
 echo "$(date +%H:%M:%S) pid $$ in $PWD: $*" >"$holder"
 export STRUCK_HEAVY_LOCKED=1
-"$@"
+all=$(nproc)
+cores=${STRUCK_CORES:-$((all > 4 ? all - 4 : all))}
+if command -v taskset >/dev/null && ((cores < all)); then
+  set -- taskset -c "0-$((cores - 1))" "$@"
+fi
+nice -n 10 "$@"

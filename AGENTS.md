@@ -14,7 +14,7 @@
 
 ## Heavy runs
 
-- **Heavy runs take turns.** A run that uses every core goes through `scripts/heavy.sh`: the full suite, `cargo test --test all conformance::`, the run pins, the docs examples. `scripts/bless.sh` and `scripts/fuzz.sh` take the lock themselves. A second run waits for the first (up to 3 minutes for the suite), then starts. Put `timeout` after `heavy.sh` (`scripts/heavy.sh timeout 750 scripts/test-all.sh`) so the wait doesn't count. `scripts/heavy.sh --status` says who holds the lock. `scripts/quick.sh` and filtered runs (one module, `STRUCK_CONFORMANCE_ONLY`) skip the lock.
+- **Heavy runs take turns.** A run that uses every core goes through `scripts/heavy.sh`: the full suite, `cargo test --test all conformance::`, the run pins, the docs examples. `scripts/bless.sh` and `scripts/fuzz.sh` take the lock themselves. A second run waits for the first (up to 3 minutes for the suite), then starts. Put `timeout` after `heavy.sh` (`scripts/heavy.sh timeout 750 scripts/test-all.sh`) so the wait doesn't count. `scripts/heavy.sh --status` says who holds the lock. It runs the command on every core but 4, at a lower priority, so the desktop stays usable (`STRUCK_CORES=<n>` for another count). `scripts/quick.sh` and filtered runs (one module, `STRUCK_CONFORMANCE_ONLY`) skip the lock.
 - **Sweeps run in parallel.** A test that loops over fixtures, samples or cases runs them through `test_support::for_each_fixture` (one worker per core, every failure reported in order), never a `for` loop, and sits in a `sweep` module so `scripts/quick.sh` can skip it.
 
 ## Status
