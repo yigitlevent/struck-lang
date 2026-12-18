@@ -3,6 +3,9 @@ name: Release
 # Called by release-please.yml after a compiler release (`struck-v<version>`).
 # It builds the `struck` binary for Linux, Windows and macOS at that tag and
 # attaches the archives to the GitHub release that release-please made.
+# The Linux binary is built by the compiler in `compiler/`: stage 2 of
+# `scripts/fixed-point.sh` (04 §11.01.01). Windows and macOS are still built
+# from the Rust compiler, which gets bug fixes only.
 # The binary holds the standard library and the C runtime; `struck build` and
 # `struck run` still need `clang` on the machine.
 
@@ -28,15 +31,19 @@ jobs:
           - host: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             archive: tar.gz
+            builder: struck
           - host: windows-latest
             target: x86_64-pc-windows-msvc
             archive: zip
+            builder: rust
           - host: macos-latest
             target: aarch64-apple-darwin
             archive: tar.gz
+            builder: rust
           - host: macos-latest
             target: x86_64-apple-darwin
             archive: tar.gz
+            builder: rust
     steps:
       - uses: actions/checkout@v7
         with:
@@ -46,8 +53,23 @@ jobs:
         run: |
           rustup toolchain install
           rustup target add ${{ matrix.target }}
-      - name: Build
+      - name: Build with Rust
+        if: matrix.builder == 'rust'
         run: cargo build --release --locked --bin struck --target ${{ matrix.target }}
+      - name: Install clang
+        if: matrix.builder == 'struck'
+        run: |
+          wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
+          sudo bash /tmp/llvm.sh 23
+          echo "/usr/lib/llvm-23/bin" >> "$GITHUB_PATH"
+      # Stage 1 comes from the Rust compiler of the tag; stages 2 and 3 must
+      # be the same bytes, and stage 2 is the release.
+      - name: Build with the compiler itself
+        if: matrix.builder == 'struck'
+        run: |
+          scripts/fixed-point.sh
+          mkdir -p target/${{ matrix.target }}/release
+          cp target/fixed/stage2 target/${{ matrix.target }}/release/struck
       - name: Package
         shell: bash
         env:

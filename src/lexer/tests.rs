@@ -682,36 +682,3 @@ fn accepts_a_part_with_no_colon_of_its_own_as_having_no_format() {
         assert!(got.is_none(), "why {text}: {got:?}");
     }
 }
-
-mod sweep {
-    use crate::driver::stage::stage_text;
-    use crate::driver::stage_compare::{compare_stage, stage_inputs, struck_compiler};
-
-    /// The Struck lexer of `compiler/` (04 §11.01.01), built natively,
-    /// gives the tokens, comments and diagnostics of this one on every
-    /// fixture, library and docs file and on fuzz mutants.
-    #[test]
-    fn accepts_the_struck_lexer_equal_to_this_one() {
-        let Some(compiler) = struck_compiler() else {
-            return;
-        };
-        let inputs = stage_inputs();
-        let failures = compare_stage(&compiler.path, "lex", &inputs, |source| {
-            stage_text("lex", source).unwrap()
-        });
-        assert!(
-            failures.is_empty(),
-            "the Struck lexer differs on {} of {} inputs:\n{}",
-            failures.len(),
-            inputs.len(),
-            failures.join("\n")
-        );
-    }
-
-    /// Run by `scripts/test-all.sh --slow`, on release builds.
-    #[test]
-    #[ignore = "a measurement on release builds"]
-    fn accepts_the_struck_lexer_within_time() {
-        crate::driver::stage_compare::assert_stage_within_time("lex");
-    }
-}

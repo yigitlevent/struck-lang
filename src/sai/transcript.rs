@@ -1,5 +1,5 @@
-//! Transcripts of SAI sessions, which the stage harness replays on both
-//! compilers (04 §11.01.01). A transcript is JSON lines: `{"files": {…}}`
+//! Transcripts of SAI sessions, which `stage sai` replays (04 §11.01.01). A
+//! transcript is JSON lines: `{"files": {…}}`
 //! writes the project's files afresh, each path to its text, and
 //! `{"method": …, "params": …}` is a request. `{root}` in a request stands
 //! for the project's folder.

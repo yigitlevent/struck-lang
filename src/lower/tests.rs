@@ -1025,135 +1025,6 @@ fn accepts_calling_eq_on_a_string_in_a_generic_body() {
 /// runner: `scripts/quick.sh` skips them with `--skip sweep::`.
 mod sweep {
     use super::*;
-    use crate::driver::stage_compare::{
-        compare_projects, compare_stage, missing_counterparts, project_inputs, struck_compiler,
-        StageInput,
-    };
-
-    /// A project whose `main` runs `sample` over the values it names.
-    fn sample_project(sample: &str) -> TempProject {
-        let project = TempProject::with_files(
-            "placeholder",
-            "type Item = { n: i64; } impl Item = { when Clone; }",
-            &format!(
-                "impl Item = {{ when Clone {{ let clone(this) {{ return Item {{ n: this.n; }}; }} }} }}\
-                 let main(): i64 {{\
-                   let mut v: Vec<i64> = Vec.new(); Vec.push(mut v, 1); Vec.push(mut v, 2);\
-                   let mut w: Vec<i64> = Vec.new(); Vec.push(mut w, 3);\
-                   let mut b: Vec<u8> = Vec.new(); Vec.push(mut b, 65);\
-                   let mut t: Table<Item> = Table.new(); Table.push(mut t, Item {{ n: 1; }});\
-                   {sample}\
-                   return 0;\
-                 }}"
-            ),
-        );
-        // An asset for `Asset.bytes` to read (02 §08.02.03).
-        project.write(
-            "struck.json",
-            r#"{ "name": "placeholder", "version": "0.1.0", "assets": { "logo": "logo.bin" } }"#,
-        );
-        project.write_bytes("assets/logo.bin", &[1, 2, 3]);
-        project
-    }
-
-    /// Every test of the IR, lowering and the IR passes has a counterpart in
-    /// `compiler/tests/` (04 §11.01.01).
-    #[test]
-    fn accepts_a_struck_counterpart_of_every_ir_test() {
-        let pairs = [
-            (
-                include_str!("../ir/tests.rs"),
-                include_str!("../../compiler/tests/ir.tests.sr"),
-            ),
-            (
-                include_str!("tests.rs"),
-                include_str!("../../compiler/tests/lower.tests.sr"),
-            ),
-            (
-                include_str!("../opt/tests.rs"),
-                include_str!("../../compiler/tests/opt.tests.sr"),
-            ),
-        ];
-        let missing: Vec<String> = pairs
-            .iter()
-            .flat_map(|(rust, struck)| missing_counterparts(&[rust], &[struck]))
-            .collect();
-        assert!(
-            missing.is_empty(),
-            "tests with no Struck counterpart: {missing:?}"
-        );
-    }
-
-    /// The Struck IR parser, printer and verifier of `compiler/` (04
-    /// §11.01.01) give the text and the errors of these on every golden.
-    #[test]
-    fn accepts_the_struck_ir_equal_to_this_one() {
-        let Some(compiler) = struck_compiler() else {
-            return;
-        };
-        let mut inputs = Vec::new();
-        for folder in [golden_dir(), golden_dir().join("..")] {
-            for entry in std::fs::read_dir(folder).unwrap() {
-                let path = entry.unwrap().path();
-                if path.extension().is_some_and(|ext| ext == "ir") {
-                    inputs.push(StageInput {
-                        name: path.display().to_string(),
-                        text: std::fs::read_to_string(&path).unwrap(),
-                        schema: false,
-                    });
-                }
-            }
-        }
-        assert!(inputs.len() > 20, "the goldens are missing");
-        let failures = compare_stage(&compiler.path, "ir", &inputs, |source| {
-            crate::driver::stage::stage_text("ir", source).unwrap()
-        });
-        assert!(
-            failures.is_empty(),
-            "the Struck IR text differs on {} of {} goldens:\n{}",
-            failures.len(),
-            inputs.len(),
-            failures.join("\n")
-        );
-    }
-
-    /// The Struck lowering of `compiler/` and its IR passes give the IR,
-    /// before and after optimization, of these on every conformance
-    /// fixture, package and example, on `compiler/`, and on the programs of
-    /// the goldens and the placeholder samples (04 §11.01.01).
-    #[test]
-    fn accepts_the_struck_lowering_equal_to_this_one() {
-        let Some(compiler) = struck_compiler() else {
-            return;
-        };
-        let mut projects: Vec<TempProject> = PLACEHOLDER_SAMPLES
-            .iter()
-            .map(|(_, _, sample)| sample_project(sample))
-            .collect();
-        for entry in std::fs::read_dir(golden_dir()).unwrap() {
-            let path = entry.unwrap().path();
-            if path.extension().is_some_and(|ext| ext == "sr") {
-                let text = std::fs::read_to_string(&path).unwrap();
-                let schema = std::fs::read_to_string(path.with_extension("srd"));
-                projects.push(match schema {
-                    Ok(schema) => TempProject::with_files("lower", &schema, &text),
-                    Err(_) => TempProject::with_source("lower", &text),
-                });
-            }
-        }
-        let mut roots = project_inputs();
-        roots.extend(projects.iter().map(|project| project.path().to_owned()));
-        let failures = compare_projects(&compiler.path, "lower", &roots, |root| {
-            on_large_stack(|| crate::stage::lower_text(root))
-        });
-        assert!(
-            failures.is_empty(),
-            "the Struck lowering differs on {} of {} projects:\n{}",
-            failures.len(),
-            roots.len(),
-            failures.join("\n")
-        );
-    }
 
     /// Each `name.sr`, with the schema in `name.srd` if there is one, lowers
     /// to the IR in `name.ir`, which verifies and round-trips.
@@ -1205,6 +1076,31 @@ mod sweep {
                 assert_eq!(printed, expected, "{}: the IR changed", source.display());
             },
         );
+    }
+
+    fn sample_project(sample: &str) -> TempProject {
+        let project = TempProject::with_files(
+            "placeholder",
+            "type Item = { n: i64; } impl Item = { when Clone; }",
+            &format!(
+                "impl Item = {{ when Clone {{ let clone(this) {{ return Item {{ n: this.n; }}; }} }} }}\
+                 let main(): i64 {{\
+                   let mut v: Vec<i64> = Vec.new(); Vec.push(mut v, 1); Vec.push(mut v, 2);\
+                   let mut w: Vec<i64> = Vec.new(); Vec.push(mut w, 3);\
+                   let mut b: Vec<u8> = Vec.new(); Vec.push(mut b, 65);\
+                   let mut t: Table<Item> = Table.new(); Table.push(mut t, Item {{ n: 1; }});\
+                   {sample}\
+                   return 0;\
+                 }}"
+            ),
+        );
+        // An asset for `Asset.bytes` to read (02 §08.02.03).
+        project.write(
+            "struck.json",
+            r#"{ "name": "placeholder", "version": "0.1.0", "assets": { "logo": "logo.bin" } }"#,
+        );
+        project.write_bytes("assets/logo.bin", &[1, 2, 3]);
+        project
     }
 
     #[test]

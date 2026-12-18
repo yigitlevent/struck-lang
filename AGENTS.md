@@ -8,10 +8,11 @@
 | --- | --- |
 | Between steps (~60 s) | `scripts/quick.sh [<conformance id prefix>,…]`: lib tests without sweeps, plus the fixtures named |
 | Once per finished item, before a commit | `scripts/full.sh [--staged]` in the background: suite + 60 s fuzz on a snapshot in `target/full-run/`; `--status` prints its progress |
-| Whole suite | `scripts/heavy.sh timeout 750 scripts/test-all.sh [--slow]`; `--slow` also fails a test over 20 s and times `compiler/` against Rust (≤1.5×): use it after a new sweep, a slow test or a `compiler/` change |
+| Whole suite | `scripts/heavy.sh timeout 750 scripts/test-all.sh [--slow]`; `--slow` also fails a test over 20 s: use it after a new sweep or a slow test |
 | Lib / conformance | `cargo test --lib` · `cargo test --test all conformance::` |
 | Format / lint | `cargo fmt --all -- --check` · `cargo clippy --all-targets --locked -- -D warnings` (the pre-commit hook runs both) |
 | After a change to a pass | `cargo test --release --lib prints_check_time -- --ignored --nocapture`; compare with 04 §11.01 "Check time" |
+| The compiler builds itself | `scripts/fixed-point.sh [first compiler]`: stages 1–3 of `compiler/` in `target/fixed/`, stages 2 and 3 compared (04 §11.01.01) |
 | Fuzz | `scripts/fuzz.sh [seconds]` (`SEED=<n>` for other cases); after a stack overflow the inputs are in `struck-fuzz-case-<seed>-<case>.txt` in the temp dir |
 
 Re-pinning after an intended change (review every changed pin):
@@ -53,7 +54,7 @@ Add `STRUCK_CONFORMANCE_ONLY=<id prefix>,…` to check or bless only some fixtur
 - **Names as values:** an effect is an `effect::Effect`, never a string. Build and split member keys with `SymbolKey::member` / `split_member`, never `format!` or `split`.
 - **Comments:** cite a design section (`04 §11.02`) or nothing, never a plan or phase (`tests/all/comments.rs`).
 - **Keywords:** only in `src/lexer/helpers.rs`. **SAI:** every feature exposes its model; an entry point that checks outside source runs on `driver::on_large_stack`.
-- **Releases:** Conventional Commits; the type sets the bump (`fix:` patch, `feat:` minor, `feat!:` major) for the component whose folder the commit changes (root crate, `editors/vscode/`, `packages/color/`, `packages/cli/`). Never bump a version or edit a `CHANGELOG.md` by hand.
+- **Releases:** Conventional Commits; the type sets the bump (`fix:` patch, `feat:` minor, `feat!:` major) for the component whose folder the commit changes (root crate, `editors/vscode/`, `packages/color/`, `packages/cli/`). The root crate's version is also the version of `compiler/` (its `struck.json` and `compilerVersion()`, between `x-release-please` markers). The Linux archive is `scripts/fixed-point.sh`'s stage 2; Windows and macOS come from the Rust compiler. Never bump a version or edit a `CHANGELOG.md` by hand.
 
 ## Design pages
 

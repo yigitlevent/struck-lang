@@ -56,7 +56,9 @@ let record(mut entries: Vec<Entry>, move entry: Entry) {
 
 ## Try it
 
-You need Rust (for `cargo`) and `clang`.
+You need `clang`. Each [release](https://github.com/yigitlevent/struck-lang/releases) has an archive with the `struck` binary for Linux, Windows and macOS: put `struck` on your `PATH`. The Linux binary is built by the compiler in [`compiler/`](./compiler/), which is written in Struck; the Windows and macOS binaries are built by the Rust compiler, which gets bug fixes only.
+
+To build from the repository instead, you also need Rust (for `cargo`):
 
 ```sh
 ./scripts/install.sh       # builds `struck` into ~/.cargo/bin; run it again to update
