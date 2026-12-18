@@ -1,11 +1,9 @@
 // The test runner of `struck test` and SAI `test.run` (05 §13.08): runs
-// tests in the reference interpreter, in this process or in worker
-// processes in parallel, or natively, each test in a child process of one
-// program built for them all, and gives one report both print.
-import driver(checkProject);
+// tests in the reference interpreter on threads in parallel, or natively,
+// each test in a child process of one program built for them all, and
+// gives one report both print.
 import native(clangAvailable);
 import project(testModule);
-import project:scan(loadProject);
 import verify(projectTests);
 
 
@@ -15,7 +13,7 @@ export let depth(): u32 { return 10_000; }
 
 // Runs `tests`, natively those `needsNative` picks and the rest in the
 // interpreter; the results come back in the tests' order.
-let runBoth(checked: CheckedProject, tests: Vec<Test>, options: RunOptions, worker: Option<String>): Vec<TestResult> {
+let runBoth(checked: CheckedProject, tests: Vec<Test>, options: RunOptions): Vec<TestResult> {
   let native = options.native;
   let mut natives: Vec<Test> = Vec.new();
   let mut interpreted: Vec<Test> = Vec.new();
@@ -38,7 +36,7 @@ let runBoth(checked: CheckedProject, tests: Vec<Test>, options: RunOptions, work
     index = index + 1;
   }
 
-  let mut interpretedResults = runTests(checked, interpreted, worker);
+  let mut interpretedResults = runTests(checked, interpreted);
   let mut results: Vec<TestResult> = Vec.new();
 
   for (let testCase in tests) {
@@ -260,23 +258,20 @@ let resultOf(testCase: Test, sources: SourceMap, move outcome: TestOutcome): Tes
   };
 }
 
-// Runs `tests` in the interpreter; the results come back in the tests'
-// order. With `worker` `None` they run in this process, one after another;
-// with `Some(executable)`, in about one `TestWorker` per core
-// (`Thread.coreCount`), each started as `<executable> test-worker <root>`.
-// A worker that ends before it answers fails the test it was running with
-// `the interpreter failed: the worker ended`, and a new one takes its place.
-export let runTests(checked: CheckedProject, tests: Vec<Test>, worker: Option<String>): Vec<TestResult> {
+// Runs `tests` in the interpreter on one thread per core (05 §14.01.03),
+// the threads sharing one lowered program; the results come back in the
+// tests' order. A panic ends the whole run with its report (03 §09.05):
+// with `STRUCK_TEST_TRACE` set, each test's name and place go to standard
+// error as it starts, so the report follows the test that reached it, and
+// again with its time when it ends; `STRUCK_BACKTRACE` adds the calls that
+// led to a panic.
+export let runTests(checked: CheckedProject, tests: Vec<Test>): Vec<TestResult> {
   let sources = match (checked.project.sourceMap()) {
     | Ok { value }     => { value }
     | Err { error: _ } => { SourceMap.new() }
   };
 
-  let mut outcomes = match (worker) {
-    | Some { value: executable } => { runInWorkers(checked, tests, executable, sources) }
-    | None                       => { runInProcess(checked, tests, sources) }
-  };
-
+  let mut outcomes = runInThreads(checked, tests, sources);
   let mut results: Vec<TestResult> = Vec.new();
   let mut index: usize = 0;
 
@@ -288,152 +283,96 @@ export let runTests(checked: CheckedProject, tests: Vec<Test>, worker: Option<St
   return results;
 }
 
-// `runTests` in this process: each test's outcome, in order.
-let runInProcess(checked: CheckedProject, tests: Vec<Test>, sources: SourceMap): Vec<TestOutcome> {
-  let mut outcomes: Vec<TestOutcome> = Vec.new();
+// The bytes of a test thread's stack: deep interpreted calls nest deep in
+// the interpreter.
+let stackBytes(): usize { return 512 * 1024 * 1024; }
+
+// `runTests`'s outcomes, in the tests' order: each thread takes the next
+// test until none is left.
+let runInThreads(checked: CheckedProject, tests: Vec<Test>, sources: SourceMap): Vec<TestOutcome> {
+  let mut done: Vec<TestOutcome> = Vec.new();
 
   if (Vec.len(tests) == 0) {
-    return outcomes;
+    return done;
   }
 
   let mut keys: Vec<SymbolKey> = Vec.new();
+  let mut slots: Vec<Option<TestOutcome>> = Vec.new();
 
   for (let testCase in tests) {
     Vec.push(mut keys, testCase.key.clone());
+    Vec.push(mut slots, Option.None);
   }
 
-  let mut runner = Runner.new(InterpTestProgram.new(checked, keys));
-
-  for (let testCase in tests) {
-    Vec.push(mut outcomes, runOne(mut runner, checked, testCase, sources));
-  }
-
-  return outcomes;
-}
-
-// `runTests` in worker processes of `executable`: each test's outcome, in
-// order.
-let runInWorkers(checked: CheckedProject, tests: Vec<Test>, executable: str, sources: SourceMap): Vec<TestOutcome> {
-  let mut outcomes: Vec<Option<TestOutcome>> = Vec.new();
-
-  if (Vec.len(tests) == 0) {
-    return Vec.new();
-  }
-
-  // Each test's index in `projectTests(checked)`, which a worker names it by.
-  let every = projectTests(checked);
-  let mut indexes: Vec<usize> = Vec.new();
-
-  for (let testCase in tests) {
-    let mut found: usize = 0;
-    let mut at: usize = Vec.len(every);
-
-    while (at > 0) {
-      at = at - 1;
-
-      if (every[at].key == testCase.key) {
-        found = at;
-      }
-    }
-
-    Vec.push(mut indexes, found);
-    Vec.push(mut outcomes, Option.None);
-  }
-
+  let program = InterpTestProgram.new(checked, keys);
+  let trace = Option.isSome(Env.get("STRUCK_TEST_TRACE"));
   let mut count = Thread.coreCount();
 
   if (count > Vec.len(tests)) {
     count = Vec.len(tests);
   }
 
-  if (count == 0) {
-    count = 1;
-  }
+  let next = AtomicUsize.new(0);
+  let outcomes = Mutex.new(move slots);
 
-  let root = checked.project.root.clone();
-  let mut workers: Vec<Option<TestWorker>> = Vec.new();
+  Thread.scope((s) => {
+    let mut started: usize = 0;
 
-  while (Vec.len(workers) < count) {
-    Vec.push(mut workers, TestWorker.start(executable, root, indexes.clone()));
-  }
-
-  // A test no worker can take runs in this process.
-  let mut runner: Option<Runner> = Option.None;
-  let mut next: usize = 0;
-
-  // Each round gives each worker one test, then reads each answer: no pipe
-  // waits on the other.
-  while (next < Vec.len(tests)) {
-    let mut sent: Vec<(usize, usize)> = Vec.new();
-    let mut slot: usize = 0;
-
-    while (slot < Vec.len(workers) && next < Vec.len(tests)) {
-      let taken = Mem.replace(mut workers[slot], Option.None);
-
-      if (Option.isSome(taken)) {
-        let mut worker = Option.unwrap(move taken);
-        worker.send(indexes[next]);
-        workers[slot] = Option.Some { value: worker };
-        Vec.push(mut sent, (slot, next));
-        next = next + 1;
-      }
-
-      slot = slot + 1;
+    while (started < count) {
+      s.spawnWithStack(() => {
+        runShare(program, checked, tests, sources, next, outcomes, trace);
+      }, stackBytes());
+      started = started + 1;
     }
+  });
 
-    if (Vec.len(sent) == 0) {
-      if (Option.isNone(runner)) {
-        let mut keys: Vec<SymbolKey> = Vec.new();
+  let mut held = outcomes.lock();
 
-        for (let testCase in tests) {
-          Vec.push(mut keys, testCase.key.clone());
-        }
-
-        runner = Option.Some { value: Runner.new(InterpTestProgram.new(checked, keys)) };
-      }
-
-      let mut local = Option.unwrap(Mem.replace(mut runner, Option.None));
-      outcomes[next] = Option.Some { value: runOne(mut local, checked, tests[next], sources) };
-      runner = Option.Some { value: local };
-      next = next + 1;
-    }
-
-    for (let pair in sent) {
-      let (asked, position) = pair;
-      let mut worker = Option.unwrap(Mem.replace(mut workers[asked], Option.None));
-      let answer = worker.receive();
-
-      if (Option.isSome(answer)) {
-        outcomes[position] = answer;
-        workers[asked] = Option.Some { value: worker };
-      }
-      else {
-        outcomes[position] = Option.Some { value: workerEnded() };
-        worker.stop();
-        workers[asked] = TestWorker.start(executable, root, indexes.clone());
-      }
-    }
-  }
-
-  for (let worker in Vec.drain(mut workers)) {
-    if (Option.isSome(worker)) {
-      Option.unwrap(move worker).stop();
-    }
-  }
-
-  let mut done: Vec<TestOutcome> = Vec.new();
-
-  for (let outcome in Vec.drain(mut outcomes)) {
-    Vec.push(mut done, Option.expect(move outcome, "every test ran"));
+  for (let slot in Vec.drain(mut held)) {
+    Vec.push(mut done, Option.expect(move slot, "every test ran"));
   }
 
   return done;
 }
 
-let runOne(mut runner: Runner, checked: CheckedProject, testCase: Test, sources: SourceMap): TestOutcome {
+// One thread of `runInThreads`: runs the test `next` names, puts its
+// outcome in its place in `outcomes`, and goes on until no test is left.
+let runShare(program: InterpTestProgram, checked: CheckedProject, tests: Vec<Test>, sources: SourceMap, next: AtomicUsize, outcomes: Mutex<Vec<Option<TestOutcome>>>, trace: bool): unit {
+  let mut index = next.fetchAdd(1);
+
+  while (index < Vec.len(tests)) {
+    let mut line: u32 = 0;
+
+    if (trace && sources.lineColumn(tests[index].range) is .Some(place)) {
+      line = place.line;
+    }
+
+    if (trace) {
+      Console.error("running {tests[index].name} {tests[index].range.path}:{line}");
+    }
+
+    let started = Instant.now();
+    let outcome = runOne(program, checked, tests[index], sources);
+
+    if (trace) {
+      Console.error("ran {tests[index].name} {tests[index].range.path}:{line} in {started.elapsed().asMillis()} ms");
+    }
+    let mut held = outcomes.lock();
+    putOutcome(mut held, index, move outcome);
+    index = next.fetchAdd(1);
+  }
+}
+
+// Puts `outcome` in `slots[index]`.
+let putOutcome(mut slots: Vec<Option<TestOutcome>>, index: usize, move outcome: TestOutcome): unit {
+  slots[index] = Option.Some { value: outcome };
+}
+
+// The outcome of `testCase`, run within `depth` calls.
+let runOne(program: InterpTestProgram, checked: CheckedProject, testCase: Test, sources: SourceMap): TestOutcome {
   let mut limits = Limits.none();
   limits.depth = Option.Some { value: depth() };
-  let run = runner.run(checked, testCase.key, limits);
+  let run = program.run(checked, testCase.key, limits);
   let outcome: View<InterpOutcome> = run.outcome;
 
   return match (outcome) {
@@ -483,242 +422,13 @@ let runOne(mut runner: Runner, checked: CheckedProject, testCase: Test, sources:
   };
 }
 
-// The outcome of a test whose worker ended before it answered.
-let workerEnded(): TestOutcome {
-  return failed(String.from("the interpreter failed: the worker ended"), Vec.new());
-}
-
-// The body of `struck test-worker <root>` (see `TestWorker`): checks the
-// project at `root` without running its pure tests, then answers standard
-// input until it ends. An error when the project doesn't load.
-export let testWorker(root: str): Result<unit, String> {
-  let project = match (loadProject(root)) {
-    | Ok { value }  => { value }
-    | Err { error } => { return Result.Err { error: "error {error.code()} {error.message()}" }; }
-  };
-
-  let checked = checkProject(move project);
-  let every = projectTests(checked);
-
-  let sources = match (checked.project.sourceMap()) {
-    | Ok { value }     => { value }
-    | Err { error: _ } => { SourceMap.new() }
-  };
-
-  let first = match (Console.readLine()) {
-    | Ok { value }     => { value }
-    | Err { error: _ } => { return Result.Ok { value: () }; }
-  };
-
-  let mut keys: Vec<SymbolKey> = Vec.new();
-
-  for (let part in first.split(" ")) {
-    if (usize.parse(part) is .Ok(index)) {
-      if (index < Vec.len(every)) {
-        Vec.push(mut keys, every[index].key.clone());
-      }
-    }
-  }
-
-  let mut runner = Runner.new(InterpTestProgram.new(checked, keys));
-  let mut out = Console.output();
-  let mut more = true;
-
-  while (more) {
-    match (Console.readLine()) {
-      | Ok { value: line } => {
-          let mut outcome = failed("the interpreter failed: no test `{line}`", Vec.new());
-
-          if (usize.parse(line.trim()) is .Ok(index)) {
-          if (index < Vec.len(every)) {
-            outcome = runOne(mut runner, checked, every[index], sources);
-          }
-        }
-
-          let mut text = encodeOutcome(outcome);
-          String.push(mut text, "\n");
-          let bytes = String.bytes(text) |> Sequence.collect();
-          let written = out.writeAll(bytes);
-          let flushed = out.flush();
-        }
-      | Err { error: _ } => {
-          more = false;
-        }
-    };
-  }
-
-  return Result.Ok { value: () };
-}
-
-// `outcome` as one line, without its `\n`: a field's text has its `\` and
-// line ends escaped.
-export let encodeOutcome(outcome: TestOutcome): String {
-  return match (outcome) {
-    | Passed => {
-        String.from("passed")
-      }
-    | NotRun { reason } => {
-        "not-run\t{escaped(reason)}"
-      }
-    | Failed { report, left, right, printed, assert } => {
-        let mut text = "failed\t{escaped(report)}";
-
-        String.push(mut text, optionalText(left));
-        String.push(mut text, optionalText(right));
-        String.push(mut text, optionalText(assert));
-
-        for (let line in printed) {
-        String.push(mut text, "\t{escaped(line)}");
-      }
-
-        text
-      }
-  };
-}
-
-// The outcome `encodeOutcome` wrote as `line`; `None` for a line it can't
-// have written.
-export let decodeOutcome(line: str): Option<TestOutcome> {
-  let mut fields: Vec<String> = Vec.new();
-
-  for (let field in line.split("\t")) {
-    Vec.push(mut fields, String.from(field));
-  }
-
-  if (Vec.len(fields) == 1 && fields[0] == "passed") {
-    return Option.Some { value: TestOutcome.Passed };
-  }
-
-  if (Vec.len(fields) == 2 && fields[0] == "not-run") {
-    let reason = unescaped(fields[1]) |> try;
-    return Option.Some { value: TestOutcome.NotRun { reason: reason } };
-  }
-
-  if (Vec.len(fields) < 5 || fields[0] != "failed") {
-    return Option.None;
-  }
-
-  let report = unescaped(fields[1]) |> try;
-  let left = optionalField(fields[2]) |> try;
-  let right = optionalField(fields[3]) |> try;
-  let assert = optionalField(fields[4]) |> try;
-  let mut printed: Vec<String> = Vec.new();
-  let mut index: usize = 5;
-
-  while (index < Vec.len(fields)) {
-    let text = unescaped(fields[index]) |> try;
-    Vec.push(mut printed, move text);
-    index = index + 1;
-  }
-
-  return Option.Some {
-    value: TestOutcome.Failed {
-      report: report;
-      left: left;
-      right: right;
-      printed: printed;
-      assert: assert;
-    };
-  };
-}
-
-// A tab, then `-` for `None` or `+` and the text for `Some`.
-let optionalText(value: Option<String>): String {
-  return match (value) {
-    | Some { value: text } => { "\t+{escaped(text)}" }
-    | None                 => { String.from("\t-") }
-  };
-}
-
-// `text` with `\`, tabs and line ends escaped.
-let escaped(text: str): String {
-  let mut out = String.new();
-
-  for (let c in String.chars(text)) {
-    if (c == '\\') {
-      String.push(mut out, "\\\\");
-    }
-    else if (c == '\n') {
-      String.push(mut out, "\\n");
-    }
-    else if (c == '\r') {
-      String.push(mut out, "\\r");
-    }
-    else if (c == '\t') {
-      String.push(mut out, "\\t");
-    }
-    else {
-      String.push(mut out, String.of(c));
-    }
-  }
-
-  return out;
-}
-
-// The text `escaped` gave as `text`; `None` for an escape it never writes.
-let unescaped(text: str): Option<String> {
-  let mut out = String.new();
-  let mut escape = false;
-  let mut good = true;
-
-  for (let c in String.chars(text)) {
-    if (escape) {
-      if (c == '\\') {
-        String.push(mut out, "\\");
-      }
-      else if (c == 'n') {
-        String.push(mut out, "\n");
-      }
-      else if (c == 'r') {
-        String.push(mut out, "\r");
-      }
-      else if (c == 't') {
-        String.push(mut out, "\t");
-      }
-      else {
-        good = false;
-      }
-
-      escape = false;
-    }
-    else if (c == '\\') {
-      escape = true;
-    }
-    else {
-      String.push(mut out, String.of(c));
-    }
-  }
-
-  if (escape || !good) {
-    return Option.None;
-  }
-
-  return Option.Some { value: out };
-}
-
-// A field `encodeOutcome` wrote for an `Option`: `-` for `None`, `+` and
-// the text for `Some`. `None` for any other field; `Some(None)` for `-`.
-let optionalField(field: str): Option<Option<String>> {
-  if (field == "-") {
-    return Option.Some { value: Option.None };
-  }
-
-  if (!field.startsWith("+")) {
-    return Option.None;
-  }
-
-  let rest = Option.unwrap(field.slice(1, String.len(field)));
-  let text = unescaped(rest) |> try;
-  return Option.Some { value: Option.Some { value: text } };
-}
-
 impl TestReport = {
   // The report of `checked`: its errors when it has any, else the results
   // of the tests `wanted` keeps. A failed test's V diagnostic from the check
   // is no such error: the run reports the test itself. The tests
-  // `options.native` keeps run natively, the others in the interpreter, in
-  // `worker` processes as `runTests` says.
-  let of(checked: CheckedProject, wanted: dyn Fn(Test) -> bool @effects(alloc), options: RunOptions, worker: Option<String>): TestReport {
+  // `options.native` keeps run natively, the others in the interpreter as
+  // `runTests` says.
+  let of(checked: CheckedProject, wanted: dyn Fn(Test) -> bool @effects(alloc), options: RunOptions): TestReport {
     let mut errors: Vec<Diagnostic> = Vec.new();
 
     for (let diagnostic in checked.analysis.diagnostics) {
@@ -739,7 +449,7 @@ impl TestReport = {
         }
       }
 
-      tests = runBoth(checked, selected, options, worker);
+      tests = runBoth(checked, selected, options);
     }
 
     let mut notRun: usize = 0;
@@ -777,87 +487,6 @@ impl TestReport = {
     return 0;
   }
 }
-
-impl TestWorker = {
-  // Starts `<executable> test-worker <root>` and writes the first line:
-  // the tests it lowers, by their index in `projectTests(checked)`. `None`
-  // when the child doesn't start.
-  let start(executable: str, root: str, lowered: Vec<usize>): Option<TestWorker> {
-    let started = Command.new(executable).arg("test-worker").arg(root).spawn();
-
-    if (started is .Err(_)) {
-      return Option.None;
-    }
-
-    let mut child = Result.expect(move started, "the spawn was checked");
-    let input = Option.unwrap(child.takeInput());
-    let output = BufferedReader.new(Option.unwrap(child.takeOutput()));
-    let mut worker = TestWorker { child: child; input: input; output: output };
-    let mut parts: Vec<String> = Vec.new();
-
-    for (let index in lowered) {
-      Vec.push(mut parts, String.of(index));
-    }
-
-    let mut views: Vec<str> = Vec.new();
-
-    for (let part in parts) {
-      Vec.push(mut views, part);
-    }
-
-    let mut line = String.join(views, " ");
-    String.push(mut line, "\n");
-    let bytes = String.bytes(line) |> Sequence.collect();
-    let written = worker.input.writeAll(bytes);
-    let flushed = worker.input.flush();
-    return Option.Some { value: worker };
-  }
-
-  // Runs the test of index `index`: its outcome, or `None` when the child
-  // ended before it wrote one.
-  let runTest(mut this, index: usize): Option<TestOutcome> {
-    this.send(index);
-    return this.receive();
-  }
-
-  // Writes the line that asks for the test of index `index`.
-  let send(mut this, index: usize): unit {
-    let line = "{index}\n";
-    let bytes = String.bytes(line) |> Sequence.collect();
-    let written = this.input.writeAll(bytes);
-    let flushed = this.input.flush();
-  }
-
-  // Reads the outcome of the test last sent, or `None` when the child ended
-  // before it wrote one.
-  let receive(mut this): Option<TestOutcome> {
-    let mut line = String.new();
-
-    return match (this.output.readLine(mut line)) {
-      | Ok { value: more } => {
-          if (more) {
-            decodeOutcome(line)
-          }
-          else {
-            Option.None
-          }
-        }
-      | Err { error: _ } => {
-          Option.None
-        }
-    };
-  }
-
-  // Closes the child's input and waits for it to end.
-  let stop(move this): unit {
-    closePipe(move this.input);
-    let mut child = this.child;
-    let waited = child.wait();
-  }
-}
-
-// Destroys `pipe`, which closes it.
-let closePipe(move pipe: Pipe): unit {}
 
 impl AssertFinder = {
   let visitFunction(mut this, source: SourceFile, function: Function): unit {

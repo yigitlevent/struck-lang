@@ -15,8 +15,9 @@ use super::{Sai, SaiCallError};
 
 /// The responses to the transcript at `path`, replayed by one session on a
 /// fresh folder of its own: `== <method>`, then the response as JSON, with
-/// the folder written `{root}` and the keys that hash the compiler or the
-/// time (`snapshot`, `compiler_version`) left out.
+/// the folder written `{root}`, the keys that hash the compiler or the
+/// time (`snapshot`, `compiler_version`) left out, and each continuation's
+/// fingerprint, which hashes the folder's path, written `{fingerprint}`.
 pub fn replay(path: &Path) -> String {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
@@ -60,7 +61,8 @@ pub fn replay(path: &Path) -> String {
             }
             Err(SaiCallError::Internal(why)) => json!({ "error": { "internal": why } }),
         };
-        let response = without_keys(response).to_string().replace(&root, "{root}");
+        let response =
+            without_fingerprints(&without_keys(response).to_string()).replace(&root, "{root}");
         writeln!(out, "== {method}\n{response}").unwrap();
     }
     let _ = std::fs::remove_dir_all(&folder);
@@ -72,6 +74,21 @@ fn fnv(text: &str) -> u64 {
     text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
     })
+}
+
+/// `text` with each continuation's fingerprint written `{fingerprint}`: a
+/// continuation is JSON in hexadecimal, so the 32 digits that follow
+/// `"fingerprint":"` are 64 there.
+fn without_fingerprints(text: &str) -> String {
+    const KEY: &str = "2266696e6765727072696e74223a22";
+    let mut parts = text.split(KEY);
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        out.push_str(KEY);
+        out.push_str("{fingerprint}");
+        out.push_str(part.get(64..).unwrap_or_default());
+    }
+    out
 }
 
 /// `value` without the keys `snapshot` and `compiler_version`, at any

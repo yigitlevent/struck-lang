@@ -203,7 +203,9 @@ _Thread_local const char *struck_alloc_site = "?";
  * however often it grows; an arena's allocations count until the arena is
  * destroyed. Past the budget an allocation fails, as when `malloc` does. */
 static int64_t budget = -1;
-/* Shared by all threads, so changed atomically. */
+/* Shared by all threads, so changed atomically, and only with a budget:
+ * one counter that every thread writes on every allocation would make
+ * threads that allocate wait on each other. */
 static uint64_t live;
 
 /* Set while the program works on memory the interpreter doesn't count:
@@ -220,13 +222,13 @@ static int over_budget(void)
 
 static void count_one(void)
 {
-  if (!uncounted)
+  if (!uncounted && budget >= 0)
     __atomic_fetch_add(&live, 1, __ATOMIC_RELAXED);
 }
 
 static void uncount_one(void)
 {
-  if (!uncounted)
+  if (!uncounted && budget >= 0)
     __atomic_fetch_sub(&live, 1, __ATOMIC_RELAXED);
 }
 
@@ -653,7 +655,8 @@ void struck_arena_free(struck_arena *arena)
     free(chunk);
     chunk = before;
   }
-  __atomic_fetch_sub(&live, arena->count, __ATOMIC_RELAXED);
+  if (budget >= 0)
+    __atomic_fetch_sub(&live, arena->count, __ATOMIC_RELAXED);
 }
 
 /* A table (02 §07.01, 04 §11.02) is one allocation holding a column per
