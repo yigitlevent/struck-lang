@@ -1,0 +1,248 @@
+import format(format as formatSource);
+import project:path(normalizeSourcePath);
+import sai(jsonObject, jsonPut, jsonText);
+import sai:handlers(applyOverlays, checkRequestedRoot);
+import sai:helpers(expectSnapshot, projectError, projectSnapshot);
+
+
+// The reason a file can't be formatted, as `code.format` names it.
+let reasonOf(error: FormatError): str {
+  return match (error) {
+    | Syntax { diagnostics: _ } => { "syntax_error" }
+    | Mismatch { message: _ }   => { "mismatch" }
+  };
+}
+
+let formatUnavailable(path: str, reason: str): SaiCallError {
+  let mut details: Vec<JsonField> = Vec.new();
+  jsonPut(mut details, "path", jsonText(path));
+  jsonPut(mut details, "reason", jsonText(reason));
+
+  return SaiCallError.Operation {
+    error: SaiError.new("format.unavailable", jsonObject(move details));
+  };
+}
+
+let writeFailure(path: str): SaiCallError {
+  let mut details: Vec<JsonField> = Vec.new();
+  jsonPut(mut details, "operation", jsonText("write source"));
+  jsonPut(mut details, "path", jsonText(path));
+  return SaiCallError.Operation { error: SaiError.new("io.failure", jsonObject(move details)) };
+}
+
+export let codeFormat(session: SaiSession, move params: CodeFormatParams): Result<CodeFormatResult, SaiCallError> {
+  let projectRoot = String.from(session.root());
+  checkRequestedRoot(projectRoot, params.projectRoot.clone()) |> try;
+  let mut project = session.loadProject() |> try;
+  let mut sources = params.sources.clone();
+  let single = alone(params, mut sources);
+
+  if (Option.isSome(sources)) {
+    if (!params.dryRun) {
+      return Result.Err {
+        error: SaiCallError.InvalidParams {
+          message: String.from("`sources` needs `dry_run`: formatting writes files only from the disk's text");
+        };
+      };
+    }
+
+    applyOverlays(mut project, Option.unwrap(move sources)) |> try;
+  }
+
+  let before = projectSnapshot(project);
+  expectSnapshot(params.expectedSnapshot.clone(), before) |> try;
+
+  if (Option.isSome(single)) {
+    return formatAlone(session, Option.unwrap(move single), move before);
+  }
+
+  let mut wanted: Option<String> = Option.None;
+
+  if (params.path is .Some(path)) {
+    let normalized = match (normalizeSourcePath(path)) {
+      | Ok { value } => {
+          value
+        }
+      | Err { error } => {
+          return Result.Err { error: SaiCallError.Operation { error: projectError(error) } };
+        }
+    };
+
+    let mut known = false;
+
+    for (let module in project.modules) {
+      if (module.sourcePath == normalized) {
+        known = true;
+      }
+    }
+
+    if (!known) {
+      let mut details: Vec<JsonField> = Vec.new();
+      jsonPut(mut details, "path", jsonText(path));
+
+      return Result.Err {
+        error: SaiCallError.Operation {
+          error: SaiError.new("module.not_found", jsonObject(move details));
+        };
+      };
+    }
+
+    wanted = Option.Some { value: normalized };
+  }
+
+  let mut edits: Vec<TextEdit> = Vec.new();
+  let mut skipped: Vec<FormatSkipped> = Vec.new();
+  let mut changed: Vec<(String, String)> = Vec.new();
+
+  for (let module in project.modules) {
+    let mut chosen = true;
+
+    if (wanted is .Some(path)) {
+      chosen = path == module.sourcePath;
+    }
+
+    if (chosen) {
+      let text = module.source.text();
+
+      match (formatSource(module.source)) {
+        | Ok { value: formatted } => {
+            if (formatted != text) {
+              Vec.push(mut edits, TextEdit {
+              range: SourceRange {
+                path: module.sourcePath.clone();
+                startByte: 0;
+                endByte: u32.fromLossy(String.len(text));
+              };
+              replacement: formatted.clone();
+            });
+
+              Vec.push(mut changed, (module.sourcePath.clone(), formatted));
+            }
+          }
+        | Err { error } => {
+            let reason = reasonOf(error);
+
+            if (Option.isSome(wanted)) {
+            return Result.Err { error: formatUnavailable(module.sourcePath, reason) };
+          }
+
+            Vec.push(mut skipped, FormatSkipped {
+            path: module.sourcePath.clone();
+            reason: String.from(reason);
+          });
+          }
+      };
+    }
+  }
+
+  let mut snapshot = before;
+
+  if (!params.dryRun && Vec.len(changed) > 0) {
+    for (let entry in changed) {
+      if (entry is (path, text)) {
+        let target = Path.of(projectRoot).join(path).text;
+
+        if (Result.isErr(File.writeText(target, text))) {
+          return Result.Err { error: writeFailure(path) };
+        }
+      }
+    }
+
+    let reloaded = session.loadProject() |> try;
+    snapshot = projectSnapshot(reloaded);
+  }
+
+  return Result.Ok {
+    value: CodeFormatResult {
+      edits: edits;
+      skipped: skipped;
+      meta: ResultMeta {
+        truncated: false;
+        continuation: Option.None;
+        snapshot: session.metaSnapshot(snapshot);
+      };
+      snapshot: snapshot;
+    };
+  };
+}
+
+// The overlay that `path` names when `path` is no project source path,
+// taken out of `sources`: with `dry_run` its text is formatted alone
+// (04 §11.03.10), as a layer file of the compiler's prelude is
+// (05 §14.01.06).
+let alone(params: CodeFormatParams, mut sources: Option<Vec<SourceOverlay>>): Option<SourceOverlay> {
+  if (params.path is .Some(path)) {
+    if (!params.dryRun || Result.isOk(ModuleSource.new(path, String.new()))) {
+      return Option.None;
+    }
+
+    if (sources is .Some(overlays)) {
+      let mut position: Option<usize> = Option.None;
+
+      for (let index in 0..Vec.len(overlays)) {
+        if (Option.isNone(position) && overlays[index].path == path) {
+          position = Option.Some { value: index };
+        }
+      }
+
+      if (Option.isNone(position)) {
+        return Option.None;
+      }
+
+      let index = Option.unwrap(move position);
+      let mut kept = Option.unwrap(Mem.replace(mut sources, Option.None));
+      let taken = Vec.remove(mut kept, index);
+      sources = Option.Some { value: kept };
+      return Option.Some { value: taken };
+    }
+  }
+
+  return Option.None;
+}
+
+let formatAlone(session: SaiSession, move overlay: SourceOverlay, move snapshot: String): Result<CodeFormatResult, SaiCallError> {
+  let source = match (SourceFile.new(overlay.path.clone(), overlay.source.clone())) {
+    | Ok { value } => {
+        value
+      }
+    | Err { error: _ } => {
+        return Result.Err {
+          error: SaiCallError.InvalidParams { message: "overlay `{overlay.path}` is too large" };
+        };
+      }
+  };
+
+  let text = source.text();
+  let mut edits: Vec<TextEdit> = Vec.new();
+
+  match (formatSource(source)) {
+    | Ok { value: formatted } => {
+        if (formatted != text) {
+          Vec.push(mut edits, TextEdit {
+          range: SourceRange {
+            path: overlay.path.clone();
+            startByte: 0;
+            endByte: u32.fromLossy(String.len(text));
+          };
+          replacement: formatted;
+        });
+        }
+      }
+    | Err { error } => {
+        return Result.Err { error: formatUnavailable(overlay.path, reasonOf(error)) };
+      }
+  };
+
+  return Result.Ok {
+    value: CodeFormatResult {
+      edits: edits;
+      skipped: Vec.new();
+      meta: ResultMeta {
+        truncated: false;
+        continuation: Option.None;
+        snapshot: session.metaSnapshot(snapshot);
+      };
+      snapshot: snapshot;
+    };
+  };
+}

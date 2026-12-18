@@ -1,0 +1,2420 @@
+// serde's JSON for the types the semantic API shares with other passes
+// (05 §13.04): keys in field order, snake_case, an `Option` that serde
+// skips left out when it is `None`.
+
+import semantic:json(allocationInfoJson, assetInfoJson, closureInfoJson, effectsJson, externItemJson, fieldInfoJson, methodCallInfoJson, ownershipJson, parallelLoopInfoJson, pipelineInfoJson, rangeJson, signatureJson, symbolInfoJson, symbolRefJson, threadSafetyJson, threadSiteInfoJson, typeExprJson, typeInfoJson, variantJson);
+
+
+// Writing.
+
+let textJson(written: str): Json { return Json.Text { value: String.from(written) }; }
+
+let uintJson(number: u64): Json { return Json.UInt { value: number }; }
+
+let boolJson(stated: bool): Json { return Json.Bool { value: stated }; }
+
+let putField(mut fields: Vec<JsonField>, key: str, move written: Json): unit {
+  Vec.push(mut fields, JsonField { key: String.from(key); value: written });
+}
+
+let objectOf(move fields: Vec<JsonField>): Json { return Json.Object { fields: fields }; }
+
+let textOrNullJson(stated: Option<String>): Json {
+  if (stated is .Some(written)) {
+    return textJson(written);
+  }
+
+  return Json.Null;
+}
+
+let textsJson(values: Vec<String>): Json {
+  let mut items: Vec<Json> = Vec.new();
+
+  for (let written in values) {
+    Vec.push(mut items, textJson(written));
+  }
+
+  return Json.Array { items: items };
+}
+
+let rangesJson(ranges: Vec<SourceRange>): Json {
+  let mut items: Vec<Json> = Vec.new();
+
+  for (let range in ranges) {
+    Vec.push(mut items, rangeJson(range));
+  }
+
+  return Json.Array { items: items };
+}
+
+// A copy of `value`: `Json` has no `clone`.
+export let copyJson(value: Json): Json {
+  return match (value) {
+    | Null                     => { Json.Null }
+    | .Bool { value: stated }  => { Json.Bool { value: stated } }
+    | .Int { value: stated }   => { Json.Int { value: stated } }
+    | .UInt { value: stated }  => { Json.UInt { value: stated } }
+    | .Float { value: stated } => { Json.Float { value: stated } }
+    | .Text { value: stated }  => { Json.Text { value: stated.clone() } }
+    | .Array { items }         => { Json.Array { items: copyItems(items) } }
+    | .Object { fields }       => { Json.Object { fields: copyFields(fields) } }
+  };
+}
+
+let copyItems(items: Vec<Json>): Vec<Json> {
+  let mut copied: Vec<Json> = Vec.new();
+
+  for (let item in items) {
+    Vec.push(mut copied, copyJson(item));
+  }
+
+  return copied;
+}
+
+let copyFields(fields: Vec<JsonField>): Vec<JsonField> {
+  let mut copied: Vec<JsonField> = Vec.new();
+
+  for (let field in fields) {
+    Vec.push(mut copied, JsonField { key: field.key.clone(); value: copyJson(field.value) });
+  }
+
+  return copied;
+}
+
+// Reading, with serde_json's error texts.
+
+// What serde_json calls `found` in an `invalid type` error.
+let unexpectedText(found: Json): String {
+  return match (found) {
+    | Null                     => { String.from("null") }
+    | .Bool { value: stated }  => { "boolean `{stated}`" }
+    | .Int { value: stated }   => { "integer `{stated}`" }
+    | .UInt { value: stated }  => { "integer `{stated}`" }
+    | .Float { value: stated } => { "floating point `{stated}`" }
+    | .Text { value: stated }  => { "string \"{stated}\"" }
+    | .Array { items }         => { String.from("sequence") }
+    | .Object { fields }       => { String.from("map") }
+  };
+}
+
+let invalidType(found: Json, expected: str): String {
+  return "invalid type: {unexpectedText(found)}, expected {expected}";
+}
+
+let missingField(key: str): String { return "missing field `{key}`"; }
+
+// `` `a` `` for one name, `` one of `a`, `b` `` for more.
+let expectedNames(names: Vec<str>): String {
+  if (Vec.len(names) == 1) {
+    return "`{names[0]}`";
+  }
+
+  let mut listed = String.from("one of ");
+  let mut first = true;
+
+  for (let name in names) {
+    if (!first) {
+      String.push(mut listed, ", ");
+    }
+
+    String.push(mut listed, "`{name}`");
+    first = false;
+  }
+
+  return listed;
+}
+
+let unknownField(key: str, allowed: Vec<str>): String {
+  if (Vec.len(allowed) == 0) {
+    return "unknown field `{key}`, there are no fields";
+  }
+
+  return "unknown field `{key}`, expected {expectedNames(allowed)}";
+}
+
+let isListed(key: str, names: Vec<str>): bool {
+  for (let name in names) {
+    if (name == key) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+let isObject(found: Json): bool {
+  if (found is .Object { fields }) {
+    return true;
+  }
+
+  return false;
+}
+
+// An object, for a struct without `deny_unknown_fields`.
+let requireObject(found: Json, expected: str): Result<unit, String> {
+  if (isObject(found)) {
+    return Result.Ok { value: () };
+  }
+
+  return Result.Err { error: invalidType(found, expected) };
+}
+
+// An object with no key but `allowed` and, in a tagged enum, the tag.
+let checkKeys(found: Json, expected: str, allowed: Vec<str>, tag: Option<String>): Result<unit, String> {
+  let .Object { fields } = found else {
+    return Result.Err { error: invalidType(found, expected) };
+  };
+
+  for (let field in fields) {
+    let isTag = if (tag is .Some(written)) {
+      field.key == written
+    }
+    else {
+      false
+    };
+
+    if (!isTag && !isListed(field.key, allowed)) {
+      return Result.Err { error: unknownField(field.key, allowed) };
+    }
+  }
+
+  return Result.Ok { value: () };
+}
+
+// A struct with `deny_unknown_fields`.
+let checkStruct(found: Json, expected: str, allowed: Vec<str>): Result<unit, String> {
+  return checkKeys(found, expected, allowed, Option.None);
+}
+
+// A variant of an enum tagged `kind`, with `deny_unknown_fields`.
+let checkVariant(found: Json, expected: str, allowed: Vec<str>): Result<unit, String> {
+  return checkKeys(found, expected, allowed, Option.Some { value: String.from("kind") });
+}
+
+// The index in `names` of the variant `found` names.
+let variantOf(found: Json, names: Vec<str>): Result<usize, String> {
+  let .Some(written) = found.asText() else {
+    return Result.Err { error: invalidType(found, "string or map") };
+  };
+
+  let mut index: usize = 0;
+
+  while (index < Vec.len(names)) {
+    if (names[index] == written) {
+      return Result.Ok { value: index };
+    }
+
+    index = index + 1;
+  }
+
+  return Result.Err { error: "unknown variant `{written}`, expected {expectedNames(names)}" };
+}
+
+// The index in `names` of the variant the field `tag` of `found` names.
+let tagOf(found: Json, tag: str, expected: str, names: Vec<str>): Result<usize, String> {
+  if (!isObject(found)) {
+    return Result.Err { error: invalidType(found, expected) };
+  }
+
+  let .Some(stated) = found.get(tag) else { return Result.Err { error: missingField(tag) }; };
+
+  if (Option.isNone(stated.asText())) {
+    return Result.Err { error: invalidType(stated, "variant identifier") };
+  }
+
+  return variantOf(stated, names);
+}
+
+let textOf(found: Json): Result<String, String> {
+  if (found.asText() is .Some(written)) {
+    return Result.Ok { value: String.from(written) };
+  }
+
+  return Result.Err { error: invalidType(found, "a string") };
+}
+
+let textAt(found: Json, key: str): Result<String, String> {
+  let .Some(stated) = found.get(key) else { return Result.Err { error: missingField(key) }; };
+
+  return textOf(stated);
+}
+
+// An `Option<String>`: `None` when missing or null.
+let textOrNoneAt(found: Json, key: str): Result<Option<String>, String> {
+  let .Some(stated) = found.get(key) else { return Result.Ok { value: Option.None }; };
+
+  if (stated.isNull()) {
+    return Result.Ok { value: Option.None };
+  }
+
+  return Result.Ok { value: Option.Some { value: textOf(stated) |> try } };
+}
+
+let boolOf(found: Json): Result<bool, String> {
+  if (found.asBool() is .Some(stated)) {
+    return Result.Ok { value: stated };
+  }
+
+  return Result.Err { error: invalidType(found, "a boolean") };
+}
+
+let boolAt(found: Json, key: str): Result<bool, String> {
+  let .Some(stated) = found.get(key) else { return Result.Err { error: missingField(key) }; };
+
+  return boolOf(stated);
+}
+
+// A `#[serde(default)]` flag: `false` when missing.
+let boolOrFalseAt(found: Json, key: str): Result<bool, String> {
+  let .Some(stated) = found.get(key) else { return Result.Ok { value: false }; };
+
+  return boolOf(stated);
+}
+
+let u64Of(found: Json): Result<u64, String> {
+  if (found.asU64() is .Some(number)) {
+    return Result.Ok { value: number };
+  }
+
+  return Result.Err { error: invalidType(found, "u64") };
+}
+
+let u64At(found: Json, key: str): Result<u64, String> {
+  let .Some(stated) = found.get(key) else { return Result.Err { error: missingField(key) }; };
+
+  return u64Of(stated);
+}
+
+let u64OrNoneAt(found: Json, key: str): Result<Option<u64>, String> {
+  let .Some(stated) = found.get(key) else { return Result.Ok { value: Option.None }; };
+
+  if (stated.isNull()) {
+    return Result.Ok { value: Option.None };
+  }
+
+  return Result.Ok { value: Option.Some { value: u64Of(stated) |> try } };
+}
+
+let u32At(found: Json, key: str): Result<u32, String> {
+  let .Some(stated) = found.get(key) else { return Result.Err { error: missingField(key) }; };
+
+  let .Some(number) = stated.asU64() else {
+    return Result.Err { error: invalidType(stated, "u32") };
+  };
+
+  let .Some { value: narrowed } = u32.tryFrom(number) else {
+    return Result.Err { error: "invalid value: integer `{number}`, expected u32" };
+  };
+
+  return Result.Ok { value: narrowed };
+}
+
+let textsOf(found: Json): Result<Vec<String>, String> {
+  let .Array { items } = found else {
+    return Result.Err { error: invalidType(found, "a sequence") };
+  };
+
+  let mut values: Vec<String> = Vec.new();
+
+  for (let item in items) {
+    Vec.push(mut values, textOf(item) |> try);
+  }
+
+  return Result.Ok { value: values };
+}
+
+let textsAt(found: Json, key: str): Result<Vec<String>, String> {
+  let .Some(stated) = found.get(key) else { return Result.Err { error: missingField(key) }; };
+
+  return textsOf(stated);
+}
+
+// A `#[serde(default)]` list of strings: empty when missing.
+let textsOrEmptyAt(found: Json, key: str): Result<Vec<String>, String> {
+  let .Some(stated) = found.get(key) else { return Result.Ok { value: Vec.new() }; };
+
+  return textsOf(stated);
+}
+
+let listOf<T>(found: Json, decode: dyn Fn(Json) -> Result<T, String> @effects(alloc)): Result<Vec<T>, String> {
+  let .Array { items } = found else {
+    return Result.Err { error: invalidType(found, "a sequence") };
+  };
+
+  let mut values: Vec<T> = Vec.new();
+
+  for (let item in items) {
+    Vec.push(mut values, decode(item) |> try);
+  }
+
+  return Result.Ok { value: values };
+}
+
+let listAt<T>(found: Json, key: str, decode: dyn Fn(Json) -> Result<T, String> @effects(alloc)): Result<Vec<T>, String> {
+  let .Some(stated) = found.get(key) else { return Result.Err { error: missingField(key) }; };
+
+  return listOf(stated, decode);
+}
+
+// A `#[serde(default)]` list: empty when missing.
+let listOrEmptyAt<T>(found: Json, key: str, decode: dyn Fn(Json) -> Result<T, String> @effects(alloc)): Result<Vec<T>, String> {
+  let .Some(stated) = found.get(key) else { return Result.Ok { value: Vec.new() }; };
+
+  return listOf(stated, decode);
+}
+
+let itemAt<T>(found: Json, key: str, decode: dyn Fn(Json) -> Result<T, String> @effects(alloc)): Result<T, String> {
+  let .Some(stated) = found.get(key) else { return Result.Err { error: missingField(key) }; };
+
+  return decode(stated);
+}
+
+// An `Option<T>`: `None` when missing or null.
+let itemOrNoneAt<T>(found: Json, key: str, decode: dyn Fn(Json) -> Result<T, String> @effects(alloc)): Result<Option<T>, String> {
+  let .Some(stated) = found.get(key) else { return Result.Ok { value: Option.None }; };
+
+  if (stated.isNull()) {
+    return Result.Ok { value: Option.None };
+  }
+
+  return Result.Ok { value: Option.Some { value: decode(stated) |> try } };
+}
+
+let symbolKindText(value: SemanticSymbolKind): str {
+  match (value) {
+    | Type     => { return "type"; }
+    | Function => { return "function"; }
+    | Value    => { return "value"; }
+    | Method   => { return "method"; }
+    | Variant  => { return "variant"; }
+    | Trait    => { return "trait"; }
+  };
+}
+
+let symbolKindFromJson(found: Json): Result<SemanticSymbolKind, String> {
+  let index = variantOf(found, Vec.from([
+    "type",
+    "function",
+    "value",
+    "method",
+    "variant",
+    "trait",
+  ])) |> try;
+
+  let mut values: Vec<SemanticSymbolKind> = Vec.from([
+    SemanticSymbolKind.Type,
+    SemanticSymbolKind.Function,
+    SemanticSymbolKind.Value,
+    SemanticSymbolKind.Method,
+    SemanticSymbolKind.Variant,
+    SemanticSymbolKind.Trait,
+  ]);
+
+  return Result.Ok { value: Vec.remove(mut values, index) };
+}
+
+let externDirectionText(value: ExternDirectionKind): str {
+  match (value) {
+    | Import => { return "import"; }
+    | Export => { return "export"; }
+  };
+}
+
+let externDirectionFromJson(found: Json): Result<ExternDirectionKind, String> {
+  let index = variantOf(found, Vec.from(["import", "export"])) |> try;
+
+  let mut values: Vec<ExternDirectionKind> = Vec.from([
+    ExternDirectionKind.Import,
+    ExternDirectionKind.Export,
+  ]);
+
+  return Result.Ok { value: Vec.remove(mut values, index) };
+}
+
+let parameterModeText(value: ParameterModeName): str {
+  match (value) {
+    | Read => { return "read"; }
+    | Mut  => { return "mut"; }
+    | Move => { return "move"; }
+  };
+}
+
+let parameterModeFromJson(found: Json): Result<ParameterModeName, String> {
+  let index = variantOf(found, Vec.from(["read", "mut", "move"])) |> try;
+
+  let mut values: Vec<ParameterModeName> = Vec.from([
+    ParameterModeName.Read,
+    ParameterModeName.Mut,
+    ParameterModeName.Move,
+  ]);
+
+  return Result.Ok { value: Vec.remove(mut values, index) };
+}
+
+let passingModeText(value: PassingMode): str {
+  match (value) {
+    | Value         => { return "value"; }
+    | SharedBorrow  => { return "shared_borrow"; }
+    | MutableBorrow => { return "mutable_borrow"; }
+  };
+}
+
+let passingModeFromJson(found: Json): Result<PassingMode, String> {
+  let index = variantOf(found, Vec.from(["value", "shared_borrow", "mutable_borrow"])) |> try;
+
+  let mut values: Vec<PassingMode> = Vec.from([
+    PassingMode.Value,
+    PassingMode.SharedBorrow,
+    PassingMode.MutableBorrow,
+  ]);
+
+  return Result.Ok { value: Vec.remove(mut values, index) };
+}
+
+let resultModeText(value: ResultMode): str {
+  match (value) {
+    | Owned    => { return "owned"; }
+    | Borrowed => { return "borrowed"; }
+    | Unit     => { return "unit"; }
+    | Unknown  => { return "unknown"; }
+  };
+}
+
+let resultModeFromJson(found: Json): Result<ResultMode, String> {
+  let index = variantOf(found, Vec.from(["owned", "borrowed", "unit", "unknown"])) |> try;
+
+  let mut values: Vec<ResultMode> = Vec.from([
+    ResultMode.Owned,
+    ResultMode.Borrowed,
+    ResultMode.Unit,
+    ResultMode.Unknown,
+  ]);
+
+  return Result.Ok { value: Vec.remove(mut values, index) };
+}
+
+let effectStatusText(value: EffectStatus): str {
+  match (value) {
+    | Known   => { return "known"; }
+    | Unknown => { return "unknown"; }
+  };
+}
+
+let effectStatusFromJson(found: Json): Result<EffectStatus, String> {
+  let index = variantOf(found, Vec.from(["known", "unknown"])) |> try;
+  let mut values: Vec<EffectStatus> = Vec.from([EffectStatus.Known, EffectStatus.Unknown]);
+  return Result.Ok { value: Vec.remove(mut values, index) };
+}
+
+let typeDefinitionKindText(value: TypeDefinitionKind): str {
+  match (value) {
+    | Primitive => { return "primitive"; }
+    | Record    => { return "record"; }
+    | Union     => { return "union"; }
+    | Schema    => { return "schema"; }
+    | Trait     => { return "trait"; }
+    | Nominal   => { return "nominal"; }
+    | Alias     => { return "alias"; }
+  };
+}
+
+let typeDefinitionKindFromJson(found: Json): Result<TypeDefinitionKind, String> {
+  let index = variantOf(found, Vec.from([
+    "primitive",
+    "record",
+    "union",
+    "schema",
+    "trait",
+    "nominal",
+    "alias",
+  ])) |> try;
+
+  let mut values: Vec<TypeDefinitionKind> = Vec.from([
+    TypeDefinitionKind.Primitive,
+    TypeDefinitionKind.Record,
+    TypeDefinitionKind.Union,
+    TypeDefinitionKind.Schema,
+    TypeDefinitionKind.Trait,
+    TypeDefinitionKind.Nominal,
+    TypeDefinitionKind.Alias,
+  ]);
+
+  return Result.Ok { value: Vec.remove(mut values, index) };
+}
+
+let payloadKindText(value: PayloadKind): str {
+  match (value) {
+    | Unit    => { return "unit"; }
+    | Record  => { return "record"; }
+    | Struct  => { return "struct"; }
+    | Literal => { return "literal"; }
+  };
+}
+
+let payloadKindFromJson(found: Json): Result<PayloadKind, String> {
+  let index = variantOf(found, Vec.from(["unit", "record", "struct", "literal"])) |> try;
+
+  let mut values: Vec<PayloadKind> = Vec.from([
+    PayloadKind.Unit,
+    PayloadKind.Record,
+    PayloadKind.Struct,
+    PayloadKind.Literal,
+  ]);
+
+  return Result.Ok { value: Vec.remove(mut values, index) };
+}
+
+let captureKindText(value: CaptureKindInfo): str {
+  match (value) {
+    | Copy          => { return "copy"; }
+    | Move          => { return "move"; }
+    | Borrow        => { return "borrow"; }
+    | BorrowMutable => { return "borrow_mutable"; }
+  };
+}
+
+let captureKindFromJson(found: Json): Result<CaptureKindInfo, String> {
+  let index = variantOf(found, Vec.from(["copy", "move", "borrow", "borrow_mutable"])) |> try;
+
+  let mut values: Vec<CaptureKindInfo> = Vec.from([
+    CaptureKindInfo.Copy,
+    CaptureKindInfo.Move,
+    CaptureKindInfo.Borrow,
+    CaptureKindInfo.BorrowMutable,
+  ]);
+
+  return Result.Ok { value: Vec.remove(mut values, index) };
+}
+
+let methodViaText(value: MethodViaInfo): str {
+  match (value) {
+    | Inherent => { return "inherent"; }
+    | Impl     => { return "impl"; }
+    | Bound    => { return "bound"; }
+    | Dyn      => { return "dyn"; }
+  };
+}
+
+let methodViaFromJson(found: Json): Result<MethodViaInfo, String> {
+  let index = variantOf(found, Vec.from(["inherent", "impl", "bound", "dyn"])) |> try;
+
+  let mut values: Vec<MethodViaInfo> = Vec.from([
+    MethodViaInfo.Inherent,
+    MethodViaInfo.Impl,
+    MethodViaInfo.Bound,
+    MethodViaInfo.Dyn,
+  ]);
+
+  return Result.Ok { value: Vec.remove(mut values, index) };
+}
+
+let allocatorText(value: AllocatorInfo): str {
+  match (value) {
+    | Global  => { return "global"; }
+    | Arena   => { return "arena"; }
+    | Unknown => { return "unknown"; }
+  };
+}
+
+let allocatorFromJson(found: Json): Result<AllocatorInfo, String> {
+  let index = variantOf(found, Vec.from(["global", "arena", "unknown"])) |> try;
+
+  let mut values: Vec<AllocatorInfo> = Vec.from([
+    AllocatorInfo.Global,
+    AllocatorInfo.Arena,
+    AllocatorInfo.Unknown,
+  ]);
+
+  return Result.Ok { value: Vec.remove(mut values, index) };
+}
+
+let proofText(value: Proof): str {
+  match (value) {
+    | Proven  => { return "proven"; }
+    | Unknown => { return "unknown"; }
+  };
+}
+
+let proofFromJson(found: Json): Result<Proof, String> {
+  let index = variantOf(found, Vec.from(["proven", "unknown"])) |> try;
+  let mut values: Vec<Proof> = Vec.from([Proof.Proven, Proof.Unknown]);
+  return Result.Ok { value: Vec.remove(mut values, index) };
+}
+
+let indexesPatternText(value: IndexesPattern): str {
+  match (value) {
+    | DistinctConstants => { return "distinct_constants"; }
+    | ConstantOffset    => { return "constant_offset"; }
+    | SplitRanges       => { return "split_ranges"; }
+    | GuardedInequality => { return "guarded_inequality"; }
+  };
+}
+
+let indexesPatternFromJson(found: Json): Result<IndexesPattern, String> {
+  let index = variantOf(found, Vec.from([
+    "distinct_constants",
+    "constant_offset",
+    "split_ranges",
+    "guarded_inequality",
+  ])) |> try;
+
+  let mut values: Vec<IndexesPattern> = Vec.from([
+    IndexesPattern.DistinctConstants,
+    IndexesPattern.ConstantOffset,
+    IndexesPattern.SplitRanges,
+    IndexesPattern.GuardedInequality,
+  ]);
+
+  return Result.Ok { value: Vec.remove(mut values, index) };
+}
+
+let representationText(value: Representation): str {
+  match (value) {
+    | Struck => { return "struck"; }
+    | C      => { return "c"; }
+  };
+}
+
+let representationFromJson(found: Json): Result<Representation, String> {
+  let index = variantOf(found, Vec.from(["struck", "c"])) |> try;
+  let mut values: Vec<Representation> = Vec.from([Representation.Struck, Representation.C]);
+  return Result.Ok { value: Vec.remove(mut values, index) };
+}
+
+let severityText(value: Severity): str {
+  match (value) {
+    | Error   => { return "error"; }
+    | Warning => { return "warning"; }
+    | Note    => { return "note"; }
+  };
+}
+
+let severityFromJson(found: Json): Result<Severity, String> {
+  let index = variantOf(found, Vec.from(["error", "warning", "note"])) |> try;
+  let mut values: Vec<Severity> = Vec.from([Severity.Error, Severity.Warning, Severity.Note]);
+  return Result.Ok { value: Vec.remove(mut values, index) };
+}
+
+let repairCertaintyText(value: RepairCertainty): str {
+  match (value) {
+    | Proven    => { return "proven"; }
+    | Suggested => { return "suggested"; }
+  };
+}
+
+let repairCertaintyFromJson(found: Json): Result<RepairCertainty, String> {
+  let index = variantOf(found, Vec.from(["proven", "suggested"])) |> try;
+
+  let mut values: Vec<RepairCertainty> = Vec.from([
+    RepairCertainty.Proven,
+    RepairCertainty.Suggested,
+  ]);
+
+  return Result.Ok { value: Vec.remove(mut values, index) };
+}
+
+let safetyOperationText(value: SafetyOperation): str {
+  match (value) {
+    | Initialize    => { return "initialize"; }
+    | Read          => { return "read"; }
+    | Move          => { return "move"; }
+    | Write         => { return "write"; }
+    | Reinitialize  => { return "reinitialize"; }
+    | BorrowShared  => { return "borrow_shared"; }
+    | BorrowMutable => { return "borrow_mutable"; }
+    | Reborrow      => { return "reborrow"; }
+    | ReturnBorrow  => { return "return_borrow"; }
+    | EndBorrow     => { return "end_borrow"; }
+    | Destroy       => { return "destroy"; }
+    | Allocate      => { return "allocate"; }
+    | DynamicCall   => { return "dynamic_call"; }
+    | BoundsCheck   => { return "bounds_check"; }
+    | UnsafeImpl    => { return "unsafe_impl"; }
+  };
+}
+
+let safetyOperationFromJson(found: Json): Result<SafetyOperation, String> {
+  let index = variantOf(found, Vec.from([
+    "initialize",
+    "read",
+    "move",
+    "write",
+    "reinitialize",
+    "borrow_shared",
+    "borrow_mutable",
+    "reborrow",
+    "return_borrow",
+    "end_borrow",
+    "destroy",
+    "allocate",
+    "dynamic_call",
+    "bounds_check",
+    "unsafe_impl",
+  ])) |> try;
+
+  let mut values: Vec<SafetyOperation> = Vec.from([
+    SafetyOperation.Initialize,
+    SafetyOperation.Read,
+    SafetyOperation.Move,
+    SafetyOperation.Write,
+    SafetyOperation.Reinitialize,
+    SafetyOperation.BorrowShared,
+    SafetyOperation.BorrowMutable,
+    SafetyOperation.Reborrow,
+    SafetyOperation.ReturnBorrow,
+    SafetyOperation.EndBorrow,
+    SafetyOperation.Destroy,
+    SafetyOperation.Allocate,
+    SafetyOperation.DynamicCall,
+    SafetyOperation.BoundsCheck,
+    SafetyOperation.UnsafeImpl,
+  ]);
+
+  return Result.Ok { value: Vec.remove(mut values, index) };
+}
+
+let ownershipStateText(value: OwnershipState): str {
+  match (value) {
+    | Uninitialized   => { return "uninitialized"; }
+    | Initialized     => { return "initialized"; }
+    | Moved           => { return "moved"; }
+    | PartiallyMoved  => { return "partially_moved"; }
+    | BorrowedShared  => { return "borrowed_shared"; }
+    | BorrowedMutable => { return "borrowed_mutable"; }
+    | Conflicted      => { return "conflicted"; }
+    | Unknown         => { return "unknown"; }
+  };
+}
+
+let ownershipStateFromJson(found: Json): Result<OwnershipState, String> {
+  let index = variantOf(found, Vec.from([
+    "uninitialized",
+    "initialized",
+    "moved",
+    "partially_moved",
+    "borrowed_shared",
+    "borrowed_mutable",
+    "conflicted",
+    "unknown",
+  ])) |> try;
+
+  let mut values: Vec<OwnershipState> = Vec.from([
+    OwnershipState.Uninitialized,
+    OwnershipState.Initialized,
+    OwnershipState.Moved,
+    OwnershipState.PartiallyMoved,
+    OwnershipState.BorrowedShared,
+    OwnershipState.BorrowedMutable,
+    OwnershipState.Conflicted,
+    OwnershipState.Unknown,
+  ]);
+
+  return Result.Ok { value: Vec.remove(mut values, index) };
+}
+
+let referenceKindText(value: SafetyReferenceKind): str {
+  match (value) {
+    | Shared  => { return "shared"; }
+    | Mutable => { return "mutable"; }
+  };
+}
+
+let referenceKindFromJson(found: Json): Result<SafetyReferenceKind, String> {
+  let index = variantOf(found, Vec.from(["shared", "mutable"])) |> try;
+
+  let mut values: Vec<SafetyReferenceKind> = Vec.from([
+    SafetyReferenceKind.Shared,
+    SafetyReferenceKind.Mutable,
+  ]);
+
+  return Result.Ok { value: Vec.remove(mut values, index) };
+}
+
+// The nested types' readers and writers.
+
+let typeArgumentFromJson(found: Json): Result<TypeArgument, String> {
+  let asType = TypeExpr.fromJson(found);
+
+  if (Result.isOk(asType)) {
+    return Result.Ok { value: TypeArgument.Type { typeExpr: Result.unwrap(move asType) } };
+  }
+
+  if (isObject(found)) {
+    let constant = textAt(found, "integer_constant");
+
+    if (Result.isOk(constant)) {
+      return Result.Ok {
+        value: TypeArgument.IntegerConstant { integerConstant: Result.unwrap(move constant) };
+      };
+    }
+  }
+
+  return Result.Err {
+    error: String.from("data did not match any variant of untagged enum TypeArgument");
+  };
+}
+
+let associatedAt(found: Json, key: str): Result<OrderedMap<String, TypeExpr>, String> {
+  let mut associated: OrderedMap<String, TypeExpr> = OrderedMap.new();
+
+  let .Some(stated) = found.get(key) else { return Result.Ok { value: associated }; };
+
+  let .Object { fields } = stated else {
+    return Result.Err { error: invalidType(stated, "a map") };
+  };
+
+  for (let field in fields) {
+    let expr = TypeExpr.fromJson(field.value) |> try;
+    let _ = OrderedMap.insert(mut associated, field.key.clone(), move expr);
+  }
+
+  return Result.Ok { value: associated };
+}
+
+let signatureParameterFromJson(found: Json): Result<SemanticSignatureParameter, String> {
+  checkStruct(found, "struct SignatureParameter", Vec.from([
+    "name",
+    "type",
+    "passing",
+    "mode",
+  ])) |> try;
+
+  let readType = TypeExpr.fromJson;
+  let readPassing = passingModeFromJson;
+  let readMode = ParameterModeName.fromJson;
+
+  return Result.Ok {
+    value: SemanticSignatureParameter {
+      name: textAt(found, "name") |> try;
+      typeName: itemAt(found, "type", readType) |> try;
+      passing: itemAt(found, "passing", readPassing) |> try;
+      mode: itemOrNoneAt(found, "mode", readMode) |> try;
+    };
+  };
+}
+
+let ownershipParameterFromJson(found: Json): Result<OwnershipParameter, String> {
+  checkStruct(found, "struct OwnershipParameter", Vec.from(["name", "mode", "on_a_thread"])) |> try;
+  let readPassing = passingModeFromJson;
+
+  return Result.Ok {
+    value: OwnershipParameter {
+      name: textAt(found, "name") |> try;
+      mode: itemAt(found, "mode", readPassing) |> try;
+      onAThread: boolOrFalseAt(found, "on_a_thread") |> try;
+    };
+  };
+}
+
+let receiverFieldsFromJson(found: Json): Result<ReceiverFields, String> {
+  checkStruct(found, "struct ReceiverFields", Vec.from(["reads", "writes", "whole"])) |> try;
+
+  return Result.Ok {
+    value: ReceiverFields {
+      reads: textsAt(found, "reads") |> try;
+      writes: textsAt(found, "writes") |> try;
+      whole: textOrNoneAt(found, "whole") |> try;
+    };
+  };
+}
+
+let effectCauseFromJson(found: Json): Result<EffectCauseInfo, String> {
+  checkStruct(found, "struct EffectCauseInfo", Vec.from(["effect", "what", "range"])) |> try;
+  let readRange = SourceRange.fromJson;
+
+  return Result.Ok {
+    value: EffectCauseInfo {
+      effect: textAt(found, "effect") |> try;
+      what: textAt(found, "what") |> try;
+      range: itemAt(found, "range", readRange) |> try;
+    };
+  };
+}
+
+let captureFromJson(found: Json): Result<CaptureInfo, String> {
+  checkStruct(found, "struct CaptureInfo", Vec.from([
+    "name",
+    "kind",
+    "range",
+    "type",
+    "estimated_size",
+  ])) |> try;
+
+  let readKind = captureKindFromJson;
+  let readRange = SourceRange.fromJson;
+  let readType = TypeExpr.fromJson;
+
+  return Result.Ok {
+    value: CaptureInfo {
+      name: textAt(found, "name") |> try;
+      kind: itemAt(found, "kind", readKind) |> try;
+      range: itemAt(found, "range", readRange) |> try;
+      typeName: itemOrNoneAt(found, "type", readType) |> try;
+      estimatedSize: u64OrNoneAt(found, "estimated_size") |> try;
+    };
+  };
+}
+
+let environmentFieldFromJson(found: Json): Result<EnvironmentField, String> {
+  checkStruct(found, "struct EnvironmentField", Vec.from([
+    "name",
+    "offset",
+    "size",
+    "padding",
+    "alignment",
+    "type",
+  ])) |> try;
+
+  let readType = LayoutFieldType.fromJson;
+
+  return Result.Ok {
+    value: EnvironmentField {
+      name: textAt(found, "name") |> try;
+      offset: u64At(found, "offset") |> try;
+      size: u64At(found, "size") |> try;
+      padding: u64At(found, "padding") |> try;
+      alignment: u64At(found, "alignment") |> try;
+      typeName: itemAt(found, "type", readType) |> try;
+      fieldType: Option.None;
+    };
+  };
+}
+
+let environmentFromJson(found: Json): Result<EnvironmentLayout, String> {
+  checkStruct(found, "struct EnvironmentLayout", Vec.from([
+    "size",
+    "alignment",
+    "padding",
+    "fields",
+  ])) |> try;
+
+  let readField = environmentFieldFromJson;
+
+  return Result.Ok {
+    value: EnvironmentLayout {
+      size: u64At(found, "size") |> try;
+      alignment: u64At(found, "alignment") |> try;
+      padding: u64At(found, "padding") |> try;
+      fields: listAt(found, "fields", readField) |> try;
+    };
+  };
+}
+
+let parallelPlaceFromJson(found: Json): Result<ParallelPlaceInfo, String> {
+  checkStruct(found, "struct ParallelPlaceInfo", Vec.from(["place", "rule"])) |> try;
+
+  return Result.Ok {
+    value: ParallelPlaceInfo {
+      place: textAt(found, "place") |> try;
+      rule: textAt(found, "rule") |> try;
+    };
+  };
+}
+
+let literalFromJson(found: Json): Result<LiteralValue, String> {
+  let index = tagOf(found, "kind", "internally tagged enum LiteralValue", Vec.from([
+    "integer",
+    "float",
+    "string",
+    "character",
+    "boolean",
+  ])) |> try;
+
+  if (index == 0) {
+    checkVariant(found, "struct variant LiteralValue::Integer", Vec.from([
+      "value",
+      "suffix",
+    ])) |> try;
+
+    return Result.Ok {
+      value: LiteralValue.Integer {
+        value: textAt(found, "value") |> try;
+        suffix: textOrNoneAt(found, "suffix") |> try;
+      };
+    };
+  }
+
+  if (index == 1) {
+    checkVariant(found, "struct variant LiteralValue::Float", Vec.from(["value", "suffix"])) |> try;
+
+    return Result.Ok {
+      value: LiteralValue.Float {
+        value: textAt(found, "value") |> try;
+        suffix: textOrNoneAt(found, "suffix") |> try;
+      };
+    };
+  }
+
+  if (index == 2) {
+    checkVariant(found, "struct variant LiteralValue::String", Vec.from(["value"])) |> try;
+    return Result.Ok { value: LiteralValue.String { value: textAt(found, "value") |> try } };
+  }
+
+  if (index == 3) {
+    checkVariant(found, "struct variant LiteralValue::Character", Vec.from(["value"])) |> try;
+    return Result.Ok { value: LiteralValue.Character { value: textAt(found, "value") |> try } };
+  }
+
+  checkVariant(found, "struct variant LiteralValue::Boolean", Vec.from(["value"])) |> try;
+  return Result.Ok { value: LiteralValue.Boolean { value: boolAt(found, "value") |> try } };
+}
+
+let columnJson(column: ColumnFacts): Json {
+  let mut fields: Vec<JsonField> = Vec.new();
+  putField(mut fields, "name", textJson(column.name));
+  putField(mut fields, "size", uintJson(column.size));
+  putField(mut fields, "alignment", uintJson(column.alignment));
+  putField(mut fields, "padding", uintJson(column.padding));
+  putField(mut fields, "flattened", boolJson(column.flattened));
+  putField(mut fields, "type", textJson(column.typeName));
+
+  return objectOf(move fields);
+}
+
+let columnsJson(columns: Vec<ColumnFacts>): Json {
+  let mut items: Vec<Json> = Vec.new();
+
+  for (let column in columns) {
+    Vec.push(mut items, columnJson(column));
+  }
+
+  return Json.Array { items: items };
+}
+
+let columnFromJson(found: Json): Result<ColumnFacts, String> {
+  requireObject(found, "struct ColumnFacts") |> try;
+
+  return Result.Ok {
+    value: ColumnFacts {
+      name: textAt(found, "name") |> try;
+      size: u64At(found, "size") |> try;
+      alignment: u64At(found, "alignment") |> try;
+      padding: u64At(found, "padding") |> try;
+      flattened: boolAt(found, "flattened") |> try;
+      typeName: textAt(found, "type") |> try;
+    };
+  };
+}
+
+let variantTableFromJson(found: Json): Result<VariantTableFacts, String> {
+  requireObject(found, "struct VariantTableFacts") |> try;
+  let readColumn = columnFromJson;
+
+  return Result.Ok {
+    value: VariantTableFacts {
+      name: textAt(found, "name") |> try;
+      columns: listAt(found, "columns", readColumn) |> try;
+    };
+  };
+}
+
+let relatedJson(related: RelatedLocation): Json {
+  let mut fields: Vec<JsonField> = Vec.new();
+  putField(mut fields, "message", textJson(related.message));
+  putField(mut fields, "range", rangeJson(related.range));
+
+  return objectOf(move fields);
+}
+
+let relatedFromJson(found: Json): Result<RelatedLocation, String> {
+  checkStruct(found, "struct RelatedLocation", Vec.from(["message", "range"])) |> try;
+  let readRange = SourceRange.fromJson;
+
+  return Result.Ok {
+    value: RelatedLocation {
+      message: textAt(found, "message") |> try;
+      range: itemAt(found, "range", readRange) |> try;
+    };
+  };
+}
+
+let repairsJson(repairs: Vec<Repair>): Json {
+  let mut items: Vec<Json> = Vec.new();
+
+  for (let repair in repairs) {
+    Vec.push(mut items, repair.toJson());
+  }
+
+  return Json.Array { items: items };
+}
+
+let placeRootJson(root: PlaceRoot): Json {
+  let mut fields: Vec<JsonField> = Vec.new();
+
+  match (root) {
+    | .Local { name, declaration } => {
+        putField(mut fields, "kind", textJson("local"));
+        putField(mut fields, "name", textJson(name));
+        putField(mut fields, "declaration", rangeJson(declaration));
+      }
+    | .Global { module, name } => {
+        putField(mut fields, "kind", textJson("global"));
+        putField(mut fields, "module", textJson(module));
+        putField(mut fields, "name", textJson(name));
+      }
+    | .Temporary { range } => {
+        putField(mut fields, "kind", textJson("temporary"));
+        putField(mut fields, "range", rangeJson(range));
+      }
+  };
+
+  return objectOf(move fields);
+}
+
+let placeRootFromJson(found: Json): Result<PlaceRoot, String> {
+  let index = tagOf(found, "kind", "internally tagged enum PlaceRoot", Vec.from([
+    "local",
+    "global",
+    "temporary",
+  ])) |> try;
+
+  let readRange = SourceRange.fromJson;
+
+  if (index == 0) {
+    checkVariant(found, "struct variant PlaceRoot::Local", Vec.from([
+      "name",
+      "declaration",
+    ])) |> try;
+
+    return Result.Ok {
+      value: PlaceRoot.Local {
+        name: textAt(found, "name") |> try;
+        declaration: itemAt(found, "declaration", readRange) |> try;
+      };
+    };
+  }
+
+  if (index == 1) {
+    checkVariant(found, "struct variant PlaceRoot::Global", Vec.from(["module", "name"])) |> try;
+
+    return Result.Ok {
+      value: PlaceRoot.Global {
+        module: textAt(found, "module") |> try;
+        name: textAt(found, "name") |> try;
+      };
+    };
+  }
+
+  checkVariant(found, "struct variant PlaceRoot::Temporary", Vec.from(["range"])) |> try;
+
+  return Result.Ok {
+    value: PlaceRoot.Temporary { range: itemAt(found, "range", readRange) |> try };
+  };
+}
+
+let projectionJson(projection: PlaceProjection): Json {
+  let mut fields: Vec<JsonField> = Vec.new();
+
+  match (projection) {
+    | .Field { name } => {
+        putField(mut fields, "kind", textJson("field"));
+        putField(mut fields, "name", textJson(name));
+      }
+    | DynamicIndex => {
+        putField(mut fields, "kind", textJson("dynamic_index"));
+      }
+    | Deref => {
+        putField(mut fields, "kind", textJson("deref"));
+      }
+  };
+
+  return objectOf(move fields);
+}
+
+let projectionFromJson(found: Json): Result<PlaceProjection, String> {
+  let index = tagOf(found, "kind", "internally tagged enum PlaceProjection", Vec.from([
+    "field",
+    "dynamic_index",
+    "deref",
+  ])) |> try;
+
+  if (index == 0) {
+    checkVariant(found, "struct variant PlaceProjection::Field", Vec.from(["name"])) |> try;
+    return Result.Ok { value: PlaceProjection.Field { name: textAt(found, "name") |> try } };
+  }
+
+  let none: Vec<str> = Vec.new();
+  checkVariant(found, "unit variant", none) |> try;
+
+  if (index == 1) {
+    return Result.Ok { value: PlaceProjection.DynamicIndex };
+  }
+
+  return Result.Ok { value: PlaceProjection.Deref };
+}
+
+let placeJson(place: SafetyPlaceInfo): Json {
+  let mut projections: Vec<Json> = Vec.new();
+
+  for (let projection in place.projections) {
+    Vec.push(mut projections, projectionJson(projection));
+  }
+
+  let mut fields: Vec<JsonField> = Vec.new();
+  putField(mut fields, "root", placeRootJson(place.root));
+  putField(mut fields, "projections", Json.Array { items: projections });
+
+  return objectOf(move fields);
+}
+
+let placeFromJson(found: Json): Result<SafetyPlaceInfo, String> {
+  checkStruct(found, "struct PlaceInfo", Vec.from(["root", "projections"])) |> try;
+  let readRoot = placeRootFromJson;
+  let readProjection = projectionFromJson;
+
+  return Result.Ok {
+    value: SafetyPlaceInfo {
+      root: itemAt(found, "root", readRoot) |> try;
+      projections: listAt(found, "projections", readProjection) |> try;
+    };
+  };
+}
+
+let lifetimeJson(lifetime: LifetimeRegion): Json {
+  let mut fields: Vec<JsonField> = Vec.new();
+
+  match (lifetime) {
+    | .Parameter { index } => {
+        putField(mut fields, "kind", textJson("parameter"));
+        putField(mut fields, "index", uintJson(u64.from(index)));
+      }
+    | .LastUse { range } => {
+        putField(mut fields, "kind", textJson("last_use"));
+        putField(mut fields, "range", rangeJson(range));
+      }
+    | .LexicalScope { range } => {
+        putField(mut fields, "kind", textJson("lexical_scope"));
+        putField(mut fields, "range", rangeJson(range));
+      }
+    | .Call { range } => {
+        putField(mut fields, "kind", textJson("call"));
+        putField(mut fields, "range", rangeJson(range));
+      }
+    | .Temporary { range } => {
+        putField(mut fields, "kind", textJson("temporary"));
+        putField(mut fields, "range", rangeJson(range));
+      }
+  };
+
+  return objectOf(move fields);
+}
+
+let lifetimeFromJson(found: Json): Result<LifetimeRegion, String> {
+  let index = tagOf(found, "kind", "internally tagged enum LifetimeRegion", Vec.from([
+    "parameter",
+    "last_use",
+    "lexical_scope",
+    "call",
+    "temporary",
+  ])) |> try;
+
+  if (index == 0) {
+    checkVariant(found, "struct variant LifetimeRegion::Parameter", Vec.from(["index"])) |> try;
+    return Result.Ok { value: LifetimeRegion.Parameter { index: u32At(found, "index") |> try } };
+  }
+
+  checkVariant(found, "struct variant LifetimeRegion", Vec.from(["range"])) |> try;
+  let readRange = SourceRange.fromJson;
+  let range = itemAt(found, "range", readRange) |> try;
+
+  if (index == 1) {
+    return Result.Ok { value: LifetimeRegion.LastUse { range: range } };
+  }
+
+  if (index == 2) {
+    return Result.Ok { value: LifetimeRegion.LexicalScope { range: range } };
+  }
+
+  if (index == 3) {
+    return Result.Ok { value: LifetimeRegion.Call { range: range } };
+  }
+
+  return Result.Ok { value: LifetimeRegion.Temporary { range: range } };
+}
+
+let testOutcomeFromJson(found: Json): Result<TestOutcome, String> {
+  let index = tagOf(found, "outcome", "internally tagged enum TestOutcome", Vec.from([
+    "passed",
+    "not_run",
+    "failed",
+  ])) |> try;
+
+  if (index == 0) {
+    return Result.Ok { value: TestOutcome.Passed };
+  }
+
+  if (index == 1) {
+    return Result.Ok { value: TestOutcome.NotRun { reason: textAt(found, "reason") |> try } };
+  }
+
+  return Result.Ok {
+    value: TestOutcome.Failed {
+      report: textAt(found, "report") |> try;
+      left: textOrNoneAt(found, "left") |> try;
+      right: textOrNoneAt(found, "right") |> try;
+      printed: textsAt(found, "printed") |> try;
+      assert: Option.None;
+    };
+  };
+}
+
+// The types.
+
+impl SymbolRef = {
+  let toJson(this): Json { return symbolRefJson(this); }
+
+  let fromJson(value: Json): Result<SymbolRef, String> {
+    checkStruct(value, "struct SymbolRef", Vec.from(["module", "name", "kind"])) |> try;
+    let readKind = symbolKindFromJson;
+
+    return Result.Ok {
+      value: SymbolRef {
+        module: textAt(value, "module") |> try;
+        name: textAt(value, "name") |> try;
+        kind: itemAt(value, "kind", readKind) |> try;
+      };
+    };
+  }
+}
+
+impl SourceRange = {
+  let toJson(this): Json { return rangeJson(this); }
+
+  let fromJson(value: Json): Result<SourceRange, String> {
+    checkStruct(value, "struct SourceRange", Vec.from(["path", "start_byte", "end_byte"])) |> try;
+
+    return Result.Ok {
+      value: SourceRange {
+        path: textAt(value, "path") |> try;
+        startByte: u32At(value, "start_byte") |> try;
+        endByte: u32At(value, "end_byte") |> try;
+      };
+    };
+  }
+}
+
+impl TypeExpr = {
+  let toJson(this): Json { return typeExprJson(this); }
+
+  let fromJson(value: Json): Result<TypeExpr, String> {
+    let index = tagOf(value, "kind", "internally tagged enum TypeExpr", Vec.from([
+      "primitive",
+      "named",
+      "reference",
+      "function",
+      "closure",
+      "dynamic_function",
+      "dynamic_trait",
+      "parameter",
+      "tuple",
+      "projection",
+    ])) |> try;
+
+    let readType = TypeExpr.fromJson;
+    let readArgument = typeArgumentFromJson;
+
+    if (index == 0) {
+      checkVariant(value, "struct variant TypeExpr::Primitive", Vec.from(["name"])) |> try;
+      return Result.Ok { value: TypeExpr.Primitive { name: textAt(value, "name") |> try } };
+    }
+
+    if (index == 1) {
+      checkVariant(value, "struct variant TypeExpr::Named", Vec.from([
+        "module",
+        "name",
+        "arguments",
+      ])) |> try;
+
+      return Result.Ok {
+        value: TypeExpr.Named {
+          module: textAt(value, "module") |> try;
+          name: textAt(value, "name") |> try;
+          arguments: listAt(value, "arguments", readArgument) |> try;
+        };
+      };
+    }
+
+    if (index == 2) {
+      checkVariant(value, "struct variant TypeExpr::Reference", Vec.from([
+        "mutable",
+        "target",
+      ])) |> try;
+
+      let mutable = boolAt(value, "mutable") |> try;
+      let target = itemAt(value, "target", readType) |> try;
+
+      return Result.Ok {
+        value: TypeExpr.Reference { mutable: mutable; target: Box.new(move target) };
+      };
+    }
+
+    if (index == 3) {
+      checkVariant(value, "struct variant TypeExpr::Function", Vec.from([
+        "parameters",
+        "result",
+      ])) |> try;
+
+      let parameters = listAt(value, "parameters", readType) |> try;
+      let result = itemAt(value, "result", readType) |> try;
+
+      return Result.Ok {
+        value: TypeExpr.Function { parameters: parameters; result: Box.new(move result) };
+      };
+    }
+
+    if (index == 4) {
+      checkVariant(value, "struct variant TypeExpr::Closure", Vec.from([
+        "lambda",
+        "parameters",
+        "result",
+      ])) |> try;
+
+      let readRange = SourceRange.fromJson;
+      let lambda = itemAt(value, "lambda", readRange) |> try;
+      let parameters = listAt(value, "parameters", readType) |> try;
+      let result = itemAt(value, "result", readType) |> try;
+
+      return Result.Ok {
+        value: TypeExpr.Closure {
+          lambda: lambda;
+          parameters: parameters;
+          result: Box.new(move result);
+        };
+      };
+    }
+
+    if (index == 5) {
+      checkVariant(value, "struct variant TypeExpr::DynamicFunction", Vec.from([
+        "parameters",
+        "result",
+        "effects",
+        "capabilities",
+      ])) |> try;
+
+      let parameters = listAt(value, "parameters", readType) |> try;
+      let result = itemAt(value, "result", readType) |> try;
+
+      return Result.Ok {
+        value: TypeExpr.DynamicFunction {
+          parameters: parameters;
+          result: Box.new(move result);
+          effects: textsOrEmptyAt(value, "effects") |> try;
+          capabilities: textsOrEmptyAt(value, "capabilities") |> try;
+        };
+      };
+    }
+
+    if (index == 6) {
+      checkVariant(value, "struct variant TypeExpr::DynamicTrait", Vec.from([
+        "module",
+        "name",
+        "arguments",
+        "associated",
+        "effects",
+        "capabilities",
+      ])) |> try;
+
+      return Result.Ok {
+        value: TypeExpr.DynamicTrait {
+          module: textAt(value, "module") |> try;
+          name: textAt(value, "name") |> try;
+          arguments: listOrEmptyAt(value, "arguments", readArgument) |> try;
+          associated: associatedAt(value, "associated") |> try;
+          effects: textsOrEmptyAt(value, "effects") |> try;
+          capabilities: textsOrEmptyAt(value, "capabilities") |> try;
+        };
+      };
+    }
+
+    if (index == 7) {
+      checkVariant(value, "struct variant TypeExpr::Parameter", Vec.from(["name"])) |> try;
+      return Result.Ok { value: TypeExpr.Parameter { name: textAt(value, "name") |> try } };
+    }
+
+    if (index == 8) {
+      checkVariant(value, "struct variant TypeExpr::Tuple", Vec.from(["elements"])) |> try;
+
+      return Result.Ok {
+        value: TypeExpr.Tuple { elements: listAt(value, "elements", readType) |> try };
+      };
+    }
+
+    checkVariant(value, "struct variant TypeExpr::Projection", Vec.from([
+      "base",
+      "module",
+      "name",
+      "arguments",
+      "associated",
+    ])) |> try;
+
+    let base = itemAt(value, "base", readType) |> try;
+
+    return Result.Ok {
+      value: TypeExpr.Projection {
+        base: Box.new(move base);
+        module: textAt(value, "module") |> try;
+        name: textAt(value, "name") |> try;
+        arguments: listOrEmptyAt(value, "arguments", readArgument) |> try;
+        associated: textAt(value, "associated") |> try;
+      };
+    };
+  }
+}
+
+impl ParameterModeName = {
+  let toJson(this): Json { return textJson(parameterModeText(this)); }
+
+  let fromJson(value: Json): Result<ParameterModeName, String> {
+    return parameterModeFromJson(value);
+  }
+}
+
+impl TypeRef = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    putField(mut fields, "module", textJson(this.module));
+    putField(mut fields, "name", textJson(this.name));
+
+    return objectOf(move fields);
+  }
+
+  let fromJson(value: Json): Result<TypeRef, String> {
+    checkStruct(value, "struct TypeRef", Vec.from(["module", "name"])) |> try;
+
+    return Result.Ok {
+      value: TypeRef { module: textAt(value, "module") |> try; name: textAt(value, "name") |> try };
+    };
+  }
+}
+
+impl SemanticSignature = {
+  let toJson(this): Json { return signatureJson(this); }
+
+  let fromJson(value: Json): Result<SemanticSignature, String> {
+    checkStruct(value, "struct Signature", Vec.from(["parameters", "result", "views"])) |> try;
+    let readParameter = signatureParameterFromJson;
+    let readType = TypeExpr.fromJson;
+
+    return Result.Ok {
+      value: SemanticSignature {
+        parameters: listAt(value, "parameters", readParameter) |> try;
+        result: itemAt(value, "result", readType) |> try;
+        views: textsOrEmptyAt(value, "views") |> try;
+      };
+    };
+  }
+}
+
+impl OwnershipInfo = {
+  let toJson(this): Json { return ownershipJson(this); }
+
+  let fromJson(value: Json): Result<OwnershipInfo, String> {
+    checkStruct(value, "struct OwnershipInfo", Vec.from([
+      "parameters",
+      "result_mode",
+      "receiver_fields",
+    ])) |> try;
+
+    let readParameter = ownershipParameterFromJson;
+    let readMode = resultModeFromJson;
+    let readFields = receiverFieldsFromJson;
+
+    return Result.Ok {
+      value: OwnershipInfo {
+        parameters: listAt(value, "parameters", readParameter) |> try;
+        resultMode: itemAt(value, "result_mode", readMode) |> try;
+        receiverFields: itemOrNoneAt(value, "receiver_fields", readFields) |> try;
+      };
+    };
+  }
+}
+
+impl EffectInfo = {
+  let toJson(this): Json { return effectsJson(this); }
+
+  let fromJson(value: Json): Result<EffectInfo, String> {
+    checkStruct(value, "struct EffectInfo", Vec.from(["status", "names", "causes"])) |> try;
+    let readStatus = effectStatusFromJson;
+    let readCause = effectCauseFromJson;
+
+    return Result.Ok {
+      value: EffectInfo {
+        status: itemAt(value, "status", readStatus) |> try;
+        names: textsAt(value, "names") |> try;
+        causes: listOrEmptyAt(value, "causes", readCause) |> try;
+      };
+    };
+  }
+}
+
+impl ClosureInfo = {
+  let toJson(this): Json { return closureInfoJson(this); }
+
+  let fromJson(value: Json): Result<ClosureInfo, String> {
+    checkStruct(value, "struct ClosureInfo", Vec.from([
+      "range",
+      "captures",
+      "copy_sites",
+      "estimated_size",
+      "environment",
+      "effects",
+      "thread_safety",
+    ])) |> try;
+
+    let readRange = SourceRange.fromJson;
+    let readCapture = captureFromJson;
+    let readEnvironment = environmentFromJson;
+    let readEffects = EffectInfo.fromJson;
+    let readSafety = ThreadSafetyInfo.fromJson;
+
+    return Result.Ok {
+      value: ClosureInfo {
+        range: itemAt(value, "range", readRange) |> try;
+        captures: listAt(value, "captures", readCapture) |> try;
+        copySites: listAt(value, "copy_sites", readRange) |> try;
+        estimatedSize: u64OrNoneAt(value, "estimated_size") |> try;
+        environment: itemOrNoneAt(value, "environment", readEnvironment) |> try;
+        effects: itemAt(value, "effects", readEffects) |> try;
+        threadSafety: itemOrNoneAt(value, "thread_safety", readSafety) |> try;
+      };
+    };
+  }
+}
+
+impl MethodCallInfo = {
+  let toJson(this): Json { return methodCallInfoJson(this); }
+
+  let fromJson(value: Json): Result<MethodCallInfo, String> {
+    checkStruct(value, "struct MethodCallInfo", Vec.from(["range", "name", "via", "trait"])) |> try;
+    let readRange = SourceRange.fromJson;
+    let readVia = methodViaFromJson;
+
+    return Result.Ok {
+      value: MethodCallInfo {
+        range: itemAt(value, "range", readRange) |> try;
+        name: textAt(value, "name") |> try;
+        via: itemAt(value, "via", readVia) |> try;
+        traitName: textOrNoneAt(value, "trait") |> try;
+      };
+    };
+  }
+}
+
+impl AllocationInfo = {
+  let toJson(this): Json { return allocationInfoJson(this); }
+
+  let fromJson(value: Json): Result<AllocationInfo, String> {
+    checkStruct(value, "struct AllocationInfo", Vec.from([
+      "range",
+      "allocator",
+      "fallible",
+    ])) |> try;
+
+    let readRange = SourceRange.fromJson;
+    let readAllocator = allocatorFromJson;
+
+    return Result.Ok {
+      value: AllocationInfo {
+        range: itemAt(value, "range", readRange) |> try;
+        allocator: itemAt(value, "allocator", readAllocator) |> try;
+        fallible: boolAt(value, "fallible") |> try;
+      };
+    };
+  }
+}
+
+impl AssetInfo = {
+  let toJson(this): Json { return assetInfoJson(this); }
+
+  let fromJson(value: Json): Result<AssetInfo, String> {
+    checkStruct(value, "struct AssetInfo", Vec.from(["range", "name", "path", "size"])) |> try;
+    let readRange = SourceRange.fromJson;
+
+    return Result.Ok {
+      value: AssetInfo {
+        range: itemAt(value, "range", readRange) |> try;
+        name: textAt(value, "name") |> try;
+        path: textAt(value, "path") |> try;
+        size: u64At(value, "size") |> try;
+      };
+    };
+  }
+}
+
+impl PipelineInfo = {
+  let toJson(this): Json { return pipelineInfoJson(this); }
+
+  let fromJson(value: Json): Result<PipelineInfo, String> {
+    checkStruct(value, "struct PipelineInfo", Vec.from([
+      "range",
+      "steps",
+      "consumer",
+      "fused",
+      "reason",
+    ])) |> try;
+
+    let readRange = SourceRange.fromJson;
+
+    return Result.Ok {
+      value: PipelineInfo {
+        range: itemAt(value, "range", readRange) |> try;
+        steps: textsAt(value, "steps") |> try;
+        consumer: textAt(value, "consumer") |> try;
+        fused: boolAt(value, "fused") |> try;
+        reason: textOrNoneAt(value, "reason") |> try;
+      };
+    };
+  }
+}
+
+impl DisjointnessFact = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    putField(mut fields, "range", rangeJson(this.range));
+    putField(mut fields, "other", rangeJson(this.other));
+    putField(mut fields, "proof", textJson(proofText(this.proof)));
+
+    if (this.pattern is .Some(pattern)) {
+      putField(mut fields, "pattern", textJson(indexesPatternText(pattern)));
+    }
+
+    putField(mut fields, "evidence", textJson(this.evidence));
+
+    return objectOf(move fields);
+  }
+
+  let fromJson(value: Json): Result<DisjointnessFact, String> {
+    checkStruct(value, "struct DisjointnessFact", Vec.from([
+      "range",
+      "other",
+      "proof",
+      "pattern",
+      "evidence",
+    ])) |> try;
+
+    let readRange = SourceRange.fromJson;
+    let readProof = proofFromJson;
+    let readPattern = indexesPatternFromJson;
+
+    return Result.Ok {
+      value: DisjointnessFact {
+        range: itemAt(value, "range", readRange) |> try;
+        other: itemAt(value, "other", readRange) |> try;
+        proof: itemAt(value, "proof", readProof) |> try;
+        pattern: itemOrNoneAt(value, "pattern", readPattern) |> try;
+        evidence: textAt(value, "evidence") |> try;
+      };
+    };
+  }
+}
+
+impl ThreadSiteInfo = {
+  let toJson(this): Json { return threadSiteInfoJson(this); }
+
+  let fromJson(value: Json): Result<ThreadSiteInfo, String> {
+    checkStruct(value, "struct ThreadSiteInfo", Vec.from(["range", "operation"])) |> try;
+    let readRange = SourceRange.fromJson;
+
+    return Result.Ok {
+      value: ThreadSiteInfo {
+        range: itemAt(value, "range", readRange) |> try;
+        operation: textAt(value, "operation") |> try;
+      };
+    };
+  }
+}
+
+impl ParallelLoopInfo = {
+  let toJson(this): Json { return parallelLoopInfoJson(this); }
+
+  let fromJson(value: Json): Result<ParallelLoopInfo, String> {
+    checkStruct(value, "struct ParallelLoopInfo", Vec.from(["range", "places"])) |> try;
+    let readRange = SourceRange.fromJson;
+    let readPlace = parallelPlaceFromJson;
+
+    return Result.Ok {
+      value: ParallelLoopInfo {
+        range: itemAt(value, "range", readRange) |> try;
+        places: listAt(value, "places", readPlace) |> try;
+      };
+    };
+  }
+}
+
+impl TypeDefinitionKind = {
+  let toJson(this): Json { return textJson(typeDefinitionKindText(this)); }
+
+  let fromJson(value: Json): Result<TypeDefinitionKind, String> {
+    return typeDefinitionKindFromJson(value);
+  }
+}
+
+impl FieldInfo = {
+  let toJson(this): Json { return fieldInfoJson(this); }
+
+  let fromJson(value: Json): Result<FieldInfo, String> {
+    checkStruct(value, "struct FieldInfo", Vec.from(["name", "type", "flatten"])) |> try;
+    let readType = TypeExpr.fromJson;
+
+    return Result.Ok {
+      value: FieldInfo {
+        name: textAt(value, "name") |> try;
+        typeName: itemOrNoneAt(value, "type", readType) |> try;
+        flatten: boolOrFalseAt(value, "flatten") |> try;
+      };
+    };
+  }
+}
+
+impl VariantInfo = {
+  let toJson(this): Json { return variantJson(this); }
+
+  let fromJson(value: Json): Result<VariantInfo, String> {
+    checkStruct(value, "struct VariantInfo", Vec.from([
+      "name",
+      "payload_kind",
+      "fields",
+      "literal_value",
+      "code",
+    ])) |> try;
+
+    let readKind = payloadKindFromJson;
+    let readField = FieldInfo.fromJson;
+    let readLiteral = literalFromJson;
+
+    return Result.Ok {
+      value: VariantInfo {
+        name: textAt(value, "name") |> try;
+        payloadKind: itemAt(value, "payload_kind", readKind) |> try;
+        fields: listAt(value, "fields", readField) |> try;
+        literalValue: itemOrNoneAt(value, "literal_value", readLiteral) |> try;
+        code: textOrNoneAt(value, "code") |> try;
+      };
+    };
+  }
+}
+
+impl TableInfo = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    putField(mut fields, "handles", boolJson(this.handles));
+
+    if (this.storage is .Some(storage)) {
+      putField(mut fields, "storage", textJson(storage));
+    }
+
+    if (Vec.len(this.sorted) > 0) {
+      putField(mut fields, "sorted", textsJson(this.sorted));
+    }
+
+    return objectOf(move fields);
+  }
+
+  let fromJson(value: Json): Result<TableInfo, String> {
+    checkStruct(value, "struct TableInfo", Vec.from(["handles", "storage", "sorted"])) |> try;
+
+    return Result.Ok {
+      value: TableInfo {
+        handles: boolAt(value, "handles") |> try;
+        storage: textOrNoneAt(value, "storage") |> try;
+        sorted: textsOrEmptyAt(value, "sorted") |> try;
+      };
+    };
+  }
+}
+
+impl ThreadSafetyInfo = {
+  let toJson(this): Json { return threadSafetyJson(this); }
+
+  let fromJson(value: Json): Result<ThreadSafetyInfo, String> {
+    checkStruct(value, "struct ThreadSafetyInfo", Vec.from(["send", "sync", "reasons"])) |> try;
+
+    return Result.Ok {
+      value: ThreadSafetyInfo {
+        send: boolAt(value, "send") |> try;
+        sync: boolAt(value, "sync") |> try;
+        reasons: textsOrEmptyAt(value, "reasons") |> try;
+      };
+    };
+  }
+}
+
+impl DerivedTraitInfo = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    putField(mut fields, "trait", textJson(this.traitName));
+    putField(mut fields, "derived", boolJson(this.derived));
+
+    if (this.blockedBy is .Some(blocked)) {
+      putField(mut fields, "blocked_by", textJson(blocked));
+    }
+
+    return objectOf(move fields);
+  }
+
+  let fromJson(value: Json): Result<DerivedTraitInfo, String> {
+    checkStruct(value, "struct DerivedTraitInfo", Vec.from([
+      "trait",
+      "derived",
+      "blocked_by",
+    ])) |> try;
+
+    return Result.Ok {
+      value: DerivedTraitInfo {
+        traitName: textAt(value, "trait") |> try;
+        derived: boolAt(value, "derived") |> try;
+        blockedBy: textOrNoneAt(value, "blocked_by") |> try;
+      };
+    };
+  }
+}
+
+impl Representation = {
+  let toJson(this): Json { return textJson(representationText(this)); }
+
+  let fromJson(value: Json): Result<Representation, String> {
+    return representationFromJson(value);
+  }
+}
+
+impl UnionFacts = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    putField(mut fields, "tag_size", uintJson(this.tagSize));
+    putField(mut fields, "payload_size", uintJson(this.payloadSize));
+    putField(mut fields, "payload_offset", uintJson(this.payloadOffset));
+    putField(mut fields, "niche", boolJson(this.niche));
+
+    return objectOf(move fields);
+  }
+
+  let fromJson(value: Json): Result<UnionFacts, String> {
+    requireObject(value, "struct UnionFacts") |> try;
+
+    return Result.Ok {
+      value: UnionFacts {
+        tagSize: u64At(value, "tag_size") |> try;
+        payloadSize: u64At(value, "payload_size") |> try;
+        payloadOffset: u64At(value, "payload_offset") |> try;
+        niche: boolAt(value, "niche") |> try;
+      };
+    };
+  }
+}
+
+impl TableFacts = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    putField(mut fields, "storage", textJson(this.storage));
+    putField(mut fields, "handles", boolJson(this.hasHandles));
+    putField(mut fields, "columns", columnsJson(this.columns));
+
+    if (Vec.len(this.variants) > 0) {
+      let mut variants: Vec<Json> = Vec.new();
+
+      for (let variant in this.variants) {
+        let mut written: Vec<JsonField> = Vec.new();
+        putField(mut written, "name", textJson(variant.name));
+        putField(mut written, "columns", columnsJson(variant.columns));
+        Vec.push(mut variants, objectOf(move written));
+      }
+
+      putField(mut fields, "variants", Json.Array { items: variants });
+    }
+
+    return objectOf(move fields);
+  }
+
+  let fromJson(value: Json): Result<TableFacts, String> {
+    requireObject(value, "struct TableFacts") |> try;
+    let readColumn = columnFromJson;
+    let readVariant = variantTableFromJson;
+
+    return Result.Ok {
+      value: TableFacts {
+        storage: textAt(value, "storage") |> try;
+        hasHandles: boolAt(value, "handles") |> try;
+        columns: listAt(value, "columns", readColumn) |> try;
+        variants: listOrEmptyAt(value, "variants", readVariant) |> try;
+      };
+    };
+  }
+}
+
+impl LayoutFieldType = {
+  let toJson(this): Json {
+    match (this) {
+      | .Expr { typeExpr } => { return typeExprJson(typeExpr); }
+      | .Name { name }     => { return textJson(name); }
+    };
+  }
+
+  let fromJson(value: Json): Result<LayoutFieldType, String> {
+    let asType = TypeExpr.fromJson(value);
+
+    if (Result.isOk(asType)) {
+      return Result.Ok { value: LayoutFieldType.Expr { typeExpr: Result.unwrap(move asType) } };
+    }
+
+    if (value.asText() is .Some(written)) {
+      return Result.Ok { value: LayoutFieldType.Name { name: String.from(written) } };
+    }
+
+    return Result.Err {
+      error: String.from("data did not match any variant of untagged enum LayoutFieldType");
+    };
+  }
+}
+
+impl Diagnostic = {
+  let toJson(this): Json {
+    let mut related: Vec<Json> = Vec.new();
+
+    for (let place in this.related) {
+      Vec.push(mut related, relatedJson(place));
+    }
+
+    let mut fields: Vec<JsonField> = Vec.new();
+    putField(mut fields, "code", textJson(this.code));
+    putField(mut fields, "severity", textJson(severityText(this.severity)));
+    putField(mut fields, "message", textJson(this.message));
+    putField(mut fields, "rule", textJson(this.rule));
+    putField(mut fields, "primary", rangeJson(this.primary));
+    putField(mut fields, "related", Json.Array { items: related });
+    putField(mut fields, "repairs", repairsJson(this.repairs));
+
+    return objectOf(move fields);
+  }
+
+  let fromJson(value: Json): Result<Diagnostic, String> {
+    checkStruct(value, "struct Diagnostic", Vec.from([
+      "code",
+      "severity",
+      "message",
+      "rule",
+      "primary",
+      "related",
+      "repairs",
+    ])) |> try;
+
+    let readSeverity = severityFromJson;
+    let readRange = SourceRange.fromJson;
+    let readRelated = relatedFromJson;
+    let readRepair = Repair.fromJson;
+
+    return Result.Ok {
+      value: Diagnostic {
+        code: textAt(value, "code") |> try;
+        severity: itemAt(value, "severity", readSeverity) |> try;
+        message: textAt(value, "message") |> try;
+        rule: textAt(value, "rule") |> try;
+        primary: itemAt(value, "primary", readRange) |> try;
+        related: listAt(value, "related", readRelated) |> try;
+        repairs: listAt(value, "repairs", readRepair) |> try;
+      };
+    };
+  }
+}
+
+impl SafetyFact = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    putField(mut fields, "range", rangeJson(this.range));
+
+    if (this.place is .Some(place)) {
+      putField(mut fields, "place", placeJson(place));
+    }
+    else {
+      putField(mut fields, "place", Json.Null);
+    }
+
+    putField(mut fields, "operation", textJson(safetyOperationText(this.operation)));
+    putField(mut fields, "state", textJson(ownershipStateText(this.state)));
+
+    if (this.referenceKind is .Some(kind)) {
+      putField(mut fields, "reference_kind", textJson(referenceKindText(kind)));
+    }
+    else {
+      putField(mut fields, "reference_kind", Json.Null);
+    }
+
+    if (this.lifetime is .Some(lifetime)) {
+      putField(mut fields, "lifetime", lifetimeJson(lifetime));
+    }
+    else {
+      putField(mut fields, "lifetime", Json.Null);
+    }
+
+    putField(mut fields, "related", rangesJson(this.related));
+
+    return objectOf(move fields);
+  }
+
+  let fromJson(value: Json): Result<SafetyFact, String> {
+    checkStruct(value, "struct SafetyFact", Vec.from([
+      "range",
+      "place",
+      "operation",
+      "state",
+      "reference_kind",
+      "lifetime",
+      "related",
+    ])) |> try;
+
+    let readRange = SourceRange.fromJson;
+    let readPlace = placeFromJson;
+    let readOperation = safetyOperationFromJson;
+    let readState = ownershipStateFromJson;
+    let readKind = referenceKindFromJson;
+    let readLifetime = lifetimeFromJson;
+
+    return Result.Ok {
+      value: SafetyFact {
+        range: itemAt(value, "range", readRange) |> try;
+        place: itemOrNoneAt(value, "place", readPlace) |> try;
+        operation: itemAt(value, "operation", readOperation) |> try;
+        state: itemAt(value, "state", readState) |> try;
+        referenceKind: itemOrNoneAt(value, "reference_kind", readKind) |> try;
+        lifetime: itemOrNoneAt(value, "lifetime", readLifetime) |> try;
+        related: listAt(value, "related", readRange) |> try;
+      };
+    };
+  }
+}
+
+impl ExternItemInfo = {
+  let toJson(this): Json { return externItemJson(this); }
+
+  let fromJson(value: Json): Result<ExternItemInfo, String> {
+    checkStruct(value, "struct ExternItemInfo", Vec.from([
+      "module",
+      "abi",
+      "kind",
+      "direction",
+      "name",
+      "symbol",
+      "mutable",
+      "declaration",
+    ])) |> try;
+
+    let readKind = symbolKindFromJson;
+    let readDirection = externDirectionFromJson;
+    let readRange = SourceRange.fromJson;
+
+    return Result.Ok {
+      value: ExternItemInfo {
+        module: textAt(value, "module") |> try;
+        abi: textAt(value, "abi") |> try;
+        kind: itemAt(value, "kind", readKind) |> try;
+        direction: itemAt(value, "direction", readDirection) |> try;
+        name: textAt(value, "name") |> try;
+        symbol: textAt(value, "symbol") |> try;
+        mutable: boolAt(value, "mutable") |> try;
+        declaration: itemOrNoneAt(value, "declaration", readRange) |> try;
+      };
+    };
+  }
+}
+
+impl TextEdit = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    putField(mut fields, "range", rangeJson(this.range));
+    putField(mut fields, "replacement", textJson(this.replacement));
+
+    return objectOf(move fields);
+  }
+
+  let fromJson(value: Json): Result<TextEdit, String> {
+    checkStruct(value, "struct TextEdit", Vec.from(["range", "replacement"])) |> try;
+    let readRange = SourceRange.fromJson;
+
+    return Result.Ok {
+      value: TextEdit {
+        range: itemAt(value, "range", readRange) |> try;
+        replacement: textAt(value, "replacement") |> try;
+      };
+    };
+  }
+}
+
+impl Repair = {
+  let toJson(this): Json {
+    let mut edits: Vec<Json> = Vec.new();
+
+    for (let edit in this.edits) {
+      Vec.push(mut edits, edit.toJson());
+    }
+
+    let mut fields: Vec<JsonField> = Vec.new();
+    putField(mut fields, "label", textJson(this.label));
+    putField(mut fields, "certainty", textJson(repairCertaintyText(this.certainty)));
+    putField(mut fields, "edits", Json.Array { items: edits });
+
+    return objectOf(move fields);
+  }
+
+  let fromJson(value: Json): Result<Repair, String> {
+    checkStruct(value, "struct Repair", Vec.from(["label", "certainty", "edits"])) |> try;
+    let readCertainty = repairCertaintyFromJson;
+    let readEdit = TextEdit.fromJson;
+
+    return Result.Ok {
+      value: Repair {
+        label: textAt(value, "label") |> try;
+        certainty: itemAt(value, "certainty", readCertainty) |> try;
+        edits: listAt(value, "edits", readEdit) |> try;
+      };
+    };
+  }
+}
+
+impl SymbolInfo = {
+  let toJson(this): Json { return symbolInfoJson(this); }
+
+  let fromJson(value: Json): Result<SymbolInfo, String> {
+    checkStruct(value, "struct SymbolInfo", Vec.from([
+      "symbol",
+      "exported",
+      "type_expr",
+      "signature",
+      "ownership",
+      "effects",
+      "effects_computed",
+      "constraints",
+      "declaration",
+      "inherited_from",
+      "signature_from",
+    ])) |> try;
+
+    let readSymbol = SymbolRef.fromJson;
+    let readType = TypeExpr.fromJson;
+    let readSignature = SemanticSignature.fromJson;
+    let readOwnership = OwnershipInfo.fromJson;
+    let readEffects = EffectInfo.fromJson;
+    let readRange = SourceRange.fromJson;
+
+    return Result.Ok {
+      value: SymbolInfo {
+        symbol: itemAt(value, "symbol", readSymbol) |> try;
+        exported: boolAt(value, "exported") |> try;
+        typeExpr: itemOrNoneAt(value, "type_expr", readType) |> try;
+        signature: itemOrNoneAt(value, "signature", readSignature) |> try;
+        ownership: itemAt(value, "ownership", readOwnership) |> try;
+        effects: itemAt(value, "effects", readEffects) |> try;
+        effectsComputed: boolOrFalseAt(value, "effects_computed") |> try;
+        constraints: textsAt(value, "constraints") |> try;
+        declaration: itemOrNoneAt(value, "declaration", readRange) |> try;
+        inheritedFrom: itemOrNoneAt(value, "inherited_from", readSymbol) |> try;
+        signatureFrom: itemOrNoneAt(value, "signature_from", readSymbol) |> try;
+      };
+    };
+  }
+}
+
+impl Fact = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    putField(mut fields, "kind", textJson(this.kind));
+    putField(mut fields, "function", textJson(this.function));
+    putField(mut fields, "at", textOrNullJson(this.at));
+    putField(mut fields, "detail", textJson(this.detail));
+
+    return objectOf(move fields);
+  }
+
+  let fromJson(value: Json): Result<Fact, String> {
+    checkStruct(value, "struct Fact", Vec.from(["kind", "function", "at", "detail"])) |> try;
+
+    return Result.Ok {
+      value: Fact {
+        kind: textAt(value, "kind") |> try;
+        function: textAt(value, "function") |> try;
+        at: textOrNoneAt(value, "at") |> try;
+        detail: textAt(value, "detail") |> try;
+      };
+    };
+  }
+}
+
+impl TestResult = {
+  // The outcome is flattened: its tag `outcome`, then its fields.
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    putField(mut fields, "name", textJson(this.name));
+    putField(mut fields, "path", textJson(this.path));
+    putField(mut fields, "line", uintJson(u64.from(this.line)));
+
+    let outcome: View<TestOutcome> = this.outcome;
+
+    match (outcome) {
+      | Passed => {
+          putField(mut fields, "outcome", textJson("passed"));
+        }
+      | .NotRun { reason } => {
+          putField(mut fields, "outcome", textJson("not_run"));
+          putField(mut fields, "reason", textJson(reason));
+        }
+      | .Failed { report, left, right, printed, assert } => {
+          putField(mut fields, "outcome", textJson("failed"));
+          putField(mut fields, "report", textJson(report));
+
+          if (left is .Some(written)) {
+          putField(mut fields, "left", textJson(written));
+        }
+
+          if (right is .Some(written)) {
+          putField(mut fields, "right", textJson(written));
+        }
+
+          putField(mut fields, "printed", textsJson(printed));
+        }
+    };
+
+    return objectOf(move fields);
+  }
+
+  let fromJson(value: Json): Result<TestResult, String> {
+    requireObject(value, "struct TestResult") |> try;
+
+    return Result.Ok {
+      value: TestResult {
+        name: textAt(value, "name") |> try;
+        path: textAt(value, "path") |> try;
+        line: u32At(value, "line") |> try;
+        outcome: testOutcomeFromJson(value) |> try;
+      };
+    };
+  }
+}
+
+impl TypeInfo = {
+  let toJson(this): Json { return typeInfoJson(this); }
+}
+
+impl DiagnosticExplanation = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    putField(mut fields, "code", textJson(this.code));
+    putField(mut fields, "summary", textJson(this.summary));
+    putField(mut fields, "rule", textJson(this.rule));
+    putField(mut fields, "cause", textJson(this.cause));
+    putField(mut fields, "repairs", repairsJson(this.repairs));
+
+    return objectOf(move fields);
+  }
+}
+
+impl LayoutField = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    putField(mut fields, "name", textJson(this.name));
+    putField(mut fields, "offset", uintJson(this.offset));
+    putField(mut fields, "size", uintJson(this.size));
+    putField(mut fields, "padding", uintJson(this.padding));
+    putField(mut fields, "alignment", uintJson(this.alignment));
+    putField(mut fields, "type", textJson(this.typeName));
+
+    return objectOf(move fields);
+  }
+}

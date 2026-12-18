@@ -1,0 +1,308 @@
+import driver:test_helpers(freshRoot, writeFile);
+import lexer(lex);
+import parser(parse);
+import sai:json(copyJson);
+import sai:test_helpers(at, call, callError, callErrorText, hasField, jsonText, saiAt, sameJson, textAt);
+
+
+// `context.render` (04 §11.03): a module, a symbol, a path or the changes
+// from a base, as Struck text or as JSON.
+
+let contextSchema(): str {
+  return "/// A square, by its side.\ntype Square = \{ side: i32; }\n\nimpl Square = \{\n  /// Its area.\n  let area(this): i32;\n}\n";
+}
+
+let contextCode(): str {
+  return "import util(triple);\n\nimpl Square = \{\n  let area(this) \{ return this.side * this.side; }\n}\n\n/// Doubles a number.\nexport let double(x: i32): i32 \{\n  print(\"doubling\");\n  return x * 2;\n}\n\nlet main(): i32 \{ return double(Square \{ side: 2; }.area()) + triple(1); }\n";
+}
+
+let contextUtil(): str {
+  return "// Triples.\nexport let triple(x: i32): i32 \{ return x * 3; }\n";
+}
+
+// The project of the three files, in a folder of its own for `label`.
+let contextProject(label: str): String {
+  let root = freshRoot("sai-context-{label}");
+  writeFile(root, "types/main.srd", contextSchema());
+  writeFile(root, "src/main.sr", contextCode());
+  writeFile(root, "src/util.sr", contextUtil());
+  return root;
+}
+
+let render(sai: Sai, params: str): Json { return call(sai, "context.render", params); }
+
+// Each entry's path and text.
+let items(result: Json): Vec<(String, String)> {
+  let mut found: Vec<(String, String)> = Vec.new();
+  let listed = at(result, "items");
+
+  if (listed is .Array { items: all }) {
+    for (let entry in all) {
+      Vec.push(mut found, (textAt(entry, "path"), textAt(entry, "text")));
+    }
+  }
+
+  return found;
+}
+
+// The items as `path: text`, one after another, each ended by `\n|\n`.
+let itemsText(result: Json): String {
+  let mut text = String.new();
+
+  let listedItems = items(result);
+
+  for (let entry in listedItems) {
+    if (entry is (path, body)) {
+      String.push(mut text, "{path}: {body}\n|\n");
+    }
+  }
+
+  return text;
+}
+
+// The first line of `text`.
+let firstLine(text: str): String {
+  return match (str.find(text, "\n")) {
+    | Some(end) => { String.from(Option.unwrap(text.slice(0, end))) }
+    | None      => { String.from(text) }
+  };
+}
+
+let method(): str {
+  return "\{\"module\": \"main\", \"name\": \"Square.area\", \"kind\": \"method\"}";
+}
+
+// `value` with its `meta` field set to `null`.
+let withoutMeta(value: Json): Json {
+  let mut fields: Vec<JsonField> = Vec.new();
+
+  if (value is .Object { fields: all }) {
+    for (let field in all) {
+      if (field.key == "meta") {
+        Vec.push(mut fields, JsonField { key: String.from("meta"); value: Json.Null });
+      }
+      else {
+        Vec.push(mut fields, JsonField { key: field.key.clone(); value: copyJson(field.value) });
+      }
+    }
+  }
+
+  return Json.Object { fields: fields };
+}
+
+let writtenLength(value: Json): usize {
+  let written: String = Result.expect(withoutMeta(value).write(), "the result writes");
+  return String.len(written);
+}
+
+test "acceptsAModuleWithEachDeclarationInFileOrder" {
+  let root = contextProject("acceptsAModuleWithEachDeclarationInFileOrder");
+  let result = render(saiAt(root), "\{\"module\": \"main\"}");
+  assert(textAt(result, "format") == "struck");
+  let mut starts = String.new();
+
+  let listedItems = items(result);
+
+  for (let entry in listedItems) {
+    if (entry is (path, body)) {
+      String.push(mut starts, "{path}: {firstLine(body)}\n");
+    }
+  }
+
+  assert(starts
+    == "src/main.sr: import util(triple);\nsrc/main.sr: impl Square = \{\nsrc/main.sr: /// Doubles a number.\nsrc/main.sr: // @effects(io), computed\ntypes/main.srd: /// A square, by its side.\ntypes/main.srd: impl Square = \{\n");
+}
+
+test "acceptsASignatureShownAboveItsBody" {
+  let root = contextProject("acceptsASignatureShownAboveItsBody");
+  let result = render(saiAt(root), "\{\"module\": \"main\"}");
+
+  assert(textAt(result, "items.1.text")
+    == "impl Square = \{\n  // let area(this): i32;\n  let area(this) \{ return this.side * this.side; }\n}");
+}
+
+test "acceptsComputedEffectsAboveAFunction" {
+  let root = contextProject("acceptsComputedEffectsAboveAFunction");
+  let result = render(saiAt(root), "\{\"module\": \"main\"}");
+  let text = textAt(result, "items.2.text");
+  assert(text.startsWith("/// Doubles a number.\n// @effects(io), computed\nexport let double(x: i32): i32 \{"));
+}
+
+test "acceptsAModuleWhoseStruckFormParses" {
+  let root = contextProject("acceptsAModuleWhoseStruckFormParses");
+  let result = render(saiAt(root), "\{\"module\": \"main\"}");
+  let found = items(result);
+  let mut paths: Vec<String> = Vec.new();
+
+  for (let entry in found) {
+    if (entry is (path, ignored)) {
+      let mut seen = false;
+
+      for (let known in paths) {
+        if (known == path) {
+          seen = true;
+        }
+      }
+
+      if (!seen) {
+        Vec.push(mut paths, path.clone());
+      }
+    }
+  }
+
+  assert(Vec.len(paths) == 2);
+
+  for (let path in paths) {
+    let mut joined = String.new();
+
+    for (let entry in found) {
+      if (entry is (itemPath, body)) {
+        if (itemPath == path) {
+          if (String.len(joined) > 0) {
+            String.push(mut joined, "\n\n");
+          }
+
+          String.push(mut joined, body);
+        }
+      }
+    }
+
+    let source = Result.unwrap(SourceFile.new(path.clone(), move joined));
+    let output = parse(source, lex(source));
+    assert(Vec.len(output.diagnostics) == 0);
+  }
+}
+
+test "acceptsASymbolWithEachOfItsDeclarations" {
+  let root = contextProject("acceptsASymbolWithEachOfItsDeclarations");
+  let result = render(saiAt(root), "\{\"symbol\": {method()}}");
+
+  assert(itemsText(result)
+    == "src/main.sr:   // let area(this): i32;\n  let area(this) \{ return this.side * this.side; }\n|\ntypes/main.srd:   /// Its area.\n  let area(this): i32;\n|\n");
+
+  assert(sameJson(result, "items.0.symbols", "[{method()}]"));
+}
+
+test "acceptsAPathWithTheCommentAboveADeclaration" {
+  let root = contextProject("acceptsAPathWithTheCommentAboveADeclaration");
+  let result = render(saiAt(root), "\{\"path\": \"src/util.sr\"}");
+  assert(itemsText(result) == "src/util.sr: {contextUtil().trimEnd()}\n|\n");
+}
+
+test "acceptsAFolderAsAPath" {
+  let root = contextProject("acceptsAFolderAsAPath");
+  let result = render(saiAt(root), "\{\"path\": \"src/\"}");
+  let found = items(result);
+
+  for (let entry in found) {
+    if (entry is (path, ignored)) {
+      assert(path.startsWith("src/"));
+    }
+  }
+
+  assert(Vec.len(found) == 5);
+}
+
+test "acceptsTheSymbolsThatChangedFromABase" {
+  let root = contextProject("acceptsTheSymbolsThatChangedFromABase");
+  let base = jsonText("// Triples.\nexport let triple(x: i32): i32 \{\n  print(\"tripling\");\n  return x * 3;\n}\n");
+  let result = render(saiAt(root), "\{\"base\": \{\"sources\": [\{\"path\": \"src/util.sr\", \"source\": {base}}]}}");
+  // Only the changed function.
+  assert(itemsText(result) == "src/util.sr: {contextUtil().trimEnd()}\n|\n");
+}
+
+test "acceptsTheJsonFormWithEachSymbolsFacts" {
+  let root = contextProject("acceptsTheJsonFormWithEachSymbolsFacts");
+  let sai = saiAt(root);
+  let result = render(sai, "\{\"path\": \"src/main.sr\", \"format\": \"json\"}");
+  assert(textAt(result, "format") == "json");
+  let mut double = Json.Null;
+  let mut found = false;
+  let listed = at(result, "items");
+
+  if (listed is .Array { items: all }) {
+    for (let entry in all) {
+      let facts = at(entry, "facts");
+
+      if (facts is .Array { items: each }) {
+        for (let fact in each) {
+          if (!found && textAt(fact, "symbol.name") == "double") {
+            double = copyJson(fact);
+            found = true;
+          }
+        }
+      }
+    }
+  }
+
+  assert(found);
+  assert(at(double, "exported").asBool() == Option.Some(true));
+  assert(sameJson(double, "effects.names", "[\"io\"]"));
+  let struck = render(sai, "\{\"path\": \"src/main.sr\"}");
+  // No facts in the Struck form.
+  assert(!hasField(struck, "items.0", "facts"));
+}
+
+test "acceptsAStruckFormSmallerThanTheJsonForm" {
+  let root = freshRoot("sai-context-acceptsAStruckFormSmallerThanTheJsonForm");
+  let files: Array<str, 2> = ["types/main.srd", "src/main.sr"];
+
+  for (let file in files) {
+    let fixture = "tests/fixtures/benchmarks/dispatch/{file}";
+
+    let text = match (File.readText(fixture)) {
+      | Ok { value }     => { value }
+      | Err { error: _ } => { Result.expect(File.readText("../{fixture}"), "the fixture reads") }
+    };
+
+    writeFile(root, file, text);
+  }
+
+  let sai = saiAt(root);
+  let struck = render(sai, "\{\"module\": \"main\"}");
+  let jsonForm = render(sai, "\{\"module\": \"main\", \"format\": \"json\"}");
+  assert(writtenLength(struck) < writtenLength(jsonForm));
+}
+
+test "acceptsItemsCutByABudgetAndContinued" {
+  let root = contextProject("acceptsItemsCutByABudgetAndContinued");
+  let sai = saiAt(root);
+  let first = render(sai, "\{\"module\": \"main\", \"output_budget\": \{\"max_items\": 4}}");
+  assert(at(first, "meta.truncated").asBool() == Option.Some(true));
+  let token = textAt(first, "meta.continuation");
+  let rest = render(sai, "\{\"module\": \"main\", \"continuation\": {jsonText(token)}}");
+  assert(Vec.len(items(first)) + Vec.len(items(rest)) == 6);
+}
+
+test "acceptsTheSameBytesFromTwoRuns" {
+  let root = contextProject("acceptsTheSameBytesFromTwoRuns");
+  let first = render(saiAt(root), "\{\"module\": \"main\"}");
+  let second = render(saiAt(root), "\{\"module\": \"main\"}");
+  assert(Result.expect(first.write(), "writes") == Result.expect(second.write(), "writes"));
+}
+
+test "rejectsTwoQueries" {
+  let root = contextProject("rejectsTwoQueries");
+  let error = callError(saiAt(root), "context.render", "\{\"module\": \"main\", \"path\": \"src/\"}");
+  assert(callErrorText(error).startsWith("invalid params"));
+}
+
+test "rejectsNoQuery" {
+  let root = contextProject("rejectsNoQuery");
+  let error = callError(saiAt(root), "context.render", "\{}");
+  assert(callErrorText(error).startsWith("invalid params"));
+}
+
+test "rejectsAnUnknownModule" {
+  let root = contextProject("rejectsAnUnknownModule");
+  let error = callError(saiAt(root), "context.render", "\{\"module\": \"nope\"}");
+  assert(error is .Operation { error: _ });
+  assert(callErrorText(error) == "module.not_found");
+}
+
+test "rejectsAPathWithNoSource" {
+  let root = contextProject("rejectsAPathWithNoSource");
+  let error = callError(saiAt(root), "context.render", "\{\"path\": \"src/nope.sr\"}");
+  assert(error is .Operation { error: _ });
+  assert(callErrorText(error) == "path.not_found");
+}

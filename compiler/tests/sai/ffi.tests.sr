@@ -1,0 +1,126 @@
+import driver:test_helpers(freshRoot, writeFile);
+import sai:test_helpers(at, brokenStatement, call, diagnosticCodes, jsonAt, lenAt, moveAndExternSource, moveAndExternTypes, saiAt, saiProject, sameJson, textAt);
+
+
+// Whether some diagnostic of `result` has the code `code`.
+let hasCode(result: Json, code: str): bool {
+  let count = lenAt(result, "diagnostics");
+  let mut found = false;
+  let mut index: usize = 0;
+
+  while (index < count) {
+    if (textAt(result, "diagnostics.{index}.code") == code) {
+      found = true;
+    }
+
+    index = index + 1;
+  }
+
+  return found;
+}
+
+test "acceptsCodeCheckExposesEstablishedOwnershipAndAbiFacts" {
+  let root = saiProject(moveAndExternTypes(), moveAndExternSource());
+  let sai = saiAt(root);
+  let params = "\{\"project_root\": \"{root}\"}";
+
+  // The response carries the ownership facts and `extern` ABI metadata the
+  // same checker emitted, alongside the diagnostics they explain.
+  let result = call(sai, "code.check", params);
+  assert(sameJson(result, "checked_files", "[\"src/main.sr\", \"types/main.srd\"]"));
+  assert(hasCode(result, "O0001"));
+
+  // Ownership facts: the second `consume(value)` is a use after the first
+  // move out of the local, so a move fact links the prior move location.
+  let facts = lenAt(result, "safety_facts");
+  assert(facts > 0);
+  let mut linkedMove = false;
+  let mut known = true;
+  let mut index: usize = 0;
+
+  while (index < facts) {
+    let fact = at(result, "safety_facts.{index}");
+
+    if (textAt(fact, "operation") == "move" && lenAt(fact, "related") > 0) {
+      linkedMove = true;
+    }
+
+    if (textAt(fact, "state") == "unknown") {
+      known = false;
+    }
+
+    index = index + 1;
+  }
+
+  assert(linkedMove);
+  assert(known);
+
+  // ABI facts: `@link_name` overrides the native symbol and `mut` data is
+  // recorded, sorted by (module, name, symbol).
+  assert(lenAt(result, "extern_items") == 2);
+  assert(textAt(result, "extern_items.0.name") == "add");
+  assert(textAt(result, "extern_items.0.symbol") == "add");
+  assert(textAt(result, "extern_items.0.kind") == "function");
+  assert(textAt(result, "extern_items.0.direction") == "import");
+  assert(jsonAt(result, "extern_items.0.mutable") == "false");
+  assert(textAt(result, "extern_items.1.name") == "count");
+  assert(textAt(result, "extern_items.1.symbol") == "counter");
+  assert(textAt(result, "extern_items.1.kind") == "value");
+  assert(jsonAt(result, "extern_items.1.mutable") == "true");
+
+  // Repeated queries return byte-identical facts.
+  let again = call(sai, "code.check", params);
+  assert(jsonAt(result, "") == jsonAt(again, ""));
+}
+
+test "acceptsCodeCheckReportsNoFactsWhenNoneAreEstablished" {
+  let root = saiProject("", "let one() \{ return 1; }");
+  let sai = saiAt(root);
+  let result = call(sai, "code.check", "\{\"project_root\": \"{root}\"}");
+  assert(sameJson(result, "diagnostics", "[]"));
+  assert(sameJson(result, "safety_facts", "[]"));
+  assert(sameJson(result, "extern_items", "[]"));
+}
+
+test "acceptsImportsFromAFileWithAParseError" {
+  let root = freshRoot("sai-broken-import");
+  writeFile(root, "src/helpers.sr", "export let one(): i32 \{ return 1; }\nlet broken(): i32 \{ let a = (1 + ; return 0; }\n");
+  writeFile(root, "src/main.sr", "import helpers(one);\nlet main(): i32 \{ return one(); }\n");
+  let sai = saiAt(root);
+  let codes = diagnosticCodes(call(sai, "code.check", "\{}"));
+  let mut allInHelpers = true;
+  let mut anyParse = false;
+
+  for (let entry in codes) {
+    if (entry is (code, path)) {
+      if (path != "src/helpers.sr") {
+        allInHelpers = false;
+      }
+
+      if (code.startsWith("P")) {
+        anyParse = true;
+      }
+    }
+  }
+
+  // Only the parse error, in `helpers.sr`.
+  assert(allInHelpers && anyParse);
+}
+
+test "rejectsAParseErrorWithoutFollowOnErrors" {
+  let root = saiProject("type Point = \{ x: i32; y: i32; }", brokenStatement());
+  let sai = saiAt(root);
+  let codes = diagnosticCodes(call(sai, "code.check", "\{}"));
+  let mut allParse = true;
+
+  for (let entry in codes) {
+    if (entry is (code, _)) {
+      if (!code.startsWith("P")) {
+        allParse = false;
+      }
+    }
+  }
+
+  // Only the parse error, not `missing`'s.
+  assert(Vec.len(codes) > 0 && allParse);
+}

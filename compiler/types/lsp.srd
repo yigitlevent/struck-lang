@@ -1,53 +1,125 @@
-// The Language Server Protocol server (`struck --lsp`).
+// The Language Server Protocol server (`struck --lsp`): an LSP adapter over
+// SAI. It translates LSP messages into SAI calls and SAI results into LSP
+// messages; it holds no model of its own.
 
 // An open document: the editor's text, which may differ from the file, and
 // the project it belongs to.
 type Document = {
-  text: String;
+  pub text: String;
   // The project root and the path under it, for a file in a project.
-  place: Option<(String, String)>;
+  pub place: Option<(String, String)>;
 }
 
 // A position in an open file of a project.
 type Cursor = {
-  root: String;
+  pub root: String;
   // Project-relative.
-  path: String;
-  offset: usize;
+  pub path: String;
+  pub offset: usize;
   // The project's open files, by project-relative path.
-  open: OrderedMap<String, String>;
-  parts: Parts;
+  pub open: OrderedMap<String, String>;
+  pub parts: Parts;
 }
 
 // What a check of a project reads in place of its files.
 type Open = {
   // The open files' text, by the path each is checked at.
-  texts: OrderedMap<String, String>;
+  pub texts: OrderedMap<String, String>;
   // The URI the client knows each open file by, by the file's path.
-  uris: OrderedMap<String, String>;
+  pub uris: OrderedMap<String, String>;
   // The layer files of the compiler's own prelude, when the project is that
   // prelude.
-  parts: Parts;
+  pub parts: Parts;
 }
 
 // The server's state between messages.
 type Server = {
-  encoding: Encoding;
+  pub encoding: Encoding;
   // Open documents by URI, as the client wrote it.
-  documents: OrderedMap<String, Document>;
+  pub documents: OrderedMap<String, Document>;
   // One SAI session per project root, made on first use.
-  sessions: OrderedMap<String, Sai>;
+  pub sessions: OrderedMap<String, Sai>;
   // Projects whose text changed since their last check.
-  dirty: OrderedSet<String>;
+  pub dirty: OrderedSet<String>;
   // The URIs each project's last check published, so a file that leaves the
   // check gets its diagnostics cleared.
-  published: OrderedMap<String, OrderedSet<String>>;
-  // Log lines waiting for the next `flush`: each is the JSON of an LSP
-  // notification (`lsp_server::Notification`).
-  logs: Vec<Json>;
-  checks: usize;
+  pub published: OrderedMap<String, OrderedSet<String>>;
+  // Log lines waiting for the next `flush`.
+  pub logs: Vec<LspNotification>;
+  pub checks: usize;
   // Which kinds of inlay hint to send, from the client's settings.
   pub hintSettings: HintSettings;
   // Whether the settings changed since the client last fetched hints.
   pub hintsChanged: bool;
+}
+
+// What `Server.navigate` answers about the symbol at a position. Rust passes
+// a closure; the two requests that navigate are named here.
+type NavigateAnswer =
+  // `textDocument/hover`.
+  | Hover
+  // `textDocument/definition`.
+  | Definition;
+
+impl NavigateAnswer = {
+  when Copy;
+}
+
+impl Server = {
+  let new(encoding: Encoding): Server;
+  // The editor's text of the open document `uri`.
+  let text(this, uri: str): Option<String>;
+  // How many checks the server has run.
+  let checks(this): usize;
+  let request(mut this, move request: LspRequest): LspResponse;
+  // Answers a request about the symbol at a position: `null` when nothing
+  // is there, or when the file is not open in a project.
+  let navigate(mut this, move params: Json, answer: NavigateAnswer): Result<Json, String>;
+  // `textDocument/completion`, over SAI `scope.names`.
+  let completion(mut this, move params: Json): Result<Json, String>;
+  // `textDocument/signatureHelp`, over SAI `signature.help`.
+  let signatureHelp(mut this, move params: Json): Result<Json, String>;
+  // `textDocument/references`, over SAI `symbol.references`.
+  let references(mut this, move params: Json): Result<Json, String>;
+  // `textDocument/implementation`, over SAI `symbol.implementations`.
+  let implementations(mut this, move params: Json): Result<Json, String>;
+  // `textDocument/rename`, as a workspace edit the editor applies.
+  let rename(mut this, move params: Json): Result<Json, String>;
+  // `textDocument/formatting`, through SAI `code.format` (06 §15.15).
+  let formatting(mut this, move params: Json): Result<Json, String>;
+  // `textDocument/codeAction` (05 §14.01.06): a quick fix per proven repair.
+  let codeActions(mut this, move params: Json): Result<Json, String>;
+  // `textDocument/inlayHint`, over SAI `hints.list` (04 §11.03.17).
+  let inlayHints(mut this, move params: Json): Result<Json, String>;
+  // `textDocument/semanticTokens/full`, over SAI `tokens.classify`
+  // (04 §11.03.16).
+  let semanticTokens(mut this, move params: Json): Result<Json, String>;
+  // `textDocument/documentSymbol`, over SAI `symbol.outline`.
+  let documentSymbols(mut this, move params: Json): Result<Json, String>;
+  // `workspace/symbol`, over SAI `symbol.search`.
+  let workspaceSymbols(mut this, move params: Json): Result<Json, String>;
+  // Where a position request points; `None` for a file that isn't open in
+  // a project.
+  let cursor(this, params: LspTextDocumentPositionParams): Option<Cursor>;
+  // Rust's `session(root).call(request)`: the SAI session of the project at
+  // `root`, made on first use, answers `request`.
+  let callSai(mut this, root: str, move request: SaiRequest): Result<SaiResponse, SaiCallError>;
+  // SAI `symbol.at` at the cursor.
+  let target(mut this, cursor: Cursor): Option<SymbolAt>;
+  // SAI `symbol.references` at the cursor; `None` when nothing is there.
+  let referencesAt(mut this, cursor: Cursor): Option<SymbolReferencesResult>;
+  // The open files of the project at `root`.
+  let openIn(this, root: str): Open;
+  let notification(mut this, message: LspNotification): unit;
+  let mark(mut this, place: Option<(String, String)>): unit;
+  // Checks every project whose text changed and returns what to send.
+  let flush(mut this): Vec<LspNotification>;
+  // SAI `code.check` of the project at `root`, with its open files' text in
+  // place of theirs.
+  let codeCheck(mut this, root: str, open: OrderedMap<String, String>): Result<CodeCheckResult, String>;
+  let check(mut this, root: str, mut sent: Vec<LspNotification>): unit;
+}
+
+impl Cursor = {
+  let texts(this): Texts;
 }

@@ -1,0 +1,175 @@
+// `textDocument/semanticTokens/full` over SAI `tokens.classify`
+// (04 §11.03.16): the legend, and the tokens in LSP's relative form.
+
+// The token types and modifiers, in the order the encoded numbers name.
+export let legend(): LspSemanticTokensLegend {
+  let mut types: Vec<String> = Vec.new();
+  let kinds = tokenKinds();
+
+  for (let entry in kinds) {
+    if (entry is (kind, name)) {
+      Vec.push(mut types, name.clone());
+    }
+  }
+
+  let mut modifiers: Vec<String> = Vec.new();
+  let known = tokenModifiers();
+
+  for (let entry in known) {
+    if (entry is (modifier, name)) {
+      Vec.push(mut modifiers, name.clone());
+    }
+  }
+
+  return LspSemanticTokensLegend { tokenTypes: types; tokenModifiers: modifiers };
+}
+
+let tokenKinds(): Vec<(NameKind, String)> {
+  let kinds: Vec<(NameKind, String)> = Vec.from([
+    (NameKind.Namespace, String.from("namespace")),
+    (NameKind.Type, String.from("type")),
+    (NameKind.Interface, String.from("interface")),
+    (NameKind.TypeParameter, String.from("typeParameter")),
+    (NameKind.EnumMember, String.from("enumMember")),
+    (NameKind.Function, String.from("function")),
+    (NameKind.Method, String.from("method")),
+    (NameKind.Parameter, String.from("parameter")),
+    (NameKind.Variable, String.from("variable")),
+    (NameKind.Property, String.from("property")),
+  ]);
+
+  return kinds;
+}
+
+let tokenModifiers(): Vec<(NameModifier, String)> {
+  let modifiers: Vec<(NameModifier, String)> = Vec.from([
+    (NameModifier.Declaration, String.from("declaration")),
+    (NameModifier.Readonly, String.from("readonly")),
+    (NameModifier.DefaultLibrary, String.from("defaultLibrary")),
+  ]);
+
+  return modifiers;
+}
+
+// The index of `kind` in the legend's types.
+let kindIndex(kind: NameKind): Option<u32> {
+  let mut index: u32 = 0;
+  let kinds = tokenKinds();
+
+  for (let entry in kinds) {
+    if (entry is (known, name)) {
+      if (known == kind) {
+        return Option.Some { value: index };
+      }
+    }
+
+    index = index + 1;
+  }
+
+  return Option.None;
+}
+
+// The bit of `modifier` in the legend's modifiers; 0 for none.
+let modifierBit(modifier: NameModifier): u32 {
+  let mut bit: u32 = 1;
+  let modifiers = tokenModifiers();
+
+  for (let entry in modifiers) {
+    if (entry is (known, name)) {
+      if (known == modifier) {
+        return bit;
+      }
+    }
+
+    bit = bit * 2;
+  }
+
+  return 0;
+}
+
+let isBoundary(text: str, offset: usize): bool {
+  if (offset == 0 || offset >= String.len(text)) {
+    return offset <= String.len(text);
+  }
+
+  return (String.byteAt(text, offset) & 0xC0u8) != 0x80u8;
+}
+
+// The tokens of `text`, whose first byte is byte `first` of the file SAI
+// classified, each relative to the one before: one pass over the text.
+// A token outside `text` is left out.
+export let encode(text: str, first: usize, tokens: Vec<ClassifiedToken>, encoding: Encoding): Vec<LspSemanticToken> {
+  let mut encoded: Vec<LspSemanticToken> = Vec.new();
+  // Where the walk is: a byte of `text`, its line and its column.
+  let mut at: usize = 0;
+  let mut line: u32 = 0;
+  let mut column: u32 = 0;
+  // Where the last token started.
+  let mut lastLine: u32 = 0;
+  let mut lastColumn: u32 = 0;
+
+  for (let token in tokens) {
+    let startByte = usize.fromLossy(token.range.startByte);
+    let endByte = usize.fromLossy(token.range.endByte);
+
+    if (startByte >= first) {
+      let start = startByte - first;
+      let end = endByte - first;
+
+      let outside =
+        start < at
+        || end > String.len(text)
+        || !isBoundary(text, start)
+        || !isBoundary(text, end);
+
+      if (!outside) {
+        for (let ch in String.chars(Option.unwrap(text.slice(at, start)))) {
+          if (ch == '\n') {
+            line = line + 1;
+            column = 0;
+          }
+          else {
+            column = column + width(ch, encoding);
+          }
+        }
+
+        at = start;
+        let mut length: u32 = 0;
+
+        for (let ch in String.chars(Option.unwrap(text.slice(start, end)))) {
+          length = length + width(ch, encoding);
+        }
+
+        if (kindIndex(token.kind) is .Some(kind)) {
+          let mut modifiers: u32 = 0;
+
+          for (let modifier in token.modifiers) {
+            modifiers = modifiers | modifierBit(modifier);
+          }
+
+          let deltaStart = if (line == lastLine) {
+            column - lastColumn
+          }
+          else {
+            column
+          };
+
+          Vec.push(mut encoded, LspSemanticToken {
+            deltaLine: line - lastLine;
+            deltaStart: deltaStart;
+            length: length;
+            tokenType: kind;
+            tokenModifiersBitset: modifiers;
+          });
+
+          lastLine = line;
+          lastColumn = column;
+        }
+      }
+    }
+  }
+
+  return encoded;
+}
+
+let width(ch: char, encoding: Encoding): u32 { return u32.fromLossy(encoding.width(ch)); }

@@ -1,0 +1,187 @@
+import sai:test_helpers(assertAbout, call, jsonAt, jsonText, lenAt, saiAt, saiProject, textAt);
+
+
+// `change.analyze`'s compatibility rules (05 §13.07 "Compatibility").
+
+let mainSource(): str { return "let main(): i32 \{ return 0; }\n"; }
+
+// The project of `types` and `source` against a base of `baseTypes` and
+// `baseSource`.
+let analyze(baseTypes: str, baseSource: str, types: str, source: str): Json {
+  let root = saiProject(types, source);
+  let typesText = jsonText(baseTypes);
+  let sourceText = jsonText(baseSource);
+  return call(saiAt(root), "change.analyze", "\{\"base\": \{\"sources\": [\{\"path\": \"types/main.srd\", \"source\": {typesText}}, \{\"path\": \"src/main.sr\", \"source\": {sourceText}}]}}");
+}
+
+// The rule of `name`'s change of `kind`, and whether it breaks.
+let rule(result: Json, name: str, kind: str): String {
+  let count = lenAt(result, "changes");
+  let mut index: usize = 0;
+
+  while (index < count) {
+    let change = "changes.{index}";
+
+    if (textAt(result, "{change}.symbol.name") == name && textAt(result, "{change}.change") == kind) {
+      let found = textAt(result, "{change}.rule");
+      let breaking = jsonAt(result, "{change}.breaking");
+      return "{found} {breaking}";
+    }
+
+    index = index + 1;
+  }
+
+  let written = Result.expect(result.write(), "the result writes");
+  panic("a {kind} change of {name} {written}");
+}
+
+let assertRule(result: Json, name: str, kind: str, expected: str, breaking: bool): unit {
+  assertAbout(rule(result, name, kind) == "{expected} {breaking}", result);
+
+  if (breaking) {
+    assertAbout(jsonAt(result, "api_compatible") == "false", result);
+  }
+}
+
+let functions(text: str): String {
+  let prefix = mainSource();
+  return "{prefix}{text}";
+}
+
+test "rejectsAnExportMadePrivate" {
+  let result = analyze("", functions("export let f(): i32 \{ return 1; }\n"), "", functions("let f(): i32 \{ return 1; }\n"));
+  assertRule(result, "f", "visibility", "export_removed", true);
+}
+
+test "rejectsARemovedExport" {
+  let result = analyze("", functions("export let f(): i32 \{ return 1; }\n"), "", mainSource());
+  assertRule(result, "f", "removed", "export_removed", true);
+}
+
+test "rejectsARetypedParameter" {
+  let result = analyze("", functions("export let f(a: i32): i32 \{ return 1; }\n"), "", functions("export let f(a: i64): i32 \{ return 1; }\n"));
+  assertRule(result, "f", "signature", "parameter_changed", true);
+}
+
+test "rejectsAChangedResult" {
+  let result = analyze("", functions("export let f(): i32 \{ return 1; }\n"), "", functions("export let f(): i64 \{ return 1; }\n"));
+  assertRule(result, "f", "signature", "result_changed", true);
+}
+
+test "rejectsARetypedValue" {
+  let result = analyze("", functions("export let v: i32 = 1;\n"), "", functions("export let v: i64 = 1;\n"));
+  assertRule(result, "v", "signature", "signature_changed", true);
+}
+
+test "rejectsAParameterMadeMut" {
+  let types = "type Point = \{ x: i32; }\n";
+  let result = analyze(types, functions("export let f(p: Point): i32 \{ return p.x; }\n"), types, functions("export let f(mut p: Point): i32 \{ p.x = 1; return p.x; }\n"));
+  assertRule(result, "f", "ownership", "ownership_changed", true);
+}
+
+test "rejectsAnAddedEffect" {
+  let result = analyze("", functions("export let f(): i32 \{ return 1; }\n"), "", functions("export let f(): i32 \{ let b = Box.new(1); return b; }\n"));
+  assertRule(result, "f", "effects", "effect_added", true);
+}
+
+test "rejectsAChangedNominalBase" {
+  let result = analyze("type Meters = nominal i32;\n", mainSource(), "type Meters = nominal i64;\n", mainSource());
+  assertRule(result, "Meters", "definition", "definition_changed", true);
+}
+
+test "rejectsAnAddedField" {
+  let result = analyze("type Point = \{ x: i32; }\n", mainSource(), "type Point = \{ x: i32; y: i32; }\n", mainSource());
+  assertRule(result, "Point", "fields", "field_changed", true);
+}
+
+test "rejectsReorderedFieldsOfATypeThatDerivesOrd" {
+  let result = analyze("type Point = \{ x: i32; y: i32; }\n", mainSource(), "type Point = \{ y: i32; x: i32; }\n", mainSource());
+  assertRule(result, "Point", "fields", "derived_order_changed", true);
+}
+
+test "rejectsAnAddedVariant" {
+  let result = analyze("type Shape = | Dot | Line \{ length: i32 }\n", mainSource(), "type Shape = | Dot | Line \{ length: i32 } | Square \{ side: i32 }\n", mainSource());
+  assertRule(result, "Shape", "variants", "variant_added", true);
+  assertRule(result, "Shape.Square", "added", "variant_added", true);
+}
+
+test "rejectsARemovedVariant" {
+  let result = analyze("type Shape = | Dot | Ring | Line \{ length: i32 }\n", mainSource(), "type Shape = | Dot | Line \{ length: i32 }\n", mainSource());
+  assertRule(result, "Shape", "variants", "variant_changed", true);
+}
+
+test "rejectsATraitMethodWithoutADefaultBody" {
+  let result = analyze("trait Measure = \{ let area(this): i32; }\n", mainSource(), "trait Measure = \{ let area(this): i32; let perimeter(this): i32; }\n", mainSource());
+  assertRule(result, "Measure.perimeter", "added", "trait_method_added", true);
+}
+
+test "acceptsATraitMethodWithADefaultBody" {
+  let result = analyze("trait Measure = \{ let area(this): i32; }\n", mainSource(), "trait Measure = \{ let area(this): i32; let twice(this): i32 \{ return this.area() * 2; } }\n", mainSource());
+  assertRule(result, "Measure.twice", "added", "export_added", false);
+  assertAbout(jsonAt(result, "api_compatible") == "true", result);
+}
+
+let named(): str {
+  return "trait Named = \{ let code(this): i32 \{ return 1; } }\ntype Square = \{ side: i32; }\n";
+}
+
+let namedWithImpl(): String {
+  let base = named();
+  return "{base}impl Square = \{ when Named; }\n";
+}
+
+test "rejectsARemovedImpl" {
+  let result = analyze(namedWithImpl(), mainSource(), named(), mainSource());
+  assertRule(result, "Square", "traits", "impl_removed", true);
+}
+
+test "acceptsAnAddedImpl" {
+  let result = analyze(named(), mainSource(), namedWithImpl(), mainSource());
+  assertRule(result, "Square", "traits", "impl_added", false);
+}
+
+test "rejectsALostDerivedImpl" {
+  let result = analyze("type Point = \{ x: i32; }\n", mainSource(), "type Point = \{ x: i32; items: Vec<i32>; }\n", mainSource());
+  assertRule(result, "Point", "derived_impls", "derived_impl_lost", true);
+}
+
+test "acceptsAGainedDerivedImpl" {
+  let result = analyze("type Point = \{ x: i32; items: Vec<i32>; }\n", mainSource(), "type Point = \{ x: i32; }\n", mainSource());
+  assertRule(result, "Point", "derived_impls", "derived_impl_added", false);
+}
+
+test "rejectsAChangedLayoutOfAReprCType" {
+  let result = analyze("@repr(C)\ntype Bin = \{ a: i32; }\n", mainSource(), "@repr(C)\ntype Bin = \{ a: i64; }\n", mainSource());
+  assertRule(result, "Bin", "layout", "repr_c_layout_changed", true);
+}
+
+test "acceptsAChangedLayoutOfAStruckType" {
+  let result = analyze("type Bin = \{ a: i32; }\n", mainSource(), "type Bin = \{ a: i64; }\n", mainSource());
+  assertRule(result, "Bin", "layout", "layout_changed", false);
+}
+
+test "acceptsANewExport" {
+  let result = analyze("", functions("let f(): i32 \{ return 1; }\n"), "", functions("export let f(): i32 \{ return 1; }\nexport let g(): i32 \{ return 2; }\n"));
+  assertRule(result, "f", "visibility", "export_added", false);
+  assertRule(result, "g", "added", "export_added", false);
+  assertAbout(jsonAt(result, "api_compatible") == "true", result);
+}
+
+test "acceptsARemovedEffect" {
+  let result = analyze("", functions("export let f(): i32 \{ let b = Box.new(1); return b; }\n"), "", functions("export let f(): i32 \{ return 1; }\n"));
+  assertRule(result, "f", "effects", "effect_removed", false);
+  assertRule(result, "f", "allocations", "body_changed", false);
+  assertAbout(jsonAt(result, "api_compatible") == "true", result);
+}
+
+test "acceptsAnyChangeOfAPrivateFunction" {
+  let result = analyze("", functions("let f(a: i32): i32 \{ return 1; }\n"), "", functions("let f(a: i64): i32 \{ let b = Box.new(1); return b; }\n"));
+  assertRule(result, "f", "signature", "private", false);
+  assertRule(result, "f", "effects", "private", false);
+  assertAbout(jsonAt(result, "api_compatible") == "true", result);
+}
+
+test "acceptsNoChangesAsCompatible" {
+  let result = analyze("", mainSource(), "", mainSource());
+  assertAbout(jsonAt(result, "api_compatible") == "true", result);
+}

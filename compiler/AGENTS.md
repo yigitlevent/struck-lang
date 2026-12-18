@@ -14,6 +14,7 @@ This is a Struck project. Struck is a statically typed systems language without 
 - `struck inspect graph <NAME>`: what a symbol uses and what uses it; `struck inspect performance` lists allocations, dynamic calls and copies.
 - `struck api diff <REV>`: the exported API's changes since a git revision, each breaking or compatible.
 - `struck test --json`: the test results as JSON.
+- `struck test --native <PATH>`: each run builds the whole compiler (~2 min) before its tests start. Give a folder, such as `tests/sai`, to run many files in one build; never loop over files.
 - `struck run <script>`: run a script from `struck.json`'s `scripts`.
 - `struck --stdio`: the semantic API (SAI) as JSON-RPC on stdin/stdout, for symbol, type and layout queries.
 
@@ -157,8 +158,9 @@ The mistakes that cost the most when porting Rust to this project. Check with `t
   - A `Box<T>` reads as its `T`, and there is no way to take the `T` out.
   - To pass a `Box<T>` field where a `T` is asked for, bind it to a view first, then clone that: `let inner: View<Type> = result; f(inner.clone())`. `result.clone()` is still a `Box<T>` (T0002).
 - **Library gaps.** There is no `usize.max()`. `usize.from` takes no `u32` (T0059): a byte offset becomes a `usize` with `usize.fromLossy`. There is no `Vec.truncate`, `Vec.pop` or `Option.take`: use `Vec.remove`. Consume a `Vec` with `for (let x in Vec.drain(mut v))`. There is no `Result.unwrapErr`: `match` on the result.
+- **Native builds.** `struck check` accepts some forms the native backend can't build yet. `==` on a recursive type such as `Json` is one: compare `writeCanonical()` texts, which also ignores key order as `serde_json` does. A static method called through a type alias (`TestListParams.fromJson` for an alias of `TestRunParams`) is another: name the aliased type. `Sequence.collect` is a third: push into a `Vec` in a loop.
 - **Tables.** There is no `static`: a Rust `const` table becomes a function that returns it (`manifestFields()`), and an `include_str!` an `Asset.bytes("stl/…")` of a file the manifest's `assets` lists.
-- **Tests.** `struck test` starts no process, so a test can't run `git` (`Command` gives `NotFound`), and it can't catch a panic: name what replaces such a test in a comment line that starts with the Rust test's camel-case name (`// rejectsAPanic: not ported, …`). A test that checks source uses `driver:test_helpers` (`checkCodes`, `checkSource`, `checkRoot`), which runs the resolver and the type checker. `struck test <file>` checks the whole project first, so one broken test file stops every run.
+- **Tests.** `struck test` starts no process, so a test can't run `git` (`Command` gives `NotFound`), and it can't catch a panic: name what replaces such a test in a comment line that starts with the Rust test's camel-case name (`// rejectsAPanic: not ported, …`). A test that checks source uses `driver:test_helpers` (`checkCodes`, `checkSource`, `checkRoot`), which runs the resolver and the type checker. `struck test <file>` checks the whole project first, so one broken test file stops every run. A test file `tests/<m>.tests.sr` sees the private names of module `<m>`: a local or an import with one of those names gives R0010 (import it `as` another name). `assert` takes the condition alone, no message.
 - **Modules.**
   - Every method in `src/<path>.sr` needs its signature in an `impl` block of `types/<path>.srd` (R0014).
   - A submodule (`parser:records`) can't read a private field of its parent's type (R0024): make the field `pub`.
@@ -166,5 +168,6 @@ The mistakes that cost the most when porting Rust to this project. Check with `t
 - **Syntax.**
   - A statement `match` ends with `};`.
   - `{` in a string literal is `\{`.
+  - A string literal can't hold another one inside `{…}` (L0014): bind `textAt(x, "a.b")` to a local first. An identifier can't start with `_`.
   - Words such as `table`, `copy`, `loop`, `clone`, `export`, `schema`, `nominal` and `parallel` are keywords and can't name a local, a method or a file (`parallels.tests.sr`).
   - `_` is no pattern, so a `match` has no catch-all arm: use `is` and `if`/`else`.

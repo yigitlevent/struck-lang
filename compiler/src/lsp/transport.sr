@@ -1,0 +1,761 @@
+// The LSP's base protocol over standard input and output, as `lsp-server`
+// frames and parses it.
+
+import lsp:protocol(copyJson, lspObject, lspPut, lspText);
+
+
+// Rust's `{:?}` of a text: in quotes, with `\`, `"` and control characters
+// escaped.
+let debugString(text: str): String {
+  let mut written = String.from("\"");
+
+  for (let c in String.chars(text)) {
+    let scalar = u32.from(c);
+
+    if (c == '"') {
+      String.push(mut written, "\\\"");
+    }
+    else if (c == '\\') {
+      String.push(mut written, "\\\\");
+    }
+    else if (c == '\n') {
+      String.push(mut written, "\\n");
+    }
+    else if (c == '\r') {
+      String.push(mut written, "\\r");
+    }
+    else if (c == '\t') {
+      String.push(mut written, "\\t");
+    }
+    else if (scalar == 0) {
+      String.push(mut written, "\\0");
+    }
+    else if (scalar < 32 || scalar == 127) {
+      String.push(mut written, "\\u\{{hexText(scalar)}}");
+    }
+    else {
+      String.push(mut written, String.of(c));
+    }
+  }
+
+  String.push(mut written, "\"");
+  return written;
+}
+
+// `value` in lowercase hex digits.
+let hexText(value: u32): String {
+  let digits = "0123456789abcdef";
+  let mut reversed: Vec<usize> = Vec.new();
+  let mut rest = value;
+
+  while (rest > 0 || Vec.len(reversed) == 0) {
+    Vec.push(mut reversed, usize.fromLossy(rest % 16));
+    rest = rest / 16;
+  }
+
+  let mut written = String.new();
+  let mut index = Vec.len(reversed);
+
+  while (index > 0) {
+    index = index - 1;
+    let digit = reversed[index];
+    String.push(mut written, Option.unwrap(digits.slice(digit, digit + 1)));
+  }
+
+  return written;
+}
+
+// Rust's `{:?}` of a `serde_json::Value`.
+let jsonDebug(value: Json): String {
+  match (value) {
+    | Null => {
+        return String.from("Null");
+      }
+    | Bool { value: flag } => {
+        return "Bool({flag})";
+      }
+    | Int { value: number } => {
+        return "Number({number})";
+      }
+    | UInt { value: number } => {
+        return "Number({number})";
+      }
+    | Float { value: number } => {
+        return "Number({number})";
+      }
+    | Text { value: text } => {
+        return "String({debugString(text)})";
+      }
+    | Array { items } => {
+        let mut written = String.from("Array [");
+        let mut first = true;
+
+        for (let item in items) {
+        if (!first) {
+          String.push(mut written, ", ");
+        }
+
+        first = false;
+        String.push(mut written, jsonDebug(item));
+      }
+
+        String.push(mut written, "]");
+        return written;
+      }
+    | Object { fields } => {
+        let mut written = String.from("Object \{");
+        let mut first = true;
+
+        for (let field in fields) {
+        if (!first) {
+          String.push(mut written, ", ");
+        }
+
+        first = false;
+        String.push(mut written, debugString(field.key));
+        String.push(mut written, ": ");
+        String.push(mut written, jsonDebug(field.value));
+      }
+
+        String.push(mut written, "}");
+        return written;
+      }
+  };
+}
+
+let idDebug(id: LspRequestId): String {
+  match (id) {
+    | Number { value } => { return "RequestId(I32({value}))"; }
+    | Text { value }   => { return "RequestId(String({debugString(value)}))"; }
+  };
+}
+
+let requestDebug(request: LspRequest): String {
+  return "Request \{ id: {idDebug(request.id)}, method: {debugString(request.method)}, params: {jsonDebug(request.params)} }";
+}
+
+// Rust's `{:?}` of a `lsp_server::Message`.
+let messageDebug(message: LspMessage): String {
+  match (message) {
+    | Request { request } => {
+        return "Request({requestDebug(request)})";
+      }
+    | Response { response } => {
+        let mut outcome = String.new();
+
+        if (response.outcome is .Ok(value)) {
+        outcome = "Ok({jsonDebug(value)})";
+      }
+      else if (response.outcome is .Err(error)) {
+        let data: String = if (error.data is .Some(data)) {
+          "Some({jsonDebug(data)})"
+        }
+        else {
+          String.from("None")
+        };
+
+        outcome = "Err(ResponseError \{ code: {error.code}, message: {debugString(error.message)}, data: {data} })";
+      }
+
+        return "Response(Response \{ id: {idDebug(response.id)}, response_result: {outcome} })";
+      }
+    | Notification { notification } => {
+        return "Notification(Notification \{ method: {debugString(notification.method)}, params: {jsonDebug(notification.params)} })";
+      }
+  };
+}
+
+export let copyRequestId(id: LspRequestId): LspRequestId {
+  match (id) {
+    | Number { value } => { return LspRequestId.Number { value: value }; }
+    | Text { value }   => { return LspRequestId.Text { value: value.clone() }; }
+  };
+}
+
+impl LspRequestId = {
+  let toJson(this): Json {
+    match (this) {
+      | Number { value } => { return Json.Int { value: i64.fromLossy(value) }; }
+      | Text { value }   => { return lspText(value); }
+    };
+  }
+
+  let fromJson(value: Json): Result<LspRequestId, String> {
+    if (value.asI64() is .Some(number)) {
+      if (i32.tryFrom(number) is .Some(fits)) {
+        return Result.Ok(LspRequestId.Number { value: fits });
+      }
+    }
+
+    if (value.asText() is .Some(text)) {
+      return Result.Ok(LspRequestId.Text { value: String.from(text) });
+    }
+
+    return Result.Err(String.from("data did not match any variant of untagged enum IdRepr"));
+  }
+}
+
+// The field `key`, or `null` when it is missing.
+let paramsOf(value: Json): Json {
+  if (value.get("params") is .Some(params)) {
+    return copyJson(params);
+  }
+
+  return Json.Null;
+}
+
+let methodOf(value: Json): Result<String, String> {
+  let .Some(method) = value.get("method") else {
+    return Result.Err(String.from("missing field `method`"));
+  };
+
+  let .Some(text) = method.asText() else {
+    return Result.Err(String.from("invalid type: expected a string"));
+  };
+
+  return Result.Ok(String.from(text));
+}
+
+let idOf(value: Json): Result<LspRequestId, String> {
+  let .Some(id) = value.get("id") else { return Result.Err(String.from("missing field `id`")); };
+
+  let copied = copyJson(id);
+  return LspRequestId.fromJson(copied);
+}
+
+impl LspRequest = {
+  let new(move id: LspRequestId, move method: String, move params: Json): LspRequest {
+    return LspRequest { id: id; method: method; params: params };
+  }
+
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    lspPut(mut fields, "id", this.id.toJson());
+    lspPut(mut fields, "method", lspText(this.method));
+
+    if (!this.params.isNull()) {
+      lspPut(mut fields, "params", copyJson(this.params));
+    }
+
+    return lspObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<LspRequest, String> {
+    if (!(value is .Object { fields })) {
+      return Result.Err(String.from("invalid type: expected struct Request"));
+    }
+
+    let id = idOf(value) |> try;
+    let method = methodOf(value) |> try;
+    return Result.Ok(LspRequest.new(move id, move method, paramsOf(value)));
+  }
+}
+
+impl LspResponseError = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    lspPut(mut fields, "code", Json.Int { value: i64.fromLossy(this.code) });
+    lspPut(mut fields, "message", lspText(this.message));
+
+    if (this.data is .Some(data)) {
+      lspPut(mut fields, "data", copyJson(data));
+    }
+
+    return lspObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<LspResponseError, String> {
+    let .Some(codeJson) = value.get("code") else {
+      return Result.Err(String.from("missing field `code`"));
+    };
+
+    let .Some(wide) = codeJson.asI64() else {
+      return Result.Err(String.from("invalid type: expected i32"));
+    };
+
+    let .Some(code) = i32.tryFrom(wide) else {
+      return Result.Err("invalid value: integer `{wide}`, expected i32");
+    };
+
+    let message = methodOfKey(value, "message") |> try;
+    let mut data: Option<Json> = Option.None;
+
+    if (value.get("data") is .Some(found)) {
+      if (!found.isNull()) {
+        data = Option.Some { value: copyJson(found) };
+      }
+    }
+
+    return Result.Ok(LspResponseError { code: code; message: message; data: data });
+  }
+}
+
+// The text field `key`.
+let methodOfKey(value: Json, key: str): Result<String, String> {
+  let .Some(found) = value.get(key) else { return Result.Err("missing field `{key}`"); };
+
+  let .Some(text) = found.asText() else {
+    return Result.Err(String.from("invalid type: expected a string"));
+  };
+
+  return Result.Ok(String.from(text));
+}
+
+impl LspResponse = {
+  let ok(move id: LspRequestId, move result: Json): LspResponse {
+    return LspResponse { id: id; outcome: Result.Ok(result) };
+  }
+
+  let err(move id: LspRequestId, code: i32, move message: String): LspResponse {
+    let error = LspResponseError { code: code; message: message; data: Option.None };
+    return LspResponse { id: id; outcome: Result.Err(error) };
+  }
+
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    lspPut(mut fields, "id", this.id.toJson());
+
+    if (this.outcome is .Ok(value)) {
+      lspPut(mut fields, "result", copyJson(value));
+    }
+    else if (this.outcome is .Err(error)) {
+      lspPut(mut fields, "error", error.toJson());
+    }
+
+    return lspObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<LspResponse, String> {
+    let id = idOf(value) |> try;
+
+    if (value.get("result") is .Some(result)) {
+      return Result.Ok(LspResponse.ok(move id, copyJson(result)));
+    }
+
+    if (value.get("error") is .Some(error)) {
+      let copied = copyJson(error);
+      let read = LspResponseError.fromJson(copied) |> try;
+      return Result.Ok(LspResponse { id: id; outcome: Result.Err(read) });
+    }
+
+    return Result.Err(String.from("no variant of enum ResponseResult found in flattened data"));
+  }
+}
+
+impl LspNotification = {
+  let new(move method: String, move params: Json): LspNotification {
+    return LspNotification { method: method; params: params };
+  }
+
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    lspPut(mut fields, "method", lspText(this.method));
+
+    if (!this.params.isNull()) {
+      lspPut(mut fields, "params", copyJson(this.params));
+    }
+
+    return lspObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<LspNotification, String> {
+    if (!(value is .Object { fields })) {
+      return Result.Err(String.from("invalid type: expected struct Notification"));
+    }
+
+    let method = methodOf(value) |> try;
+    return Result.Ok(LspNotification.new(move method, paramsOf(value)));
+  }
+}
+
+impl LspMessage = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    lspPut(mut fields, "jsonrpc", lspText("2.0"));
+
+    let inner: Json = match (this) {
+      | Request { request }           => { request.toJson() }
+      | Response { response }         => { response.toJson() }
+      | Notification { notification } => { notification.toJson() }
+    };
+
+    if (inner is .Object { fields: own }) {
+      for (let field in own) {
+        lspPut(mut fields, field.key, copyJson(field.value));
+      }
+    }
+
+    return lspObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<LspMessage, String> {
+    match (LspRequest.fromJson(value)) {
+      | Ok { value: request } => { return Result.Ok(LspMessage.Request { request: request }); }
+      | Err { error }         => {}
+    };
+
+    match (LspResponse.fromJson(value)) {
+      | Ok { value: response } => { return Result.Ok(LspMessage.Response { response: response }); }
+      | Err { error }          => {}
+    };
+
+    match (LspNotification.fromJson(value)) {
+      | Ok { value: notification } => {
+          return Result.Ok(LspMessage.Notification { notification: notification });
+        }
+      | Err { error } => {}
+    };
+
+    return Result.Err(String.from("data did not match any variant of untagged enum Message"));
+  }
+}
+
+impl LspErrorCode = {
+  let code(this): i32 {
+    match (this) {
+      | MethodNotFound       => { return -32601; }
+      | InvalidParams        => { return -32602; }
+      | ServerNotInitialized => { return -32002; }
+    };
+  }
+}
+
+// Whether `message` is the notification `method`.
+let isNotification(message: LspMessage, method: str): bool {
+  if (message is .Notification { notification }) {
+    return notification.method == method;
+  }
+
+  return false;
+}
+
+impl LspConnection = {
+  let stdio(): LspConnection {
+    return LspConnection { exited: false; inMemory: false; queued: Vec.new(); sent: Vec.new() };
+  }
+
+  let memory(move messages: Vec<LspMessage>): LspConnection {
+    return LspConnection { exited: false; inMemory: true; queued: messages; sent: Vec.new() };
+  }
+
+  let receive(mut this): Result<Option<LspMessage>, String> {
+    if (this.exited) {
+      return Result.Ok(Option.None);
+    }
+
+    let mut read: Option<LspMessage> = Option.None;
+
+    if (!this.inMemory) {
+      read = readMessage() |> try;
+    }
+    else if (Vec.len(this.queued) > 0) {
+      read = Option.Some { value: Vec.remove(mut this.queued, 0) };
+    }
+
+    if (read is .Some(message)) {
+      if (isNotification(message, "exit")) {
+        this.exited = true;
+      }
+    }
+
+    return Result.Ok(read);
+  }
+
+  let tryReceive(mut this): Result<Option<LspMessage>, String> {
+    if (this.inMemory) {
+      return this.receive();
+    }
+
+    // The stl has no way to ask whether standard input holds a byte
+    // without waiting for one, so nothing counts as queued.
+    return Result.Ok(Option.None);
+  }
+
+  let send(mut this, message: LspMessage): Result<unit, String> {
+    if (this.inMemory) {
+      Vec.push(mut this.sent, message.toJson());
+      return Result.Ok(());
+    }
+
+    let mut output = Console.output();
+
+    match (writeMessage(mut output, message)) {
+      | Ok { value }  => { return Result.Ok(()); }
+      | Err { error } => { return Result.Err(String.of(error)); }
+    };
+  }
+
+  let initializeStart(mut this): Result<(LspRequestId, Json), String> {
+    let mut more = true;
+
+    while (more) {
+      let message: LspMessage = match (this.receive()) {
+        | Ok { value } => {
+            let .Some(read) = value else { return Result.Err(String.from("disconnected channel")); };
+            read
+          }
+        | Err { error } => {
+            return Result.Err(String.from("disconnected channel"));
+          }
+      };
+
+      match (message) {
+        | Request { request } => {
+            if (request.method == "initialize") {
+            return Result.Ok((request.id, request.params));
+          }
+
+            // Every other request is answered `ServerNotInitialized`.
+            let answer = LspResponse.err(copyRequestId(request.id), LspErrorCode.ServerNotInitialized.code(), "expected initialize request, got {requestDebug(request)}");
+            this.send(LspMessage.Response { response: answer }) |> try;
+          }
+        | Response { response } => {
+            let shown = messageDebug(LspMessage.Response { response: response });
+            return Result.Err("expected initialize request, got {shown}");
+          }
+        | Notification { notification } => {
+            if (notification.method == "exit") {
+              let shown = messageDebug(LspMessage.Notification { notification: notification });
+              return Result.Err("expected initialize request, got {shown}");
+            }
+          }
+      };
+
+      more = true;
+    }
+
+    return Result.Err(String.from("Initialization has been aborted during initialization"));
+  }
+
+  let initializeFinish(mut this, move id: LspRequestId, move result: Json): Result<unit, String> {
+    this.send(LspMessage.Response { response: LspResponse.ok(move id, move result) }) |> try;
+
+    match (this.receive()) {
+      | Ok { value } => {
+          let .Some(message) = value else { return Result.Err(String.from("disconnected channel")); };
+
+          if (isNotification(message, "initialized")) {
+          return Result.Ok(());
+        }
+
+          return Result.Err("expected initialized notification, got: {messageDebug(message)}");
+        }
+      | Err { error } => {
+          return Result.Err(String.from("disconnected channel"));
+        }
+    };
+  }
+
+  let handleShutdown(mut this, request: LspRequest): Result<bool, String> {
+    if (request.method != "shutdown") {
+      return Result.Ok(false);
+    }
+
+    let answer = LspResponse.ok(copyRequestId(request.id), Json.Null);
+    let sent = this.send(LspMessage.Response { response: answer });
+
+    match (this.receive()) {
+      | Ok { value } => {
+          let .Some(message) = value else {
+          return Result.Err(String.from("channel disconnected waiting for exit notification"));
+        };
+
+          if (isNotification(message, "exit")) {
+          return Result.Ok(true);
+        }
+
+          return Result.Err("unexpected message during shutdown: {messageDebug(message)}");
+        }
+      | Err { error } => {
+          return Result.Err(String.from("channel disconnected waiting for exit notification"));
+        }
+    };
+  }
+}
+
+// The next byte of standard input; `None` when it has ended. Retries
+// `Interrupted`.
+let consoleByte(): Result<Option<u8>, String> {
+  let mut input = Console.input();
+  let mut one: Vec<u8> = Vec.new();
+  Vec.push(mut one, 0u8);
+
+  while (true) {
+    match (input.read(mut one)) {
+      | Ok { value } => {
+          if (value == 0) {
+          return Result.Ok(Option.None);
+        }
+
+          return Result.Ok(Option.Some { value: one[0] });
+        }
+      | Err { error } => {
+          if (error != IoError.Interrupted) {
+            return Result.Err(String.of(error));
+          }
+        }
+    };
+  }
+
+  return Result.Ok(Option.None);
+}
+
+// One line of standard input with its `\n`; the rest of the input when it
+// ends without one, and `None` when it has ended.
+let readLine(): Result<Option<String>, String> {
+  let mut bytes: Vec<u8> = Vec.new();
+  let mut more = true;
+
+  while (more) {
+    let read = consoleByte() |> try;
+
+    if (read is .Some(byte)) {
+      Vec.push(mut bytes, byte);
+      more = byte != 10u8;
+    }
+    else {
+      more = false;
+    }
+  }
+
+  if (Vec.len(bytes) == 0) {
+    return Result.Ok(Option.None);
+  }
+
+  match (String.fromUtf8(move bytes)) {
+    | Ok { value }  => { return Result.Ok(Option.Some { value: value }); }
+    | Err { error } => { return Result.Err(String.from("stream did not contain valid UTF-8")); }
+  };
+}
+
+// Rust's `ParseIntError` text.
+let parseErrorText(error: ParseError): String {
+  match (error) {
+    | Empty      => { return String.from("cannot parse integer from empty string"); }
+    | Invalid    => { return String.from("invalid digit found in string"); }
+    | OutOfRange => { return String.from("number too large to fit in target type"); }
+  };
+}
+
+// The value of a `Content-Length` header.
+let contentLength(value: str): Result<usize, String> {
+  match (usize.parse(value)) {
+    | Ok { value: parsed } => { return Result.Ok(parsed); }
+    | Err { error }        => { return Result.Err(parseErrorText(error)); }
+  };
+}
+
+// lsp-server's `read_msg_text`: headers, each ending in `\r\n`, up to an
+// empty line, then `Content-Length` bytes.
+let readMessageText(): Result<Option<String>, String> {
+  let mut size: Option<usize> = Option.None;
+  let mut more = true;
+
+  while (more) {
+    let read = readLine() |> try;
+
+    let .Some(line) = read else { return Result.Ok(Option.None); };
+
+    if (!line.endsWith("\r\n")) {
+      return Result.Err("malformed header: {debugString(line)}");
+    }
+
+    let header = Option.unwrap(line.slice(0, String.len(line) - 2));
+
+    if (String.len(header) == 0) {
+      more = false;
+    }
+    else {
+      let .Some(colon) = header.find(": ") else {
+        return Result.Err("malformed header: {debugString(header)}");
+      };
+
+      let name = Option.unwrap(header.slice(0, colon));
+      let value = Option.unwrap(header.slice(colon + 2, String.len(header)));
+
+      if (name.toAsciiLower() == "content-length") {
+        size = Option.Some { value: contentLength(value) |> try };
+      }
+    }
+  }
+
+  let .Some(length) = size else { return Result.Err(String.from("no Content-Length")); };
+
+  let mut bytes: Vec<u8> = Vec.new();
+
+  while (Vec.len(bytes) < length) {
+    let read = consoleByte() |> try;
+
+    let .Some(byte) = read else { return Result.Err(String.from("failed to fill whole buffer")); };
+
+    Vec.push(mut bytes, byte);
+  }
+
+  match (String.fromUtf8(move bytes)) {
+    | Ok { value }  => { return Result.Ok(Option.Some { value: value }); }
+    | Err { error } => { return Result.Err(String.from("invalid utf-8 sequence")); }
+  };
+}
+
+// serde_json's text for a JSON error.
+let jsonErrorText(error: JsonError): String {
+  let kind: str = match (error.kind) {
+    | UnexpectedEnd       => { "EOF while parsing a value" }
+    | UnexpectedCharacter => { "expected value" }
+    | InvalidNumber       => { "invalid number" }
+    | NumberOutOfRange    => { "number out of range" }
+    | InvalidEscape       => { "invalid escape" }
+    | ControlCharacter    => { "control character (\\u0000-\\u001F) found while parsing a string" }
+    | RepeatedKey         => { "duplicate key" }
+    | TooDeep             => { "recursion limit exceeded" }
+    | NotFinite           => { "number is not finite" }
+  };
+
+  return "Error({debugString(kind)}, line: {error.line}, column: {error.column})";
+}
+
+// The next message; `None` when the input has ended.
+export let readMessage(): Result<Option<LspMessage>, String> {
+  let read = readMessageText() |> try;
+
+  let .Some(text) = read else { return Result.Ok(Option.None); };
+
+  let value: Json = match (Json.parse(text)) {
+    | Ok { value } => {
+        value
+      }
+    | Err { error } => {
+        return Result.Err("malformed LSP payload `{jsonErrorText(error)}`: {debugString(text)}");
+      }
+  };
+
+  match (LspMessage.fromJson(value)) {
+    | Ok { value: message } => {
+        return Result.Ok(Option.Some { value: message });
+      }
+    | Err { error } => {
+        let shown = debugString(error);
+        return Result.Err("malformed LSP payload `Error({shown}, line: 0, column: 0)`: {debugString(text)}");
+      }
+  };
+}
+
+export let writeMessage<W: Writer>(mut output: W, message: LspMessage): Result<unit, IoError> {
+  let .Ok(text) = message.toJson().write() else {
+    return Result.Err { error: IoError.InvalidData };
+  };
+
+  return writeMessageText(mut output, text);
+}
+
+let writeMessageText<W: Writer>(mut output: W, text: str): Result<unit, IoError> {
+  let framed = "Content-Length: {String.len(text)}\r\n\r\n{text}";
+  let mut bytes: Vec<u8> = Vec.new();
+
+  for (let byte in String.bytes(framed)) {
+    Vec.push(mut bytes, byte);
+  }
+
+  output.writeAll(bytes) |> try;
+  return output.flush();
+}

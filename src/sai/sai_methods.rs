@@ -37,6 +37,8 @@ impl Sai {
     /// The JSON adapter over [`Sai::call`]: decodes the parameters, calls the
     /// typed handler and encodes its result.
     pub fn dispatch(&self, method: &str, params: Value) -> Result<Value, SaiCallError> {
+        #[cfg(test)]
+        super::transcript::record(&self.project_root(), method, &params);
         let request = match method {
             "sai.initialize" => SaiRequest::Initialize(decode_params(params)?),
             "symbol.resolve" => SaiRequest::SymbolResolve(decode_params(params)?),

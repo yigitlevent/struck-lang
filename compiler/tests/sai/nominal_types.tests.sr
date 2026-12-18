@@ -1,0 +1,47 @@
+import sai:test_helpers(assertAbout, call, hasField, initializeAt, layoutOf, saiAt, saiProject, sameJson, textAt);
+
+
+let nominalTypes(): str {
+  return "type Length = nominal f32;type Stack<T> = nominal Vec<T>;type Tag = nominal Vec<u8>;";
+}
+
+let nominalSource(): str { return "let main(): i32 \{ let side = Length.from(2.0); return 0; }"; }
+
+let inspect(sai: Sai, name: str): Json {
+  return call(sai, "type.inspect", "\{\"type\": \{\"module\": \"main\", \"name\": \"{name}\"}}");
+}
+
+// 01 §05.07: `type.inspect` gives a nominal type's kind and base, and the
+// traits it takes from the base; `Show` is never one of them.
+test "acceptsInspectingANominalTypeAndItsBase" {
+  let sai = saiAt(saiProject(nominalTypes(), nominalSource()));
+  let _ = initializeAt(sai, "1.28.0");
+  let length = inspect(sai, "Length");
+  assertAbout(textAt(length, "kind") == "nominal", length);
+  assertAbout(textAt(length, "base.kind") == "primitive", length);
+  assertAbout(textAt(length, "base.name") == "f32", length);
+  // no fields
+  assertAbout(sameJson(length, "fields", "[]"), length);
+  let stack = inspect(sai, "Stack");
+  assertAbout(sameJson(stack, "type_parameters", "[\"T\"]"), stack);
+  assertAbout(textAt(stack, "base.kind") == "named", stack);
+  let tag = inspect(sai, "Tag");
+  assertAbout(sameJson(tag, "derived_traits", "[\{ \"trait\": \"Clone\", \"derived\": true }, \{ \"trait\": \"Eq\", \"derived\": true }, \{ \"trait\": \"Hash\", \"derived\": false, \"blocked_by\": \"its base type `core:Vec<u8, core:Global>` has none\" }, \{ \"trait\": \"Ord\", \"derived\": true }]"), tag);
+}
+
+// 01 §05.07: a nominal type has its base's layout.
+test "acceptsTheLayoutOfANominalTypeAsItsBase" {
+  let sai = saiAt(saiProject(nominalTypes(), nominalSource()));
+  let length = layoutOf(sai, "Length");
+  assertAbout(sameJson(length, "size", "4"), length);
+  assertAbout(sameJson(length, "alignment", "4"), length);
+}
+
+// Before 1.28.0, a nominal type is reported as a record with no base.
+test "acceptsNoNominalKindBeforeItsVersion" {
+  let sai = saiAt(saiProject(nominalTypes(), nominalSource()));
+  let _ = initializeAt(sai, "1.27.0");
+  let length = inspect(sai, "Length");
+  assertAbout(textAt(length, "kind") == "record", length);
+  assertAbout(!hasField(length, "", "base"), length);
+}

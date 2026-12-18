@@ -1,0 +1,779 @@
+// The Language Server Protocol's messages as `lsp-types` writes and reads
+// them: keys in its field order, a `None` field left out, an enum as its
+// number.
+
+export let lspText(value: str): Json { return Json.Text { value: String.from(value) }; }
+
+export let lspNumber(value: u32): Json { return Json.UInt { value: u64.from(value) }; }
+
+export let lspFlag(value: bool): Json { return Json.Bool { value: value }; }
+
+export let lspPut(mut fields: Vec<JsonField>, key: str, move value: Json): unit {
+  Vec.push(mut fields, JsonField { key: String.from(key); value: value });
+}
+
+export let lspObject(move fields: Vec<JsonField>): Json { return Json.Object { fields: fields }; }
+
+export let lspArray(move items: Vec<Json>): Json { return Json.Array { items: items }; }
+
+// A copy of `value`: `Json` has no `Clone`.
+export let copyJson(value: Json): Json {
+  match (value) {
+    | Null => {
+        return Json.Null;
+      }
+    | Bool { value: flag } => {
+        return Json.Bool { value: flag };
+      }
+    | Int { value: number } => {
+        return Json.Int { value: number };
+      }
+    | UInt { value: number } => {
+        return Json.UInt { value: number };
+      }
+    | Float { value: number } => {
+        return Json.Float { value: number };
+      }
+    | Text { value: text } => {
+        return Json.Text { value: text.clone() };
+      }
+    | Array { items } => {
+        let mut copied: Vec<Json> = Vec.new();
+
+        for (let item in items) {
+        Vec.push(mut copied, copyJson(item));
+      }
+
+        return Json.Array { items: copied };
+      }
+    | Object { fields } => {
+        let mut copied: Vec<JsonField> = Vec.new();
+
+        for (let field in fields) {
+        Vec.push(mut copied, JsonField { key: field.key.clone(); value: copyJson(field.value) });
+      }
+
+        return Json.Object { fields: copied };
+      }
+  };
+}
+
+// A copy of `diagnostic`.
+export let copyDiagnostic(diagnostic: LspDiagnostic): LspDiagnostic {
+  let mut related: Option<Vec<LspRelatedInformation>> = Option.None;
+
+  if (diagnostic.relatedInformation is .Some(informations)) {
+    let mut copied: Vec<LspRelatedInformation> = Vec.new();
+
+    for (let information in informations) {
+      Vec.push(mut copied, LspRelatedInformation {
+        location: LspLocation {
+          uri: information.location.uri.clone();
+          range: information.location.range;
+        };
+        message: information.message.clone();
+      });
+    }
+
+    related = Option.Some { value: copied };
+  }
+
+  return LspDiagnostic {
+    range: diagnostic.range;
+    severity: diagnostic.severity;
+    code: diagnostic.code.clone();
+    codeDescription: diagnostic.codeDescription.clone();
+    source: diagnostic.source.clone();
+    message: diagnostic.message.clone();
+    relatedInformation: related;
+  };
+}
+
+// What serde_json calls a value in an `invalid type` error.
+let unexpected(value: Json): String {
+  match (value) {
+    | Null                    => { return String.from("null"); }
+    | Bool { value: flag }    => { return "boolean `{flag}`"; }
+    | Int { value: number }   => { return "integer `{number}`"; }
+    | UInt { value: number }  => { return "integer `{number}`"; }
+    | Float { value: number } => { return "floating point `{number}`"; }
+    | Text { value: text }    => { return "string \"{text}\""; }
+    | Array { items }         => { return String.from("a sequence"); }
+    | Object { fields }       => { return String.from("a map"); }
+  };
+}
+
+let invalidType(value: Json, expected: str): String {
+  return "invalid type: {unexpected(value)}, expected {expected}";
+}
+
+// `value` as an object, read as the struct `name`.
+let structOf(value: Json, name: str): Result<unit, String> {
+  if (value is .Object { fields }) {
+    return Result.Ok(());
+  }
+
+  return Result.Err(invalidType(value, "struct {name}"));
+}
+
+// The field `key` of an object; an error when it is missing or `null`.
+let required(value: Json, key: str): Result<Json, String> {
+  if (value.get(key) is .Some(found)) {
+    if (!found.isNull()) {
+      return Result.Ok(copyJson(found));
+    }
+  }
+
+  return Result.Err("missing field `{key}`");
+}
+
+// The field `key` of an object, `None` when it is missing or `null`.
+let optional(value: Json, key: str): Option<Json> {
+  if (value.get(key) is .Some(found)) {
+    if (!found.isNull()) {
+      return Option.Some { value: copyJson(found) };
+    }
+  }
+
+  return Option.None;
+}
+
+let readU32(value: Json, key: str): Result<u32, String> {
+  let found = required(value, key) |> try;
+
+  if (found.asU64() is .Some(number)) {
+    if (u32.tryFrom(number) is .Some(fits)) {
+      return Result.Ok(fits);
+    }
+
+    return Result.Err("invalid value: integer `{number}`, expected u32");
+  }
+
+  return Result.Err(invalidType(found, "u32"));
+}
+
+let readI32(value: Json, key: str): Result<i32, String> {
+  let found = required(value, key) |> try;
+
+  if (found.asI64() is .Some(number)) {
+    if (i32.tryFrom(number) is .Some(fits)) {
+      return Result.Ok(fits);
+    }
+
+    return Result.Err("invalid value: integer `{number}`, expected i32");
+  }
+
+  return Result.Err(invalidType(found, "i32"));
+}
+
+let readBool(value: Json, key: str): Result<bool, String> {
+  let found = required(value, key) |> try;
+
+  if (found.asBool() is .Some(flag)) {
+    return Result.Ok(flag);
+  }
+
+  return Result.Err(invalidType(found, "a boolean"));
+}
+
+let readString(value: Json, key: str): Result<String, String> {
+  let found = required(value, key) |> try;
+
+  if (found.asText() is .Some(text)) {
+    return Result.Ok(String.from(text));
+  }
+
+  return Result.Err(invalidType(found, "a string"));
+}
+
+// `textDocument.uri` of a request's parameters.
+let documentUri(value: Json): Result<String, String> {
+  let document = required(value, "textDocument") |> try;
+  structOf(document, "TextDocumentIdentifier") |> try;
+  return readString(document, "uri");
+}
+
+impl LspPosition = {
+  let new(line: u32, character: u32): LspPosition {
+    return LspPosition { line: line; character: character };
+  }
+
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    lspPut(mut fields, "line", lspNumber(this.line));
+    lspPut(mut fields, "character", lspNumber(this.character));
+    return lspObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<LspPosition, String> {
+    structOf(value, "Position") |> try;
+    let line = readU32(value, "line") |> try;
+    let character = readU32(value, "character") |> try;
+    return Result.Ok(LspPosition.new(line, character));
+  }
+}
+
+impl LspRange = {
+  let new(start: LspPosition, end: LspPosition): LspRange {
+    return LspRange { start: start; end: end };
+  }
+
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    lspPut(mut fields, "start", this.start.toJson());
+    lspPut(mut fields, "end", this.end.toJson());
+    return lspObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<LspRange, String> {
+    structOf(value, "Range") |> try;
+    let startJson = required(value, "start") |> try;
+    let start = LspPosition.fromJson(startJson) |> try;
+    let endJson = required(value, "end") |> try;
+    let end = LspPosition.fromJson(endJson) |> try;
+    return Result.Ok(LspRange.new(start, end));
+  }
+}
+
+impl LspLocation = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    lspPut(mut fields, "uri", lspText(this.uri));
+    lspPut(mut fields, "range", this.range.toJson());
+    return lspObject(move fields);
+  }
+}
+
+impl LspTextEdit = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    lspPut(mut fields, "range", this.range.toJson());
+    lspPut(mut fields, "newText", lspText(this.newText));
+    return lspObject(move fields);
+  }
+}
+
+impl LspWorkspaceEdit = {
+  let toJson(this): Json {
+    let mut changes: Vec<JsonField> = Vec.new();
+
+    for (let entry in OrderedMap.entries(this.changes)) {
+      let mut edits: Vec<Json> = Vec.new();
+
+      for (let edit in entry.value) {
+        Vec.push(mut edits, edit.toJson());
+      }
+
+      lspPut(mut changes, entry.key, lspArray(move edits));
+    }
+
+    let mut fields: Vec<JsonField> = Vec.new();
+    lspPut(mut fields, "changes", lspObject(move changes));
+    return lspObject(move fields);
+  }
+}
+
+impl LspDiagnosticSeverity = {
+  let toJson(this): Json {
+    match (this) {
+      | Error       => { return lspNumber(1); }
+      | Warning     => { return lspNumber(2); }
+      | Information => { return lspNumber(3); }
+    };
+  }
+}
+
+impl LspRelatedInformation = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    lspPut(mut fields, "location", this.location.toJson());
+    lspPut(mut fields, "message", lspText(this.message));
+    return lspObject(move fields);
+  }
+}
+
+impl LspDiagnostic = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    lspPut(mut fields, "range", this.range.toJson());
+
+    if (this.severity is .Some(severity)) {
+      lspPut(mut fields, "severity", severity.toJson());
+    }
+
+    if (this.code is .Some(code)) {
+      lspPut(mut fields, "code", lspText(code));
+    }
+
+    if (this.codeDescription is .Some(href)) {
+      let mut description: Vec<JsonField> = Vec.new();
+      lspPut(mut description, "href", lspText(href));
+      lspPut(mut fields, "codeDescription", lspObject(move description));
+    }
+
+    if (this.source is .Some(source)) {
+      lspPut(mut fields, "source", lspText(source));
+    }
+
+    lspPut(mut fields, "message", lspText(this.message));
+
+    if (this.relatedInformation is .Some(related)) {
+      let mut items: Vec<Json> = Vec.new();
+
+      for (let information in related) {
+        Vec.push(mut items, information.toJson());
+      }
+
+      lspPut(mut fields, "relatedInformation", lspArray(move items));
+    }
+
+    return lspObject(move fields);
+  }
+}
+
+impl LspCodeAction = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    lspPut(mut fields, "title", lspText(this.title));
+
+    if (this.kind is .Some(kind)) {
+      lspPut(mut fields, "kind", lspText(kind));
+    }
+
+    if (this.diagnostics is .Some(diagnostics)) {
+      let mut items: Vec<Json> = Vec.new();
+
+      for (let diagnostic in diagnostics) {
+        Vec.push(mut items, diagnostic.toJson());
+      }
+
+      lspPut(mut fields, "diagnostics", lspArray(move items));
+    }
+
+    if (this.edit is .Some(edit)) {
+      lspPut(mut fields, "edit", edit.toJson());
+    }
+
+    if (this.isPreferred is .Some(preferred)) {
+      lspPut(mut fields, "isPreferred", lspFlag(preferred));
+    }
+
+    return lspObject(move fields);
+  }
+}
+
+impl LspMarkupContent = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    lspPut(mut fields, "kind", lspText(this.kind));
+    lspPut(mut fields, "value", lspText(this.value));
+    return lspObject(move fields);
+  }
+}
+
+impl LspHover = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    lspPut(mut fields, "contents", this.contents.toJson());
+
+    if (this.range is .Some(range)) {
+      lspPut(mut fields, "range", range.toJson());
+    }
+
+    return lspObject(move fields);
+  }
+}
+
+impl LspInlayHintKind = {
+  let toJson(this): Json {
+    match (this) {
+      | Type      => { return lspNumber(1); }
+      | Parameter => { return lspNumber(2); }
+    };
+  }
+}
+
+impl LspInlayHint = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    lspPut(mut fields, "position", this.position.toJson());
+    lspPut(mut fields, "label", lspText(this.label));
+
+    if (this.kind is .Some(kind)) {
+      lspPut(mut fields, "kind", kind.toJson());
+    }
+
+    if (this.tooltip is .Some(tooltip)) {
+      lspPut(mut fields, "tooltip", lspText(tooltip));
+    }
+
+    if (this.paddingLeft is .Some(padding)) {
+      lspPut(mut fields, "paddingLeft", lspFlag(padding));
+    }
+
+    return lspObject(move fields);
+  }
+}
+
+impl LspSemanticTokens = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+
+    if (this.resultId is .Some(id)) {
+      lspPut(mut fields, "resultId", lspText(id));
+    }
+
+    let mut data: Vec<Json> = Vec.new();
+
+    for (let token in this.data) {
+      Vec.push(mut data, lspNumber(token.deltaLine));
+      Vec.push(mut data, lspNumber(token.deltaStart));
+      Vec.push(mut data, lspNumber(token.length));
+      Vec.push(mut data, lspNumber(token.tokenType));
+      Vec.push(mut data, lspNumber(token.tokenModifiersBitset));
+    }
+
+    lspPut(mut fields, "data", lspArray(move data));
+    return lspObject(move fields);
+  }
+}
+
+let textArray(values: Vec<String>): Json {
+  let mut items: Vec<Json> = Vec.new();
+
+  for (let value in values) {
+    Vec.push(mut items, lspText(value));
+  }
+
+  return lspArray(move items);
+}
+
+impl LspSemanticTokensLegend = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    lspPut(mut fields, "tokenTypes", textArray(this.tokenTypes));
+    lspPut(mut fields, "tokenModifiers", textArray(this.tokenModifiers));
+    return lspObject(move fields);
+  }
+}
+
+impl LspCompletionItemKind = {
+  let toJson(this): Json {
+    match (this) {
+      | Method     => { return lspNumber(2); }
+      | Function   => { return lspNumber(3); }
+      | Field      => { return lspNumber(5); }
+      | Variable   => { return lspNumber(6); }
+      | Interface  => { return lspNumber(8); }
+      | EnumMember => { return lspNumber(20); }
+      | Constant   => { return lspNumber(21); }
+      | Struct     => { return lspNumber(22); }
+    };
+  }
+}
+
+impl LspCompletionItem = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    lspPut(mut fields, "label", lspText(this.label));
+
+    if (this.kind is .Some(kind)) {
+      lspPut(mut fields, "kind", kind.toJson());
+    }
+
+    if (this.detail is .Some(detail)) {
+      lspPut(mut fields, "detail", lspText(detail));
+    }
+
+    return lspObject(move fields);
+  }
+}
+
+impl LspParameterInformation = {
+  let toJson(this): Json {
+    let mut label: Vec<Json> = Vec.new();
+    Vec.push(mut label, lspNumber(this.start));
+    Vec.push(mut label, lspNumber(this.end));
+    let mut fields: Vec<JsonField> = Vec.new();
+    lspPut(mut fields, "label", lspArray(move label));
+    return lspObject(move fields);
+  }
+}
+
+impl LspSignatureInformation = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    lspPut(mut fields, "label", lspText(this.label));
+
+    if (this.parameters is .Some(parameters)) {
+      let mut items: Vec<Json> = Vec.new();
+
+      for (let parameter in parameters) {
+        Vec.push(mut items, parameter.toJson());
+      }
+
+      lspPut(mut fields, "parameters", lspArray(move items));
+    }
+
+    return lspObject(move fields);
+  }
+}
+
+impl LspSignatureHelp = {
+  let toJson(this): Json {
+    let mut signatures: Vec<Json> = Vec.new();
+
+    for (let signature in this.signatures) {
+      Vec.push(mut signatures, signature.toJson());
+    }
+
+    let mut fields: Vec<JsonField> = Vec.new();
+    lspPut(mut fields, "signatures", lspArray(move signatures));
+
+    if (this.activeSignature is .Some(active)) {
+      lspPut(mut fields, "activeSignature", lspNumber(active));
+    }
+
+    if (this.activeParameter is .Some(active)) {
+      lspPut(mut fields, "activeParameter", lspNumber(active));
+    }
+
+    return lspObject(move fields);
+  }
+}
+
+impl LspSymbolKind = {
+  let toJson(this): Json {
+    match (this) {
+      | Method     => { return lspNumber(6); }
+      | Field      => { return lspNumber(8); }
+      | Interface  => { return lspNumber(11); }
+      | Function   => { return lspNumber(12); }
+      | Variable   => { return lspNumber(13); }
+      | Constant   => { return lspNumber(14); }
+      | EnumMember => { return lspNumber(22); }
+      | Struct     => { return lspNumber(23); }
+    };
+  }
+}
+
+impl LspDocumentSymbol = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    lspPut(mut fields, "name", lspText(this.name));
+
+    if (this.detail is .Some(detail)) {
+      lspPut(mut fields, "detail", lspText(detail));
+    }
+
+    lspPut(mut fields, "kind", this.kind.toJson());
+    lspPut(mut fields, "range", this.range.toJson());
+    lspPut(mut fields, "selectionRange", this.selectionRange.toJson());
+    return lspObject(move fields);
+  }
+}
+
+impl LspSymbolInformation = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    lspPut(mut fields, "name", lspText(this.name));
+    lspPut(mut fields, "kind", this.kind.toJson());
+    lspPut(mut fields, "location", this.location.toJson());
+
+    if (this.containerName is .Some(container)) {
+      lspPut(mut fields, "containerName", lspText(container));
+    }
+
+    return lspObject(move fields);
+  }
+}
+
+impl LspMessageType = {
+  let toJson(this): Json {
+    match (this) {
+      | Error   => { return lspNumber(1); }
+      | Warning => { return lspNumber(2); }
+      | Info    => { return lspNumber(3); }
+      | Log     => { return lspNumber(4); }
+    };
+  }
+}
+
+impl LspLogMessageParams = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    lspPut(mut fields, "type", this.typ.toJson());
+    lspPut(mut fields, "message", lspText(this.message));
+    return lspObject(move fields);
+  }
+}
+
+impl LspInitializeParams = {
+  let fromJson(value: Json): Result<LspInitializeParams, String> {
+    structOf(value, "InitializeParams") |> try;
+    let capabilities = required(value, "capabilities") |> try;
+    structOf(capabilities, "ClientCapabilities") |> try;
+    let mut encodings: Option<Vec<String>> = Option.None;
+
+    if (optional(capabilities, "general") is .Some(general)) {
+      if (optional(general, "positionEncodings") is .Some(offered)) {
+        let .Array { items } = offered else {
+          return Result.Err(invalidType(offered, "a sequence"));
+        };
+
+        let mut kinds: Vec<String> = Vec.new();
+
+        for (let item in items) {
+          let .Some(kind) = item.asText() else {
+            return Result.Err(invalidType(item, "a string"));
+          };
+
+          Vec.push(mut kinds, String.from(kind));
+        }
+
+        encodings = Option.Some { value: kinds };
+      }
+    }
+
+    let mut refreshes: Option<bool> = Option.None;
+
+    if (optional(capabilities, "workspace") is .Some(workspace)) {
+      if (optional(workspace, "inlayHint") is .Some(hints)) {
+        if (optional(hints, "refreshSupport") is .Some(support)) {
+          let .Some(flag) = support.asBool() else {
+            return Result.Err(invalidType(support, "a boolean"));
+          };
+
+          refreshes = Option.Some { value: flag };
+        }
+      }
+    }
+
+    return Result.Ok(LspInitializeParams {
+      positionEncodings: encodings;
+      inlayHintRefreshSupport: refreshes;
+      initializationOptions: optional(value, "initializationOptions");
+    });
+  }
+}
+
+impl LspTextDocumentPositionParams = {
+  let fromJson(value: Json): Result<LspTextDocumentPositionParams, String> {
+    structOf(value, "TextDocumentPositionParams") |> try;
+    let uri = documentUri(value) |> try;
+    let positionJson = required(value, "position") |> try;
+    let position = LspPosition.fromJson(positionJson) |> try;
+    return Result.Ok(LspTextDocumentPositionParams { uri: uri; position: position });
+  }
+}
+
+impl LspReferenceParams = {
+  let fromJson(value: Json): Result<LspReferenceParams, String> {
+    let position = LspTextDocumentPositionParams.fromJson(value) |> try;
+    let context = required(value, "context") |> try;
+    structOf(context, "ReferenceContext") |> try;
+    let includeDeclaration = readBool(context, "includeDeclaration") |> try;
+
+    return Result.Ok(LspReferenceParams {
+      position: position;
+      includeDeclaration: includeDeclaration;
+    });
+  }
+}
+
+impl LspRenameParams = {
+  let fromJson(value: Json): Result<LspRenameParams, String> {
+    let position = LspTextDocumentPositionParams.fromJson(value) |> try;
+    let newName = readString(value, "newName") |> try;
+    return Result.Ok(LspRenameParams { position: position; newName: newName });
+  }
+}
+
+impl LspDocumentParams = {
+  let fromJson(value: Json): Result<LspDocumentParams, String> {
+    structOf(value, "TextDocumentParams") |> try;
+    let uri = documentUri(value) |> try;
+    return Result.Ok(LspDocumentParams { uri: uri });
+  }
+
+  let formattingFromJson(value: Json): Result<LspDocumentParams, String> {
+    structOf(value, "DocumentFormattingParams") |> try;
+    let uri = documentUri(value) |> try;
+    let options = required(value, "options") |> try;
+    structOf(options, "FormattingOptions") |> try;
+    readU32(options, "tabSize") |> try;
+    readBool(options, "insertSpaces") |> try;
+    return Result.Ok(LspDocumentParams { uri: uri });
+  }
+}
+
+impl LspRangeParams = {
+  let codeActionFromJson(value: Json): Result<LspRangeParams, String> {
+    structOf(value, "CodeActionParams") |> try;
+    let uri = documentUri(value) |> try;
+    let rangeJson = required(value, "range") |> try;
+    let range = LspRange.fromJson(rangeJson) |> try;
+    let context = required(value, "context") |> try;
+    structOf(context, "CodeActionContext") |> try;
+    let diagnostics = required(context, "diagnostics") |> try;
+
+    if (diagnostics is .Array { items }) {
+      return Result.Ok(LspRangeParams { uri: uri; range: range });
+    }
+
+    return Result.Err(invalidType(diagnostics, "a sequence"));
+  }
+
+  let inlayHintFromJson(value: Json): Result<LspRangeParams, String> {
+    structOf(value, "InlayHintParams") |> try;
+    let uri = documentUri(value) |> try;
+    let rangeJson = required(value, "range") |> try;
+    let range = LspRange.fromJson(rangeJson) |> try;
+    return Result.Ok(LspRangeParams { uri: uri; range: range });
+  }
+}
+
+impl LspWorkspaceSymbolParams = {
+  let fromJson(value: Json): Result<LspWorkspaceSymbolParams, String> {
+    structOf(value, "WorkspaceSymbolParams") |> try;
+    let query = readString(value, "query") |> try;
+    return Result.Ok(LspWorkspaceSymbolParams { query: query });
+  }
+}
+
+impl LspDidOpenParams = {
+  let fromJson(value: Json): Result<LspDidOpenParams, String> {
+    structOf(value, "DidOpenTextDocumentParams") |> try;
+    let document = required(value, "textDocument") |> try;
+    structOf(document, "TextDocumentItem") |> try;
+    let uri = readString(document, "uri") |> try;
+    readString(document, "languageId") |> try;
+    readI32(document, "version") |> try;
+    let text = readString(document, "text") |> try;
+    return Result.Ok(LspDidOpenParams { uri: uri; text: text });
+  }
+}
+
+impl LspDidChangeParams = {
+  let fromJson(value: Json): Result<LspDidChangeParams, String> {
+    structOf(value, "DidChangeTextDocumentParams") |> try;
+    let document = required(value, "textDocument") |> try;
+    structOf(document, "VersionedTextDocumentIdentifier") |> try;
+    let uri = readString(document, "uri") |> try;
+    readI32(document, "version") |> try;
+    let contentChanges = required(value, "contentChanges") |> try;
+
+    let .Array { items } = contentChanges else {
+      return Result.Err(invalidType(contentChanges, "a sequence"));
+    };
+
+    let mut changes: Vec<String> = Vec.new();
+
+    for (let change in items) {
+      structOf(change, "TextDocumentContentChangeEvent") |> try;
+      Vec.push(mut changes, readString(change, "text") |> try);
+    }
+
+    return Result.Ok(LspDidChangeParams { uri: uri; changes: changes });
+  }
+}

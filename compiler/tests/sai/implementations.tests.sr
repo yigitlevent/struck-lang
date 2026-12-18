@@ -1,0 +1,118 @@
+import driver:test_helpers(freshRoot, writeFile);
+import sai:test_helpers(assertAbout, at, call, jsonText, lenAt, readAt, saiAt, sameJson, textAt);
+
+
+// `symbol.implementations` (04 §11.03.15).
+
+// `Shape` with three impls in `main`, one of them generic, and one in
+// `geo`; only `Circle` writes the default `twice`.
+let mainTypes(): str {
+  return "trait Shape = \{\nlet area(this): f64;\nlet twice(this): f64 \{ return this.area() * 2.0; }\n}\ntype Circle = \{ r: f64; }\nimpl Circle = \{ when Shape; }\ntype Square = \{ side: f64; }\nimpl Square = \{ when Shape; }\ntype Pair<T> = \{ a: T; b: T; }\nimpl<T: Copy> Pair<T> = \{ when Shape; }\n";
+}
+
+let mainCode(): str {
+  return "impl Circle = \{\nwhen Shape \{\nlet area(this) \{ return this.r * this.r * 3.0; }\nlet twice(this) \{ return this.area() + this.area(); }\n}\n}\nimpl Square = \{\nwhen Shape \{\nlet area(this) \{ return this.side * this.side; }\n}\n}\nimpl<T: Copy> Pair<T> = \{\nwhen Shape \{\nlet area(this) \{ return 1.0; }\n}\n}\nlet main(): i32 \{ return 0; }\n";
+}
+
+let geoTypes(): str { return "type Hexagon = \{ side: f64; }\nimpl Hexagon = \{ when Shape; }\n"; }
+
+let geoCode(): str {
+  return "impl Hexagon = \{\nwhen Shape \{\nlet area(this) \{ return this.side * 2.6; }\n}\n}\n";
+}
+
+let shapesProject(): String {
+  let root = freshRoot("sai-implementations");
+  writeFile(root, "types/main.srd", mainTypes());
+  writeFile(root, "src/main.sr", mainCode());
+  writeFile(root, "types/geo.srd", geoTypes());
+  writeFile(root, "src/geo.sr", geoCode());
+  return root;
+}
+
+let queryImplementations(sai: Sai, name: str, kind: str): Json {
+  return call(sai, "symbol.implementations", "\{\"symbol\": \{\"module\": \"main\", \"name\": \"{name}\", \"kind\": \"{kind}\"}}");
+}
+
+// Each implementation as `type|text at its range|path|inherited`, one per
+// line.
+let listed(root: str, result: Json): String {
+  let mut text = String.new();
+  let count = lenAt(result, "implementations");
+  let mut index: usize = 0;
+
+  while (index < count) {
+    let path = textAt(result, "implementations.{index}.range.path");
+    let file = readAt(root, path);
+    let start = usize.fromLossy(Option.unwrap(at(result, "implementations.{index}.range.start_byte").asU64()));
+    let end = usize.fromLossy(Option.unwrap(at(result, "implementations.{index}.range.end_byte").asU64()));
+    let typeName = textAt(result, "implementations.{index}.type");
+    let covered = Option.unwrap(file.slice(start, end));
+    let inherited = Option.unwrap(at(result, "implementations.{index}.inherited").asBool());
+    String.push(mut text, "{typeName}|{covered}|{path}|{inherited}\n");
+    index = index + 1;
+  }
+
+  return text;
+}
+
+// A trait's impls, each at the trait its `.srd` section names, by path and
+// position (04 §11.03.15).
+test "acceptsTheImplsOfATraitInTwoModules" {
+  let root = shapesProject();
+  let sai = saiAt(root);
+  let result = queryImplementations(sai, "Shape", "trait");
+
+  assertAbout(listed(root, result)
+    == "Hexagon|Shape|types/geo.srd|false\nCircle|Shape|types/main.srd|false\nSquare|Shape|types/main.srd|false\nPair<T>|Shape|types/main.srd|false\n", result);
+}
+
+// A trait's method: the method in each impl that writes it, and the impl
+// itself where it inherits the default.
+test "acceptsAMethodWrittenInOneImplAndInheritedInOthers" {
+  let root = shapesProject();
+  let sai = saiAt(root);
+  let twice = queryImplementations(sai, "Shape.twice", "method");
+
+  assertAbout(listed(root, twice)
+    == "Circle|twice|src/main.sr|false\nHexagon|Shape|types/geo.srd|true\nSquare|Shape|types/main.srd|true\nPair<T>|Shape|types/main.srd|true\n", twice);
+
+  let area = queryImplementations(sai, "Shape.area", "method");
+
+  assertAbout(listed(root, area)
+    == "Hexagon|area|src/geo.sr|false\nCircle|area|src/main.sr|false\nSquare|area|src/main.sr|false\nPair<T>|area|src/main.sr|false\n", area);
+}
+
+// Anything but a trait or a trait's method has no implementations.
+test "acceptsNoImplementationsOfATypeOrItsMethod" {
+  let root = shapesProject();
+  let sai = saiAt(root);
+
+  let asked: Array<(str, str), 4> = [
+    ("Circle", "type"),
+    ("Circle.area", "method"),
+    ("Shape.perimeter", "method"),
+    ("Missing", "trait"),
+  ];
+
+  for (let (name, kind) in asked) {
+    let result = queryImplementations(sai, name, kind);
+    assertAbout(sameJson(result, "implementations", "[]"), result);
+  }
+}
+
+// `symbol.at` on a trait's method gives the trait's method, which
+// `symbol.implementations` takes (04 §11.03.15).
+test "acceptsSymbolAtATraitMethod" {
+  let root = shapesProject();
+  let sai = saiAt(root);
+  let words: Array<str, 2> = ["area", "twice"];
+
+  for (let word in words) {
+    let offset = Option.unwrap(mainTypes().find(word));
+    let found = call(sai, "symbol.at", "\{\"path\": \"types/main.srd\", \"offset\": {offset}}");
+    let name = jsonText("Shape.{word}");
+
+    assertAbout(textAt(found, "target.kind") == "method"
+      && sameJson(found, "target.symbol", "\{\"module\": \"main\", \"name\": {name}, \"kind\": \"method\"}"), found);
+  }
+}

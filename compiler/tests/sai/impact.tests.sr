@@ -1,0 +1,199 @@
+import driver:test_helpers(freshRoot, writeFile);
+import sai:test_helpers(at, call, callError, callErrorText, canonicalAt, canonicalOf, jsonText, lenAt, saiAt, saiProject, textAt);
+
+
+// `change.analyze`'s impact: what depends on each changed symbol
+// (05 §13.07 "Impact").
+
+let shapes(): str {
+  return "export let origin(): Point \{ return Point \{ x: 0; y: 0; }; }\nexport let norm(p: Point): i32 \{ return p.x + p.y; }\n";
+}
+
+let mainSource(): str {
+  return "import shapes(origin, norm);\nlet main(): i32 \{ return twice(); }\nlet twice(): i32 \{ return norm(origin()) * 2; }\n";
+}
+
+// `main` calls `twice`, which calls `shapes`' `norm` and `origin`, which
+// use the type `Point`; a test calls `twice`. Its root.
+let impactProject(): String {
+  let root = freshRoot("sai-impact");
+  writeFile(root, "types/shapes.srd", "type Point = \{ x: i32; y: i32; }\n");
+  writeFile(root, "src/shapes.sr", shapes());
+  writeFile(root, "src/main.sr", mainSource());
+  writeFile(root, "tests/main.tests.sr", "test \"twice\" \{\n    assert(twice() == 0);\n}\n");
+  return root;
+}
+
+let symbol(module: str, name: str, kind: str): String {
+  return "\{\"module\": \"{module}\", \"name\": \"{name}\", \"kind\": \"{kind}\"}";
+}
+
+// The impact of `name` in `result`.
+let impactOf(result: Json, name: str): Json {
+  let count = lenAt(result, "impact");
+  let mut index: usize = 0;
+
+  while (index < count) {
+    if (textAt(result, "impact.{index}.symbol.name") == name) {
+      return at(result, "impact.{index}");
+    }
+
+    index = index + 1;
+  }
+
+  panic("the impact of {name}");
+}
+
+// Each entry's `name`, joined with `|`.
+let names(value: Json, list: str): String {
+  let count = lenAt(value, list);
+  let mut found = String.new();
+  let mut index: usize = 0;
+
+  while (index < count) {
+    if (index > 0) {
+      String.push(mut found, "|");
+    }
+
+    String.push(mut found, textAt(value, "{list}.{index}.name"));
+    index = index + 1;
+  }
+
+  return found;
+}
+
+// Whether `name` is one of the `|`-joined `list`.
+let listed(list: str, name: str): bool {
+  for (let item in list.split("|")) {
+    if (item == name) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// Whether one of the references of `references` has the range `range`.
+let referencesRange(references: Json, range: Json): bool {
+  let wanted = canonicalAt(range, "");
+  let count = lenAt(references, "references");
+  let mut index: usize = 0;
+
+  while (index < count) {
+    if (canonicalAt(references, "references.{index}.range") == wanted) {
+      return true;
+    }
+
+    index = index + 1;
+  }
+
+  return false;
+}
+
+test "acceptsTheCallSitesOfAChangedFunction" {
+  let root = impactProject();
+  let sai = saiAt(root);
+  let base = jsonText(shapes().replace("export let norm", "let norm"));
+  let result = call(sai, "change.analyze", "\{\"base\": \{\"sources\": [\{\"path\": \"src/shapes.sr\", \"source\": {base}}]}}");
+  let impact = impactOf(result, "norm");
+  assert(lenAt(impact, "call_sites") == 1);
+  assert(textAt(impact, "call_sites.0.path") == "src/main.sr");
+  let start = Option.unwrap(at(impact, "call_sites.0.start_byte").asU64());
+  let end = Option.unwrap(at(impact, "call_sites.0.end_byte").asU64());
+  assert(Option.unwrap(mainSource().slice(usize.fromLossy(start), usize.fromLossy(end))) == "norm");
+  // Each call site is one `symbol.references` finds.
+  let references = call(sai, "symbol.references", "\{\"path\": \"src/main.sr\", \"offset\": {start}}");
+  assert(referencesRange(references, at(impact, "call_sites.0")));
+  let symbols = names(impact, "symbols");
+  assert(listed(symbols, "twice"));
+  assert(listed(symbols, "main"));
+}
+
+test "acceptsTheModulesReachedThroughAType" {
+  let root = impactProject();
+  let point = symbol("shapes", "Point", "type");
+  let result = call(saiAt(root), "change.analyze", "\{\"symbols\": [{point}]}");
+  let impact = impactOf(result, "Point");
+  assert(canonicalAt(impact, "modules") == canonicalOf("[\"main\", \"shapes\", \"test:main\"]"));
+  assert(names(impact, "interfaces") == "norm|origin");
+}
+
+test "acceptsTheTestsThatReachAChangedFunction" {
+  let root = impactProject();
+  let norm = symbol("shapes", "norm", "function");
+  let result = call(saiAt(root), "change.analyze", "\{\"symbols\": [{norm}]}");
+  let impact = impactOf(result, "norm");
+
+  assert(canonicalAt(impact, "tests")
+    == canonicalOf("[\{\"module\": \"test:main\", \"name\": \"twice\"}]"));
+}
+
+test "acceptsImpactWithoutABase" {
+  let root = impactProject();
+  let twice = symbol("main", "twice", "function");
+  let result = call(saiAt(root), "change.analyze", "\{\"symbols\": [{twice}]}");
+  assert(canonicalAt(result, "changes") == "[]");
+  let impact = impactOf(result, "twice");
+  assert(names(impact, "symbols") == "main");
+  assert(canonicalAt(impact, "interfaces") == "[]");
+}
+
+test "acceptsTheInstantiationsOfAGenericFunction" {
+  let root = saiProject("", "let first<T>(a: T, b: T): T \{ return a; }\nlet main(): i32 \{ return first(1, 2); }\n");
+  let first = symbol("main", "first", "function");
+  let result = call(saiAt(root), "change.analyze", "\{\"symbols\": [{first}]}");
+  let impact = impactOf(result, "first");
+  assert(canonicalAt(impact, "instantiations") == canonicalOf("[\"first<i32>\"]"));
+}
+
+test "acceptsBoundedImpactWithAContinuation" {
+  let root = impactProject();
+  let norm = symbol("shapes", "norm", "function");
+  let point = symbol("shapes", "Point", "type");
+  let result = call(saiAt(root), "change.analyze", "\{\"symbols\": [{norm}, {point}], \"output_budget\": \{\"max_items\": 1}}");
+  assert(lenAt(result, "impact") == 1);
+  assert(Option.isSome(at(result, "meta.continuation").asText()));
+}
+
+test "rejectsNeitherABaseNorSymbols" {
+  let root = impactProject();
+  let error = callError(saiAt(root), "change.analyze", "\{}");
+  assert(error is .InvalidParams { message: _ });
+}
+
+test "rejectsAnUnknownSymbol" {
+  let root = impactProject();
+  let nowhere = symbol("main", "nowhere", "function");
+  let error = callError(saiAt(root), "change.analyze", "\{\"symbols\": [{nowhere}]}");
+  assert(error is .Operation { error: _ });
+  assert(callErrorText(error) == "symbol.not_found");
+}
+
+test "acceptsOnlyCallSitesThatSymbolReferencesFinds" {
+  let root = impactProject();
+  let sai = saiAt(root);
+  let point = symbol("shapes", "Point", "type");
+  let norm = symbol("shapes", "norm", "function");
+  let origin = symbol("shapes", "origin", "function");
+  let twice = symbol("main", "twice", "function");
+  let result = call(sai, "change.analyze", "\{\"symbols\": [{point}, {norm}, {origin}, {twice}]}");
+  let impacts = lenAt(result, "impact");
+  let mut index: usize = 0;
+
+  while (index < impacts) {
+    let impact = at(result, "impact.{index}");
+    let sites = lenAt(impact, "call_sites");
+    let mut site: usize = 0;
+
+    while (site < sites) {
+      let path = jsonText(textAt(impact, "call_sites.{site}.path"));
+      let start = Option.unwrap(at(impact, "call_sites.{site}.start_byte").asU64());
+      let references = call(sai, "symbol.references", "\{\"path\": {path}, \"offset\": {start}}");
+      assert(canonicalAt(references, "target.symbol") == canonicalAt(impact, "symbol"));
+      assert(referencesRange(references, at(impact, "call_sites.{site}")));
+      site = site + 1;
+    }
+
+    index = index + 1;
+  }
+}

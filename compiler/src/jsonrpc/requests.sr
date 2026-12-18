@@ -1,0 +1,144 @@
+import jsonrpc:responses(internalError, invalidParams, invalidRequest, jsonrpcVersion, methodNotFound, saiError, successResponse);
+import sai:json(copyJson);
+
+
+export let handleMessage(move message: Json, sai: Sai): Option<Json> {
+  if (message is .Array { items }) {
+    if (Vec.len(items) == 0) {
+      return Option.Some { value: invalidRequest() };
+    }
+
+    let mut responses: Vec<Json> = Vec.new();
+
+    for (let request in items) {
+      let answer = handleRequest(copyJson(request), sai);
+
+      if (Option.isSome(answer)) {
+        Vec.push(mut responses, Option.unwrap(move answer));
+      }
+    }
+
+    if (Vec.len(responses) == 0) {
+      return Option.None;
+    }
+
+    return Option.Some { value: Json.Array { items: responses } };
+  }
+
+  return handleRequest(move message, sai);
+}
+
+let isObject(value: Json): bool {
+  if (value is .Object { fields }) {
+    return true;
+  }
+
+  return false;
+}
+
+// A request id: null, a string or a number.
+let isValidId(id: Json): bool {
+  return match (id) {
+    | Null                     => { true }
+    | .Bool { value: stated }  => { false }
+    | .Int { value: stated }   => { true }
+    | .UInt { value: stated }  => { true }
+    | .Float { value: stated } => { true }
+    | .Text { value: stated }  => { true }
+    | .Array { items }         => { false }
+    | .Object { fields }       => { false }
+  };
+}
+
+// The text of the field `key`, when it is a string.
+let textField(request: Json, key: str): Option<String> {
+  let found = request.get(key);
+
+  if (found is .Some(stated)) {
+    if (stated.asText() is .Some(written)) {
+      return Option.Some { value: String.from(written) };
+    }
+  }
+
+  return Option.None;
+}
+
+let failureResponse(move id: Option<Json>, move failure: SaiCallError): Json {
+  match (failure) {
+    | MethodNotFound             => { return methodNotFound(move id); }
+    | .InvalidParams { message } => { return invalidParams(move id, move message); }
+    | .Operation { error }       => { return saiError(move id, error); }
+    | .Internal { message }      => { return internalError(move id, move message); }
+  };
+}
+
+export let handleRequest(move request: Json, sai: Sai): Option<Json> {
+  if (!isObject(request)) {
+    return Option.Some { value: invalidRequest() };
+  }
+
+  let mut id: Option<Json> = Option.None;
+  let givenId = request.get("id");
+
+  if (givenId is .Some(stated)) {
+    id = Option.Some { value: copyJson(stated) };
+  }
+
+  let notification = Option.isNone(id);
+  let mut validId = true;
+
+  if (id is .Some(stated)) {
+    validId = isValidId(stated);
+  }
+
+  let version = textField(request, "jsonrpc");
+
+  let versionMatches = if (version is .Some(written)) {
+    written == jsonrpcVersion()
+  }
+  else {
+    false
+  };
+
+  let method = textField(request, "method");
+
+  if (!versionMatches || Option.isNone(method) || !validId) {
+    return Option.Some { value: invalidRequest() };
+  }
+
+  let mut params = Json.Object { fields: Vec.new() };
+  let givenParams = request.get("params");
+
+  if (givenParams is .Some(stated)) {
+    if (isObject(stated)) {
+      params = copyJson(stated);
+    }
+    else {
+      if (notification) {
+        return Option.None;
+      }
+
+      return Option.Some {
+        value: invalidParams(move id, String.from("SAI parameters must be a named object"));
+      };
+    }
+  }
+
+  let name = Option.unwrapOr(move method, String.new());
+  let outcome = sai.dispatch(name, move params);
+
+  if (notification) {
+    return Option.None;
+  }
+
+  let response = match (outcome) {
+    | Ok { value: result } => {
+        successResponse(Option.unwrapOr(move id, Json.Null), move result)
+      }
+    | Err { error: failure } => {
+        failureResponse(move id, move failure)
+      }
+  };
+
+  return Option.Some { value: response };
+}

@@ -1,0 +1,1420 @@
+// The language server: an LSP adapter over SAI, started by `struck
+// --lsp`. It translates LSP messages into SAI calls and SAI results into
+// LSP messages; it holds no model of its own. Anything an editor shows that
+// SAI can't answer is added to SAI first.
+
+import lsp:diagnostics(convert, fileOf, isPreludeFolder, preludeParts, preludePlace, projectRoot);
+import lsp:inlay_hints(encode as encodeHints);
+import lsp:navigate(definition, hover);
+import lsp:position(offsetOf, positionOf);
+import lsp:protocol(copyDiagnostic, copyJson, lspArray, lspFlag, lspNumber, lspObject, lspPut, lspText);
+import lsp:semantic_tokens(encode as encodeTokens, legend);
+import lsp:transport(copyRequestId);
+import lsp:uri(filePath, fileUri);
+import project:packages(compilerVersion);
+import sai(saiError);
+import sai:rename(invalidName);
+
+
+// A copy of a document's place.
+let copyPlace(place: Option<(String, String)>): Option<(String, String)> {
+  if (place is .Some(pair)) {
+    if (pair is (root, path)) {
+      return Option.Some { value: (root.clone(), path.clone()) };
+    }
+  }
+
+  return Option.None;
+}
+
+// The JSON array of the items' `toJson`.
+let locationsJson(locations: Vec<LspLocation>): Json {
+  let mut items: Vec<Json> = Vec.new();
+
+  for (let location in locations) {
+    Vec.push(mut items, location.toJson());
+  }
+
+  return lspArray(move items);
+}
+
+let editsJson(edits: Vec<LspTextEdit>): Json {
+  let mut items: Vec<Json> = Vec.new();
+
+  for (let edit in edits) {
+    Vec.push(mut items, edit.toJson());
+  }
+
+  return lspArray(move items);
+}
+
+// `edit` added to the edits of `uri`.
+let addEdit(mut changes: OrderedMap<String, Vec<LspTextEdit>>, uri: str, move edit: LspTextEdit): unit {
+  let mut edits = OrderedMap.remove(mut changes, String.from(uri)) |> Option.unwrapOr(Vec.new());
+  Vec.push(mut edits, move edit);
+  OrderedMap.insert(mut changes, String.from(uri), move edits);
+}
+
+// The edit of `range` to `replacement`, when the texts can place it.
+let addRangeEdit(mut changes: OrderedMap<String, Vec<LspTextEdit>>, mut texts: Texts, range: SourceRange, replacement: str, encoding: Encoding): unit {
+  let .Some(found) = texts.range(range, encoding) else { return; };
+
+  let (uri, place) = found;
+  addEdit(mut changes, uri, LspTextEdit { range: place; newText: String.from(replacement) });
+}
+
+// The locations of `ranges` the texts can place.
+let locationsAt(mut texts: Texts, ranges: Vec<SourceRange>, encoding: Encoding): Vec<LspLocation> {
+  let mut locations: Vec<LspLocation> = Vec.new();
+
+  for (let range in ranges) {
+    if (texts.range(range, encoding) is .Some(found)) {
+      if (found is (uri, place)) {
+        Vec.push(mut locations, LspLocation { uri: uri.clone(); range: place });
+      }
+    }
+  }
+
+  return locations;
+}
+
+// The URI of the file at `path` in the project at `root`: the client's, for
+// an open file.
+let uriOf(uris: OrderedMap<String, String>, root: str, path: str): String {
+  if (OrderedMap.get(uris, String.from(path)) is .Some(known)) {
+    return known.clone();
+  }
+
+  return fileUri(fileOf(root, path));
+}
+
+// The edits of a repair, by URI.
+let repairEdit(repair: Repair, mut texts: Texts, uris: OrderedMap<String, String>, root: str, encoding: Encoding): LspWorkspaceEdit {
+  let mut changes: OrderedMap<String, Vec<LspTextEdit>> = OrderedMap.new();
+
+  for (let edit in repair.edits) {
+    if (texts.located(edit.range, encoding) is .Some(found)) {
+      if (found is (file, range)) {
+        let uri = uriOf(uris, root, file);
+        addEdit(mut changes, uri, LspTextEdit { range: range; newText: edit.replacement.clone() });
+      }
+    }
+  }
+
+  return LspWorkspaceEdit { changes: changes };
+}
+
+// One quick fix for each proven repair of `diagnostic`, when it is in the
+// file at `path` and meets `range` (05 §14.01.06).
+let addActions(mut actions: Vec<Json>, diagnostic: Diagnostic, mut texts: Texts, uris: OrderedMap<String, String>, root: str, path: str, range: LspRange, encoding: Encoding): unit {
+  let mut proven: usize = 0;
+
+  for (let repair in diagnostic.repairs) {
+    if (repair.certainty is .Proven) {
+      proven = proven + 1;
+    }
+  }
+
+  if (proven == 0) {
+    return;
+  }
+
+  let .Some(converted) = convert(diagnostic, mut texts, encoding) else { return; };
+
+  let (found, lsp) = converted;
+
+  if (found != path || !meets(lsp.range, range)) {
+    return;
+  }
+
+  for (let repair in diagnostic.repairs) {
+    if (repair.certainty is .Proven) {
+      let mut diagnostics: Vec<LspDiagnostic> = Vec.new();
+      Vec.push(mut diagnostics, copyDiagnostic(lsp));
+
+      let action = LspCodeAction {
+        title: repair.label.clone();
+        kind: Option.Some { value: String.from("quickfix") };
+        diagnostics: Option.Some { value: diagnostics };
+        edit: Option.Some { value: repairEdit(repair, mut texts, uris, root, encoding) };
+        isPreferred: Option.Some { value: proven == 1 };
+      };
+
+      Vec.push(mut actions, action.toJson());
+    }
+  }
+}
+
+impl Server = {
+  let new(encoding: Encoding): Server {
+    return Server {
+      encoding: encoding;
+      documents: OrderedMap.new();
+      sessions: OrderedMap.new();
+      dirty: OrderedSet.new();
+      published: OrderedMap.new();
+      logs: Vec.new();
+      checks: 0;
+      hintSettings: HintSettings.defaultSettings();
+      hintsChanged: false;
+    };
+  }
+
+  let text(this, uri: str): Option<String> {
+    if (OrderedMap.get(this.documents, String.from(uri)) is .Some(document)) {
+      return Option.Some { value: document.text.clone() };
+    }
+
+    return Option.None;
+  }
+
+  let checks(this): usize { return this.checks; }
+
+  let request(mut this, move request: LspRequest): LspResponse {
+    let id = copyRequestId(request.id);
+    let method = request.method.clone();
+    let params = copyJson(request.params);
+
+    let answer: Result<Json, String> = if (method == "textDocument/hover") {
+      this.navigate(move params, NavigateAnswer.Hover)
+    }
+    else if (method == "textDocument/definition") {
+      this.navigate(move params, NavigateAnswer.Definition)
+    }
+    else if (method == "textDocument/references") {
+      this.references(move params)
+    }
+    else if (method == "textDocument/implementation") {
+      this.implementations(move params)
+    }
+    else if (method == "textDocument/rename") {
+      this.rename(move params)
+    }
+    else if (method == "textDocument/formatting") {
+      this.formatting(move params)
+    }
+    else if (method == "textDocument/completion") {
+      this.completion(move params)
+    }
+    else if (method == "textDocument/signatureHelp") {
+      this.signatureHelp(move params)
+    }
+    else if (method == "textDocument/documentSymbol") {
+      this.documentSymbols(move params)
+    }
+    else if (method == "textDocument/semanticTokens/full") {
+      this.semanticTokens(move params)
+    }
+    else if (method == "textDocument/inlayHint") {
+      this.inlayHints(move params)
+    }
+    else if (method == "workspace/symbol") {
+      this.workspaceSymbols(move params)
+    }
+    else if (method == "textDocument/codeAction") {
+      this.codeActions(move params)
+    }
+    else {
+      return LspResponse.err(move id, LspErrorCode.MethodNotFound.code(), "`{method}` isn't supported");
+    };
+
+    match (answer) {
+      | Ok { value } => {
+          return LspResponse.ok(move id, move value);
+        }
+      | Err { error } => {
+          return LspResponse.err(move id, LspErrorCode.InvalidParams.code(), move error);
+        }
+    };
+  }
+
+  let navigate(mut this, move params: Json, answer: NavigateAnswer): Result<Json, String> {
+    let position = LspTextDocumentPositionParams.fromJson(params) |> try;
+
+    let .Some(cursor) = this.cursor(position) else { return Result.Ok(Json.Null); };
+
+    let .Some(target) = this.target(cursor) else { return Result.Ok(Json.Null); };
+
+    let mut texts = cursor.texts();
+
+    match (answer) {
+      | Hover => {
+          return Result.Ok(hover(target, mut texts, this.encoding).toJson());
+        }
+      | Definition => {
+          if (definition(target, mut texts, this.encoding) is .Some(locations)) {
+          return Result.Ok(locationsJson(locations));
+        }
+
+          return Result.Ok(Json.Null);
+        }
+    };
+  }
+
+  let completion(mut this, move params: Json): Result<Json, String> {
+    let position = LspTextDocumentPositionParams.fromJson(params) |> try;
+
+    let .Some(cursor) = this.cursor(position) else { return Result.Ok(Json.Null); };
+
+    let request = SaiRequest.ScopeNames {
+      params: ScopeNamesParams {
+        path: cursor.path.clone();
+        offset: u32.fromLossy(cursor.offset);
+        sources: Option.Some { value: overlays(cursor.open) };
+      };
+    };
+
+    let .Ok(response) = this.callSai(cursor.root, move request) else {
+      return Result.Ok(Json.Null);
+    };
+
+    let .ScopeNames { result } = response else { return Result.Ok(Json.Null); };
+
+    let mut items: Vec<Json> = Vec.new();
+
+    for (let name in result.names) {
+      let kind: LspCompletionItemKind = match (name.kind) {
+        | Local    => { LspCompletionItemKind.Variable }
+        | Field    => { LspCompletionItemKind.Field }
+        | Method   => { LspCompletionItemKind.Method }
+        | Function => { LspCompletionItemKind.Function }
+        | Type     => { LspCompletionItemKind.Struct }
+        | Trait    => { LspCompletionItemKind.Interface }
+        | Value    => { LspCompletionItemKind.Constant }
+        | Variant  => { LspCompletionItemKind.EnumMember }
+        | Test     => { LspCompletionItemKind.Function }
+      };
+
+      let item = LspCompletionItem {
+        label: name.name.clone();
+        kind: Option.Some { value: kind };
+        detail: name.detail.clone();
+      };
+
+      Vec.push(mut items, item.toJson());
+    }
+
+    return Result.Ok(lspArray(move items));
+  }
+
+  let signatureHelp(mut this, move params: Json): Result<Json, String> {
+    let position = LspTextDocumentPositionParams.fromJson(params) |> try;
+
+    let .Some(cursor) = this.cursor(position) else { return Result.Ok(Json.Null); };
+
+    let request = SaiRequest.SignatureHelp {
+      params: SignatureHelpParams {
+        path: cursor.path.clone();
+        offset: u32.fromLossy(cursor.offset);
+        sources: Option.Some { value: overlays(cursor.open) };
+      };
+    };
+
+    let .Ok(response) = this.callSai(cursor.root, move request) else {
+      return Result.Ok(Json.Null);
+    };
+
+    let .SignatureHelp { result } = response else { return Result.Ok(Json.Null); };
+
+    let .Some(signature) = result.signature else { return Result.Ok(Json.Null); };
+
+    // Label offsets count UTF-16 code units, whatever the position
+    // encoding.
+    let mut parameters: Vec<LspParameterInformation> = Vec.new();
+
+    for (let parameter in signature.parameters) {
+      Vec.push(mut parameters, LspParameterInformation {
+        start: utf16Units(signature.label, parameter.start);
+        end: utf16Units(signature.label, parameter.end);
+      });
+    }
+
+    let mut signatures: Vec<LspSignatureInformation> = Vec.new();
+
+    Vec.push(mut signatures, LspSignatureInformation {
+      label: signature.label.clone();
+      parameters: Option.Some { value: parameters };
+    });
+
+    let help = LspSignatureHelp {
+      signatures: signatures;
+      activeSignature: Option.Some { value: 0 };
+      activeParameter: Option.Some { value: signature.activeParameter };
+    };
+
+    return Result.Ok(help.toJson());
+  }
+
+  let references(mut this, move params: Json): Result<Json, String> {
+    let read = LspReferenceParams.fromJson(params) |> try;
+
+    let .Some(cursor) = this.cursor(read.position) else { return Result.Ok(Json.Null); };
+
+    let .Some(found) = this.referencesAt(cursor) else { return Result.Ok(Json.Null); };
+
+    let mut ranges: Vec<SourceRange> = Vec.new();
+
+    for (let reference in found.references) {
+      if (read.includeDeclaration || !reference.declaration) {
+        Vec.push(mut ranges, reference.range.clone());
+      }
+    }
+
+    let mut texts = cursor.texts();
+    return Result.Ok(locationsJson(locationsAt(mut texts, ranges, this.encoding)));
+  }
+
+  let implementations(mut this, move params: Json): Result<Json, String> {
+    let position = LspTextDocumentPositionParams.fromJson(params) |> try;
+
+    let .Some(cursor) = this.cursor(position) else { return Result.Ok(Json.Null); };
+
+    let .Some(target) = this.target(cursor) else { return Result.Ok(Json.Null); };
+
+    let .Some(symbol) = target.symbol else { return Result.Ok(Json.Null); };
+
+    let request = SaiRequest.SymbolImplementations {
+      params: SymbolImplementationsParams {
+        symbol: symbol;
+        sources: Option.Some { value: overlays(cursor.open) };
+        expectedSnapshot: Option.None;
+      };
+    };
+
+    let response: SaiResponse = match (this.callSai(cursor.root, move request)) {
+      | Ok { value }  => { value }
+      | Err { error } => { return Result.Err(saiError(error)); }
+    };
+
+    let .SymbolImplementations { result } = response else { return Result.Ok(Json.Null); };
+
+    let mut ranges: Vec<SourceRange> = Vec.new();
+
+    for (let implementation in result.implementations) {
+      Vec.push(mut ranges, implementation.range.clone());
+    }
+
+    let mut texts = cursor.texts();
+    return Result.Ok(locationsJson(locationsAt(mut texts, ranges, this.encoding)));
+  }
+
+  let rename(mut this, move params: Json): Result<Json, String> {
+    let read = LspRenameParams.fromJson(params) |> try;
+
+    if (invalidName(read.newName) is .Some(reason)) {
+      return Result.Err("can't rename to `{read.newName}`: {reason}");
+    }
+
+    let .Some(cursor) = this.cursor(read.position) else { return Result.Ok(Json.Null); };
+
+    let .Some(target) = this.target(cursor) else {
+      return Result.Err(String.from("there's no name here to rename"));
+    };
+
+    let declared =
+      target.kind == SymbolAtKind.Type
+      || target.kind == SymbolAtKind.Trait
+      || target.kind == SymbolAtKind.Function
+      || target.kind == SymbolAtKind.Value;
+
+    let mut ranges: Vec<(SourceRange, String)> = Vec.new();
+
+    if (declared && Option.isSome(target.symbol)) {
+      let symbol = Option.unwrap(target.symbol.clone());
+
+      let request = SaiRequest.Rename {
+        params: RenameParams {
+          symbol: symbol;
+          newName: read.newName.clone();
+          dryRun: true;
+          sources: Option.Some { value: overlays(cursor.open) };
+          projectRoot: Option.None;
+          expectedSnapshot: Option.None;
+        };
+      };
+
+      let response: SaiResponse = match (this.callSai(cursor.root, move request)) {
+        | Ok { value }  => { value }
+        | Err { error } => { return Result.Err(saiError(error)); }
+      };
+
+      if (response is .Rename { result }) {
+        for (let edit in result.edits) {
+          Vec.push(mut ranges, (edit.range.clone(), edit.replacement.clone()));
+        }
+      }
+    }
+    else if (target.kind == SymbolAtKind.Local) {
+      if (this.referencesAt(cursor) is .Some(found)) {
+        for (let reference in found.references) {
+          Vec.push(mut ranges, (reference.range.clone(), read.newName.clone()));
+        }
+      }
+    }
+    else {
+      let named = target.kind.toJson();
+
+      let word: String = if (named.asText() is .Some(text)) {
+        String.from(text)
+      }
+      else {
+        String.new()
+      };
+
+      return Result.Err("renaming a {word} isn't supported yet");
+    }
+
+    let mut texts = cursor.texts();
+    let mut changes: OrderedMap<String, Vec<LspTextEdit>> = OrderedMap.new();
+
+    for (let entry in ranges) {
+      if (entry is (range, replacement)) {
+        addRangeEdit(mut changes, mut texts, range, replacement, this.encoding);
+      }
+    }
+
+    let edit = LspWorkspaceEdit { changes: changes };
+    return Result.Ok(edit.toJson());
+  }
+
+  let formatting(mut this, move params: Json): Result<Json, String> {
+    let read = LspDocumentParams.formattingFromJson(params) |> try;
+
+    let .Some(document) = OrderedMap.get(this.documents, read.uri.clone()) else {
+      return Result.Ok(Json.Null);
+    };
+
+    let .Some(place) = copyPlace(document.place) else { return Result.Ok(Json.Null); };
+
+    let text = document.text.clone();
+    let (root, path) = place;
+    let open = this.openIn(root);
+    // A layer file of the compiler's prelude is part of a joined text,
+    // and is formatted alone from its own text (05 §14.01.06).
+    let mut sources: Vec<SourceOverlay> = Vec.new();
+
+    if (Option.isSome(open.parts.joined(path))) {
+      Vec.push(mut sources, SourceOverlay { path: path.clone(); source: text.clone() });
+    }
+    else {
+      sources = overlays(open.texts);
+    }
+
+    let request = SaiRequest.CodeFormat {
+      params: CodeFormatParams {
+        path: Option.Some { value: path.clone() };
+        dryRun: true;
+        sources: Option.Some { value: sources };
+        projectRoot: Option.None;
+        expectedSnapshot: Option.None;
+      };
+    };
+
+    let response: SaiResponse = match (this.callSai(root, move request)) {
+      | Ok { value }  => { value }
+      | Err { error } => { return Result.Err(saiError(error)); }
+    };
+
+    let mut edits: Vec<LspTextEdit> = Vec.new();
+
+    if (response is .CodeFormat { result }) {
+      if (Vec.len(result.edits) > 0) {
+        let range = LspRange.new(LspPosition.new(0, 0), positionOf(text, String.len(text), this.encoding));
+
+        Vec.push(mut edits, LspTextEdit {
+          range: range;
+          newText: result.edits[0].replacement.clone();
+        });
+      }
+    }
+
+    return Result.Ok(editsJson(edits));
+  }
+
+  let codeActions(mut this, move params: Json): Result<Json, String> {
+    let read = LspRangeParams.codeActionFromJson(params) |> try;
+    let mut place: Option<(String, String)> = Option.None;
+
+    if (OrderedMap.get(this.documents, read.uri.clone()) is .Some(document)) {
+      place = copyPlace(document.place);
+    }
+
+    let .Some(found) = place else { return Result.Ok(Json.Null); };
+
+    let (root, path) = found;
+
+    let open = this.openIn(root);
+    let result = this.codeCheck(root, open.texts) |> try;
+    let mut texts = Texts.new(root.clone(), open.texts, open.parts);
+    let mut actions: Vec<Json> = Vec.new();
+
+    for (let diagnostic in result.diagnostics) {
+      addActions(mut actions, diagnostic, mut texts, open.uris, root, path, read.range, this.encoding);
+    }
+
+    return Result.Ok(lspArray(move actions));
+  }
+
+  let inlayHints(mut this, move params: Json): Result<Json, String> {
+    let read = LspRangeParams.inlayHintFromJson(params) |> try;
+    let settings = this.hintSettings;
+
+    if (!settings.types && !settings.chains) {
+      return Result.Ok(lspArray(Vec.new()));
+    }
+
+    let .Some(document) = OrderedMap.get(this.documents, read.uri.clone()) else {
+      return Result.Ok(Json.Null);
+    };
+
+    let .Some(place) = copyPlace(document.place) else { return Result.Ok(Json.Null); };
+
+    let text = document.text.clone();
+    let (root, written) = place;
+    let open = this.openIn(root);
+    let mut path = written.clone();
+    let mut first: usize = 0;
+
+    if (open.parts.joined(written) is .Some(joined)) {
+      if (joined is (prelude, part)) {
+        path = prelude.clone();
+        first = part.start;
+      }
+    }
+
+    let range = SourceRange {
+      path: path.clone();
+      startByte: u32.fromLossy(offsetOf(text, read.range.start, this.encoding) + first);
+      endByte: u32.fromLossy(offsetOf(text, read.range.end, this.encoding) + first);
+    };
+
+    let request = SaiRequest.HintsList {
+      params: HintsListParams {
+        path: path;
+        range: Option.Some { value: range };
+        sources: Option.Some { value: overlays(open.texts) };
+        expectedSnapshot: Option.None;
+      };
+    };
+
+    let response: SaiResponse = match (this.callSai(root, move request)) {
+      | Ok { value }  => { value }
+      | Err { error } => { return Result.Err(saiError(error)); }
+    };
+
+    let .HintsList { result } = response else { return Result.Ok(Json.Null); };
+
+    let hints = encodeHints(text, first, result.hints, settings, this.encoding);
+    let mut items: Vec<Json> = Vec.new();
+
+    for (let hint in hints) {
+      Vec.push(mut items, hint.toJson());
+    }
+
+    return Result.Ok(lspArray(move items));
+  }
+
+  let semanticTokens(mut this, move params: Json): Result<Json, String> {
+    let read = LspDocumentParams.fromJson(params) |> try;
+
+    let .Some(document) = OrderedMap.get(this.documents, read.uri.clone()) else {
+      return Result.Ok(Json.Null);
+    };
+
+    let .Some(place) = copyPlace(document.place) else { return Result.Ok(Json.Null); };
+
+    let text = document.text.clone();
+    let (root, written) = place;
+    let open = this.openIn(root);
+    let mut path = written.clone();
+    let mut first: usize = 0;
+
+    if (open.parts.joined(written) is .Some(joined)) {
+      if (joined is (prelude, part)) {
+        path = prelude.clone();
+        first = part.start;
+      }
+    }
+
+    let request = SaiRequest.TokensClassify {
+      params: TokensClassifyParams {
+        path: path;
+        sources: Option.Some { value: overlays(open.texts) };
+        expectedSnapshot: Option.None;
+      };
+    };
+
+    let response: SaiResponse = match (this.callSai(root, move request)) {
+      | Ok { value }  => { value }
+      | Err { error } => { return Result.Err(saiError(error)); }
+    };
+
+    let .TokensClassify { result } = response else { return Result.Ok(Json.Null); };
+
+    let data = encodeTokens(text, first, result.tokens, this.encoding);
+    return Result.Ok(LspSemanticTokens { resultId: Option.None; data: data } .toJson());
+  }
+
+  let documentSymbols(mut this, move params: Json): Result<Json, String> {
+    let read = LspDocumentParams.fromJson(params) |> try;
+
+    let .Some(document) = OrderedMap.get(this.documents, read.uri.clone()) else {
+      return Result.Ok(Json.Null);
+    };
+
+    let .Some(place) = copyPlace(document.place) else { return Result.Ok(Json.Null); };
+
+    let text = document.text.clone();
+    let (root, written) = place;
+    let open = this.openIn(root);
+    // A layer file of the compiler's prelude: the outline of the prelude
+    // text it is part of, cut down to the file's own bytes.
+    let mut path = written.clone();
+    let mut first: usize = 0;
+    let mut last: usize = 0;
+    let mut bounded = false;
+
+    if (open.parts.joined(written) is .Some(joined)) {
+      if (joined is (prelude, part)) {
+        path = prelude.clone();
+        first = part.start;
+        last = part.end;
+        bounded = true;
+      }
+    }
+
+    let request = SaiRequest.SymbolOutline {
+      params: SymbolOutlineParams {
+        path: path;
+        sources: Option.Some { value: overlays(open.texts) };
+      };
+    };
+
+    let response: SaiResponse = match (this.callSai(root, move request)) {
+      | Ok { value }  => { value }
+      | Err { error } => { return Result.Err(saiError(error)); }
+    };
+
+    let .SymbolOutline { result } = response else { return Result.Ok(Json.Null); };
+
+    let mut symbols: Vec<Json> = Vec.new();
+
+    for (let symbol in result.symbols) {
+      let start = usize.fromLossy(symbol.range.startByte);
+      let end = usize.fromLossy(symbol.range.endByte);
+      let inside = start >= first && (!bounded || (start < last && end <= last));
+
+      if (inside) {
+        let detail: Option<String> = if (symbol.kind == SymbolAtKind.Test) {
+          Option.Some { value: String.from("test") }
+        }
+        else {
+          Option.None
+        };
+
+        let range = LspRange.new(positionOf(text, start
+          - first, this.encoding), positionOf(text, end - first, this.encoding));
+
+        let nameStart = usize.fromLossy(symbol.nameRange.startByte) - first;
+        let nameEnd = usize.fromLossy(symbol.nameRange.endByte) - first;
+        let selection = LspRange.new(positionOf(text, nameStart, this.encoding), positionOf(text, nameEnd, this.encoding));
+
+        let converted = LspDocumentSymbol {
+          name: symbol.name.clone();
+          detail: detail;
+          kind: symbolKind(symbol.kind);
+          range: range;
+          selectionRange: selection;
+        };
+
+        Vec.push(mut symbols, converted.toJson());
+      }
+    }
+
+    return Result.Ok(lspArray(move symbols));
+  }
+
+  let workspaceSymbols(mut this, move params: Json): Result<Json, String> {
+    let read = LspWorkspaceSymbolParams.fromJson(params) |> try;
+    let mut roots: OrderedSet<String> = OrderedSet.new();
+
+    for (let document in OrderedMap.values(this.documents)) {
+      if (copyPlace(document.place) is .Some(place)) {
+        if (place is (root, path)) {
+          OrderedSet.insert(mut roots, root.clone());
+        }
+      }
+    }
+
+    let mut symbols: Vec<Json> = Vec.new();
+
+    for (let root in OrderedSet.items(roots)) {
+      let open = this.openIn(root);
+
+      let request = SaiRequest.SymbolSearch {
+        params: SymbolSearchParams {
+          query: read.query.clone();
+          limit: Option.None;
+          sources: Option.Some { value: overlays(open.texts) };
+        };
+      };
+
+      let response: SaiResponse = match (this.callSai(root, move request)) {
+        | Ok { value }  => { value }
+        | Err { error } => { return Result.Err(saiError(error)); }
+      };
+
+      if (response is .SymbolSearch { result }) {
+        let mut texts = Texts.new(root.clone(), open.texts, open.parts);
+
+        for (let symbol in result.symbols) {
+          if (texts.range(symbol.nameRange, this.encoding) is .Some(pair)) {
+            if (pair is (uri, range)) {
+              let information = LspSymbolInformation {
+                name: symbol.name.clone();
+                kind: symbolKind(symbol.kind);
+                location: LspLocation { uri: uri.clone(); range: range };
+                containerName: symbol.container.clone();
+              };
+
+              Vec.push(mut symbols, information.toJson());
+            }
+          }
+        }
+      }
+    }
+
+    return Result.Ok(lspArray(move symbols));
+  }
+
+  let cursor(this, params: LspTextDocumentPositionParams): Option<Cursor> {
+    let .Some(document) = OrderedMap.get(this.documents, params.uri.clone()) else {
+      return Option.None;
+    };
+
+    let (root, written) = copyPlace(document.place) |> try;
+    let offset = offsetOf(document.text, params.position, this.encoding);
+    let open = this.openIn(root);
+    // In a layer file of the compiler's prelude, the cursor is that far
+    // into the prelude text the file is part of.
+    let mut path = written.clone();
+    let mut at = offset;
+
+    if (open.parts.joined(written) is .Some(joined)) {
+      if (joined is (prelude, part)) {
+        path = prelude.clone();
+        at = part.start + offset;
+      }
+    }
+
+    return Option.Some {
+      value: Cursor { root: root; path: path; offset: at; open: open.texts; parts: open.parts };
+    };
+  }
+
+  let callSai(mut this, root: str, move request: SaiRequest): Result<SaiResponse, SaiCallError> {
+    if (!OrderedMap.contains(this.sessions, String.from(root))) {
+      OrderedMap.insert(mut this.sessions, String.from(root), Sai.newest(String.from(root)));
+    }
+
+    let session = Option.unwrap(OrderedMap.get(this.sessions, String.from(root)));
+    return session.call(move request);
+  }
+
+  let target(mut this, cursor: Cursor): Option<SymbolAt> {
+    let request = SaiRequest.SymbolAt {
+      params: SymbolAtParams {
+        path: cursor.path.clone();
+        offset: u32.fromLossy(cursor.offset);
+        sources: Option.Some { value: overlays(cursor.open) };
+        expectedSnapshot: Option.None;
+      };
+    };
+
+    let .Ok(response) = this.callSai(cursor.root, move request) else { return Option.None; };
+
+    let .SymbolAt { result } = response else { return Option.None; };
+
+    return result.target;
+  }
+
+  let referencesAt(mut this, cursor: Cursor): Option<SymbolReferencesResult> {
+    let request = SaiRequest.SymbolReferences {
+      params: SymbolReferencesParams {
+        path: cursor.path.clone();
+        offset: u32.fromLossy(cursor.offset);
+        sources: Option.Some { value: overlays(cursor.open) };
+        expectedSnapshot: Option.None;
+      };
+    };
+
+    let .Ok(response) = this.callSai(cursor.root, move request) else { return Option.None; };
+
+    let .SymbolReferences { result } = response else { return Option.None; };
+
+    if (Option.isNone(result.target)) {
+      return Option.None;
+    }
+
+    return Option.Some { value: result };
+  }
+
+  // For the compiler's prelude, the two prelude texts, joined from its
+  // layer files, and those files.
+  let openIn(this, root: str): Open {
+    let mut open: OrderedMap<String, String> = OrderedMap.new();
+    let mut uris: OrderedMap<String, String> = OrderedMap.new();
+
+    for (let entry in OrderedMap.entries(this.documents)) {
+      if (copyPlace(entry.value.place) is .Some(place)) {
+        if (place is (documentRoot, path)) {
+          if (documentRoot == root) {
+            OrderedMap.insert(mut open, path.clone(), entry.value.text.clone());
+            OrderedMap.insert(mut uris, path.clone(), entry.key.clone());
+          }
+        }
+      }
+    }
+
+    // The prelude is checked whole: a layer file that isn't open is read
+    // from disk, and the check is given the joined texts alone.
+    let mut parts = Parts.empty();
+
+    if (isPreludeFolder(root)) {
+      let (found, texts) = preludeParts(root, open);
+      parts = found;
+      open = texts;
+    }
+
+    return Open { texts: open; uris: uris; parts: parts };
+  }
+
+  let notification(mut this, message: LspNotification): unit {
+    let params = copyJson(message.params);
+    let method = message.method.clone();
+
+    if (method == "textDocument/didOpen") {
+      if (LspDidOpenParams.fromJson(params) is .Ok(opened)) {
+        let place = placeOf(opened.uri);
+        this.mark(place);
+
+        OrderedMap.insert(mut this.documents, opened.uri.clone(), Document {
+          text: opened.text.clone();
+          place: place;
+        });
+      }
+    }
+    else if (method == "textDocument/didChange") {
+      if (LspDidChangeParams.fromJson(params) is .Ok(changed)) {
+        // Full sync: the last change holds the whole text.
+        let count = Vec.len(changed.changes);
+
+        if (count > 0) {
+          if (OrderedMap.remove(mut this.documents, changed.uri.clone()) is .Some(document)) {
+            let place = copyPlace(document.place);
+
+            let updated = Document {
+              text: changed.changes[count - 1].clone();
+              place: copyPlace(document.place);
+            };
+
+            OrderedMap.insert(mut this.documents, changed.uri.clone(), move updated);
+            this.mark(place);
+          }
+        }
+      }
+    }
+    else if (method == "textDocument/didSave") {
+      if (LspDocumentParams.fromJson(params) is .Ok(saved)) {
+        let place = placeOf(saved.uri);
+        this.mark(place);
+      }
+    }
+    else if (method == "textDocument/didClose") {
+      if (LspDocumentParams.fromJson(params) is .Ok(closed)) {
+        if (OrderedMap.remove(mut this.documents, closed.uri.clone()) is .Some(document)) {
+          let place = copyPlace(document.place);
+          this.mark(place);
+        }
+      }
+    }
+    else if (method == "workspace/didChangeConfiguration") {
+      let before = this.hintSettings;
+      let mut struck: Json = Json.Null;
+
+      if (params.get("settings") is .Some(settings)) {
+        if (settings.get("struck") is .Some(section)) {
+          struck = copyJson(section);
+        }
+      }
+
+      this.hintSettings.update(struck);
+
+      let changed =
+        this.hintSettings.types != before.types
+        || this.hintSettings.chains != before.chains;
+
+      this.hintsChanged = this.hintsChanged || changed;
+    }
+  }
+
+  let mark(mut this, place: Option<(String, String)>): unit {
+    if (place is .Some(pair)) {
+      if (pair is (root, path)) {
+        OrderedSet.insert(mut this.dirty, root.clone());
+      }
+    }
+  }
+
+  // One `publishDiagnostics` per checked file, and any log lines.
+  let flush(mut this): Vec<LspNotification> {
+    let mut sent = Mem.replace(mut this.logs, Vec.new());
+    let dirty = Mem.replace(mut this.dirty, OrderedSet.new());
+
+    for (let root in OrderedSet.items(dirty)) {
+      this.check(root, mut sent);
+    }
+
+    return sent;
+  }
+
+  let codeCheck(mut this, root: str, open: OrderedMap<String, String>): Result<CodeCheckResult, String> {
+    let params = CodeCheckParams {
+      projectRoot: Option.None;
+      sources: Option.Some { value: overlays(open) };
+      sinceSnapshot: Option.None;
+      outputBudget: Option.Some {
+        value: OutputBudgetRequest {
+          maxBytes: Option.Some { value: 4194304 };
+          maxItems: Option.Some { value: 2000 };
+        };
+      };
+      continuation: Option.None;
+      expectedSnapshot: Option.None;
+    };
+
+    this.checks = this.checks + 1;
+
+    let response: SaiResponse = match (this.callSai(root, SaiRequest.CodeCheck {
+      params: params;
+    })) {
+      | Ok { value }  => { value }
+      | Err { error } => { return Result.Err(saiError(error)); }
+    };
+
+    let .CodeCheck { result } = response else {
+      return Result.Err(String.from("`code.check` gave another result"));
+    };
+
+    return Result.Ok(result);
+  }
+
+  let check(mut this, root: str, mut sent: Vec<LspNotification>): unit {
+    let open = this.openIn(root);
+
+    let result: CodeCheckResult = match (this.codeCheck(root, open.texts)) {
+      | Ok { value } => {
+          value
+        }
+      | Err { error } => {
+          Vec.push(mut sent, log(LspMessageType.Error, "checking {root} failed: {error}"));
+          return;
+        }
+    };
+
+    if (result.meta.truncated) {
+      Vec.push(mut sent, log(LspMessageType.Warning, "{root} has more diagnostics than one check returns; some aren't shown"));
+    }
+
+    let mut byPath: OrderedMap<String, Vec<LspDiagnostic>> = OrderedMap.new();
+
+    for (let path in result.checkedFiles) {
+      if (!path.startsWith("<")) {
+        OrderedMap.insert(mut byPath, path.clone(), Vec.new());
+      }
+    }
+
+    // Every layer file of the prelude is checked when one is open here.
+    let files = open.parts.files();
+
+    for (let path in files) {
+      if (!OrderedMap.contains(byPath, path.clone())) {
+        OrderedMap.insert(mut byPath, path.clone(), Vec.new());
+      }
+    }
+
+    let mut texts = Texts.new(String.from(root), open.texts, open.parts);
+
+    for (let diagnostic in result.diagnostics) {
+      if (convert(diagnostic, mut texts, this.encoding) is .Some(pair)) {
+        if (pair is (path, converted)) {
+          let mut list = OrderedMap.remove(mut byPath, path.clone()) |> Option.unwrapOr(Vec.new());
+          Vec.push(mut list, copyDiagnostic(converted));
+          OrderedMap.insert(mut byPath, path.clone(), move list);
+        }
+      }
+    }
+
+    let previous =
+      OrderedMap.remove(mut this.published, String.from(root))
+      |> Option.unwrapOr(OrderedSet.new());
+
+    let mut now: OrderedSet<String> = OrderedSet.new();
+
+    while (OrderedMap.len(byPath) > 0) {
+      let path = Option.unwrap(OrderedMap.first(byPath)).key.clone();
+      let list = Option.unwrap(OrderedMap.remove(mut byPath, path.clone()));
+      let uri = uriOf(open.uris, root, path);
+      Vec.push(mut sent, publish(uri, move list));
+      OrderedSet.insert(mut now, move uri);
+    }
+
+    for (let uri in OrderedSet.items(previous)) {
+      if (!OrderedSet.contains(now, uri.clone())) {
+        Vec.push(mut sent, publish(uri, Vec.new()));
+      }
+    }
+
+    OrderedMap.insert(mut this.published, String.from(root), move now);
+  }
+}
+
+impl Cursor = {
+  let texts(this): Texts { return Texts.new(this.root.clone(), this.open, this.parts); }
+}
+
+// Serves LSP on stdin and stdout until the client sends `exit`.
+export let runStdio(): u8 {
+  let mut connection = LspConnection.stdio();
+
+  match (serve(mut connection)) {
+    | Ok { value } => {
+        return 0;
+      }
+    | Err { error } => {
+        Console.error("struck --lsp: {error}");
+        return 1;
+      }
+  };
+}
+
+// Runs the server on `connection`: the `initialize` handshake, then every
+// message until `shutdown` and `exit`.
+export let serve(mut connection: LspConnection): Result<unit, String> {
+  let (id, initialize) = connection.initializeStart() |> try;
+
+  let params: LspInitializeParams = match (LspInitializeParams.fromJson(initialize)) {
+    | Ok { value }  => { value }
+    | Err { error } => { return Result.Err("bad initialize: {error}"); }
+  };
+
+  let encoding = negotiateEncoding(params);
+  // A client that can't be asked to fetch hints again sees new settings
+  // at its next request.
+  let refreshes = params.inlayHintRefreshSupport |> Option.unwrapOr(false);
+
+  let options: Json = if (params.initializationOptions is .Some(given)) {
+    copyJson(given)
+  }
+  else {
+    Json.Null
+  };
+
+  let mut info: Vec<JsonField> = Vec.new();
+  lspPut(mut info, "name", lspText("struck"));
+  lspPut(mut info, "version", lspText(compilerVersion()));
+  let mut fields: Vec<JsonField> = Vec.new();
+  lspPut(mut fields, "capabilities", capabilities(encoding));
+  lspPut(mut fields, "serverInfo", lspObject(move info));
+  connection.initializeFinish(move id, lspObject(move fields)) |> try;
+
+  // One line in the editor's log, so a working server is visible.
+  let positions = match (encoding) {
+    | Utf8  => { "UTF-8" }
+    | Utf16 => { "UTF-16" }
+  };
+
+  let started = log(LspMessageType.Info, "struck {compilerVersion()} language server started ({positions} positions)");
+  connection.send(LspMessage.Notification { notification: started }) |> try;
+
+  let mut server = Server.new(encoding);
+  server.hintSettings.update(options);
+  let mut refreshesSent: u32 = 0;
+  // A request found while taking queued notifications, answered next.
+  let mut pending: Option<LspMessage> = Option.None;
+  // A read that failed while taking queued notifications, reported once
+  // they are answered.
+  let mut failure: Option<String> = Option.None;
+
+  while (true) {
+    if (Option.isNone(pending)) {
+      if (failure is .Some(error)) {
+        return Result.Err(error.clone());
+      }
+
+      let read = connection.receive() |> try;
+
+      let .Some(next) = read else { return Result.Ok(()); };
+
+      pending = Option.Some { value: next };
+    }
+
+    let message = Option.unwrap(Mem.replace(mut pending, Option.None));
+
+    match (message) {
+      | Request { request } => {
+          if (connection.handleShutdown(request) |> try) {
+          return Result.Ok(());
+        }
+
+          let response = server.request(move request);
+          connection.send(LspMessage.Response { response: response }) |> try;
+        }
+      | Response { response } => {}
+      | Notification { notification: note } => {
+          if (note.method == "exit") {
+          return Result.Ok(());
+        }
+
+          server.notification(note);
+          // Take every notification already queued, so a burst of
+          // keystrokes is checked once.
+          let (next, failed) = drainQueued(mut connection, mut server);
+          pending = next;
+          failure = failed;
+          let sent = server.flush();
+          sendAll(mut connection, move sent) |> try;
+          let changed = Mem.replace(mut server.hintsChanged, false);
+
+          if (changed && refreshes) {
+          refreshesSent = refreshesSent + 1;
+          let refreshId = LspRequestId.Text { value: "struck-inlay-hint-refresh-{refreshesSent}" };
+          let refresh = LspRequest.new(move refreshId, String.from("workspace/inlayHint/refresh"), Json.Null);
+          connection.send(LspMessage.Request { request: refresh }) |> try;
+        }
+        }
+    };
+  }
+
+  return Result.Ok(());
+}
+
+// Hands every notification already queued to `server`; gives the first
+// other message, and a read that failed.
+let drainQueued(mut connection: LspConnection, mut server: Server): (Option<LspMessage>, Option<String>) {
+  while (true) {
+    let next: Option<LspMessage> = match (connection.tryReceive()) {
+      | Ok { value }  => { value }
+      | Err { error } => { return (Option.None, Option.Some { value: error }); }
+    };
+
+    let .Some(message) = next else { return (Option.None, Option.None); };
+
+    if (!isQueuedNotification(message)) {
+      return (Option.Some { value: message }, Option.None);
+    }
+
+    if (message is .Notification { notification: note }) {
+      server.notification(note);
+    }
+  }
+
+  return (Option.None, Option.None);
+}
+
+let sendAll(mut connection: LspConnection, move sent: Vec<LspNotification>): Result<unit, String> {
+  for (let note in sent) {
+    let resent = LspNotification.new(note.method.clone(), copyJson(note.params));
+    connection.send(LspMessage.Notification { notification: resent }) |> try;
+  }
+
+  return Result.Ok(());
+}
+
+// Whether a message taken while draining is a notification the drain
+// handles: any but `exit`.
+let isQueuedNotification(message: LspMessage): bool {
+  if (message is .Notification { notification: note }) {
+    return note.method != "exit";
+  }
+
+  return false;
+}
+
+// UTF-8 when the client offers it, since SAI counts bytes; UTF-16, the
+// protocol's default, otherwise.
+let negotiateEncoding(params: LspInitializeParams): Encoding {
+  if (params.positionEncodings is .Some(kinds)) {
+    for (let kind in kinds) {
+      if (kind == "utf-8") {
+        return Encoding.Utf8;
+      }
+    }
+  }
+
+  return Encoding.Utf16;
+}
+
+// `{ "triggerCharacters": […] }`.
+let triggers(characters: Vec<String>): Json {
+  let mut items: Vec<Json> = Vec.new();
+
+  for (let character in characters) {
+    Vec.push(mut items, lspText(character));
+  }
+
+  let mut fields: Vec<JsonField> = Vec.new();
+  lspPut(mut fields, "triggerCharacters", lspArray(move items));
+  return lspObject(move fields);
+}
+
+// The `ServerCapabilities` the server answers `initialize` with.
+let capabilities(encoding: Encoding): Json {
+  let kind = match (encoding) {
+    | Utf8  => { "utf-8" }
+    | Utf16 => { "utf-16" }
+  };
+
+  let mut fields: Vec<JsonField> = Vec.new();
+  lspPut(mut fields, "positionEncoding", lspText(kind));
+  lspPut(mut fields, "textDocumentSync", lspNumber(1));
+  lspPut(mut fields, "hoverProvider", lspFlag(true));
+  let dot: Vec<String> = Vec.from([String.from(".")]);
+  lspPut(mut fields, "completionProvider", triggers(dot));
+  let call: Vec<String> = Vec.from([String.from("("), String.from(",")]);
+  lspPut(mut fields, "signatureHelpProvider", triggers(call));
+  lspPut(mut fields, "definitionProvider", lspFlag(true));
+  lspPut(mut fields, "implementationProvider", lspFlag(true));
+  lspPut(mut fields, "referencesProvider", lspFlag(true));
+  lspPut(mut fields, "documentSymbolProvider", lspFlag(true));
+  lspPut(mut fields, "workspaceSymbolProvider", lspFlag(true));
+  let mut kinds: Vec<Json> = Vec.new();
+  Vec.push(mut kinds, lspText("quickfix"));
+  let mut actions: Vec<JsonField> = Vec.new();
+  lspPut(mut actions, "codeActionKinds", lspArray(move kinds));
+  lspPut(mut fields, "codeActionProvider", lspObject(move actions));
+  lspPut(mut fields, "documentFormattingProvider", lspFlag(true));
+  lspPut(mut fields, "renameProvider", lspFlag(true));
+  let mut tokens: Vec<JsonField> = Vec.new();
+  lspPut(mut tokens, "legend", legend().toJson());
+  lspPut(mut tokens, "full", lspFlag(true));
+  lspPut(mut fields, "semanticTokensProvider", lspObject(move tokens));
+  lspPut(mut fields, "inlayHintProvider", lspFlag(true));
+  return lspObject(move fields);
+}
+
+// The project of the file at `uri`, and the file's path in it, for a
+// `.sr` or `.srd` file under `src/` or `types/`: only those can be
+// checked from the editor's text.
+let placeOf(uri: str): Option<(String, String)> {
+  let path = filePath(uri) |> try;
+
+  // The compiler's own prelude is checked as the prelude, though its
+  // folders look like a project's.
+  let prelude = preludePlace(path);
+
+  if (Option.isSome(prelude)) {
+    return prelude;
+  }
+
+  let root = projectRoot(path) |> try;
+
+  if (!path.startsWith(root)) {
+    return Option.None;
+  }
+
+  // `Path::strip_prefix` matches whole components.
+  let rest = Option.unwrap(path.slice(String.len(root), String.len(path)));
+
+  if (String.len(rest) > 0 && !rest.startsWith("/") && !root.endsWith("/")) {
+    return Option.None;
+  }
+
+  let mut parts: Vec<str> = Vec.new();
+
+  for (let part in String.split(rest, "/")) {
+    if (String.len(part) > 0 && part != ".") {
+      Vec.push(mut parts, part);
+    }
+  }
+
+  let relative = String.join(parts, "/");
+
+  let source =
+    (relative.startsWith("src/") && relative.endsWith(".sr"))
+    || (relative.startsWith("types/") && relative.endsWith(".srd"))
+    || (relative.startsWith("tests/") && relative.endsWith(".tests.sr"));
+
+  if (source) {
+    return Option.Some { value: (root, relative) };
+  }
+
+  return Option.None;
+}
+
+// The LSP kind of a declaration SAI names.
+let symbolKind(kind: SymbolAtKind): LspSymbolKind {
+  match (kind) {
+    | Type     => { return LspSymbolKind.Struct; }
+    | Trait    => { return LspSymbolKind.Interface; }
+    | Method   => { return LspSymbolKind.Method; }
+    | Value    => { return LspSymbolKind.Constant; }
+    | Variant  => { return LspSymbolKind.EnumMember; }
+    | Field    => { return LspSymbolKind.Field; }
+    | Local    => { return LspSymbolKind.Variable; }
+    | Function => { return LspSymbolKind.Function; }
+    | Test     => { return LspSymbolKind.Function; }
+  };
+}
+
+// The open files' text as `code.check` and `symbol.at` overlays.
+let overlays(open: OrderedMap<String, String>): Vec<SourceOverlay> {
+  let mut sources: Vec<SourceOverlay> = Vec.new();
+
+  for (let entry in OrderedMap.entries(open)) {
+    Vec.push(mut sources, SourceOverlay { path: entry.key.clone(); source: entry.value.clone() });
+  }
+
+  return sources;
+}
+
+// Whether position `a` is at or before `b`.
+let atOrBefore(a: LspPosition, b: LspPosition): bool {
+  return a.line < b.line || (a.line == b.line && a.character <= b.character);
+}
+
+// Whether two ranges meet: they overlap or touch, so a cursor at either
+// end of a diagnostic is on it.
+let meets(a: LspRange, b: LspRange): bool {
+  return atOrBefore(a.start, b.end) && atOrBefore(b.start, a.end);
+}
+
+// The UTF-16 code units of the first `byte` bytes of `label`.
+let utf16Units(label: str, byte: u32): u32 {
+  let head = Option.unwrap(label.slice(0, usize.fromLossy(byte)));
+  let mut units: u32 = 0;
+
+  for (let c in String.chars(head)) {
+    units = units + u32.fromLossy(Encoding.Utf16.width(c));
+  }
+
+  return units;
+}
+
+let publish(uri: str, move diagnostics: Vec<LspDiagnostic>): LspNotification {
+  let mut items: Vec<Json> = Vec.new();
+
+  for (let diagnostic in diagnostics) {
+    Vec.push(mut items, diagnostic.toJson());
+  }
+
+  let mut fields: Vec<JsonField> = Vec.new();
+  lspPut(mut fields, "uri", lspText(uri));
+  lspPut(mut fields, "diagnostics", lspArray(move items));
+  return LspNotification.new(String.from("textDocument/publishDiagnostics"), lspObject(move fields));
+}
+
+let log(typ: LspMessageType, move message: String): LspNotification {
+  let params = LspLogMessageParams { typ: typ; message: message };
+  return LspNotification.new(String.from("window/logMessage"), params.toJson());
+}

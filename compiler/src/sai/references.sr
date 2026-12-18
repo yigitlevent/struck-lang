@@ -1,0 +1,253 @@
+import sai(jsonCheck, jsonFlag, jsonObject, jsonOptional, jsonOverlays, jsonPut, jsonReadFlag, jsonReadItems, jsonReadMeta, jsonReadOptText, jsonReadOverlays, jsonReadText, jsonReadU32, jsonRequired, jsonText);
+import sai:at(targetAt, wordAt);
+
+
+impl SymbolReferencesParams = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "path", jsonText(this.path));
+    jsonPut(mut fields, "offset", Json.UInt { value: u64.from(this.offset) });
+    jsonPut(mut fields, "sources", jsonOverlays(this.sources.clone()));
+
+    if (this.expectedSnapshot is .Some(snapshot)) {
+      jsonPut(mut fields, "expected_snapshot", jsonText(snapshot));
+    }
+
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<SymbolReferencesParams, String> {
+    jsonCheck(value, "struct SymbolReferencesParams", "path offset sources expected_snapshot") |> try;
+
+    return Result.Ok {
+      value: SymbolReferencesParams {
+        path: jsonReadText(value, "path") |> try;
+        offset: jsonReadU32(value, "offset") |> try;
+        sources: jsonReadOverlays(value) |> try;
+        expectedSnapshot: jsonReadOptText(value, "expected_snapshot") |> try;
+      };
+    };
+  }
+}
+
+impl SymbolReferencesResult = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+
+    if (this.target is .Some(target)) {
+      jsonPut(mut fields, "target", target.toJson());
+    }
+    else {
+      jsonPut(mut fields, "target", Json.Null);
+    }
+
+    let mut items: Vec<Json> = Vec.new();
+
+    for (let reference in this.references) {
+      Vec.push(mut items, reference.toJson());
+    }
+
+    jsonPut(mut fields, "references", Json.Array { items: items });
+    jsonPut(mut fields, "meta", this.meta.toJson());
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<SymbolReferencesResult, String> {
+    jsonCheck(value, "struct SymbolReferencesResult", "target references meta") |> try;
+    let mut target: Option<SymbolAt> = Option.None;
+
+    if (jsonOptional(value, "target") is .Some(found)) {
+      target = Option.Some { value: SymbolAt.fromJson(found) |> try };
+    }
+
+    let mut references: Vec<SymbolReference> = Vec.new();
+    let items = jsonReadItems(value, "references", true) |> try;
+
+    for (let item in items) {
+      Vec.push(mut references, SymbolReference.fromJson(item) |> try);
+    }
+
+    return Result.Ok {
+      value: SymbolReferencesResult {
+        target: target;
+        references: references;
+        meta: jsonReadMeta(value) |> try;
+      };
+    };
+  }
+}
+
+impl SymbolReference = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "range", this.range.toJson());
+    jsonPut(mut fields, "declaration", jsonFlag(this.declaration));
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<SymbolReference, String> {
+    jsonCheck(value, "struct SymbolReference", "range declaration") |> try;
+    let rangeJson = jsonRequired(value, "range") |> try;
+
+    return Result.Ok {
+      value: SymbolReference {
+        range: SourceRange.fromJson(rangeJson) |> try;
+        declaration: jsonReadFlag(value, "declaration") |> try;
+      };
+    };
+  }
+}
+
+export let symbolReferences(session: SaiSession, move params: SymbolReferencesParams): Result<SymbolReferencesResult, SaiCallError> {
+  let at = SymbolAtParams {
+    path: params.path.clone();
+    offset: params.offset;
+    sources: params.sources.clone();
+    expectedSnapshot: params.expectedSnapshot.clone();
+  };
+
+  let (checked, snapshot, found) = targetAt(session, move at) |> try;
+
+  let meta = ResultMeta {
+    truncated: false;
+    continuation: Option.None;
+    snapshot: session.metaSnapshot(snapshot);
+  };
+
+  if (Option.isNone(found)) {
+    return Result.Ok {
+      value: SymbolReferencesResult { target: Option.None; references: Vec.new(); meta: meta };
+    };
+  }
+
+  let target = Option.unwrap(move found);
+  let mut references: Vec<SymbolReference> = Vec.new();
+
+  for (let module in checked.resolved.modules) {
+    // The prelude is the compiler's, not the project's.
+    if (!module.sourcePath.startsWith("<")) {
+      referencesIn(checked, module.sourcePath, module.source.text(), target, mut references);
+    }
+  }
+
+  Vec.sortBy(mut references, (reference) => (reference.range.path.clone(), reference.range.startByte));
+  // Equal neighbors are one reference.
+  let mut kept: Vec<SymbolReference> = Vec.new();
+
+  for (let reference in Vec.drain(mut references)) {
+    let count = Vec.len(kept);
+    let mut repeated = false;
+
+    if (count > 0) {
+      let last: View<SymbolReference> = kept[count - 1];
+      repeated = last.range == reference.range && last.declaration == reference.declaration;
+    }
+
+    if (!repeated) {
+      Vec.push(mut kept, move reference);
+    }
+  }
+
+  return Result.Ok {
+    value: SymbolReferencesResult {
+      target: Option.Some { value: target };
+      references: kept;
+      meta: meta;
+    };
+  };
+}
+
+// Adds each whole-word occurrence of the target's name in the file at
+// `path` that names the target.
+let referencesIn(checked: CheckedProject, path: str, text: str, target: SymbolAt, mut references: Vec<SymbolReference>): unit {
+  let length = String.len(target.name);
+  let mut finder = Finder.new();
+  let mut cursor: usize = 0;
+  let mut more = length > 0;
+
+  while (more) {
+    let rest = String.from(Option.unwrapOr(text.slice(cursor, String.len(text)), ""));
+    let place = rest.find(target.name);
+
+    if (place is .Some(offset)) {
+      let start = cursor + offset;
+      cursor = start + length;
+
+      let found = referenceAt(mut finder, checked, path, text, target, start);
+
+      if (Option.isSome(found)) {
+        Vec.push(mut references, Option.unwrap(move found));
+      }
+    }
+    else {
+      more = false;
+    }
+  }
+}
+
+// The reference to `target` that the occurrence of its name at `start` is,
+// if it is a whole word that names it.
+let referenceAt(mut finder: Finder, checked: CheckedProject, path: str, text: str, target: SymbolAt, start: usize): Option<SymbolReference> {
+  let end = start + String.len(target.name);
+  let mut word = false;
+
+  if (wordAt(text, start) is .Some((wordStart, wordEnd))) {
+    word = wordStart == start && wordEnd == end;
+  }
+
+  if (!word) {
+    return Option.None;
+  }
+
+  let answer = finder.at(checked, path, text, start);
+
+  if (Option.isNone(answer)) {
+    return Option.None;
+  }
+
+  let named = Option.unwrap(move answer);
+  // Where the target is declared counts whatever is declared there: an
+  // inherited method's is its trait's default, which `symbol.at` names as
+  // the trait's method.
+  let mut declaration = false;
+
+  for (let declared in target.declarations) {
+    if (finder.firstIn(path, text, declared, target.name) == Option.Some { value: start }) {
+      declaration = true;
+    }
+  }
+
+  if (!declaration && !same(named, target)) {
+    return Option.None;
+  }
+
+  return Option.Some {
+    value: SymbolReference { range: named.range.clone(); declaration: declaration };
+  };
+}
+
+// Whether two answers name one symbol: the same project symbol, or the same
+// local or field by where it is declared.
+let same(left: SymbolAt, right: SymbolAt): bool {
+  if (left.kind != right.kind) {
+    return false;
+  }
+
+  if (left.symbol is .Some(leftSymbol)) {
+    if (right.symbol is .Some(rightSymbol)) {
+      return leftSymbol == rightSymbol;
+    }
+
+    return false;
+  }
+
+  if (Option.isSome(right.symbol)) {
+    return false;
+  }
+
+  if (Vec.len(left.declarations) == 0) {
+    return false;
+  }
+
+  return Vec.len(right.declarations) > 0 && left.declarations[0] == right.declarations[0];
+}

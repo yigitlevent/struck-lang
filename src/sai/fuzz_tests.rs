@@ -397,7 +397,7 @@ fn mutate_bytes(rng: &mut Rng, text: &str, donor: &str) -> String {
 }
 
 /// Names declared with `type`, `let` or `impl`, for the inspect requests.
-fn declared_names(text: &str) -> Vec<String> {
+pub(crate) fn declared_names(text: &str) -> Vec<String> {
     let words: Vec<&str> = text
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .filter(|word| !word.is_empty())
@@ -416,7 +416,7 @@ fn declared_names(text: &str) -> Vec<String> {
 
 /// The requests one case sends at schema `version`: every method, about
 /// every declared name. The ones that write files come last.
-fn requests(
+pub(crate) fn requests(
     root: &str,
     names: &[String],
     types: &str,

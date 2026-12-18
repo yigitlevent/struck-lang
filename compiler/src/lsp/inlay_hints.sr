@@ -1,0 +1,71 @@
+// `textDocument/inlayHint` over SAI `hints.list` (04 §11.03.17), and the
+// settings that turn each kind on or off (05 §14.01.06).
+
+import lsp:position(positionOf);
+
+
+impl HintSettings = {
+  let defaultSettings(): HintSettings { return HintSettings { types: true; chains: false }; }
+
+  let update(mut this, struck: Json): unit {
+    let .Some(hints) = struck.get("inlayHints") else { return; };
+
+    if (hints.get("types") is .Some(types)) {
+      if (types.asBool() is .Some(shown)) {
+        this.types = shown;
+      }
+    }
+
+    if (hints.get("chains") is .Some(chains)) {
+      if (chains.asBool() is .Some(shown)) {
+        this.chains = shown;
+      }
+    }
+  }
+
+  let shows(this, kind: HintKind): bool {
+    match (kind) {
+      | Type  => { return this.types; }
+      | Chain => { return this.chains; }
+    };
+  }
+}
+
+// The hints of `text`, whose first byte is byte `first` of the file SAI
+// listed, each placed after the end of its range. A hint outside `text`
+// is left out.
+export let encode(text: str, first: usize, hints: Vec<Hint>, settings: HintSettings, encoding: Encoding): Vec<LspInlayHint> {
+  let mut encoded: Vec<LspInlayHint> = Vec.new();
+
+  for (let hint in hints) {
+    let endByte = usize.fromLossy(hint.range.endByte);
+
+    if (settings.shows(hint.kind) && endByte >= first && endByte - first <= String.len(text)) {
+      let chain = hint.kind == HintKind.Chain;
+
+      let kind: Option<LspInlayHintKind> = if (chain) {
+        Option.None
+      }
+      else {
+        Option.Some { value: LspInlayHintKind.Type }
+      };
+
+      let tooltip: Option<String> = if (hint.tooltip != hint.label) {
+        Option.Some { value: hint.tooltip.clone() }
+      }
+      else {
+        Option.None
+      };
+
+      Vec.push(mut encoded, LspInlayHint {
+        position: positionOf(text, endByte - first, encoding);
+        label: hint.label.clone();
+        kind: kind;
+        tooltip: tooltip;
+        paddingLeft: Option.Some { value: chain };
+      });
+    }
+  }
+
+  return encoded;
+}

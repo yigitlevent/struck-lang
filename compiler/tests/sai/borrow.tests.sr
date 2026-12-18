@@ -1,0 +1,283 @@
+import sai:test_helpers(assertAbout, at, atSource, atTypes, call, jsonAt, lenAt, offsetOf, parsed, rangeText, readAt, saiAt, saiProject, sameJson, textAt);
+
+
+// Borrow facts in `code.check`, effects through a panicking call, and
+// `symbol.references` (04 §11.03).
+
+// The source text at `range` (`start_byte`, `end_byte`).
+let textIn(source: str, range: Json): String {
+  let start = usize.fromLossy(Option.unwrap(at(range, "start_byte").asU64()));
+  let end = usize.fromLossy(Option.unwrap(at(range, "end_byte").asU64()));
+  return String.from(Option.unwrap(source.slice(start, end)));
+}
+
+// A reborrow names the reference it goes through.
+test "acceptsReportingTheReferenceEachReborrowGoesThrough" {
+  let root = saiProject("type Bin = \{ value: i32; }", "let touch(mut b: Bin) \{ b.value = 1; }let main(mut p: Bin) \{ touch(mut p); let q: ViewMut<Bin> = p; touch(mut q); }");
+  let sai = saiAt(root);
+  let checked = call(sai, "code.check", "\{}");
+  let source = readAt(root, "src/main.sr");
+  let mut through = String.new();
+  let count = lenAt(checked, "safety_facts");
+  let mut index: usize = 0;
+
+  while (index < count) {
+    let fact = at(checked, "safety_facts.{index}");
+
+    if (textAt(fact, "operation") == "reborrow") {
+      assertAbout(lenAt(fact, "related") == 1, fact);
+      String.push(mut through, textIn(source, at(fact, "related.0")));
+      String.push(mut through, "\n");
+    }
+
+    index = index + 1;
+  }
+
+  assertAbout(through == "mut p: Bin\nlet q: ViewMut<Bin> = p;\n", checked);
+}
+
+// Each `end_borrow` fact of `main` written after `touch` as
+// `kind|text at the end|text of the borrow`.
+let ends(body: str): Vec<String> {
+  let root = saiProject("type Bin = \{ value: i32; }", "let touch(mut b: Bin) \{ b.value = 1; }{body}");
+  let sai = saiAt(root);
+  let checked = call(sai, "code.check", "\{}");
+  assertAbout(sameJson(checked, "diagnostics", "[]"), checked);
+  let source = readAt(root, "src/main.sr");
+  let mut found: Vec<String> = Vec.new();
+  let count = lenAt(checked, "safety_facts");
+  let mut index: usize = 0;
+
+  while (index < count) {
+    let fact = at(checked, "safety_facts.{index}");
+
+    if (textAt(fact, "operation") == "end_borrow") {
+      let range = jsonAt(fact, "lifetime.range");
+      assertAbout(sameJson(fact, "range", range), fact);
+      let kind = textAt(fact, "lifetime.kind");
+      let ended = textIn(source, at(fact, "lifetime.range"));
+      let borrow = textIn(source, at(fact, "related.0"));
+      Vec.push(mut found, "{kind}|{ended}|{borrow}");
+    }
+
+    index = index + 1;
+  }
+
+  return found;
+}
+
+let holds(found: Vec<String>, wanted: str): bool {
+  for (let entry in found) {
+    if (entry == wanted) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+let writtenOut(found: Vec<String>): Json {
+  let mut items: Vec<Json> = Vec.new();
+
+  for (let entry in found) {
+    Vec.push(mut items, Json.Text { value: entry.clone() });
+  }
+
+  return Json.Array { items: items };
+}
+
+let borrowsOfB(found: Vec<String>): usize {
+  let mut count: usize = 0;
+
+  for (let entry in found) {
+    if (entry.endsWith("|b")) {
+      count = count + 1;
+    }
+  }
+
+  return count;
+}
+
+test "acceptsReportingTheLastUseThatEndsEachBorrow" {
+  let straight = ends("let main() \{ let mut b = Bin \{ value: 1; }; let r: ViewMut<Bin> = b; touch(mut r); b.value = 2; }");
+  assertAbout(holds(straight, "last_use|touch(mut r)|b"), writtenOut(straight));
+  let mut scoped = false;
+
+  for (let entry in straight) {
+    scoped = scoped || entry.startsWith("lexical_scope|");
+  }
+
+  assertAbout(!scoped, writtenOut(straight));
+  let branch = ends("let main(flag: bool) \{ let mut b = Bin \{ value: 1; }; let r: ViewMut<Bin> = b;if (flag) \{ touch(mut r); } else \{ b.value = 2; } }");
+  assertAbout(holds(branch, "last_use|touch(mut r)|b"), writtenOut(branch));
+  // A lambda's body doesn't end a borrow of the function around it.
+  let captured = ends("let main() \{ let mut b = Bin \{ value: 1; }; let r: ViewMut<Bin> = b;let f = () => \{ touch(mut r); }; f(); }");
+  let neverCalled = ends("let main() \{ let mut b = Bin \{ value: 1; }; let r: ViewMut<Bin> = b;let f = () => \{ touch(mut r); }; }");
+  assertAbout(borrowsOfB(captured) == 1, writtenOut(captured));
+  assertAbout(borrowsOfB(neverCalled) == 1, writtenOut(neverCalled));
+  // A reference never used has no last use: its borrow ends with its scope.
+  let unused = ends("let main() \{ let mut b = Bin \{ value: 1; }; let r: ViewMut<Bin> = b; }");
+  assertAbout(Vec.len(unused) == 1, writtenOut(unused));
+  assertAbout(unused[0].startsWith("lexical_scope|"), writtenOut(unused));
+}
+
+test "acceptsReportingTheParameterAReturnedViewViews" {
+  let root = saiProject("", "let pick(a: i32, b: i32): View<i32> \{ return b; }let one(a: i32): View<i32> \{ return a; }");
+  let sai = saiAt(root);
+  let checked = call(sai, "code.check", "\{}");
+  let mut lifetimes = String.from("[");
+  let count = lenAt(checked, "safety_facts");
+  let mut index: usize = 0;
+
+  while (index < count) {
+    if (textAt(checked, "safety_facts.{index}.operation") == "return_borrow") {
+      if (String.len(lifetimes) > 1) {
+        String.push(mut lifetimes, ",");
+      }
+
+      String.push(mut lifetimes, jsonAt(checked, "safety_facts.{index}.lifetime"));
+    }
+
+    index = index + 1;
+  }
+
+  String.push(mut lifetimes, "]");
+  assertAbout(sameJson(parsed(lifetimes), "", "[\{\"kind\": \"parameter\", \"index\": 1}, \{\"kind\": \"parameter\", \"index\": 0}]"), checked);
+}
+
+// 03 §09.03: `panic` is never required, so it is never in a declaration; a
+// call must still carry it, or a caller of a panicking function would be
+// reported pure.
+test "rejectsAFalsePureOnACallerOfAPanickingFunction" {
+  let root = saiProject("", "let positive(n: i32): i32 \{ if (n < 0) \{ panic(\"negative\"); } return n; }let middle<T>(value: T, n: i32): i32 where T: Copy \{ return positive(n); }let outer(n: i32): i32 \{ return middle(true, n); }let main(): i32 \{ return positive(1) + outer(2); }");
+  let sai = saiAt(root);
+  let names: Array<str, 4> = ["positive", "middle", "outer", "main"];
+
+  for (let name in names) {
+    let inspected = call(sai, "symbol.inspect", "\{\"symbol\": \{\"module\": \"main\", \"name\": \"{name}\", \"kind\": \"function\"}}");
+    // The function reaches `panic`, so it is not pure.
+    assertAbout(sameJson(inspected, "effects", "\{\"status\": \"known\", \"names\": [\"panic\"]}"), inspected);
+  }
+}
+
+// `symbol.references`.
+
+// `symbol.references` at the `nth` occurrence of `needle` in `src/main.sr`,
+// as `(path, text, declaration)` triples.
+let referencesAt(sai: Sai, needle: str, nth: usize, skip: usize): Vec<(String, String, bool)> {
+  let offset = offsetOf(atSource(), needle, nth) + skip;
+  let result = call(sai, "symbol.references", "\{\"path\": \"src/main.sr\", \"offset\": {offset}}");
+  let mut found: Vec<(String, String, bool)> = Vec.new();
+  let count = lenAt(result, "references");
+  let mut index: usize = 0;
+
+  while (index < count) {
+    let range = at(result, "references.{index}.range");
+    let path = textAt(range, "path");
+    let text = rangeText(atTypes(), atSource(), range);
+    let declaration = sameJson(result, "references.{index}.declaration", "true");
+    Vec.push(mut found, (path, text, declaration));
+    index = index + 1;
+  }
+
+  return found;
+}
+
+let listedReferences(found: Vec<(String, String, bool)>): Json {
+  let mut items: Vec<Json> = Vec.new();
+
+  for (let entry in found) {
+    if (entry is (path, text, declaration)) {
+      let mut line = path.clone();
+      String.push(mut line, "|");
+      String.push(mut line, text);
+
+      String.push(mut line, if (declaration) {
+        "|true"
+      }
+      else {
+        "|false"
+      });
+
+      Vec.push(mut items, Json.Text { value: line });
+    }
+  }
+
+  return Json.Array { items: items };
+}
+
+test "acceptsReferencesAcrossSrAndSrd" {
+  let root = saiProject(atTypes(), atSource());
+  let sai = saiAt(root);
+  let point = referencesAt(sai, "Point \{", 0, 0);
+  let mut inSchema: usize = 0;
+  let mut inCode: usize = 0;
+  let mut allPoint = true;
+  let mut declarations: usize = 0;
+
+  for (let entry in point) {
+    if (entry is (path, text, declaration)) {
+      if (path == "types/main.srd") {
+        inSchema = inSchema + 1;
+      }
+
+      if (path == "src/main.sr") {
+        inCode = inCode + 1;
+      }
+
+      allPoint = allPoint && text == "Point";
+
+      if (declaration) {
+        declarations = declarations + 1;
+      }
+    }
+  }
+
+  // The type's declaration, its two impls and the literal.
+  assertAbout(allPoint && inSchema == 2 && inCode == 2, listedReferences(point));
+  // One declaration.
+  assertAbout(declarations == 1, listedReferences(point));
+  let sum = referencesAt(sai, "p.sum", 0, 2);
+  let mut allSum = true;
+  let mut sumDeclarations: usize = 0;
+
+  for (let entry in sum) {
+    if (entry is (path, text, declaration)) {
+      allSum = allSum && text == "sum";
+
+      if (declaration) {
+        sumDeclarations = sumDeclarations + 1;
+      }
+    }
+  }
+
+  // The signature, the body and the call.
+  assertAbout(Vec.len(sum) == 3 && allSum && sumDeclarations == 2, listedReferences(sum));
+  let local = referencesAt(sai, "p.sum", 0, 0);
+  let mut firstDeclares = false;
+  let mut allLocal = true;
+  let mut index: usize = 0;
+
+  for (let entry in local) {
+    if (entry is (path, text, declaration)) {
+      if (index == 0) {
+        firstDeclares = declaration;
+      }
+
+      allLocal = allLocal && path == "src/main.sr" && text == "p";
+      index = index + 1;
+    }
+  }
+
+  // The `let`, then both reads.
+  assertAbout(Vec.len(local) == 3 && firstDeclares && allLocal, listedReferences(local));
+}
+
+test "rejectsReferencesAtWhitespaceWithNone" {
+  let root = saiProject(atTypes(), atSource());
+  let sai = saiAt(root);
+  let offset = Option.unwrap(atSource().find("\{ return n")) + 1;
+  let result = call(sai, "symbol.references", "\{\"path\": \"src/main.sr\", \"offset\": {offset}}");
+  // Nothing to find.
+  assertAbout(at(result, "target").isNull() && sameJson(result, "references", "[]"), result);
+}

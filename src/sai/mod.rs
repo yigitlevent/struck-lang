@@ -812,4 +812,5 @@ mod test_run;
 #[cfg(test)]
 mod tests;
 mod tokens;
+pub(crate) mod transcript;
 mod usage;

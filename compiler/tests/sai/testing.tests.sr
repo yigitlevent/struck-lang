@@ -1,0 +1,89 @@
+import driver:test_helpers(freshRoot, writeFile);
+import sai:test_helpers(assertAbout, at, call, callError, callErrorText, lenAt, saiAt, sameJson, textAt);
+
+
+// Test blocks in the semantic model: outline, `symbol.at` (05 §13.08).
+
+let testedSource(): str { return "let double(n: i32): i32 \{\n    return n * 2;\n}\n"; }
+
+let testsText(): str {
+  return "test \"doubles\" \{\n    assert(double(2) == 4);\n}\n\n@effects(alloc)\ntest \"doubles zero\" \{\n    let held = Box.new(0);\n    assert(double(0) == 0);\n}\n";
+}
+
+let testedProject(): String {
+  let root = freshRoot("sai-testing");
+  writeFile(root, "src/main.sr", testedSource());
+  writeFile(root, "tests/main.tests.sr", testsText());
+  return root;
+}
+
+let testsAt(sai: Sai, needle: str): Json {
+  let offset = Option.unwrap(testsText().find(needle));
+  let found = call(sai, "symbol.at", "\{\"path\": \"tests/main.tests.sr\", \"offset\": {offset}}");
+  return at(found, "target");
+}
+
+let byteOffset(value: Json, path: str): usize {
+  return usize.fromLossy(Option.unwrap(at(value, path).asU64()));
+}
+
+test "acceptsTestBlocksAsDocumentSymbols" {
+  let root = testedProject();
+  let sai = saiAt(root);
+  let outline = call(sai, "symbol.outline", "\{\"path\": \"tests/main.tests.sr\"}");
+  let mut names = String.new();
+  let count = lenAt(outline, "symbols");
+  let mut index: usize = 0;
+
+  while (index < count) {
+    let name = textAt(outline, "symbols.{index}.name");
+    let kind = textAt(outline, "symbols.{index}.kind");
+    String.push(mut names, "{name}|{kind}\n");
+    index = index + 1;
+  }
+
+  // Each test by its written name, in order.
+  assertAbout(names == "doubles|test\ndoubles zero|test\n", outline);
+  let start = byteOffset(outline, "symbols.0.name_range.start_byte");
+  let end = byteOffset(outline, "symbols.0.name_range.end_byte");
+  // The name's range is the written name.
+  assertAbout(Option.unwrap(testsText().slice(start, end)) == "\"doubles\"", outline);
+  let first = byteOffset(outline, "symbols.1.range.start_byte");
+  // The range holds the attributes.
+  assertAbout(Option.unwrap(testsText().slice(first, String.len(testsText()))).startsWith("@effects(alloc)"), outline);
+  let source = call(sai, "symbol.outline", "\{\"path\": \"src/main.sr\"}");
+
+  assertAbout(textAt(source, "symbols.0.name") == "double"
+    && textAt(source, "symbols.0.kind") == "function", source);
+}
+
+test "acceptsGoToDefinitionFromATestIntoItsModule" {
+  let root = testedProject();
+  let sai = saiAt(root);
+  let target = testsAt(sai, "double(2)");
+
+  // The mirror's function.
+  assertAbout(textAt(target, "kind") == "function"
+    && textAt(target, "declarations.0.path") == "src/main.sr"
+    && sameJson(target, "declarations.0.start_byte", "0"), target);
+}
+
+test "acceptsSymbolAtATestNameWithItsEffects" {
+  let root = testedProject();
+  let sai = saiAt(root);
+  let target = testsAt(sai, "zero\"");
+
+  // The test, its written name and its effects.
+  assertAbout(textAt(target, "kind") == "test"
+    && textAt(target, "name") == "doubles zero"
+    && sameJson(target, "effects", "[\"alloc\"]")
+    && textAt(target, "declarations.0.path") == "tests/main.tests.sr", target);
+}
+
+test "rejectsSymbolOutlineOfAMissingFile" {
+  let root = testedProject();
+  let sai = saiAt(root);
+  let error = callError(sai, "symbol.outline", "\{\"path\": \"src/nowhere.sr\"}");
+  let text = callErrorText(error);
+  assert(text.contains("not_found"));
+}

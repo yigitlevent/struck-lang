@@ -1,0 +1,593 @@
+import lexer(lex);
+import parser(parse);
+import project:path(normalizeSourcePath);
+import sai:at(wordAt);
+import sai:handlers(applyOverlays);
+import sai:helpers(projectError);
+import sai:imports(jsonArray, jsonCheckObject, jsonNumber, jsonObject, jsonOptional, jsonPut, jsonPutOverlays, jsonRanges, jsonReadItems, jsonReadOverlays, jsonReadRanges, jsonReadText, jsonReadU32, jsonRequired, jsonText);
+
+
+impl SignatureHelpParams = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "path", jsonText(this.path));
+    jsonPut(mut fields, "offset", jsonNumber(u64.from(this.offset)));
+
+    // `#[serde(default)]` alone: a missing list is written `null`.
+    if (Option.isSome(this.sources)) {
+      jsonPutOverlays(mut fields, "sources", this.sources);
+    }
+    else {
+      jsonPut(mut fields, "sources", Json.Null);
+    }
+
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<SignatureHelpParams, String> {
+    jsonCheckObject(value, "SignatureHelpParams", "path offset sources") |> try;
+
+    return Result.Ok(SignatureHelpParams {
+      path: jsonReadText(value, "path") |> try;
+      offset: jsonReadU32(value, "offset") |> try;
+      sources: jsonReadOverlays(value, "sources") |> try;
+    });
+  }
+}
+
+impl SignatureHelpResult = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+
+    if (this.signature is .Some(signature)) {
+      jsonPut(mut fields, "signature", signature.toJson());
+    }
+    else {
+      jsonPut(mut fields, "signature", Json.Null);
+    }
+
+    jsonPut(mut fields, "meta", this.meta.toJson());
+
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<SignatureHelpResult, String> {
+    jsonCheckObject(value, "SignatureHelpResult", "signature meta") |> try;
+    let mut signature: Option<CallSignature> = Option.None;
+
+    if (jsonOptional(value, "signature") is .Some(found)) {
+      signature = Option.Some(CallSignature.fromJson(found) |> try);
+    }
+
+    let metaJson = jsonRequired(value, "meta") |> try;
+
+    return Result.Ok(SignatureHelpResult {
+      signature: signature;
+      meta: ResultMeta.fromJson(metaJson) |> try;
+    });
+  }
+}
+
+impl CallSignature = {
+  let toJson(this): Json {
+    let mut parameters: Vec<Json> = Vec.new();
+
+    for (let parameter in this.parameters) {
+      Vec.push(mut parameters, parameter.toJson());
+    }
+
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "label", jsonText(this.label));
+    jsonPut(mut fields, "parameters", jsonArray(move parameters));
+    jsonPut(mut fields, "active_parameter", jsonNumber(u64.from(this.activeParameter)));
+
+    if (this.symbol is .Some(symbol)) {
+      jsonPut(mut fields, "symbol", symbol.toJson());
+    }
+
+    jsonPut(mut fields, "declarations", jsonRanges(this.declarations));
+
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<CallSignature, String> {
+    jsonCheckObject(value, "CallSignature", "label parameters active_parameter symbol declarations") |> try;
+    let mut parameters: Vec<SaiSignatureParameter> = Vec.new();
+
+    let parametersItems = jsonReadItems(value, "parameters") |> try;
+
+    for (let item in parametersItems) {
+      Vec.push(mut parameters, SaiSignatureParameter.fromJson(item) |> try);
+    }
+
+    let mut symbol: Option<SymbolRef> = Option.None;
+
+    if (jsonOptional(value, "symbol") is .Some(found)) {
+      symbol = Option.Some(SymbolRef.fromJson(found) |> try);
+    }
+
+    return Result.Ok(CallSignature {
+      label: jsonReadText(value, "label") |> try;
+      parameters: parameters;
+      activeParameter: jsonReadU32(value, "active_parameter") |> try;
+      symbol: symbol;
+      declarations: jsonReadRanges(value, "declarations") |> try;
+    });
+  }
+}
+
+impl SaiSignatureParameter = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "start", jsonNumber(u64.from(this.start)));
+    jsonPut(mut fields, "end", jsonNumber(u64.from(this.end)));
+
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<SaiSignatureParameter, String> {
+    jsonCheckObject(value, "SignatureParameter", "start end") |> try;
+
+    return Result.Ok(SaiSignatureParameter {
+      start: jsonReadU32(value, "start") |> try;
+      end: jsonReadU32(value, "end") |> try;
+    });
+  }
+}
+
+export let signatureHelp(session: SaiSession, move params: SignatureHelpParams): Result<SignatureHelpResult, SaiCallError> {
+  let mut project = session.loadProject() |> try;
+
+  if (params.sources is .Some(overlays)) {
+    applyOverlays(mut project, overlays.clone()) |> try;
+  }
+
+  let path = match (normalizeSourcePath(params.path)) {
+    | Ok { value }     => { value }
+    | Err { error: _ } => { params.path.clone() }
+  };
+
+  let mut text = String.new();
+  let mut found = false;
+
+  for (let module in project.modules) {
+    if (!found && module.sourcePath == path) {
+      found = true;
+      text = String.from(module.source.text());
+    }
+  }
+
+  if (!found) {
+    return Result.Err(SaiCallError.Operation {
+      error: SaiError.notFound("file.not_found", "path", jsonText(params.path));
+    });
+  }
+
+  let mut offset = usize.fromLossy(params.offset);
+
+  if (offset > String.len(text)) {
+    offset = String.len(text);
+  }
+
+  while (!isCharBoundary(text, offset)) {
+    offset = offset - 1;
+  }
+
+  let call = openCall(text, offset);
+  let mut edits: Vec<String> = Vec.new();
+
+  if (call is .Some(open)) {
+    let before = text.slice(0, open.open) |> Option.unwrapOr("");
+
+    if (closeOf(text, offset) is .Some(close)) {
+      Vec.push(mut edits, text.clone());
+      let mut edited = String.from(before);
+      String.push(mut edited, "()");
+      String.push(mut edited, text.slice(close + 1, String.len(text)) |> Option.unwrapOr(""));
+      Vec.push(mut edits, move edited);
+    }
+    else {
+      let rest = text.slice(offset, String.len(text)) |> Option.unwrapOr("");
+      let mut closed = String.from(before);
+      String.push(mut closed, "()");
+      String.push(mut closed, rest);
+      Vec.push(mut edits, move closed);
+      let mut ended = String.from(before);
+      String.push(mut ended, "();");
+      String.push(mut ended, rest);
+      Vec.push(mut edits, move ended);
+    }
+  }
+  else {
+    Vec.push(mut edits, text.clone());
+  }
+
+  let mut best: Option<(usize, ModuleSource)> = Option.None;
+  let mut searching = true;
+
+  for (let edited in Vec.drain(mut edits)) {
+    if (searching) {
+      let module = match (ModuleSource.new(path, move edited)) {
+        | Ok { value } => {
+            value
+          }
+        | Err { error } => {
+            return Result.Err(SaiCallError.Operation { error: projectError(error) });
+          }
+      };
+
+      let mut errors: usize = 0;
+
+      let allDiagnostics = parse(module.source, lex(module.source)).diagnostics;
+
+      for (let diagnostic in allDiagnostics) {
+        if (diagnostic.severity == Severity.Error) {
+          errors = errors + 1;
+        }
+      }
+
+      let mut better = true;
+
+      if (best is .Some(kept)) {
+        if (kept is (fewest, keptModule)) {
+          better = errors < fewest;
+        }
+      }
+
+      if (better) {
+        best = Option.Some((errors, module));
+      }
+
+      if (errors == 0) {
+        searching = false;
+      }
+    }
+  }
+
+  let (_, module) = Option.expect(move best, "one edit was parsed");
+  let checkedText = String.from(module.source.text());
+  let mut attempt = project;
+  Vec.retain(mut attempt.modules, (candidate) => candidate.sourcePath != path);
+  Vec.push(mut attempt.modules, move module);
+  Vec.sortBy(mut attempt.modules, (candidate) => candidate.sourcePath.clone());
+  let (checked, snapshot) = session.checkUnrecorded(move attempt, Option.None) |> try;
+  let mut finder = Finder.new();
+  let mut signature: Option<CallSignature> = Option.None;
+
+  if (call is .Some(open)) {
+    signature = signatureOf(mut finder, checked, path, checkedText, open);
+  }
+
+  return Result.Ok(SignatureHelpResult {
+    signature: signature;
+    meta: ResultMeta {
+      truncated: false;
+      continuation: Option.None;
+      snapshot: session.metaSnapshot(snapshot);
+    };
+  });
+}
+
+// Whether `offset` starts a character of `text`, or is its end.
+let isCharBoundary(text: str, offset: usize): bool {
+  if (offset >= String.len(text)) {
+    return true;
+  }
+
+  return (String.byteAt(text, offset) & 192) != 128;
+}
+
+// The innermost `(` open at `offset`, read from the file's start past
+// strings and `//` comments; `None` when the innermost open bracket is a
+// `[` or `{`, or no `(` is open.
+let openCall(text: str, offset: usize): Option<OpenCall> {
+  let length = String.len(text);
+  // Each open bracket, its byte and the commas at its level.
+  let mut open: Vec<(u8, usize, usize)> = Vec.new();
+  let mut at: usize = 0;
+
+  while (at < offset) {
+    let byte = String.byteAt(text, at);
+
+    if (byte == b'"') {
+      at = at + 1;
+
+      while (at < offset && String.byteAt(text, at) != b'"') {
+        if (String.byteAt(text, at) == b'\\') {
+          at = at + 2;
+        }
+        else {
+          at = at + 1;
+        }
+      }
+    }
+    else if (byte == b'/' && at + 1 < length && String.byteAt(text, at + 1) == b'/') {
+      while (at < offset && String.byteAt(text, at) != b'\n') {
+        at = at + 1;
+      }
+    }
+    else if (byte == b'(' || byte == b'[' || byte == b'{') {
+      Vec.push(mut open, (byte, at, 0));
+    }
+    else if (byte == b')' || byte == b']' || byte == b'}') {
+      if (Vec.len(open) > 0) {
+        let _ = Vec.remove(mut open, Vec.len(open) - 1);
+      }
+    }
+    else if (byte == b',') {
+      if (Vec.len(open) > 0) {
+        let (bracket, start, commas) = Vec.remove(mut open, Vec.len(open) - 1);
+        Vec.push(mut open, (bracket, start, commas + 1));
+      }
+    }
+
+    at = at + 1;
+  }
+
+  // A string or a comment still open at the cursor holds no call.
+  if (at > offset || Vec.len(open) == 0) {
+    return Option.None;
+  }
+
+  let (bracket, start, commas) = Vec.remove(mut open, Vec.len(open) - 1);
+
+  if (bracket == b'(') {
+    return Option.Some(OpenCall { open: start; commas: commas });
+  }
+
+  return Option.None;
+}
+
+// The `)` that closes the call the cursor is in, before the statement it is
+// in ends.
+let closeOf(text: str, offset: usize): Option<usize> {
+  let mut depth: usize = 0;
+  let mut at = offset;
+
+  while (at < String.len(text)) {
+    let byte = String.byteAt(text, at);
+
+    if (byte == b'(' || byte == b'[' || byte == b'{') {
+      depth = depth + 1;
+    }
+    else if (byte == b')' && depth == 0) {
+      return Option.Some(at);
+    }
+    else if (byte == b')' || byte == b']' || byte == b'}') {
+      if (depth == 0) {
+        return Option.None;
+      }
+
+      depth = depth - 1;
+    }
+    else if (byte == b';' && depth == 0) {
+      return Option.None;
+    }
+
+    at = at + 1;
+  }
+
+  return Option.None;
+}
+
+let signatureOf(mut finder: Finder, checked: CheckedProject, path: str, text: str, call: OpenCall): Option<CallSignature> {
+  let (start, end) = wordAt(text, call.open) |> try;
+
+  if (end != call.open) {
+    return Option.None;
+  }
+
+  let callee = finder.at(checked, path, text, start) |> try;
+
+  if (callee.kind != SymbolAtKind.Function && callee.kind != SymbolAtKind.Method) {
+    return Option.None;
+  }
+
+  let declaration = Vec.get(callee.declarations, 0) |> try;
+  let mut label: Option<String> = Option.None;
+
+  for (let module in checked.resolved.modules) {
+    if (Option.isNone(label) && module.sourcePath == declaration.path) {
+      label = Option.Some(header(module.source.text(), declaration) |> try);
+    }
+  }
+
+  let written = label |> try;
+  let mut parameters = parameterRanges(written) |> try;
+  // `p.shift(…)`: the receiver is `this`; `Point.shift(…)` names it.
+  let mut receiver = start > 0 && String.byteAt(text, start - 1) == b'.';
+
+  if (receiver) {
+    if (wordAt(text, start - 1) is .Some(before)) {
+      let (word, _) = before;
+
+      if (finder.at(checked, path, text, word) is .Some(named)) {
+        if (named.kind == SymbolAtKind.Type) {
+          receiver = false;
+        }
+      }
+    }
+  }
+
+  let mut takesThis = false;
+
+  if (Vec.get(parameters, 0) is .Some(first)) {
+    let mut part =
+      written.slice(usize.fromLossy(first.start), usize.fromLossy(first.end))
+      |> Option.unwrapOr("");
+
+    while (part.startsWith("&") || part.startsWith(" ")) {
+      part = part.slice(1, String.len(part)) |> Option.unwrapOr("");
+    }
+
+    while (part.startsWith("mut ")) {
+      part = part.slice(4, String.len(part)) |> Option.unwrapOr("");
+    }
+
+    takesThis = part.trim() == "this";
+  }
+
+  if (receiver && takesThis) {
+    let _ = Vec.remove(mut parameters, 0);
+  }
+
+  return Option.Some(CallSignature {
+    label: written;
+    parameters: parameters;
+    activeParameter: u32.fromLossy(call.commas);
+    symbol: callee.symbol.clone();
+    declarations: callee.declarations.clone();
+  });
+}
+
+// The declaration's text without its body or its `;`, on one line.
+let header(text: str, declaration: SourceRange): Option<String> {
+  let whole = text.slice(usize.fromLossy(declaration.startByte), usize.fromLossy(declaration.endByte)) |> try;
+  let mut depth: i32 = 0;
+  let mut body: Option<usize> = Option.None;
+  let mut at: usize = 0;
+
+  while (Option.isNone(body) && at < String.len(whole)) {
+    let byte = String.byteAt(whole, at);
+
+    if (byte == b'(' || byte == b'<' || byte == b'[') {
+      depth = depth + 1;
+    }
+    else if (byte == b')' || byte == b'>' || byte == b']') {
+      depth = depth - 1;
+    }
+
+    if ((byte == b'{' || byte == b';') && depth <= 0) {
+      body = Option.Some(at);
+    }
+
+    at = at + 1;
+  }
+
+  let head = if (body is .Some(end)) {
+    String.from(whole.slice(0, end) |> Option.unwrapOr(""))
+  }
+  else {
+    String.from(whole)
+  };
+
+  let mut words: Vec<String> = Vec.new();
+  let mut wordStart: Option<usize> = Option.None;
+  let mut index: usize = 0;
+
+  while (index <= String.len(head)) {
+    let space = index == String.len(head) || isSpace(String.byteAt(head, index));
+
+    if (space) {
+      if (wordStart is .Some(start)) {
+        Vec.push(mut words, String.from(head.slice(start, index) |> Option.unwrapOr("")));
+      }
+
+      wordStart = Option.None;
+    }
+    else if (Option.isNone(wordStart)) {
+      wordStart = Option.Some(index);
+    }
+
+    index = index + 1;
+  }
+
+  let joined = joinWords(words);
+  // `(a: i32, b: i32 )` from a declaration broken over lines.
+  let label = joined.replace("( ", "(").replace(" )", ")");
+
+  if (String.len(label) == 0) {
+    return Option.None;
+  }
+
+  return Option.Some(label);
+}
+
+let isSpace(byte: u8): bool { return byte == b' ' || (byte >= 9 && byte <= 13); }
+
+let joinWords(words: Vec<String>): String {
+  let mut joined = String.new();
+  let mut first = true;
+
+  for (let word in words) {
+    if (!first) {
+      String.push(mut joined, " ");
+    }
+
+    first = false;
+    String.push(mut joined, word);
+  }
+
+  return joined;
+}
+
+// The parameters in `label`'s first top-level `( … )`, split at its
+// top-level commas.
+let parameterRanges(label: str): Option<Vec<SaiSignatureParameter>> {
+  let length = String.len(label);
+  let mut angle: i32 = 0;
+  let mut open: Option<usize> = Option.None;
+  let mut at: usize = 0;
+
+  while (Option.isNone(open) && at < length) {
+    let byte = String.byteAt(label, at);
+
+    if (byte == b'<') {
+      angle = angle + 1;
+    }
+    else if (byte == b'>') {
+      angle = angle - 1;
+    }
+
+    if (byte == b'(' && angle == 0) {
+      open = Option.Some(at);
+    }
+
+    at = at + 1;
+  }
+
+  let opening = open |> try;
+  let mut parameters: Vec<SaiSignatureParameter> = Vec.new();
+  let mut depth: i32 = 0;
+  let mut start = opening + 1;
+  let mut index = opening + 1;
+
+  while (index < length) {
+    let byte = String.byteAt(label, index);
+
+    // The `>` of a function type's `->` closes nothing.
+    if (byte == b'>' && String.byteAt(label, index - 1) == b'-') {}
+    else if (byte == b'(' || byte == b'<' || byte == b'[' || byte == b'{') {
+      depth = depth + 1;
+    }
+    else if (byte == b')' && depth == 0) {
+      pushParameter(label, start, index, mut parameters);
+
+      return Option.Some(parameters);
+    }
+    else if (byte == b')' || byte == b'>' || byte == b']' || byte == b'}') {
+      depth = depth - 1;
+    }
+    else if (byte == b',' && depth == 0) {
+      pushParameter(label, start, index, mut parameters);
+      start = index + 1;
+    }
+
+    index = index + 1;
+  }
+
+  return Option.None;
+}
+
+let pushParameter(label: str, start: usize, end: usize, mut parameters: Vec<SaiSignatureParameter>): unit {
+  let written = label.slice(start, end) |> Option.unwrapOr("");
+  let first = start + (String.len(written) - String.len(written.trimStart()));
+  let last = end - (String.len(written) - String.len(written.trimEnd()));
+
+  if (first < last) {
+    Vec.push(mut parameters, SaiSignatureParameter {
+      start: u32.fromLossy(first);
+      end: u32.fromLossy(last);
+    });
+  }
+}

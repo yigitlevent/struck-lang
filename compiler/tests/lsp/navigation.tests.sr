@@ -1,0 +1,659 @@
+import lsp:position(positionOf);
+import lsp:test_helpers(ask, canonical, changeText, documentParams, ensure, failureOf, field, initializeReply, itemsOf, lspProject, mainUri, merged, openText, positionIn, positionParams, resultOf, sameJson, succeeded, uriIn);
+import sai:test_helpers(at, jsonAt, lenAt, parsed, textAt);
+
+
+// Hover, go to definition, references, rename, completion, signature help,
+// formatting, symbols, implementations and semantic tokens, over SAI.
+
+let navTypes(): str {
+  return "type Point = \{ x: i32; y: i32; }\nimpl Point = \{\n    // Adds the coordinates.\n    let sum(this): i32;\n}\n";
+}
+
+let navSource(): str {
+  return "impl Point = \{ let sum(this): i32 \{ return this.x + this.y; } }\nlet main(): i32 \{\n    let p = Point \{ x: 1; y: 2; };\n    return p.sum();\n}\n";
+}
+
+// The project of `navTypes` and `navSource` and a server with `main.sr`
+// open: the root and the server.
+let navProject(label: str): (String, Server) {
+  let root = lspProject(label, navTypes(), navSource());
+  let uri = mainUri(root);
+  let mut server = Server.new(Encoding.Utf16);
+  openText(mut server, uri, navSource());
+  return (root, server);
+}
+
+// The result of `method` at `needle` in `navSource`, `skip` bytes in; an
+// error fails the test.
+let askNav(mut server: Server, method: str, uri: str, needle: str, skip: usize): Json {
+  let response = ask(mut server, 7, method, positionParams(uri, positionIn(navSource(), needle, skip)));
+  ensure(succeeded(response), "{method} answers: {failureOf(response)}");
+  return resultOf(response);
+}
+
+// The answer to `method` at `needle` in `navSource`, `skip` bytes in, with
+// the fields of `extra` (JSON text) added to the params.
+let askNavWith(mut server: Server, method: str, uri: str, needle: str, skip: usize, extra: str): LspResponse {
+  let params = merged(positionParams(uri, positionIn(navSource(), needle, skip)), parsed(extra));
+  return ask(mut server, 10, method, move params);
+}
+
+// The hover text at `needle` in `source`, the open text of `uri`.
+let hoverIn(mut server: Server, uri: str, source: str, needle: str): String {
+  let response = ask(mut server, 9, "textDocument/hover", positionParams(uri, positionIn(source, needle, 0)));
+  return textAt(resultOf(response), "contents.value");
+}
+
+// The lines before the first `needle` in `text`.
+let linesBefore(text: str, needle: str): usize {
+  let end = Option.unwrap(text.find(needle));
+  let mut count: usize = 0;
+  let mut index: usize = 0;
+
+  while (index < end) {
+    if (String.byteAt(text, index) == 10u8) {
+      count = count + 1;
+    }
+
+    index = index + 1;
+  }
+
+  return count;
+}
+
+// The number of edits for `uri` in a workspace edit's `changes`.
+let countIn(changes: Json, uri: str): usize { return Vec.len(itemsOf(field(changes, uri))); }
+
+test "acceptsHoverAndDefinitionCapabilities" {
+  let result = initializeReply("\{}");
+  let capabilities = at(result, "result.capabilities");
+
+  ensure(jsonAt(capabilities, "hoverProvider") == "true"
+    && jsonAt(capabilities, "definitionProvider")
+      == "true", "hover and definition offered {canonical(capabilities)}");
+}
+
+test "acceptsHoverOnLocalShowsType" {
+  let (root, mut server) = navProject("lsp-hover-local");
+  let uri = mainUri(root);
+  let hover = askNav(mut server, "textDocument/hover", uri, "p.sum", 0);
+  let value = textAt(hover, "contents.value");
+
+  ensure(textAt(hover, "contents.kind") == "markdown"
+    && value.contains("let p: main:Point"), "the local's type {value}");
+
+  let line = linesBefore(navSource(), "p.sum");
+  ensure(jsonAt(hover, "range.start.line") == "{line}", "the name's range {canonical(hover)}");
+}
+
+test "acceptsHoverOnMethodShowsSrdSignature" {
+  let (root, mut server) = navProject("lsp-hover-method");
+  let uri = mainUri(root);
+  let hover = askNav(mut server, "textDocument/hover", uri, "sum()", 0);
+  let value = textAt(hover, "contents.value");
+
+  ensure(value.contains("let sum(this): i32;")
+    && value.contains("Adds the coordinates."), "the schema signature and its comment {value}");
+
+  // The fields of `this` the call lends (02 §06.01.08).
+  ensure(value.contains("lends of `this`: reads `x`, `y`"), "the receiver's fields {value}");
+}
+
+test "acceptsDefinitionFromSrToSrd" {
+  let (root, mut server) = navProject("lsp-definition");
+  let uri = mainUri(root);
+  let locations = askNav(mut server, "textDocument/definition", uri, "sum()", 1);
+  let schemaFile = uriIn(root, "types/main.srd");
+
+  ensure(lenAt(locations, "") == 2
+    && textAt(locations, "0.uri") == schemaFile
+    && jsonAt(locations, "0.range.start.line") == "3"
+    && textAt(locations, "1.uri")
+      == uri, "the .srd signature, then the .sr body {canonical(locations)}");
+
+  let point = askNav(mut server, "textDocument/definition", uri, "Point \{", 0);
+
+  ensure(textAt(point, "0.uri") == schemaFile
+    && jsonAt(point, "0.range.start.line") == "0", "the type in the schema {canonical(point)}");
+}
+
+test "rejectsHoverOutsideSymbolReturnsNull" {
+  let (root, mut server) = navProject("lsp-hover-null");
+  let uri = mainUri(root);
+  let hover = askNav(mut server, "textDocument/hover", uri, "    return", 1);
+  ensure(hover.isNull(), "nothing at a space {canonical(hover)}");
+  let definition = askNav(mut server, "textDocument/definition", uri, "1;", 0);
+  ensure(definition.isNull(), "nothing at a literal {canonical(definition)}");
+}
+
+let docSource(): str {
+  return "// Says hello.\n// Twice, in fact.\nlet greet(): unit \{ print(\"hi\"); print(\"hi\"); }\nlet main(): i32 \{\n    // How many greetings.\n    let count = 2;\n    greet();\n    return count;\n}\n";
+}
+
+test "acceptsHoverShowsEffectsAndComments" {
+  let root = lspProject("lsp-hover-docs", "", docSource());
+  let uri = mainUri(root);
+  let mut server = Server.new(Encoding.Utf16);
+  openText(mut server, uri, docSource());
+  let greet = hoverIn(mut server, uri, docSource(), "greet();");
+
+  ensure(greet.contains("@effects(io) // computed\nlet greet(): unit")
+    && greet.contains("Says hello.\nTwice, in fact."), "the function's effects and its comment {greet}");
+
+  let count = hoverIn(mut server, uri, docSource(), "count;");
+
+  ensure(count.contains("let count: i32")
+    && count.contains("How many greetings."), "the local's comment {count}");
+
+  let main = hoverIn(mut server, uri, docSource(), "main()");
+
+  ensure(!main.contains("Twice")
+    && !main.contains("How many"), "no comment that isn't right above {main}");
+}
+
+test "acceptsHoverOnAPreludeFunctionShowsItsSignature" {
+  let root = lspProject("lsp-hover-prelude", "", docSource());
+  let uri = mainUri(root);
+  let mut server = Server.new(Encoding.Utf16);
+  openText(mut server, uri, docSource());
+  let print = hoverIn(mut server, uri, docSource(), "print(");
+
+  ensure(print.contains("let print(message: str): unit")
+    && print.contains("@effects(io)")
+    && !print.contains("computed"), "the prelude's signature {print}");
+}
+
+test "acceptsHoverOnAnExternShowsItsStatedEffects" {
+  // 03 §09.03.01: an `extern`'s `@effects` is stated, not computed.
+  let source = "extern \"C\" \{\n    @effects(io)\n    import let emit(x: i32): i32;\n}\nlet main(): i32 \{ unsafe \{ emit(1); } return 0; }\n";
+  let root = lspProject("lsp-hover-extern", "", source);
+  let uri = mainUri(root);
+  let mut server = Server.new(Encoding.Utf16);
+  openText(mut server, uri, source);
+  let text = hoverIn(mut server, uri, source, "emit(1)");
+
+  ensure(text.contains("@effects(")
+    && !text.contains("computed"), "the stated set, unmarked {text}");
+}
+
+test "acceptsHoverOnALocalBoundToAByteLiteralAsU8" {
+  // 06 §15.16 "Byte literals": `b'0'` is a `u8`.
+  let source = "let main(): i32 \{\n    let zero = b'0';\n    return i32.from(zero);\n}\n";
+  let root = lspProject("lsp-hover-byte", "", source);
+  let uri = mainUri(root);
+  let mut server = Server.new(Encoding.Utf16);
+  openText(mut server, uri, source);
+  let text = hoverIn(mut server, uri, source, "zero);");
+  ensure(text.contains("let zero: u8"), "a u8 local {text}");
+}
+
+test "acceptsHoverOnALocalBoundToAnArrayLiteralAsItsArrayType" {
+  // 02 §07.03.01: `[3, 1, 4]` is an `Array<i32, 3>`.
+  let source = "let main(): usize \{\n    let cases = [3, 1, 4];\n    return Array.len(cases);\n}\n";
+  let root = lspProject("lsp-hover-array", "", source);
+  let uri = mainUri(root);
+  let mut server = Server.new(Encoding.Utf16);
+  openText(mut server, uri, source);
+  let text = hoverIn(mut server, uri, source, "cases);");
+  ensure(text.contains("let cases: core:Array<i32, 3>"), "an array local {text}");
+}
+
+test "acceptsHoverOnATypeAliasShowsTheTypeItNames" {
+  // 01 §05.08: an alias's hover is its declaration.
+  let types = "type Parsed = Result<(i64, usize), str>;\n";
+  let source = "let parse(): Parsed \{ return .Ok((1, 2)); }\nlet main(): i32 \{ return 0; }\n";
+  let root = lspProject("lsp-hover-alias", types, source);
+  let uri = mainUri(root);
+  let mut server = Server.new(Encoding.Utf16);
+  openText(mut server, uri, source);
+  let text = hoverIn(mut server, uri, source, "Parsed");
+  ensure(text.contains("type Parsed = Result<(i64, usize), str>"), "the alias and its type {text}");
+}
+
+test "acceptsHoverOnASectionMethodShowsTheSignatureItsTraitGives" {
+  // 01 §05.04.06: the `.srd` section doesn't write the signature.
+  let types = "type Point = \{ x: i64; }\ntrait Size = \{ let size(this): i64; }\nimpl Point = \{ when Size; }\n";
+  let source = "impl Point = \{\n  when Size \{\n    let size(this) \{ return this.x; }\n  }\n}\nlet main(): i64 \{ return Point \{ x: 1 }.size(); }\n";
+  let root = lspProject("lsp-hover-section", types, source);
+  let uri = mainUri(root);
+  let mut server = Server.new(Encoding.Utf16);
+  openText(mut server, uri, source);
+  let text = hoverIn(mut server, uri, source, "size();");
+
+  ensure(text.contains("let size(this): i64")
+    && text.contains("from `Size`"), "the trait's signature and its source {text}");
+}
+
+test "acceptsHoverOnABuiltinConversionShowsItsType" {
+  let source = "let main(): i32 \{ let n: usize = 3; let w = i64.fromLossy(n); return 0; }";
+  let root = lspProject("lsp-hover-conversion", "", source);
+  let uri = mainUri(root);
+  let mut server = Server.new(Encoding.Utf16);
+  openText(mut server, uri, source);
+  let value = hoverIn(mut server, uri, source, "fromLossy");
+  ensure(value.contains("let i64.fromLossy(usize): i64"), "the conversion's type {value}");
+}
+
+// References and rename.
+
+test "acceptsReferencesAcrossSrAndSrd" {
+  let (root, mut server) = navProject("lsp-references");
+  let uri = mainUri(root);
+  let response = askNavWith(mut server, "textDocument/references", uri, "sum()", 0, "\{\"context\": \{\"includeDeclaration\": true}}");
+  let locations = itemsOf(resultOf(response));
+  let schemaFile = uriIn(root, "types/main.srd");
+  let mut inSchema: usize = 0;
+
+  for (let location in locations) {
+    if (textAt(location, "uri") == schemaFile) {
+      inSchema = inSchema + 1;
+    }
+  }
+
+  ensure(Vec.len(locations) == 3 && inSchema == 1, "the signature, the body and the call");
+  let usesResponse = askNavWith(mut server, "textDocument/references", uri, "sum()", 0, "\{\"context\": \{\"includeDeclaration\": false}}");
+  let uses = itemsOf(resultOf(usesResponse));
+  ensure(Vec.len(uses) == 1, "only the call");
+}
+
+test "acceptsRenameAsWorkspaceEdit" {
+  let (root, mut server) = navProject("lsp-rename");
+  let uri = mainUri(root);
+  let response = askNavWith(mut server, "textDocument/rename", uri, "Point \{", 0, "\{\"newName\": \"Spot\"}");
+  ensure(succeeded(response), "renamed: {failureOf(response)}");
+  let changes = field(resultOf(response), "changes");
+  let schemaFile = uriIn(root, "types/main.srd");
+
+  ensure(countIn(changes, schemaFile) == 2
+    && countIn(changes, uri)
+      == 2, "the declaration and impl in the schema, the impl and literal in the code {canonical(changes)}");
+
+  let schemaPath = Path.of(root).join("types/main.srd");
+  let onDisk = Result.expect(File.readText(schemaPath.text), "the schema reads");
+  ensure(onDisk == navTypes(), "the editor applies the edits, not the server");
+
+  let localResponse = askNavWith(mut server, "textDocument/rename", uri, "p.sum", 0, "\{\"newName\": \"point\"}");
+  let localChanges = field(resultOf(localResponse), "changes");
+
+  ensure(countIn(localChanges, uri)
+    == 2, "a local: its `let` and its read {canonical(localChanges)}");
+
+  let refused = askNavWith(mut server, "textDocument/rename", uri, "p.sum", 0, "\{\"newName\": \"return\"}");
+  ensure(!succeeded(refused), "a reserved word is refused");
+}
+
+// Completion items at `typed`'s end, after a change puts `text` in
+// `main.sr`: `label/kind` texts.
+let complete(mut server: Server, uri: str, text: str, typed: str): Vec<String> {
+  changeText(mut server, uri, 2, text);
+  let offset = Option.unwrap(text.find(typed)) + String.len(typed);
+  let response = ask(mut server, 11, "textDocument/completion", positionParams(uri, positionOf(text, offset, Encoding.Utf16)));
+  ensure(succeeded(response), "completion answers: {failureOf(response)}");
+  let result = resultOf(response);
+  let mut items = itemsOf(result);
+
+  if (!(result is .Array { items: _ })) {
+    items = itemsOf(field(result, "items"));
+  }
+
+  let mut labels: Vec<String> = Vec.new();
+
+  for (let item in items) {
+    let label = textAt(item, "label");
+    let kind = jsonAt(item, "kind");
+    Vec.push(mut labels, "{label}/{kind}");
+  }
+
+  return labels;
+}
+
+// Whether `labels` has the label `label`, of any kind.
+let hasLabel(labels: Vec<String>, label: str): bool {
+  for (let entry in labels) {
+    if (entry.startsWith("{label}/")) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// Whether `labels` has `entry`.
+let hasEntry(labels: Vec<String>, entry: str): bool {
+  for (let each in labels) {
+    if (each == entry) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+test "acceptsCompletionListsRecordFieldsAfterDot" {
+  let (root, mut server) = navProject("lsp-complete-fields");
+  let uri = mainUri(root);
+  let text = navSource().replace("return p.sum();", "p.\n    return 0;");
+  let items = complete(mut server, uri, text, "p.");
+  // FIELD = 5, METHOD = 2.
+  ensure(hasEntry(items, "x/5"), "lists x");
+  ensure(hasEntry(items, "y/5"), "lists y");
+  ensure(hasEntry(items, "sum/2"), "lists sum");
+  ensure(!hasLabel(items, "main"), "only members");
+}
+
+test "acceptsCompletionListsMissingMatchVariants" {
+  let types = "type Shape = | Circle \{ r: i32 } | Square \{ s: i32 } | Dot;";
+  let source = "let area(move shape: Shape): i32 \{\n    return match (shape) \{\n        Shape.Dot => \{ 0 }\n        \n    };\n}\n";
+  let root = lspProject("lsp-complete-variants", types, source);
+  let uri = mainUri(root);
+  let mut server = Server.new(Encoding.Utf16);
+  openText(mut server, uri, source);
+  let items = complete(mut server, uri, source, "\{ 0 }\n        ");
+
+  // ENUM_MEMBER = 20.
+  ensure(hasEntry(items, "Shape.Circle/20")
+    && hasEntry(items, "Shape.Square/20")
+    && !hasLabel(items, "Shape.Dot"), "the missing variants");
+}
+
+test "acceptsCompletionCapabilityTriggeredOnDot" {
+  let result = initializeReply("\{}");
+  let completion = at(result, "result.capabilities.completionProvider");
+  ensure(sameJson(at(completion, "triggerCharacters"), "[\".\"]"), "completion on `.` {canonical(completion)}");
+}
+
+// Formatting, over SAI `code.format` (06 §15.15).
+test "acceptsFormattingTheOpenTextAsOneEdit" {
+  let (root, mut server) = navProject("lsp-format");
+  let uri = mainUri(root);
+  let unsaved = "let main(): i32 \{   return 2; }\n";
+  changeText(mut server, uri, 2, unsaved);
+  let params = merged(documentParams(uri), parsed("\{\"options\": \{\"tabSize\": 4, \"insertSpaces\": true}}"));
+  let response = ask(mut server, 12, "textDocument/formatting", move params);
+  ensure(succeeded(response), "formatted: {failureOf(response)}");
+  let edits = resultOf(response);
+  ensure(sameJson(edits, "[\{\"range\": \{\"start\": \{\"line\": 0, \"character\": 0}, \"end\": \{\"line\": 1, \"character\": 0}}, \"newText\": \"let main(): i32 \{ return 2; }\\n\"}]"), "the unsaved text, as one edit {canonical(edits)}");
+  let codePath = Path.of(root).join("src/main.sr");
+  let onDisk = Result.expect(File.readText(codePath.text), "the code reads");
+  ensure(onDisk == navSource(), "the editor applies the edit, not the server");
+}
+
+test "acceptsTestBlocksAsDocumentSymbols" {
+  let tests = "test \"doubles\" \{\n    assert(double(2) == 4);\n}\n";
+  let root = lspProject("lsp-outline", "", "let double(n: i32): i32 \{\n    return n * 2;\n}\n");
+  writeTests(root, tests);
+  let uri = uriIn(root, "tests/main.tests.sr");
+  let mut server = Server.new(Encoding.Utf16);
+  openText(mut server, uri, tests);
+  let response = ask(mut server, 9, "textDocument/documentSymbol", documentParams(uri));
+  ensure(succeeded(response), "documentSymbol answers: {failureOf(response)}");
+  let symbols = resultOf(response);
+
+  ensure(textAt(symbols, "0.name") == "doubles"
+    && textAt(symbols, "0.detail") == "test"
+    && sameJson(at(symbols, "0.selectionRange.start"), "\{\"line\": 0, \"character\": 5}")
+    && jsonAt(symbols, "0.range.end.line")
+      == "2", "the test by its written name {canonical(symbols)}");
+
+  let hover = resultOf(ask(mut server, 10, "textDocument/hover", positionParams(uri, LspPosition.new(0, 8))));
+  let value = textAt(hover, "contents.value");
+  ensure(value.contains("test \"doubles\""), "hover on the name shows the test {value}");
+
+  let result = initializeReply("\{}");
+
+  ensure(jsonAt(result, "result.capabilities.documentSymbolProvider")
+    == "true", "document symbols offered {canonical(result)}");
+}
+
+// Writes the test module `tests/main.tests.sr` of the project at `root`.
+let writeTests(root: str, text: str): unit {
+  let full = Path.of(root).join("tests/main.tests.sr");
+  let parent = Option.unwrap(full.parent());
+  let _ = Directory.create(parent.text);
+  let _ = File.writeText(full.text, text);
+}
+
+// A part of a string literal is a name in the tree, with its written range
+// (06 §15.09), so hover, definition, references and rename
+// reach it like any other use (05 §14).
+test "acceptsNavigationInsideAStringPart" {
+  let source = "@effects(alloc, io)\nlet main(): i32 \{\n    let count = 3;\n    let p = Point \{ x: 1; y: 2; };\n    let line: String = \"\{count} at \{p.x}\";\n    print(line);\n    return count;\n}\n";
+  let root = lspProject("lsp-part", "type Point = \{ x: i32; y: i32; }\n", source);
+  let uri = mainUri(root);
+  let mut server = Server.new(Encoding.Utf16);
+  openText(mut server, uri, source);
+  let hover = askPart(mut server, uri, source, "textDocument/hover", "count} at", "\{}");
+  let value = textAt(hover, "contents.value");
+  ensure(value.contains("count: i32"), "the part's type {value}");
+  let fieldHover = askPart(mut server, uri, source, "textDocument/hover", "p.x}", "\{}");
+  let fieldValue = textAt(fieldHover, "contents.value");
+  ensure(fieldValue.contains("main:Point"), "the field path's root {fieldValue}");
+
+  let definition = askPart(mut server, uri, source, "textDocument/definition", "count} at", "\{}");
+  let mut line = jsonAt(definition, "range.start.line");
+
+  if (line == "null") {
+    line = jsonAt(definition, "0.range.start.line");
+  }
+
+  ensure(line == "2", "the `let count` {canonical(definition)}");
+
+  let references = askPart(mut server, uri, source, "textDocument/references", "count} at", "\{\"context\": \{\"includeDeclaration\": true}}");
+  ensure(lenAt(references, "") == 3, "the `let`, the part and the return {canonical(references)}");
+
+  let renamed = askPart(mut server, uri, source, "textDocument/rename", "count} at", "\{\"newName\": \"total\"}");
+  let edits = itemsOf(field(field(renamed, "changes"), uri));
+  let part = positionIn(source, "count} at", 0);
+  let partEnd = part.character + 5;
+  let mut inPlace = false;
+
+  for (let edit in edits) {
+    if (sameJson(at(edit, "range.start"), "\{\"line\": {part.line}, \"character\": {part.character}}") && jsonAt(edit, "range.end.character") == "{partEnd}") {
+      inPlace = true;
+    }
+  }
+
+  ensure(Vec.len(edits) == 3 && inPlace, "the part's text is renamed in place");
+}
+
+// The result of `method` at `needle` in `source`, with the fields of
+// `extra` (JSON text) added; an error fails the test.
+let askPart(mut server: Server, uri: str, source: str, method: str, needle: str, extra: str): Json {
+  let params = merged(positionParams(uri, positionIn(source, needle, 0)), parsed(extra));
+  let response = ask(mut server, 11, method, move params);
+  ensure(succeeded(response), "{method} answers: {failureOf(response)}");
+  return resultOf(response);
+}
+
+test "acceptsSignatureHelpAtAnOpenParen" {
+  let source = "let add(a: i32, b: i32): i32 \{ return a + b; }\nlet main(): i32 \{\n    return add(\n}\n";
+  let root = lspProject("lsp-signature-help", "", source);
+  let uri = mainUri(root);
+  let mut server = Server.new(Encoding.Utf16);
+  openText(mut server, uri, source);
+  let offset = Option.unwrap(source.find("add(\n")) + String.len("add(");
+  let response = ask(mut server, 12, "textDocument/signatureHelp", positionParams(uri, positionOf(source, offset, Encoding.Utf16)));
+  ensure(succeeded(response), "signature help answers: {failureOf(response)}");
+  let result = resultOf(response);
+
+  ensure(textAt(result, "signatures.0.label")
+    == "let add(a: i32, b: i32): i32", "the callee's header {canonical(result)}");
+
+  // Offsets in UTF-16 code units of the label.
+  ensure(sameJson(at(result, "signatures.0.parameters"), "[\{\"label\": [8, 14]}, \{\"label\": [16, 22]}]"), "both parameters {canonical(result)}");
+  ensure(jsonAt(result, "activeParameter") == "0", "the first {canonical(result)}");
+}
+
+test "acceptsSignatureHelpCapabilityTriggeredOnParenAndComma" {
+  let result = initializeReply("\{}");
+  let help = at(result, "result.capabilities.signatureHelpProvider");
+  ensure(sameJson(at(help, "triggerCharacters"), "[\"(\", \",\"]"), "signature help on `(` and `,` {canonical(help)}");
+}
+
+let modesSource(): str {
+  return "let bump(mut n: i32) \{ n = n + 1; }\nlet lengths(move e: E): usize \{\n    let name = e.name;\n    let size = String.len(name);\n    return size + String.len(e.name);\n}\nlet main(): i32 \{ let mut k = 1; bump(mut k); return k; }\n";
+}
+
+// 02 §06.01.04 and §06.01.06: a hover says whether a `let` is a view and
+// shows a parameter with its mode.
+test "acceptsHoverShowsAViewLetAndAParameterMode" {
+  let root = lspProject("lsp-hover-modes", "type E = \{ name: String; }", modesSource());
+  let uri = mainUri(root);
+  let mut server = Server.new(Encoding.Utf16);
+  openText(mut server, uri, modesSource());
+  let name = hoverIn(mut server, uri, modesSource(), "name);");
+
+  ensure(name.contains("let name: View<core:String")
+    && name.contains("a view of its place"), "the view `let` {name}");
+
+  let size = hoverIn(mut server, uri, modesSource(), "size +");
+
+  ensure(size.contains("let size: usize")
+    && !size.contains("view"), "a `let` that holds its value {size}");
+
+  let n = hoverIn(mut server, uri, modesSource(), "n + 1");
+  ensure(n.contains("mut n: i32"), "the `mut` parameter {n}");
+  let e = hoverIn(mut server, uri, modesSource(), "e.name;");
+  ensure(e.contains("move e: main:E"), "the `move` parameter {e}");
+}
+
+// 01 §05.04.07: hovering a type lists its derived traits and the part that
+// blocks a missing one.
+test "acceptsHoverShowsDerivedTraits" {
+  let types = "type Ledger = \{ tags: Vec<u8>; count: u32; }";
+  let source = "let copyOf(l: Ledger): Ledger \{ return l.clone(); }\nlet main(): i32 \{ return 0; }\n";
+  let root = lspProject("lsp-hover-derived", types, source);
+  let uri = mainUri(root);
+  let mut server = Server.new(Encoding.Utf16);
+  openText(mut server, uri, source);
+  let ledger = hoverIn(mut server, uri, source, "Ledger)");
+
+  ensure(ledger.contains("derived: `Clone`, `Eq`, `Ord`;")
+    && ledger.contains("no `Hash`: its field `tags`"), "the derived traits and the blocker {ledger}");
+}
+
+test "acceptsHoverOnAVariantShowsItsUnion" {
+  let types = "type Shape = | Circle \{ r: i32 } | Dot;";
+  let source = "let area(move shape: Shape): i32 \{\n    return match (shape) \{\n        .Circle \{ r } => \{ r }\n        .Dot => \{ 0 }\n    };\n}\n";
+  let root = lspProject("lsp-hover-variant", types, source);
+  let uri = mainUri(root);
+  let mut server = Server.new(Encoding.Utf16);
+  openText(mut server, uri, source);
+  let dot = hoverIn(mut server, uri, source, "Dot =>");
+  ensure(dot.contains("```struck\nShape.Dot\n```"), "the variant with its union {dot}");
+  let circle = hoverIn(mut server, uri, source, "Circle \{");
+  ensure(circle.contains("```struck\nShape.Circle \{ r: i32 }\n```"), "the variant with its union and payload {circle}");
+}
+
+// `workspace/symbol` over SAI `symbol.search`: the open projects'
+// declarations, ranked, each at its file (04 §11.03.15).
+test "acceptsWorkspaceSymbolsOfAnOpenProject" {
+  let reply = initializeReply("\{}");
+
+  ensure(jsonAt(reply, "result.capabilities.workspaceSymbolProvider")
+    == "true", "{canonical(reply)}");
+
+  let code = "let makeCircle(): Circle \{\n    return Circle \{ radius: 1.0 };\n}\n";
+  let root = lspProject("lsp-workspace-symbols", "type Circle = \{ radius: f64; }\n", code);
+  let uri = mainUri(root);
+  let schemaUri = uriIn(root, "types/main.srd");
+  let mut server = Server.new(Encoding.Utf16);
+  openText(mut server, uri, code);
+  let symbols = resultOf(ask(mut server, 30, "workspace/symbol", parsed("\{\"query\": \"circ\"}")));
+
+  ensure(textAt(symbols, "0.name") == "Circle"
+    && textAt(symbols, "0.location.uri") == schemaUri
+    && textAt(symbols, "1.name") == "makeCircle"
+    && textAt(symbols, "1.location.uri") == uri
+    && sameJson(at(symbols, "1.location.range.start"), "\{\"line\": 0, \"character\": 4}"), "the type, then the function, each at its name {canonical(symbols)}");
+
+  ensure(symbols is .Array { items: _ }, "an array {canonical(symbols)}");
+
+  let listed = itemsOf(symbols);
+
+  for (let symbol in listed) {
+    ensure(!textAt(symbol, "location.uri").contains("<"), "the prelude has no file to open {canonical(symbols)}");
+  }
+}
+
+// Go to implementation over SAI `symbol.implementations`: from a trait to
+// each impl's section, and from a trait's method to each impl's method
+// (04 §11.03.15).
+test "acceptsGoToImplementationOfATraitAndItsMethod" {
+  let reply = initializeReply("\{}");
+
+  ensure(jsonAt(reply, "result.capabilities.implementationProvider")
+    == "true", "{canonical(reply)}");
+
+  let types = "trait Shape = \{\n  let area(this): f64;\n}\ntype Circle = \{ r: f64; }\nimpl Circle = \{ when Shape; }\ntype Square = \{ s: f64; }\nimpl Square = \{ when Shape; }\n";
+  let code = "impl Circle = \{\n  when Shape \{\n    let area(this) \{ return this.r; }\n  }\n}\nimpl Square = \{\n  when Shape \{\n    let area(this) \{ return this.s; }\n  }\n}\n";
+  let root = lspProject("lsp-implementation", types, code);
+  let schemaUri = uriIn(root, "types/main.srd");
+  let uri = mainUri(root);
+  let mut server = Server.new(Encoding.Utf16);
+  openText(mut server, schemaUri, types);
+  let locations = resultOf(ask(mut server, 31, "textDocument/implementation", positionParams(schemaUri, LspPosition.new(0, 7))));
+
+  ensure((locations is .Array { items: _ })
+    && lenAt(locations, "") == 2
+    && textAt(locations, "0.uri") == schemaUri
+    && sameJson(at(locations, "0.range.start"), "\{\"line\": 4, \"character\": 21}")
+    && sameJson(at(locations, "1.range.start"), "\{\"line\": 6, \"character\": 21}"), "each impl's section, at its trait {canonical(locations)}");
+
+  let methods = resultOf(ask(mut server, 32, "textDocument/implementation", positionParams(schemaUri, LspPosition.new(1, 7))));
+
+  ensure((methods is .Array { items: _ })
+    && lenAt(methods, "") == 2
+    && textAt(methods, "0.uri") == uri
+    && sameJson(at(methods, "0.range.start"), "\{\"line\": 2, \"character\": 8}")
+    && sameJson(at(methods, "1.range.start"), "\{\"line\": 7, \"character\": 8}"), "each impl's method {canonical(methods)}");
+}
+
+// Semantic tokens over SAI `tokens.classify`: each name colored by what it
+// resolves to, relative to the one before, in the legend's numbers
+// (04 §11.03.16).
+test "acceptsSemanticTokensWithTheirLegend" {
+  let reply = initializeReply("\{}");
+  let provider = at(reply, "result.capabilities.semanticTokensProvider");
+
+  ensure(jsonAt(provider, "full") == "true"
+    && textAt(provider, "legend.tokenTypes.1") == "type"
+    && textAt(provider, "legend.tokenTypes.8") == "variable"
+    && sameJson(at(provider, "legend.tokenModifiers"), "[\"declaration\", \"readonly\", \"defaultLibrary\"]"), "full tokens, with the legend {canonical(reply)}");
+
+  // `😀` is two UTF-16 units and four bytes, before `p` on its line.
+  let code = "let main(): i64 \{\n  let s = \"\u{1f600}\"; let p = Point \{ x: 1 };\n  return p.x;\n}\n";
+  let root = lspProject("lsp-semantic-tokens", "type Point = \{ x: i64; }\n", code);
+  let uri = mainUri(root);
+  let mut server = Server.new(Encoding.Utf16);
+  openText(mut server, uri, code);
+  let data = at(resultOf(ask(mut server, 40, "textDocument/semanticTokens/full", documentParams(uri))), "data");
+  // (delta line, delta start, length, type, modifiers): `main` a
+  // declared function, `i64` a library type, `s` and `p` read-only
+  // declared locals (`p` 14 UTF-16 units after `s`), `Point` a type,
+  // the literal's field `x`, then `p` and its field `x`.
+  ensure(sameJson(data, "[0, 4, 4, 5, 1, 0, 8, 3, 1, 4, 1, 6, 1, 8, 3, 0, 14, 1, 8, 3, 0, 4, 5, 1, 0, 0, 8, 1, 9, 0, 1, 9, 1, 8, 2, 0, 2, 1, 9, 0]"), "tokens {canonical(data)}");
+}
+
+// A local bound to `()` hovers as `unit` (06 §15.16).
+test "acceptsHoverOnALocalBoundToTheUnitLiteral" {
+  let source = "let main(): i32 \{\n  let nothing = ();\n  return 0;\n}\n";
+  let root = lspProject("lsp-hover-unit", "", source);
+  let uri = mainUri(root);
+  let mut server = Server.new(Encoding.Utf16);
+  openText(mut server, uri, source);
+  let value = hoverIn(mut server, uri, source, "nothing");
+  ensure(value.contains("let nothing: unit"), "the local's type {value}");
+}
+
+test "acceptsHoverOnAStringLiteralUnionsTextFunction" {
+  let types = "type Keyword = | \"star\" | \"ship\";\n";
+  let source = "let main(): i32 \{\n  let found = Keyword.tryFromText(\"star\");\n  return 0;\n}\n";
+  let root = lspProject("lsp-hover-text", types, source);
+  let uri = mainUri(root);
+  let mut server = Server.new(Encoding.Utf16);
+  openText(mut server, uri, source);
+  let value = hoverIn(mut server, uri, source, "tryFromText");
+  ensure(value.contains("let Keyword.tryFromText(text: str): Option<Keyword>"), "the generated function's signature {value}");
+}

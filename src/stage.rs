@@ -329,6 +329,12 @@ pub fn test_text(root: &Path) -> String {
     text
 }
 
+/// The responses of an SAI session to the transcript at `path`
+/// (`sai::transcript`).
+pub fn sai_text(path: &Path) -> String {
+    crate::sai::transcript::replay(path)
+}
+
 pub(crate) fn test_keys(checked: &CheckedProject) -> Vec<crate::resolver::SymbolKey> {
     let mut keys = Vec::new();
     for module in &checked.resolved.modules {

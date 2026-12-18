@@ -1,0 +1,471 @@
+// Hover and go to definition, from SAI `symbol.at`.
+
+import semantic(typeExprText);
+
+
+// The longest declaration a hover shows, in lines.
+let maxLines(): usize { return 30; }
+
+// A parameter as its declaration writes it: its mode, then the type the
+// mode gives a view of (02 §06.01.06).
+let parameterText(target: SymbolAt): String {
+  let mut mode = String.new();
+  let mut views = false;
+
+  if (target.mode is .Some(stated)) {
+    match (stated) {
+      | Read => {
+          views = true;
+        }
+      | Mut => {
+          mode = String.from("mut ");
+          views = true;
+        }
+      | Move => {
+          mode = String.from("move ");
+        }
+    };
+  }
+
+  if (target.typeExpr is .Some(written)) {
+    if (views) {
+      if (written is .Reference { mutable, target: viewed }) {
+        let inner: View<TypeExpr> = viewed;
+        return "{mode}{target.name}: {typeExprText(inner)}";
+      }
+    }
+
+    return "{mode}{target.name}: {typeExprText(written)}";
+  }
+
+  return "{mode}{target.name}";
+}
+
+// A type's derived traits (01 §05.04.07): "derived: `Clone`, `Eq`; no
+// `Ord`: its field `tags` (`Vec<u8>`) has none".
+let derivedText(traits: Vec<DerivedTraitInfo>): Option<String> {
+  let mut has: Vec<String> = Vec.new();
+
+  for (let derived in traits) {
+    if (derived.derived) {
+      Vec.push(mut has, "`{derived.traitName}`");
+    }
+  }
+
+  let mut parts: Vec<String> = Vec.new();
+
+  if (Vec.len(has) > 0) {
+    let listed = joinTexts(has, ", ");
+    Vec.push(mut parts, "derived: {listed}");
+  }
+
+  for (let derived in traits) {
+    if (derived.blockedBy is .Some(blockedBy)) {
+      Vec.push(mut parts, "no `{derived.traitName}`: {blockedBy}");
+    }
+  }
+
+  if (Vec.len(parts) == 0) {
+    return Option.None;
+  }
+
+  return Option.Some { value: joinTexts(parts, "; ") };
+}
+
+// The texts with `separator` between each two.
+let joinTexts(parts: Vec<String>, separator: str): String {
+  let mut joined = String.new();
+  let mut first = true;
+
+  for (let part in parts) {
+    if (!first) {
+      String.push(mut joined, separator);
+    }
+
+    first = false;
+    String.push(mut joined, part);
+  }
+
+  return joined;
+}
+
+// The names, each in backquotes, with `, ` between each two.
+let quotedNames(names: Vec<String>): String {
+  let mut quoted: Vec<String> = Vec.new();
+
+  for (let name in names) {
+    Vec.push(mut quoted, "`{name}`");
+  }
+
+  return joinTexts(quoted, ", ");
+}
+
+// What a method's call lends of `this` (02 §06.01.08): `lends: writes
+// `burned`; reads `ships``, or why it lends the whole receiver.
+let receiverFieldsText(fields: Option<ReceiverFields>): Option<String> {
+  let .Some(lent) = fields else { return Option.None; };
+
+  if (lent.whole is .Some(whole)) {
+    return Option.Some { value: "lends all of `this`: {whole}" };
+  }
+
+  let mut parts: Vec<String> = Vec.new();
+
+  if (Vec.len(lent.writes) > 0) {
+    Vec.push(mut parts, "writes {quotedNames(lent.writes)}");
+  }
+
+  if (Vec.len(lent.reads) > 0) {
+    Vec.push(mut parts, "reads {quotedNames(lent.reads)}");
+  }
+
+  if (Vec.len(parts) == 0) {
+    return Option.Some { value: String.from("lends nothing of `this`") };
+  }
+
+  let listed = joinTexts(parts, "; ");
+  return Option.Some { value: "lends of `this`: {listed}" };
+}
+
+// The code a hover shows when no declaration gives it.
+let fallbackText(target: SymbolAt, ty: str): String {
+  let name: String = if (target.symbol is .Some(symbol)) {
+    symbol.name.clone()
+  }
+  else {
+    target.name.clone()
+  };
+
+  if (target.typeExpr is .Some(written)) {
+    // A function without a declaration: `let i64.fromLossy(usize): i64`.
+    if (written is .Function { parameters, result }) {
+      let mut texts: Vec<String> = Vec.new();
+
+      for (let parameter in parameters) {
+        Vec.push(mut texts, typeExprText(parameter));
+      }
+
+      let inner: View<TypeExpr> = result;
+      let listed = joinTexts(texts, ", ");
+      return "let {name}({listed}): {typeExprText(inner)}";
+    }
+  }
+
+  return "{kindWord(target.kind)} {name}{ty}";
+}
+
+// The declaration's code: the declaration's text when it has one, else
+// what the symbol's type says.
+let declaredText(target: SymbolAt, mut texts: Texts, ty: str): String {
+  if (Vec.len(target.declarations) > 0) {
+    let declaration: View<SourceRange> = target.declarations[0];
+
+    if (texts.text(declaration.path) is .Some(text)) {
+      if (signature(text, declaration) is .Some(code)) {
+        if (target.kind == SymbolAtKind.Variant) {
+          if (target.symbol is .Some(symbol)) {
+            return variantText(code, symbol.name);
+          }
+        }
+
+        return code.clone();
+      }
+    }
+  }
+
+  return fallbackText(target, ty);
+}
+
+// What hovering `target` shows: its declaration as code, then the
+// comment above the declaration.
+export let hover(target: SymbolAt, mut texts: Texts, encoding: Encoding): LspHover {
+  let ty: String = if (target.typeExpr is .Some(written)) {
+    ": {typeExprText(written)}"
+  }
+  else {
+    String.new()
+  };
+
+  let parameter = if (target.binding is .Some(binding)) {
+    binding == AtLocalBinding.Parameter
+  }
+  else {
+    false
+  };
+
+  let code: String = if (target.kind == SymbolAtKind.Local && parameter) {
+    parameterText(target)
+  }
+  else if (target.kind == SymbolAtKind.Local) {
+    "let {target.name}{ty}"
+  }
+  else if (target.kind == SymbolAtKind.Field) {
+    "{target.name}{ty}"
+  }
+  else if (target.derivedSignature is .Some(derived)) {
+    derived.clone()
+  }
+  else {
+    declaredText(target, mut texts, ty)
+  };
+
+  // Effects the declaration doesn't spell: computed ones are marked
+  // (03 §09.03.01).
+  let effects = joinTexts(target.effects, ", ");
+
+  let shown: String = if (Vec.len(target.effects) == 0 || code.contains("@effects")) {
+    code
+  }
+  else if (target.effectsComputed) {
+    "@effects({effects}) // computed\n{code}"
+  }
+  else {
+    "@effects({effects})\n{code}"
+  };
+
+  let mut value = "```struck\n{shown}\n```";
+
+  if (target.binding is .Some(binding)) {
+    if (binding == AtLocalBinding.View) {
+      String.push(mut value, "\n\na view of its place: using it moves nothing");
+    }
+  }
+
+  if (receiverFieldsText(target.receiverFields.clone()) is .Some(fields)) {
+    String.push(mut value, "\n\n");
+    String.push(mut value, fields);
+  }
+
+  if (derivedText(target.derivedTraits) is .Some(derived)) {
+    String.push(mut value, "\n\n");
+    String.push(mut value, derived);
+  }
+
+  // The comments right above each declaration: the `.srd` one, then the
+  // `.sr` body's, each once.
+  let mut comments: Vec<String> = Vec.new();
+
+  for (let declaration in target.declarations) {
+    if (texts.text(declaration.path) is .Some(text)) {
+      if (commentAbove(text, declaration) is .Some(comment)) {
+        let mut seen = false;
+
+        for (let earlier in comments) {
+          if (earlier == comment) {
+            seen = true;
+          }
+        }
+
+        if (!seen) {
+          Vec.push(mut comments, comment.clone());
+        }
+      }
+    }
+  }
+
+  for (let comment in comments) {
+    String.push(mut value, "\n\n");
+    String.push(mut value, comment);
+  }
+
+  let mut range: Option<LspRange> = Option.None;
+
+  if (texts.range(target.range, encoding) is .Some(pair)) {
+    if (pair is (uri, found)) {
+      range = Option.Some { value: found };
+    }
+  }
+
+  return LspHover {
+    contents: LspMarkupContent { kind: String.from("markdown"); value: value };
+    range: range;
+  };
+}
+
+// Where `target` is declared: the `.srd` declaration, then the `.sr`
+// body; `None` when none is in a file (a builtin or prelude symbol).
+export let definition(target: SymbolAt, mut texts: Texts, encoding: Encoding): Option<Vec<LspLocation>> {
+  let mut locations: Vec<LspLocation> = Vec.new();
+
+  for (let declaration in target.declarations) {
+    if (texts.range(declaration, encoding) is .Some(pair)) {
+      if (pair is (uri, range)) {
+        Vec.push(mut locations, LspLocation { uri: uri.clone(); range: range });
+      }
+    }
+  }
+
+  if (Vec.len(locations) == 0) {
+    return Option.None;
+  }
+
+  return Option.Some { value: locations };
+}
+
+// The declaration's text without a body: a schema declaration whole, a
+// code declaration up to its body's `{`.
+let signature(text: str, declaration: SourceRange): Option<String> {
+  let whole = text.slice(usize.fromLossy(declaration.startByte), usize.fromLossy(declaration.endByte)) |> try;
+  let mut head = whole;
+
+  if (declaration.path.endsWith(".sr")) {
+    let mut depth: i32 = 0;
+    let mut at: usize = 0;
+    let mut found = false;
+
+    for (let c in String.chars(whole)) {
+      if (!found) {
+        if (c == '(' || c == '<' || c == '[') {
+          depth = depth + 1;
+        }
+        else if (c == ')' || c == '>' || c == ']') {
+          depth = depth - 1;
+        }
+
+        if (c == '\{' && depth <= 0) {
+          found = true;
+        }
+        else {
+          at = at + String.len(String.of(c));
+        }
+      }
+    }
+
+    if (found) {
+      head = Option.unwrap(whole.slice(0, at));
+    }
+  }
+
+  let mut lines: Vec<String> = Vec.new();
+
+  for (let line in String.lines(head.trim())) {
+    Vec.push(mut lines, String.from(line));
+  }
+
+  let count = Vec.len(lines);
+  let mut shown = String.new();
+  let mut index: usize = 0;
+
+  while (index < count && index < maxLines()) {
+    if (index > 0) {
+      String.push(mut shown, "\n");
+    }
+
+    String.push(mut shown, lines[index]);
+    index = index + 1;
+  }
+
+  if (count > maxLines()) {
+    String.push(mut shown, "\n…");
+  }
+
+  if (String.len(shown) == 0) {
+    return Option.None;
+  }
+
+  return Option.Some { value: shown };
+}
+
+// A variant's declaration (`| Circle { r: i32 }`) named with its union,
+// `qualified` (`Shape.Circle { r: i32 }`).
+let variantText(declared: str, qualified: str): String {
+  let mut written = declared.trimStart();
+
+  while (written.startsWith("|")) {
+    written = Option.unwrap(written.slice(1, String.len(written)));
+  }
+
+  written = written.trimStart();
+  let mut short = qualified;
+  let mut index = String.len(qualified);
+  let mut found = false;
+
+  while (index > 0 && !found) {
+    index = index - 1;
+
+    if (String.byteAt(qualified, index) == 46u8) {
+      short = Option.unwrap(qualified.slice(index + 1, String.len(qualified)));
+      found = true;
+    }
+  }
+
+  if (written.startsWith(short)) {
+    let payload = Option.unwrap(written.slice(String.len(short), String.len(written)));
+    return "{qualified}{payload}";
+  }
+
+  return String.from(qualified);
+}
+
+// The `//` lines right above the declaration, without their markers,
+// past any `@` attribute lines between them; `None` for a declaration
+// that doesn't start its line (a parameter).
+let commentAbove(text: str, declaration: SourceRange): Option<String> {
+  let start = usize.fromLossy(declaration.startByte);
+  let before = text.slice(0, start) |> try;
+  let mut lineStart = String.len(before);
+
+  while (lineStart > 0 && String.byteAt(before, lineStart - 1) != 10u8) {
+    lineStart = lineStart - 1;
+  }
+
+  if (String.len(Option.unwrap(before.slice(lineStart, start)).trim()) > 0) {
+    return Option.None;
+  }
+
+  let mut lines: Vec<String> = Vec.new();
+
+  for (let line in String.lines(Option.unwrap(before.slice(0, lineStart)))) {
+    Vec.push(mut lines, String.from(line));
+  }
+
+  let mut comment: Vec<String> = Vec.new();
+  let mut index = Vec.len(lines);
+  let mut attributes = true;
+  let mut more = true;
+
+  while (index > 0 && more) {
+    index = index - 1;
+    let line = lines[index].trim();
+
+    if (attributes && line.startsWith("@")) {
+      // An attribute line between the comment and the declaration.
+    }
+    else if (line.startsWith("//")) {
+      attributes = false;
+      let mut marker = line;
+
+      while (marker.startsWith("/")) {
+        marker = Option.unwrap(marker.slice(1, String.len(marker)));
+      }
+
+      Vec.push(mut comment, String.from(marker.trim()));
+    }
+    else {
+      more = false;
+    }
+  }
+
+  Vec.reverse(mut comment);
+  let joined = joinTexts(comment, "\n");
+
+  if (String.len(joined) == 0) {
+    return Option.None;
+  }
+
+  return Option.Some { value: joined };
+}
+
+let kindWord(kind: SymbolAtKind): str {
+  match (kind) {
+    | Type     => { return "type"; }
+    | Trait    => { return "trait"; }
+    | Variant  => { return "variant"; }
+    | Function => { return "let"; }
+    | Method   => { return "let"; }
+    | Value    => { return "let"; }
+    | Local    => { return "let"; }
+    | Field    => { return "field"; }
+    | Test     => { return "test"; }
+  };
+}

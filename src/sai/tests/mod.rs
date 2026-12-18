@@ -45,6 +45,7 @@ mod testing;
 mod threads;
 mod tokens;
 mod traits;
+mod transcripts;
 mod usage;
 mod variants_and_patterns;
 
