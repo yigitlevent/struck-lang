@@ -144,3 +144,79 @@ pub const ENTRY_ERROR: u8 = b'E';
 /// The kind bytes of a false `assert`'s two sides (05 §13.08).
 pub const ENTRY_ASSERT_LEFT: u8 = b'L';
 pub const ENTRY_ASSERT_RIGHT: u8 = b'G';
+
+/// The entries of a program's output, each rendered as the interpreter
+/// displays values (see `runtime/struck_rt.c` for the stream). A program
+/// stopped partway leaves its last entry unfinished; it is dropped.
+pub fn entries(bytes: &[u8]) -> Vec<(u8, String)> {
+    let mut entries = Vec::new();
+    let mut at = 0;
+    let mut current: Option<(u8, String)> = None;
+    let number = |at: &mut usize, end: u8| -> u64 {
+        let start = *at;
+        while *at < bytes.len() && bytes[*at] != end {
+            *at += 1;
+        }
+        let value = std::str::from_utf8(&bytes[start..*at])
+            .ok()
+            .and_then(|digits| digits.parse().ok())
+            .unwrap_or_default();
+        *at += 1;
+        value
+    };
+    while at < bytes.len() {
+        let byte = bytes[at];
+        at += 1;
+        match byte {
+            2 if at < bytes.len() => {
+                current = Some((bytes[at], String::new()));
+                at += 1;
+            }
+            3 => entries.extend(current.take()),
+            1 if at < bytes.len() => {
+                let kind = bytes[at];
+                at += 1;
+                let text = match kind {
+                    b'd' | b'f' => {
+                        let digits = if kind == b'd' { 16 } else { 8 };
+                        let end = (at + digits).min(bytes.len());
+                        let hex = std::str::from_utf8(&bytes[at..end]).unwrap_or_default();
+                        at = end;
+                        let bits = u64::from_str_radix(hex, 16).unwrap_or_default();
+                        if kind == b'd' {
+                            format!("{}", f64::from_bits(bits))
+                        } else {
+                            format!("{}", f32::from_bits(bits as u32))
+                        }
+                    }
+                    b'c' => {
+                        let code = number(&mut at, b';');
+                        format!("{:?}", char::from_u32(code as u32).unwrap_or('\u{fffd}'))
+                    }
+                    // A string, quoted as a value or as written ('b').
+                    b's' | b'b' => {
+                        let length = number(&mut at, b':') as usize;
+                        let end = (at + length).min(bytes.len());
+                        let text = String::from_utf8_lossy(&bytes[at..end]).into_owned();
+                        at = end;
+                        if kind == b's' {
+                            format!("{text:?}")
+                        } else {
+                            text
+                        }
+                    }
+                    _ => String::new(),
+                };
+                if let Some((_, entry)) = &mut current {
+                    entry.push_str(&text);
+                }
+            }
+            _ => {
+                if let Some((_, entry)) = &mut current {
+                    entry.push(byte as char);
+                }
+            }
+        }
+    }
+    entries
+}

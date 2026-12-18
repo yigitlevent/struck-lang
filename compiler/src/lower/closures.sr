@@ -270,6 +270,34 @@ impl Lowerer = {
       instance: Option.None;
     });
   }
+  // A new closure type: its environment record of `fields` and its
+  // lambda's function, which is queued when the lambda is met.
+  let closureInfo(mut this, checked: CheckedProject, ty: Type, move fields: Vec<Field>, mutable: bool, once: bool): unit {
+    let symbol = this.closureBase(checked, ty.clone());
+    let label = withoutPrefix(symbol.clone(), "_S.");
+    let index = u32.fromLossy(Vec.len(this.module.types));
+
+    Vec.push(mut this.module.types, TypeDef {
+      name: label;
+      repr: Repr.Default;
+      align: Option.None;
+      flatten: Vec.new();
+      kind: TypeDefKind.Record { fields: fields };
+      drop: Option.None;
+      collection: Option.None;
+    });
+
+    if (isCopyType(ty.clone(), checked.analysis.types.copyTypes)) {
+      UnorderedSet.insert(mut this.copyTypes, index);
+    }
+
+    OrderedMap.insert(mut this.closures, ty.clone(), LowerClosureInfo {
+      symbol: symbol;
+      env: IrType.Named { index: index };
+      mutable: mutable;
+      once: once;
+    });
+  }
 }
 
 impl FnLowerer = {
@@ -307,6 +335,7 @@ impl FnLowerer = {
       piped: Option.None;
       preset: Option.None;
       plans: UnorderedMap.new();
+      sequences: Vec.new();
       chains: Vec.new();
       bindLog: Option.None;
       derived: Option.None;
@@ -440,52 +469,32 @@ impl FnLowerer = {
       Vec.push(mut values, move value);
     }
 
-    let mut env: IrType = IrType.Unit;
-
-    if (OrderedMap.get(cx.closures, ty.clone()) is .Some(info)) {
-      env = info.env.clone();
+    // A closure a lambda returns may have its environment already, made
+    // when a caller needed its type.
+    if (!OrderedMap.contains(cx.closures, ty.clone())) {
+      cx.closureInfo(checked, ty.clone(), move fields, mutable, once);
     }
-    else {
-      let symbol = cx.closureBase(checked, ty.clone());
-      let label = withoutPrefix(symbol.clone(), "_S.");
-      let index = u32.fromLossy(Vec.len(cx.module.types));
 
-      Vec.push(mut cx.module.types, TypeDef {
-        name: label;
-        repr: Repr.Default;
-        align: Option.None;
-        flatten: Vec.new();
-        kind: TypeDefKind.Record { fields: fields };
-        drop: Option.None;
-        collection: Option.None;
-      });
+    let .Some(held) = OrderedMap.get(cx.closures, ty.clone()) else { panic("a closure type made above"); };
+    let info: LowerClosureInfo = held.clone();
+    let env = info.env.clone();
 
-      if (isCopyType(ty.clone(), types.copyTypes)) {
-        UnorderedSet.insert(mut cx.copyTypes, index);
-      }
-
-      env = IrType.Named { index: index };
-
-      OrderedMap.insert(mut cx.closures, ty.clone(), LowerClosureInfo {
-        symbol: symbol.clone();
-        env: env.clone();
-        mutable: mutable;
-        once: once;
-      });
-
-      UnorderedSet.insert(mut cx.queued, symbol.clone());
+    if (!UnorderedSet.contains(cx.queued, info.symbol.clone())) {
+      UnorderedSet.insert(mut cx.queued, info.symbol.clone());
+      let returned: View<Type> = result;
+      this.returnedClosure(checked, mut cx, returned.clone(), expression.span) |> try;
 
       let siteOf = SyntaxSite { module: this.module; node: expression.id; span: expression.span };
 
       Deque.pushBack(mut cx.queue, Queued {
-        symbol: symbol;
+        symbol: info.symbol.clone();
         module: this.module;
         body: LowerBody.Lambda {
           lambda: LambdaBody {
             expression: siteOf;
             env: env.clone();
-            mutable: mutable;
-            once: once;
+            mutable: info.mutable;
+            once: info.once;
             captures: kept;
             signature: (parameterTypes.clone(), result.clone());
           };
@@ -501,6 +510,63 @@ impl FnLowerer = {
       kind: AggregateKind.Record { ty: recordIndex };
       operands: values;
     }, loc));
+  }
+
+  // A closure that a lambda returns, made in its body (03 §09.02): its
+  // environment is made now, from its captures' types, so a caller can
+  // hold the returned value before the body is lowered.
+  let returnedClosure(mut this, checked: CheckedProject, mut cx: Lowerer, result: Type, span: Span): Lowered<unit> {
+    let .Closure { lambda, parameters: _, result: innerResult, generics: _ } = result.clone() else {
+      return Result.Ok { value: () };
+    };
+
+    if (OrderedMap.contains(cx.closures, result.clone())) {
+      return Result.Ok { value: () };
+    }
+
+    let types: View<TypeCheckOutput> = checked.analysis.types;
+    let mut captures: Vec<Capture> = Vec.new();
+
+    if (OrderedMap.get(types.captures, lambda.clone()) is .Some(found)) {
+      captures = found.clone();
+    }
+
+    let mut fields: Vec<Field> = Vec.new();
+    let mut mutable = false;
+
+    for (let capture in captures) {
+      let checkedOf = this.checkedType(checked, cx, capture.reference.clone());
+
+      if (Option.isNone(checkedOf)) {
+        let message = "a capture of `{capture.name}` with no type";
+
+        return Result.Err { error: this.error(checked, cx, span, message) };
+      }
+
+      let varType = this.irType(checked, mut cx, Option.unwrap(move checkedOf), span) |> try;
+      let borrowed =
+        capture.kind == CaptureKind.Borrow
+        || capture.kind == CaptureKind.BorrowMutable;
+
+      if (capture.kind == CaptureKind.BorrowMutable || capture.kind == CaptureKind.Move) {
+        mutable = true;
+      }
+
+      let mut fieldType = varType.clone();
+
+      if (borrowed) {
+        fieldType = IrType.pointer(capture.kind == CaptureKind.BorrowMutable, move varType);
+      }
+
+      Vec.push(mut fields, Field { name: capture.name.clone(); ty: fieldType });
+    }
+
+    let once = OrderedSet.contains(checked.analysis.calledOnce, lambda.clone());
+    cx.closureInfo(checked, result.clone(), move fields, mutable, once);
+
+    let inner: View<Type> = innerResult;
+
+    return this.returnedClosure(checked, mut cx, inner.clone(), span);
   }
 
   let localPlace(this, node: NodeKey): Option<IrPlace> {
@@ -526,6 +592,12 @@ impl FnLowerer = {
   }
 
   let closureEnv(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, callee: Expression, closure: Type, loc: Loc): Lowered<Option<(String, Operand)>> {
+    // The callee first: a lambda written in place (`x |> (y => …)`)
+    // makes its closure type as it is lowered.
+    let located = this.placeOrTemporary(checked, mut cx, callee, loc) |> try;
+
+    let .Some(found) = located else { return Result.Ok { value: Option.None }; };
+
     let .Some(held) = OrderedMap.get(cx.closures, closure.clone()) else {
       return Result.Err {
         error: this.unsupported(checked, cx, call.span, "a call of a closure made elsewhere");
@@ -533,10 +605,6 @@ impl FnLowerer = {
     };
 
     let info: LowerClosureInfo = held.clone();
-
-    let located = this.placeOrTemporary(checked, mut cx, callee, loc) |> try;
-
-    let .Some(found) = located else { return Result.Ok { value: Option.None }; };
 
     let (startPlace, startType) = found.clone();
     let (reached, placeType) = this.derefAll(move startPlace, move startType);

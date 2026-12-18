@@ -105,16 +105,25 @@ pub(crate) fn run_pure_tests(checked: &mut CheckedProject) {
     if has_errors {
         return;
     }
+    let pure: Vec<Test> = tests(checked)
+        .into_iter()
+        .filter(|test| {
+            let mut effects = test.effects;
+            effects.remove(crate::effect::Effect::Panic);
+            effects.is_empty()
+        })
+        .collect();
+    // A project with no pure test lowers nothing.
+    if pure.is_empty() {
+        return;
+    }
+    let keys: Vec<SymbolKey> = pure.iter().map(|test| test.key.clone()).collect();
+    let program = crate::interp::ir::TestProgram::new(checked, &keys);
     let mut steps_left = STEPS_PER_PROJECT;
     let mut left = 0;
     let mut failures = Vec::new();
-    let mut runner = Runner::new(checked);
-    for test in tests(checked) {
-        let mut effects = test.effects;
-        effects.remove(crate::effect::Effect::Panic);
-        if !effects.is_empty() {
-            continue;
-        }
+    let mut runner = Runner::new(checked, &program);
+    for test in pure {
         if steps_left == 0 {
             left += 1;
             continue;

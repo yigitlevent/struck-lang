@@ -17,6 +17,7 @@ use crate::ir::{
     Statement, Terminator, TerminatorKind, TypeDefKind,
 };
 use crate::resolver::{CaptureKind, NodeKey};
+use crate::source::Span;
 use crate::typecheck::Type;
 
 /// A lambda to lower as a function.
@@ -56,6 +57,40 @@ pub(super) struct ClosureInfo {
 }
 
 impl Lowerer<'_> {
+    /// A new closure type: its environment record of `fields` and its
+    /// lambda's function, which is queued when the lambda is met.
+    fn closure_info(
+        &mut self,
+        ty: &Type,
+        fields: Vec<ir::Field>,
+        mutable: bool,
+        once: bool,
+    ) -> ClosureInfo {
+        let symbol = self.closure_base(ty);
+        let label = symbol.trim_start_matches("_S.").to_owned();
+        let index = self.module.types.len() as u32;
+        self.module.types.push(ir::TypeDef {
+            name: label,
+            repr: ir::Repr::Default,
+            align: None,
+            flatten: Vec::new(),
+            kind: TypeDefKind::Record(fields),
+            drop: None,
+            collection: None,
+        });
+        if crate::typecheck::is_copy_type(ty, &self.checked.analysis.types.copy_types) {
+            self.copy_types.insert(index);
+        }
+        let info = ClosureInfo {
+            symbol,
+            env: IrType::Named(index),
+            mutable,
+            once,
+        };
+        self.closures.insert(ty.clone(), info.clone());
+        info
+    }
+
     /// How a type reads in a symbol or a type's name: as `src/layout`
     /// names it, but a closure by its lambda and a function value by its
     /// signature, so two instantiations never share a name.
@@ -170,6 +205,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             piped: None,
             preset: None,
             plans: HashMap::new(),
+            sequences: Vec::new(),
             chains: Vec::new(),
             bind_log: None,
             derived: None,
@@ -304,51 +340,31 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             });
             values.push(value);
         }
+        // A closure a lambda returns may have its environment already,
+        // made when a caller needed its type.
         let info = match self.cx.closures.get(&ty) {
             Some(info) => info.clone(),
-            None => {
-                let symbol = self.cx.closure_base(&ty);
-                let label = symbol.trim_start_matches("_S.").to_owned();
-                let index = self.cx.module.types.len() as u32;
-                self.cx.module.types.push(ir::TypeDef {
-                    name: label.clone(),
-                    repr: ir::Repr::Default,
-                    align: None,
-                    flatten: Vec::new(),
-                    kind: TypeDefKind::Record(fields),
-                    drop: None,
-                    collection: None,
-                });
-                if crate::typecheck::is_copy_type(&ty, &self.cx.checked.analysis.types.copy_types) {
-                    self.cx.copy_types.insert(index);
-                }
-                let info = super::closures::ClosureInfo {
-                    symbol: symbol.clone(),
-                    env: IrType::Named(index),
-                    mutable,
-                    once,
-                };
-                self.cx.closures.insert(ty.clone(), info.clone());
-                self.cx.queued.insert(symbol.clone());
-                self.cx.queue.push_back(Queued {
-                    symbol,
-                    module: self.module,
-                    body: Body::Lambda(LambdaBody {
-                        expression,
-                        parameters,
-                        body,
-                        env: IrType::Named(index),
-                        mutable,
-                        once,
-                        captures: kept,
-                        signature: (parameter_types, *result),
-                    }),
-                    subst: Subst::clone(&self.subst),
-                    instance: None,
-                });
-                info
-            }
+            None => self.cx.closure_info(&ty, fields, mutable, once),
         };
+        if self.cx.queued.insert(info.symbol.clone()) {
+            self.returned_closure(&result, expression.span)?;
+            self.cx.queue.push_back(Queued {
+                symbol: info.symbol.clone(),
+                module: self.module,
+                body: Body::Lambda(LambdaBody {
+                    expression,
+                    parameters,
+                    body,
+                    env: info.env.clone(),
+                    mutable: info.mutable,
+                    once: info.once,
+                    captures: kept,
+                    signature: (parameter_types, *result),
+                }),
+                subst: Subst::clone(&self.subst),
+                instance: None,
+            });
+        }
         let IrType::Named(index) = info.env else {
             unreachable!("an environment is a record")
         };
@@ -357,6 +373,58 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             Rvalue::Aggregate(AggregateKind::Record(index), values),
             loc,
         )))
+    }
+
+    /// A closure that a lambda returns, made in its body (03 §09.02): its
+    /// environment is made now, from its captures' types, so a caller can
+    /// hold the returned value before the body is lowered.
+    fn returned_closure(&mut self, result: &Type, span: Span) -> Lowered<()> {
+        let Type::Closure {
+            lambda,
+            result: inner_result,
+            ..
+        } = result
+        else {
+            return Ok(());
+        };
+        if self.cx.closures.contains_key(result) {
+            return Ok(());
+        }
+        let captures = self
+            .cx
+            .checked
+            .analysis
+            .types
+            .captures
+            .get(lambda)
+            .cloned()
+            .unwrap_or_default();
+        let mut fields = Vec::new();
+        let mut mutable = false;
+        for capture in &captures {
+            let Some(checked) = self.checked_type(capture.reference) else {
+                return Err(self.error(
+                    span,
+                    format!("a capture of `{}` with no type", capture.name),
+                ));
+            };
+            let var_ty = self.ir_type(&checked, span)?;
+            let borrow = matches!(
+                capture.kind,
+                CaptureKind::Borrow | CaptureKind::BorrowMutable
+            );
+            mutable |= matches!(capture.kind, CaptureKind::BorrowMutable | CaptureKind::Move);
+            fields.push(ir::Field {
+                name: capture.name.clone(),
+                ty: match borrow {
+                    true => IrType::ptr(capture.kind == CaptureKind::BorrowMutable, var_ty),
+                    false => var_ty,
+                },
+            });
+        }
+        let once = self.cx.checked.analysis.called_once.contains(lambda);
+        self.cx.closure_info(result, fields, mutable, once);
+        self.returned_closure(inner_result, span)
     }
 
     /// The place of a local variable: a local of this function, or one a
@@ -393,11 +461,13 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
         closure: &Type,
         loc: Loc,
     ) -> Lowered<Option<(String, Operand)>> {
-        let Some(info) = self.cx.closures.get(closure).cloned() else {
-            return Err(self.unsupported(call.span, "a call of a closure made elsewhere"));
-        };
+        // The callee first: a lambda written in place (`x |> (y => …)`)
+        // makes its closure type as it is lowered.
         let Some((place, place_ty)) = self.place_or_temporary(callee, loc)? else {
             return Ok(None);
+        };
+        let Some(info) = self.cx.closures.get(closure).cloned() else {
+            return Err(self.unsupported(call.span, "a call of a closure made elsewhere"));
         };
         let (place, place_ty) = self.deref_all(place, place_ty);
         // A partial holding an owned argument is consumed: it moves to a

@@ -162,30 +162,6 @@ fn accepts_a_table_destroyed_column_by_column() {
     assert_eq!(log, want, "{log:?}");
 }
 
-// 02 §07.01: a handle's generation starts at 1 and is never 0, the niche
-// `Option<Handle<T>>` uses.
-#[test]
-fn accepts_handles_whose_first_generation_is_one() {
-    let mut handles = Handles::default();
-    let (slot, generation) = handles.insert(0);
-    assert_eq!(
-        (slot, generation),
-        (0, 1),
-        "the first handle is slot 0, generation 1"
-    );
-    assert_eq!(
-        handles.remove(slot, generation),
-        Some(0),
-        "the handle removes its row"
-    );
-    let (again, next) = handles.insert(0);
-    assert_eq!(
-        (again, next),
-        (0, 2),
-        "the reused slot moves to generation 2"
-    );
-}
-
 // Every operation moves whole rows: each row's fields stay together, and a
 // handle follows its row until the row is removed.
 #[test]

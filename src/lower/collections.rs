@@ -216,6 +216,12 @@ impl<'a> FnLowerer<'_, 'a> {
         if matches!(index.kind, ExpressionKind::Range { .. }) {
             return Err(self.unsupported(expression.span, "a range index that isn't borrowed"));
         }
+        // A whole flattened element, `t.f[i]`, gathered from its columns
+        // (02 §07.02).
+        if let Some((place, ty)) = self.flattened_read(expression)? {
+            let loc = self.loc(expression.span);
+            return Ok(Some(self.read(place, ty, loc)));
+        }
         // A base or index that never finishes ended the block.
         let Some((place, ty)) = self.index_place(expression, value, index, true)? else {
             return Ok(None);

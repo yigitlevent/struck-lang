@@ -1240,4 +1240,64 @@ mod sweep {
         .count();
         assert!(compared > 20, "only {compared} fixtures were compared");
     }
+
+    // Lowering refuses of each conformance fixture that checks without
+    // errors, whose pure tests and `main` the interpreter runs, exactly what
+    // `refusals.txt` lists (04 §11.01.06 "What it runs").
+    #[test]
+    fn accepts_the_listed_refusals_of_every_conformance_program() {
+        use crate::lower::test_helpers::{listed_refusal, program_hash, refusal, refusal_line};
+        let root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/conformance");
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("manifest.json")).unwrap())
+                .unwrap();
+        let fixtures: Vec<&serde_json::Value> = manifest["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|fixture| {
+                fixture["diagnostics"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|diagnostic| {
+                        diagnostic["code"]
+                            .as_str()
+                            .is_some_and(|code| code.starts_with('V') || code.starts_with('W'))
+                    })
+            })
+            .collect();
+        assert!(fixtures.len() > 300, "the fixtures: {}", fixtures.len());
+        let wrong: Vec<String> = crate::test_support::for_each_fixture(
+            &fixtures,
+            |fixture| fixture["id"].as_str().unwrap_or("?").to_owned(),
+            |fixture| {
+                let dir = root.join(
+                    fixture["source"]
+                        .as_str()
+                        .unwrap()
+                        .trim_start_matches("tests/fixtures/conformance/")
+                        .trim_end_matches("/src/main.sr"),
+                );
+                let name = fixture["id"].as_str().unwrap().to_owned();
+                let hash = program_hash(&dir);
+                let loaded = load_project(&dir).unwrap();
+                let got = on_large_stack(move || refusal(&check_project(loaded)));
+                let listed = listed_refusal(&name, &hash);
+                (got.as_deref() != listed).then(|| {
+                    got.map(|refusal| refusal_line(&name, &hash, &refusal))
+                        .unwrap_or_else(|| format!("{name}: lowers whole, the list {listed:?}"))
+                })
+            },
+        )
+        .into_iter()
+        .flatten()
+        .collect();
+        assert!(
+            wrong.is_empty(),
+            "lines of src/lower/refusals.txt that differ:\n{}",
+            wrong.join("\n")
+        );
+    }
 }

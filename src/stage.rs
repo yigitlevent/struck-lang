@@ -236,7 +236,7 @@ pub fn native_text(root: &Path) -> String {
     text
 }
 
-fn test_keys(checked: &CheckedProject) -> Vec<crate::resolver::SymbolKey> {
+pub(crate) fn test_keys(checked: &CheckedProject) -> Vec<crate::resolver::SymbolKey> {
     let mut keys = Vec::new();
     for module in &checked.resolved.modules {
         if module.module_path.first().map(String::as_str) != Some(crate::project::TEST_MODULE) {

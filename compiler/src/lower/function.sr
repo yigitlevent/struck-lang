@@ -36,6 +36,7 @@ impl FnLowerer = {
       piped: Option.None;
       preset: Option.None;
       plans: UnorderedMap.new();
+      sequences: Vec.new();
       chains: Vec.new();
       bindLog: Option.None;
       derived: Option.None;
@@ -183,6 +184,7 @@ impl FnLowerer = {
       piped: Option.None;
       preset: Option.None;
       plans: UnorderedMap.new();
+      sequences: Vec.new();
       chains: Vec.new();
       bindLog: Option.None;
       derived: Option.None;
@@ -531,15 +533,82 @@ impl FnLowerer = {
 
   // Closes a scope: everything it owns since `mark` is dropped, last
   // first.
-  let closeScope(mut this, mark: usize, loc: Loc): unit {
+  let closeScope(mut this, cx: Lowerer, mark: usize, loc: Loc): unit {
+    let mut sequences = this.splitSequences(mark);
     let made = this.splitStack(mark);
     let mut index = Vec.len(made);
 
     while (index > 0usize) {
       index = index - 1usize;
+      sequences = this.closeSequencesAbove(cx, move sequences, Option.Some { value: mark + index }, true, loc);
       let (local, _) = made[index];
       this.dropLocal(local, loc);
     }
+
+    let _ = this.closeSequencesAbove(cx, move sequences, Option.None, true, loc);
+  }
+
+  // The sequence bindings made at or past `mark`, taken off the list.
+  let splitSequences(mut this, mark: usize): Vec<(usize, NodeKey)> {
+    let mut made: Vec<(usize, NodeKey)> = Vec.new();
+    let mut index = 0usize;
+
+    while (index < Vec.len(this.sequences)) {
+      let (at, _) = this.sequences[index].clone();
+
+      if (at < mark) {
+        index = index + 1usize;
+      }
+      else {
+        Vec.push(mut made, Vec.remove(mut this.sequences, index));
+      }
+    }
+
+    return made;
+  }
+
+  // Closes the sequence bindings of `sequences`, last first, whose mark is
+  // past `floor` (all of them with none) and whose chain nothing consumed;
+  // `consume` takes each chain off the waiting ones. The ones left are
+  // given back.
+  let closeSequencesAbove(mut this, cx: Lowerer, move mut sequences: Vec<(usize, NodeKey)>, floor: Option<usize>, consume: bool, loc: Loc): Vec<(usize, NodeKey)> {
+    let mut more = true;
+
+    while (more) {
+      let count = Vec.len(sequences);
+      more = false;
+
+      if (count > 0usize) {
+        let (mark, _) = sequences[count - 1usize].clone();
+
+        more = match (floor) {
+          | Option.Some { value: limit } => { mark > limit }
+          | Option.None                  => { true }
+        };
+      }
+
+      if (more) {
+        let (_, key) = Vec.remove(mut sequences, count - 1usize);
+        let mut waiting: Option<LowerChainsPlan> = Option.None;
+
+        if (consume) {
+          waiting = UnorderedMap.remove(mut this.plans, key);
+        }
+        else {
+          let found = UnorderedMap.get(this.plans, key);
+
+          if (found is .Some { value: plan }) {
+            waiting = Option.Some { value: plan.clone() };
+          }
+        }
+
+        if (waiting is .Some { value: plan }) {
+          this.closeUnconsumed(cx, plan.clone(), loc);
+        }
+      }
+    }
+
+    return sequences;
   }
 
   // Moves a value that must outlive the drops about to run into a local
@@ -580,15 +649,18 @@ impl FnLowerer = {
   let ret(mut this, cx: Lowerer, move value: Operand, loc: Loc): unit {
     let kept = this.detach(cx, move value, loc);
     let mut chains: Vec<(usize, LowerChainsPlan)> = this.chains.clone();
+    let mut sequences: Vec<(usize, NodeKey)> = this.sequences.clone();
     let mut index = Vec.len(this.stack);
 
     while (index > 0usize) {
       index = index - 1usize;
+      sequences = this.closeSequencesAbove(cx, move sequences, Option.Some { value: index }, false, loc);
       chains = this.closeChainsAbove(cx, move chains, Option.Some { value: index }, loc);
       let (local, _) = this.stack[index];
       this.dropLocal(local, loc);
     }
 
+    let _ = this.closeSequencesAbove(cx, move sequences, Option.None, false, loc);
     chains = this.closeChainsAbove(cx, move chains, Option.None, loc);
     this.terminate(TerminatorKind.Return { value: kept }, loc);
   }
@@ -1060,7 +1132,7 @@ impl FnLowerer = {
 
     let kept = this.detach(cx, move produced, loc);
     this.endStatement(mark, loc);
-    this.closeScope(scope, loc);
+    this.closeScope(cx, scope, loc);
 
     return Result.Ok { value: Option.Some { value: this.attach(cx, move kept) } };
   }
@@ -1229,7 +1301,7 @@ impl FnLowerer = {
     }, loc) |> try;
 
     if (reaches) {
-      this.closeScope(scope, loc);
+      this.closeScope(cx, scope, loc);
     }
     else {
       let _ = this.splitStack(scope);

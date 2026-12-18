@@ -367,6 +367,8 @@ pub fn run_tests(checked: &CheckedProject, tests: &[Test]) -> Vec<TestResult> {
     let next = AtomicUsize::new(0);
     let outcomes: Mutex<Vec<Option<TestOutcome>>> =
         Mutex::new(tests.iter().map(|_| None).collect());
+    let keys: Vec<crate::resolver::SymbolKey> = tests.iter().map(|test| test.key.clone()).collect();
+    let lowered = crate::interp::ir::TestProgram::new(checked, &keys);
     let workers = std::thread::available_parallelism()
         .map_or(1, std::num::NonZeroUsize::get)
         .min(tests.len());
@@ -376,7 +378,7 @@ pub fn run_tests(checked: &CheckedProject, tests: &[Test]) -> Vec<TestResult> {
                 .name("struck-test".to_owned())
                 .stack_size(STACK_BYTES)
                 .spawn_scoped(scope, || {
-                    let mut runner = Runner::new(checked);
+                    let mut runner = Runner::new(checked, &lowered);
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
                         let Some(test) = tests.get(index) else {
@@ -389,7 +391,7 @@ pub fn run_tests(checked: &CheckedProject, tests: &[Test]) -> Vec<TestResult> {
                             Err(panic) => {
                                 // The interpreter's state is unknown after
                                 // a panic: the next test starts afresh.
-                                runner = Runner::new(checked);
+                                runner = Runner::new(checked, &lowered);
                                 TestOutcome::Failed {
                                     report: format!(
                                         "the interpreter failed: {}",

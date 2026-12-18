@@ -140,8 +140,10 @@ fn rejects_modules_that_depend_on_each_other_in_a_circle() {
 fn rejects_a_dependency_from_a_shared_module_on_a_backend_or_a_stage() {
     let dependencies = dependencies();
     for (module, forbidden) in [
-        ("ir", vec!["llvm", "native", "lower"]),
-        ("lower", vec!["llvm", "native"]),
+        ("ir", vec!["llvm", "native", "lower", "interp"]),
+        ("lower", vec!["llvm", "native", "interp"]),
+        // The interpreter runs the typed IR, not the LLVM text (04 §11.01.06).
+        ("interp", vec!["llvm", "native"]),
         ("semantic", vec!["driver"]),
     ] {
         for other in forbidden {

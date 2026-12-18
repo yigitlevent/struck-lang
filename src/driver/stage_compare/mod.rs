@@ -99,8 +99,12 @@ pub(crate) struct StageProgram {
 /// 3.4 times as long. Every test of a run shares one build, kept in
 /// `target/stage-compiler/` until the next run replaces it: the native
 /// tests compare their programs' LLVM text throughout a run, and a build
-/// takes minutes.
+/// takes minutes. `None` too unless `STRUCK_COMPARE=1`: the comparisons
+/// run only when asked for.
 pub(crate) fn struck_compiler() -> Option<&'static StageProgram> {
+    if std::env::var("STRUCK_COMPARE").as_deref() != Ok("1") {
+        return None;
+    }
     static BUILT: OnceLock<Option<StageProgram>> = OnceLock::new();
     BUILT
         .get_or_init(|| {

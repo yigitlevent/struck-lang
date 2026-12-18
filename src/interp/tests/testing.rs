@@ -1,4 +1,5 @@
 use super::*;
+use crate::resolver::SymbolKind;
 
 /// Checks a project whose `tests/main.tests.sr` holds `tests` and runs its
 /// first test.
@@ -7,6 +8,7 @@ fn run_test(source: &str, tests: &str) -> Run {
     project.write("src/main.sr", source);
     project.write("tests/main.tests.sr", tests);
     let loaded = load_project(project.path()).unwrap();
+    let (root, name) = (project.path().to_owned(), test_name());
     on_large_stack(move || {
         let checked = check_project(loaded);
         let errors: Vec<_> = checked
@@ -16,12 +18,16 @@ fn run_test(source: &str, tests: &str) -> Run {
             .filter(|diagnostic| diagnostic.severity == crate::diagnostic::Severity::Error)
             .collect();
         assert!(errors.is_empty(), "the program must check: {errors:?}");
+        crate::lower::test_helpers::assert_listed_refusal(&checked, &root, &name);
         let first = SymbolKey {
             module: vec!["test".to_owned(), "main".to_owned()],
             name: "test#0".to_owned(),
             kind: SymbolKind::Function,
         };
-        Runner::new(&checked).run(&first, Limits::default())
+        let program = crate::interp::ir::TestProgram::new(&checked, std::slice::from_ref(&first));
+        let run = Runner::new(&checked, &program).run(&first, Limits::default());
+        assert_pinned_run(&run, &root, &name, "test#0");
+        run
     })
 }
 

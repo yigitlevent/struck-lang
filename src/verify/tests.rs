@@ -63,6 +63,33 @@ fn accepts_a_pure_test_that_passes() {
     );
 }
 
+// 04 §11.01.06: `struck check` lowers the functions its pure tests reach,
+// and nothing for a project without one.
+#[test]
+fn accepts_a_project_without_pure_tests_lowering_nothing() {
+    let lowered = |tests: &'static str| {
+        let project = TempProject::new("verify");
+        project.write("src/main.sr", SQUARE);
+        project.write("tests/main.tests.sr", tests);
+        let loaded = load_project(project.path()).unwrap();
+        on_large_stack(move || {
+            let before = crate::interp::ir::LOWERED.with(std::cell::Cell::get);
+            let _ = check_project(loaded);
+            crate::interp::ir::LOWERED.with(std::cell::Cell::get) - before
+        })
+    };
+    assert_eq!(
+        lowered("test \"effect\" {\n    print(\"x\");\n    assert(square(2) == 4);\n}\n"),
+        0,
+        "only an effectful test: nothing lowered"
+    );
+    assert_eq!(
+        lowered("test \"pure\" {\n    assert(square(2) == 4);\n}\n"),
+        1,
+        "a pure test: its program lowered once"
+    );
+}
+
 #[test]
 fn accepts_an_effectful_test_not_run_by_check() {
     let (diagnostics, left) = checked(

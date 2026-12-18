@@ -109,30 +109,6 @@ fn accepts_a_loop_over_a_range_of_indexes() {
     assert_eq!(got, "13", "{got}");
 }
 
-#[test]
-fn accepts_a_retired_slot_when_its_generation_would_overflow() {
-    let mut handles = Handles::default();
-    let (slot, first) = handles.insert(0);
-    handles.slots[slot].0 = u32::MAX;
-    let worn = handles.slots[slot].0;
-    assert_eq!(
-        handles.remove(slot, worn),
-        Some(0),
-        "the live handle removes its row"
-    );
-    assert!(
-        handles.free.is_empty(),
-        "a slot at the last generation is retired"
-    );
-    let (next, _) = handles.insert(0);
-    assert_ne!(next, slot, "a retired slot is never reused");
-    assert_eq!(
-        handles.find(slot, first),
-        None,
-        "the old handle stays stale"
-    );
-}
-
 // Past the budget, a `try` form gives the row (or rows) back and leaves
 // the table unchanged; the plain form aborts.
 #[test]

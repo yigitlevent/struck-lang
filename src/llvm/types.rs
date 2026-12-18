@@ -170,10 +170,3 @@ pub(super) fn bytes_text(bytes: &[u8]) -> String {
     text.push('"');
     text
 }
-
-/// The name a value of a named type shows: the source type's own name,
-/// without its module or arguments (`core.Option<i32>` shows `Option`).
-pub(super) fn shown_name(name: &str) -> &str {
-    let base = name.split('<').next().unwrap_or(name);
-    base.rsplit('.').next().unwrap_or(base)
-}

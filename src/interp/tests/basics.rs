@@ -553,4 +553,43 @@ mod sweep {
             "at least three fixtures pin a run, got {ran}"
         );
     }
+
+    // Every valid fixture whose `main` runs pins its run (04 §11.01.06
+    // "What it runs"): what a program does is pinned, not only that a
+    // native build agrees with the interpreter. A fixture that calls C
+    // through `extern` doesn't run in the interpreter.
+    #[test]
+    fn accepts_a_run_pin_on_every_fixture_that_runs() {
+        let root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/conformance");
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("manifest.json")).unwrap())
+                .unwrap();
+        let unpinned: Vec<&str> = manifest["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|fixture| fixture["mode"] == "valid" && fixture.get("run").is_none())
+            .filter(|fixture| {
+                let source = fixture["source"].as_str().unwrap();
+                let text = std::fs::read_to_string(
+                    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(source),
+                )
+                .unwrap_or_default();
+                let types = std::fs::read_to_string(
+                    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join(source.replace("/src/main.sr", "/types/main.srd")),
+                )
+                .unwrap_or_default();
+                let runs = text.contains("let main()");
+                let calls_c = text.contains("extern") || types.contains("extern");
+                runs && !calls_c
+            })
+            .map(|fixture| fixture["id"].as_str().unwrap())
+            .collect();
+        assert!(
+            unpinned.is_empty(),
+            "these fixtures run but pin no `run`: {unpinned:?}"
+        );
+    }
 }

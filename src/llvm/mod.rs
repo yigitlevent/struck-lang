@@ -35,12 +35,11 @@ use std::fmt::Write as _;
 
 use crate::ir::layout::Layout;
 use crate::ir::{
-    Abi, AggregateKind, Function, IrType, Loc, Module, Rvalue, Signature, StatementKind,
+    shown_name, Abi, AggregateKind, Function, IrType, Loc, Module, Rvalue, Signature, StatementKind,
 };
 
 use types::{
     bytes_text, c_params, c_result, c_word, int_text, is_text, param_type, quote, return_type,
-    shown_name,
 };
 pub use types::{is_memory, llvm_type};
 

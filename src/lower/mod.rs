@@ -50,6 +50,8 @@ mod sequences;
 mod shared;
 mod tables;
 #[cfg(test)]
+pub(crate) mod test_helpers;
+#[cfg(test)]
 mod tests;
 mod threads;
 mod types;
@@ -1212,6 +1214,10 @@ struct FnLowerer<'l, 'a> {
     preset: Option<(NodeKey, PipedArguments, Type)>,
     /// Each sequence binding's chain, waiting for its consumer.
     plans: HashMap<NodeKey, chains::Plan>,
+    /// The sequence bindings whose chains own elements, each with the
+    /// scope stack's length where it was made: one still unconsumed when
+    /// its scope closes destroys them all (02 §07.06.04).
+    sequences: Vec<(usize, NodeKey)>,
     /// The chain loops over owned elements the code is inside, innermost
     /// last, each with the scope stack's length where it opened: a
     /// `return` destroys what each hasn't reached after the locals above
@@ -1263,6 +1269,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             piped: None,
             preset: None,
             plans: HashMap::new(),
+            sequences: Vec::new(),
             chains: Vec::new(),
             bind_log: None,
             derived: None,
@@ -1373,6 +1380,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             piped: None,
             preset: None,
             plans: HashMap::new(),
+            sequences: Vec::new(),
             chains: Vec::new(),
             bind_log: None,
             derived: None,
@@ -1604,8 +1612,22 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
     /// Closes a scope: everything it owns since `mark` is dropped, last
     /// first.
     fn close_scope(&mut self, mark: usize, loc: Loc) {
-        for (local, _) in self.stack.split_off(mark).into_iter().rev() {
-            self.drop_local(local, loc);
+        let split = self.sequences.partition_point(|(at, _)| *at < mark);
+        let mut sequences = self.sequences.split_off(split);
+        let locals = self.stack.split_off(mark);
+        for index in (mark..mark + locals.len()).rev() {
+            while sequences.last().is_some_and(|(at, _)| *at > index) {
+                let (_, key) = sequences.pop().expect("checked above");
+                if let Some(plan) = self.plans.remove(&key) {
+                    self.close_unconsumed(plan, loc);
+                }
+            }
+            self.drop_local(locals[index - mark].0, loc);
+        }
+        while let Some((_, key)) = sequences.pop() {
+            if let Some(plan) = self.plans.remove(&key) {
+                self.close_unconsumed(plan, loc);
+            }
         }
     }
 
@@ -1643,7 +1665,21 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
     fn ret(&mut self, value: Operand, loc: Loc) {
         let value = self.detach(value, loc);
         let mut chains = self.chains.clone();
+        let mut sequences = self.sequences.clone();
+        let close_sequences =
+            |this: &mut Self, sequences: &mut Vec<(usize, NodeKey)>, above: Option<usize>| {
+                while sequences
+                    .last()
+                    .is_some_and(|(at, _)| above.is_none_or(|index| *at > index))
+                {
+                    let (_, key) = sequences.pop().expect("checked above");
+                    if let Some(plan) = this.plans.get(&key).cloned() {
+                        this.close_unconsumed(plan, loc);
+                    }
+                }
+            };
         for index in (0..self.stack.len()).rev() {
+            close_sequences(self, &mut sequences, Some(index));
             while chains.last().is_some_and(|(mark, _)| *mark > index) {
                 let (_, plan) = chains.pop().expect("checked above");
                 self.close(plan, loc);
@@ -1651,6 +1687,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             let local = self.stack[index].0;
             self.drop_local(local, loc);
         }
+        close_sequences(self, &mut sequences, None);
         while let Some((_, plan)) = chains.pop() {
             self.close(plan, loc);
         }

@@ -169,6 +169,7 @@ impl<'l, 'a> FnLowerer<'l, 'a> {
             piped: None,
             preset: None,
             plans: HashMap::new(),
+            sequences: Vec::new(),
             chains: Vec::new(),
             bind_log: None,
             derived: None,

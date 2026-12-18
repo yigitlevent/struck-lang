@@ -526,6 +526,9 @@ impl<'a> FnLowerer<'_, 'a> {
         let Some(plan) = self.plan_of(value, true)? else {
             return Ok(Some(false));
         };
+        if plan.owns() {
+            self.sequences.push((self.stack.len(), key));
+        }
         self.plans.insert(key, plan);
         Ok(Some(true))
     }
@@ -1976,6 +1979,13 @@ impl<'a> FnLowerer<'_, 'a> {
 
     /// After the loop: the elements the chain still owns, in index order,
     /// then its steps' functions; a consumed `Vec`'s buffer is freed.
+    /// A sequence binding's chain that nothing consumed: every element it
+    /// owns is destroyed, in index order.
+    pub(super) fn close_unconsumed(&mut self, mut plan: Plan, loc: Loc) {
+        self.open(&mut plan, loc);
+        self.close(plan, loc);
+    }
+
     pub(super) fn close(&mut self, plan: Plan, loc: Loc) {
         let (index, length) = plan.cursor.expect("an opened plan");
         match plan.source {

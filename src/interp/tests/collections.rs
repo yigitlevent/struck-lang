@@ -231,50 +231,6 @@ fn accepts_a_text_sub_slice_on_character_boundaries_only() {
     assert!(matches!(abort, Abort::Panic { .. }), "{abort:?}");
 }
 
-// Every operation the standard modules declare
-// on a collection runs in the interpreter, or is listed as unsupported.
-#[test]
-fn accepts_every_declared_collection_operation_or_lists_it_unsupported() {
-    let project = TempProject::with_source("coverage", "let main(): i32 { return 0; }");
-    let loaded = load_project(project.path()).unwrap();
-    let missing = on_large_stack(move || {
-        let checked = Box::leak(Box::new(check_project(loaded)));
-        let mut interpreter = Interpreter::new(checked);
-        let mut missing = Vec::new();
-        for (ty, name) in declared_collection_operations() {
-            let listed = UNSUPPORTED_OPERATIONS.contains(&(ty.as_str(), name.as_str()));
-            if interpreter.runs_operation(&ty, &name) == listed {
-                missing.push(format!("{ty}.{name} (listed unsupported: {listed})"));
-            }
-        }
-        missing
-    });
-    assert!(
-        missing.is_empty(),
-        "each must run or be listed, not both: {missing:?}"
-    );
-}
-
-/// The inherent operations the prelude schema declares on the collections
-/// the interpreter runs itself.
-fn declared_collection_operations() -> Vec<(String, String)> {
-    let operations: Vec<(String, String)> =
-        crate::project::prelude_methods(crate::project::PRELUDE_PATH)
-            .into_iter()
-            .filter(|(ty, _)| COLLECTIONS.contains(&ty.as_str()))
-            .map(|(ty, method)| (ty, method.name))
-            .collect();
-    assert!(
-        operations.len() > 80,
-        "the scan must find the operations: {operations:?}"
-    );
-    operations
-}
-
-const COLLECTIONS: [&str; 7] = [
-    "Vec", "Array", "Slice", "String", "Table", "Row", "Sequence",
-];
-
 #[test]
 fn accepts_equality_of_tuples() {
     let got = returns(

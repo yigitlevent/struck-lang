@@ -57,7 +57,7 @@ impl NativeRun {
         if self.status != Some(0) {
             return None;
         }
-        entries(&self.stdout)
+        crate::runtime::entries(self.stdout.as_bytes())
             .into_iter()
             .rev()
             .find(|(kind, _)| *kind == crate::runtime::ENTRY_RESULT)
@@ -76,7 +76,7 @@ impl NativeRun {
     /// The abort report, when the program aborted with status 101.
     /// Each value a destructor ran for, rendered, in order.
     pub fn destroyed(&self) -> Vec<String> {
-        entries(&self.stdout)
+        crate::runtime::entries(self.stdout.as_bytes())
             .into_iter()
             .filter(|(kind, _)| *kind == crate::runtime::ENTRY_DROP)
             .map(|(_, text)| text)
@@ -85,7 +85,7 @@ impl NativeRun {
 
     /// Each `print` message, in order.
     pub fn printed(&self) -> Vec<String> {
-        entries(&self.stdout)
+        crate::runtime::entries(self.stdout.as_bytes())
             .into_iter()
             .filter(|(kind, _)| *kind == crate::runtime::ENTRY_PRINT)
             .map(|(_, text)| text)
@@ -95,7 +95,7 @@ impl NativeRun {
     /// The bytes written to standard output, as text (02 §07.06.09).
     /// Each byte is an entry of its own, holding its value in digits.
     pub fn output(&self) -> String {
-        let bytes: Vec<u8> = entries(&self.stdout)
+        let bytes: Vec<u8> = crate::runtime::entries(self.stdout.as_bytes())
             .into_iter()
             .filter(|(kind, _)| *kind == crate::runtime::ENTRY_OUTPUT)
             .filter_map(|(_, digits)| digits.parse().ok())
@@ -105,7 +105,7 @@ impl NativeRun {
 
     /// Each line written to standard error, in order (02 §07.06.09).
     pub fn errors(&self) -> Vec<String> {
-        entries(&self.stdout)
+        crate::runtime::entries(self.stdout.as_bytes())
             .into_iter()
             .filter(|(kind, _)| *kind == crate::runtime::ENTRY_ERROR)
             .map(|(_, text)| text)
@@ -115,7 +115,7 @@ impl NativeRun {
     /// A false `assert`'s two sides, rendered, when it wrote them
     /// (05 §13.08).
     pub fn assert_sides(&self) -> Option<(String, String)> {
-        let entries = entries(&self.stdout);
+        let entries = crate::runtime::entries(self.stdout.as_bytes());
         let side = |kind: u8| {
             entries
                 .iter()
@@ -1083,83 +1083,6 @@ fn folder_files(dir: &Path, prefix: &str, files: &mut Vec<(String, String)>) {
 fn write(path: &Path, text: &str) -> Result<(), NativeError> {
     std::fs::write(path, text)
         .map_err(|error| NativeError::Tool(format!("couldn't write {}: {error}", path.display())))
-}
-
-/// The entries of a program's output, each rendered as the interpreter
-/// displays values (see `runtime/struck_rt.c` for the stream). A program
-/// stopped partway leaves its last entry unfinished; it is dropped.
-fn entries(stdout: &str) -> Vec<(u8, String)> {
-    let bytes = stdout.as_bytes();
-    let mut entries = Vec::new();
-    let mut at = 0;
-    let mut current: Option<(u8, String)> = None;
-    let number = |at: &mut usize, end: u8| -> u64 {
-        let start = *at;
-        while *at < bytes.len() && bytes[*at] != end {
-            *at += 1;
-        }
-        let value = std::str::from_utf8(&bytes[start..*at])
-            .ok()
-            .and_then(|digits| digits.parse().ok())
-            .unwrap_or_default();
-        *at += 1;
-        value
-    };
-    while at < bytes.len() {
-        let byte = bytes[at];
-        at += 1;
-        match byte {
-            2 if at < bytes.len() => {
-                current = Some((bytes[at], String::new()));
-                at += 1;
-            }
-            3 => entries.extend(current.take()),
-            1 if at < bytes.len() => {
-                let kind = bytes[at];
-                at += 1;
-                let text = match kind {
-                    b'd' | b'f' => {
-                        let digits = if kind == b'd' { 16 } else { 8 };
-                        let end = (at + digits).min(bytes.len());
-                        let hex = std::str::from_utf8(&bytes[at..end]).unwrap_or_default();
-                        at = end;
-                        let bits = u64::from_str_radix(hex, 16).unwrap_or_default();
-                        if kind == b'd' {
-                            format!("{}", f64::from_bits(bits))
-                        } else {
-                            format!("{}", f32::from_bits(bits as u32))
-                        }
-                    }
-                    b'c' => {
-                        let code = number(&mut at, b';');
-                        format!("{:?}", char::from_u32(code as u32).unwrap_or('\u{fffd}'))
-                    }
-                    // A string, quoted as a value or as written ('b').
-                    b's' | b'b' => {
-                        let length = number(&mut at, b':') as usize;
-                        let end = (at + length).min(bytes.len());
-                        let text = String::from_utf8_lossy(&bytes[at..end]).into_owned();
-                        at = end;
-                        if kind == b's' {
-                            format!("{text:?}")
-                        } else {
-                            text
-                        }
-                    }
-                    _ => String::new(),
-                };
-                if let Some((_, entry)) = &mut current {
-                    entry.push_str(&text);
-                }
-            }
-            _ => {
-                if let Some((_, entry)) = &mut current {
-                    entry.push(byte as char);
-                }
-            }
-        }
-    }
-    entries
 }
 
 struct Scratch(PathBuf);

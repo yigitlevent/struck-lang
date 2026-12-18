@@ -6,40 +6,19 @@ The work still to do, in order. The design documents in [`docs/design/`](../desi
 
 ## Contents
 
-[Columns and rules](#columns-and-rules) explains the columns and how rows are ordered; [Validation and future work](#validation-and-future-work) links the work that has no row. Each area ([Language](01-language.md), [Standard library](02-standard-library.md), [Official packages](03-official-packages.md), [Concurrency](04-concurrency.md), [Performance](05-performance.md), [Targets](06-targets.md), [Tooling](07-tooling.md), [Bugs](08-bugs.md), [Self-hosting](12-self-hosting.md)) is a page with one or more tables; [Maybe](09-maybe.md) lists ideas that are neither rows nor turned down; [Not planned](10-not-planned.md) lists what Struck leaves out on purpose.
+[Columns and rules](#columns-and-rules) explains the columns and how rows are ordered; [Validation and future work](#validation-and-future-work) links the work that has no row. Each area below is a page with one or more tables; [Maybe](09-maybe.md) lists ideas that are neither rows nor turned down; [Not planned](10-not-planned.md) lists what Struck leaves out on purpose. Bugs are [GitHub issues](https://github.com/yigitlevent/struck-lang/issues?q=is%3Aissue+label%3Abug) labeled `bug`.
 
-| Area | Table | What it holds | Rows |
-| --- | --- | --- | --- |
-| Language | [Types and inference](01-language.md#types-and-inference) | Type rules, what inference decides, traits and new kinds of type. | 4 |
-| Language | [Tables and layout](01-language.md#tables-and-layout) | Table types, the columns a table method or chain uses, the bytes of a record, and types keyed by a union. | 6 |
-| Language | [Compile time and reflection](01-language.md#compile-time-and-reflection) | What the compiler computes before the program runs, and code that reads a type's fields. | 2 |
-| Language | [Errors and panics](01-language.md#errors-and-panics) | What a program reports and cleans up when it fails, and how far a failure reaches. | 3 |
-| Standard library | [Numbers and math](02-standard-library.md#numbers-and-math) | Arithmetic traits and types, `Math`, conversions and statistics. | 4 |
-| Standard library | [Vectors and geometry](02-standard-library.md#vectors-and-geometry) | Matrices, quaternions and shapes. | 2 |
-| Standard library | [Text and data formats](02-standard-library.md#text-and-data-formats) | Unicode, regular expressions and CSV. | 3 |
-| Standard library | [Collections](02-standard-library.md#collections) | Looping over a deque, a heap and a bit set, and looking up a map by a borrowed key. | 2 |
-| Standard library | [Hashing, random numbers and cryptography](02-standard-library.md#hashing-random-numbers-and-cryptography) | Checksums, generators, identifiers and the cryptographic primitives. | 2 |
-| Standard library | [Files, console and processes](02-standard-library.md#files-console-and-processes) | An unflushed writer, the process's own figures, and OS signals. | 3 |
-| Standard library | [Time](02-standard-library.md#time) | Time zones. | 1 |
-| Standard library | [Network](02-standard-library.md#network) | Sockets and the poller. | 3 |
-| Official packages | [Data format packages](03-official-packages.md#data-format-packages) | Configuration and document formats, binary formats, serialization, compression and archives. | 8 |
-| Official packages | [Network and web packages](03-official-packages.md#network-and-web-packages) | URLs, HTML and CSS, TLS, QUIC, HTTP, WebSocket, email and port mapping. | 9 |
-| Official packages | [Database packages](03-official-packages.md#database-packages) | SQLite and PostgreSQL. | 2 |
-| Official packages | [Command-line packages](03-official-packages.md#command-line-packages) | Argument parsing, logging and the terminal. | 3 |
-| Official packages | [Graphics and interface packages](03-official-packages.md#graphics-and-interface-packages) | Color, images, the GPU, text, 2D drawing, web views and browser components. | 7 |
-| Official packages | [Game and simulation packages](03-official-packages.md#game-and-simulation-packages) | Grids, noise, spatial structures and Steam. | 4 |
-| Concurrency | [Concurrency](04-concurrency.md) | Message passing, tasks, broadcast channels, atomics, thread tools and portable closures. | 7 |
-| Performance | [Performance](05-performance.md) | Optimizations the compiler guarantees or reports, and the benchmark thresholds that check them. | 9 |
-| Targets | [Targets](06-targets.md) | More native targets, WebAssembly, JavaScript interop, the platform layer and shaders. | 10 |
-| Tooling | [Semantic model and agents](07-tooling.md#semantic-model-and-agents) | SAI operations, what the model holds, and the adapters agents use. | 13 |
-| Tooling | [Testing](07-tooling.md#testing) | What `struck test` runs, generates, reports, measures and pins. | 7 |
-| Tooling | [Commands and distribution](07-tooling.md#commands-and-distribution) | The package manager, the remaining commands, the debugger, installers, interpreted mode with hot runs, the command tree and a check of every command. | 11 |
-| Tooling | [Interop](07-tooling.md#interop) | Declarations written from or for C, Rust and TypeScript. | 3 |
-| Tooling | [Compiler internals](07-tooling.md#compiler-internals) | Check time, the interpreter, what lowering covers and the codebase graph: no change to the language. | 5 |
-| Tooling | [Editor and formatting](07-tooling.md#editor-and-formatting) | Editor features served over the semantic model, a recheck when files change outside the editor, the inferred and tree views, other editors, and formatter rules. | 4 |
-| Bugs | [Bugs](08-bugs.md) | Defects with no feature to fix them in. | 3 |
-| Self-hosting | [Self-hosting](12-self-hosting.md) | Parts of the runtime and the compiler written in Struck. | 6 |
-| **Total** | | | **145** |
+| Area | What it holds | Rows |
+| --- | --- | --- |
+| [Language](01-language.md) | Type rules and new kinds of type, table columns, the bytes of a record, types keyed by a union, compile-time globals, reflection, and cleanup when a program fails. | 10 |
+| [Standard library](02-standard-library.md) | Matrices, quaternions and shapes, Unicode, regular expressions, cryptography, OS signals and timers, and non-blocking sockets. | 7 |
+| [Official packages](03-official-packages.md) | Data formats, network and web, databases, the terminal, and graphics and interface packages. | 17 |
+| [Concurrency](04-concurrency.md) | Message passing, tasks, broadcast channels, waiting on several sources, thread tools and portable closures. | 6 |
+| [Performance](05-performance.md) | Optimizations the compiler guarantees or reports. | 4 |
+| [Targets](06-targets.md) | More native targets, WebAssembly, JavaScript interop, the platform layer and shaders. | 10 |
+| [Tooling](07-tooling.md) | The semantic model and agents, testing, commands and distribution, interop, compiler internals, and the editor. | 37 |
+| [Self-hosting](12-self-hosting.md) | Parts of the runtime and the compiler written in Struck. | 6 |
+| **Total** | | **97** |
 
 ## Columns and rules
 
