@@ -1,0 +1,352 @@
+import driver:stage(testText);
+import driver:test_helpers(freshRoot, writeFile);
+import native(clangAvailable);
+import project:scan(loadProject);
+import verify:run(compared);
+
+
+// The checks that run the program: pure tests during `struck check`
+// (05 §13.08), and `struck test`'s report of every test (05 §14.01.03).
+
+let squareSource(): str { return "let square(x: i32): i32 \{\n    return x * x;\n}\n"; }
+
+// The root of a project of `types/main.srd` (left out when `types` is
+// empty), `src/main.sr` and `tests/main.tests.sr`, written to a fresh folder.
+let projectRoot(types: str, source: str, tests: str): String {
+  let root = freshRoot("{types}\u{0}{source}\u{0}{tests}");
+
+  if (String.len(types) > 0) {
+    writeFile(root, "types/main.srd", types);
+  }
+
+  writeFile(root, "src/main.sr", source);
+  writeFile(root, "tests/main.tests.sr", tests);
+  return root;
+}
+
+// Checks a project of `src/main.sr` and `tests/main.tests.sr`, its pure
+// tests run: the diagnostics and the pure tests left to `struck test`.
+let checked(source: str, tests: str): (Vec<Diagnostic>, usize) {
+  let root = projectRoot("", source, tests);
+  let project = Result.expect(loadProject(root), "the project loads");
+  let mut found = checkProject(move project);
+  let _ = Directory.remove(root);
+  let diagnostics = Mem.replace(mut found.analysis.diagnostics, Vec.new());
+  return (diagnostics, found.testsLeft);
+}
+
+// The codes of `diagnostics`, for a failure's message.
+let codesOf(diagnostics: Vec<Diagnostic>): String {
+  let mut joined = String.new();
+
+  for (let diagnostic in diagnostics) {
+    String.push(mut joined, "{diagnostic.code} {diagnostic.message}; ");
+  }
+
+  return joined;
+}
+
+test "rejectsAPureTestWhoseAssertFails" {
+  let (diagnostics, left) = checked(squareSource(), "test \"square\" \{\n    assert(square(3) == 10);\n}\n");
+  let mut found: Option<Diagnostic> = Option.None;
+
+  for (let diagnostic in diagnostics) {
+    if (diagnostic.code == "V0001" && Option.isNone(found)) {
+      found = Option.Some { value: diagnostic.clone() };
+    }
+  }
+
+  let failed = Option.expect(move found, "a failed assert {codesOf(diagnostics)} {left}");
+  assert(failed.message.contains("left 9, right 10"));
+  assert(failed.primary.path == "tests/main.tests.sr");
+  assert(failed.primary.startByte == 20);
+}
+
+test "rejectsAPureTestThatPanics" {
+  let (diagnostics, left) = checked(squareSource(), "test \"overflow\" \{\n    let big = square(100000);\n}\n");
+  let mut aborted = false;
+
+  for (let diagnostic in diagnostics) {
+    if (diagnostic.code == "V0002" && diagnostic.message.contains("overflow")) {
+      aborted = true;
+    }
+  }
+
+  if (!aborted) {
+    panic("the test aborted {codesOf(diagnostics)} {left}");
+  }
+}
+
+test "acceptsAPureTestThatPasses" {
+  let (diagnostics, left) = checked(squareSource(), "test \"square\" \{\n    assert(square(3) == 9);\n}\n");
+  assert(Vec.len(diagnostics) == 0);
+  assert(left == 0);
+}
+
+// acceptsAProjectWithoutPureTestsLoweringNothing: not ported, it reads the
+// interpreter's thread-local count of lowerings, and Struck has no static;
+// acceptsAnEffectfulTestNotRunByCheck and acceptsAPureTestThatPasses cover
+// which tests the check runs.
+
+test "acceptsAnEffectfulTestNotRunByCheck" {
+  let (diagnostics, left) = checked(squareSource(), "test \"printed\" \{\n    print(\"x\");\n    assert(square(3) == 10);\n}\n");
+  assert(Vec.len(diagnostics) == 0);
+  assert(left == 0);
+}
+
+test "acceptsAPureTestOverTheStepLimitAsLeftToStruckTest" {
+  let (diagnostics, left) = checked(squareSource(), "test \"forever\" \{\n    let mut i = 0;\n    while (i >= 0) \{\n        i = i % 2;\n    }\n}\n");
+  // Over the limit is not a failure, but left to `struck test`.
+  assert(Vec.len(diagnostics) == 0);
+  assert(left == 1);
+}
+
+test "acceptsAPureTestPastTheDepthLimitAsLeftToStruckTest" {
+  let (diagnostics, left) = checked("let down(n: i64): i64 \{\n    return down(n + 1) + 1;\n}\n", "test \"deep\" \{\n    assert(down(0) == 0);\n}\n");
+  // Past the depth limit is not a failure, but left to `struck test`.
+  assert(Vec.len(diagnostics) == 0);
+  assert(left == 1);
+}
+
+let keepAll(testCase: Test): bool { return true; }
+
+// The report of a project of `types/main.srd`, `src/main.sr` and
+// `tests/main.tests.sr`, every test run natively when `native`, else only
+// those that need it; interpreted tests run in this process.
+let reportOf(types: str, source: str, tests: str, native: bool): TestReport {
+  let root = projectRoot(types, source, tests);
+  let project = Result.expect(loadProject(root), "the project loads");
+  let found = checkProject(move project);
+  let wanted = keepAll;
+  let options = RunOptions { native: native; link: Link.empty() };
+  let report = TestReport.of(found, wanted, options, Option.None);
+  let _ = Directory.remove(root);
+  return report;
+}
+
+let cAbs(): str {
+  return "extern \"C\" \{\n    import let abs(n: i32): i32;\n    import let abort(): unit;\n}\n\nexport let magnitude(n: i32): i32 \{\n    unsafe \{\n        return abs(n);\n    }\n}\n";
+}
+
+// The outcome of the test `name` of `report`.
+let outcomeOf(report: TestReport, name: str): TestOutcome {
+  for (let result in report.tests) {
+    if (result.name == name) {
+      return result.outcome.clone();
+    }
+  }
+
+  panic("no test {name} in {reportText(report)}");
+}
+
+// An optional text as a report shows it.
+let optionalText(value: Option<String>): String {
+  return match (value) {
+    | Some { value: text } => { "Some({text})" }
+    | None                 => { String.from("None") }
+  };
+}
+
+// Every field of `report`, a line each.
+let reportText(report: TestReport): String {
+  let mut text = String.new();
+
+  for (let diagnostic in report.diagnostics) {
+    String.push(mut text, "diagnostic {diagnostic.code} {diagnostic.message}\n");
+  }
+
+  for (let result in report.tests) {
+    String.push(mut text, "test {result.name} {result.path}:{result.line} ");
+    let outcome: View<TestOutcome> = result.outcome;
+
+    match (outcome) {
+      | Passed => {
+          String.push(mut text, "passed\n");
+        }
+      | NotRun { reason } => {
+          String.push(mut text, "not run {reason}\n");
+        }
+      | Failed { report: said, left, right, printed, assert } => {
+          String.push(mut text, "failed {said} left {optionalText(left.clone())} right {optionalText(right.clone())} assert {optionalText(assert.clone())}\n");
+
+          for (let line in printed) {
+          String.push(mut text, "printed {line}\n");
+        }
+        }
+    };
+  }
+
+  String.push(mut text, "ran {report.ran} failed {report.failed} not run {report.notRun}\n");
+  return text;
+}
+
+test "acceptsATestThatCallsC" {
+  if (!clangAvailable()) {
+    return;
+  }
+
+  let report = reportOf("", cAbs(), "test \"abs\" \{\n    assert(magnitude(-3) == 3);\n}\n", false);
+
+  if (!(outcomeOf(report, "abs") is .Passed)) {
+    panic("{reportText(report)}");
+  }
+}
+
+test "rejectsANativeTestThatPanicsOrCrashesAlone" {
+  if (!clangAvailable()) {
+    return;
+  }
+
+  let report = reportOf("", cAbs(), "test \"panics\" \{\n    print(\"before\");\n    if (magnitude(-3) == 3) \{\n        panic(\"boom\");\n    }\n}\n\ntest \"crashes\" \{\n    unsafe \{\n        abort();\n    }\n}\n\ntest \"passes\" \{\n    assert(magnitude(2) == 2);\n}\n", false);
+
+  let .Failed { report: text, left: _, right: _, printed, assert: _ } = outcomeOf(report, "panics") else {
+    panic("the panic fails its test {reportText(report)}");
+  };
+
+  assert(text.startsWith("panic at tests/main.tests.sr:4:9"));
+  assert(text.endsWith(": boom"));
+  assert(Vec.len(printed) == 1);
+  assert(printed[0] == "before");
+
+  let .Failed { report: crashed, left: _, right: _, printed: _, assert: _ } = outcomeOf(report, "crashes") else {
+    panic("the crash fails its test {reportText(report)}");
+  };
+
+  assert(crashed.contains("signal 6"));
+
+  if (!(outcomeOf(report, "passes") is .Passed)) {
+    panic("{reportText(report)}");
+  }
+
+  assert(report.ran == 3);
+  assert(report.failed == 2);
+  assert(report.notRun == 0);
+}
+
+test "rejectsANativeAssertWithBothSides" {
+  if (!clangAvailable()) {
+    return;
+  }
+
+  let report = reportOf("", cAbs(), "test \"abs\" \{\n    assert(magnitude(-3) == 4);\n}\n", false);
+
+  let .Failed { report: text, left, right, printed: _, assert: written } = outcomeOf(report, "abs") else {
+    panic("the assert fails its test {reportText(report)}");
+  };
+
+  assert(text == "assert failed at tests/main.tests.sr:2:5: left 3, right 4");
+  assert(optionalText(left) == "Some(3)");
+  assert(optionalText(right) == "Some(4)");
+  assert(optionalText(written) == "Some(assert(magnitude(-3) == 4))");
+}
+
+// `types/main.srd` of the shapes project.
+let shapesTypes(): str { return "type Point = \{ pub x: i32; pub y: i32; }"; }
+
+// `src/main.sr` of the shapes project.
+let shapesSource(): str {
+  return "export let named(n: i32): String \{\n    return String.of(n);\n}\n\nexport let deep(n: i64): i64 \{\n    if (n == 0) \{\n        return 0;\n    }\n    return deep(n - 1) + 1;\n}\n";
+}
+
+let shapeTests(): str {
+  return "test \"text\" \{\n    assert(named(1) == \"m\");\n}\n\ntest \"strings\" \{\n    assert(named(1) == named(2));\n    assert(named(1) != named(2));\n}\n\ntest \"points\" \{\n    print(\"comparing\");\n    assert(Point \{ x: 1; y: 2 } == Point \{ x: 1; y: 3 });\n}\n\ntest \"plain\" \{\n    let yes = 1 > 2;\n    assert(yes);\n}\n\ntest \"overflow\" \{\n    let big: i32 = 2147483647;\n    assert(big + 1 > 0);\n}\n";
+}
+
+// Rust compares the two reports as JSON; here every field of each, as
+// `reportText` writes them.
+test "acceptsTheSameReportFromBothWaysOfRunning" {
+  if (!clangAvailable()) {
+    return;
+  }
+
+  let interpreted = reportOf(shapesTypes(), shapesSource(), shapeTests(), false);
+  let native = reportOf(shapesTypes(), shapesSource(), shapeTests(), true);
+  assert(reportText(native) == reportText(interpreted));
+  assert(interpreted.failed == 5);
+}
+
+test "acceptsANativeTestNestedPastTheInterpretersDepth" {
+  if (!clangAvailable()) {
+    return;
+  }
+
+  let tests = "test \"deep\" \{\n    assert(deep(50000) == 50000);\n}\n";
+  let native = reportOf(shapesTypes(), shapesSource(), tests, true);
+
+  if (!(outcomeOf(native, "deep") is .Passed)) {
+    panic("{reportText(native)}");
+  }
+
+  let interpreted = reportOf(shapesTypes(), shapesSource(), tests, false);
+
+  // The interpreter stops at its depth.
+  if (!(outcomeOf(interpreted, "deep") is .Failed)) {
+    panic("{reportText(interpreted)}");
+  }
+}
+
+test "rejectsANativePassOfATestTheInterpreterFailed" {
+  let root = projectRoot("", squareSource(), "test \"square\" \{\n    assert(square(3) == 10);\n}\n");
+  let project = Result.expect(loadProject(root), "the project loads");
+  let found = checkProject(move project);
+  let _ = Directory.remove(root);
+  let mut every = projectTests(found);
+  let testCase = Vec.remove(mut every, 0);
+
+  let passed = TestResult {
+    name: testCase.name.clone();
+    path: testCase.range.path.clone();
+    line: 1;
+    outcome: TestOutcome.Passed;
+  };
+
+  let result = compared(found, testCase, move passed);
+
+  let .Failed { report, left: _, right: _, printed: _, assert: _ } = result.outcome else {
+    panic("a disagreement fails the test");
+  };
+
+  assert(report
+    == "the native run passed, but the interpreter's failed: assert failed: left 9, right 10");
+}
+
+test "acceptsATestTextWithTheMainRunAndEachTestResult" {
+  let root = projectRoot("", "let main() \{\n    print(\"hi\");\n}\n\nlet square(x: i32): i32 \{\n    return x * x;\n}\n", "test \"nine\" \{\n    assert(square(3) == 9);\n}\n\ntest \"ten\" \{\n    assert(square(3) == 10);\n}\n");
+  let text = testText(root.clone());
+  let _ = Directory.remove(root);
+
+  let wanted: Array<str, 6> = [
+    "left 0",
+    "main returned \"unit\"",
+    "printed \"hi\"",
+    "test \"nine\" tests/main.tests.sr:1 passed",
+    "test \"ten\" tests/main.tests.sr:5 failed",
+    "left \"9\"",
+  ];
+
+  for (let line in wanted) {
+    let mut seen = false;
+
+    for (let found in text.lines()) {
+      if (found.startsWith(line)) {
+        seen = true;
+      }
+    }
+
+    if (!seen) {
+      panic("a line starting `{line}` in:\n{text}");
+    }
+  }
+
+  let mut failedPure = false;
+
+  for (let found in text.lines()) {
+    if (found.startsWith("Diagnostic") && found.contains("V0001")) {
+      failedPure = true;
+    }
+  }
+
+  if (!failedPure) {
+    panic("the failed pure test's V diagnostic in:\n{text}");
+  }
+}

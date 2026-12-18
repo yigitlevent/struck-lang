@@ -113,7 +113,6 @@ impl TestProgram {
 /// Runs the function `entry` of the project's code modules with no
 /// arguments, within `limits`, given `inputs`. The project must have
 /// checked without errors.
-#[cfg(test)]
 pub(crate) fn run_main(
     checked: &CheckedProject,
     entry: &str,

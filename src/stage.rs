@@ -236,6 +236,99 @@ pub fn native_text(root: &Path) -> String {
     text
 }
 
+/// What the interpreter does with the project at `root` (04 §11.01.06):
+/// its pure tests' V diagnostics and how many it left to `struck test`, its
+/// `main` within the check's limits, then each test's result as `struck
+/// test` gives it in the interpreter.
+pub fn test_text(root: &Path) -> String {
+    use crate::interp::{Limit, Limits, Outcome};
+    let (mut checked, entry) = match lowered_input(root) {
+        Ok(input) => input,
+        Err(text) => return text,
+    };
+    crate::verify::run_pure_tests(&mut checked);
+    let mut text = format!("left {}\n", checked.tests_left);
+    for diagnostic in &checked.analysis.diagnostics {
+        if diagnostic.code.starts_with('V') {
+            writeln!(text, "{diagnostic:?}").unwrap();
+        }
+    }
+    if entry.is_some() {
+        let limits = Limits {
+            steps: Some(crate::verify::STEPS_PER_PROJECT),
+            depth: Some(crate::verify::DEPTH),
+            ..Limits::default()
+        };
+        let run = crate::interp::ir::run_main(
+            &checked,
+            "main",
+            limits,
+            &crate::interp::inputs::RunInputs::default(),
+        );
+        text.push_str("main ");
+        match &run.outcome {
+            Outcome::Returned(value) => writeln!(text, "returned {}", quoted(value)),
+            Outcome::Aborted(_) => writeln!(text, "aborted"),
+            Outcome::Exited(code) => writeln!(text, "exited {code}"),
+            Outcome::Unsupported(why) => writeln!(text, "unsupported {}", quoted(why)),
+            Outcome::Fault(why) => writeln!(text, "fault {}", quoted(why)),
+            Outcome::Limit(Limit::Steps) => writeln!(text, "limit steps"),
+            Outcome::Limit(Limit::Depth) => writeln!(text, "limit depth"),
+        }
+        .unwrap();
+        if let Some(report) = &run.report {
+            writeln!(text, "report {}", quoted(report)).unwrap();
+        }
+        for (label, lines) in [
+            ("printed", &run.printed),
+            ("destroyed", &run.destroyed),
+            ("error", &run.errors),
+        ] {
+            for line in lines {
+                writeln!(text, "{label} {}", quoted(line)).unwrap();
+            }
+        }
+        writeln!(text, "output {}", quoted(&run.output)).unwrap();
+        for (path, contents) in &run.changed_files {
+            writeln!(text, "file {} {}", quoted(path), quoted(contents)).unwrap();
+        }
+    }
+    let tests = crate::verify::tests(&checked);
+    for result in crate::verify::run::run_tests(&checked, &tests) {
+        use crate::verify::run::TestOutcome;
+        write!(
+            text,
+            "test {} {}:{} ",
+            quoted(&result.name),
+            result.path,
+            result.line
+        )
+        .unwrap();
+        match &result.outcome {
+            TestOutcome::Passed => text.push_str("passed\n"),
+            TestOutcome::NotRun { reason } => writeln!(text, "not run {}", quoted(reason)).unwrap(),
+            TestOutcome::Failed {
+                report,
+                left,
+                right,
+                printed,
+                assert,
+            } => {
+                writeln!(text, "failed {}", quoted(report)).unwrap();
+                for (label, side) in [("assert", assert), ("left", left), ("right", right)] {
+                    if let Some(side) = side {
+                        writeln!(text, "{label} {}", quoted(side)).unwrap();
+                    }
+                }
+                for line in printed {
+                    writeln!(text, "printed {}", quoted(line)).unwrap();
+                }
+            }
+        }
+    }
+    text
+}
+
 pub(crate) fn test_keys(checked: &CheckedProject) -> Vec<crate::resolver::SymbolKey> {
     let mut keys = Vec::new();
     for module in &checked.resolved.modules {

@@ -917,6 +917,24 @@ fn accepts_the_length_of_a_mut_string_parameter() {
     );
 }
 
+// A call's `Vec<u8>` passed where a byte slice is asked for lends its view
+// (02 §07.03), as a local's does.
+#[test]
+fn accepts_a_call_result_lent_as_a_byte_slice() {
+    let program = lower_source(
+        "let bytesOf(n: u8): Vec<u8> { let mut out: Vec<u8> = Vec.new(); Vec.push(mut out, n); return out; }\n\
+         let main(): usize { let text = String.fromUtf8Lossy(bytesOf(65)); return String.len(text); }",
+        "main",
+    )
+    .unwrap();
+    let verified = crate::ir::verify(&program.module);
+    assert!(
+        verified.is_ok(),
+        "why {verified:?}\n{}",
+        crate::ir::print_module(&program.module)
+    );
+}
+
 // A character literal reaches lowering decoded (06 §15.16): `'\\'` is one
 // backslash, not the start of an escape.
 #[test]

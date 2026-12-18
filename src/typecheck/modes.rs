@@ -483,6 +483,11 @@ impl<'a> TypeChecker<'a> {
                 self.output
                     .elaborations
                     .insert(key, Elaboration::Borrow { mutable: false });
+                // A `Vec` lent where a slice is wanted lends its view
+                // (02 §07.03).
+                if self.output.view_coercions.contains(&key) {
+                    self.output.lent_types.insert(key, ty.clone());
+                }
                 return Some((inferred.clone(), ty));
             }
         }

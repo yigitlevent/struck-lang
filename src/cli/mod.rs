@@ -316,7 +316,8 @@ fn stage(name: &str, files: &[PathBuf]) -> ExitCode {
         let path = file.display().to_string();
         // The project loader's, the resolver's, the type checker's, the
         // ownership pass's, the effects pass's, the whole check's, lowering's,
-        // LLVM text's and native run's stages read a project's folder.
+        // LLVM text's, native run's and interpreter's stages read a
+        // project's folder.
         if matches!(
             name,
             "project"
@@ -328,6 +329,7 @@ fn stage(name: &str, files: &[PathBuf]) -> ExitCode {
                 | "lower"
                 | "llvm"
                 | "native"
+                | "test"
         ) {
             let printed = match name {
                 "project" => crate::driver::stage::project_text(file),
@@ -344,6 +346,7 @@ fn stage(name: &str, files: &[PathBuf]) -> ExitCode {
                 "lower" => crate::driver::on_large_stack(|| crate::stage::lower_text(file)),
                 "llvm" => crate::driver::on_large_stack(|| crate::stage::llvm_text(file)),
                 "native" => crate::driver::on_large_stack(|| crate::stage::native_text(file)),
+                "test" => crate::driver::on_large_stack(|| crate::stage::test_text(file)),
                 _ => crate::driver::on_large_stack(|| crate::driver::stage::typecheck_text(file)),
             };
             write_stdout(format_args!("== {path}\n{printed}\n"));

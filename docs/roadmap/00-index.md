@@ -17,8 +17,8 @@ The work still to do, in order. The design documents in [`docs/design/`](../desi
 | [Performance](05-performance.md) | Optimizations the compiler guarantees or reports. | 4 |
 | [Targets](06-targets.md) | More native targets, WebAssembly, JavaScript interop, the platform layer and shaders. | 10 |
 | [Tooling](07-tooling.md) | The semantic model and agents, testing, commands and distribution, interop, compiler internals, and the editor. | 37 |
-| [Self-hosting](12-self-hosting.md) | Parts of the runtime and the compiler written in Struck. | 6 |
-| **Total** | | **97** |
+| [Self-hosting](12-self-hosting.md) | Parts of the runtime and the compiler written in Struck. | 5 |
+| **Total** | | **96** |
 
 ## Columns and rules
 

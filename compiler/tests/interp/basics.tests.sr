@@ -1,0 +1,112 @@
+import driver:test_helpers(freshRoot, writeFile);
+import interp:test_helpers(drops, returns, runMain);
+
+
+// Unions, calls, globals, destruction order and run inputs, run
+// (04 §11.01.06).
+
+// The inputs of the fixture in `dir`: its `inputs.json`, or `None` when it
+// has none. A field the file doesn't know is an error.
+let fixtureInputs(dir: str): Result<Option<RunInputs>, String> {
+  let path = Path.of(dir).join("inputs.json").text;
+  let .Ok(text) = File.readText(path) else { return Result.Ok { value: Option.None }; };
+
+  return match (Json.parse(text)) {
+    | Ok { value } => {
+        match (RunInputs.fromJson(value)) {
+          | Ok { value: inputs } => { Result.Ok { value: Option.Some(inputs) } }
+          | Err { error }        => { Result.Err { error: "{path}: {error}" } }
+        }
+      }
+    | Err { error: _ } => {
+        Result.Err { error: "{path}: not JSON" }
+      }
+  };
+}
+
+test "acceptsUnionMatchesWithPayloadsAndLiterals" {
+  let got = returns("type Shape = | Circle \{ radius: i32 } | Square \{ side: i32 } | Empty;", "let area(move shape: Shape): i32 \{return match (shape) \{Circle \{ radius } => \{ 3 * radius * radius }Square s => \{ s.side * s.side }Empty => \{ 0 }};}let main(): i32 \{return area(Shape.Circle \{ radius: 2; }) + area(Shape.Square \{ side: 3; }) + area(Shape.Empty);}");
+  assert(got == "21");
+}
+
+test "acceptsPartialApplication" {
+  let got = returns("", "let sub(a: i32, b: i32): i32 \{ return a - b; }let main(): i32 \{ let fromTen = sub(10, $); return fromTen(3); }");
+  assert(got == "7");
+}
+
+test "acceptsRecursionAndReferences" {
+  let got = returns("", "let fact(n: i64): i64 \{ return if (n <= 1) \{ 1 } else \{ n * fact(n - 1) }; }let bump(mut slot: i64) \{ slot = slot + 1; }let main(): i64 \{ let mut n = fact(10); bump(mut n); let r: View<i64> = n; return r; }");
+  assert(got == "3628801");
+}
+
+test "acceptsGlobalsNestedFunctionsWrappingAndAnonymousVariants" {
+  let got = returns("type Shape = | Circle \{ radius: i32 } | \{ side: i32 }", "let BASE = 100;let measure(move shape: Shape): i32 \{ return match (shape) \{ Circle c => \{ c.radius } \{ side } => \{ side } }; }let main(): i32 \{let twice(n: i32): i32 \{ return n * 2; }let w = Wrapping \{ value: 250u8; } + Wrapping \{ value: 10u8; };let square: Shape = \{ side: 3; };let four = 4u8;return BASE + twice(measure(move square)) + rank(w.value.cmp(four));}let rank(move order: Ordering): i32 \{ return match (order) \{ Less => \{ 1 } Equal => \{ 2 } Greater => \{ 3 } }; }");
+  assert(got == "108");
+}
+
+test "acceptsNestedValuesDestroyedAfterTheirOwnerInReverseDeclarationOrder" {
+  let (_, log) = drops("type Pair = \{ a: Guard; b: Guard; } impl Pair = \{ let drop(mut this): unit; }", "impl Pair = \{ let drop(this) \{ } }let main(): i32 \{ let pair = Pair \{ b: Guard \{ id: 1; }; a: Guard \{ id: 2; }; }; return 0; }");
+
+  assert(log
+    == Vec.from([
+      String.from("Pair \{ a: Guard \{ id: 2 }, b: Guard \{ id: 1 } }"),
+      String.from("Guard \{ id: 1 }"),
+      String.from("Guard \{ id: 2 }"),
+    ]));
+}
+
+test "acceptsAMovedValueDestroyedByItsNewOwnerOnly" {
+  let (_, log) = drops("", "let consume(move guard: Guard) \{ }let main(): i32 \{ let a = Guard \{ id: 1; }; let b = Guard \{ id: 2; }; consume(move a); return 0; }");
+  assert(log == Vec.from([String.from("Guard \{ id: 1 }"), String.from("Guard \{ id: 2 }")]));
+}
+
+test "acceptsAFixtureWithRunInputs" {
+  let root = freshRoot("acceptsAFixtureWithRunInputs");
+  writeFile(root, "inputs.json", "\{ \"lines\": [\"4\", \"quit\"], \"files\": \{ \"data/orbits.txt\": \"mercury 0.39\\n\" }, \"arguments\": [\"--fast\"], \"environment\": \{ \"HOME\": \"/home/test\" }, \"clock\": \{ \"start\": 0, \"step\": 1000 }, \"entropy\": 7 }");
+  let inputs = fixtureInputs(root);
+  let mut lines: Option<Vec<String>> = Option.None;
+
+  if (inputs is .Ok(given)) {
+    if (given is .Some(found)) {
+      lines = Option.Some(found.lines.clone());
+    }
+  }
+
+  assert(lines == Option.Some(Vec.from([String.from("4"), String.from("quit")])));
+  let empty = freshRoot("acceptsAFixtureWithRunInputs-none");
+  let none = fixtureInputs(empty);
+  assert(none is .Ok(.None));
+}
+
+test "rejectsRunInputsWithAnUnknownField" {
+  let root = freshRoot("rejectsRunInputsWithAnUnknownField");
+  writeFile(root, "inputs.json", "\{ \"lines\": [], \"stdin\": \"4\" }");
+
+  let error = match (fixtureInputs(root)) {
+    | Ok { value: _ } => { String.new() }
+    | Err { error }   => { error }
+  };
+
+  assert(error.contains("inputs.json") && error.contains("unknown field `stdin`"));
+}
+
+// acceptsAnEmptyRunPinForBlessingToFill: not ported, it parses the Rust conformance sweep's `ExpectedRun` with serde, a helper with no Struck counterpart; the stage comparison covers the fixtures' runs.
+
+test "acceptsAPipelineStageWhosePlaceholderTakesThePipedValue" {
+  let got = returns("type Scale = \{ by: i32; }impl Scale = \{ let apply(this, a: i32, b: i32): i32; }", "impl Scale = \{ let apply(this, a, b) \{ return (a - b) * this.by; } }let sub(a: i32, b: i32): i32 \{ return a - b; }let main(): i32 \{let scale = Scale \{ by: 10; };let a = 3 |> sub(10, $);let b = 3 |> sub(10);let c = 2 |> scale.apply(5, $);return a * 100 + b + c;}");
+  assert(got == "723");
+}
+
+// rejectsARunPinWithTheWrongPrintedMessages: not ported, it tests the Rust conformance sweep's `check_pinned_run` on serde pins, a helper with no Struck counterpart; the stage comparison covers the fixtures' runs.
+
+// rejectsARunPinWithTheWrongStandardOutputOrError: not ported, it tests the Rust conformance sweep's `check_pinned_run` on serde pins, a helper with no Struck counterpart; the stage comparison covers the fixtures' runs.
+
+// rejectsARunPinWithTheWrongChangedFiles: not ported, it tests the Rust conformance sweep's `check_pinned_run` on serde pins, a helper with no Struck counterpart; the stage comparison covers the fixtures' runs.
+
+// A raw pointer is a place the interpreter made (02 §06.06): an address
+// from C can't reach it, because a foreign call doesn't run here.
+test "rejectsRunningAForeignCallThatGivesAPointer" {
+  let run = runMain("", "extern \"C\" \{ @effects() import let cGive(): Option<Pointer<i32>>; }\n        let main(): i32 \{\n            unsafe \{\n                if (cGive() is .Some(p)) \{ return Pointer.read(p); }\n            }\n            return 0;\n        }");
+  let outcome: View<InterpOutcome> = run.outcome;
+  assert(outcome is .Unsupported(what) && String.len(what) >= 0);
+}

@@ -1,0 +1,69 @@
+import interp:test_helpers(drops, returns);
+
+
+// Closures' captures and what they destroy, run in the interpreter
+// (04 §11.01.06).
+
+// The lines of `log`, joined by ` | `.
+let joined(log: Vec<String>): String {
+  let mut text = String.new();
+
+  for (let line in log) {
+    if (String.len(text) > 0) {
+      String.push(mut text, " | ");
+    }
+
+    String.push(mut text, line);
+  }
+
+  return text;
+}
+
+// The value `outcome` returned, or `(no return)`.
+let returnedValue(outcome: InterpOutcome): String {
+  if (outcome is .Returned(value)) {
+    return value.clone();
+  }
+
+  return String.from("(no return)");
+}
+
+test "acceptsClosuresThatCaptureByCopyBorrowAndMove" {
+  let got = returns("type Bin = \{ value: i32; }", "let apply<F: Fn(i32) -> i32>(move f: F, x: i32): i32 \{ return f(x); }let main(): i32 \{let k = 10;let add = (x: i32) => \{ return x + k; };let owned = Bin \{ value: 7; };let take = move () => \{ return owned.value; };let mut count = 0;let bump = () => \{ count += 1; };bump();bump();return apply(move add, 1) + take() + count;}");
+  // 11 + 7 + 2
+  assert(got == "20");
+}
+
+test "acceptsAMoveCaptureOrRecordUpdateThatCopiesACopyRecord" {
+  let got = returns("type In = \{ a: i32; } impl In = \{ when Copy; }type P = \{ x: i32; i: In; } impl P = \{ when Copy; }", "let main(): i32 \{let p = P \{ x: 1; i: In \{ a: 5; }; };let f = move () => \{ return p.x; };let q = P \{ x: 2; ...p };return f() + q.i.a + p.i.a + p.x;}");
+  // 1 + 5 + 5 + 1
+  assert(got == "12");
+}
+
+test "acceptsADestructorThatSeesItsValueAndAMoveClosureThatOwnsItsCapture" {
+  let (_, log) = drops("", "let main(): i32 \{let a = Guard \{ id: 1; };let keep = move () => \{ return a.id; };let b = Guard \{ id: 2; };return keep();}");
+  assert(joined(log) == "Guard \{ id: 2 } | Guard \{ id: 1 }");
+}
+
+test "acceptsACalledMoveClosureThatDestroysItsCaptureWhenItGoes" {
+  let (_, log) = drops("", "let make(): i32 \{ let g = Guard \{ id: 1; }; let n = 0 |> (move (x: i32) => \{ return g.id + x; }); let after = Guard \{ id: 3; }; return n; }let main(): i32 \{ let n = make(); let after = Guard \{ id: 2; }; return n; }");
+  assert(joined(log) == "Guard \{ id: 1 } | Guard \{ id: 3 } | Guard \{ id: 2 }");
+}
+
+test "acceptsALoopConditionWhoseTemporariesGoEachTimeItIsTested" {
+  let (_, log) = drops("impl Guard = \{ let below(this, limit: i32): bool; }", "impl Guard = \{ let below(this, limit) \{ return this.id < limit; } }let main(): i32 \{let mut n = 0;while (Guard \{ id: n; }.below(2)) \{ n += 1; }return n;}");
+  assert(joined(log) == "Guard \{ id: 0 } | Guard \{ id: 1 } | Guard \{ id: 2 }");
+}
+
+test "acceptsARecordUpdateThatDestroysReplacedFieldsInReverseBaseOrder" {
+  let (_, log) = drops("type Trio = \{ a: Guard; b: Guard; c: i32; }", "let main(): i32 \{let base = Trio \{ a: Guard \{ id: 1; }; b: Guard \{ id: 2; }; c: 0; };let next = Trio \{ b: Guard \{ id: 3; }; a: Guard \{ id: 4; }; ...base };return 0;}");
+
+  assert(joined(log)
+    == "Guard \{ id: 2 } | Guard \{ id: 1 } | Guard \{ id: 3 } | Guard \{ id: 4 }");
+}
+
+test "acceptsATupleTypedLambdaParameterAndDestructuringAnOwnedForElement" {
+  let (outcome, log) = drops("", "let main(): i32 \{let first = (move p: (Guard, i32)) => \{ let (g, k) = p; return g.id * 10 + k; };let mut q: Vec<(Guard, i32)> = Vec.new();Vec.push(mut q, (Guard \{ id: 1; }, 2)); Vec.push(mut q, (Guard \{ id: 3; }, 4));let mut total = first((Guard \{ id: 5; }, 6));for (let p in Vec.drain(mut q)) \{ let (g, k) = p; total = total * 100 + g.id * 10 + k; }return total;}");
+  assert(returnedValue(outcome) == "561234");
+  assert(joined(log) == "Guard \{ id: 5 } | Guard \{ id: 1 } | Guard \{ id: 3 }");
+}

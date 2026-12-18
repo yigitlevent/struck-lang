@@ -314,3 +314,97 @@ fn rejects_a_native_pass_of_a_test_the_interpreter_failed() {
         "the native run passed, but the interpreter's failed: assert failed: left 9, right 10"
     );
 }
+
+#[test]
+fn accepts_a_test_text_with_the_main_run_and_each_test_result() {
+    let project = TempProject::new("verify-stage");
+    project.write(
+        "src/main.sr",
+        "let main() {\n    print(\"hi\");\n}\n\nlet square(x: i32): i32 {\n    return x * x;\n}\n",
+    );
+    project.write(
+        "tests/main.tests.sr",
+        "test \"nine\" {\n    assert(square(3) == 9);\n}\n\ntest \"ten\" {\n    assert(square(3) == 10);\n}\n",
+    );
+    let root = project.path().to_owned();
+    let text = on_large_stack(move || crate::stage::test_text(&root));
+    for line in [
+        "left 0",
+        "main returned \"unit\"",
+        "printed \"hi\"",
+        "test \"nine\" tests/main.tests.sr:1 passed",
+        "test \"ten\" tests/main.tests.sr:5 failed",
+        "left \"9\"",
+    ] {
+        assert!(
+            text.lines().any(|found| found.starts_with(line)),
+            "a line starting `{line}` in:\n{text}"
+        );
+    }
+    assert!(
+        text.lines()
+            .any(|found| found.starts_with("Diagnostic") && found.contains("V0001")),
+        "the failed pure test's V diagnostic in:\n{text}"
+    );
+}
+
+mod sweep {
+    use crate::driver::on_large_stack;
+    use crate::driver::stage_compare::{
+        compare_projects, missing_counterparts, project_inputs, struck_compiler,
+    };
+
+    /// Every test of the interpreter and the test runner has a counterpart
+    /// or a named replacement in `compiler/tests/interp/` or
+    /// `compiler/tests/verify.tests.sr` (04 §11.01.01).
+    #[test]
+    fn accepts_a_struck_counterpart_of_every_interpreter_and_runner_test() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let read_folder = |folder: &str, suffix: &str| -> Vec<String> {
+            let mut paths: Vec<_> = std::fs::read_dir(root.join(folder))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.to_string_lossy().ends_with(suffix))
+                .collect();
+            paths.sort();
+            paths
+                .iter()
+                .map(|path| std::fs::read_to_string(path).unwrap())
+                .collect()
+        };
+        let read = |path: &str| std::fs::read_to_string(root.join(path)).unwrap();
+        let mut rust = read_folder("src/interp/tests", ".rs");
+        rust.push(read("src/interp/table_property_tests.rs"));
+        rust.push(read("src/verify/tests.rs"));
+        let mut struck = read_folder("compiler/tests/interp", ".tests.sr");
+        struck.push(read("compiler/tests/verify.tests.sr"));
+        let rust: Vec<&str> = rust.iter().map(String::as_str).collect();
+        let struck: Vec<&str> = struck.iter().map(String::as_str).collect();
+        let missing = missing_counterparts(&rust, &struck);
+        assert!(
+            missing.is_empty(),
+            "tests with no Struck counterpart: {missing:?}"
+        );
+    }
+
+    /// The Struck interpreter and test runner of `compiler/` give this
+    /// one's main runs and test results on every project the harness reads
+    /// (04 §11.01.01).
+    #[test]
+    fn accepts_the_struck_test_text_equal_to_this_one() {
+        let Some(compiler) = struck_compiler() else {
+            return;
+        };
+        let roots = project_inputs();
+        let failures = compare_projects(&compiler.path, "test", &roots, |root| {
+            on_large_stack(|| crate::stage::test_text(root))
+        });
+        assert!(
+            failures.is_empty(),
+            "the Struck test text differs on {} of {} projects:\n{}",
+            failures.len(),
+            roots.len(),
+            failures.join("\n")
+        );
+    }
+}

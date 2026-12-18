@@ -1,0 +1,786 @@
+// Scalars as bytes: integers, floats and their operations, as the native
+// backend computes them (04 §11.02).
+
+import interp:ir:memory(word);
+import llvm:types(doubleBits);
+
+
+// The value of an integer of `kind` held in `bytes`, extended by its sign; a
+// `u128` keeps its bits.
+export let int(bytes: Slice<u8>, kind: IntKind): i128 {
+  let bits = kind.bits();
+  let raw = unsigned(bytes, bits);
+
+  if (kind.signed() && bits < 128) {
+    let shift = 128 - bits;
+    return i128.fromLossy(raw << shift) >> shift;
+  }
+
+  return i128.fromLossy(raw);
+}
+
+// The bits of the first `bits` bits of `bytes`, extended with zeros.
+export let unsigned(bytes: Slice<u8>, bits: u32): u128 {
+  let count = usize.fromLossy((bits + 7) / 8);
+  let mut value: u128 = 0;
+  let mut at: usize = 0;
+
+  while (at < count) {
+    value = value | (u128.from(bytes[at]) << u32.fromLossy(8 * at));
+    at = at + 1;
+  }
+
+  if (bits >= 128) {
+    return value;
+  }
+
+  return value & ((1u128 << bits) - 1);
+}
+
+// `value`'s low `kind.bits()` bits, as bytes.
+export let intBytes(value: i128, kind: IntKind): Vec<u8> {
+  return lowBytes(value, kind.bits() / 8);
+}
+
+// The first `count` bytes of `value` in little-endian order.
+let lowBytes(value: i128, count: u32): Vec<u8> {
+  let mut bytes: Vec<u8> = Vec.new();
+  let mut at: u32 = 0;
+
+  while (at < count) {
+    Vec.push(mut bytes, u8.fromLossy(value >> (8 * at)));
+    at = at + 1;
+  }
+
+  return bytes;
+}
+
+// The first `count` bytes of `bytes` as a little-endian number; `bytes`
+// must hold them.
+let littleBits(bytes: Slice<u8>, count: usize): u64 {
+  let mut value: u64 = 0;
+  let mut at: usize = 0;
+
+  while (at < count) {
+    value = value | (u64.from(bytes[at]) << u32.fromLossy(8 * at));
+    at = at + 1;
+  }
+
+  return value;
+}
+
+// The `count` low bytes of `value` in little-endian order.
+let wordBytes(value: u64, count: u32): Vec<u8> {
+  let mut bytes: Vec<u8> = Vec.new();
+  let mut at: u32 = 0;
+
+  while (at < count) {
+    Vec.push(mut bytes, u8.fromLossy(value >> (8 * at)));
+    at = at + 1;
+  }
+
+  return bytes;
+}
+
+export let float(bytes: Slice<u8>, kind: FloatKind): f64 {
+  return match (kind) {
+    | F64 => { doubleOf(littleBits(bytes, 8)) }
+    | F32 => { singleOf(u32.fromLossy(littleBits(bytes, 4))) }
+    | F16 => { halfToF64(u16.fromLossy(littleBits(bytes, 2))) }
+  };
+}
+
+// `value` as a float of `kind`, rounded to nearest, ties to even.
+export let floatBytes(value: f64, kind: FloatKind): Vec<u8> {
+  return match (kind) {
+    | F64 => { wordBytes(doubleBits(value), 8) }
+    | F32 => { wordBytes(u64.from(singleBits(f64.from(f32.fromLossy(value)))), 4) }
+    | F16 => { wordBytes(u64.from(f64ToHalf(value)), 2) }
+  };
+}
+
+// 2 to the power `exponent`, exactly, for each power a double holds.
+let powerOfTwo(exponent: i32): f64 {
+  let mut result: f64 = 1.0;
+  let mut base: f64 = 2.0;
+  let mut left = exponent;
+
+  if (exponent < 0) {
+    base = 0.5;
+    left = 0 - exponent;
+  }
+
+  while (left > 0) {
+    if (left % 2 == 1) {
+      result = result * base;
+    }
+
+    base = base * base;
+    left = left / 2;
+  }
+
+  return result;
+}
+
+// The `f64` whose bits are `bits`: Rust's `f64::from_bits`, by arithmetic.
+// Every NaN is the one `0.0 / 0.0` gives.
+let doubleOf(bits: u64): f64 {
+  let negative = (bits >> 63) == 1;
+  let field = (bits >> 52) & 0x7ff;
+  let mantissa = bits & 0xf_ffff_ffff_ffff;
+  let mut magnitude: f64 = 0.0;
+
+  if (field == 0x7ff) {
+    if (mantissa != 0) {
+      return 0.0 / 0.0;
+    }
+
+    magnitude = 1.0 / 0.0;
+  }
+  else if (field == 0) {
+    magnitude = f64.fromLossy(mantissa) * powerOfTwo(-1074);
+  }
+  else {
+    magnitude =
+      f64.fromLossy(mantissa + 0x10_0000_0000_0000)
+      * powerOfTwo(i32.fromLossy(field) - 1075);
+  }
+
+  if (negative) {
+    return -magnitude;
+  }
+
+  return magnitude;
+}
+
+// The `f32` whose bits are `bits`, as an `f64`: Rust's `f32::from_bits`.
+let singleOf(bits: u32): f64 {
+  let negative = (bits >> 31) == 1;
+  let field = (bits >> 23) & 0xff;
+  let mantissa = bits & 0x7f_ffff;
+  let mut magnitude: f64 = 0.0;
+
+  if (field == 0xff) {
+    if (mantissa != 0) {
+      return 0.0 / 0.0;
+    }
+
+    magnitude = 1.0 / 0.0;
+  }
+  else if (field == 0) {
+    magnitude = f64.from(mantissa) * powerOfTwo(-149);
+  }
+  else {
+    magnitude = f64.from(mantissa + 0x80_0000) * powerOfTwo(i32.fromLossy(field) - 150);
+  }
+
+  if (negative) {
+    return -magnitude;
+  }
+
+  return magnitude;
+}
+
+// The bits of `value`, which an `f32` holds exactly: Rust's `f32::to_bits`.
+// Every NaN is 0x7fc00000.
+let singleBits(value: f64): u32 {
+  let bits = doubleBits(value);
+  let sign = u32.fromLossy(bits >> 63) << 31;
+  let field = i64.fromLossy((bits >> 52) & 0x7ff);
+  let mantissa = bits & 0xf_ffff_ffff_ffff;
+
+  if (field == 0x7ff) {
+    if (mantissa != 0) {
+      return 0x7fc0_0000;
+    }
+
+    return sign | 0x7f80_0000;
+  }
+
+  if (field == 0) {
+    return sign;
+  }
+
+  let exponent = field - 1023;
+
+  if (exponent >= -126) {
+    return sign | (u32.fromLossy(exponent + 127) << 23) | u32.fromLossy(mantissa >> 29);
+  }
+
+  // A subnormal is a count of 2^-149.
+  let count = (mantissa | 0x10_0000_0000_0000) >> u32.fromLossy(-97 - exponent);
+  return sign | u32.fromLossy(count);
+}
+
+// `value`, which is not negative, rounded to the nearest whole number, ties
+// to even: Rust's `round_ties_even`.
+let roundTiesEven(value: f64): f64 {
+  let below = Math.floor(value);
+  let over = value - below;
+
+  if (over > 0.5) {
+    return below + 1.0;
+  }
+
+  if (over < 0.5) {
+    return below;
+  }
+
+  if (below % 2.0 == 0.0) {
+    return below;
+  }
+
+  return below + 1.0;
+}
+
+// Whether the sign bit of `value` is set; NaN counts as positive.
+let isNegative(value: f64): bool {
+  if (value < 0.0) {
+    return true;
+  }
+
+  return value == 0.0 && 1.0 / value < 0.0;
+}
+
+let halfToF64(bits: u16): f64 {
+  let mut sign: f64 = 1.0;
+
+  if (bits & 0x8000 != 0) {
+    sign = -1.0;
+  }
+
+  let exponent = i32.from((bits >> 10) & 0x1f);
+  let fraction = f64.from(bits & 0x3ff);
+  let mut value: f64 = 0.0;
+
+  if (exponent == 0) {
+    value = fraction * powerOfTwo(-24);
+  }
+  else if (exponent == 0x1f && fraction == 0.0) {
+    value = 1.0 / 0.0;
+  }
+  else if (exponent == 0x1f) {
+    value = 0.0 / 0.0;
+  }
+  else {
+    value = (1.0 + fraction / 1024.0) * powerOfTwo(exponent - 15);
+  }
+
+  return sign * value;
+}
+
+// The `f16` nearest `value`, ties to even.
+let f64ToHalf(value: f64): u16 {
+  let mut sign: u16 = 0;
+
+  if (isNegative(value)) {
+    sign = 0x8000;
+  }
+
+  let magnitude = Math.abs(value);
+
+  if (magnitude != magnitude) {
+    return sign | 0x7e00;
+  }
+
+  // Counts of 2^-24, the smallest subnormal; past the largest finite
+  // value, halfway to the next power, is infinity.
+  if (magnitude >= 65520.0) {
+    return sign | 0x7c00;
+  }
+
+  if (magnitude < powerOfTwo(-14)) {
+    let units = roundTiesEven(magnitude * powerOfTwo(24));
+    return sign | u16.fromLossy(units);
+  }
+
+  let mut exponent = i32.fromLossy(Math.floor(Math.log2(magnitude)));
+
+  if (powerOfTwo(exponent) > magnitude) {
+    exponent = exponent - 1;
+  }
+
+  let scaled = (magnitude / powerOfTwo(exponent) - 1.0) * 1024.0;
+  let mut fraction = u32.fromLossy(roundTiesEven(scaled));
+  let mut biased = u32.fromLossy(exponent + 15);
+
+  if (fraction == 1024) {
+    fraction = 0;
+    biased = biased + 1;
+  }
+
+  if (biased >= 0x1f) {
+    return sign | 0x7c00;
+  }
+
+  return sign | (u16.fromLossy(biased) << 10) | u16.fromLossy(fraction);
+}
+
+// The width and sign of an integer-like type: an integer, `char` or `bool`.
+export let intLike(ty: IrType): Option<(u32, bool)> {
+  if (ty is .Int { kind }) {
+    return Option.Some { value: (kind.bits(), kind.signed()) };
+  }
+
+  if (ty is .Char) {
+    return Option.Some { value: (32, false) };
+  }
+
+  if (ty is .Bool) {
+    return Option.Some { value: (1, false) };
+  }
+
+  return Option.None;
+}
+
+// `bits`, or 1 for none.
+let atLeastOne(bits: u32): u32 {
+  if (bits < 1) {
+    return 1;
+  }
+
+  return bits;
+}
+
+// An integer-like value's bits, extended to 128 by its sign.
+let wide(bytes: Slice<u8>, bits: u32, signed: bool): i128 {
+  let raw = unsigned(bytes, atLeastOne(bits));
+
+  if (signed && bits < 128) {
+    let shift = 128 - bits;
+    return i128.fromLossy(raw << shift) >> shift;
+  }
+
+  return i128.fromLossy(raw);
+}
+
+// The bytes of an integer-like value of `bits` bits.
+let narrow(value: i128, bits: u32): Vec<u8> {
+  if (bits == 1) {
+    return Vec.from([u8.fromLossy(value & 1)]);
+  }
+
+  return lowBytes(value, bits / 8);
+}
+
+// The smallest `i128`.
+let smallest(): i128 { return 1i128 << 127; }
+
+// `a op b` on two values of type `ty`, wrapping as LLVM's instructions do;
+// `None` for a division by zero.
+export let binary(op: BinOp, ty: IrType, a: Slice<u8>, b: Slice<u8>): Option<Vec<u8>> {
+  if (ty is .Float { kind }) {
+    let x = float(a, kind);
+    let y = float(b, kind);
+    let mut value: f64 = 0.0;
+
+    if (kind is .F64) {
+      value = floatOp(op, x, y);
+    }
+    else {
+      value = f64.from(floatOp32(op, f32.fromLossy(x), f32.fromLossy(y)));
+    }
+
+    return Option.Some { value: floatBytes(value, kind) };
+  }
+
+  let .Some { value: shape } = intLike(ty) else { return Option.None; };
+  let (bits, signed) = shape;
+  let x = wide(a, bits, signed);
+  let y = wide(b, bits, signed);
+  let ux = unsigned(a, atLeastOne(bits));
+  let uy = unsigned(b, atLeastOne(bits));
+  let shift = u32.fromLossy(uy % u128.from(atLeastOne(bits)));
+  let mut value: i128 = 0;
+
+  if (op is .Add) {
+    value = x.wrappingAdd(y);
+  }
+  else if (op is .Sub) {
+    value = x.wrappingSub(y);
+  }
+  else if (op is .Mul) {
+    value = x.wrappingMul(y);
+  }
+  else if (op is .Div) {
+    if (uy == 0) {
+      return Option.None;
+    }
+
+    if (signed) {
+      // `wrapping_div`: the one quotient past the type wraps to itself.
+      if (x == smallest() && y == -1) {
+        value = x;
+      }
+      else {
+        value = x / y;
+      }
+    }
+    else {
+      value = i128.fromLossy(ux / uy);
+    }
+  }
+  else if (op is .Rem) {
+    if (uy == 0) {
+      return Option.None;
+    }
+
+    if (signed) {
+      // `wrapping_rem`: the quotient past the type leaves 0.
+      if (x == smallest() && y == -1) {
+        value = 0;
+      }
+      else {
+        value = x % y;
+      }
+    }
+    else {
+      value = i128.fromLossy(ux % uy);
+    }
+  }
+  else if (op is .And) {
+    value = x & y;
+  }
+  else if (op is .Or) {
+    value = x | y;
+  }
+  else if (op is .Xor) {
+    value = x ^ y;
+  }
+  else if (op is .Shl) {
+    value = i128.fromLossy((ux << shift) & mask(bits));
+  }
+  else if (signed) {
+    value = x >> shift;
+  }
+  else {
+    value = i128.fromLossy(ux >> shift);
+  }
+
+  return Option.Some { value: narrow(value, bits) };
+}
+
+let mask(bits: u32): u128 {
+  if (bits >= 128) {
+    let none: u128 = 0;
+    return !none;
+  }
+
+  return (1u128 << bits) - 1;
+}
+
+let floatOp(op: BinOp, x: f64, y: f64): f64 {
+  return match (op) {
+    | Add => { x + y }
+    | Sub => { x - y }
+    | Mul => { x * y }
+    | Div => { x / y }
+    | Rem => { x % y }
+    | And => { x % y }
+    | Or  => { x % y }
+    | Xor => { x % y }
+    | Shl => { x % y }
+    | Shr => { x % y }
+  };
+}
+
+let floatOp32(op: BinOp, x: f32, y: f32): f32 {
+  return match (op) {
+    | Add => { x + y }
+    | Sub => { x - y }
+    | Mul => { x * y }
+    | Div => { x / y }
+    | Rem => { x % y }
+    | And => { x % y }
+    | Or  => { x % y }
+    | Xor => { x % y }
+    | Shl => { x % y }
+    | Shr => { x % y }
+  };
+}
+
+// `a op b` on two integers of `kind` and whether it overflowed, as LLVM's
+// `*.with.overflow` intrinsics give them.
+export let checked(op: BinOp, kind: IntKind, a: Slice<u8>, b: Slice<u8>): (Vec<u8>, bool) {
+  let bits = kind.bits();
+  let x = int(a, kind);
+  let y = int(b, kind);
+  let mut result: i128 = 0;
+  let mut overflowed = true;
+
+  if (kind.signed()) {
+    let mut exact: Option<i128> = Option.None;
+
+    if (op is .Add) {
+      exact = x.checkedAdd(y);
+    }
+    else if (op is .Sub) {
+      exact = x.checkedSub(y);
+    }
+    else {
+      exact = x.checkedMul(y);
+    }
+
+    if (exact is .Some(value)) {
+      if (kind.width().fits(value)) {
+        result = value;
+        overflowed = false;
+      }
+    }
+
+    if (overflowed) {
+      if (op is .Add) {
+        result = x.wrappingAdd(y);
+      }
+      else if (op is .Sub) {
+        result = x.wrappingSub(y);
+      }
+      else {
+        result = x.wrappingMul(y);
+      }
+    }
+  }
+  else {
+    let ux = unsigned(a, bits);
+    let uy = unsigned(b, bits);
+    let mut exact: Option<u128> = Option.None;
+
+    if (op is .Add) {
+      exact = ux.checkedAdd(uy);
+    }
+    else if (op is .Sub) {
+      exact = ux.checkedSub(uy);
+    }
+    else {
+      exact = ux.checkedMul(uy);
+    }
+
+    if (exact is .Some(value)) {
+      if (value <= mask(bits)) {
+        result = i128.fromLossy(value);
+        overflowed = false;
+      }
+    }
+
+    if (overflowed) {
+      if (op is .Add) {
+        result = i128.fromLossy(ux.wrappingAdd(uy));
+      }
+      else if (op is .Sub) {
+        result = i128.fromLossy(ux.wrappingSub(uy));
+      }
+      else {
+        result = i128.fromLossy(ux.wrappingMul(uy));
+      }
+    }
+  }
+
+  return (intBytes(result, kind), overflowed);
+}
+
+// The order of `a` and `b`: -1, 0 or 1.
+let orderOf(less: bool, equal: bool): i32 {
+  if (less) {
+    return -1;
+  }
+
+  if (equal) {
+    return 0;
+  }
+
+  return 1;
+}
+
+export let compare(op: CmpOp, ty: IrType, a: Slice<u8>, b: Slice<u8>): bool {
+  if (ty is .Float { kind }) {
+    let x = float(a, kind);
+    let y = float(b, kind);
+
+    return match (op) {
+      | Eq => { x == y }
+      | Ne => { x != y }
+      | Lt => { x < y }
+      | Le => { x <= y }
+      | Gt => { x > y }
+      | Ge => { x >= y }
+    };
+  }
+
+  let mut order: i32 = 0;
+
+  if (intLike(ty) is .Some(shape)) {
+    let (bits, signed) = shape;
+
+    if (signed) {
+      let x = wide(a, bits, true);
+      let y = wide(b, bits, true);
+      order = orderOf(x < y, x == y);
+    }
+    else {
+      let x = unsigned(a, bits);
+      let y = unsigned(b, bits);
+      order = orderOf(x < y, x == y);
+    }
+  }
+  else {
+    // Pointers and function addresses: their words.
+    let x = word(a);
+    let y = word(b);
+    order = orderOf(x < y, x == y);
+  }
+
+  return match (op) {
+    | Eq => { order == 0 }
+    | Ne => { order != 0 }
+    | Lt => { order < 0 }
+    | Le => { order <= 0 }
+    | Gt => { order > 0 }
+    | Ge => { order >= 0 }
+  };
+}
+
+export let unary(op: UnOp, ty: IrType, a: Slice<u8>): Option<Vec<u8>> {
+  if (ty is .Float { kind }) {
+    let x = float(a, kind);
+    let single = !(kind is .F64);
+    let mut value: f64 = 0.0;
+
+    if (op is .Neg) {
+      value = -x;
+    }
+    else if (op is .Not) {
+      return Option.None;
+    }
+    else if (single) {
+      let narrowed = f32.fromLossy(x);
+
+      if (op is .Floor) {
+        value = f64.from(Math.floor(narrowed));
+      }
+      else if (op is .Ceil) {
+        value = f64.from(Math.ceil(narrowed));
+      }
+      else if (op is .Round) {
+        value = f64.from(Math.round(narrowed));
+      }
+      else {
+        value = f64.from(Math.trunc(narrowed));
+      }
+    }
+    else if (op is .Floor) {
+      value = Math.floor(x);
+    }
+    else if (op is .Ceil) {
+      value = Math.ceil(x);
+    }
+    else if (op is .Round) {
+      value = Math.round(x);
+    }
+    else {
+      value = Math.trunc(x);
+    }
+
+    return Option.Some { value: floatBytes(value, kind) };
+  }
+
+  let .Some { value: shape } = intLike(ty) else { return Option.None; };
+  let (bits, signed) = shape;
+  let x = wide(a, bits, signed);
+
+  if (op is .Neg) {
+    return Option.Some { value: narrow(x.wrappingNeg(), bits) };
+  }
+
+  if (op is .Not) {
+    return Option.Some { value: narrow(!x, bits) };
+  }
+
+  return Option.None;
+}
+
+// An integer-like value of type `source` as one of `target`: truncated, or
+// extended by the source's sign.
+export let intCast(source: IrType, target: IrType, a: Slice<u8>): Option<Vec<u8>> {
+  let .Some { value: shape } = intLike(source) else { return Option.None; };
+  let .Some { value: targetShape } = intLike(target) else { return Option.None; };
+  let (bits, signed) = shape;
+  let (targetBits, _) = targetShape;
+  return Option.Some { value: narrow(wide(a, bits, signed), targetBits) };
+}
+
+// `magnitude` rounded once to the nearest `f32`, ties to even, as an `f64`
+// that holds it exactly (or 2^128, which is past every `f32`): Rust's
+// `as f32` from an integer.
+let roundedSingle(magnitude: u128): f64 {
+  if (magnitude < (1u128 << 24)) {
+    return f64.fromLossy(magnitude);
+  }
+
+  let mut length: u32 = 0;
+  let mut rest = magnitude;
+
+  while (rest > 0) {
+    rest = rest >> 1;
+    length = length + 1;
+  }
+
+  let dropped = length - 24;
+  let mut kept = magnitude >> dropped;
+  let remainder = magnitude & ((1u128 << dropped) - 1);
+  let half = 1u128 << (dropped - 1);
+
+  if (remainder > half || (remainder == half && (kept & 1) == 1)) {
+    kept = kept + 1;
+  }
+
+  return f64.fromLossy(kept) * powerOfTwo(i32.fromLossy(dropped));
+}
+
+export let intToFloat(kind: IntKind, target: FloatKind, a: Slice<u8>): Vec<u8> {
+  let value = int(a, kind);
+  let bits = u128.fromLossy(value);
+
+  if (target is .F64) {
+    if (kind.signed()) {
+      return floatBytes(f64.fromLossy(value), target);
+    }
+
+    return floatBytes(f64.fromLossy(bits), target);
+  }
+
+  if (target is .F32) {
+    if (kind.signed() && value < 0) {
+      return floatBytes(-roundedSingle(bits.wrappingNeg()), target);
+    }
+
+    return floatBytes(roundedSingle(bits), target);
+  }
+
+  if (kind.signed()) {
+    return floatBytes(f64.fromLossy(value), target);
+  }
+
+  return floatBytes(f64.fromLossy(bits), target);
+}
+
+// A float as an integer of `kind`: toward zero, saturating; NaN is 0.
+export let floatToInt(source: FloatKind, kind: IntKind, a: Slice<u8>): Vec<u8> {
+  let x = float(a, source);
+
+  let value: i128 = match (kind) {
+    | I8    => { i128.from(i8.fromLossy(x)) }
+    | I16   => { i128.from(i16.fromLossy(x)) }
+    | I32   => { i128.from(i32.fromLossy(x)) }
+    | I64   => { i128.from(i64.fromLossy(x)) }
+    | Isize => { i128.from(i64.fromLossy(x)) }
+    | I128  => { i128.fromLossy(x) }
+    | U8    => { i128.from(u8.fromLossy(x)) }
+    | U16   => { i128.from(u16.fromLossy(x)) }
+    | U32   => { i128.from(u32.fromLossy(x)) }
+    | U64   => { i128.from(u64.fromLossy(x)) }
+    | Usize => { i128.from(u64.fromLossy(x)) }
+    | U128  => { i128.fromLossy(u128.fromLossy(x)) }
+  };
+
+  return intBytes(value, kind);
+}

@@ -1,0 +1,74 @@
+import driver(checkProject);
+import driver:test_helpers(freshRoot, writeFile);
+import project:scan(loadProject);
+
+
+// `assert` in a test, run in the interpreter (05 §13.08).
+
+// Checks a project whose `tests/main.tests.sr` holds `tests` and runs its
+// first test.
+let runTest(source: str, tests: str): Run {
+  let root = freshRoot("interp-test\u{0}{source}\u{0}{tests}");
+  writeFile(root, "src/main.sr", source);
+  writeFile(root, "tests/main.tests.sr", tests);
+  let project = Result.expect(loadProject(root), "the project loads");
+  let checked = checkProject(move project);
+
+  for (let diagnostic in checked.analysis.diagnostics) {
+    if (diagnostic.severity is .Error) {
+      panic("the program must check: {diagnostic.code} {diagnostic.message}");
+    }
+  }
+
+  let first = SymbolKey {
+    module: Vec.from([String.from("test"), String.from("main")]);
+    name: String.from("test#0");
+    kind: SymbolKind.Function;
+  };
+
+  let program = InterpTestProgram.new(checked, Vec.from([first.clone()]));
+  let mut runner = Runner.new(move program);
+  return runner.run(checked, first, Limits.none());
+}
+
+// The two sides of the false `assert` `run` ended with, rendered with
+// `none` for a side there is not: `None` when the run ended otherwise.
+let assertSides(run: Run): Option<(String, String)> {
+  let outcome: View<InterpOutcome> = run.outcome;
+
+  if (outcome is .Aborted(abort)) {
+    if (abort is .Assert { left: left, right: right, range: _ }) {
+      let shownLeft = Option.unwrapOr(left.clone(), String.from("none"));
+      let shownRight = Option.unwrapOr(right.clone(), String.from("none"));
+      return Option.Some((shownLeft, shownRight));
+    }
+  }
+
+  return Option.None;
+}
+
+let square(): str { return "let square(x: i32): i32 \{\n    return x * x;\n}\n"; }
+
+test "acceptsAFailingAssertWithBothSides" {
+  let run = runTest(square(), "test \"square\" \{\n    assert(square(3) == 10);\n}\n");
+  // A false assert ends the run, with the rendered sides.
+  assert(assertSides(run) == Option.Some((String.from("9"), String.from("10"))));
+
+  assert(run.report
+    == Option.Some(String.from("assert failed at tests/main.tests.sr:2:5: left 9, right 10")));
+}
+
+test "acceptsAnAssertOnAPlainBoolWithNoSides" {
+  let run = runTest(square(), "test \"plain\" \{\n    let ok = square(2) > 5;\n    assert(ok);\n}\n");
+  // No sides to show.
+  assert(assertSides(run) == Option.Some((String.from("none"), String.from("none"))));
+  assert(run.report == Option.Some(String.from("assert failed at tests/main.tests.sr:3:5")));
+}
+
+test "acceptsEachSideEvaluatedOnce" {
+  let run = runTest("let noisy(x: i32): i32 \{\n    print(\"side\");\n    return x;\n}\n", "@effects(io) test \"once\" \{\n    assert(noisy(1) == noisy(1));\n    assert(noisy(2) != noisy(3));\n}\n");
+  // Both hold.
+  assert(run.outcome is .Returned(_));
+  // Each side once.
+  assert(Vec.len(run.printed) == 4);
+}

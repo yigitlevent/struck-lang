@@ -1,0 +1,206 @@
+// The checks that run the program: every pure test, a test with no declared
+// effect, runs in the reference interpreter during `struck check`
+// (05 §13.08). A failure is a V diagnostic, so SAI, the editor and CI see
+// it with the rest. It sits above the driver and the interpreter, which
+// both stop short of running a test.
+import diagnostic(sortDiagnostics);
+import driver(checkProjectFor as checkDriverFor);
+import project(testModule);
+
+
+// The steps one pure test may take during a check (04 §11.01).
+export let stepsPerTest(): u64 { return 1_000_000; }
+
+// The steps every pure test of a project may take together.
+export let stepsPerProject(): u64 { return 10_000_000; }
+
+// The calls a test may nest during a check.
+export let depth(): u32 { return 500; }
+
+// Checks `project` and runs its pure tests.
+export let checkProject(move project: Project): CheckedProject {
+  return checkProjectFor(move project, Option.None);
+}
+
+// `checkProject` for `entry`, as `driver`'s `checkProjectFor`.
+export let checkProjectFor(move project: Project, entry: Option<TargetEntry>): CheckedProject {
+  let mut checked = checkDriverFor(move project, entry);
+  runPureTests(mut checked);
+  return checked;
+}
+
+// Every test of the project's test modules, in file order. Rust's `tests`;
+// renamed so that a parameter `tests` can sit beside the import.
+export let projectTests(checked: CheckedProject): Vec<Test> {
+  let mut found: Vec<Test> = Vec.new();
+
+  for (let module in checked.resolved.modules) {
+    if (Vec.len(module.modulePath) > 0 && module.modulePath[0] == testModule()) {
+      for (let declaration in module.ast.declarations) {
+        if (testOf(checked, module, declaration) is .Some(testCase)) {
+          Vec.push(mut found, testCase.clone());
+        }
+      }
+    }
+  }
+
+  return found;
+}
+
+// The test `declaration` of `module` declares, if it is one.
+let testOf(checked: CheckedProject, module: ResolvedModule, declaration: Declaration): Option<Test> {
+  let kind: View<DeclarationKind> = declaration.kind;
+
+  let .Function { function } = kind else { return Option.None; };
+
+  let testName: View<Option<(String, Span)>> = function.testName;
+
+  let .Some { value: written } = testName else { return Option.None; };
+
+  let mut found: Option<Test> = Option.None;
+
+  if (written is (name, span)) {
+    found = Option.Some {
+      value: testWith(checked, module, declaration, function, name.clone(), span);
+    };
+  }
+
+  return found;
+}
+
+// The test of `function`, named `name` at `span`.
+let testWith(checked: CheckedProject, module: ResolvedModule, declaration: Declaration, function: Function, move name: String, span: Span): Test {
+  let key = SymbolKey {
+    module: module.modulePath.clone();
+    name: function.name.clone();
+    kind: SymbolKind.Function;
+  };
+
+  // A test whose effects aren't known is never pure.
+  let mut effects = EffectSet.everything();
+
+  if (OrderedMap.get(checked.analysis.effects, key) is .Some(known)) {
+    effects = known;
+  }
+
+  return Test {
+    key: key;
+    name: name;
+    range: module.source.range(span);
+    extent: module.source.range(declaration.span);
+    effects: effects;
+  };
+}
+
+// Runs each pure test of a project that checked with no error, within the
+// check's limits, and adds a V diagnostic for each that failed. A test past
+// a limit is left to `struck test`: it is counted, not reported.
+export let runPureTests(mut checked: CheckedProject): unit {
+  let mut hasErrors = false;
+
+  for (let diagnostic in checked.analysis.diagnostics) {
+    if (diagnostic.severity == Severity.Error) {
+      hasErrors = true;
+    }
+  }
+
+  if (hasErrors) {
+    return;
+  }
+
+  let mut found = projectTests(checked);
+  let mut pure: Vec<Test> = Vec.new();
+
+  for (let testCase in Vec.drain(mut found)) {
+    let mut effects = testCase.effects;
+    let _ = effects.remove(Effect.Panic);
+
+    if (effects.isEmpty()) {
+      Vec.push(mut pure, move testCase);
+    }
+  }
+
+  // A project with no pure test lowers nothing.
+  if (Vec.len(pure) == 0) {
+    return;
+  }
+
+  let mut keys: Vec<SymbolKey> = Vec.new();
+
+  for (let testCase in pure) {
+    Vec.push(mut keys, testCase.key.clone());
+  }
+
+  let program = InterpTestProgram.new(checked, keys);
+  let mut stepsLeft = stepsPerProject();
+  let mut left: usize = 0;
+  let mut failures: Vec<Diagnostic> = Vec.new();
+  let mut runner = Runner.new(move program);
+
+  for (let testCase in pure) {
+    if (stepsLeft == 0) {
+      left = left + 1;
+    }
+    else {
+      let steps = if (stepsLeft < stepsPerTest()) {
+        stepsLeft
+      }
+      else {
+        stepsPerTest()
+      };
+
+      let mut limits = Limits.none();
+      limits.steps = Option.Some { value: steps };
+      limits.depth = Option.Some { value: depth() };
+      let run = runner.run(checked, testCase.key, limits);
+      let mut remaining: u64 = 0;
+
+      if (run.stepsLeft is .Some(stepsAfter)) {
+        remaining = stepsAfter;
+      }
+
+      stepsLeft = stepsLeft - (steps - remaining);
+      let outcome: View<InterpOutcome> = run.outcome;
+
+      match (outcome) {
+        | Returned { value: _ }   => {}
+        | Aborted { abort }       => { Vec.push(mut failures, failure(abort)); }
+        // A limit, something the interpreter can't run, or an exit, which a
+        // pure test can't reach: `struck test` decides.
+        | Limit { limit: _ }      => { left = left + 1; }
+        | Unsupported { what: _ } => { left = left + 1; }
+        | Fault { what: _ }       => { left = left + 1; }
+        | Exited { code: _ }      => { left = left + 1; }
+      };
+    }
+  }
+
+  checked.testsLeft = left;
+
+  if (Vec.len(failures) == 0) {
+    return;
+  }
+
+  for (let diagnostic in failures) {
+    Vec.push(mut checked.analysis.diagnostics, diagnostic.clone());
+  }
+
+  sortDiagnostics(mut checked.analysis.diagnostics);
+
+  for (let diagnostic in failures) {
+    Vec.push(mut checked.model.diagnostics, diagnostic.clone());
+  }
+
+  sortDiagnostics(mut checked.model.diagnostics);
+}
+
+// The V diagnostic of a test's abort.
+let failure(abort: Abort): Diagnostic {
+  let range = abort.range();
+
+  if (abort is Assert { left: _, right: _, range: _ }) {
+    return Diagnostic.error("V0001", abort.describe(), move range);
+  }
+
+  return Diagnostic.error("V0002", "the test aborted: {abort.describe()}", move range);
+}

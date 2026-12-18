@@ -1,9 +1,10 @@
 import driver(checkProject);
 import driver:check_text(checkSections);
 import driver:tree_text(quoted, treeText);
-import driver:type_text(effectsSections, ownershipSections, typecheckSections);
+import driver:type_text(diagnosticDebug, effectsSections, ownershipSections, typecheckSections);
 import effects(checkEffects);
 import format(format);
+import interp:ir(runMain);
 import ir:parse(parseModule);
 import ir:print(printModule);
 import ir:verify(verifyModule);
@@ -24,6 +25,8 @@ import resolver(resolveProject);
 import target(defaultTarget);
 import typecheck(checkTypes);
 import typecheck:elaborate(elaborate);
+import verify(depth as checkDepth, projectTests, runPureTests, stepsPerProject);
+import verify:run(runTests);
 
 
 // The text of the stages up to `stage` on `source`, which the Rust
@@ -987,6 +990,130 @@ export let nativeText(root: String): String {
     | Ok { value }  => { runText(value) }
     | Err { error } => { "error {error.text()}\n" }
   };
+}
+
+// What the interpreter does with the project at `root` (04 §11.01.06): its
+// pure tests' V diagnostics and how many it left to `struck test`, its
+// `main` within the check's limits, then each test's result as `struck
+// test` gives it in the interpreter.
+export let testText(root: String): String {
+  let input = match (loweredInput(root)) {
+    | Ok { value }  => { value }
+    | Err { error } => { return error; }
+  };
+
+  let mut checked = input.checked;
+  runPureTests(mut checked);
+  let mut text = "left {checked.testsLeft}\n";
+
+  for (let diagnostic in checked.analysis.diagnostics) {
+    if (diagnostic.code.startsWith("V")) {
+      String.push(mut text, "{diagnosticDebug(diagnostic)}\n");
+    }
+  }
+
+  if (Option.isSome(input.entry)) {
+    let mut limits = Limits.none();
+    limits.steps = Option.Some { value: stepsPerProject() };
+    limits.depth = Option.Some { value: checkDepth() };
+    let run = runMain(checked, "main", limits, RunInputs.empty());
+    String.push(mut text, "main ");
+    let outcome: View<InterpOutcome> = run.outcome;
+
+    match (outcome) {
+      | Returned { value } => {
+          String.push(mut text, "returned {quoted(value)}\n");
+        }
+      | Aborted { abort: _ } => {
+          String.push(mut text, "aborted\n");
+        }
+      | Exited { code } => {
+          String.push(mut text, "exited {code}\n");
+        }
+      | Unsupported { what } => {
+          String.push(mut text, "unsupported {quoted(what)}\n");
+        }
+      | Fault { what } => {
+          String.push(mut text, "fault {quoted(what)}\n");
+        }
+      | Limit { limit } => {
+          if (limit == Limit.Steps) {
+            String.push(mut text, "limit steps\n");
+          }
+          else {
+            String.push(mut text, "limit depth\n");
+          }
+        }
+    };
+
+    if (run.report is .Some(report)) {
+      String.push(mut text, "report {quoted(report)}\n");
+    }
+
+    for (let line in run.printed) {
+      String.push(mut text, "printed {quoted(line)}\n");
+    }
+
+    for (let line in run.destroyed) {
+      String.push(mut text, "destroyed {quoted(line)}\n");
+    }
+
+    for (let line in run.errors) {
+      String.push(mut text, "error {quoted(line)}\n");
+    }
+
+    String.push(mut text, "output {quoted(run.output)}\n");
+
+    for (let entry in run.changedFiles) {
+      if (entry is (path, contents)) {
+        String.push(mut text, "file {quoted(path)} {quoted(contents)}\n");
+      }
+    }
+  }
+
+  let tests = projectTests(checked);
+  let mut worker: Option<String> = Option.None;
+
+  if (Process.executable() is .Ok(path)) {
+    worker = Option.Some { value: path.text.clone() };
+  }
+
+  let results = runTests(checked, tests, worker);
+
+  for (let result in results) {
+    String.push(mut text, "test {quoted(result.name)} {result.path}:{result.line} ");
+    let outcome: View<TestOutcome> = result.outcome;
+
+    match (outcome) {
+      | Passed => {
+          String.push(mut text, "passed\n");
+        }
+      | NotRun { reason } => {
+          String.push(mut text, "not run {quoted(reason)}\n");
+        }
+      | Failed { report, left, right, printed, assert } => {
+          String.push(mut text, "failed {quoted(report)}\n");
+
+          if (assert is .Some(side)) {
+          String.push(mut text, "assert {quoted(side)}\n");
+        }
+
+          if (left is .Some(side)) {
+          String.push(mut text, "left {quoted(side)}\n");
+        }
+
+          if (right is .Some(side)) {
+          String.push(mut text, "right {quoted(side)}\n");
+        }
+
+          for (let line in printed) {
+          String.push(mut text, "printed {quoted(line)}\n");
+        }
+        }
+    };
+  }
+
+  return text;
 }
 
 let runText(run: NativeRun): String {

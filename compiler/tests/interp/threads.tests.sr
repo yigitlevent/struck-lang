@@ -1,0 +1,44 @@
+import driver:test_helpers(mainRoot);
+import interp:test_helpers(outcomeText, runMain, runProjectWith);
+
+
+// Threads in the interpreter, which runs each one to its end when it is
+// spawned (03 §10.01).
+
+// The texts of `printed`, joined with `,`.
+let joinedPrints(printed: Vec<String>): String {
+  let mut text = String.new();
+
+  for (let entry in printed) {
+    if (String.len(text) != 0) {
+      String.push(mut text, ",");
+    }
+
+    String.push(mut text, entry);
+  }
+
+  return text;
+}
+
+test "rejectsALockAnotherThreadHoldsAsAnInterpreterFault" {
+  let run = runMain("type Count = \{ v: i64; }", "let main(): i64 \{let m = Mutex.new(Count \{ v: 0; });let g = m.lock();Thread.scope((s) => \{s.spawn(() => \{ let mut h = m.lock(); h.v = 1; });});return g.v;}");
+  let outcome: View<InterpOutcome> = run.outcome;
+
+  if (outcome is .Fault(what)) {
+    assert(what.contains("another thread holds"));
+  }
+  else {
+    panic("expected the interpreter fault, got {outcomeText(run)}");
+  }
+}
+
+test "acceptsAParallelForRunLastToFirst" {
+  let root = mainRoot("", "let say(i: usize) \{if (i == 0) \{ print(\"0\"); }if (i == 1) \{ print(\"1\"); }if (i == 2) \{ print(\"2\"); }}let main(): i64 \{parallel for (let i in 0..3) \{ say(i); }let mut v: Vec<usize> = Vec.new();Vec.push(mut v, 1);Vec.push(mut v, 2);parallel for (let x in Slice.sequence(v)) \{ let y: usize = x; say(y); }return 0;}");
+  let forward = runProjectWith(root, Limits.none());
+  assert(joinedPrints(forward.printed) == "0,1,2,1,2");
+  let mut limits = Limits.none();
+  limits.reverseParallel = true;
+  let reversed = runProjectWith(root, limits);
+  assert(joinedPrints(reversed.printed) == "2,1,0,2,1");
+  assert(outcomeText(forward) == outcomeText(reversed));
+}
