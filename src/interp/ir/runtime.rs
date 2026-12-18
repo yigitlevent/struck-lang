@@ -469,6 +469,7 @@ impl<'m> Machine<'m> {
                 i128::from(self.inputs.remove_file(&path))
             }
             rt::FILE_LAST_ERROR => i128::from(self.inputs.last_file_error()),
+            rt::FILE_SYSTEM => i128::from(self.inputs.system()),
             rt::FILE_KIND => {
                 let path = text(self, 0)?;
                 i128::from(self.inputs.path_kind(&path, number(1) != 0))

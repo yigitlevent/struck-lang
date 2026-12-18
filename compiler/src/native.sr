@@ -581,7 +581,20 @@ let unreachedSectionsFlag(triple: str): String {
     return String.from("-Wl,-dead_strip");
   }
 
+  if (triple.contains("-windows-")) {
+    return String.from("-Wl,/OPT:REF");
+  }
+
   return String.from("-Wl,--gc-sections");
+}
+
+// The target is Windows, which has no `-pthread`, `libm` or `--strip-debug`.
+let windowsTarget(target: TargetEntry): bool { return target.triple.contains("-windows-"); }
+
+// The system libraries a Windows program links: sockets, entropy, and wait
+// and wake.
+let windowsLibraries(): Vec<String> {
+  return Vec.from([String.from("ws2_32"), String.from("bcrypt"), String.from("synchronization")]);
 }
 
 // The flags the runtime is compiled with for `options`: the program's
@@ -590,7 +603,10 @@ let runtimeFlags(options: BuildOptions): Vec<String> {
   let mut flags: Vec<String> = Vec.new();
   Vec.push(mut flags, options.optimize.clone());
   Vec.push(mut flags, String.from("-w"));
-  Vec.push(mut flags, String.from("-pthread"));
+
+  if (!windowsTarget(options.target)) {
+    Vec.push(mut flags, String.from("-pthread"));
+  }
   Vec.push(mut flags, String.from("-ffunction-sections"));
   Vec.push(mut flags, String.from("-fdata-sections"));
   Vec.push(mut flags, "--target={options.target.triple}");
@@ -625,7 +641,10 @@ let clangArguments(options: BuildOptions, known: Option<Foreign>, runtime: str, 
   Vec.push(mut arguments, options.optimize.clone());
   Vec.push(mut arguments, "--target={options.target.triple}");
   Vec.push(mut arguments, String.from("-w"));
-  Vec.push(mut arguments, String.from("-pthread"));
+
+  if (!windowsTarget(options.target)) {
+    Vec.push(mut arguments, String.from("-pthread"));
+  }
   // One section per function and per datum, so the link can drop what
   // nothing reaches (04 §11.02.01 "The standard library and the C
   // runtime").
@@ -652,8 +671,16 @@ let clangArguments(options: BuildOptions, known: Option<Foreign>, runtime: str, 
     Vec.push(mut arguments, String.from("-g"));
   }
 
-  if (!options.debugInfo) {
-    Vec.push(mut arguments, String.from("-Wl,--strip-debug"));
+  if (!options.debugInfo && !windowsTarget(options.target)) {
+    // Apple's linker strips debug symbols with `-S`.
+    let strip = if (options.target.triple.contains("-apple-")) {
+      "-Wl,-S"
+    }
+    else {
+      "-Wl,--strip-debug"
+    };
+
+    Vec.push(mut arguments, String.from(strip));
   }
 
   Vec.push(mut arguments, String.from("-o"));
@@ -666,7 +693,17 @@ let clangArguments(options: BuildOptions, known: Option<Foreign>, runtime: str, 
   }
 
   if (options.output == NativeOutput.Executable) {
-    Vec.push(mut arguments, String.from("-lm"));
+    if (windowsTarget(options.target)) {
+      // What the runtime's Windows sections call (04 §12.04).
+      let libraries = windowsLibraries();
+
+      for (let library in libraries) {
+        Vec.push(mut arguments, "-l{library}");
+      }
+    }
+    else {
+      Vec.push(mut arguments, String.from("-lm"));
+    }
 
     for (let library in options.link.libraries) {
       Vec.push(mut arguments, "-l{library}");
@@ -979,6 +1016,39 @@ export let foreign(target: TargetEntry): Result<Option<Foreign>, NativeError> {
 
   if (linux && arch == unameText("-m") && unameText("-s") == "Linux") {
     return Result.Ok { value: Option.None };
+  }
+
+  if (triple.contains("-windows-")) {
+    if (Env.os() == "windows") {
+      return Result.Ok { value: Option.None };
+    }
+
+    return Result.Err {
+      error: NativeError.Tool {
+        message: "building for `{triple}` needs a Windows machine: it links with `lld-link` and the Windows C library";
+      };
+    };
+  }
+
+  if (triple.endsWith("-apple-darwin")) {
+    let machine = unameText("-m");
+
+    let named = if (machine == "arm64") {
+      String.from("aarch64")
+    }
+    else {
+      machine
+    };
+
+    if (unameText("-s") == "Darwin" && arch == named) {
+      return Result.Ok { value: Option.None };
+    }
+
+    return Result.Err {
+      error: NativeError.Tool {
+        message: "building for `{triple}` needs a Mac: it links with the system linker and the macOS SDK";
+      };
+    };
   }
 
   if (!linux) {

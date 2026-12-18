@@ -10,6 +10,42 @@
  * `main`'s value.
  */
 #define _GNU_SOURCE
+#if defined(_WIN32)
+/* Windows: the Win32 API in place of POSIX, Windows 10 and later. */
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#if defined(__MINGW32__) && !defined(__USE_MINGW_ANSI_STDIO)
+/* MinGW's own `printf` and `strtod`, which give every digit asked for
+ * (02 §07.06.14). */
+#define __USE_MINGW_ANSI_STDIO 1
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <bcrypt.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <io.h>
+#include <limits.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#if !defined(_SSIZE_T_DEFINED)
+#define _SSIZE_T_DEFINED
+typedef intptr_t ssize_t;
+#endif
+/* The C library's descriptor calls, by their POSIX names. */
+#define read(fd, buffer, count) _read(fd, buffer, (unsigned)(count))
+#define write(fd, buffer, count) _write(fd, buffer, (unsigned)(count))
+#define close(fd) _close(fd)
+#else
 #include <dlfcn.h>
 #include <errno.h>
 #include <execinfo.h>
@@ -25,6 +61,7 @@
 #include <sys/random.h>
 #include <sys/ucontext.h>
 #include <unistd.h>
+#endif
 
 int32_t struck_entry(void);
 
@@ -44,6 +81,29 @@ static const char *const abort_names[] = {
  * an abort after its report: one line per frame, `  #N 0xADDRESS`, the
  * address inside the executable of the call, which its debug information
  * maps to a function and a Struck line (`native::backtrace`). */
+#if defined(_WIN32)
+static void write_backtrace(void)
+{
+  const char *wanted = getenv("STRUCK_BACKTRACE");
+  if (wanted == NULL || wanted[0] == '\0' || strcmp(wanted, "0") == 0)
+    return;
+  HMODULE program = GetModuleHandleW(NULL);
+  void *frames[64];
+  /* Frame 0 is this function and frame 1 `struck_abort`. */
+  USHORT count = RtlCaptureStackBackTrace(2, 62, frames, NULL);
+  int shown = 0;
+  for (USHORT i = 0; i < count; i++)
+  {
+    HMODULE module = NULL;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCWSTR)frames[i], &module) ||
+        module != program)
+      continue;
+    uintptr_t at = (uintptr_t)frames[i] - (uintptr_t)program - 1;
+    fprintf(stderr, "  #%d 0x%" PRIxPTR "\n", shown++, at);
+  }
+}
+#else
 static void write_backtrace(void)
 {
   const char *wanted = getenv("STRUCK_BACKTRACE");
@@ -67,6 +127,11 @@ static void write_backtrace(void)
     fprintf(stderr, "  #%d 0x%" PRIxPTR "\n", shown++, at);
   }
 }
+#endif
+
+#if defined(_WIN32)
+static void pause(void) { Sleep(INFINITE); }
+#endif
 
 /* Set by the first thread that aborts (03 §10.01). */
 static int aborting;
@@ -112,6 +177,34 @@ _Noreturn void struck_abort(int32_t kind, const char *at, const char *message,
 #define SIGNAL_STACK_SIZE 65536
 #define STACK_FAULT_REACH 65536
 
+#if defined(_WIN32)
+/* On Windows, the system reports an overflow as its own exception, on the
+ * thread's stack: each thread keeps `SIGNAL_STACK_SIZE` bytes of it for
+ * the handler, which any other exception passes by. */
+static LONG WINAPI stack_fault(EXCEPTION_POINTERS *exception)
+{
+  if (exception->ExceptionRecord->ExceptionCode != EXCEPTION_STACK_OVERFLOW)
+    return EXCEPTION_CONTINUE_SEARCH;
+  if (__atomic_exchange_n(&aborting, 1, __ATOMIC_SEQ_CST))
+    for (;;)
+      pause();
+  fflush(stdout);
+  static const char report[] = "stack overflow\n";
+  DWORD written;
+  WriteFile(GetStdHandle(STD_ERROR_HANDLE), report, sizeof report - 1, &written, NULL);
+  TerminateProcess(GetCurrentProcess(), 101);
+  _Exit(101);
+}
+
+static void *signal_stack_begin(void)
+{
+  ULONG reserve = SIGNAL_STACK_SIZE;
+  SetThreadStackGuarantee(&reserve);
+  return NULL;
+}
+
+static void stack_fault_catch(void) { AddVectoredExceptionHandler(1, stack_fault); }
+#else
 static uintptr_t fault_stack_pointer(void *context)
 {
   ucontext_t *state = context;
@@ -181,6 +274,7 @@ static void stack_fault_catch(void)
   sigaction(SIGSEGV, &action, NULL);
   sigaction(SIGBUS, &action, NULL);
 }
+#endif
 
 /* Where the latest indirect call was made, set by a module that uses
  * `panic` as a value: that panic reports the place that called it. Each
@@ -243,7 +337,26 @@ static void *raw_alloc(uint64_t size, uint64_t align)
 {
   if (size == 0)
     return (void *)(uintptr_t)align;
+#if defined(_WIN32)
+  return align <= 16 ? malloc(size) : _aligned_malloc(size, align);
+#else
   return align <= 16 ? malloc(size) : aligned_alloc(align, (size + align - 1) / align * align);
+#endif
+}
+
+/* Frees what `raw_alloc` gave for `align`. */
+static void raw_free(void *memory, uint64_t align)
+{
+#if defined(_WIN32)
+  if (align > 16)
+  {
+    _aligned_free(memory);
+    return;
+  }
+#else
+  (void)align;
+#endif
+  free(memory);
 }
 
 /* The global allocator (02 §06.03). A value of size 0 takes no memory: its
@@ -281,10 +394,9 @@ int8_t struck_reserve(uint64_t size, uint64_t align)
 
 void struck_free(void *memory, uint64_t size, uint64_t align)
 {
-  (void)align;
   uncount_one();
   if (size != 0)
-    free(memory);
+    raw_free(memory, align);
 }
 
 /* The length of the part of `text` from byte `*index` up to the next
@@ -509,7 +621,7 @@ static void *resize(void *memory, uint64_t old, uint64_t new, uint64_t size, uin
   if (moved == NULL)
     return NULL;
   memcpy(moved, memory, old_bytes < new_bytes ? old_bytes : new_bytes);
-  free(memory);
+  raw_free(memory, align);
   return moved;
 }
 
@@ -726,7 +838,7 @@ static int table_resize(void **columns, struck_arena *arena, uint64_t count, uin
   if (arena == NULL && old != 0)
   {
     if (old_bytes != 0)
-      free(*columns);
+      raw_free(*columns, align);
     if (new == 0)
       uncount_one();
   }
@@ -958,6 +1070,7 @@ static int32_t file_fail(void)
   return -1;
 }
 
+#if !defined(_WIN32)
 /* A copy of `length` bytes of `text`, ended by a zero; NULL, with `errno`
  * set, when there is no memory for it. */
 static char *file_path(const char *text, int64_t length)
@@ -971,7 +1084,180 @@ static char *file_path(const char *text, int64_t length)
   path[length] = '\0';
   return path;
 }
+#endif
 
+#if defined(_WIN32)
+/* Windows takes paths as UTF-16 and reports a failure as its own error
+ * code. A failure keeps the kind the POSIX error it stands for has, and
+ * `1000` plus the code otherwise. */
+static int32_t win_fail(DWORD code)
+{
+  switch (code)
+  {
+  case ERROR_FILE_NOT_FOUND:
+  case ERROR_PATH_NOT_FOUND:
+  case ERROR_INVALID_DRIVE:
+  case ERROR_BAD_NETPATH:
+  case ERROR_BAD_NET_NAME:
+  case ERROR_DIRECTORY:
+    file_last_error = 1;
+    break;
+  case ERROR_ACCESS_DENIED:
+  case ERROR_SHARING_VIOLATION:
+  case ERROR_LOCK_VIOLATION:
+  case ERROR_WRITE_PROTECT:
+  case ERROR_PRIVILEGE_NOT_HELD:
+    file_last_error = 2;
+    break;
+  case ERROR_FILE_EXISTS:
+  case ERROR_ALREADY_EXISTS:
+    file_last_error = 3;
+    break;
+  case ERROR_OPERATION_ABORTED:
+    file_last_error = 5;
+    break;
+  default:
+    file_last_error = 1000 + (int32_t)code;
+  }
+  return -1;
+}
+
+static int32_t win_fail_last(void) { return win_fail(GetLastError()); }
+
+/* The UTF-16 text of `length` bytes of UTF-8 at `text`, ended by a zero;
+ * NULL, with the kind kept, when it isn't UTF-8 or there is no memory. */
+static wchar_t *wide_text(const char *text, int64_t length)
+{
+  if (length < 0 || length > INT_MAX)
+  {
+    win_fail(ERROR_INVALID_PARAMETER);
+    return NULL;
+  }
+  int count = length == 0 ? 0 : MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, (int)length, NULL, 0);
+  if (length != 0 && count == 0)
+  {
+    win_fail_last();
+    return NULL;
+  }
+  wchar_t *wide = malloc(((size_t)count + 1) * sizeof *wide);
+  if (wide == NULL)
+  {
+    errno = ENOMEM;
+    file_fail();
+    return NULL;
+  }
+  if (count != 0)
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, (int)length, wide, count);
+  wide[count] = 0;
+  return wide;
+}
+
+/* The UTF-8 text of `count` UTF-16 units at `wide` (or up to its zero for
+ * -1), ended by a zero, its length in `*length`; NULL when there is no
+ * memory. */
+static char *utf8_text(const wchar_t *wide, int count, size_t *length)
+{
+  int bytes = WideCharToMultiByte(CP_UTF8, 0, wide, count, NULL, 0, NULL, NULL);
+  if (count == 0 || bytes < 0)
+    bytes = 0;
+  char *text = malloc((size_t)bytes + 1);
+  if (text == NULL)
+    return NULL;
+  if (bytes != 0)
+    WideCharToMultiByte(CP_UTF8, 0, wide, count, text, bytes, NULL, NULL);
+  /* With -1, the count includes the zero. */
+  size_t made = count < 0 && bytes > 0 ? (size_t)bytes - 1 : (size_t)bytes;
+  text[made] = 0;
+  if (length != NULL)
+    *length = made;
+  return text;
+}
+
+/* A handle that reads the facts of the file at `path`, following a link;
+ * INVALID_HANDLE_VALUE when there is none. */
+static HANDLE win_open_facts(const wchar_t *path)
+{
+  return CreateFileW(path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                     OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+}
+
+/* The facts of the file at `text`, following a link; 0, or -1 with the
+ * kind kept. */
+static int win_facts(const char *text, int64_t length, BY_HANDLE_FILE_INFORMATION *facts)
+{
+  wchar_t *path = wide_text(text, length);
+  if (path == NULL)
+    return -1;
+  HANDLE file = win_open_facts(path);
+  free(path);
+  if (file == INVALID_HANDLE_VALUE)
+    return win_fail_last();
+  BOOL read = GetFileInformationByHandle(file, facts);
+  DWORD code = GetLastError();
+  CloseHandle(file);
+  return read ? 0 : win_fail(code);
+}
+#endif
+
+#if defined(_WIN32)
+/* Opened with `CreateFileW`, which lets another program rename or remove
+ * the file while it is open, as POSIX does, and handed to the C library. */
+int64_t struck_file_open(const char *text, int64_t length, uint32_t mode)
+{
+  static const char *const modes[] = {"rb", "wb", "ab", "r+b"};
+  static const DWORD access[] = {GENERIC_READ, GENERIC_WRITE, GENERIC_WRITE, GENERIC_READ | GENERIC_WRITE};
+  static const DWORD disposition[] = {OPEN_EXISTING, CREATE_ALWAYS, OPEN_ALWAYS, OPEN_EXISTING};
+  static const int flags[] = {_O_RDONLY, _O_WRONLY, _O_WRONLY | _O_APPEND, _O_RDWR};
+  if (mode > 3)
+  {
+    errno = EINVAL;
+    return file_fail();
+  }
+  wchar_t *path = wide_text(text, length);
+  if (path == NULL)
+  {
+    return -1;
+  }
+  HANDLE handle = CreateFileW(path, access[mode], FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                              disposition[mode], FILE_ATTRIBUTE_NORMAL, NULL);
+  DWORD code = GetLastError();
+  DWORD attributes = handle == INVALID_HANDLE_VALUE && code == ERROR_ACCESS_DENIED
+                         ? GetFileAttributesW(path)
+                         : INVALID_FILE_ATTRIBUTES;
+  free(path);
+  if (handle == INVALID_HANDLE_VALUE)
+  {
+    if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY))
+    {
+      errno = EISDIR;
+      return file_fail();
+    }
+    return win_fail(code);
+  }
+  int fd = _open_osfhandle((intptr_t)handle, flags[mode] | _O_BINARY);
+  if (fd < 0)
+  {
+    CloseHandle(handle);
+    return file_fail();
+  }
+  FILE *stream = _fdopen(fd, modes[mode]);
+  if (stream == NULL)
+  {
+    _close(fd);
+    return file_fail();
+  }
+  struct struck_file *file = malloc(sizeof *file);
+  if (file == NULL)
+  {
+    fclose(stream);
+    errno = ENOMEM;
+    return file_fail();
+  }
+  file->stream = stream;
+  file->writing = mode == 1 || mode == 2;
+  return (int64_t)(intptr_t)file;
+}
+#else
 int64_t struck_file_open(const char *text, int64_t length, uint32_t mode)
 {
   static const char *const modes[] = {"rb", "wb", "ab", "r+b"};
@@ -1009,6 +1295,7 @@ int64_t struck_file_open(const char *text, int64_t length, uint32_t mode)
   file->writing = mode == 1 || mode == 2;
   return (int64_t)(intptr_t)file;
 }
+#endif
 
 static struct struck_file *file_of(int64_t handle) { return (struct struck_file *)(intptr_t)handle; }
 
@@ -1047,6 +1334,39 @@ int32_t struck_file_write_byte(int64_t handle, uint8_t byte)
   return putc(byte, file->stream) == EOF ? file_fail() : 0;
 }
 
+#if defined(_WIN32)
+int32_t struck_file_seek(int64_t handle, uint64_t position)
+{
+  struct struck_file *file = file_of(handle);
+  if (position > (uint64_t)INT64_MAX || _fseeki64(file->stream, (__int64)position, SEEK_SET) != 0)
+  {
+    return file_fail();
+  }
+  return 0;
+}
+
+int64_t struck_file_position(int64_t handle)
+{
+  __int64 at = _ftelli64(file_of(handle)->stream);
+  return at < 0 ? file_fail() : (int64_t)at;
+}
+
+int32_t struck_file_flush(int64_t handle) { return fflush(file_of(handle)->stream) == 0 ? 0 : file_fail(); }
+
+int32_t struck_file_sync(int64_t handle)
+{
+  FILE *stream = file_of(handle)->stream;
+  if (fflush(stream) != 0)
+  {
+    return file_fail();
+  }
+  if (!FlushFileBuffers((HANDLE)_get_osfhandle(_fileno(stream))))
+  {
+    return win_fail_last();
+  }
+  return 0;
+}
+#else
 int32_t struck_file_seek(int64_t handle, uint64_t position)
 {
   struct struck_file *file = file_of(handle);
@@ -1074,6 +1394,7 @@ int32_t struck_file_sync(int64_t handle)
   }
   return 0;
 }
+#endif
 
 int32_t struck_file_close(int64_t handle)
 {
@@ -1083,6 +1404,42 @@ int32_t struck_file_close(int64_t handle)
   return closed == 0 ? 0 : file_fail();
 }
 
+#if defined(_WIN32)
+/* A rename replaces a file at the target, as POSIX `rename` does. */
+int32_t struck_file_rename(const char *source, int64_t source_length, const char *target,
+                           int64_t target_length)
+{
+  wchar_t *from = wide_text(source, source_length);
+  wchar_t *to = from != NULL ? wide_text(target, target_length) : NULL;
+  if (to == NULL)
+  {
+    free(from);
+    return -1;
+  }
+  BOOL renamed = MoveFileExW(from, to, MOVEFILE_REPLACE_EXISTING);
+  DWORD code = GetLastError();
+  free(from);
+  free(to);
+  return renamed ? 0 : win_fail(code);
+}
+
+/* A remove takes a file, or an empty folder, as POSIX `remove` does. */
+int32_t struck_file_remove(const char *text, int64_t length)
+{
+  wchar_t *path = wide_text(text, length);
+  if (path == NULL)
+  {
+    return -1;
+  }
+  DWORD attributes = GetFileAttributesW(path);
+  BOOL removed = attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY)
+                     ? RemoveDirectoryW(path)
+                     : DeleteFileW(path);
+  DWORD code = GetLastError();
+  free(path);
+  return removed ? 0 : win_fail(code);
+}
+#else
 int32_t struck_file_rename(const char *source, int64_t source_length, const char *target,
                            int64_t target_length)
 {
@@ -1101,8 +1458,22 @@ int32_t struck_file_remove(const char *text, int64_t length)
   free(path);
   return removed == 0 ? 0 : file_fail();
 }
+#endif
 
 int32_t struck_file_last_error(void) { return file_last_error; }
+
+/* The system the program runs on (02 §07.06.23): 0 Linux, 1 macOS,
+ * 2 Windows. */
+int32_t struck_file_system(void)
+{
+#if defined(__APPLE__)
+  return 1;
+#elif defined(_WIN32)
+  return 2;
+#else
+  return 0;
+#endif
+}
 
 /* Paths and folders (02 §07.06.23). Each call gives -1 when it failed, with
  * its kind kept for `struck_file_last_error`. `struck_file_list`,
@@ -1110,7 +1481,9 @@ int32_t struck_file_last_error(void) { return file_last_error; }
  * for the thread, which `struck_file_name_length` and `struck_file_name_byte`
  * read: a folder's names sorted bytewise, the working folder, or the real
  * path. */
+#if !defined(_WIN32)
 #include <dirent.h>
+#endif
 
 struct file_name
 {
@@ -1168,6 +1541,276 @@ static int file_names_compare(const void *left, const void *right)
   return a->length < b->length ? -1 : a->length > b->length;
 }
 
+#if defined(_WIN32)
+/* Keeps the UTF-16 name as the only name; -1 with the kind kept when there
+ * is no memory. */
+static int64_t file_names_keep_wide(const wchar_t *name, int count)
+{
+  size_t length = 0;
+  char *text = utf8_text(name, count, &length);
+  file_names_clear();
+  int kept = text != NULL && file_names_add(text, length);
+  free(text);
+  if (!kept)
+  {
+    file_names_clear();
+    errno = ENOMEM;
+    return file_fail();
+  }
+  return 1;
+}
+
+/* Without following, a symbolic link or a junction is a link (3). */
+int32_t struck_file_kind(const char *text, int64_t length, _Bool follow)
+{
+  if (!follow)
+  {
+    wchar_t *path = wide_text(text, length);
+    if (path == NULL)
+    {
+      return -1;
+    }
+    WIN32_FILE_ATTRIBUTE_DATA facts;
+    BOOL found = GetFileAttributesExW(path, GetFileExInfoStandard, &facts);
+    DWORD code = GetLastError();
+    DWORD tag = 0;
+    if (found && (facts.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+    {
+      WIN32_FIND_DATAW entry;
+      HANDLE search = FindFirstFileW(path, &entry);
+      if (search != INVALID_HANDLE_VALUE)
+      {
+        tag = entry.dwReserved0;
+        FindClose(search);
+      }
+    }
+    free(path);
+    if (!found)
+    {
+      return win_fail(code);
+    }
+    if (tag == IO_REPARSE_TAG_SYMLINK || tag == IO_REPARSE_TAG_MOUNT_POINT)
+    {
+      return 3;
+    }
+    return facts.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY ? 2 : 1;
+  }
+  BY_HANDLE_FILE_INFORMATION facts;
+  if (win_facts(text, length, &facts) != 0)
+  {
+    return -1;
+  }
+  return facts.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY ? 2 : 1;
+}
+
+int64_t struck_file_size(const char *text, int64_t length)
+{
+  BY_HANDLE_FILE_INFORMATION facts;
+  if (win_facts(text, length, &facts) != 0)
+  {
+    return -1;
+  }
+  if (facts.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+  {
+    errno = EISDIR;
+    return file_fail();
+  }
+  return (int64_t)(((uint64_t)facts.nFileSizeHigh << 32) | facts.nFileSizeLow);
+}
+
+/* Windows counts in 100 ns steps from 1601-01-01T00:00:00Z. */
+static int64_t win_nanos_since_1970(FILETIME time)
+{
+  int64_t steps = (int64_t)(((uint64_t)time.dwHighDateTime << 32) | time.dwLowDateTime);
+  return (steps - 116444736000000000LL) * 100;
+}
+
+int64_t struck_file_modified(const char *text, int64_t length)
+{
+  BY_HANDLE_FILE_INFORMATION facts;
+  if (win_facts(text, length, &facts) != 0)
+  {
+    return INT64_MIN;
+  }
+  return win_nanos_since_1970(facts.ftLastWriteTime);
+}
+
+int32_t struck_file_make_folder(const char *text, int64_t length)
+{
+  wchar_t *path = wide_text(text, length);
+  if (path == NULL)
+  {
+    return -1;
+  }
+  BOOL made = CreateDirectoryW(path, NULL);
+  DWORD code = GetLastError();
+  free(path);
+  return made ? 0 : win_fail(code);
+}
+
+int32_t struck_file_remove_folder(const char *text, int64_t length)
+{
+  wchar_t *path = wide_text(text, length);
+  if (path == NULL)
+  {
+    return -1;
+  }
+  BOOL removed = RemoveDirectoryW(path);
+  DWORD code = GetLastError();
+  free(path);
+  return removed ? 0 : win_fail(code);
+}
+
+/* Windows keeps one permission: a file whose owner may not write it
+ * (`0200` clear) is read-only. */
+int32_t struck_file_set_permissions(const char *text, int64_t length, uint32_t mode)
+{
+  wchar_t *path = wide_text(text, length);
+  if (path == NULL)
+  {
+    return -1;
+  }
+  DWORD attributes = GetFileAttributesW(path);
+  BOOL changed = FALSE;
+  if (attributes != INVALID_FILE_ATTRIBUTES)
+  {
+    attributes = mode & 0200 ? attributes & ~(DWORD)FILE_ATTRIBUTE_READONLY : attributes | FILE_ATTRIBUTE_READONLY;
+    changed = SetFileAttributesW(path, attributes == 0 ? FILE_ATTRIBUTE_NORMAL : attributes);
+  }
+  DWORD code = GetLastError();
+  free(path);
+  return changed ? 0 : win_fail(code);
+}
+
+int64_t struck_file_list(const char *text, int64_t length)
+{
+  if (length == 0)
+  {
+    return win_fail(ERROR_PATH_NOT_FOUND);
+  }
+  wchar_t *path = wide_text(text, length);
+  if (path == NULL)
+  {
+    return -1;
+  }
+  size_t count = wcslen(path);
+  wchar_t *pattern = malloc((count + 3) * sizeof *pattern);
+  if (pattern == NULL)
+  {
+    free(path);
+    errno = ENOMEM;
+    return file_fail();
+  }
+  memcpy(pattern, path, count * sizeof *pattern);
+  if (path[count - 1] != L'/' && path[count - 1] != L'\\')
+  {
+    pattern[count++] = L'\\';
+  }
+  pattern[count++] = L'*';
+  pattern[count] = 0;
+  WIN32_FIND_DATAW entry;
+  HANDLE search = FindFirstFileW(pattern, &entry);
+  DWORD code = GetLastError();
+  free(pattern);
+  if (search == INVALID_HANDLE_VALUE)
+  {
+    /* A folder with no entries at all, such as an empty drive. */
+    DWORD attributes = code == ERROR_FILE_NOT_FOUND ? GetFileAttributesW(path) : INVALID_FILE_ATTRIBUTES;
+    free(path);
+    if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY))
+    {
+      file_names_clear();
+      return 0;
+    }
+    return win_fail(code);
+  }
+  free(path);
+  file_names_clear();
+  int kept = 1;
+  do
+  {
+    if (wcscmp(entry.cFileName, L".") == 0 || wcscmp(entry.cFileName, L"..") == 0)
+    {
+      continue;
+    }
+    size_t bytes = 0;
+    char *name = utf8_text(entry.cFileName, -1, &bytes);
+    kept = name != NULL && file_names_add(name, bytes);
+    free(name);
+  } while (kept && FindNextFileW(search, &entry));
+  code = GetLastError();
+  FindClose(search);
+  if (!kept)
+  {
+    file_names_clear();
+    errno = ENOMEM;
+    return file_fail();
+  }
+  if (code != ERROR_NO_MORE_FILES)
+  {
+    file_names_clear();
+    return win_fail(code);
+  }
+  qsort(file_names, file_name_count, sizeof *file_names, file_names_compare);
+  return (int64_t)file_name_count;
+}
+
+int64_t struck_file_current(void)
+{
+  DWORD count = GetCurrentDirectoryW(0, NULL);
+  wchar_t *folder = count == 0 ? NULL : malloc((size_t)count * sizeof *folder);
+  DWORD got = folder == NULL ? 0 : GetCurrentDirectoryW(count, folder);
+  if (got == 0 || got >= count)
+  {
+    DWORD code = folder == NULL && count != 0 ? ERROR_NOT_ENOUGH_MEMORY : GetLastError();
+    free(folder);
+    return win_fail(code);
+  }
+  int64_t kept = file_names_keep_wide(folder, (int)got);
+  free(folder);
+  return kept;
+}
+
+/* The real path, without the `\\?\` that marks a long one. */
+int64_t struck_file_canonical(const char *text, int64_t length)
+{
+  wchar_t *path = wide_text(text, length);
+  if (path == NULL)
+  {
+    return -1;
+  }
+  HANDLE file = win_open_facts(path);
+  free(path);
+  if (file == INVALID_HANDLE_VALUE)
+  {
+    return win_fail_last();
+  }
+  DWORD count = GetFinalPathNameByHandleW(file, NULL, 0, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+  wchar_t *real = count == 0 ? NULL : malloc(((size_t)count + 1) * sizeof *real);
+  DWORD got = real == NULL ? 0 : GetFinalPathNameByHandleW(file, real, count + 1, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+  DWORD code = count != 0 && real == NULL ? ERROR_NOT_ENOUGH_MEMORY : GetLastError();
+  CloseHandle(file);
+  if (got == 0 || got > count)
+  {
+    free(real);
+    return win_fail(code);
+  }
+  const wchar_t *shown = real;
+  if (wcsncmp(real, L"\\\\?\\UNC\\", 8) == 0)
+  {
+    /* `\\?\UNC\server\share` is `\\server\share`. */
+    shown = real + 6;
+    real[6] = L'\\';
+  }
+  else if (wcsncmp(real, L"\\\\?\\", 4) == 0)
+  {
+    shown = real + 4;
+  }
+  int64_t kept = file_names_keep_wide(shown, (int)(got - (DWORD)(shown - real)));
+  free(real);
+  return kept;
+}
+#else
 int32_t struck_file_kind(const char *text, int64_t length, _Bool follow)
 {
   char *path = file_path(text, length);
@@ -1315,6 +1958,7 @@ int64_t struck_file_canonical(const char *text, int64_t length)
   }
   return 1;
 }
+#endif
 
 uint64_t struck_file_name_length(uint64_t index) { return file_names[index].length; }
 
@@ -1329,11 +1973,115 @@ uint8_t struck_file_name_byte(uint64_t index, uint64_t at)
 static int process_argc;
 static char **process_argv;
 
+#if defined(_WIN32)
+/* Windows gives a constructor no arguments: they are split from the
+ * command line by the C library's rules, as UTF-8. The standard streams
+ * pass bytes as they are, with no line-end translation. */
+static char *argument_next(const wchar_t **line, int first)
+{
+  const wchar_t *at = *line;
+  while (*at == L' ' || *at == L'\t')
+    at++;
+  if (*at == 0)
+    return NULL;
+  wchar_t *word = malloc((wcslen(at) + 1) * sizeof *word);
+  if (word == NULL)
+    return NULL;
+  size_t length = 0;
+  int quoted = 0;
+  if (first)
+  {
+    /* The program's name: up to the closing quote, or to a space. */
+    if (*at == L'"')
+    {
+      for (at++; *at != 0 && *at != L'"'; at++)
+        word[length++] = *at;
+      if (*at == L'"')
+        at++;
+    }
+    else
+    {
+      for (; *at != 0 && *at != L' ' && *at != L'\t'; at++)
+        word[length++] = *at;
+    }
+  }
+  else
+  {
+    while (*at != 0 && (quoted || (*at != L' ' && *at != L'\t')))
+    {
+      size_t slashes = 0;
+      while (*at == L'\\')
+      {
+        slashes++;
+        at++;
+      }
+      if (*at == L'"')
+      {
+        for (size_t i = 0; i < slashes / 2; i++)
+          word[length++] = L'\\';
+        if (slashes % 2 == 1)
+          word[length++] = L'"';
+        else if (quoted && at[1] == L'"')
+        {
+          word[length++] = L'"';
+          at++;
+        }
+        else
+          quoted = !quoted;
+        at++;
+      }
+      else
+      {
+        for (size_t i = 0; i < slashes; i++)
+          word[length++] = L'\\';
+        if (*at != 0 && (quoted || (*at != L' ' && *at != L'\t')))
+          word[length++] = *at++;
+      }
+    }
+  }
+  *line = at;
+  char *text = utf8_text(word, (int)length, NULL);
+  free(word);
+  return text;
+}
+
+__attribute__((constructor)) static void keep_arguments(void)
+{
+  _setmode(0, _O_BINARY);
+  _setmode(1, _O_BINARY);
+  _setmode(2, _O_BINARY);
+  const wchar_t *line = GetCommandLineW();
+  size_t capacity = 8;
+  char **list = malloc(capacity * sizeof *list);
+  int count = 0;
+  char *word;
+  while (list != NULL && (word = argument_next(&line, count == 0)) != NULL)
+  {
+    if ((size_t)count + 1 == capacity)
+    {
+      char **grown = realloc(list, capacity * 2 * sizeof *grown);
+      if (grown == NULL)
+      {
+        free(word);
+        break;
+      }
+      list = grown;
+      capacity *= 2;
+    }
+    list[count++] = word;
+  }
+  if (list != NULL)
+    list[count] = NULL;
+  process_argc = list == NULL ? 0 : count;
+  process_argv = list;
+}
+#else
 __attribute__((constructor)) static void keep_arguments(int argc, char **argv)
 {
   process_argc = argc;
   process_argv = argv;
 }
+#endif
 
 uint64_t struck_arg_count(void) { return (uint64_t)process_argc; }
 
@@ -1358,6 +2106,22 @@ static const char *variable(const char *name, int64_t length)
   if (length >= 7 && memcmp(name, "STRUCK_", 7) == 0)
     return NULL;
 #endif
+#if defined(_WIN32)
+  /* Read as UTF-16 and kept as UTF-8 for the thread until the next
+   * read. */
+  static _Thread_local char *kept;
+  wchar_t *key = wide_text(name, length);
+  if (key == NULL)
+    return NULL;
+  DWORD count = GetEnvironmentVariableW(key, NULL, 0);
+  wchar_t *wide = count == 0 ? NULL : malloc((size_t)count * sizeof *wide);
+  DWORD got = wide == NULL ? 0 : GetEnvironmentVariableW(key, wide, count);
+  free(key);
+  free(kept);
+  kept = wide == NULL || got >= count ? NULL : utf8_text(wide, (int)got, NULL);
+  free(wide);
+  return kept;
+#else
   char *key = malloc((size_t)length + 1);
   if (key == NULL)
     return NULL;
@@ -1366,6 +2130,7 @@ static const char *variable(const char *name, int64_t length)
   const char *value = getenv(key);
   free(key);
   return value;
+#endif
 }
 
 int64_t struck_var_length(const char *name, int64_t length)
@@ -1387,7 +2152,11 @@ uint64_t struck_entropy(void)
 {
 #ifdef STRUCK_STANDALONE
   uint64_t bits = 0;
+#if defined(_WIN32)
+  if (!BCRYPT_SUCCESS(BCryptGenRandom(NULL, (PUCHAR)&bits, sizeof bits, BCRYPT_USE_SYSTEM_PREFERRED_RNG)))
+#else
   if (getentropy(&bits, sizeof bits) != 0)
+#endif
   {
     fputs("no entropy from the system\n", stderr);
     abort();
@@ -1414,7 +2183,35 @@ uint64_t struck_entropy(void)
 #include <errno.h>
 #include <time.h>
 
-#ifdef STRUCK_STANDALONE
+#if defined(STRUCK_STANDALONE) && defined(_WIN32)
+#ifndef CLOCK_REALTIME
+#define CLOCK_REALTIME 0
+#endif
+#ifndef CLOCK_MONOTONIC
+#define CLOCK_MONOTONIC 1
+#endif
+/* Windows: the performance counter, and the system time since 1601. */
+static int64_t clock_read(int clock)
+{
+  if (clock == CLOCK_MONOTONIC)
+  {
+    static int64_t frequency;
+    if (frequency == 0)
+    {
+      LARGE_INTEGER per_second;
+      QueryPerformanceFrequency(&per_second);
+      frequency = per_second.QuadPart;
+    }
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    int64_t count = now.QuadPart;
+    return count / frequency * 1000000000 + count % frequency * 1000000000 / frequency;
+  }
+  FILETIME now;
+  GetSystemTimePreciseAsFileTime(&now);
+  return win_nanos_since_1970(now);
+}
+#elif defined(STRUCK_STANDALONE)
 static int64_t clock_read(clockid_t clock)
 {
   struct timespec now;
@@ -1463,10 +2260,35 @@ void struck_sleep(int64_t nanos)
 #ifdef STRUCK_STANDALONE
   if (nanos <= 0)
     return;
+#if defined(_WIN32)
+  /* A high-resolution timer where the system has one; `Sleep`, rounded up
+   * to whole milliseconds, where it doesn't. */
+  HANDLE timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+  if (timer != NULL)
+  {
+    LARGE_INTEGER due;
+    due.QuadPart = -(nanos / 100 + (nanos % 100 != 0));
+    if (SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE))
+    {
+      WaitForSingleObject(timer, INFINITE);
+      CloseHandle(timer);
+      return;
+    }
+    CloseHandle(timer);
+  }
+  int64_t millis = nanos / 1000000 + (nanos % 1000000 != 0);
+  while (millis > 0)
+  {
+    DWORD part = millis > 0x7FFFFFFF ? 0x7FFFFFFF : (DWORD)millis;
+    Sleep(part);
+    millis -= part;
+  }
+#else
   struct timespec wait = {.tv_sec = nanos / 1000000000, .tv_nsec = nanos % 1000000000};
   while (nanosleep(&wait, &wait) != 0 && errno == EINTR)
   {
   }
+#endif
 #else
   (void)nanos;
 #endif
@@ -1479,11 +2301,13 @@ void struck_sleep(int64_t nanos)
  * calls. A standalone program asks the system; a harness build reads the
  * run's `hosts` from `STRUCK_HOSTS`, a line a host: its name, then its
  * addresses, split by spaces (04 §11.01.06 "Run inputs"). */
+#if !defined(_WIN32)
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#endif
 
 #define NET_MOST 64
 
@@ -1502,6 +2326,21 @@ static void net_keep(uint8_t length, const void *bytes)
   memcpy(net_found[net_count].bytes, bytes, length);
   net_count += 1;
 }
+
+#if defined(_WIN32) && defined(STRUCK_STANDALONE)
+/* Starts Winsock, once; false when it can't. */
+static int net_start(void)
+{
+  static int started;
+  if (__atomic_load_n(&started, __ATOMIC_ACQUIRE))
+    return 1;
+  WSADATA facts;
+  if (WSAStartup(MAKEWORD(2, 2), &facts) != 0)
+    return 0;
+  __atomic_store_n(&started, 1, __ATOMIC_RELEASE);
+  return 1;
+}
+#endif
 
 #ifndef STRUCK_STANDALONE
 /* Keeps the address `text` (of `length` bytes) names; a text that isn't an
@@ -1526,7 +2365,44 @@ int32_t struck_net_lookup(const char *host, int64_t length)
   net_count = 0;
   if (length < 0 || memchr(host, 0, (size_t)length) != NULL)
     return 1;
-#ifdef STRUCK_STANDALONE
+#if defined(STRUCK_STANDALONE) && defined(_WIN32)
+  /* Windows: asked with the UTF-16 name. */
+  if (!net_start())
+    return 3;
+  wchar_t *name = wide_text(host, length);
+  if (name == NULL)
+    return 1;
+  ADDRINFOW hints;
+  memset(&hints, 0, sizeof hints);
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  ADDRINFOW *list = NULL;
+  int code = GetAddrInfoW(name, NULL, &hints, &list);
+  free(name);
+  switch (code)
+  {
+  case 0:
+    break;
+  case WSAHOST_NOT_FOUND:
+  case WSANO_DATA:
+    return 1;
+  case WSATRY_AGAIN:
+    return 2;
+  case WSA_NOT_ENOUGH_MEMORY:
+    return -ENOMEM;
+  default:
+    return 3;
+  }
+  for (ADDRINFOW *at = list; at != NULL; at = at->ai_next)
+  {
+    if (at->ai_family == AF_INET)
+      net_keep(4, &((struct sockaddr_in *)at->ai_addr)->sin_addr);
+    else if (at->ai_family == AF_INET6)
+      net_keep(16, &((struct sockaddr_in6 *)at->ai_addr)->sin6_addr);
+  }
+  FreeAddrInfoW(list);
+  return 0;
+#elif defined(STRUCK_STANDALONE)
   char *name = malloc((size_t)length + 1);
   if (name == NULL)
     return -ENOMEM;
@@ -1628,11 +2504,13 @@ uint8_t struck_net_address_byte(uint64_t index, uint64_t at)
  * the standard error, all as hexadecimal text, then `e` and the exit code
  * or `s` and the signal (04 §11.01.06 "Run inputs"). */
 #include <fcntl.h>
+#if !defined(_WIN32)
 #include <poll.h>
 #include <spawn.h>
 #include <sys/wait.h>
 
 extern char **environ;
+#endif
 
 struct pipe_end
 {
@@ -1646,7 +2524,11 @@ struct pipe_end
 
 struct child
 {
+#if defined(_WIN32)
+  HANDLE process;
+#else
   pid_t pid;
+#endif
   int scripted;
   int64_t code;
   struct pipe_end *ends[3];
@@ -1899,6 +2781,292 @@ static int64_t script_start(_Bool piped)
   }
   errno = ENOENT;
   return file_fail();
+}
+#elif defined(_WIN32)
+/* Windows: the program starts with `CreateProcessW`, from a command line
+ * quoted by the C library's rules, and inherits only the three handles it
+ * is given: the pipes' ends, or the program's own standard streams. Each
+ * parent end is a C library descriptor. */
+struct wide_buffer
+{
+  wchar_t *text;
+  size_t length;
+  size_t capacity;
+  int failed;
+};
+
+static void wide_push(struct wide_buffer *buffer, const wchar_t *text, size_t length)
+{
+  if (buffer->failed)
+    return;
+  if (buffer->length + length + 1 > buffer->capacity)
+  {
+    size_t capacity = buffer->capacity == 0 ? 256 : buffer->capacity;
+    while (capacity < buffer->length + length + 1)
+      capacity *= 2;
+    wchar_t *grown = realloc(buffer->text, capacity * sizeof *grown);
+    if (grown == NULL)
+    {
+      buffer->failed = 1;
+      return;
+    }
+    buffer->text = grown;
+    buffer->capacity = capacity;
+  }
+  memcpy(buffer->text + buffer->length, text, length * sizeof *text);
+  buffer->length += length;
+  buffer->text[buffer->length] = 0;
+}
+
+/* Adds `item` to the command line, quoted when it is empty or holds a
+ * space, a tab or a quote; the program's name always is. */
+static void command_line_push(struct wide_buffer *line, const struct text_item *item, int program)
+{
+  wchar_t *wide = wide_text(item->text, (int64_t)item->length);
+  if (wide == NULL)
+  {
+    line->failed = 1;
+    return;
+  }
+  if (line->length != 0)
+    wide_push(line, L" ", 1);
+  size_t length = wcslen(wide);
+  int quoted = program || length == 0 || wcspbrk(wide, L" \t\n\v\"") != NULL;
+  if (!quoted)
+  {
+    wide_push(line, wide, length);
+    free(wide);
+    return;
+  }
+  wide_push(line, L"\"", 1);
+  size_t slashes = 0;
+  for (size_t i = 0; i < length; i++)
+  {
+    if (wide[i] == L'\\')
+    {
+      slashes++;
+      wide_push(line, L"\\", 1);
+      continue;
+    }
+    if (wide[i] == L'"')
+    {
+      /* Each backslash before a quote doubles, and the quote is escaped. */
+      for (size_t k = 0; k < slashes + 1; k++)
+        wide_push(line, L"\\", 1);
+    }
+    slashes = 0;
+    wide_push(line, wide + i, 1);
+  }
+  for (size_t k = 0; k < slashes; k++)
+    wide_push(line, L"\\", 1);
+  wide_push(line, L"\"", 1);
+  free(wide);
+}
+
+/* Whether the environment entry `entry` sets the variable `name`; Windows
+ * compares names without case. */
+static int entry_names(const wchar_t *entry, const wchar_t *name)
+{
+  size_t length = wcslen(name);
+  const wchar_t *equals = wcschr(entry[0] == L'=' ? entry + 1 : entry, L'=');
+  return equals != NULL && (size_t)(equals - entry) == length &&
+         CompareStringOrdinal(entry, (int)length, name, (int)length, TRUE) == CSTR_EQUAL;
+}
+
+/* The environment block the child gets, the program's with the command's
+ * variables set; NULL with `*failed` clear when it gets the program's as
+ * it is. */
+static wchar_t *child_environment(int *failed)
+{
+  *failed = 0;
+  size_t variables = (command.count - command.arguments) / 2;
+  if (variables == 0)
+    return NULL;
+  wchar_t **names = calloc(variables, sizeof *names);
+  struct wide_buffer block = {0};
+  if (names == NULL)
+    block.failed = 1;
+  for (size_t v = 0; v < variables && !block.failed; v++)
+  {
+    struct text_item name = command.items[command.arguments + 2 * v];
+    names[v] = wide_text(name.text, (int64_t)name.length);
+    block.failed = names[v] == NULL;
+  }
+  wchar_t *inherited = block.failed ? NULL : GetEnvironmentStringsW();
+  for (const wchar_t *entry = inherited; entry != NULL && *entry != 0; entry += wcslen(entry) + 1)
+  {
+    int replaced = 0;
+    for (size_t v = 0; v < variables && !replaced; v++)
+      replaced = entry_names(entry, names[v]);
+    if (!replaced)
+      wide_push(&block, entry, wcslen(entry) + 1);
+  }
+  if (inherited != NULL)
+    FreeEnvironmentStringsW(inherited);
+  for (size_t v = 0; v < variables && !block.failed; v++)
+  {
+    struct text_item value = command.items[command.arguments + 2 * v + 1];
+    wchar_t *wide = wide_text(value.text, (int64_t)value.length);
+    if (wide == NULL)
+    {
+      block.failed = 1;
+      break;
+    }
+    wide_push(&block, names[v], wcslen(names[v]));
+    wide_push(&block, L"=", 1);
+    wide_push(&block, wide, wcslen(wide) + 1);
+    free(wide);
+  }
+  wide_push(&block, L"", 1);
+  for (size_t v = 0; names != NULL && v < variables; v++)
+    free(names[v]);
+  free(names);
+  if (block.failed)
+  {
+    free(block.text);
+    *failed = 1;
+    return NULL;
+  }
+  return block.text;
+}
+
+static int64_t real_start(_Bool piped)
+{
+  if (command.program.text == NULL || command.program.length == 0 ||
+      strlen(command.program.text) != command.program.length)
+  {
+    errno = ENOENT;
+    return file_fail();
+  }
+  struct wide_buffer line = {0};
+  command_line_push(&line, &command.program, 1);
+  for (size_t i = 0; i < command.arguments; i++)
+    command_line_push(&line, &command.items[i], 0);
+  int environment_failed = 0;
+  wchar_t *environment = line.failed ? NULL : child_environment(&environment_failed);
+  wchar_t *folder = NULL;
+  if (!line.failed && !environment_failed && command.folder != NULL)
+    folder = wide_text(command.folder, (int64_t)strlen(command.folder));
+  if (line.failed || environment_failed || (command.folder != NULL && folder == NULL))
+  {
+    free(line.text);
+    free(environment);
+    free(folder);
+    errno = ENOMEM;
+    return file_fail();
+  }
+  /* The child's ends, and the parent's for a piped child. */
+  HANDLE given[3] = {NULL, NULL, NULL};
+  HANDLE kept[3] = {NULL, NULL, NULL};
+  SECURITY_ATTRIBUTES inherit = {sizeof inherit, NULL, TRUE};
+  DWORD code = 0;
+  for (int i = 0; i < 3 && code == 0; i++)
+  {
+    if (piped)
+    {
+      HANDLE reader, writer;
+      if (!CreatePipe(&reader, &writer, &inherit, 0))
+      {
+        code = GetLastError();
+        break;
+      }
+      given[i] = i == 0 ? reader : writer;
+      kept[i] = i == 0 ? writer : reader;
+      SetHandleInformation(kept[i], HANDLE_FLAG_INHERIT, 0);
+    }
+    else
+    {
+      static const DWORD streams[3] = {STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
+      HANDLE own = GetStdHandle(streams[i]);
+      if (own != NULL && own != INVALID_HANDLE_VALUE &&
+          !DuplicateHandle(GetCurrentProcess(), own, GetCurrentProcess(), &given[i], 0, TRUE,
+                           DUPLICATE_SAME_ACCESS))
+        given[i] = NULL;
+    }
+  }
+  HANDLE listed[3];
+  DWORD count = 0;
+  for (int i = 0; i < 3; i++)
+    if (given[i] != NULL)
+      listed[count++] = given[i];
+  STARTUPINFOEXW start;
+  memset(&start, 0, sizeof start);
+  start.StartupInfo.cb = sizeof start;
+  start.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+  start.StartupInfo.hStdInput = given[0];
+  start.StartupInfo.hStdOutput = given[1];
+  start.StartupInfo.hStdError = given[2];
+  SIZE_T size = 0;
+  InitializeProcThreadAttributeList(NULL, 1, 0, &size);
+  void *attributes = code == 0 && count != 0 ? malloc(size) : NULL;
+  if (attributes != NULL)
+  {
+    start.lpAttributeList = attributes;
+    if (!InitializeProcThreadAttributeList(start.lpAttributeList, 1, 0, &size))
+    {
+      free(attributes);
+      attributes = NULL;
+      start.lpAttributeList = NULL;
+    }
+    else if (!UpdateProcThreadAttribute(start.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, listed,
+                                        count * sizeof *listed, NULL, NULL))
+    {
+      DeleteProcThreadAttributeList(start.lpAttributeList);
+      free(attributes);
+      attributes = NULL;
+      start.lpAttributeList = NULL;
+    }
+  }
+  PROCESS_INFORMATION started;
+  memset(&started, 0, sizeof started);
+  if (code == 0)
+  {
+    fflush(NULL);
+    DWORD flags = CREATE_UNICODE_ENVIRONMENT | (attributes != NULL ? EXTENDED_STARTUPINFO_PRESENT : 0);
+    if (!CreateProcessW(NULL, line.text, NULL, NULL, count != 0, flags, environment, folder,
+                        &start.StartupInfo, &started))
+      code = GetLastError();
+  }
+  if (attributes != NULL)
+  {
+    DeleteProcThreadAttributeList(start.lpAttributeList);
+    free(attributes);
+  }
+  free(line.text);
+  free(environment);
+  free(folder);
+  /* The child's own ends close here, and the parent's too when it failed. */
+  for (int i = 0; i < 3; i++)
+    if (given[i] != NULL)
+      CloseHandle(given[i]);
+  struct child *child = code == 0 ? calloc(1, sizeof *child) : NULL;
+  if (code == 0 && child == NULL)
+  {
+    TerminateProcess(started.hProcess, 1);
+    CloseHandle(started.hProcess);
+    CloseHandle(started.hThread);
+    code = ERROR_NOT_ENOUGH_MEMORY;
+  }
+  if (code == 0)
+    CloseHandle(started.hThread);
+  for (int i = 0; i < 3 && code == 0 && piped; i++)
+  {
+    int fd = _open_osfhandle((intptr_t)kept[i], (i == 0 ? _O_WRONLY : _O_RDONLY) | _O_BINARY);
+    child->ends[i] = fd < 0 ? NULL : pipe_new(fd, i == 0);
+    if (fd >= 0)
+      kept[i] = NULL;
+    if (child->ends[i] == NULL && fd >= 0)
+      _close(fd);
+  }
+  for (int i = 0; i < 3; i++)
+    if (kept[i] != NULL)
+      CloseHandle(kept[i]);
+  if (code != 0)
+  {
+    return win_fail(code);
+  }
+  child->process = started.hProcess;
+  return (int64_t)(intptr_t)child;
 }
 #else
 /* A pipe whose two ends close when a program starts. */
@@ -2174,6 +3342,59 @@ int64_t struck_process_pipe_move(int64_t handle)
   return (int64_t)(intptr_t)moved;
 }
 
+#if defined(_WIN32)
+/* Reads the end to its end; 0, or the C library's error. */
+static int drain_end(struct pipe_end *end)
+{
+  while (end != NULL && end->fd >= 0)
+  {
+    if (!pipe_room(end, 4096))
+      return ENOMEM;
+    int got = _read(end->fd, end->bytes + end->length, 4096);
+    if (got < 0)
+      return errno;
+    if (got == 0)
+    {
+      _close(end->fd);
+      end->fd = -1;
+    }
+    end->length += (size_t)got;
+  }
+  return 0;
+}
+
+static DWORD WINAPI drain_error(void *argument)
+{
+  return (DWORD)drain_end(argument);
+}
+
+/* Windows has no `poll` for pipes: a second thread reads the error while
+ * this one reads the output. */
+int32_t struck_process_drain(int64_t id)
+{
+  struct child *child = child_of(id);
+  struct pipe_end *error = child->ends[2];
+  HANDLE helper = error != NULL && error->fd >= 0 ? CreateThread(NULL, 0, drain_error, error, 0, NULL) : NULL;
+  int failure = drain_end(child->ends[1]);
+  DWORD helper_failure = 0;
+  if (helper != NULL)
+  {
+    WaitForSingleObject(helper, INFINITE);
+    GetExitCodeThread(helper, &helper_failure);
+    CloseHandle(helper);
+  }
+  else
+    helper_failure = (DWORD)drain_end(error);
+  if (failure == 0)
+    failure = (int)helper_failure;
+  if (failure != 0)
+  {
+    errno = failure;
+    return file_fail();
+  }
+  return 0;
+}
+#else
 int32_t struck_process_drain(int64_t id)
 {
   struct child *child = child_of(id);
@@ -2226,6 +3447,50 @@ int32_t struck_process_drain(int64_t id)
   }
 }
 
+#endif
+
+#if defined(_WIN32)
+/* A Windows exit code is 32 bits, all of them kept; nothing ends a child
+ * by a signal. */
+int64_t struck_process_wait(int64_t id)
+{
+  struct child *child = child_of(id);
+  int64_t code = child->code;
+  if (!child->scripted)
+  {
+    DWORD status = 0;
+    if (WaitForSingleObject(child->process, INFINITE) == WAIT_FAILED ||
+        !GetExitCodeProcess(child->process, &status))
+      return win_fail_last();
+    CloseHandle(child->process);
+    code = (int64_t)status;
+  }
+  free(child);
+  return code;
+}
+
+int32_t struck_process_kill(int64_t id)
+{
+  struct child *child = child_of(id);
+  if (child->scripted)
+    return 0;
+  if (TerminateProcess(child->process, 1))
+    return 0;
+  DWORD code = GetLastError();
+  /* A child that has already ended is killed. */
+  if (WaitForSingleObject(child->process, 0) == WAIT_OBJECT_0)
+    return 0;
+  return win_fail(code);
+}
+
+void struck_process_release(int64_t id)
+{
+  struct child *child = child_of(id);
+  if (!child->scripted)
+    CloseHandle(child->process);
+  free(child);
+}
+#else
 int64_t struck_process_wait(int64_t id)
 {
   struct child *child = child_of(id);
@@ -2253,6 +3518,7 @@ int32_t struck_process_kill(int64_t id)
 }
 
 void struck_process_release(int64_t id) { free(child_of(id)); }
+#endif
 
 int64_t struck_process_executable(void)
 {
@@ -2269,6 +3535,32 @@ int64_t struck_process_executable(void)
       strcat(path, process_argv[0]);
     }
   }
+#elif defined(_WIN32)
+  DWORD capacity = MAX_PATH;
+  wchar_t *wide = NULL;
+  for (;;)
+  {
+    wchar_t *grown = realloc(wide, (size_t)capacity * sizeof *grown);
+    if (grown == NULL)
+      break;
+    wide = grown;
+    DWORD got = GetModuleFileNameW(NULL, wide, capacity);
+    if (got == 0)
+    {
+      win_fail_last();
+      free(wide);
+      return -1;
+    }
+    if (got < capacity)
+    {
+      int64_t kept = file_names_keep_wide(wide, (int)got);
+      free(wide);
+      return kept;
+    }
+    capacity *= 2;
+  }
+  free(wide);
+  errno = ENOMEM;
 #else
 #ifdef __linux__
   path = realpath("/proc/self/exe", NULL);
@@ -2311,6 +3603,55 @@ typedef struct
   uint64_t job;
 } struck_thread;
 
+#if defined(_WIN32)
+static DWORD WINAPI thread_main(void *argument)
+{
+  struck_thread *thread = argument;
+  void (*entry)(void *) = (void (*)(void *))(uintptr_t)thread->entry;
+  (void)signal_stack_begin();
+  entry((void *)(uintptr_t)thread->job);
+  return 0;
+}
+
+/* On Windows the stack size is a reservation, at least 64 KiB. */
+void struck_thread_start(struck_thread *thread, void (*entry)(void *), void *job, size_t stack)
+{
+  thread->entry = (uint64_t)(uintptr_t)entry;
+  thread->job = (uint64_t)(uintptr_t)job;
+  if (stack != 0)
+  {
+    size_t least = 65536;
+    SYSTEM_INFO system;
+    GetSystemInfo(&system);
+    size_t page = system.dwPageSize;
+    if (stack < least)
+      stack = least;
+    if (page > 0 && stack % page != 0 && stack <= SIZE_MAX - page)
+      stack += page - stack % page;
+  }
+  HANDLE id = CreateThread(NULL, stack, thread_main, thread, stack != 0 ? STACK_SIZE_PARAM_IS_A_RESERVATION : 0, NULL);
+  if (id == NULL)
+    struck_abort(5, struck_alloc_site ? struck_alloc_site : "?", NULL, 0, 0, 0);
+  thread->handle = (uint64_t)(uintptr_t)id;
+}
+
+size_t struck_thread_cores(void)
+{
+#ifdef STRUCK_STANDALONE
+  DWORD cores = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+  return cores > 0 ? (size_t)cores : 1;
+#else
+  return 1;
+#endif
+}
+
+void struck_thread_join(struck_thread *thread)
+{
+  HANDLE id = (HANDLE)(uintptr_t)thread->handle;
+  WaitForSingleObject(id, INFINITE);
+  CloseHandle(id);
+}
+#else
 static void *thread_main(void *argument)
 {
   struck_thread *thread = argument;
@@ -2371,11 +3712,25 @@ void struck_thread_join(struck_thread *thread)
 {
   pthread_join((pthread_t)(uintptr_t)thread->handle, NULL);
 }
+#endif
 
 /* The two calls a lock is written over (02 §06.04): `struck_wait` sleeps
    while the word at `address` is `expected` and may return early, and
    `struck_wake` wakes up to `count` threads sleeping on it. */
-#if defined(__linux__)
+#if defined(_WIN32)
+void struck_wait(uint32_t *address, uint32_t expected)
+{
+  WaitOnAddress(address, &expected, sizeof expected, INFINITE);
+}
+
+void struck_wake(uint32_t *address, uint32_t count)
+{
+  if (count == 1)
+    WakeByAddressSingle(address);
+  else if (count > 1)
+    WakeByAddressAll(address);
+}
+#elif defined(__linux__)
 #include <linux/futex.h>
 #include <sys/syscall.h>
 #include <limits.h>
@@ -2435,6 +3790,36 @@ void struck_wake(uint32_t *address, uint32_t count)
    runs its whole range on its own thread. */
 typedef void (*struck_parallel_body)(void *, size_t, size_t);
 
+#if defined(_WIN32)
+/* On Windows the loop's locks are slim reader/writer locks and its
+   signals condition variables, under the POSIX names. */
+typedef SRWLOCK pthread_mutex_t;
+typedef CONDITION_VARIABLE pthread_cond_t;
+#define PTHREAD_MUTEX_INITIALIZER SRWLOCK_INIT
+#define PTHREAD_COND_INITIALIZER CONDITION_VARIABLE_INIT
+static int pthread_mutex_lock(pthread_mutex_t *lock)
+{
+  AcquireSRWLockExclusive(lock);
+  return 0;
+}
+static int pthread_mutex_unlock(pthread_mutex_t *lock)
+{
+  ReleaseSRWLockExclusive(lock);
+  return 0;
+}
+static int pthread_mutex_trylock(pthread_mutex_t *lock) { return TryAcquireSRWLockExclusive(lock) ? 0 : EBUSY; }
+static int pthread_cond_wait(pthread_cond_t *signal, pthread_mutex_t *lock)
+{
+  SleepConditionVariableSRW(signal, lock, INFINITE, 0);
+  return 0;
+}
+static int pthread_cond_broadcast(pthread_cond_t *signal)
+{
+  WakeAllConditionVariable(signal);
+  return 0;
+}
+#endif
+
 static pthread_mutex_t parallel_busy = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t parallel_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t parallel_start = PTHREAD_COND_INITIALIZER;
@@ -2488,23 +3873,42 @@ static void *parallel_worker(void *argument)
   return NULL;
 }
 
+#if defined(_WIN32)
+static DWORD WINAPI parallel_worker_main(void *argument)
+{
+  parallel_worker(argument);
+  return 0;
+}
+#endif
+
 /* Starts the workers once; 0 when there are none to start. */
 static size_t parallel_pool(void)
 {
   if (parallel_ready)
     return parallel_workers;
   parallel_ready = 1;
+#if defined(_WIN32)
+  long cores = (long)GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+#else
   long cores = sysconf(_SC_NPROCESSORS_ONLN);
+#endif
   const char *set = getenv("STRUCK_WORKERS");
   if (set != NULL)
     cores = strtol(set, NULL, 10);
   size_t wanted = cores > 1 ? (size_t)cores - 1 : 0;
   for (size_t i = 0; i < wanted; i++)
   {
+#if defined(_WIN32)
+    HANDLE id = CreateThread(NULL, 0, parallel_worker_main, NULL, 0, NULL);
+    if (id == NULL)
+      break;
+    CloseHandle(id);
+#else
     pthread_t id;
     if (pthread_create(&id, NULL, parallel_worker, NULL) != 0)
       break;
     pthread_detach(id);
+#endif
     parallel_workers++;
   }
   return parallel_workers;

@@ -532,25 +532,76 @@ let pathSlice(text: str, start: usize, end: usize): str {
   return text.slice(start, end) |> Option.unwrap();
 }
 
-// How long `text` is without the `/`s that end it.
+// The program runs on Windows, where `\` splits parts too (02 §07.06.23).
+let onWindows(): bool { return RawFile.system() == 2; }
+
+// `b` splits parts: `/`, and `\` on Windows.
+let pathSeparator(b: u8, windows: bool): bool { return b == 47u8 || (windows && b == 92u8); }
+
+// How long the prefix of `text` is: on Windows a drive (`C:`) or
+// `\\server\share`; 0 for none.
+let pathPrefix(text: str, windows: bool): usize {
+  if (!windows) {
+    return 0;
+  }
+
+  let length = String.len(text);
+
+  if (length >= 2 && String.byteAt(text, 1) == 58u8) {
+    let letter = String.byteAt(text, 0);
+
+    if ((letter >= 65u8 && letter <= 90u8) || (letter >= 97u8 && letter <= 122u8)) {
+      return 2;
+    }
+  }
+
+  if (length < 3 || !pathSeparator(String.byteAt(text, 0), true) || !pathSeparator(String.byteAt(text, 1), true)) {
+    return 0;
+  }
+
+  // The server, a separator, then the share.
+  let mut at: usize = 2;
+  let mut parts: usize = 0;
+
+  while (at < length) {
+    if (pathSeparator(String.byteAt(text, at), true)) {
+      parts = parts + 1;
+
+      if (parts == 2) {
+        return at;
+      }
+    }
+
+    at = at + 1;
+  }
+
+  return if (parts == 1) { length } else { 0 };
+}
+
+// How long `text` is without the separators that end it, never shorter
+// than its prefix.
 let pathTrimmed(text: str): usize {
+  let windows = onWindows();
+  let prefix = pathPrefix(text, windows);
   let mut end = String.len(text);
 
-  while (end > 0 && String.byteAt(text, end - 1) == 47u8) {
+  while (end > prefix && pathSeparator(String.byteAt(text, end - 1), windows)) {
     end = end - 1;
   }
 
   return end;
 }
 
-// The offset of the last `/` before `end`.
+// The offset of the last separator before `end` and after the prefix.
 let pathLastSlash(text: str, end: usize): Option<usize> {
+  let windows = onWindows();
+  let prefix = pathPrefix(text, windows);
   let mut at = end;
 
-  while (at > 0) {
+  while (at > prefix) {
     at = at - 1;
 
-    if (String.byteAt(text, at) == 47u8) {
+    if (pathSeparator(String.byteAt(text, at), windows)) {
       return Option.Some { value: at };
     }
   }
@@ -558,18 +609,19 @@ let pathLastSlash(text: str, end: usize): Option<usize> {
   return Option.None;
 }
 
-// The last part of `text`, ignoring the `/`s that end it; empty when
-// there is none or it is `..`.
+// The last part of `text`, ignoring the separators that end it; empty
+// when there is none or it is `..`.
 let pathName(text: str): str {
+  let prefix = pathPrefix(text, onWindows());
   let end = pathTrimmed(text);
 
-  if (end == 0) {
+  if (end == prefix) {
     return "";
   }
 
   let start = match (pathLastSlash(text, end)) {
     | Option.Some slash => { slash.value + 1 }
-    | Option.None => { 0 }
+    | Option.None => { prefix }
   };
 
   if (pathSlice(text, start, end) == "..") {
@@ -583,7 +635,7 @@ let pathName(text: str): str {
 let absoluteVariable(name: str): Option<String> {
   return match (Env.get(name)) {
     | Option.Some some => {
-        if (String.len(some.value) > 0 && String.byteAt(some.value, 0) == 47u8) {
+        if (Path.of(some.value).isAbsolute()) {
           Option.Some { value: some.value }
         }
         else {
@@ -594,8 +646,31 @@ let absoluteVariable(name: str): Option<String> {
   };
 }
 
-// `variable` when it is absolute, else `$HOME/fallback`, then `app`.
-let userFolder(app: str, variable: str, fallback: str): Result<Path, IoError> {
+// `variable` when it is absolute, else `$HOME/fallback`, then `app`; on
+// macOS `$HOME/onMac`, and on Windows `%windowsVariable%`, then `app`
+// (02 §07.06.23).
+let userFolder(app: str, variable: str, fallback: str, onMac: str, windowsVariable: str): Result<Path, IoError> {
+  if (onWindows()) {
+    return match (absoluteVariable(windowsVariable)) {
+      | Option.Some some => {
+          let base = Path { text: some.value };
+          Result.Ok { value: base.join(app) }
+        }
+      | Option.None => { Result.Err { error: IoError.NotFound } }
+    };
+  }
+
+  if (RawFile.system() == 1) {
+    return match (absoluteVariable("HOME")) {
+      | Option.Some some => {
+          let home = Path { text: some.value };
+          let base = home.join(onMac);
+          Result.Ok { value: base.join(app) }
+        }
+      | Option.None => { Result.Err { error: IoError.NotFound } }
+    };
+  }
+
   match (absoluteVariable(variable)) {
     | Option.Some some => {
         let base = Path { text: some.value };
@@ -666,7 +741,7 @@ impl Path = {
   let of(text) { return Path { text: String.from(text) }; }
 
   let join(this, part) {
-    if (String.len(part) > 0 && String.byteAt(part, 0) == 47u8) {
+    if (Path.of(part).isAbsolute()) {
       return Path { text: String.from(part) };
     }
 
@@ -677,9 +752,10 @@ impl Path = {
     }
 
     let mut text = String.from(this.text);
+    let windows = onWindows();
 
-    if (String.byteAt(this.text, length - 1) != 47u8) {
-      String.push(mut text, "/");
+    if (!pathSeparator(String.byteAt(this.text, length - 1), windows)) {
+      String.push(mut text, if (windows) { "\\" } else { "/" });
     }
 
     String.push(mut text, part);
@@ -687,9 +763,10 @@ impl Path = {
   }
 
   let parent(this) {
+    let prefix = pathPrefix(this.text, onWindows());
     let end = pathTrimmed(this.text);
 
-    if (end == 0) {
+    if (end == prefix && (prefix == 0 || end < String.len(this.text) || prefix == String.len(this.text))) {
       return Option.None;
     }
 
@@ -697,8 +774,16 @@ impl Path = {
       | Option.Some slash => {
           let head = pathTrimmed(pathSlice(this.text, 0, slash.value));
 
-          if (head == 0) {
-            return Option.Some { value: Path { text: String.from("/") } };
+          if (head == prefix) {
+            // The root: `/`, or the prefix and its separator.
+            let root = if (prefix == 0) {
+              String.from("/")
+            }
+            else {
+              String.from(pathSlice(this.text, 0, slash.value + 1))
+            };
+
+            return Option.Some { value: Path { text: root } };
           }
 
           return Option.Some { value: Path { text: String.from(pathSlice(this.text, 0, head)) } };
@@ -706,7 +791,7 @@ impl Path = {
       | Option.None => {}
     };
 
-    return Option.Some { value: Path { text: String.new() } };
+    return Option.Some { value: Path { text: String.from(pathSlice(this.text, 0, prefix)) } };
   }
 
   let fileName(this) {
@@ -738,7 +823,13 @@ impl Path = {
     return Option.None;
   }
 
-  let isAbsolute(this) { return String.len(this.text) > 0 && String.byteAt(this.text, 0) == 47u8; }
+  let isAbsolute(this) {
+    if (onWindows()) {
+      return pathPrefix(this.text, true) > 0;
+    }
+
+    return String.len(this.text) > 0 && String.byteAt(this.text, 0) == 47u8;
+  }
   let isRelative(this) { return !this.isAbsolute(); }
 
   let canonical(this) {
@@ -842,15 +933,37 @@ impl Directory = {
   }
 
   let temporary() {
+    if (onWindows()) {
+      // As Windows' `GetTempPath`: `%TMP%`, `%TEMP%`, `%USERPROFILE%`, then
+      // the Windows folder.
+      let names = ["TMP", "TEMP", "USERPROFILE"];
+
+      for (let name in names) {
+        if (absoluteVariable(name) is .Some(found)) {
+          return Path { text: found.clone() };
+        }
+      }
+
+      return Path.of("C:\\Windows");
+    }
+
     return match (absoluteVariable("TMPDIR")) {
       | Option.Some some => { Path { text: some.value } }
       | Option.None => { Path.of("/tmp") }
     };
   }
 
-  let userData(app) { return userFolder(app, "XDG_DATA_HOME", ".local/share"); }
-  let userConfig(app) { return userFolder(app, "XDG_CONFIG_HOME", ".config"); }
-  let userCache(app) { return userFolder(app, "XDG_CACHE_HOME", ".cache"); }
+  let userData(app) {
+    return userFolder(app, "XDG_DATA_HOME", ".local/share", "Library/Application Support", "APPDATA");
+  }
+
+  let userConfig(app) {
+    return userFolder(app, "XDG_CONFIG_HOME", ".config", "Library/Application Support", "APPDATA");
+  }
+
+  let userCache(app) {
+    return userFolder(app, "XDG_CACHE_HOME", ".cache", "Library/Caches", "LOCALAPPDATA");
+  }
 }
 
 impl RawFile = {
@@ -865,6 +978,7 @@ impl RawFile = {
   let rename(source, target) { return RawFile.rename(source, target); }
   let remove(path) { return RawFile.remove(path); }
   let lastError() { return RawFile.lastError(); }
+  let system() { return RawFile.system(); }
   let kind(path, follow) { return RawFile.kind(path, follow); }
   let size(path) { return RawFile.size(path); }
   let modified(path) { return RawFile.modified(path); }
@@ -1166,6 +1280,20 @@ impl Child = {
 }
 
 impl Env = {
+  let os() {
+    let system = RawFile.system();
+
+    if (system == 1) {
+      return "macos";
+    }
+
+    if (system == 2) {
+      return "windows";
+    }
+
+    return "linux";
+  }
+
   let get(name) {
     if (!RawProcess.hasVar(name)) {
       return Option.None;

@@ -9,7 +9,7 @@ use crate::runtime::{
     FILE_CANONICAL, FILE_CLOSE, FILE_CURRENT, FILE_FLUSH, FILE_KIND, FILE_LAST_ERROR, FILE_LIST,
     FILE_MAKE_FOLDER, FILE_MODIFIED, FILE_NAME_BYTE, FILE_NAME_LENGTH, FILE_OPEN, FILE_POSITION,
     FILE_READ_BYTE, FILE_REMOVE, FILE_REMOVE_FOLDER, FILE_RENAME, FILE_SEEK, FILE_SET_PERMISSIONS,
-    FILE_SIZE, FILE_SYNC, FILE_WRITE_BYTE,
+    FILE_SIZE, FILE_SYNC, FILE_SYSTEM, FILE_WRITE_BYTE,
 };
 
 impl<'a> FnLowerer<'_, 'a> {
@@ -62,6 +62,7 @@ impl<'a> FnLowerer<'_, 'a> {
             FileOp::Rename => (FILE_RENAME, vec![next(&text), next(&text)], status),
             FileOp::Remove => (FILE_REMOVE, vec![next(&text)], status),
             FileOp::LastError => (FILE_LAST_ERROR, Vec::new(), status),
+            FileOp::System => (FILE_SYSTEM, Vec::new(), status),
             FileOp::Kind => (FILE_KIND, vec![next(&text), next(&IrType::Bool)], status),
             FileOp::Size => (FILE_SIZE, vec![next(&text)], handle),
             FileOp::Modified => (FILE_MODIFIED, vec![next(&text)], handle),

@@ -101,6 +101,72 @@ jobs:
       - name: Run the command-line tests with stage 2
         run: STRUCK_CLI_BINARY="$GITHUB_WORKSPACE/target/fixed/stage2" cargo test --locked --test all
 
+  # The LLVM text of compiler/ for macOS and Windows, written by stage 2 on
+  # Linux: those machines start from it (04 §11.01.01).
+  llvm-text:
+    name: The compiler's LLVM text for macOS and Windows
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the pinned Rust
+        run: rustup toolchain install
+      - name: Install clang
+        run: |
+          wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
+          sudo bash /tmp/llvm.sh 23
+          echo "/usr/lib/llvm-23/bin" >> "$GITHUB_PATH"
+      - name: Build the three stages
+        run: scripts/fixed-point.sh
+      - name: Write the LLVM text
+        run: |
+          for triple in aarch64-apple-darwin x86_64-pc-windows-msvc; do
+            target/fixed/stage2 build --mode release --root compiler --target "$triple" --emit ll --out "llvm/$triple.ll"
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: compiler-llvm-text
+          path: llvm/
+
+  other-targets:
+    # The fixed point on macOS and Windows (04 §11.01.01): stage 1 from the
+    # LLVM text, then stages 2 and 3, then every test of compiler/ with
+    # stage 2.
+    name: The compiler builds itself (${{ matrix.target }})
+    needs: llvm-text
+    runs-on: ${{ matrix.host }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - host: macos-latest
+            target: aarch64-apple-darwin
+            exe: ""
+          - host: windows-latest
+            target: x86_64-pc-windows-msvc
+            exe: .exe
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: compiler-llvm-text
+          path: llvm
+      # The LLVM text is LLVM 23's: Apple's clang is older.
+      - name: Install clang (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install llvm
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+      - name: Install clang (Windows)
+        if: runner.os == 'Windows'
+        run: choco install llvm -y --no-progress
+      - name: Build the three stages
+        run: scripts/fixed-point.sh --from-ll "llvm/${{ matrix.target }}.ll"
+      - name: Test compiler/ with stage 2
+        run: target/fixed/stage2${{ matrix.exe }} test --native --root compiler
+
   extension:
     name: VS Code extension
     runs-on: ubuntu-latest

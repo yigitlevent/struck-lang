@@ -31,6 +31,19 @@ pub(crate) struct RunInputs {
     /// The programs a run may start, in the order they are taken
     /// (02 §07.06.24).
     pub processes: Vec<ScriptedProcess>,
+    /// The system the run is on, as `RawFile.system` gives it
+    /// (02 §07.06.23).
+    pub system: System,
+}
+
+/// A run's system: Linux by default.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum System {
+    #[default]
+    Linux,
+    Macos,
+    Windows,
 }
 
 /// A program the run's `processes` let a start find: what it is started
@@ -816,6 +829,15 @@ impl Inputs {
 
     pub(crate) fn last_file_error(&self) -> i32 {
         self.last_error
+    }
+
+    /// The system the run is on: 0 Linux, 1 macOS, 2 Windows.
+    pub(crate) fn system(&self) -> i32 {
+        match self.given.system {
+            System::Linux => 0,
+            System::Macos => 1,
+            System::Windows => 2,
+        }
     }
 
     pub(crate) fn arguments(&self) -> &[String] {

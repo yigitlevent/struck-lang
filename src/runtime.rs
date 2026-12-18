@@ -67,6 +67,9 @@ pub const FILE_CLOSE: &str = "struck_file_close";
 pub const FILE_RENAME: &str = "struck_file_rename";
 pub const FILE_REMOVE: &str = "struck_file_remove";
 pub const FILE_LAST_ERROR: &str = "struck_file_last_error";
+/// `struck_file_system`: the system the program runs on, 0 Linux, 1 macOS,
+/// 2 Windows (02 §07.06.23).
+pub const FILE_SYSTEM: &str = "struck_file_system";
 /// Paths and folders (02 §07.06.23): what a path is, its size and time,
 /// folders made, removed and given modes, and the names of a folder, of
 /// the working folder or of a real path, kept for the thread and read a

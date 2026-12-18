@@ -1,11 +1,13 @@
 name: Release
 
 # Called by release-please.yml after a compiler release (`struck-v<version>`).
-# It builds the `struck` binary for Linux, Windows and macOS at that tag and
-# attaches the archives to the GitHub release that release-please made.
-# The Linux binary is built by the compiler in `compiler/`: stage 2 of
-# `scripts/fixed-point.sh` (04 §11.01.01). Windows and macOS are still built
-# from the Rust compiler, which gets bug fixes only.
+# It builds the `struck` binary at that tag for every target of the table
+# and attaches the archives to the GitHub release that release-please made.
+# Every binary is built by the compiler in `compiler/` (04 §11.01.01):
+# - Linux x86-64: stage 2 of `scripts/fixed-point.sh`;
+# - Linux ARM64: stage 2 building `compiler/` for that target;
+# - macOS ARM64 and Windows x86-64: stage 2 of the fixed point on that
+#   machine, started from the LLVM text the Linux stage 2 writes.
 # The binary holds the standard library and the C runtime; `struck build` and
 # `struck run` still need `clang` on the machine.
 
@@ -21,57 +23,93 @@ permissions:
   contents: write
 
 jobs:
-  build:
+  linux:
+    name: Build (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag }}
+      - name: Install the pinned Rust
+        run: rustup toolchain install
+      - name: Install clang and the ARM64 C library
+        run: |
+          wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
+          sudo bash /tmp/llvm.sh 23
+          sudo apt-get install -y lld-23 gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
+          echo "/usr/lib/llvm-23/bin" >> "$GITHUB_PATH"
+      # Stages 2 and 3 must be the same bytes; stage 2 is the release.
+      - name: Build the three stages
+        run: scripts/fixed-point.sh
+      - name: Build for ARM64 Linux, and write the LLVM text for the others
+        run: |
+          set -euo pipefail
+          mkdir -p out llvm
+          cp target/fixed/stage2 out/struck-x86_64-unknown-linux-gnu
+          target/fixed/stage2 build --mode release --root compiler --target aarch64-unknown-linux-gnu --out out/struck-aarch64-unknown-linux-gnu
+          for triple in aarch64-apple-darwin x86_64-pc-windows-msvc; do
+            target/fixed/stage2 build --mode release --root compiler --target "$triple" --emit ll --out "llvm/$triple.ll"
+          done
+      - name: Package
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#struck-v}"
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+            name="struck-v${VERSION}-$target"
+            mkdir "$name"
+            cp README.md LICENSE "$name/"
+            cp "out/struck-$target" "$name/struck"
+            tar czf "$name.tar.gz" "$name"
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.tag }}-linux
+          path: "*.tar.gz"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: llvm-text
+          path: llvm/
+
+  other:
     name: Build (${{ matrix.target }})
+    needs: linux
     runs-on: ${{ matrix.host }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - host: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            archive: tar.gz
-            builder: struck
-          - host: windows-latest
-            target: x86_64-pc-windows-msvc
-            archive: zip
-            builder: rust
           - host: macos-latest
             target: aarch64-apple-darwin
+            exe: ""
             archive: tar.gz
-            builder: rust
-          - host: macos-latest
-            target: x86_64-apple-darwin
-            archive: tar.gz
-            builder: rust
+          - host: windows-latest
+            target: x86_64-pc-windows-msvc
+            exe: .exe
+            archive: zip
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag }}
-      # rust-toolchain.toml names the version; the target is added to it.
-      - name: Install the pinned Rust
+      - uses: actions/download-artifact@v8
+        with:
+          name: llvm-text
+          path: llvm
+      - name: Install clang (macOS)
+        if: runner.os == 'macOS'
         run: |
-          rustup toolchain install
-          rustup target add ${{ matrix.target }}
-      - name: Build with Rust
-        if: matrix.builder == 'rust'
-        run: cargo build --release --locked --bin struck --target ${{ matrix.target }}
-      - name: Install clang
-        if: matrix.builder == 'struck'
-        run: |
-          wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
-          sudo bash /tmp/llvm.sh 23
-          echo "/usr/lib/llvm-23/bin" >> "$GITHUB_PATH"
-      # Stage 1 comes from the Rust compiler of the tag; stages 2 and 3 must
-      # be the same bytes, and stage 2 is the release.
-      - name: Build with the compiler itself
-        if: matrix.builder == 'struck'
-        run: |
-          scripts/fixed-point.sh
-          mkdir -p target/${{ matrix.target }}/release
-          cp target/fixed/stage2 target/${{ matrix.target }}/release/struck
+          brew install llvm
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+      - name: Install clang (Windows)
+        if: runner.os == 'Windows'
+        run: choco install llvm -y --no-progress
+      - name: Build the three stages
+        run: scripts/fixed-point.sh --from-ll "llvm/${{ matrix.target }}.ll"
       - name: Package
-        shell: bash
         env:
           TAG: ${{ inputs.tag }}
         run: |
@@ -80,11 +118,10 @@ jobs:
           name="struck-v${VERSION}-${{ matrix.target }}"
           mkdir "$name"
           cp README.md LICENSE "$name/"
+          cp "target/fixed/stage2${{ matrix.exe }}" "$name/struck${{ matrix.exe }}"
           if [ "${{ matrix.archive }}" = zip ]; then
-            cp "target/${{ matrix.target }}/release/struck.exe" "$name/"
             7z a "$name.zip" "$name" > /dev/null
           else
-            cp "target/${{ matrix.target }}/release/struck" "$name/"
             tar czf "$name.tar.gz" "$name"
           fi
           echo "ARCHIVE=$name.${{ matrix.archive }}" >> "$GITHUB_ENV"
@@ -95,7 +132,7 @@ jobs:
 
   attach:
     name: Attach to the release
-    needs: build
+    needs: [linux, other]
     runs-on: ubuntu-latest
     steps:
       # Only this release's archives: the run holds the extension's package

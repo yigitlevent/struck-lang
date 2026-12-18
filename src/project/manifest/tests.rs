@@ -421,13 +421,14 @@ fn accepts_the_manifest_schema_fields_matching_the_parser() {
         strings(&properties["kind"]["enum"]) == sorted(&["binary", "library"]),
         "the kinds {properties}"
     );
-    let mut triples = crate::target::supported_triples()
-        .iter()
-        .map(|triple| triple.to_string())
-        .collect::<Vec<_>>();
-    triples.sort();
+    // The schema's targets are the Struck compiler's table, which has the
+    // macOS entry this one lacks (04 §11.01.01): each of this table's
+    // triples is there.
+    let listed = strings(&properties["target"]["enum"]);
     assert!(
-        strings(&properties["target"]["enum"]) == triples,
+        crate::target::supported_triples()
+            .iter()
+            .all(|triple| listed.iter().any(|name| name == triple)),
         "the target table {properties}"
     );
     // `stl` is `"default"` or a list of layers; `core` may be listed.

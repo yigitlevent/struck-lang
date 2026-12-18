@@ -221,7 +221,7 @@ let buildOn(root: String, move project: Project, request: Request): Outcome {
 
   let mut options = BuildOptions.forMode(request.mode);
   options.target = chosen.clone();
-  options.output = if (emit == Emit.Exe) { NativeOutput.Executable } else { NativeOutput.Object };
+  options.output = if (emit == Emit.Obj) { NativeOutput.Object } else { NativeOutput.Executable };
   options.link = Link { files: request.link.clone(); libraries: request.libraries.clone() };
   options.standalone = true;
 
@@ -238,13 +238,20 @@ let buildOn(root: String, move project: Project, request: Request): Outcome {
     if (emit == Emit.Obj) {
       file = "{name}.o";
     }
+    else if (emit == Emit.Ll) {
+      file = "{name}.ll";
+    }
+    else if (chosen.triple.contains("-windows-")) {
+      // A Windows program is `<name>.exe` (05 §14.01.05).
+      file = "{name}.exe";
+    }
 
     artifact = joinPath(joinPath(joinPath(joinPath(root, outDir()), chosen.triple), profile), file);
   }
 
   let mut entry: Option<String> = Option.None;
 
-  if (emit == Emit.Exe) {
+  if (emit != Emit.Obj) {
     entry = Option.Some { value: String.from("main") };
   }
 
@@ -255,6 +262,11 @@ let buildOn(root: String, move project: Project, request: Request): Outcome {
   }
 
   let ir = Result.unwrap(move built);
+
+  if (emit == Emit.Ll) {
+    return writeLl(diagnostics, ir.text, artifact);
+  }
+
   let stampPath = stampFile(artifact);
   let stamped = stampText(ir.text, options, request.mode, emit, root);
   let mut current = false;
@@ -343,6 +355,29 @@ let withRootLinks(options: BuildOptions, root: str): BuildOptions {
 // The stamp next to `artifact`: `demo` gives `demo.stamp`.
 let stampFile(artifact: str): String { return "{artifact}.stamp"; }
 
+// Writes the LLVM text `text` to `artifact`, its folder made first.
+let writeLl(diagnostics: Vec<Diagnostic>, text: str, artifact: str): Outcome {
+  let folder = parentOf(artifact);
+
+  if (String.len(folder) > 0) {
+    if (Directory.create(folder) is .Err(error)) {
+      return outcomeFailed(diagnostics, oneError("couldn't create `{folder}`: {ioMessage(error)}"));
+    }
+  }
+
+  if (File.writeText(artifact, text) is .Err(error)) {
+    return outcomeFailed(diagnostics, oneError("couldn't write `{artifact}`: {ioMessage(error)}"));
+  }
+
+  return Outcome {
+    diagnostics: diagnostics.clone();
+    errors: Vec.new();
+    artifact: Option.Some { value: String.from(artifact) };
+    rebuilt: true;
+    note: Option.None;
+  };
+}
+
 // The stamp of a build: one `key value` line each, the inputs `clang` reads
 // folded into one hash.
 let stampText(ir: str, options: BuildOptions, mode: NativeMode, emit: Emit, root: str): String {
@@ -364,7 +399,11 @@ let stampText(ir: str, options: BuildOptions, mode: NativeMode, emit: Emit, root
     hash.add(libraryBytes);
   }
 
-  let kind = if (emit == Emit.Exe) { "exe" } else { "obj" };
+  let kind = match (emit) {
+    | Exe => { "exe" }
+    | Obj => { "obj" }
+    | Ll  => { "ll" }
+  };
   // `clang`'s own version line: a new `clang` rebuilds too.
   let clang = clangVersion();
   let digest = hexSixteen(hash.value);
