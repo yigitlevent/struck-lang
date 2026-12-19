@@ -5,7 +5,7 @@ import ownership:borrow_ops(borrowOperand);
 import ownership:build(bothSides, boxArguments, branchValues, callParts, holdsArena, ownershipSide, partialArguments, typeHoldsReference, withoutTurbofish);
 import ownership:build:calls(isTemporary);
 import project:prelude(preludeModule);
-import typecheck(isPreludeType, unwrapReferenceType);
+import typecheck(isPreludeType, sourceType, unwrapReferenceType);
 import typecheck:generics(holdsBorrow);
 
 
@@ -23,6 +23,108 @@ let isScalar(ty: Type): bool {
     || ty is Float { bits: _ }
     || ty is .Isize
     || ty is .Usize;
+}
+
+// The message of a view of a temporary that outlives its statement (02 §06.05
+// rule 3).
+export let temporaryMessage(typeName: str, keeper: str): String {
+  return "the `{typeName}` this borrows is destroyed at the end of the statement, but {keeper}";
+}
+
+// The type of a temporary as source writes it, with no default allocator
+// (`String`, not `core:String<core:Global>`).
+export let temporaryTypeName(ty: Type): String {
+  let written = Option.unwrapOr(sourceType(ty), String.from("value"));
+  let unwrapped = written.replace(", Global>", ">");
+  return unwrapped.replace("<Global>", "");
+}
+
+// Whether the receiver chain of the call `expression` starts with the node
+// `node`: `make().trim().trim()` starts with `make()`, so it is evaluated
+// first and naming it before the statement changes nothing.
+let startsChain(expression: Expression, node: NodeId): bool {
+  let .Some { value: parts } = callParts(expression) else { return false; };
+  let (callee, _) = parts;
+  let kind: View<ExpressionKind> = callee.kind;
+
+  if (kind is Field { value: receiver, name: _ }) {
+    if (receiver.id == node) {
+      return true;
+    }
+
+    return startsChain(receiver, node);
+  }
+
+  return false;
+}
+
+// The repair of a view of a temporary a name keeps: the temporary is bound to
+// a fresh name in a `let` before `statement`, and the statement names it.
+let nameTheTemporary(module: ResolvedModule, temporary: Span, statement: Span): Option<Repair> {
+  let .Some { value: written } = module.source.slice(temporary) else { return Option.None; };
+
+  let .Some { value: before } = module.source.slice(Span { start: 0; end: statement.start }) else {
+    return Option.None;
+  };
+
+  let mut lineStart = String.len(before);
+  let mut onLine = true;
+
+  while (onLine && lineStart > 0) {
+    if (String.byteAt(before, lineStart - 1) == 10) {
+      onLine = false;
+    }
+    else {
+      lineStart = lineStart - 1;
+    }
+  }
+
+  let lineSpan = Span { start: u32.fromLossy(lineStart); end: statement.start };
+  let .Some { value: indent } = module.source.slice(lineSpan) else { return Option.None; };
+  let mut blank = true;
+
+  for (let byte in String.bytes(indent)) {
+    if (byte != 32 && byte != 9) {
+      blank = false;
+    }
+  }
+
+  let name = freshName(module.source.text());
+  let mut separator = String.from(" ");
+
+  if (blank) {
+    separator = "\n{indent}";
+  }
+
+  let inserted = "let {name} = {written};{separator}";
+
+  let insertion = TextEdit {
+    range: module.source.range(Span { start: statement.start; end: statement.start });
+    replacement: inserted;
+  };
+
+  let replacement = TextEdit { range: module.source.range(temporary); replacement: name.clone() };
+
+  let label = "bind the temporary to `{name}` first";
+
+  return Option.Some(Repair {
+    label: label;
+    certainty: RepairCertainty.Proven;
+    edits: Vec.from([insertion, replacement]);
+  });
+}
+
+// `text`, or `text2`, `text3`, … when the source already has that word.
+let freshName(source: str): String {
+  let mut name = String.from("text");
+  let mut next: u32 = 2;
+
+  while (source.contains(name)) {
+    name = "text{next}";
+    next = next + 1;
+  }
+
+  return name;
 }
 
 // Whether `expression` is a lambda.
@@ -344,7 +446,7 @@ impl CfgBuilder = {
   // unless `value` keeps them (`r = &r.inner`) or another live reference still
   // holds them. What `r` may hold stays the union over every path, so a later
   // alias or `return r` is checked against all of it.
-  let reassignReference(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, target: Expression, value: Expression): unit {
+  let reassignReference(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, target: Expression, value: Expression, statement: Span): unit {
     let kind: View<ExpressionKind> = target.kind;
     let mut local: Option<Place> = Option.None;
     let mut stored = kind is Index { value: _, index: _ };
@@ -431,7 +533,13 @@ impl CfgBuilder = {
     if (call) {
       this.viewedTemporary = Option.None;
       this.borrowFromCallResult(context, project, types, value, owner);
-      this.reportViewedTemporary(context, project, types, module, value);
+      let mut keeper = String.from("the reference keeps the borrow");
+
+      if (module.source.slice(target.span) is .Some(written)) {
+        keeper = "`{written}` keeps the borrow";
+      }
+
+      this.reportViewedTemporary(context, project, types, module, value, keeper, statement);
     }
     else if (borrowed is .Some(entry)) {
       let (place, mutable, via) = entry.clone();
@@ -1123,18 +1231,7 @@ impl CfgBuilder = {
           }
         }
         else if (isTemporary(operand) && !this.isGlobalValue(context, project, types, operand) && !this.isStaticTextThrough(types, operand)) {
-          // A scalar is viewed only by a view of its own type.
-          let mut scalar: Option<Type> = Option.None;
-
-          if (this.ty(context, operand) is .Some(ty)) {
-            if (isScalar(ty.clone())) {
-              scalar = Option.Some(ty.clone());
-            }
-          }
-
-          if (Option.isNone(this.viewedTemporary)) {
-            this.viewedTemporary = Option.Some((range, scalar));
-          }
+          this.noteViewedTemporary(context, operand, argument, false);
         }
       }
 
@@ -1186,25 +1283,82 @@ impl CfgBuilder = {
         this.bindLoan(owner, place.clone(), mutable, move range, through.clone());
       }
     }
+    else if (this.isOwnedTemporary(context, project, types, receiver)) {
+      this.noteViewedTemporary(context, receiver, receiver, true);
+    }
+    else if (isTemporary(receiver) && Option.isSome(callParts(receiver)) && this.isReference(context, receiver)) {
+      // `make().trim().trim()`: the inner result's own sources.
+      this.borrowFromCallResult(context, project, types, receiver, owner);
+    }
+  }
+
+  // Whether `expression` is a value made by the expression itself that
+  // nothing owns and that is no view: a call's `String`, a literal's
+  // record (02 §06.05 rule 3).
+  let isOwnedTemporary(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, expression: Expression): bool {
+    return
+      isTemporary(expression)
+      && !this.isReference(context, expression)
+      && !this.isGlobalValue(context, project, types, expression)
+      && !this.isStaticTextThrough(types, expression);
+  }
+
+  // Notes a value made for a call whose result a name keeps (02 §06.05
+  // rule 3); the first one found is reported by `reportViewedTemporary`.
+  // A scalar is viewed only by a view of its own type.
+  let noteViewedTemporary(mut this, context: OwnershipContext, operand: Expression, at: Expression, receiver: bool): unit {
+    if (Option.isSome(this.viewedTemporary)) {
+      return;
+    }
+
+    let mut scalar: Option<Type> = Option.None;
+    let mut typeName = String.from("value");
+
+    if (this.ty(context, operand) is .Some(ty)) {
+      if (isScalar(ty.clone())) {
+        scalar = Option.Some(ty.clone());
+      }
+
+      typeName = temporaryTypeName(ty.clone());
+    }
+
+    this.viewedTemporary = Option.Some(ViewedTemporary {
+      node: operand.id;
+      span: at.span;
+      typeName: typeName;
+      scalar: scalar;
+      receiver: receiver;
+    });
   }
 
   // Reports a value made for a call that a kept result views, and forgets one
-  // a temporary result views (02 §06.05 rule 3).
-  let reportViewedTemporary(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, call: Expression): unit {
+  // a temporary result views (02 §06.05 rule 3). `keeper` says what keeps the
+  // result; `statement` is the statement that does.
+  let reportViewedTemporary(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, call: Expression, keeper: str, statement: Span): unit {
     let taken = Mem.replace(mut this.viewedTemporary, Option.None);
     let .Some { value: entry } = taken else { return; };
-    let (range, scalar) = entry;
-    let mut views = Option.isNone(scalar);
+    let mut views = Option.isNone(entry.scalar);
 
     if (!views) {
       if (this.ty(context, call) is .Some(ty)) {
-        views = Option.Some(unwrapReferenceType(ty.clone())) == scalar;
+        views = Option.Some(unwrapReferenceType(ty.clone())) == entry.scalar;
       }
     }
 
-    if (views) {
-      this.report("O0004", "this value is made for the call and destroyed at the end of the statement, while the result kept here still views it: give it a name first", move range);
+    if (!views) {
+      return;
     }
+
+    let message = temporaryMessage(entry.typeName, keeper);
+    let mut diagnostic = Diagnostic.error("O0025", move message, module.source.range(entry.span));
+
+    if (entry.receiver && startsChain(call, entry.node)) {
+      if (nameTheTemporary(module, entry.span, statement) is .Some(repair)) {
+        Vec.push(mut diagnostic.repairs, repair.clone());
+      }
+    }
+
+    Vec.push(mut this.diagnostics, move diagnostic);
   }
 
   // Whether `expression` is static text: a string literal, a string literal

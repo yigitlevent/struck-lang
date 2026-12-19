@@ -745,7 +745,7 @@ test "rejectsKeepingAViewOfAValueMadeForTheCall" {
   ];
 
   for (let source in cases) {
-    assert(countCode(checkSource("type P = \{ x: i32; }", source), "O0004") == 1);
+    assert(countCode(checkSource("type P = \{ x: i32; }", source), "O0025") == 1);
   }
 }
 
@@ -765,5 +765,72 @@ test "acceptsATemporaryGivenToAFunctionReturningStaticText" {
 
 test "rejectsATemporaryKeptThroughAFunctionThatMayReturnIt" {
   let source = "let pick(s: str, short: bool): str \{ return if (short) \{ \"x\" } else \{ s }; } let main() \{ let n = 3; let word = pick(\"n\{n}\", false); print(word); }";
-  assert(checkCodes("", source) == "O0004");
+  assert(checkCodes("", source) == "O0025");
+}
+
+// The receiver of a method is a value made for the call too (02 §06.05
+// rule 3): a view of it can't outlive its statement, whether a `let`
+// keeps it, an assignment stores it, or the function returns it.
+test "rejectsKeepingAViewOfATemporaryReceiver" {
+  let cases: Array<str, 7> = [
+    "let main(): i32 \{ let plain = String.from(\"  x  \").trim(); print(plain); return 0; }",
+    "let make(): String \{ return String.from(\" a \"); } let main(): i32 \{ let again = make().trim().trim(); print(again); return 0; }",
+    "let main(): i32 \{ let s = String.from(\"a\"); let mut w = s.trim(); w = String.from(\" x \").trim(); print(w); return 0; }",
+    "let main(): i32 \{ let mut w = \"a\"; w = String.from(\" x \").trim(); print(w); return 0; }",
+    "let first(): str \{ return String.from(\" x \").trim(); }",
+    "let make(): String \{ return String.from(\" a \"); } let first(): str \{ return make().trim().trim(); }",
+    "let main(): i32 \{ let plain: str = String.from(\" x \").trimStart(); print(plain); return 0; }",
+  ];
+
+  for (let source in cases) {
+    assert(checkCodes("", source) == "O0025");
+  }
+}
+
+test "namesTheTemporaryAndTheNameThatKeepsItsView" {
+  let diagnostics = checkSource("", "let main(): i32 \{ let plain = String.from(\"  x  \").trim(); print(plain); return 0; }");
+  assert(Vec.len(diagnostics) == 1);
+
+  assert(diagnostics[0].message
+    == "the `String` this borrows is destroyed at the end of the statement, but `plain` keeps the borrow");
+}
+
+test "acceptsAViewOfATemporaryReceiverUsedInItsStatement" {
+  let source = "let make(): String \{ return String.from(\" a \"); } let size(text: str): usize \{ return String.len(text); } let main(): i32 \{ print(String.from(\"x\").trim()); if (make().trim() == \"a\") \{ print(\"y\"); } let n = String.len(String.from(\"abc\").trim()); let owned = String.from(String.from(\" abc \").trim()); let counted = size(make().trim().trim()); let kept = make(); let plain = kept.trim(); print(\"\{n} \{owned} \{counted} \{plain}\"); return 0; }";
+  assert(checkCodes("", source) == "");
+}
+
+test "acceptsAReceiverThatIsNamedStaticOrKept" {
+  let source = "let GREETING = String.from(\" hi \"); let first(text: str): str \{ return text.trim(); } let main(): i32 \{ let literal = \" x \".trim(); let global = GREETING.trim(); let s = String.from(\" a \"); let view = s.trim().trim(); print(\"\{literal} \{global} \{view} \{first(s)}\"); return 0; }";
+  assert(checkCodes("", source) == "");
+}
+
+// The repair binds the temporary to a name before the statement, and the
+// statement then names it.
+test "repairsAKeptViewOfATemporaryByNamingIt" {
+  let source = "let main(): i32 \{\n  let plain = String.from(\" x \").trim();\n  print(plain);\n  return 0;\n}";
+  let diagnostics = checkSource("", source);
+  assert(Vec.len(diagnostics) == 1);
+  assert(Vec.len(diagnostics[0].repairs) == 1);
+  assert(diagnostics[0].repairs[0].certainty == RepairCertainty.Proven);
+  assert(Vec.len(diagnostics[0].repairs[0].edits) == 2);
+  assert(diagnostics[0].repairs[0].edits[0].replacement == "let text = String.from(\" x \");\n  ");
+  assert(diagnostics[0].repairs[0].edits[1].replacement == "text");
+
+  let repaired = "let main(): i32 \{\n  let text = String.from(\" x \");\n  let plain = text.trim();\n  print(plain);\n  return 0;\n}";
+  assert(checkCodes("", repaired) == "");
+}
+
+test "repairsWithANameTheSourceDoesNotUse" {
+  let source = "let main(): i32 \{\n  let text = 1;\n  let plain = String.from(\" x \").trim();\n  print(plain);\n  return text;\n}";
+  let diagnostics = checkSource("", source);
+  assert(Vec.len(diagnostics) == 1);
+  assert(diagnostics[0].repairs[0].edits[0].replacement == "let text2 = String.from(\" x \");\n  ");
+  assert(diagnostics[0].repairs[0].edits[1].replacement == "text2");
+}
+
+test "givesNoRepairWhereNamingTheTemporaryDoesNotHelp" {
+  let diagnostics = checkSource("", "let first(): str \{ return String.from(\" x \").trim(); }");
+  assert(Vec.len(diagnostics) == 1);
+  assert(Vec.len(diagnostics[0].repairs) == 0);
 }
