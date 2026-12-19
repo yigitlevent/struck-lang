@@ -1,0 +1,120 @@
+import driver(checkProject);
+import driver:test_helpers(mainRoot);
+import native(build, clangAvailable, runGiven);
+import native:test_helpers(compareProject);
+import project:scan(loadProject);
+
+
+// Whether `did` is a return of `value`.
+let returned(did: Did, value: str): bool {
+  if (did is .Returned(got)) {
+    return got == value;
+  }
+
+  return false;
+}
+
+// The text of the file `path` below `dir`, or empty when there is none.
+let textOf(dir: str, path: str): String {
+  let full = Path.of(dir).join(path).text;
+  return Result.unwrapOr(File.readText(full), String.new());
+}
+
+// The text of the field `key` of the object `json`.
+let textField(json: Json, key: str): Option<String> {
+  if (json.get(key) is .Some(field)) {
+    if (field.asText() is .Some(text)) {
+      return Option.Some { value: String.from(text) };
+    }
+  }
+
+  return Option.None;
+}
+
+// What the fixture `fixture` of the manifest gives natively at `-O2` with
+// each worker count, and the comparison of the interpreter and the build,
+// as the failures found: empty when it returns `returns` every time.
+let parallelFailures(fixture: Json, root: str, expected: str): Vec<String> {
+  let mut failures: Vec<String> = Vec.new();
+  let id = Option.unwrapOr(textField(fixture, "id"), String.from("?"));
+  let source = Option.unwrapOr(textField(fixture, "source"), String.new());
+  let trimmed = source.replace("tests/fixtures/conformance/", "").replace("/src/main.sr", "");
+  let dir = Path.of(root).join(trimmed).text;
+  let project = mainRoot(textOf(dir, "types/main.srd"), textOf(dir, "src/main.sr"));
+
+  let compared = compareProject(project);
+
+  if (compared is .Some((did, _))) {
+    if (!returned(did, expected)) {
+      Vec.push(mut failures, "{id}: the comparison did not return {expected}");
+    }
+  }
+
+  let exe = Path.of(project).join("program").text;
+  let loaded = Result.expect(loadProject(project), "the project loads");
+  let checked = checkProject(move loaded);
+  let built = build(checked, "main", "-O2", Passes.forLevel("-O2"), Link.empty(), exe);
+
+  if (built is .Err(error)) {
+    Vec.push(mut failures, "{id}: {error.text()}");
+    return failures;
+  }
+
+  let counts: Array<usize, 3> = [1, 2, 8];
+
+  for (let workers in counts) {
+    let native = runGiven(exe, Option.None, Option.Some { value: workers }, ProcessInputs.empty());
+
+    if (native is .Ok(run)) {
+      if (run.returned() != Option.Some(String.from(expected))) {
+        Vec.push(mut failures, "{id} with {workers} workers: {run.stdout}");
+      }
+    }
+    else {
+      Vec.push(mut failures, "{id} with {workers} workers: does not run");
+    }
+  }
+
+  return failures;
+}
+
+// Each `parallel` run fixture: what it returns natively, at each level and
+// with each worker count, is its pinned value.
+test "acceptsEachParallelRunFixtureWithOneTwoAndEightWorkers" {
+  if (!clangAvailable()) {
+    return;
+  }
+
+  let root = "../tests/fixtures/conformance";
+  let manifest = Result.expect(Json.parse(textOf(root, "manifest.json")), "the manifest is JSON");
+  let projects = Option.expect(manifest.get("projects"), "the manifest lists projects");
+  let mut failures: Vec<String> = Vec.new();
+  let mut ran: usize = 0;
+  let mut index: usize = 0;
+
+  while (Option.isSome(projects.at(index))) {
+    let fixture: View<Json> = Option.unwrap(projects.at(index));
+    index = index + 1;
+    let concern = textField(fixture, "concern");
+    let mut pinned: Option<String> = Option.None;
+
+    if (fixture.get("run") is .Some(run)) {
+      pinned = textField(run, "returns");
+    }
+
+    if (concern == Option.Some(String.from("parallel")) && Option.isSome(pinned)) {
+      ran = ran + 1;
+
+      if (pinned is .Some(want)) {
+        let more = parallelFailures(fixture, root, want);
+
+        for (let failure in more) {
+          Vec.push(mut failures, failure.clone());
+        }
+      }
+    }
+  }
+
+  assert(Vec.len(failures) == 0);
+  assert(ran >= 3);
+}

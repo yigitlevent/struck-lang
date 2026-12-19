@@ -1,14 +1,19 @@
 // The checker's state before it starts (04 §11.01 "Type checker phases").
 
+import project:known(knownTable);
+
 impl Declarations = {
   let new(move symbols: OrderedMap<SymbolKey, ResolverSymbol>): Declarations {
     return Declarations {
       symbols: symbols;
       typeDefinitions: OrderedMap.new();
+      variantUnions: OrderedMap.new();
       aliases: OrderedMap.new();
       globalTypes: OrderedMap.new();
       globalMutability: OrderedMap.new();
       functions: Vec.new();
+      catalog: knownTable();
+      mutatingMethods: OrderedSet.new();
       destructorTargets: OrderedSet.new();
       genericFunctions: OrderedMap.new();
       declaredTypes: UnorderedMap.new();
@@ -17,6 +22,7 @@ impl Declarations = {
       associatedBindings: UnorderedMap.new();
       traitMethodTypes: UnorderedMap.new();
       implementations: OrderedSet.new();
+      implementationsByTrait: OrderedMap.new();
       manualCapabilities: OrderedMap.new();
       parameterBounds: UnorderedMap.new();
       impliedBounds: UnorderedMap.new();
@@ -43,8 +49,79 @@ impl Declarations = {
       inherited: OrderedMap.new();
       derivedParts: OrderedMap.new();
       nominalBases: OrderedMap.new();
-      derivedAssumed: RefCell.new(Vec.new());
     };
+  }
+
+  // The declarations for a worker thread that checks bodies (04 §11.01.03
+  // "Parallel checking"): everything but the symbols and the function
+  // entries, which no body reads. What a body adds to its copy stays there.
+  let forWorker(this): Declarations {
+    return Declarations {
+      symbols: OrderedMap.new();
+      typeDefinitions: this.typeDefinitions.clone();
+      variantUnions: this.variantUnions.clone();
+      aliases: this.aliases.clone();
+      globalTypes: this.globalTypes.clone();
+      globalMutability: this.globalMutability.clone();
+      functions: Vec.new();
+      catalog: knownTable();
+      mutatingMethods: this.mutatingMethods.clone();
+      destructorTargets: this.destructorTargets.clone();
+      genericFunctions: this.genericFunctions.clone();
+      declaredTypes: this.declaredTypes.clone();
+      traitDefinitions: this.traitDefinitions.clone();
+      dynTraits: this.dynTraits.clone();
+      associatedBindings: this.associatedBindings.clone();
+      traitMethodTypes: this.traitMethodTypes.clone();
+      implementations: this.implementations.clone();
+      implementationsByTrait: this.implementationsByTrait.clone();
+      manualCapabilities: this.manualCapabilities.clone();
+      parameterBounds: this.parameterBounds.clone();
+      impliedBounds: this.impliedBounds.clone();
+      methodNodeTypes: this.methodNodeTypes.clone();
+      methodOverloads: this.methodOverloads.clone();
+      methodReceivers: this.methodReceivers.clone();
+      implPatterns: this.implPatterns.clone();
+      implTraitArguments: this.implTraitArguments.clone();
+      copyTypes: this.copyTypes.clone();
+      unionCodes: this.unionCodes.clone();
+      declaredShapes: this.declaredShapes.clone();
+      fnBounds: this.fnBounds.clone();
+      implMethods: this.implMethods.clone();
+      implTargets: this.implTargets.clone();
+      invalidImpls: this.invalidImpls.clone();
+      whereBounds: this.whereBounds.clone();
+      genericNodes: this.genericNodes.clone();
+      inherited: this.inherited.clone();
+      derivedParts: this.derivedParts.clone();
+      nominalBases: this.nominalBases.clone();
+    };
+  }
+
+  let declareImplementation(mut this, move implementation: Implementation): unit {
+    let traitKey = implementation.traitKey.clone();
+    let stored = implementation.clone();
+
+    if (OrderedSet.insert(mut this.implementations, move implementation)) {
+      if (!OrderedMap.contains(this.implementationsByTrait, traitKey.clone())) {
+        OrderedMap.insert(mut this.implementationsByTrait, traitKey.clone(), Vec.new());
+      }
+
+      match (OrderedMap.getMut(mut this.implementationsByTrait, traitKey)) {
+        | Some { value: group } => { Vec.push(mut group, move stored); }
+        | None                  => {}
+      };
+    }
+  }
+
+  let pushFunction(mut this, move entry: FunctionEntry): unit {
+    if (entry.function.declaredReceiver() is .Some(mode)) {
+      if (mode is .Mutable) {
+        let _ = OrderedSet.insert(mut this.mutatingMethods, entry.key.clone());
+      }
+    }
+
+    Vec.push(mut this.functions, move entry);
   }
 }
 
@@ -83,6 +160,10 @@ impl InferenceState = {
       placeUse: Option.None;
       namesUnsized: false;
       expandingAliases: Vec.new();
+      sharedBelow: 0;
+      touched: false;
+      boundLog: Vec.new();
+      ownVariables: Vec.new();
     };
   }
 }

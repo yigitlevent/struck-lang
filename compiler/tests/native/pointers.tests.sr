@@ -1,0 +1,52 @@
+import driver:test_helpers(mainRoot, writeFile);
+import native(Link);
+import native:test_helpers(linked);
+
+
+// Raw pointers (02 §06.06) across the C bridge.
+
+// A C function gives a block of memory, null for none; the program walks
+// it with `offset`, writes through it and gives it back to C to free.
+test "acceptsACBufferThatTheProgramWalksAndFrees" {
+  let root = mainRoot("", "extern \"C\" \{\n            @effects(alloc) import let cMake(count: i32): Option<PointerMut<i32>>;\n            @effects() import let cNothing(): Option<Pointer<i32>>;\n            @effects() import let cFree(block: PointerMut<i32>): unit;\n        }\n        let main(): i32 \{\n            let mut total = 0;\n            unsafe \{\n                if (cMake(4) is .Some(block)) \{\n                    let mut i: isize = 0;\n                    while (i < 4) \{\n                        total = total + PointerMut.read(PointerMut.offset(block, i));\n                        i = i + 1;\n                    }\n                    PointerMut.write(PointerMut.offset(block, 3), 100);\n                    total = total + PointerMut.read(PointerMut.offset(block, 3));\n                    cFree(block);\n                }\n                if (cNothing() is .None) \{\n                    total = total + 1000;\n                }\n            }\n            return total;\n        }");
+  writeFile(root, "pointers.c", "#include <stdint.h>\n#include <stdlib.h>\nint32_t *cMake(int32_t count) \{\n  int32_t *block = malloc(sizeof(int32_t) * count);\n  for (int32_t i = 0; i < count; i++) block[i] = i + 1;\n  return block;\n}\nconst int32_t *cNothing(void) \{ return NULL; }\nvoid cFree(int32_t *block) \{ free(block); }\n");
+  let link = Link { files: Vec.from([String.from("{root}/pointers.c")]); libraries: Vec.new() };
+  let ran = linked(root, link);
+
+  if (Option.isSome(ran)) {
+    let result = Option.unwrap(move ran);
+
+    match (result) {
+      | .Ok { value: values } => {
+          // 1 + 2 + 3 + 4, then 100 written and read, then 1000 for the null.
+          assert(Vec.len(values) == 2 && values[0] == "1110" && values[1] == "1110");
+        }
+      | .Err { error: error } => {
+          panic("the linked build failed");
+        }
+    };
+  }
+}
+
+// C calls Struck functions that take and give `Option` of a pointer, as
+// one address with null for `None`.
+test "acceptsExportedFunctionsThatTakeAndGiveOptionalPointers" {
+  let root = mainRoot("", "extern \"C\" \{\n            export let firstOr(p: Option<Pointer<i32>>, fallback: i32): i32;\n            export let some(keep: bool, p: PointerMut<i32>): Option<PointerMut<i32>>;\n            @effects() import let cDrive(): i32;\n        }\n        let firstOr(p: Option<Pointer<i32>>, fallback: i32): i32 \{\n            unsafe \{\n                if (p is .Some(at)) \{ return Pointer.read(at); }\n            }\n            return fallback;\n        }\n        let some(keep: bool, p: PointerMut<i32>): Option<PointerMut<i32>> \{\n            if (keep) \{ return .Some(p); }\n            return .None;\n        }\n        let main(): i32 \{\n            unsafe \{ return cDrive(); }\n            return 0;\n        }");
+  writeFile(root, "drive.c", "#include <stdint.h>\n#include <stdbool.h>\n#include <stddef.h>\nint32_t firstOr(const int32_t *p, int32_t fallback);\nint32_t *some(bool keep, int32_t *p);\nint32_t cDrive(void) \{\n  int32_t x = 7;\n  int32_t total = firstOr(&x, 100) + firstOr(NULL, 100);\n  if (some(true, &x) == &x) total += 1000;\n  if (some(false, &x) == NULL) total += 10000;\n  return total;\n}\n");
+  let link = Link { files: Vec.from([String.from("{root}/drive.c")]); libraries: Vec.new() };
+  let ran = linked(root, link);
+
+  if (Option.isSome(ran)) {
+    let result = Option.unwrap(move ran);
+
+    match (result) {
+      | .Ok { value: values } => {
+          // 7 read through the pointer, 100 for null, then both results.
+          assert(Vec.len(values) == 2 && values[0] == "11107" && values[1] == "11107");
+        }
+      | .Err { error: error } => {
+          panic("the linked build failed");
+        }
+    };
+  }
+}

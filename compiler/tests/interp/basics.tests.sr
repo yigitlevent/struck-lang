@@ -1,4 +1,5 @@
 import driver:test_helpers(freshRoot, writeFile);
+import interp:run_pins(checkPinnedRun, runPinProblem);
 import interp:test_helpers(drops, returns, runMain);
 
 
@@ -21,6 +22,36 @@ let fixtureInputs(dir: str): Result<Option<RunInputs>, String> {
     | Err { error: _ } => {
         Result.Err { error: "{path}: not JSON" }
       }
+  };
+}
+
+// A run that returned `0` and did nothing else, but for what a test fills in.
+let plainRun(printed: Vec<String>, output: str, errors: Vec<String>, changed: Vec<(String, String)>): Run {
+  return Run {
+    outcome: InterpOutcome.Returned { value: String.from("0") };
+    report: Option.None;
+    destroyed: Vec.new();
+    printed: printed.clone();
+    output: String.from(output);
+    errors: errors.clone();
+    shortOfMemory: Option.None;
+    stepsLeft: Option.None;
+    changedFiles: changed.clone();
+  };
+}
+
+let pinOf(text: str): Json { return Result.expect(Json.parse(text), "the pin is JSON"); }
+
+// Whether the pin gives no problem for `run`.
+let pinHolds(pin: str, run: Run): bool {
+  return Option.isNone(checkPinnedRun("pin", pinOf(pin), run));
+}
+
+// Whether the pin's problem for `run` names `part`.
+let pinFailsOn(pin: str, run: Run, part: str): bool {
+  return match (checkPinnedRun("pin", pinOf(pin), run)) {
+    | Some { value } => { value.contains(part) }
+    | None           => { false }
   };
 }
 
@@ -90,18 +121,41 @@ test "rejectsRunInputsWithAnUnknownField" {
   assert(error.contains("inputs.json") && error.contains("unknown field `stdin`"));
 }
 
-// acceptsAnEmptyRunPinForBlessingToFill: not ported, it parses the Rust conformance sweep's `ExpectedRun` with serde, a helper with no Struck counterpart; the stage comparison covers the fixtures' runs.
+test "acceptsAnEmptyRunPinForBlessingToFill" {
+  assert(Option.isNone(runPinProblem("empty", pinOf("\{}"))));
+}
 
 test "acceptsAPipelineStageWhosePlaceholderTakesThePipedValue" {
   let got = returns("type Scale = \{ by: i32; }impl Scale = \{ let apply(this, a: i32, b: i32): i32; }", "impl Scale = \{ let apply(this, a, b) \{ return (a - b) * this.by; } }let sub(a: i32, b: i32): i32 \{ return a - b; }let main(): i32 \{let scale = Scale \{ by: 10; };let a = 3 |> sub(10, $);let b = 3 |> sub(10);let c = 2 |> scale.apply(5, $);return a * 100 + b + c;}");
   assert(got == "723");
 }
 
-// rejectsARunPinWithTheWrongPrintedMessages: not ported, it tests the Rust conformance sweep's `check_pinned_run` on serde pins, a helper with no Struck counterpart; the stage comparison covers the fixtures' runs.
+// A fixture whose `printed` pin differs from the run fails.
+test "rejectsARunPinWithTheWrongPrintedMessages" {
+  let run = plainRun(Vec.from([String.from("hello")]), "", Vec.new(), Vec.new());
+  assert(pinHolds("\{ \"returns\": \"0\", \"printed\": [\"hello\"] }", run));
+  assert(pinFailsOn("\{ \"returns\": \"0\", \"printed\": [\"bye\"] }", run, "printed"));
+}
 
-// rejectsARunPinWithTheWrongStandardOutputOrError: not ported, it tests the Rust conformance sweep's `check_pinned_run` on serde pins, a helper with no Struck counterpart; the stage comparison covers the fixtures' runs.
+// A fixture whose `output` or `errors` pin differs from the run fails:
+// standard output and standard error are pinned apart from `print`.
+test "rejectsARunPinWithTheWrongStandardOutputOrError" {
+  let run = plainRun(Vec.new(), "hi\n", Vec.from([String.from("bad input")]), Vec.new());
+  assert(pinHolds("\{ \"returns\": \"0\", \"output\": \"hi\\n\", \"errors\": [\"bad input\"] }", run));
+  assert(pinFailsOn("\{ \"returns\": \"0\", \"output\": \"hi\", \"errors\": [\"bad input\"] }", run, "standard output"));
+  assert(pinFailsOn("\{ \"returns\": \"0\", \"output\": \"hi\\n\", \"errors\": [] }", run, "standard error"));
+}
 
-// rejectsARunPinWithTheWrongChangedFiles: not ported, it tests the Rust conformance sweep's `check_pinned_run` on serde pins, a helper with no Struck counterpart; the stage comparison covers the fixtures' runs.
+// A fixture whose `changed_files` pin differs from the files the run made
+// or changed fails (04 §11.01.06 "Run inputs").
+test "rejectsARunPinWithTheWrongChangedFiles" {
+  let mut changed: Vec<(String, String)> = Vec.new();
+  Vec.push(mut changed, (String.from("out.txt"), String.from("done")));
+  let run = plainRun(Vec.new(), "", Vec.new(), changed);
+  assert(pinHolds("\{ \"returns\": \"0\", \"changed_files\": \{ \"out.txt\": \"done\" } }", run));
+  assert(pinFailsOn("\{ \"returns\": \"0\", \"changed_files\": \{ \"out.txt\": \"half\" } }", run, "changed files"));
+  assert(pinFailsOn("\{ \"returns\": \"0\", \"changed_files\": \{} }", run, "changed files"));
+}
 
 // A raw pointer is a place the interpreter made (02 §06.06): an address
 // from C can't reach it, because a foreign call doesn't run here.

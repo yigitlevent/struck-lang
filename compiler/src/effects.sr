@@ -231,47 +231,121 @@ impl EffectsState = {
 
   let solve(mut this, facts, project, types) {
     this.seedElementDrops(facts, project, types);
-    let mut changed = true;
+    let bodies = Vec.len(facts.bodies);
+    let units = solveOrder(facts);
+    let mut byFunction: Vec<Vec<usize>> = Vec.new();
+    let mut byClosure: Vec<Vec<usize>> = Vec.new();
 
-    while (changed) {
-      changed = false;
+    for (let function in facts.functions) {
+      Vec.push(mut byFunction, Vec.new());
+    }
+
+    for (let closure in facts.closures) {
+      Vec.push(mut byClosure, Vec.new());
+    }
+
+    for (let unit in units) {
+      if (unit < bodies) {
+        let body: View<EffectsBody> = facts.bodies[unit];
+        addFactDeps(mut byFunction, mut byClosure, facts, body.facts, unit);
+      }
+      else {
+        let closure: View<EffectsClosure> = facts.closures[unit - bodies];
+        addFactDeps(mut byFunction, mut byClosure, facts, closure.facts, unit);
+      }
+    }
+
+    // Each unit runs once, then again only when a function or closure it
+    // reads grew. What the dependencies can't name (the drops a projection
+    // instantiates) is caught by a round over every unit, repeated until
+    // none grows, so the result is the one a plain repeat gives.
+    let mut queued: Vec<bool> = Vec.new();
+    let mut queue: Vec<usize> = Vec.new();
+    let mut head: usize = 0;
+
+    for (let slot in 0..(bodies + Vec.len(facts.closures))) {
+      Vec.push(mut queued, false);
+    }
+
+    for (let unit in units) {
+      queued[unit] = true;
+      Vec.push(mut queue, unit);
+    }
+
+    let mut again = true;
+
+    while (again) {
+      while (head < Vec.len(queue)) {
+        let unit = queue[head];
+        head = head + 1;
+        queued[unit] = false;
+
+        if (this.evaluate(facts, project, types, unit)) {
+          enqueueDependents(facts, byFunction, byClosure, unit, mut queued, mut queue);
+        }
+      }
+
+      again = false;
+
+      for (let unit in units) {
+        if (this.evaluate(facts, project, types, unit)) {
+          again = true;
+          enqueueDependents(facts, byFunction, byClosure, unit, mut queued, mut queue);
+        }
+      }
+    }
+  }
+
+  // Works out one body (a unit below the bodies' count) or closure; whether
+  // what its callers read of it grew.
+  let evaluate(mut this, facts, project, types, unit) {
+    let bodies = Vec.len(facts.bodies);
+
+    if (unit < bodies) {
+      let body: View<EffectsBody> = facts.bodies[unit];
+
+      if (body.builtIn) {
+        return false;
+      }
 
       // A trait's default body is checked against its signature: only
       // whether it panics is found here.
-      for (let body in facts.bodies) {
-        if (body.member.default && !body.builtIn && !this.panics[body.function]) {
+      if (body.member.default) {
+        if (!this.panics[body.function]) {
           let sum = this.total(facts, project, types, body.module, body.facts);
 
           if (sum.effects.contains(Effect.Panic)) {
             this.panics[body.function] = true;
-            changed = true;
+            return true;
           }
         }
+
+        return false;
       }
 
       // Every other body's effects are computed (03 §09.03.01). A
       // compiler-implemented operation's body is a placeholder: its effects
       // are the stated ones.
-      for (let body in facts.bodies) {
-        if (!body.member.default && !body.builtIn) {
-          let sum = this.total(facts, project, types, body.module, body.facts);
-          this.computed[body.function] = true;
+      let sum = this.total(facts, project, types, body.module, body.facts);
+      let first = !this.computed[body.function];
+      this.computed[body.function] = true;
+      let mut grew = this.functions[body.function].add(sum);
 
-          if (this.functions[body.function].add(sum)) {
-            changed = true;
+      if (first) {
+        if (facts.functions[body.function].stated is .Some { value: stated }) {
+          if (!stated.isEmpty()) {
+            grew = true;
           }
         }
       }
 
-      for (let id in facts.closureOrder) {
-        let closure: View<EffectsClosure> = facts.closures[id];
-        let sum = this.total(facts, project, types, closure.node.module, closure.facts);
-
-        if (this.closures[id].add(sum)) {
-          changed = true;
-        }
-      }
+      return grew;
     }
+
+    let id = unit - bodies;
+    let closure: View<EffectsClosure> = facts.closures[id];
+    let sum = this.total(facts, project, types, closure.node.module, closure.facts);
+    return this.closures[id].add(sum);
   }
 
   let seedElementDrops(mut this, facts, project, types) {
@@ -378,6 +452,107 @@ impl EffectsState = {
     }
 
     return false;
+  }
+}
+
+// The units `solve` runs, in the order a round takes them: the trait default
+// bodies, the other bodies, then the closures the walk reached. A unit below
+// the bodies' count is a body; above it, the closure `unit` less that count.
+let solveOrder(facts: EffectsFacts): Vec<usize> {
+  let bodies = Vec.len(facts.bodies);
+  let mut units: Vec<usize> = Vec.new();
+  let mut at: usize = 0;
+
+  for (let body in facts.bodies) {
+    if (body.member.default && !body.builtIn) {
+      Vec.push(mut units, at);
+    }
+
+    at = at + 1;
+  }
+
+  at = 0;
+
+  for (let body in facts.bodies) {
+    if (!body.member.default && !body.builtIn) {
+      Vec.push(mut units, at);
+    }
+
+    at = at + 1;
+  }
+
+  for (let id in facts.closureOrder) {
+    Vec.push(mut units, bodies + id);
+  }
+
+  return units;
+}
+
+let pushUnit(mut list: Vec<usize>, unit: usize): unit {
+  let count = Vec.len(list);
+
+  if (count == 0 || list[count - 1] != unit) {
+    Vec.push(mut list, unit);
+  }
+}
+
+// `unit` reads the effects of `function`, and of the parts a derived method
+// gathers.
+let addFunctionDep(mut byFunction: Vec<Vec<usize>>, facts: EffectsFacts, function: usize, unit: usize): unit {
+  pushUnit(mut byFunction[function], unit);
+
+  for (let part in facts.functions[function].parts) {
+    addFunctionDep(mut byFunction, facts, part, unit);
+  }
+}
+
+// The functions and closures a body's or closure's facts read.
+let addFactDeps(mut byFunction: Vec<Vec<usize>>, mut byClosure: Vec<Vec<usize>>, facts: EffectsFacts, found: Vec<EffectsFact>, unit: usize): unit {
+  for (let fact in found) {
+    if (fact.function is .Some { value: function }) {
+      addFunctionDep(mut byFunction, facts, function, unit);
+    }
+
+    if (fact.closure is .Some { value: closure }) {
+      pushUnit(mut byClosure[closure], unit);
+    }
+
+    for (let argument in fact.arguments) {
+      if (argument.passed.closure is .Some { value: closure }) {
+        pushUnit(mut byClosure[closure], unit);
+      }
+
+      for (let method in argument.passed.methods) {
+        addFunctionDep(mut byFunction, facts, method, unit);
+      }
+
+      let drops: View<DropSet> = facts.drops[argument.drops];
+
+      for (let destructor in OrderedSet.items(drops.destructors)) {
+        addFunctionDep(mut byFunction, facts, destructor, unit);
+      }
+    }
+  }
+}
+
+// Queues what read the function or closure `unit` works out.
+let enqueueDependents(facts: EffectsFacts, byFunction: Vec<Vec<usize>>, byClosure: Vec<Vec<usize>>, unit: usize, mut queued: Vec<bool>, mut queue: Vec<usize>): unit {
+  let bodies = Vec.len(facts.bodies);
+
+  if (unit < bodies) {
+    enqueueAll(byFunction[facts.bodies[unit].function], mut queued, mut queue);
+  }
+  else {
+    enqueueAll(byClosure[unit - bodies], mut queued, mut queue);
+  }
+}
+
+let enqueueAll(readers: Vec<usize>, mut queued: Vec<bool>, mut queue: Vec<usize>): unit {
+  for (let reader in readers) {
+    if (!queued[reader]) {
+      queued[reader] = true;
+      Vec.push(mut queue, reader);
+    }
   }
 }
 

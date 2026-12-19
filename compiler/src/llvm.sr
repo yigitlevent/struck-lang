@@ -1,6 +1,7 @@
 import ast(joinTexts);
 import ir:print(typeText);
 import llvm:types(asciiChar, bytesText, cExtension, cParams, cResult, cWord, firstFile, hexText, isMemory, isText, llvmType, paramType, quote, returnType);
+import llvm:parts(assembleParts);
 import project:prelude(preludeCodePath);
 import runtime(entryResult, panicValue);
 
@@ -33,14 +34,29 @@ import runtime(entryResult, panicValue);
 // (`src/main.sr:3:12`). The backend emits 64-bit code (lengths and `usize`
 // are `i64`), so a target with another pointer width is an error.
 export let emitFor(module: IrModule, entry: Option<String>, move locator: Locator, target: TargetEntry): Result<String, String> {
-  return emitRoots(module, entry, Vec.new(), move locator, target);
+  return emitWith(module, entry, move locator, target, true);
+}
+
+// `emitFor` with or without debug information (04 §11.02.04): without it
+// the text has no metadata, no `!dbg` and no `#dbg_declare`.
+export let emitWith(module: IrModule, entry: Option<String>, move locator: Locator, target: TargetEntry, debugInfo: bool): Result<String, String> {
+  let emitted = emitRoots(module, entry, Vec.new(), move locator, target, debugInfo, 0, 1) |> try;
+  return Result.Ok { value: emitted.text.clone() };
+}
+
+// `emitWith` for a program that may be compiled in parts: a module of at
+// least `splitBytes` of text, without debug information, comes as `parts`
+// (at most `most`) and `text` is empty (04 §11.02.01 "Compiling in parts").
+export let emitSplit(module: IrModule, entry: Option<String>, move locator: Locator, target: TargetEntry, debugInfo: bool, splitBytes: usize, most: usize): Result<Emitted, String> {
+  return emitRoots(module, entry, Vec.new(), move locator, target, debugInfo, splitBytes, most);
 }
 
 // `emitFor` of a test program (05 §13.08): its `struck_entry` runs
 // the test whose index the environment variable `STRUCK_TEST` holds,
 // and writes its result.
 export let emitTests(module: IrModule, tests: Vec<String>, move locator: Locator, target: TargetEntry): Result<String, String> {
-  return emitRoots(module, Option.None, tests, move locator, target);
+  let emitted = emitRoots(module, Option.None, tests, move locator, target, true, 0, 1) |> try;
+  return Result.Ok { value: emitted.text.clone() };
 }
 
 // The symbols of the functions called with the C ABI: the externs and the
@@ -100,7 +116,7 @@ let librarySymbols(module: IrModule): UnorderedSet<String> {
   return symbols;
 }
 
-let emitRoots(module: IrModule, entry: Option<String>, tests: Vec<String>, move locator: Locator, target: TargetEntry): Result<String, String> {
+let emitRoots(module: IrModule, entry: Option<String>, tests: Vec<String>, move locator: Locator, target: TargetEntry, debugInfo: bool, splitBytes: usize, most: usize): Result<Emitted, String> {
   if (target.pointerSize != 8) {
     let triple = target.triple.clone();
     let size = target.pointerSize;
@@ -123,10 +139,21 @@ let emitRoots(module: IrModule, entry: Option<String>, tests: Vec<String>, move 
     glue: UnorderedMap.new();
     pending: Vec.new();
     written: 0;
+    touched: Vec.new();
+    rowConstants: UnorderedMap.new();
+    unitStarts: Vec.new();
+    unitTouched: Vec.new();
+    unitDecls: Vec.new();
+    spots: Vec.new();
+    globalDecls: Vec.new();
+    withDebug: debugInfo;
     debug: Debug.new();
   };
 
-  emitter.debug.setUnit(firstFile(module));
+  if (debugInfo) {
+    emitter.debug.setUnit(firstFile(module));
+  }
+
   let mut body = String.new();
 
   // A vtable is its methods' addresses, in its `dyn` type's order, then
@@ -152,44 +179,64 @@ let emitRoots(module: IrModule, entry: Option<String>, tests: Vec<String>, move 
   String.push(mut body, "\n");
 
   if (entry is .Some(name)) {
+    emitter.unit(String.len(body), Vec.len(emitter.touched), String.new(), false);
     emitter.entry(module, name, "struck_entry", mut body) |> try;
   }
 
   if (Vec.len(tests) > 0) {
+    emitter.unit(String.len(body), Vec.len(emitter.touched), String.new(), false);
     emitter.tests(module, tests, mut body) |> try;
   }
 
   emitPending(mut emitter, module, mut body) |> try;
 
-  let mut out = String.new();
-  String.push(mut out, "; Struck native code\n");
+  let mut head = String.new();
+  String.push(mut head, "; Struck native code\n");
   let triple = target.triple.clone();
-  String.push(mut out, "target triple = \"{triple}\"\n\n");
-  String.push(mut out, "declare void @struck_abort(i32, ptr, ptr, i64, i64, i64) noreturn nounwind\n");
+  String.push(mut head, "target triple = \"{triple}\"\n\n");
+  String.push(mut head, "declare void @struck_abort(i32, ptr, ptr, i64, i64, i64) noreturn nounwind\n");
 
   if (UnorderedMap.contains(emitter.signatures, String.from(panicValue()))) {
-    String.push(mut out, "@struck_call_site = external thread_local global ptr\n");
+    String.push(mut head, "@struck_call_site = external thread_local global ptr\n");
   }
 
-  pushDeclarations(mut out);
+  pushDeclarations(mut head);
 
   for (let intrinsic in OrderedSet.items(emitter.intrinsics)) {
-    String.push(mut out, "{intrinsic}\n");
+    String.push(mut head, "{intrinsic}\n");
   }
 
   for (let item in module.externs) {
-    emitExtern(module, item, emitter.extendsNarrow, mut out) |> try;
+    emitExtern(module, item, emitter.extendsNarrow, mut head) |> try;
   }
 
-  String.push(mut out, "\n");
+  String.push(mut head, "\n");
+  let mut size = String.len(head) + String.len(body);
+
+  for (let constant in emitter.constants) {
+    size += String.len(constant) + 1;
+  }
+
+  let count = partCount(size, splitBytes, most);
+
+  if (count > 1 && !debugInfo && Vec.len(emitter.unitStarts) >= count * 2) {
+    let parts = assembleParts(emitter, head, body, count);
+    return Result.Ok { value: Emitted { text: String.new(); parts: parts } };
+  }
+
+  let mut out = head;
 
   for (let constant in emitter.constants) {
     String.push(mut out, "{constant}\n");
   }
 
   String.push(mut out, body);
-  emitter.debug.write(mut out);
-  return Result.Ok { value: out };
+
+  if (debugInfo) {
+    emitter.debug.write(mut out);
+  }
+
+  return Result.Ok { value: Emitted { text: out; parts: Vec.new() } };
 }
 
 // The `vtable.<index>` constant of the module's vtable `index`.
@@ -216,7 +263,9 @@ let emitVtable(mut emitter: Emitter, module: IrModule, index: usize, mut body: S
   let count = Vec.len(methods);
   let size = layout.size;
   let align = layout.align;
-  String.push(mut body, "@\"vtable.{index}\" = internal constant \{ [{count} x ptr], ptr, i64, i64 } \{ [{count} x ptr] [{joined}], ptr {dropSlot}, i64 {size}, i64 {align} }\n");
+  let kindAndType = "constant \{ [{count} x ptr], ptr, i64, i64 }";
+  let rest = " \{ [{count} x ptr] [{joined}], ptr {dropSlot}, i64 {size}, i64 {align} }";
+  pushGlobal(mut emitter, mut body, "\"vtable.{index}\"", true, kindAndType, rest);
   return Result.Ok { value: () };
 }
 
@@ -236,7 +285,7 @@ let emitGlobal(mut emitter: Emitter, module: IrModule, global: IrGlobal, mut bod
       let symbol = quote(global.symbol);
       let length = Vec.len(value);
       let text = bytesText(value);
-      String.push(mut body, "@{symbol} = internal constant [{length} x i8] {text}, align 1\n");
+      pushGlobal(mut emitter, mut body, symbol, true, "constant [{length} x i8]", " {text}, align 1");
       return Result.Ok { value: () };
     }
   }
@@ -246,7 +295,7 @@ let emitGlobal(mut emitter: Emitter, module: IrModule, global: IrGlobal, mut bod
     let symbol = quote(global.symbol);
     let size = layout.size;
     let align = layout.align;
-    String.push(mut body, "@{symbol} = internal global [{size} x i8] zeroinitializer, align {align}\n");
+    pushGlobal(mut emitter, mut body, symbol, true, "global [{size} x i8]", " zeroinitializer, align {align}");
     return Result.Ok { value: () };
   }
 
@@ -255,7 +304,9 @@ let emitGlobal(mut emitter: Emitter, module: IrModule, global: IrGlobal, mut bod
 
   if (global.linkage == Linkage.Import) {
     // Another object defines it (04 §12.05).
-    String.push(mut body, "@{symbol} = external global {ty}\n");
+    let line = "@{symbol} = external global {ty}";
+    String.push(mut body, "{line}\n");
+    Vec.push(mut emitter.globalDecls, move line);
     return Result.Ok { value: () };
   }
 
@@ -265,14 +316,29 @@ let emitGlobal(mut emitter: Emitter, module: IrModule, global: IrGlobal, mut bod
     value = emitter.constant(constant) |> try;
   }
 
-  let mut linkage = String.from("internal ");
+  let internal = global.linkage != Linkage.Export;
+  pushGlobal(mut emitter, mut body, symbol, internal, "{kind} {ty}", " {value}");
+  return Result.Ok { value: () };
+}
 
-  if (global.linkage == Linkage.Export) {
-    linkage = String.new();
+// Writes the line of the global `symbol`: `kindAndType` (`constant [3 x i8]`)
+// and `rest` (its value) around the linkage. An internal one is the word
+// `internal` that a part rewrites to `hidden`; `globalDecls` keeps what the
+// other parts declare it with (04 §11.02.01 "Compiling in parts").
+let pushGlobal(mut emitter: Emitter, mut body: String, symbol: str, internal: bool, kindAndType: str, rest: str): unit {
+  String.push(mut body, "@{symbol} = ");
+  let mut word = String.new();
+
+  if (internal) {
+    Vec.push(mut emitter.spots, String.len(body));
+    word = String.from("hidden ");
+    String.push(mut body, "internal ");
   }
 
-  String.push(mut body, "@{symbol} = {linkage}{kind} {ty} {value}\n");
-  return Result.Ok { value: () };
+  String.push(mut body, kindAndType);
+  String.push(mut body, rest);
+  String.push(mut body, "\n");
+  Vec.push(mut emitter.globalDecls, "@{symbol} = external {word}{kindAndType}");
 }
 
 // The routines queued by the code written so far, and by themselves.
@@ -282,6 +348,8 @@ let emitPending(mut emitter: Emitter, module: IrModule, mut body: String): Resul
     emitter.written += 1;
     let (kind, ty, symbol) = queued;
     String.push(mut body, "\n");
+    let quoted = quote(symbol);
+    emitter.unit(String.len(body), Vec.len(emitter.touched), "declare hidden void @{quoted}(ptr %p)", true);
 
     if (kind is .Show) {
       emitter.showGlue(module, ty, symbol, mut body) |> try;
@@ -727,13 +795,19 @@ let emitBlock(mut emitter: Emitter, module: IrModule, function: IrFunction, mut 
   f.body.label("bb{index}");
 
   for (let statement in block.statements) {
-    let node = locationNode(mut emitter, module, function, scope, statement.loc);
-    f.body.dbg = Option.Some { value: node };
+    if (emitter.withDebug) {
+      let node = locationNode(mut emitter, module, function, scope, statement.loc);
+      f.body.dbg = Option.Some { value: node };
+    }
+
     emitStatement(mut emitter, module, function, mut f, statement) |> try;
   }
 
-  let node = locationNode(mut emitter, module, function, scope, block.terminator.loc);
-  f.body.dbg = Option.Some { value: node };
+  if (emitter.withDebug) {
+    let node = locationNode(mut emitter, module, function, scope, block.terminator.loc);
+    f.body.dbg = Option.Some { value: node };
+  }
+
   return f.terminator(mut emitter, module, function, block.terminator.kind, block.terminator.loc);
 }
 
@@ -746,10 +820,61 @@ let functionResult(emitter: Emitter, module: IrModule, function: IrFunction): Re
   return returnType(function.result);
 }
 
+// The linkage a part declares a function it doesn't define with.
+let declared(internal: bool): str {
+  if (internal) {
+    return "hidden ";
+  }
+
+  return "";
+}
+
+// How many parts a module of `size` bytes is written in: one when
+// `splitBytes` is 0 or the module is smaller, else one per half of
+// `splitBytes`, from 2 to `most`.
+let partCount(size: usize, splitBytes: usize, most: usize): usize {
+  if (splitBytes == 0 || size < splitBytes || most < 2) {
+    return 1;
+  }
+
+  let wanted = size / Math.max(splitBytes / 2, 1);
+
+  if (wanted > most) {
+    return most;
+  }
+
+  if (wanted < 2) {
+    return 2;
+  }
+
+  return wanted;
+}
+
 impl Emitter = {
+  // Records a unit the body text begins at `start`: where the parts may
+  // split. `declaration` is what a part that doesn't define the unit
+  // declares; an `internal` unit's define line is rewritten `hidden`.
+  let unit(mut this, start: usize, touched: usize, declaration: String, internal: bool): unit {
+    Vec.push(mut this.unitStarts, start);
+    Vec.push(mut this.unitTouched, touched);
+    Vec.push(mut this.unitDecls, declaration.clone());
+
+    if (internal) {
+      // The `internal` after `define `.
+      Vec.push(mut this.spots, start + 7);
+    }
+  }
+
   let function(mut this, module: IrModule, function: IrFunction, mut out: String): Result<unit, String> {
-    let scope = this.subprogram(module, function) |> try;
-    let entryNode = locationNumber(mut this, module, function, scope, function.loc);
+    let touchedBefore = Vec.len(this.touched);
+    let mut scope: usize = 0;
+    let mut entryNode = String.new();
+
+    if (this.withDebug) {
+      scope = this.subprogram(module, function) |> try;
+      entryNode = locationNumber(mut this, module, function, scope, function.loc);
+    }
+
     let mut f = FnEmitter { body: LlvmBody.new(); site: Option.None; inlinedAt: Option.None };
 
     if (UnorderedSet.contains(this.library, function.symbol.clone())) {
@@ -778,8 +903,10 @@ impl Emitter = {
     localSlots(mut this, module, function, mut start) |> try;
 
     // Each named local and parameter, for the debugger.
-    for (let index in 0..Vec.len(function.locals)) {
-      localDeclaration(mut this, module, function, scope, entryNode, index, mut start) |> try;
+    if (this.withDebug) {
+      for (let index in 0..Vec.len(function.locals)) {
+        localDeclaration(mut this, module, function, scope, entryNode, index, mut start) |> try;
+      }
     }
 
     for (let index in 0..usize.fromLossy(function.params)) {
@@ -799,7 +926,15 @@ impl Emitter = {
     let result = functionResult(this, module, function) |> try;
     let symbol = quote(function.symbol);
     let joined = joinTexts(params, ", ");
-    String.push(mut out, "define {linkage}{result} @{symbol}({joined}){attributes} !dbg !{scope} \{\n");
+    let internal = function.linkage != Linkage.Export;
+    this.unit(String.len(out), touchedBefore, "declare {declared(internal)}{result} @{symbol}({joined}){attributes}", internal);
+    let mut place = String.new();
+
+    if (this.withDebug) {
+      place = " !dbg !{scope}";
+    }
+
+    String.push(mut out, "define {linkage}{result} @{symbol}({joined}){attributes}{place} \{\n");
     String.push(mut out, "start:\n");
     String.push(mut out, start);
 

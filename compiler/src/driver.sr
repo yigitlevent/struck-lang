@@ -7,18 +7,19 @@
 
 import diagnostic(dropFollowOnErrors, sortDiagnostics);
 import effects(checkEffects);
-import ffi(validateFfiFor);
+import ffi(validateFfiWith);
 import layout(typeTable);
 import lexer(lex);
-import ownership(analyzeSafety);
+import ownership(analyzeSafetyWith);
+import progress(phaseEffects, phaseModel, phaseTypes);
 import parser(parse);
 import parser:nesting(nestingDiagnostics);
 import project:packages(isPackagePath);
-import resolver(resolve, resolveProject);
+import resolver(resolve, resolveProjectWith);
 import semantic(buildSemanticModel);
 import semantic:closures(captureCopyWarnings);
 import target(defaultTarget, target);
-import typecheck(checkTypes, typecheck);
+import typecheck(checkTypesWith, typecheck);
 import typecheck:elaborate(elaborate);
 
 
@@ -45,16 +46,26 @@ export let analyze(mut resolved: ResolvedProject): DriverAnalysis {
 // default; the manifest check has already rejected a triple that isn't in
 // the table.
 export let analyzeFor(mut resolved: ResolvedProject, entry: Option<TargetEntry>): DriverAnalysis {
-  let mut types = checkTypes(resolved);
+  return analyzeWith(mut resolved, entry, Arc.new(CheckProgress.new()));
+}
+
+// `analyzeFor`, advancing `progress` through the passes.
+export let analyzeWith(mut resolved: ResolvedProject, entry: Option<TargetEntry>, progress: Arc<CheckProgress>): DriverAnalysis {
+  progress.begin(phaseTypes(), 0);
+  let mut types = checkTypesWith(resolved, progress.clone());
+  progress.mark("elaborate");
   elaborate(mut resolved, mut types);
+  progress.mark("ownership");
   // Ownership, then effects: the effects pass reads the values each function
   // drops, which the ownership pass finds.
-  let lookups = Lookups.new(resolved, types);
-  let safety = analyzeSafety(resolved, types);
-  let effects = checkEffects(lookups, resolved, types, safety.drops);
+  let safety = analyzeSafetyWith(resolved, types, progress.clone());
+  progress.begin(phaseEffects(), 0);
+  progress.mark("effects");
+  let effects = checkEffects(safety.lookups, resolved, types, safety.drops);
+  progress.mark("ffi and merge");
   let chosen = chosenTarget(resolved, entry);
-  let ffi = validateFfiFor(resolved, types, chosen);
   let mut declared = typeTable(resolved, types);
+  let ffi = validateFfiWith(resolved, types, chosen, declared);
   declared.target = chosen;
   let captures = captureCopyWarnings(types, declared);
   let mut found: Vec<Diagnostic> = Vec.new();
@@ -124,8 +135,16 @@ export let checkProject(move project: Project): CheckedProject {
 // `checkProject` for `entry` (`struck build --target`), or the manifest's
 // target when `None`.
 export let checkProjectFor(move project: Project, entry: Option<TargetEntry>): CheckedProject {
-  let mut resolved = resolveProject(project);
-  let analysis = analyzeFor(mut resolved, entry);
+  return checkProjectWith(move project, entry, Arc.new(CheckProgress.new()));
+}
+
+// `checkProjectFor`, advancing `progress` as the passes run.
+export let checkProjectWith(move project: Project, entry: Option<TargetEntry>, progress: Arc<CheckProgress>): CheckedProject {
+  progress.resetTimes();
+  let mut resolved = resolveProjectWith(project, progress.clone());
+  let analysis = analyzeWith(mut resolved, entry, progress.clone());
+  progress.begin(phaseModel(), 0);
+  progress.mark("semantic model");
   let model = buildSemanticModel(resolved, analysis);
 
   return CheckedProject {
@@ -153,32 +172,56 @@ impl CheckedProject = {
 let checkCacheSize(): usize { return 4; }
 
 impl CheckCache = {
-  let new(): CheckCache { return CheckCache { recent: Mutex.new(Vec.new()) }; }
+  let new(): CheckCache { return CheckCache { recent: Mutex.new(Vec.new()); progress: Arc.new(CheckProgress.new()) }; }
 
-  let check(this, move project: Project, work: dyn Fn(move Project) -> CheckedProject @effects(alloc, io, panic, block)): Arc<CheckedProject> {
-    let mut recent = Mutex.lock(this.recent);
+  let kept(this, project: Project): Option<(Arc<CheckedProject>, String)> {
+    return keptFor(this.recent, project);
+  }
 
-    if (keptPosition(recent, project) is .Some(position)) {
-      let kept = Vec.remove(mut recent, position);
-      Vec.push(mut recent, kept.clone());
-      return kept;
+  let check(this, move project: Project, snapshot: String, work: dyn Fn(move Project) -> CheckedProject @effects(alloc, io, panic, block)): Arc<CheckedProject> {
+    if (keptFor(this.recent, project) is .Some(found)) {
+      if (found is (checked, seen)) {
+        return checked.clone();
+      }
     }
 
+    // The check runs with no lock held, so a request for a project that is
+    // already kept never waits for it.
     let checked = Arc.new(work(move project));
-
-    if (Vec.len(recent) == checkCacheSize()) {
-      let _ = Vec.remove(mut recent, 0);
-    }
-
-    Vec.push(mut recent, checked.clone());
+    keep(this.recent, checked.clone(), snapshot);
     return checked;
   }
 }
 
-let keptPosition(recent: Vec<Arc<CheckedProject>>, project: Project): Option<usize> {
+// The kept result for `project`, with its snapshot, made the most recent.
+let keptFor(recent: Mutex<Vec<(Arc<CheckedProject>, String)>>, project: Project): Option<(Arc<CheckedProject>, String)> {
+  let mut held = Mutex.lock(recent);
+
+  if (keptPosition(held, project) is .Some(position)) {
+    let found = Vec.remove(mut held, position);
+    Vec.push(mut held, found.clone());
+    return Option.Some { value: found };
+  }
+
+  return Option.None;
+}
+
+let keep(recent: Mutex<Vec<(Arc<CheckedProject>, String)>>, checked: Arc<CheckedProject>, snapshot: String): unit {
+  let mut held = Mutex.lock(recent);
+
+  if (Vec.len(held) == checkCacheSize()) {
+    let _ = Vec.remove(mut held, 0);
+  }
+
+  Vec.push(mut held, (checked.clone(), snapshot.clone()));
+}
+
+let keptPosition(recent: Vec<(Arc<CheckedProject>, String)>, project: Project): Option<usize> {
   for (let position in 0..Vec.len(recent)) {
-    if (sameSources(recent[position].project, project)) {
-      return Option.Some { value: position };
+    if (recent[position] is (checked, seen)) {
+      if (sameSources(checked.project, project)) {
+        return Option.Some { value: position };
+      }
     }
   }
 

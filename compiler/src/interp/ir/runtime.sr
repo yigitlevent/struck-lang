@@ -1,7 +1,7 @@
 import interp:ir(stopOf);
-import interp:ir:memory(blockLimit, word);
+import interp:ir:memory(blockLimit, word, wordFrom);
 import interp:ir:scalar(float, floatBytes, int, intBytes, unsigned);
-import runtime(abortPanic, argByte, argCount, argLength, clockMonotonic, clockSystem, consoleBuffered, consoleError, consoleFlush, consoleReadByte, consoleWriteByte, entropy, exit, fileCanonical, fileClose, fileCurrent, fileFlush, fileKind, fileLastError, fileList, fileMakeFolder, fileModified, fileNameByte, fileNameLength, fileOpen, filePosition, fileReadByte, fileRemove, fileRemoveFolder, fileRename, fileSeek, fileSetPermissions, fileSize, fileSync, fileSystem, fileWriteByte, fixedText, floatText, netAddressByte, netAddressLength, netCount, netLookup, panicValue, parallelFor, processArgument, processBegin, processDrain, processExecutable, processFolder, processKill, processPipe, processPipeBuffered, processPipeClose, processPipeMove, processPipeRead, processPipeWrite, processRelease, processStart, processVariable, processWait, sleep, threadCores, threadJoin, threadStart, varByte, varLength, wait, wake);
+import runtime(abortPanic, argByte, argCount, argLength, clockMonotonic, clockSystem, consoleBuffered, consoleError, consoleFlush, consoleReadByte, consoleWriteByte, entropy, exit, fileCanonical, fileClose, fileCurrent, fileFlush, fileKind, fileLastError, fileList, fileMakeFolder, fileModified, fileNameByte, fileNameLength, fileOpen, filePosition, fileReadByte, fileReadInto, fileRemove, fileRemoveFolder, fileRename, fileSeek, fileSetPermissions, fileSize, fileSync, fileSystem, fileWriteByte, fixedText, floatText, netAddressByte, netAddressLength, netCount, netLookup, panicValue, parallelFor, processArgument, processBegin, processDrain, processExecutable, processFolder, processKill, processPipe, processPipeBuffered, processPipeClose, processPipeMove, processPipeRead, processPipeWrite, processRelease, processStart, processVariable, processWait, sleep, threadCores, threadJoin, threadStart, varByte, varLength, wait, wake);
 
 
 // The C runtime's functions, in Struck over the interpreter's memory
@@ -663,6 +663,30 @@ export let fixedTextOf(x: f64, decimals: u64): String {
 }
 
 impl Machine = {
+  let fileReadInto(mut this, handle: i64, fat: Slice<u8>): Step<i128> {
+    let length = wordFrom(fat, 8);
+    let mut bytes: Vec<u8> = Vec.new();
+    let mut more = true;
+
+    while (more && u64.fromLossy(Vec.len(bytes)) < length) {
+      let next = this.inputs.readFileByte(handle);
+
+      if (next < -1) {
+        return Result.Ok { value: -1 };
+      }
+
+      if (next == -1) {
+        more = false;
+      }
+      else {
+        Vec.push(mut bytes, u8.fromLossy(next));
+      }
+    }
+
+    memoryStep(this.memory.write(word(fat), bytes)) |> try;
+    return Result.Ok { value: i128.fromLossy(Vec.len(bytes)) };
+  }
+
   // Whether the budget is full; the first time, it keeps how much was
   // printed and destroyed.
   let overBudget(mut this): bool {
@@ -1156,6 +1180,9 @@ impl Machine = {
     }
     else if (symbol == fileReadByte()) {
       value = i128.from(this.inputs.readFileByte(i64.fromLossy(numberAt(params, args, 0))));
+    }
+    else if (symbol == fileReadInto()) {
+      value = this.fileReadInto(i64.fromLossy(numberAt(params, args, 0)), fatAt(args, 1)) |> try;
     }
     else if (symbol == fileWriteByte()) {
       value = i128.from(this.inputs.writeFileByte(i64.fromLossy(numberAt(params, args, 0)), u8.fromLossy(numberAt(params, args, 1))));

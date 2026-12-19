@@ -1,0 +1,103 @@
+import driver(checkProject);
+import interp:test_helpers(outcomeText, runProjectUnpinned);
+import project:scan(loadProject);
+
+
+// The diagnostics of the project at `root`, as codes.
+let diagnosticCodes(root: str): Vec<String> {
+  let project = Result.expect(loadProject(root), "the project loads");
+  let checked = checkProject(move project);
+  let mut found: Vec<String> = Vec.new();
+
+  for (let diagnostic in checked.analysis.diagnostics) {
+    Vec.push(mut found, diagnostic.code.clone());
+  }
+
+  return found;
+}
+
+// The benchmark programs the timing harness runs. Each checks cleanly and
+// returns its checksum here, so they stay ready.
+test "acceptsEveryBenchmarkProgramWithItsChecksum" {
+  let root = "../tests/fixtures/benchmarks";
+
+  let expected: Array<(str, str), 11> = [
+    ("numeric-kernels", "89302"),
+    ("table-iteration", "4976"),
+    ("pipelines-and-allocation", "29799"),
+    ("dispatch", "601"),
+    ("layout-and-memory", "17920"),
+    ("simd-vectorization", "3266022"),
+    ("mixed-shapes", "369840"),
+    ("grouped-shapes", "369840"),
+    ("table-shapes", "369840"),
+    ("sorted-lookup", "6736"),
+    ("maps", "43395"),
+  ];
+
+  // Programs that call C: the interpreter can't run them, so they are only
+  // checked here and run natively.
+  let nativeOnly: Array<str, 1> = ["ffi-overhead"];
+  let mut failures: Vec<String> = Vec.new();
+
+  // Every benchmark folder needs a checksum here.
+  let entries = Result.unwrap(Directory.list(root));
+  let mut folders: usize = 0;
+
+  for (let entry in entries) {
+    if (entry.kind is .Folder) {
+      folders = folders + 1;
+      let mut listed = false;
+
+      for (let (name, checksum) in expected) {
+        listed = listed || name == entry.name;
+      }
+
+      for (let name in nativeOnly) {
+        listed = listed || name == entry.name;
+      }
+
+      if (!listed) {
+        Vec.push(mut failures, "{entry.name}: no checksum is listed");
+      }
+    }
+  }
+
+  assert(folders == 12);
+
+  for (let name in nativeOnly) {
+    let found = diagnosticCodes("{root}/{name}");
+
+    if (Vec.len(found) > 0) {
+      Vec.push(mut failures, "{name}: {Vec.len(found)} diagnostics");
+    }
+  }
+
+  for (let (name, checksum) in expected) {
+    let folder = "{root}/{name}";
+    let found = diagnosticCodes(folder);
+
+    if (Vec.len(found) > 0) {
+      Vec.push(mut failures, "{name}: {Vec.len(found)} diagnostics");
+    }
+    else {
+      let run = runProjectUnpinned(folder, Limits.none(), RunInputs.empty());
+      let outcome: View<InterpOutcome> = run.outcome;
+
+      if (outcome is .Returned(value)) {
+        if (value != checksum) {
+          Vec.push(mut failures, "{name}: expected {checksum}, got {value}");
+        }
+      }
+      else {
+        Vec.push(mut failures, "{name}: expected {checksum}, got {outcomeText(run)}");
+      }
+    }
+  }
+
+  for (let failure in failures) {
+    print(failure);
+  }
+
+  assert(Vec.len(failures) == 0);
+}

@@ -3,17 +3,23 @@
 // LSP messages; it holds no model of its own. Anything an editor shows that
 // SAI can't answer is added to SAI first.
 
+import driver(analysisStackBytes, onLargeStack);
+import lsp:cache(cachedAnswer, loadCache, savedDiagnostics, saveCache, answerKey, wordStarts);
 import lsp:diagnostics(convert, fileOf, isPreludeFolder, preludeParts, preludePlace, projectRoot);
 import lsp:inlay_hints(encode as encodeHints);
 import lsp:navigate(definition, hover);
 import lsp:position(offsetOf, positionOf);
 import lsp:protocol(copyDiagnostic, copyJson, lspArray, lspFlag, lspNumber, lspObject, lspPut, lspText);
 import lsp:semantic_tokens(encode as encodeTokens, legend);
-import lsp:transport(copyRequestId);
+import lsp:transport(copyRequestId, sendTo);
 import lsp:uri(filePath, fileUri);
+import progress(phaseLoading);
 import project:packages(compilerVersion);
 import sai(saiError);
+import sai:at(targetIn, targetsIn);
+import sai:handlers(checkWithOverlays, snapshotWithOverlays);
 import sai:rename(invalidName);
+import workers(checkThreads, inParallel);
 
 
 // A copy of a document's place.
@@ -145,6 +151,642 @@ let addActions(mut actions: Vec<Json>, diagnostic: Diagnostic, mut texts: Texts,
   }
 }
 
+// The answer to a hover or a definition request for `target`.
+let navigateJson(answer: NavigateAnswer, target: SymbolAt, mut texts: Texts, encoding: Encoding): Json {
+  match (answer) {
+    | Hover => {
+        return hover(target, mut texts, encoding).toJson();
+      }
+    | Definition => {
+        if (definition(target, mut texts, encoding) is .Some(locations)) {
+          return locationsJson(locations);
+        }
+
+        return Json.Null;
+      }
+  };
+}
+
+// How long the text of a project must be quiet before it is checked.
+let quietMillis(): i64 { return 300; }
+
+// How often a request waiting for a check looks again.
+let pollMillis(): i64 { return 25; }
+
+// Checks the project at `root` with the open files' text and converts what
+// it finds to LSP messages: one `publishDiagnostics` per checked file, and
+// one clearing each URI of `previous` that no longer has any.
+let checkOpen(session: SaiSession, root: str, open: Open, encoding: Encoding, previous: OrderedSet<String>): CheckOutcome {
+  let mut sent: Vec<LspNotification> = Vec.new();
+
+  let ran = checkWithOverlays(session.clone(), overlays(open.texts));
+
+  let found: (Arc<CheckedProject>, String) = match (ran) {
+    | Ok { value } => {
+        value
+      }
+    | Err { error } => {
+        Vec.push(mut sent, log(LspMessageType.Error, "checking {root} failed: {saiError(error)}"));
+        return CheckOutcome { sent: sent; done: Option.None };
+      }
+  };
+
+  let (checked, snapshot) = found;
+  let diagnostics: View<Vec<Diagnostic>> = checked.model.diagnostics;
+  // One check shows this many diagnostics, as `code.check` pages them.
+  let shown: usize = if (Vec.len(diagnostics) > 2000) {
+    2000
+  }
+  else {
+    Vec.len(diagnostics)
+  };
+
+  if (shown < Vec.len(diagnostics)) {
+    Vec.push(mut sent, log(LspMessageType.Warning, "{root} has more diagnostics than one check returns; some aren't shown"));
+  }
+
+  let files = checkedFiles(checked);
+  let now = publishFiles(root, open, encoding, previous, files, checked.model.diagnostics, shown, mut sent);
+
+  let last = LastCheck { checked: checked; snapshot: snapshot; texts: open.texts.clone() };
+  return CheckOutcome { sent: sent; done: Option.Some { value: (now, last) } };
+}
+
+// The project's files, sorted: the modules and the manifest.
+let checkedFiles(checked: CheckedProject): Vec<String> {
+  let mut files: Vec<String> = Vec.new();
+
+  for (let module in checked.project.modules) {
+    Vec.push(mut files, module.sourcePath.clone());
+  }
+
+  if (checked.project.manifest is .Some(manifest)) {
+    Vec.push(mut files, String.from(manifest.path()));
+  }
+
+  Vec.sort(mut files);
+  return files;
+}
+
+// One `publishDiagnostics` per file of `files` and of the prelude's layer
+// files, with the first `shown` of `diagnostics`, and one clearing each URI
+// of `previous` that no longer has any; the URIs published to.
+let publishFiles(root: str, open: Open, encoding: Encoding, previous: OrderedSet<String>, files: Vec<String>, diagnostics: Vec<Diagnostic>, shown: usize, mut sent: Vec<LspNotification>): OrderedSet<String> {
+  let mut byPath: OrderedMap<String, Vec<LspDiagnostic>> = OrderedMap.new();
+
+  for (let path in files) {
+    if (!path.startsWith("<")) {
+      OrderedMap.insert(mut byPath, path.clone(), Vec.new());
+    }
+  }
+
+  // Every layer file of the prelude is checked when one is open here.
+  let layers = open.parts.files();
+
+  for (let path in layers) {
+    if (!OrderedMap.contains(byPath, path.clone())) {
+      OrderedMap.insert(mut byPath, path.clone(), Vec.new());
+    }
+  }
+
+  let mut texts = Texts.new(String.from(root), open.texts, open.parts);
+
+  for (let index in 0..shown) {
+    let diagnostic: View<Diagnostic> = diagnostics[index];
+
+    if (convert(diagnostic, mut texts, encoding) is .Some(pair)) {
+      if (pair is (path, converted)) {
+        let mut list = OrderedMap.remove(mut byPath, path.clone()) |> Option.unwrapOr(Vec.new());
+        Vec.push(mut list, copyDiagnostic(converted));
+        OrderedMap.insert(mut byPath, path.clone(), move list);
+      }
+    }
+  }
+
+  let mut now: OrderedSet<String> = OrderedSet.new();
+
+  while (OrderedMap.len(byPath) > 0) {
+    let path = Option.unwrap(OrderedMap.first(byPath)).key.clone();
+    let list = Option.unwrap(OrderedMap.remove(mut byPath, path.clone()));
+    let uri = uriOf(open.uris, root, path);
+    Vec.push(mut sent, publish(uri, move list));
+    OrderedSet.insert(mut now, move uri);
+  }
+
+  for (let uri in OrderedSet.items(previous)) {
+    if (!OrderedSet.contains(now, uri.clone())) {
+      Vec.push(mut sent, publish(uri, Vec.new()));
+    }
+  }
+
+  return now;
+}
+
+// Whether two sets of open files' text are the same.
+let sameTexts(left: OrderedMap<String, String>, right: OrderedMap<String, String>): bool {
+  if (OrderedMap.len(left) != OrderedMap.len(right)) {
+    return false;
+  }
+
+  for (let entry in OrderedMap.entries(left)) {
+    if (OrderedMap.get(right, entry.key.clone()) is .Some(other)) {
+      if (other != entry.value) {
+        return false;
+      }
+    }
+    else {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+// How many bytes the two texts begin with in common.
+let commonPrefix(left: str, right: str): usize {
+  let limit = if (String.len(left) < String.len(right)) {
+    String.len(left)
+  }
+  else {
+    String.len(right)
+  };
+
+  let mut at: usize = 0;
+
+  while (at < limit && String.byteAt(left, at) == String.byteAt(right, at)) {
+    at = at + 1;
+  }
+
+  return at;
+}
+
+// Where in the text `last` checked the cursor's offset is, when the file
+// has changed only after it: a word a check read the same as it is now.
+let reusable(last: LastCheck, cursor: Cursor): Option<usize> {
+  let mut before: Option<String> = Option.None;
+
+  for (let module in last.checked.project.modules) {
+    if (module.sourcePath == cursor.path) {
+      before = Option.Some { value: String.from(module.source.text()) };
+    }
+  }
+
+  let .Some(old) = before else { return Option.None; };
+  let .Some(now) = OrderedMap.get(cursor.open, cursor.path.clone()) else { return Option.None; };
+
+  if (old == now) {
+    return Option.Some { value: cursor.offset };
+  }
+
+  // A hovered word and the text round it lie inside the part that is the
+  // same, with room to spare.
+  if (cursor.offset + 128 <= commonPrefix(old, now)) {
+    return Option.Some { value: cursor.offset };
+  }
+
+  return Option.None;
+}
+
+let lastOf(shared: Arc<CheckShared>, root: str): Option<LastCheck> {
+  let held = shared.state.lock();
+
+  if (OrderedMap.get(held.last, String.from(root)) is .Some(found)) {
+    return Option.Some { value: found.clone() };
+  }
+
+  return Option.None;
+}
+
+// Whether a check of the project at `root` is waiting or running.
+let checkWaiting(shared: Arc<CheckShared>, root: str): bool {
+  let held = shared.state.lock();
+  return OrderedMap.contains(held.jobs, String.from(root)) || OrderedSet.contains(held.running, String.from(root));
+}
+
+let stampOf(shared: Arc<CheckShared>): u64 {
+  let held = shared.state.lock();
+  return held.stamp;
+}
+
+// Puts `job` in, in place of any older one of its project.
+let putJob(shared: Arc<CheckShared>, move job: CheckJob): unit {
+  let mut held = shared.state.lock();
+  held.stamp = held.stamp + 1;
+  let _ = OrderedMap.remove(mut held.jobs, job.root.clone());
+  OrderedMap.insert(mut held.jobs, job.root.clone(), move job);
+}
+
+// Whether the caller is to start the worker: one is not running yet.
+let claimWorker(shared: Arc<CheckShared>): bool {
+  let mut held = shared.state.lock();
+
+  if (held.busy) {
+    return false;
+  }
+
+  held.busy = true;
+  return true;
+}
+
+// Ends the worker when no job is waiting; whether it ended.
+let finishWorker(shared: Arc<CheckShared>): bool {
+  let mut held = shared.state.lock();
+
+  if (OrderedMap.len(held.jobs) == 0) {
+    held.busy = false;
+    return true;
+  }
+
+  return false;
+}
+
+// Every job waiting, each marked running.
+let takeJobs(shared: Arc<CheckShared>): Vec<CheckJob> {
+  let mut held = shared.state.lock();
+  let mut waiting = Mem.replace(mut held.jobs, OrderedMap.new());
+  let mut taken: Vec<CheckJob> = Vec.new();
+
+  while (OrderedMap.len(waiting) > 0) {
+    let root = Option.unwrap(OrderedMap.first(waiting)).key.clone();
+    let job = Option.unwrap(OrderedMap.remove(mut waiting, root.clone()));
+    OrderedSet.insert(mut held.running, move root);
+    Vec.push(mut taken, move job);
+  }
+
+  return taken;
+}
+
+let previousOf(shared: Arc<CheckShared>, root: str): OrderedSet<String> {
+  let held = shared.state.lock();
+
+  if (OrderedMap.get(held.published, String.from(root)) is .Some(found)) {
+    return found.clone();
+  }
+
+  return OrderedSet.new();
+}
+
+// Keeps what a check of `root` found and marks it no longer running.
+let finishRun(shared: Arc<CheckShared>, root: str, done: Option<(OrderedSet<String>, LastCheck)>): unit {
+  let mut held = shared.state.lock();
+
+  if (done is .Some(found)) {
+    if (found is (now, last)) {
+      let _ = OrderedMap.remove(mut held.published, String.from(root));
+      OrderedMap.insert(mut held.published, String.from(root), now.clone());
+      let _ = OrderedMap.remove(mut held.last, String.from(root));
+      OrderedMap.insert(mut held.last, String.from(root), last.clone());
+    }
+  }
+
+  let _ = OrderedSet.remove(mut held.running, String.from(root));
+}
+
+// The check's first words in the status bar come after this long, so a check
+// that is quick shows none.
+let progressDelayMillis(): i64 { return 500; }
+
+// How often the status bar's text is sent.
+let progressEveryMillis(): i64 { return 250; }
+
+// How long, in all, one check may spend looking up the symbol under every word
+// of the open files, to save them.
+let prewarmMillis(): i64 { return 15000; }
+
+// The words one thread looks up in a round.
+let prewarmChunk(): usize { return 25; }
+
+// A `$/progress` notification of `kind` (`begin`, `report` or `end`) for
+// `token`. `begin` carries the title.
+export let progressNotification(token: str, kind: str, message: str, percent: u32): LspNotification {
+  let mut value: Vec<JsonField> = Vec.new();
+  lspPut(mut value, "kind", lspText(kind));
+
+  if (kind == "begin") {
+    lspPut(mut value, "title", lspText("Struck"));
+    lspPut(mut value, "cancellable", lspFlag(false));
+  }
+
+  if (kind != "end") {
+    lspPut(mut value, "percentage", lspNumber(percent));
+  }
+
+  lspPut(mut value, "message", lspText(message));
+  let mut fields: Vec<JsonField> = Vec.new();
+  lspPut(mut fields, "token", lspText(token));
+  lspPut(mut fields, "value", lspObject(move value));
+  return LspNotification.new(String.from("$/progress"), lspObject(move fields));
+}
+
+// The request that makes `token` known to the client.
+export let progressCreate(token: str): LspRequest {
+  let mut fields: Vec<JsonField> = Vec.new();
+  lspPut(mut fields, "token", lspText(token));
+  let id = LspRequestId.Text { value: "{token}-create" };
+  return LspRequest.new(move id, String.from("window/workDoneProgress/create"), lspObject(move fields));
+}
+
+// The thread that shows `progress` to the client while a check runs: after
+// `progressDelayMillis` it asks for a progress under `token`, begins it, sends
+// its text every `progressEveryMillis`, and ends it when the check has.
+let watchProgress(output: Arc<Mutex<unit>>, progress: Arc<CheckProgress>, token: String): unit {
+  let mut waited: i64 = 0;
+  let mut begun = false;
+
+  while (!progress.isFinished()) {
+    Thread.sleep(Duration.fromMillis(50));
+    waited = waited + 50;
+    let due = waited >= progressDelayMillis() && (waited - progressDelayMillis()) % progressEveryMillis() == 0;
+
+    if (due && !progress.isFinished()) {
+      let message = progress.message();
+      let percent = progress.percent();
+
+      if (begun) {
+        let note = progressNotification(token, "report", message, percent);
+        let _ = sendTo(output.clone(), LspMessage.Notification { notification: note });
+      }
+      else {
+        let _ = sendTo(output.clone(), LspMessage.Request { request: progressCreate(token) });
+        let note = progressNotification(token, "begin", message, percent);
+        let _ = sendTo(output.clone(), LspMessage.Notification { notification: note });
+        begun = true;
+      }
+    }
+  }
+
+  if (begun) {
+    let note = progressNotification(token, "end", "done", 100);
+    let _ = sendTo(output.clone(), LspMessage.Notification { notification: note });
+  }
+}
+
+// Starts `watchProgress` when the client shows progress.
+let startWatch(shared: Arc<CheckShared>, progress: Arc<CheckProgress>): Option<JoinHandle<unit>> {
+  if (!shared.workDone) {
+    return Option.None;
+  }
+
+  let number = shared.tokens.fetchAdd(1);
+  let token = "struck-check-{number}";
+  let output = shared.output.clone();
+  let watched = progress.clone();
+  return Option.Some { value: Thread.spawn(move () => { watchProgress(output.clone(), watched.clone(), token.clone()); }) };
+}
+
+// Whether a check of any project waits for its quiet period.
+let jobWaiting(shared: Arc<CheckShared>): bool {
+  let held = shared.state.lock();
+  return OrderedMap.len(held.jobs) > 0;
+}
+
+// Whether the saved check of `root` was not looked for before; marks it so.
+let firstTry(shared: Arc<CheckShared>, root: str): bool {
+  let mut held = shared.state.lock();
+
+  if (OrderedSet.contains(held.tried, String.from(root))) {
+    return false;
+  }
+
+  OrderedSet.insert(mut held.tried, String.from(root));
+  return true;
+}
+
+// Keeps `cache` as the saved check of `root`.
+let keepSaved(shared: Arc<CheckShared>, root: str, move cache: LspCache): unit {
+  let mut held = shared.state.lock();
+  let _ = OrderedMap.remove(mut held.saved, String.from(root));
+  OrderedMap.insert(mut held.saved, String.from(root), move cache);
+}
+
+// What the saved check of the cursor's project says of the word at the
+// cursor, when it was made of the text now open.
+let savedAnswer(shared: Arc<CheckShared>, cursor: Cursor): Option<(Option<SymbolAt>, Texts)> {
+  let held = shared.state.lock();
+  let cache = OrderedMap.get(held.saved, cursor.root.clone()) |> try;
+
+  if (!sameTexts(cache.texts, cursor.open)) {
+    return Option.None;
+  }
+
+  let text = OrderedMap.get(cursor.open, cursor.path.clone()) |> try;
+  let found = cachedAnswer(cache, cursor.path, text, cursor.offset) |> try;
+  return Option.Some { value: (found.clone(), Texts.new(cursor.root.clone(), cache.texts.clone(), Parts.empty())) };
+}
+
+// Notes the URIs a project's diagnostics were published to.
+let markPublished(shared: Arc<CheckShared>, root: str, move now: OrderedSet<String>): unit {
+  let mut held = shared.state.lock();
+  let _ = OrderedMap.remove(mut held.published, String.from(root));
+  OrderedMap.insert(mut held.published, String.from(root), move now);
+}
+
+// At the first check of a project in this process: when what the last
+// process saved of it was made of these sources, publishes its diagnostics at
+// once and keeps it to answer hovers, until the check that follows ends.
+let loadSaved(shared: Arc<CheckShared>, job: CheckJob): unit {
+  if (!firstTry(shared, job.root)) {
+    return;
+  }
+
+  // The prelude's layer files are checked joined, as no project is.
+  if (Vec.len(job.open.parts.files()) > 0) {
+    return;
+  }
+
+  let .Ok(snapshot) = snapshotWithOverlays(job.session.clone(), overlays(job.open.texts)) else { return; };
+  let .Some(cache) = loadCache(job.root, snapshot, job.open.texts) else { return; };
+
+  let mut sent: Vec<LspNotification> = Vec.new();
+  let previous = previousOf(shared, job.root);
+  let now = publishFiles(job.root, job.open, shared.encoding, previous, cache.files, cache.diagnostics, Vec.len(cache.diagnostics), mut sent);
+
+  markPublished(shared, job.root, move now);
+  keepSaved(shared, job.root, move cache);
+
+  for (let note in sent) {
+    let resent = LspNotification.new(note.method.clone(), copyJson(note.params));
+    let _ = sendTo(shared.output.clone(), LspMessage.Notification { notification: resent });
+  }
+}
+
+// Looks up the symbol under every word of the file `path`, whose text is
+// `text`, and adds the ones that have one to `answers`; whether it reached the
+// last word. The words go to the threads of the check in rounds, so newer text
+// that waits is noticed between rounds.
+let lookUpFile(shared: Arc<CheckShared>, job: CheckJob, last: LastCheck, path: str, text: str, started: Instant, mut answers: OrderedMap<String, SymbolAt>): bool {
+  let starts = wordStarts(text);
+  let threads = checkThreads();
+  let mut at: usize = 0;
+  let mut finished = true;
+
+  while (finished && at < Vec.len(starts)) {
+    if (jobWaiting(shared) || started.elapsed().asMillis() > prewarmMillis()) {
+      finished = false;
+    }
+    else {
+      let mut chunks: Vec<Vec<u32>> = Vec.new();
+
+      for (let part in 0..threads) {
+        let mut chunk: Vec<u32> = Vec.new();
+
+        for (let index in at..Vec.len(starts)) {
+          if (Vec.len(chunk) < prewarmChunk()) {
+            Vec.push(mut chunk, starts[index]);
+          }
+        }
+
+        at = at + Vec.len(chunk);
+
+        if (Vec.len(chunk) > 0) {
+          Vec.push(mut chunks, move chunk);
+        }
+      }
+
+      let session = job.session.clone();
+      let checked = last.checked.clone();
+
+      let found = inParallel(threads, Vec.len(chunks), (index: usize) => {
+        return lookUpWords(session.clone(), checked.clone(), path, chunks[index].clone());
+      });
+
+      for (let index in 0..Vec.len(found)) {
+        finished = finished && storeWords(found[index], chunks[index], path, mut answers);
+      }
+    }
+  }
+
+  return finished;
+}
+
+// The symbols at the words that start at `chunk`; none when the file can't
+// be read.
+let lookUpWords(session: SaiSession, checked: Arc<CheckedProject>, path: str, chunk: Vec<u32>): Vec<Option<SymbolAt>> {
+  match (targetsIn(session, checked, path, chunk)) {
+    | Ok { value } => {
+        return value;
+      }
+    | Err { error } => {
+        return Vec.new();
+      }
+  };
+}
+
+// Adds to `answers` the symbols `found` for the words of `chunk`; whether the
+// file could be read.
+let storeWords(found: Vec<Option<SymbolAt>>, chunk: Vec<u32>, path: str, mut answers: OrderedMap<String, SymbolAt>): bool {
+  if (Vec.len(found) != Vec.len(chunk)) {
+    return false;
+  }
+
+  for (let index in 0..Vec.len(found)) {
+    if (found[index] is .Some(target)) {
+      OrderedMap.insert(mut answers, answerKey(path, usize.fromLossy(chunk[index])), target.clone());
+    }
+  }
+
+  return true;
+}
+
+// After a check: looks up the symbol under every word of the open files, and
+// saves it with the diagnostics, so a start with the same sources answers from
+// the file. It stops when newer text waits or the time is up; a file it didn't
+// finish is left out of the answers' completeness.
+let saveCheck(shared: Arc<CheckShared>, job: CheckJob, last: LastCheck): unit {
+  if (Vec.len(job.open.parts.files()) > 0) {
+    return;
+  }
+
+  let started = Instant.now();
+  let mut answers: OrderedMap<String, SymbolAt> = OrderedMap.new();
+  let mut complete: OrderedSet<String> = OrderedSet.new();
+
+  for (let entry in OrderedMap.entries(job.open.texts)) {
+    if (lookUpFile(shared, job, last, entry.key, entry.value, started, mut answers)) {
+      OrderedSet.insert(mut complete, entry.key.clone());
+    }
+  }
+
+  let all: View<Vec<Diagnostic>> = last.checked.model.diagnostics;
+  let mut diagnostics: Vec<Diagnostic> = Vec.new();
+
+  for (let index in 0..Vec.len(all)) {
+    if (index < savedDiagnostics()) {
+      Vec.push(mut diagnostics, all[index].clone());
+    }
+  }
+
+  let cache = LspCache {
+    snapshot: last.snapshot.clone();
+    texts: job.open.texts.clone();
+    files: checkedFiles(last.checked);
+    diagnostics: diagnostics;
+    answers: answers;
+    complete: complete;
+  };
+
+  saveCache(job.root, cache);
+  keepSaved(shared, job.root, move cache);
+}
+
+let runJob(shared: Arc<CheckShared>, job: CheckJob): unit {
+  let kept = job.session.cache.clone();
+  let progress = kept.progress.clone();
+  progress.begin(phaseLoading(), 0);
+  let watcher = startWatch(shared, progress.clone());
+  loadSaved(shared, job);
+  let previous = previousOf(shared, job.root);
+  let outcome = checkOpen(job.session, job.root, job.open, shared.encoding, previous);
+  finishRun(shared, job.root, outcome.done);
+  progress.finish();
+  let times = progress.timesReport();
+
+  if (String.len(times) > 0) {
+    Console.error(times);
+  }
+
+  if (Option.isSome(watcher)) {
+    let handle = Option.unwrap(move watcher);
+    let _ = JoinHandle.join(move handle);
+  }
+
+  for (let note in outcome.sent) {
+    let resent = LspNotification.new(note.method.clone(), copyJson(note.params));
+    let _ = sendTo(shared.output.clone(), LspMessage.Notification { notification: resent });
+  }
+
+  if (outcome.done is .Some(found)) {
+    if (found is (now, last)) {
+      saveCheck(shared, job, last.clone());
+    }
+  }
+}
+
+// The worker thread: after the text of a project has been quiet for
+// `quietMillis` it checks the newest text, then looks again for newer text
+// that came while it checked; it ends when none is waiting.
+let runWorker(shared: Arc<CheckShared>): unit {
+  let mut more = true;
+
+  while (more) {
+    let seen = stampOf(shared);
+    Thread.sleep(Duration.fromMillis(quietMillis()));
+
+    if (stampOf(shared) == seen) {
+      let jobs = takeJobs(shared);
+
+      if (Vec.len(jobs) == 0) {
+        more = !finishWorker(shared);
+      }
+      else {
+        for (let job in jobs) {
+          runJob(shared, job);
+        }
+      }
+    }
+  }
+}
+
 impl Server = {
   let new(encoding: Encoding): Server {
     return Server {
@@ -157,6 +799,8 @@ impl Server = {
       checks: 0;
       hintSettings: HintSettings.defaultSettings();
       hintsChanged: false;
+      shared: Option.None;
+      workDone: false;
     };
   }
 
@@ -233,22 +877,21 @@ impl Server = {
 
     let .Some(cursor) = this.cursor(position) else { return Result.Ok(Json.Null); };
 
+    // The last finished check answers when the text it read still holds
+    // where the cursor is; nothing is read from disk then.
+    if (this.fastTarget(cursor) is .Some(fast)) {
+      if (fast is (found, placed)) {
+        let .Some(target) = found else { return Result.Ok(Json.Null); };
+
+        let mut texts = placed.clone();
+        return Result.Ok(navigateJson(answer, target, mut texts, this.encoding));
+      }
+    }
+
     let .Some(target) = this.target(cursor) else { return Result.Ok(Json.Null); };
 
     let mut texts = cursor.texts();
-
-    match (answer) {
-      | Hover => {
-          return Result.Ok(hover(target, mut texts, this.encoding).toJson());
-        }
-      | Definition => {
-          if (definition(target, mut texts, this.encoding) is .Some(locations)) {
-          return Result.Ok(locationsJson(locations));
-        }
-
-          return Result.Ok(Json.Null);
-        }
-    };
+    return Result.Ok(navigateJson(answer, target, mut texts, this.encoding));
   }
 
   let completion(mut this, move params: Json): Result<Json, String> {
@@ -544,11 +1187,11 @@ impl Server = {
     let (root, path) = found;
 
     let open = this.openIn(root);
-    let result = this.codeCheck(root, open.texts) |> try;
+    let current = this.diagnosticsOf(root, open.texts) |> try;
     let mut texts = Texts.new(root.clone(), open.texts, open.parts);
     let mut actions: Vec<Json> = Vec.new();
 
-    for (let diagnostic in result.diagnostics) {
+    for (let diagnostic in current) {
       addActions(mut actions, diagnostic, mut texts, open.uris, root, path, read.range, this.encoding);
     }
 
@@ -813,12 +1456,117 @@ impl Server = {
   }
 
   let callSai(mut this, root: str, move request: SaiRequest): Result<SaiResponse, SaiCallError> {
+    // A check of the same text is under way: the request waits for it and
+    // then finds it kept, instead of checking again beside it.
+    this.settle(root);
+
     if (!OrderedMap.contains(this.sessions, String.from(root))) {
       OrderedMap.insert(mut this.sessions, String.from(root), Sai.newest(String.from(root)));
     }
 
     let session = Option.unwrap(OrderedMap.get(this.sessions, String.from(root)));
     return session.call(move request);
+  }
+
+  let attach(mut this, output: Arc<Mutex<unit>>): unit {
+    let state = CheckState {
+      jobs: OrderedMap.new();
+      running: OrderedSet.new();
+      stamp: 0;
+      busy: false;
+      last: OrderedMap.new();
+      published: OrderedMap.new();
+      saved: OrderedMap.new();
+      tried: OrderedSet.new();
+    };
+
+    this.shared = Option.Some {
+      value: Arc.new(CheckShared { state: Mutex.new(move state); output: output.clone(); encoding: this.encoding; workDone: this.workDone; tokens: AtomicUsize.new(0) });
+    };
+  }
+
+  let schedule(mut this): Vec<LspNotification> {
+    let sent = Mem.replace(mut this.logs, Vec.new());
+    let dirty = Mem.replace(mut this.dirty, OrderedSet.new());
+    let .Some(shared) = this.shared.clone() else { return sent; };
+    let mut queued = false;
+
+    for (let root in OrderedSet.items(dirty)) {
+      let open = this.openIn(root);
+      let session = this.sessionOf(root);
+      putJob(shared, CheckJob { root: root.clone(); open: open; session: session });
+      queued = true;
+    }
+
+    if (queued && claimWorker(shared)) {
+      let worker = shared.clone();
+      let _ = Thread.spawnWithStack(move () => { runWorker(worker.clone()); }, analysisStackBytes());
+    }
+
+    return sent;
+  }
+
+  let sessionOf(mut this, root: str): SaiSession {
+    if (!OrderedMap.contains(this.sessions, String.from(root))) {
+      OrderedMap.insert(mut this.sessions, String.from(root), Sai.newest(String.from(root)));
+    }
+
+    let sai = Option.unwrap(OrderedMap.get(this.sessions, String.from(root)));
+    return sai.session();
+  }
+
+  let settle(this, root: str): unit {
+    let .Some(shared) = this.shared.clone() else { return; };
+
+    while (checkWaiting(shared, root)) {
+      Thread.sleep(Duration.fromMillis(pollMillis()));
+    }
+  }
+
+  let fastTarget(mut this, cursor: Cursor): Option<(Option<SymbolAt>, Texts)> {
+    let shared = this.shared.clone() |> try;
+
+    // A layer file of the compiler's prelude is read in the joined text.
+    if (Vec.len(cursor.parts.files()) > 0) {
+      return Option.None;
+    }
+
+    let session = this.sessionOf(cursor.root);
+    let mut waiting = true;
+    let mut answer: Option<(Option<SymbolAt>, Texts)> = Option.None;
+
+    while (waiting) {
+      let last = lastOf(shared, cursor.root);
+
+      let at: Option<usize> = if (last is .Some(found)) {
+        reusable(found, cursor)
+      }
+      else {
+        Option.None
+      };
+
+      if (at is .Some(offset)) {
+        waiting = false;
+        let found = Option.unwrap(move last);
+        let target = targetIn(session.clone(), found.checked.clone(), cursor.path, u32.fromLossy(offset));
+
+        if (target is .Ok { value }) {
+          answer = Option.Some { value: (value.clone(), Texts.new(cursor.root.clone(), found.texts.clone(), Parts.empty())) };
+        }
+      }
+      else if (savedAnswer(shared, cursor) is .Some(saved)) {
+        waiting = false;
+        answer = Option.Some { value: saved.clone() };
+      }
+      else if (checkWaiting(shared, cursor.root)) {
+        Thread.sleep(Duration.fromMillis(pollMillis()));
+      }
+      else {
+        waiting = false;
+      }
+    }
+
+    return answer;
   }
 
   let target(mut this, cursor: Cursor): Option<SymbolAt> {
@@ -978,6 +1726,52 @@ impl Server = {
     return sent;
   }
 
+  let diagnosticsOf(mut this, root: str, open: OrderedMap<String, String>): Result<Vec<Diagnostic>, String> {
+    this.settle(root);
+    let mut diagnostics: Vec<Diagnostic> = Vec.new();
+    let mut kept: Option<LastCheck> = Option.None;
+
+    if (this.shared is .Some(shared)) {
+      let last = lastOf(shared, root);
+
+      if (last is .Some(found)) {
+        if (sameTexts(found.texts, open)) {
+          kept = last;
+        }
+      }
+    }
+
+    // Checked text that is the text now needs no reading of the files.
+    let checked: Arc<CheckedProject> = if (kept is .Some(found)) {
+      found.checked.clone()
+    }
+    else {
+      let session = this.sessionOf(root);
+      let sources = open.clone();
+      this.checks = this.checks + 1;
+      let ran = onLargeStack(move () => checkWithOverlays(session.clone(), overlays(sources)));
+
+      match (ran) {
+        | Ok { value } => {
+            let (made, snapshot) = value;
+            made
+          }
+        | Err { error } => {
+            return Result.Err(saiError(error));
+          }
+      }
+    };
+
+    // As many as one `code.check` page holds.
+    for (let diagnostic in checked.model.diagnostics) {
+      if (Vec.len(diagnostics) < 2000) {
+        Vec.push(mut diagnostics, diagnostic.clone());
+      }
+    }
+
+    return Result.Ok(diagnostics);
+  }
+
   let codeCheck(mut this, root: str, open: OrderedMap<String, String>): Result<CodeCheckResult, String> {
     let params = CodeCheckParams {
       projectRoot: Option.None;
@@ -1011,71 +1805,40 @@ impl Server = {
 
   let check(mut this, root: str, mut sent: Vec<LspNotification>): unit {
     let open = this.openIn(root);
+    let session = this.sessionOf(root);
+    let encoding = this.encoding;
+    let job = Box.new(CheckJob { root: String.from(root); open: open; session: session });
 
-    let result: CodeCheckResult = match (this.codeCheck(root, open.texts)) {
-      | Ok { value } => {
-          value
-        }
-      | Err { error } => {
-          Vec.push(mut sent, log(LspMessageType.Error, "checking {root} failed: {error}"));
-          return;
-        }
+    let previous: OrderedSet<String> = if (OrderedMap.get(this.published, String.from(root)) is .Some(found)) {
+      found.clone()
+    }
+    else {
+      OrderedSet.new()
     };
 
-    if (result.meta.truncated) {
-      Vec.push(mut sent, log(LspMessageType.Warning, "{root} has more diagnostics than one check returns; some aren't shown"));
+    this.checks = this.checks + 1;
+    let token = "struck-check-{this.checks}";
+
+    // With no thread to report on, a check that runs here is one begin and one end.
+    if (this.workDone) {
+      Vec.push(mut sent, progressNotification(token, "begin", "checking", 0));
     }
 
-    let mut byPath: OrderedMap<String, Vec<LspDiagnostic>> = OrderedMap.new();
+    let outcome = onLargeStack(move () => checkOpen(job.session.clone(), job.root, job.open, encoding, previous.clone()));
 
-    for (let path in result.checkedFiles) {
-      if (!path.startsWith("<")) {
-        OrderedMap.insert(mut byPath, path.clone(), Vec.new());
+    for (let note in outcome.sent) {
+      Vec.push(mut sent, LspNotification.new(note.method.clone(), copyJson(note.params)));
+    }
+
+    if (this.workDone) {
+      Vec.push(mut sent, progressNotification(token, "end", "done", 100));
+    }
+
+    if (outcome.done is .Some(found)) {
+      if (found is (now, last)) {
+        OrderedMap.insert(mut this.published, String.from(root), now.clone());
       }
     }
-
-    // Every layer file of the prelude is checked when one is open here.
-    let files = open.parts.files();
-
-    for (let path in files) {
-      if (!OrderedMap.contains(byPath, path.clone())) {
-        OrderedMap.insert(mut byPath, path.clone(), Vec.new());
-      }
-    }
-
-    let mut texts = Texts.new(String.from(root), open.texts, open.parts);
-
-    for (let diagnostic in result.diagnostics) {
-      if (convert(diagnostic, mut texts, this.encoding) is .Some(pair)) {
-        if (pair is (path, converted)) {
-          let mut list = OrderedMap.remove(mut byPath, path.clone()) |> Option.unwrapOr(Vec.new());
-          Vec.push(mut list, copyDiagnostic(converted));
-          OrderedMap.insert(mut byPath, path.clone(), move list);
-        }
-      }
-    }
-
-    let previous =
-      OrderedMap.remove(mut this.published, String.from(root))
-      |> Option.unwrapOr(OrderedSet.new());
-
-    let mut now: OrderedSet<String> = OrderedSet.new();
-
-    while (OrderedMap.len(byPath) > 0) {
-      let path = Option.unwrap(OrderedMap.first(byPath)).key.clone();
-      let list = Option.unwrap(OrderedMap.remove(mut byPath, path.clone()));
-      let uri = uriOf(open.uris, root, path);
-      Vec.push(mut sent, publish(uri, move list));
-      OrderedSet.insert(mut now, move uri);
-    }
-
-    for (let uri in OrderedSet.items(previous)) {
-      if (!OrderedSet.contains(now, uri.clone())) {
-        Vec.push(mut sent, publish(uri, Vec.new()));
-      }
-    }
-
-    OrderedMap.insert(mut this.published, String.from(root), move now);
   }
 }
 
@@ -1138,6 +1901,14 @@ export let serve(mut connection: LspConnection): Result<unit, String> {
   connection.send(LspMessage.Notification { notification: started }) |> try;
 
   let mut server = Server.new(encoding);
+  server.workDone = Option.unwrapOr(params.workDoneProgress, false);
+
+  // On standard input the checks run on a worker thread, so a request is
+  // answered while one runs.
+  if (!connection.inMemory) {
+    server.attach(connection.output.clone());
+  }
+
   server.hintSettings.update(options);
   let mut refreshesSent: u32 = 0;
   // A request found while taking queued notifications, answered next.
@@ -1182,7 +1953,13 @@ export let serve(mut connection: LspConnection): Result<unit, String> {
           let (next, failed) = drainQueued(mut connection, mut server);
           pending = next;
           failure = failed;
-          let sent = server.flush();
+          let sent = if (Option.isSome(server.shared)) {
+            server.schedule()
+          }
+          else {
+            server.flush()
+          };
+
           sendAll(mut connection, move sent) |> try;
           let changed = Mem.replace(mut server.hintsChanged, false);
 

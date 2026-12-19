@@ -1,5 +1,6 @@
 import driver(check, checkProject);
 import driver:test_helpers(codes, freshRoot, writeFile);
+import driver:tree_text(quoted);
 import project:scan(loadProject);
 
 
@@ -52,3 +53,52 @@ test "acceptsTheSizedProjectWithoutErrors" {
 
 // printsCheckTimeOfEachPass: not ported, it measures the Rust passes;
 // `scripts/test-all.sh --slow` times each stage of both (04 §11.01.03).
+
+test "acceptsQuotedNamesWithAControlCharacter" {
+  assert(quoted("a\"b\\c\u{1}") == "\"a\\\"b\\\\c\\u1;\"");
+}
+
+// The diagnostics of the project at `root` as sorted lines, checked through
+// `cache`.
+let cachedLines(cache: CheckCache, root: str): Vec<String> {
+  let project = Result.unwrap(loadProject(root));
+  let work = (move loaded: Project) => checkProject(move loaded);
+  let checked = cache.check(move project, String.from("snapshot"), work);
+  let mut lines: Vec<String> = Vec.new();
+
+  for (let diagnostic in checked.model.diagnostics) {
+    let path = diagnostic.primary.path.clone();
+    let start = diagnostic.primary.startByte;
+    Vec.push(mut lines, "{diagnostic.code} {path}:{start} {diagnostic.message}");
+  }
+
+  Vec.sortBy(mut lines, (line: String) => line.clone());
+  return lines;
+}
+
+// Edits reach the check through a cache that already holds the project's
+// earlier check; the diagnostics must be those of a check with no cache
+// (04 §11.01.03 "Incremental checking").
+test "acceptsAnEditedProjectCheckedThroughTheCacheLikeAFreshCheck" {
+  let root = freshRoot("the edited project through the cache");
+  writeFile(root, "src/main.sr", "let main(): i32 \{ return 0; }");
+  writeFile(root, "src/other.sr", "let helper(): i32 \{ let x: i32 = true; return x; }");
+  writeFile(root, "src/third.sr", "let third(): i32 \{ return 3; }");
+
+  let cache = CheckCache.new();
+  let before = cachedLines(cache, root);
+  assert(Vec.len(before) > 0);
+  assert(cachedLines(cache, root) == before);
+
+  writeFile(root, "src/other.sr", "let helper(): i32 \{ let y: i32 = 1; return y; }");
+  let after = cachedLines(cache, root);
+  let fresh = cachedLines(CheckCache.new(), root);
+
+  assert(after != before);
+  assert(after == fresh);
+
+  writeFile(root, "src/third.sr", "let third(): i32 \{ let z: bool = 3; return 3; }");
+  let again = cachedLines(cache, root);
+  assert(again == cachedLines(CheckCache.new(), root));
+  assert(Vec.len(again) > Vec.len(after));
+}

@@ -11,7 +11,7 @@
 import command_line(projectRoot, usageError, writeStdout);
 import command_line:check(render, summary as checkSummary);
 import driver(onLargeStack);
-import native(buildIr, compile);
+import native(buildIr, compileIr);
 import native:runtime_object(clangVersion, hexSixteen);
 import project:packages(compilerVersion);
 import project:packages:strings(ioMessage, joinPath, joinStrings, textBytes);
@@ -74,7 +74,13 @@ export let runBuild(request: Request): i32 {
     }
 
     if (outcome.artifact is .Some(artifact)) {
-      let verb = if (outcome.rebuilt) { "built" } else { "up to date" };
+      let verb = if (outcome.rebuilt) {
+        "built"
+      }
+      else {
+        "up to date"
+      };
+
       writeStdout("{verb} {artifact}\n");
     }
 
@@ -221,9 +227,17 @@ let buildOn(root: String, move project: Project, request: Request): Outcome {
 
   let mut options = BuildOptions.forMode(request.mode);
   options.target = chosen.clone();
-  options.output = if (emit == Emit.Obj) { NativeOutput.Object } else { NativeOutput.Executable };
+
+  options.output = if (emit == Emit.Obj) {
+    NativeOutput.Object
+  }
+  else {
+    NativeOutput.Executable
+  };
+
   options.link = Link { files: request.link.clone(); libraries: request.libraries.clone() };
   options.standalone = true;
+  options.parts = emit == Emit.Exe;
 
   let name = checked.programName();
   let mut artifact = String.new();
@@ -268,7 +282,7 @@ let buildOn(root: String, move project: Project, request: Request): Outcome {
   }
 
   let stampPath = stampFile(artifact);
-  let stamped = stampText(ir.text, options, request.mode, emit, root);
+  let stamped = stampText(ir, options, request.mode, emit, root);
   let mut current = false;
 
   if (File.exists(artifact)) {
@@ -299,7 +313,7 @@ let buildOn(root: String, move project: Project, request: Request): Outcome {
   // A stale stamp must not survive a failed build.
   let _ = File.remove(stampPath);
   let linked = withRootLinks(options, root);
-  let compiled = compile(ir.text, ir.imports, linked, artifact);
+  let compiled = compileIr(ir, linked, artifact);
 
   if (compiled is .Err(error)) {
     if (error is .Link { error: failure }) {
@@ -380,10 +394,16 @@ let writeLl(diagnostics: Vec<Diagnostic>, text: str, artifact: str): Outcome {
 
 // The stamp of a build: one `key value` line each, the inputs `clang` reads
 // folded into one hash.
-let stampText(ir: str, options: BuildOptions, mode: NativeMode, emit: Emit, root: str): String {
+let stampText(ir: NativeIr, options: BuildOptions, mode: NativeMode, emit: Emit, root: str): String {
   let mut hash = Fnv.new();
-  let irBytes = textBytes(ir);
+  let irBytes = textBytes(ir.text);
   hash.add(irBytes);
+
+  for (let part in ir.parts) {
+    let partBytes = textBytes(part);
+    hash.add(partBytes);
+  }
+
   let runtimeBytes = textBytes(runtimeSource());
   hash.add(runtimeBytes);
 
@@ -404,6 +424,7 @@ let stampText(ir: str, options: BuildOptions, mode: NativeMode, emit: Emit, root
     | Obj => { "obj" }
     | Ll  => { "ll" }
   };
+
   // `clang`'s own version line: a new `clang` rebuilds too.
   let clang = clangVersion();
   let digest = hexSixteen(hash.value);

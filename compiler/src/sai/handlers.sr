@@ -840,6 +840,53 @@ let fillDefaults(checked: CheckedProject, declaringPath: str, name: str, declara
   return Result.Ok { value: () };
 }
 
+// Loads and checks the session's project with `overlays` in place of its
+// files, as `code.check` does, and remembers its diagnostics: what an
+// editor needs, without the JSON page `code.check` encodes and decodes.
+export let checkWithOverlays(session: SaiSession, move overlays: Vec<SourceOverlay>): Result<(Arc<CheckedProject>, String), SaiCallError> {
+  let projectRoot = String.from(session.root());
+
+  match (validateProjectRoot(projectRoot)) {
+    | Ok { value: _ } => {}
+    | Err { error }   => { return Result.Err { error: SaiCallError.Operation { error: error } }; }
+  };
+
+  let mut project = match (loadProject(projectRoot)) {
+    | Ok { value } => {
+        value
+      }
+    | Err { error } => {
+        return Result.Err { error: SaiCallError.Operation { error: projectError(error) } };
+      }
+  };
+
+  applyOverlays(mut project, move overlays) |> try;
+  return session.check(move project, Option.None);
+}
+
+// The snapshot of the session's project with `overlays` in place of its
+// files, without checking it: what `checkWithOverlays` would give.
+export let snapshotWithOverlays(session: SaiSession, move overlays: Vec<SourceOverlay>): Result<String, SaiCallError> {
+  let projectRoot = String.from(session.root());
+
+  match (validateProjectRoot(projectRoot)) {
+    | Ok { value: _ } => {}
+    | Err { error }   => { return Result.Err { error: SaiCallError.Operation { error: error } }; }
+  };
+
+  let mut project = match (loadProject(projectRoot)) {
+    | Ok { value } => {
+        value
+      }
+    | Err { error } => {
+        return Result.Err { error: SaiCallError.Operation { error: projectError(error) } };
+      }
+  };
+
+  applyOverlays(mut project, move overlays) |> try;
+  return Result.Ok { value: session.snapshotOf(project) };
+}
+
 export let codeCheck(session: SaiSession, move params: CodeCheckParams): Result<CodeCheckResult, SaiCallError> {
   let originalParams = params.toJson();
   let projectRoot = String.from(session.root());
@@ -1282,20 +1329,38 @@ export let applyOverlays(mut project: Project, move overlays: Vec<SourceOverlay>
     }
   }
 
-  Vec.retain(mut project.modules, (module) => !OrderedMap.contains(replacements, module.sourcePath));
-  let mut paths: Vec<String> = Vec.new();
+  // A file that is on disk takes its overlay's text where it stands, so
+  // opening a file in an editor doesn't reorder the project: a project whose
+  // texts are the same then has the same sources as the disk's.
+  let count = Vec.len(project.modules);
 
-  for (let path in OrderedMap.keys(replacements)) {
-    Vec.push(mut paths, path.clone());
-  }
+  for (let index in 0..count) {
+    let path = project.modules[index].sourcePath.clone();
 
-  for (let path in paths) {
-    if (OrderedMap.remove(mut replacements, path) is .Some(module)) {
-      Vec.push(mut project.modules, module.clone());
+    let taken = OrderedMap.remove(mut replacements, path);
+
+    if (Option.isSome(taken)) {
+      project.modules[index] = Option.unwrap(move taken);
     }
   }
 
-  Vec.sortBy(mut project.modules, (module) => module.sourcePath.clone());
+  // A file that isn't on disk joins the sorted list.
+  if (OrderedMap.len(replacements) > 0) {
+    let mut paths: Vec<String> = Vec.new();
+
+    for (let path in OrderedMap.keys(replacements)) {
+      Vec.push(mut paths, path.clone());
+    }
+
+    for (let path in paths) {
+      if (OrderedMap.remove(mut replacements, path) is .Some(module)) {
+        Vec.push(mut project.modules, module.clone());
+      }
+    }
+
+    Vec.sortBy(mut project.modules, (module) => module.sourcePath.clone());
+  }
+
   return Result.Ok { value: () };
 }
 

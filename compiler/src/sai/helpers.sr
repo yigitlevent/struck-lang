@@ -3,7 +3,7 @@ import project:prelude(preludeCodePath, preludePath);
 import project:scan(loadProject as loadFromDisk);
 import sai(defaultMaxBytes, defaultMaxItems, historyLength, jsonFieldsOf, jsonPut, jsonSet, jsonText, maximumMaxBytes, maximumMaxItems);
 import sai:json(copyJson);
-import verify(checkProject);
+import verify(checkProjectProgress);
 
 
 impl SaiSession = {
@@ -55,11 +55,32 @@ impl SaiSession = {
   }
 
   let checkUnrecorded(this, move project: Project, expected: Option<String>): Result<(Arc<CheckedProject>, String), SaiCallError> {
+    // A project the cache keeps has its snapshot already, so the sources
+    // are hashed only for one it has not seen.
+    if (this.cache.kept(project) is .Some(found)) {
+      if (found is (checked, snapshot)) {
+        expectSnapshot(expected, snapshot) |> try;
+        return Result.Ok { value: (checked.clone(), snapshot.clone()) };
+      }
+    }
+
     let current = projectSnapshot(project);
     expectSnapshot(expected, current) |> try;
-    let work = checkProject;
-    let checked = this.cache.check(move project, work);
+    let progress = this.cache.progress.clone();
+    let work = (move given: Project) => checkProjectProgress(move given, progress.clone());
+    let checked = this.cache.check(move project, current.clone(), work);
     return Result.Ok { value: (checked, current) };
+  }
+
+  // The snapshot of `project`, taken from the cache when it keeps it.
+  let snapshotOf(this, project: Project): String {
+    if (this.cache.kept(project) is .Some(found)) {
+      if (found is (checked, snapshot)) {
+        return snapshot.clone();
+      }
+    }
+
+    return projectSnapshot(project);
   }
 
   let remember(this, current: str, diagnostics: Vec<Diagnostic>): unit {
@@ -76,7 +97,7 @@ impl SaiSession = {
 
     match (this.loadProject()) {
       | Ok { value } => {
-          current = projectSnapshot(value);
+          current = this.snapshotOf(value);
         }
       | Err { error } => {
           if (Option.isNone(expected)) {
@@ -872,44 +893,59 @@ export let requestFingerprint(method: str, params: Json): String {
 // Names the state of a project: its source paths and texts and the
 // compiler version. Equal snapshots saw the same project.
 export let projectSnapshot(project: Project): String {
-  let mut input = "struck {compilerVersion()}\n";
+  let mut first = 0xcbf29ce484222325u64;
+  let mut second = 0x84222325cbf29ce4u64;
+  // The hash runs over each text where it stands, as over their
+  // concatenation, so no copy of every source is built.
+  feed(mut first, mut second, "struck {compilerVersion()}\n");
 
   if (project.manifest is .Some(manifest)) {
     let text = manifest.text();
-    String.push(mut input, "{manifest.path()}\n{String.len(text)}\n");
-    String.push(mut input, text);
+    feed(mut first, mut second, "{manifest.path()}\n{String.len(text)}\n");
+    feed(mut first, mut second, text);
   }
 
   for (let module in project.modules) {
     let text = module.source.text();
-    String.push(mut input, "{module.sourcePath}\n{String.len(text)}\n");
-    String.push(mut input, text);
+    feed(mut first, mut second, "{module.sourcePath}\n{String.len(text)}\n");
+    feed(mut first, mut second, text);
   }
 
   if (project.prelude.schemaText is .Some(text)) {
-    String.push(mut input, "{preludePath()}\n{String.len(text)}\n");
-    String.push(mut input, text);
+    feed(mut first, mut second, "{preludePath()}\n{String.len(text)}\n");
+    feed(mut first, mut second, text);
   }
 
   if (project.prelude.code is .Some(text)) {
-    String.push(mut input, "{preludeCodePath()}\n{String.len(text)}\n");
-    String.push(mut input, text);
+    feed(mut first, mut second, "{preludeCodePath()}\n{String.len(text)}\n");
+    feed(mut first, mut second, text);
   }
 
-  return hash(input);
+  return hashText(first, second);
 }
+
+// A name for `input` that is the same on every run and platform, as the
+// snapshots are.
+export let textFingerprint(input: str): String { return hash(input); }
 
 // Two FNV-1a variants side by side: stable across runs and platforms.
 let hash(input: str): String {
   let mut first = 0xcbf29ce484222325u64;
   let mut second = 0x84222325cbf29ce4u64;
+  feed(mut first, mut second, input);
+  return hashText(first, second);
+}
 
+// Takes the bytes of `input` into the two hashes.
+let feed(mut first: u64, mut second: u64, input: str): unit {
   for (let byte in String.bytes(input)) {
     first = (first ^ u64.from(byte)).wrappingMul(0x100000001b3u64);
     second = (second ^ u64.from(byte)).wrappingMul(0x100000001b3u64);
     second = second ^ (second >> 29u32);
   }
+}
 
+let hashText(first: u64, second: u64): String {
   let mut text = hexWord(first);
   String.push(mut text, hexWord(second));
   return text;

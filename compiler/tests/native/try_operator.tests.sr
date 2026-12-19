@@ -1,0 +1,174 @@
+import driver:test_helpers(mainRoot, writeFile);
+import native:test_helpers(aborts, compareWithin, linkedWith, logs, recordFacts, returns, returnsProject);
+
+
+// `try`, panics, `print`, fallible allocation and C calls, built natively
+// and compared with the interpreter (03 §09.05).
+
+// The text of a guard's destruction log entry.
+let guard(id: i32): String { return "Guard \{ id: {id} }"; }
+
+// Checks that a comparison, when `clang` was there to make one, ended with
+// the value `value`.
+let expectReturned(found: Option<Ran>, value: str): unit {
+  if (found is .Some(ran)) {
+    if (ran is (did, _)) {
+      if (did is .Returned(text)) {
+        assert(text == value);
+        return;
+      }
+
+      assert(false);
+    }
+  }
+}
+
+// `expectReturned` for an abort with the report `report`.
+let expectAborted(found: Option<Ran>, report: str): unit {
+  if (found is .Some(ran)) {
+    if (ran is (did, _)) {
+      if (did is .Aborted(text)) {
+        assert(text == report);
+        return;
+      }
+
+      assert(false);
+    }
+  }
+}
+
+// `main` of the project of `types` and `source`, built and run within
+// `budget` live allocations, returns `value`.
+let returnsWithin(budget: usize, types: str, source: str, value: str): unit {
+  let root = mainRoot(types, source);
+  expectReturned(compareWithin(root, Option.Some { value: budget }), value);
+}
+
+// `main` of `source`, built and run within `budget` live allocations,
+// aborts with `report`.
+let abortsWithin(budget: usize, source: str, report: str): unit {
+  let root = mainRoot("", source);
+  expectAborted(compareWithin(root, Option.Some { value: budget }), report);
+}
+
+test "acceptsAPanicInANestedCallNatively" {
+  aborts("let pick(n: i32): i32 \{ return if (n == 0) \{ panic(\"no zero\") } else \{ n }; }\nlet main(): i32 \{ let message = \"unused\"; return pick(3) + pick(0); }", "panic at src/main.sr:1:46: no zero");
+  aborts("let main(): i32 \{ let message = \"from a local\"; panic(message); }", "panic at src/main.sr:1:49: from a local");
+}
+
+test "acceptsTryOnOptionsAndResultsNatively" {
+  logs("", "let half(n: i32): Option<i32> \{ if (n % 2 == 0) \{ return Option.Some \{ value: n / 2; }; } return Option.None; }\n        let quarter(n: i32): Option<i32> \{ let g = Guard \{ id: n; }; let h = half(n) |> try; return half(h); }\n        let check(n: i32): Result<i32, Guard> \{ if (n > 5) \{ return Result.Err \{ error: Guard \{ id: n; }; }; } return Result.Ok \{ value: n; }; }\n        let both(a: i32, b: i32): Result<i32, Guard> \{ let x = check(a) |> try; let y = check(b) |> try; return Result.Ok \{ value: x + y; }; }\n        let main(): i32 \{\n            let mut total = 0;\n            match (quarter(8)) \{ Option.Some \{ value } => \{ total += value; } Option.None => \{ total += 100; } };\n            match (quarter(6)) \{ Option.Some \{ value } => \{ total += value; } Option.None => \{ total += 10; } };\n            match (quarter(3)) \{ Option.Some \{ value } => \{ total += value; } Option.None => \{ total += 1000; } };\n            match (both(1, 2)) \{ Result.Ok \{ value } => \{ total += value; } Result.Err \{ error } => \{ total += error.id; } };\n            match (both(9, 2)) \{ Result.Ok \{ value } => \{ total += value; } Result.Err \{ error } => \{ total += error.id; } };\n            return total;\n        }", "1024", Vec.from([
+    guard(8),
+    guard(6),
+    guard(3),
+    guard(9),
+  ]));
+}
+
+test "acceptsMethodsOfOptionAndResultNatively" {
+  logs("", "let half(n: i32): Option<i32> \{ if (n % 2 == 0) \{ return Option.Some \{ value: n / 2; }; } return Option.None; }\n        let check(n: i32): Result<i32, Guard> \{ if (n > 5) \{ return Result.Err \{ error: Guard \{ id: n; }; }; } return Result.Ok \{ value: n; }; }\n        let main(): i32 \{\n            let four = half(8); let none = half(3);\n            let a = (if (Option.isSome(four)) \{ 1 } else \{ 0 }) + (if (Option.isNone(none)) \{ 2 } else \{ 0 }) + Option.unwrapOr(half(3), 4) * 10 + Option.unwrap(half(6)) * 100;\n            let b = Option.unwrapOr(Option.map(half(10), (n: i32) => \{ return n + 1; }), 0) + Option.unwrapOr(Option.andThen(half(12), half), 0) * 10;\n            let two = check(2); let c = if (Result.isOk(two)) \{ 1000 } else \{ 0 };\n            let d = Result.unwrapOr(check(9), 7) + Option.unwrapOr(Result.ok(check(3)), 0) * 10;\n            let e = Option.unwrapOr(Result.err(Result.mapErr(check(8), (move g: Guard) => \{ return g.id * 2; })), 0);\n            let f = match (Option.okOr(half(5), Guard \{ id: 11; })) \{ Result.Ok \{ value } => \{ value } Result.Err \{ error } => \{ error.id } };\n            return a + b + c + d + e + f;\n        }", "1443", Vec.from([
+    guard(9),
+    guard(8),
+    guard(11),
+  ]));
+}
+
+test "acceptsAGlobalWithADestructorThatIsNeverDestroyedNatively" {
+  logs("impl Guard = \{ let look(this): i32; }", "impl Guard = \{ let look(this) \{ return this.id; } }let KEEPER = Guard \{ id: 9; };let main(): i32 \{ return KEEPER.look() + KEEPER.id; }", "18", Vec.new());
+}
+
+// `print` writes each message in order, and what was printed before an
+// abort stays printed.
+test "acceptsPrintNatively" {
+  returns("@effects(io) let main(): i32 \{\n            print(\"one\");\n            let message = \"two \\u\{e9}\";\n            print(message);\n            for (let i in 0..2) \{ print(\"loop\"); }\n            return 3;\n        }", "3");
+  aborts("@effects(io, panic) let main(): i32 \{ print(\"before\"); panic(\"stop\"); }", "panic at src/main.sr:1:56: stop");
+}
+
+// Past the budget, `Box.tryNew` and `Box.tryNewIn` give the value back in
+// `AllocError`, and `Box.new` and `Box.newIn` abort.
+test "acceptsTryBoxesPastTheBudgetNatively" {
+  returnsWithin(2, "type Bin = \{ value: i32; }", "@effects(alloc) let main(): i32 \{let held = Box.new(1);let kept = Box.tryNew(Bin \{ value: 2; });let lost = Box.tryNew(Bin \{ value: 7; });let arena = Arena.new();let also = Box.tryNewIn(Bin \{ value: 30; }, arena);let a: i32 = match (kept) \{ Ok ok => \{ ok.value.value * 100 } Err err => \{ 0 } };let b: i32 = match (lost) \{ Ok ok => \{ 0 } Err err => \{ err.error.value.value } };let c: i32 = match (also) \{ Ok ok => \{ 0 } Err err => \{ err.error.value.value } };return a + b + c;}", "237");
+  abortsWithin(1, "@effects(alloc) let main(): i32 \{let first = Box.new(1);let second = Box.new(2);return first + second;}", "out of memory at src/main.sr:1:70");
+  abortsWithin(1, "@effects(alloc) let main(): i32 \{let arena = Arena.new();let first = Box.newIn(1, arena);let second = Box.newIn(2, arena);return first + second;}", "out of memory at src/main.sr:1:103");
+}
+
+// Past the budget, each `try` form of `Vec` and `String` gives its value
+// back; a buffer that has its memory still grows.
+test "acceptsTryCollectionOperationsPastTheBudgetNatively" {
+  returnsWithin(2, "type Item = \{ value: i32; }", "let main(): i32 \{let mut v: Vec<Item> = Vec.new();let a: i32 = match (Vec.tryPush(mut v, Item \{ value: 1; })) \{ Ok ok => \{ 1 } Err err => \{ 0 } };let mut other: Vec<Item> = Vec.new();Vec.push(mut other, Item \{ value: 3; });let mut w: Vec<Item> = Vec.new();let b: i32 = match (Vec.tryPush(mut w, Item \{ value: 7; })) \{ Ok ok => \{ 0 } Err err => \{ err.error.value.value } };let c: i32 = match (Vec.tryReserve(mut w, 4)) \{ Ok ok => \{ 0 } Err err => \{ 20 } };let d: i32 = match (Vec.tryReserve(mut w, 0)) \{ Ok ok => \{ 300 } Err err => \{ 0 } };let e: i32 = match (Vec.tryInsert(mut w, 0, Item \{ value: 9; })) \{ Ok ok => \{ 0 } Err err => \{ err.error.value.value * 1000 } };let mut s = String.new();let g: i32 = match (String.tryPush(mut s, \"x\")) \{ Ok ok => \{ 0 } Err err => \{ 100000 } };let f: i32 = match (Vec.tryExtend(mut w, move other)) \{ Ok ok => \{ 0 } Err err => \{ err.error.value[0].value * 10000 } };let mut grew: i32 = 0;for (let mut k: i32 = 0; k < 20; k = k + 1) \{grew = grew + match (Vec.tryPush(mut v, Item \{ value: k; })) \{ Ok ok => \{ 1 } Err err => \{ 0 } };}return a + b + c + d + e + f + g + grew * 1000000;}", "20139328");
+}
+
+test "acceptsTryFromInAndOutOfRangeNatively" {
+  returns("let bit(o: Option<u8>): i64 \{ return match (o) \{ Some \{ value: v } => \{ i64.from(v) + 1 } None => \{ 0 } }; } let wide(o: Option<i64>): i64 \{ return match (o) \{ Some \{ value: v } => \{ v / 1000000000000 } None => \{ -1 } }; } let main(): i64 \{ let a: i32 = 300; let b: i32 = 200; let c: i32 = -1; let d: u64 = 9223372036854775808; let e: f64 = 255.9; let f: f64 = 256.0; let g: f64 = -0.5; let h: f64 = -1.0; let i: f32 = 3.5; let j: f64 = 9223372036854775808.0; let k: f64 = -9223372036854775808.0; let nan: f64 = 0.0 / 0.0; let small = bit(u8.tryFrom(a)) + bit(u8.tryFrom(b)) * 10 + bit(u8.tryFrom(c)) * 10000 + bit(u8.tryFrom(e)) * 100000 + bit(u8.tryFrom(f)) + bit(u8.tryFrom(g)) * 1000000 + bit(u8.tryFrom(h)) + bit(u8.tryFrom(i)) * 10000000 + bit(u8.tryFrom(nan)); let big = wide(i64.tryFrom(d)) + wide(i64.tryFrom(j)) + wide(i64.tryFrom(k)); return small * 1000 + big; }", "66592786626");
+}
+
+test "acceptsPrintAsAValueNatively" {
+  returns("let main(): i32 \{ let say = print; say(\"one\"); let again = say; again(\"two\"); return 3; }", "3");
+}
+
+test "acceptsAnIndexThatNeverFinishesNatively" {
+  aborts("@effects(alloc) let main(): i32 \{ let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1); return v[panic(\"no index\")]; }", "panic at src/main.sr:1:97: no index");
+  aborts("@effects(alloc) let main(): i32 \{ let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1); let r: View<i32> = v[panic(\"no place\")]; return r; }", "panic at src/main.sr:1:109: no place");
+}
+
+// The offset of the field `name`.
+let offsetOf(facts: LayoutFacts, name: str): u64 {
+  for (let field in facts.fields) {
+    if (field.name == name) {
+      return field.offset;
+    }
+  }
+
+  panic("no field {name}");
+}
+
+// The C side of the program: it lays `Point` out itself and checks it
+// against the offsets `layout.inspect` reports (04 §12.05).
+let bridgeLink(dir: str, checked: CheckedProject): Link {
+  let facts = recordFacts(checked, "Point");
+  let x = offsetOf(facts, "x");
+  let y = offsetOf(facts, "y");
+  let size = facts.size;
+  let align = facts.alignment;
+  let source = "#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>\nstruct Point \{ int32_t x; int64_t y; };\n_Static_assert(offsetof(struct Point, x) == {x}, \"x\");\n_Static_assert(offsetof(struct Point, y) == {y}, \"y\");\n_Static_assert(sizeof(struct Point) == {size}, \"size\");\n_Static_assert(_Alignof(struct Point) == {align}, \"align\");\nint32_t twice(int32_t);\nextern const int32_t seed;\nint32_t cBase = 1000;\nint32_t cApply(int32_t x) \{ return twice(x) + seed; }\nint64_t cSum(const struct Point *p) \{ return p->x * 100 + p->y; }\nvoid cBump(struct Point *p) \{ p->x += 1; p->y += 2; }\nint32_t cLen(const char *s, size_t n) \{ int32_t k = 0; for (size_t i = 0; i < n; i++) k += s[i] == 'a'; return k * 10 + (int32_t)n; }\nbool cFlip(bool b) \{ return !b; }\nint8_t c_neg(int8_t n) \{ return -n; }\n";
+
+  writeFile(dir, "bridge.c", source);
+  let file = Path.of(dir).join("bridge.c").text;
+
+  return Link { files: Vec.from([file]); libraries: Vec.new() };
+}
+
+test "acceptsProgramsCallingCAndCalledFromCNatively" {
+  let root = mainRoot("@repr(C) type Point = \{ x: i32; y: i64; }", "extern \"C\" \{\n            @effects() import let cApply(x: i32): i32;\n            @effects() import let cSum(p: Point): i64;\n            @effects() import let cBump(mut p: Point): unit;\n            @effects() import let cLen(s: str): i32;\n            @effects() import let cFlip(b: bool): bool;\n            @effects() @link_name(\"c_neg\") import let cNeg(n: i8): i8;\n            import let cBase: i32;\n            export let twice(n: i32): i32;\n            export let seed: i32;\n        }\n        let seed: i32 = 7;\n        let twice(n: i32): i32 \{ return n * 2; }\n        let main(): i64 \{\n            let mut p = Point \{ x: 3; y: 4; };\n            unsafe \{\n                let a = cApply(5);\n                cBump(mut p);\n                let s = cSum(p);\n                let len = cLen(\"banana\");\n                let flip = cFlip(false);\n                let neg = cNeg(-5);\n                let base = cBase;\n                let mut f: i64 = 0;\n                if (flip) \{ f = 1; }\n                return i64.from(a) + s * 100 + i64.from(len) * 100000 + f * 10000000\n                    + i64.from(neg) * 100000000 + i64.from(base) * 1000000000;\n            }\n            return 0;\n        }");
+  let dir = String.from(root);
+
+  let ran = linkedWith(root, (checked: CheckedProject) => { return bridgeLink(dir, checked); });
+
+  // 17, 406, 36, true, 5 and 1000, each at its own place.
+  if (ran is .Some(outcome)) {
+    if (outcome is .Err(error)) {
+      panic(error.text());
+    }
+
+    if (outcome is .Ok(values)) {
+      assert(Vec.len(values) == 2);
+      assert(values[0] == "1000513640617");
+      assert(values[1] == "1000513640617");
+    }
+  }
+}
+
+test "acceptsPanicAsAValueNatively" {
+  aborts("let run<F: Fn(str) -> never>(f: F, message: str): i32 \{ return f(message); }\nlet main(): i32 \{\nlet fail = panic;\nreturn run(fail, \"boom\");\n}", "panic at src/main.sr:1:64: boom");
+}
+
+// 03 §09.05 rule 5: a panic inside the standard library is reported at the
+// call in the program that reached it.
+test "acceptsReportingAFailedUnwrapAtItsCallNatively" {
+  aborts("let main(): i32 \{ let o: Option<i32> = Option.None; return Option.unwrap(o); }", "panic at src/main.sr:1:60: called `Option.unwrap` on `None`");
+  aborts("let main(): i32 \{\n  let o: Option<i32> = Option.None;\n  return Option.expect(o, \"need one\");\n}", "panic at src/main.sr:3:10: need one");
+}
+
+test "acceptsTryOnAnErrorBuiltFromAVariantNatively" {
+  returnsProject("type ShelfError = | NoSuchBook | TooLong \{ pages: i32 }", "let f(o: Option<i32>): Result<i32, ShelfError> \{let v = Option.okOr(o, ShelfError.TooLong \{ pages: 9 }) |> try;return Result.Ok \{ value: v + 1 };}let main(): i32 \{let bad = match (f(Option.None)) \{ Result.Ok ok => \{ 0 } Result.Err err => \{ 10 } };let good = match (f(Option.Some \{ value: 2 })) \{ Result.Ok ok => \{ ok.value } Result.Err err => \{ 0 } };return bad + good;}", "13");
+}

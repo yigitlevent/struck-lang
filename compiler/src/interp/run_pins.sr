@@ -1,0 +1,598 @@
+import project:packages:strings(textBytes);
+import sai:test_helpers(at, hasField, textAt);
+
+
+// The pins of the runs the interpreter's tests make and of the conformance
+// fixtures that pin a run (04 §11.01.06 "What it runs"): how a run is written
+// as a pin, compared with one, and blessed.
+
+// ---- Json values -------------------------------------------------------
+
+export let textJson(text: str): Json { return Json.Text { value: String.from(text) }; }
+
+export let fieldOf(key: str, move value: Json): JsonField {
+  return JsonField { key: String.from(key); value: value };
+}
+
+export let objectJson(move fields: Vec<JsonField>): Json { return Json.Object { fields: fields }; }
+
+export let stringsJson(items: Vec<String>): Json {
+  let mut out: Vec<Json> = Vec.new();
+
+  for (let item in items) {
+    Vec.push(mut out, Json.Text { value: item.clone() });
+  }
+
+  return Json.Array { items: out };
+}
+
+export let canonical(value: Json): String {
+  return Result.expect(value.writeCanonical(), "the value writes");
+}
+
+// ---- A run as a pin ----------------------------------------------------
+
+// How a run ended, as a pin states it.
+export let endedText(run: Run): String {
+  let outcome: View<InterpOutcome> = run.outcome;
+
+  return match (outcome) {
+    | Returned { value } => {
+        "returns {value}"
+      }
+    | Exited { code } => {
+        "exits {code}"
+      }
+    | Aborted { abort: _ } => {
+        let report = Option.unwrapOr(run.report.clone(), String.from("?"));
+        "aborts {report}"
+      }
+    | Unsupported { what } => {
+        "unsupported {what}"
+      }
+    | Fault { what } => {
+        "fault {what}"
+      }
+    | Limit { limit } => {
+        "limit {limitText(limit)}"
+      }
+  };
+}
+
+let limitText(limit: Limit): str {
+  return match (limit) {
+    | Steps => { "Steps" }
+    | Depth => { "Depth" }
+  };
+}
+
+let changedFilesJson(run: Run): Json {
+  let mut files: Vec<Json> = Vec.new();
+
+  for (let entry in run.changedFiles) {
+    if (entry is (path, text)) {
+      let mut pair: Vec<Json> = Vec.new();
+      Vec.push(mut pair, Json.Text { value: path.clone() });
+      Vec.push(mut pair, Json.Text { value: text.clone() });
+      Vec.push(mut files, Json.Array { items: pair });
+    }
+  }
+
+  return Json.Array { items: files };
+}
+
+// A run as its pin states it: what it ended with, what it printed and wrote,
+// what it destroyed and the files it changed. The steps it had left and
+// where memory first ran short are left out: they count the interpreter's
+// own work.
+export let runPin(run: Run): Json {
+  let mut fields: Vec<JsonField> = Vec.new();
+  Vec.push(mut fields, fieldOf("ended", textJson(endedText(run))));
+  Vec.push(mut fields, fieldOf("printed", stringsJson(run.printed)));
+  Vec.push(mut fields, fieldOf("output", textJson(run.output)));
+  Vec.push(mut fields, fieldOf("errors", stringsJson(run.errors)));
+  Vec.push(mut fields, fieldOf("destroyed", stringsJson(run.destroyed)));
+  Vec.push(mut fields, fieldOf("changed_files", changedFilesJson(run)));
+  return objectJson(move fields);
+}
+
+// Everything a run holds, to show two runs of one program are the same.
+export let runDigest(run: Run): String {
+  let mut text = Result.expect(runPin(run).write(), "the pin writes");
+  let memory: View<Option<(usize, usize)>> = run.shortOfMemory;
+
+  if (memory is .Some(pair)) {
+    if (pair is (printed, destroyed)) {
+      String.push(mut text, "|short {printed} {destroyed}");
+    }
+  }
+
+  let steps: View<Option<u64>> = run.stepsLeft;
+
+  if (steps is .Some(left)) {
+    String.push(mut text, "|steps {left}");
+  }
+
+  return text;
+}
+
+// ---- The program a run belongs to -------------------------------------
+
+let fnv(hash: u64, byte: u8): u64 { return (hash ^ u64.from(byte)).wrappingMul(1099511628211); }
+
+let fnvText(hash: u64, text: str): u64 {
+  let mut next = hash;
+  let mut index: usize = 0;
+
+  while (index < String.len(text)) {
+    next = fnv(next, String.byteAt(text, index));
+    index = index + 1;
+  }
+
+  return next;
+}
+
+export let hashText(text: str): String { return "{fnvText(14695981039346656037, text)}"; }
+
+// The files below `folder` of `root`, as paths relative to `root`.
+let collectFiles(root: str, folder: str, mut files: Vec<String>): unit {
+  let folderPath = Path.of(root).join(folder);
+  let .Ok { value: entries } = Directory.list(folderPath.text) else { return; };
+
+  for (let entry in entries) {
+    let relative = "{folder}/{entry.name}";
+
+    if (entry.kind is .Folder) {
+      collectFiles(root, relative, mut files);
+    }
+    else {
+      Vec.push(mut files, move relative);
+    }
+  }
+}
+
+// The hash of the project's source files (FNV-1a over each path under `src/`,
+// `types/` and `tests/` and its bytes, in path order), which tells one program
+// of a test from another.
+export let programHash(root: str): String {
+  let mut files: Vec<String> = Vec.new();
+  let folders: Array<str, 3> = ["src", "types", "tests"];
+
+  for (let folder in folders) {
+    collectFiles(root, folder, mut files);
+  }
+
+  Vec.sort(mut files);
+  let mut hash: u64 = 14695981039346656037;
+
+  for (let relative in files) {
+    hash = fnvText(hash, relative);
+    hash = fnv(hash, 0);
+
+    let joined = Path.of(root).join(relative);
+    let read = File.readBytes(joined.text);
+
+    if (read is .Ok { value: bytes }) {
+      let mut position: usize = 0;
+
+      while (position < Vec.len(bytes)) {
+        hash = fnv(hash, bytes[position]);
+        position = position + 1;
+      }
+    }
+  }
+
+  return "{hash}";
+}
+
+let joinedWith(items: Vec<String>, separator: str): String {
+  let mut text = String.new();
+  let mut index: usize = 0;
+
+  while (index < Vec.len(items)) {
+    if (index > 0) {
+      String.push(mut text, separator);
+    }
+
+    String.push(mut text, items[index]);
+    index = index + 1;
+  }
+
+  return text;
+}
+
+let mapText(map: OrderedMap<String, String>): String {
+  let mut text = String.new();
+
+  for (let entry in OrderedMap.entries(map)) {
+    String.push(mut text, "{entry.key}={entry.value};");
+  }
+
+  return text;
+}
+
+// What a run was given besides its program: the limits and the inputs,
+// written so that two different gives are two texts.
+export let givenText(limits: Limits, inputs: RunInputs): String {
+  let mut text = String.new();
+  let budget: View<Option<usize>> = limits.budget;
+
+  if (budget is .Some(count)) {
+    String.push(mut text, "budget={count};");
+  }
+
+  if (limits.reverseParallel) {
+    String.push(mut text, "reverse;");
+  }
+
+  let steps: View<Option<u64>> = limits.steps;
+
+  if (steps is .Some(count)) {
+    String.push(mut text, "steps={count};");
+  }
+
+  let depth: View<Option<u32>> = limits.depth;
+
+  if (depth is .Some(count)) {
+    String.push(mut text, "depth={count};");
+  }
+
+  let lines = joinedWith(inputs.lines, "\u{1}");
+  String.push(mut text, "|lines={lines}");
+  String.push(mut text, "|files={mapText(inputs.files)}");
+  let arguments = joinedWith(inputs.arguments, "\u{1}");
+  String.push(mut text, "|arguments={arguments}");
+  String.push(mut text, "|environment={mapText(inputs.environment)}");
+  String.push(mut text, "|clock={inputs.clock.start},{inputs.clock.step}");
+  String.push(mut text, "|entropy={inputs.entropy}|system={inputs.system}|hosts=");
+
+  for (let entry in OrderedMap.entries(inputs.hosts)) {
+    let hosts = joinedWith(entry.value, ",");
+    String.push(mut text, "{entry.key}={hosts};");
+  }
+
+  String.push(mut text, "|processes=");
+
+  for (let process in inputs.processes) {
+    let processArguments = joinedWith(process.arguments, " ");
+    String.push(mut text, "{process.program} {processArguments} {process.stdout} {process.stderr} {process.exit};");
+  }
+
+  return text;
+}
+
+// ---- The pins of the interpreter's own tests --------------------------
+
+// One line a program: the hash of its files and of what it ran with, a tab,
+// and its run.
+export let runsFile(): str { return "tests/interp/runs.txt"; }
+
+let pinnedLine(text: str, key: str): Option<String> {
+  for (let line in String.split(text, "\n")) {
+    if (line.startsWith(key)) {
+      let after = Option.unwrap(line.slice(String.len(key), String.len(line)));
+
+      if (after.startsWith("\t")) {
+        let rest = Option.unwrap(after.slice(1, String.len(after)));
+        return Option.Some { value: String.from(rest) };
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// Checks the run of an interpreter test against its pin in `runs.txt`. A pin
+// is keyed by the hash of the test's files and what it ran with.
+// `STRUCK_BLESS=1` adds the pin of a program that has none.
+export let assertPinnedRun(run: Run, root: str, given: str): unit {
+  let key = "{programHash(root)}-{hashText(given)}";
+  let got = Result.expect(runPin(run).write(), "the pin writes");
+  let read = okOf(File.readText(runsFile()));
+  let existing = Option.unwrapOr(move read, String.new());
+  let pinned = pinnedLine(existing, key);
+
+  if (Option.isNone(pinned) && Env.get("STRUCK_BLESS") == Option.Some { value: String.from("1") }) {
+    // One append a pin: tests on other threads bless beside it.
+    let line = "{key}\t{got}\n";
+
+    if (File.append(runsFile(), textBytes(line)) is .Err(error)) {
+      panic("couldn't add the pin to {runsFile()}: {String.of(error)}");
+    }
+
+    return;
+  }
+
+  if (pinned is .Some(line)) {
+    if (line == got) {
+      return;
+    }
+  }
+
+  let shown = Option.unwrapOr(move pinned, String.from("none"));
+  panic("the run differs from its pin {shown}: the line of {runsFile()} is {key}\t{got}");
+}
+
+let okOf(result: Result<String, IoError>): Option<String> {
+  return match (result) {
+    | Ok { value }     => { Option.Some { value: value.clone() } }
+    | Err { error: _ } => { Option.None }
+  };
+}
+
+// ---- The run pin of a conformance fixture -----------------------------
+
+let runPinFields(): Array<str, 10> {
+  return [
+    "returns",
+    "aborts",
+    "exits",
+    "destroyed",
+    "budget",
+    "printed",
+    "output",
+    "errors",
+    "changed_files",
+    "inputs",
+  ];
+}
+
+// Why a fixture's `run` is no pin, or `None` when it is one: an object with
+// no field the pin doesn't know. `{}` is one, for a blessing to fill.
+export let runPinProblem(id: str, pin: Json): Option<String> {
+  let .Object { fields } = pin else {
+    return Option.Some { value: "{id}: bad `run`: invalid type: expected struct ExpectedRun" };
+  };
+
+  let known = runPinFields();
+
+  for (let field in fields) {
+    let mut found = false;
+
+    for (let name in known) {
+      if (name == field.key) {
+        found = true;
+      }
+    }
+
+    if (!found) {
+      return Option.Some { value: "{id}: bad `run`: unknown field `{field.key}`" };
+    }
+  }
+
+  return Option.None;
+}
+
+// How many of `returns`, `aborts` and `exits` a pin has.
+export let endingsPinned(pin: Json): usize {
+  let mut count: usize = 0;
+
+  if (hasField(pin, "", "returns")) {
+    count = count + 1;
+  }
+
+  if (hasField(pin, "", "aborts")) {
+    count = count + 1;
+  }
+
+  if (hasField(pin, "", "exits")) {
+    count = count + 1;
+  }
+
+  return count;
+}
+
+let returnedValue(run: Run): Option<String> {
+  let outcome: View<InterpOutcome> = run.outcome;
+
+  if (outcome is .Returned(value)) {
+    return Option.Some { value: value.clone() };
+  }
+
+  return Option.None;
+}
+
+let exitedCode(run: Run): Option<i32> {
+  let outcome: View<InterpOutcome> = run.outcome;
+
+  if (outcome is .Exited(code)) {
+    return Option.Some { value: code };
+  }
+
+  return Option.None;
+}
+
+// A list the pin leaves out is empty.
+let listPin(pin: Json, key: str): String {
+  if (hasField(pin, "", key)) {
+    return canonical(at(pin, key));
+  }
+
+  return String.from("[]");
+}
+
+// Whether `run` is what the fixture `id` pins: its return or abort report,
+// its destruction log and what it printed. `None` when it is; else why not.
+export let checkPinnedRun(id: str, pin: Json, run: Run): Option<String> {
+  if (hasField(pin, "", "returns")) {
+    let value = textAt(pin, "returns");
+    let got = returnedValue(run);
+
+    if (!(got == Option.Some { value: value.clone() })) {
+      let shown = endedText(run);
+      return Option.Some { value: "{id}: main's return: expected {value}, got {shown}" };
+    }
+  }
+
+  if (hasField(pin, "", "aborts")) {
+    let report = textAt(pin, "aborts");
+    let got: Option<String> = run.report.clone();
+
+    if (!(got == Option.Some { value: report.clone() })) {
+      let shown = endedText(run);
+      return Option.Some { value: "{id}: abort report: expected {report}, got {shown}" };
+    }
+  }
+
+  if (hasField(pin, "", "exits")) {
+    let wanted = at(pin, "exits");
+    let code = exitedCode(run);
+    let mut same = false;
+
+    let number = wanted.asI64();
+
+    if (number is .Some(expectedCode)) {
+      if (code is .Some(got)) {
+        same = expectedCode == i64.from(got);
+      }
+    }
+
+    if (!same) {
+      let shown = endedText(run);
+      return Option.Some { value: "{id}: exit: expected {canonical(wanted)}, got {shown}" };
+    }
+  }
+
+  let destroyed = canonical(stringsJson(run.destroyed));
+
+  if (destroyed != listPin(pin, "destroyed")) {
+    let wanted = listPin(pin, "destroyed");
+    return Option.Some { value: "{id}: destruction log: expected {wanted}, got {destroyed}" };
+  }
+
+  let printed = canonical(stringsJson(run.printed));
+
+  if (printed != listPin(pin, "printed")) {
+    let wanted = listPin(pin, "printed");
+    return Option.Some { value: "{id}: printed: expected {wanted}, got {printed}" };
+  }
+
+  let output = canonical(textJson(run.output));
+
+  let wantedOutput = if (hasField(pin, "", "output")) {
+    canonical(at(pin, "output"))
+  }
+  else {
+    canonical(textJson(""))
+  };
+
+  if (output != wantedOutput) {
+    return Option.Some { value: "{id}: standard output: expected {wantedOutput}, got {output}" };
+  }
+
+  let errors = canonical(stringsJson(run.errors));
+
+  if (errors != listPin(pin, "errors")) {
+    let wanted = listPin(pin, "errors");
+    return Option.Some { value: "{id}: standard error: expected {wanted}, got {errors}" };
+  }
+
+  let mut changed: Vec<JsonField> = Vec.new();
+
+  for (let entry in run.changedFiles) {
+    if (entry is (path, text)) {
+      Vec.push(mut changed, fieldOf(path, Json.Text { value: text.clone() }));
+    }
+  }
+
+  let changedText = canonical(objectJson(move changed));
+
+  let wantedChanged = if (hasField(pin, "", "changed_files")) {
+    canonical(at(pin, "changed_files"))
+  }
+  else {
+    String.from("\{}")
+  };
+
+  if (changedText != wantedChanged) {
+    return Option.Some {
+      value: "{id}: changed files: expected {wantedChanged}, got {changedText}";
+    };
+  }
+
+  return Option.None;
+}
+
+// The pin a blessing writes for a fixture that already has a `run` key: the
+// ending and the destruction log, and what the run printed, wrote and
+// changed. Choosing to pin a run stays a manual decision.
+export let runPinnedByBless(id: str, run: Run, budget: Option<usize>, inputs: bool): Json {
+  let outcome: View<InterpOutcome> = run.outcome;
+  let mut fields: Vec<JsonField> = Vec.new();
+
+  if (outcome is .Returned(value)) {
+    Vec.push(mut fields, fieldOf("returns", Json.Text { value: value.clone() }));
+  }
+  else if (outcome is .Exited(code)) {
+    Vec.push(mut fields, fieldOf("exits", Json.Int { value: i64.from(code) }));
+  }
+  else if (outcome is .Aborted(abort)) {
+    let report = Option.expect(run.report.clone(), "{id}: an abort must have a report to pin");
+    Vec.push(mut fields, fieldOf("aborts", Json.Text { value: report }));
+  }
+  else if (outcome is .Unsupported(why)) {
+    panic("{id}: the interpreter cannot pin this run yet: {why}");
+  }
+  else if (outcome is .Fault(why)) {
+    panic("{id}: the interpreter faulted on a checked program: {why}");
+  }
+  else {
+    panic("{id}: a fixture's run has no limit");
+  }
+
+  Vec.push(mut fields, fieldOf("destroyed", stringsJson(run.destroyed)));
+
+  if (Vec.len(run.printed) > 0) {
+    Vec.push(mut fields, fieldOf("printed", stringsJson(run.printed)));
+  }
+
+  if (String.len(run.output) > 0) {
+    Vec.push(mut fields, fieldOf("output", textJson(run.output)));
+  }
+
+  if (Vec.len(run.errors) > 0) {
+    Vec.push(mut fields, fieldOf("errors", stringsJson(run.errors)));
+  }
+
+  if (Vec.len(run.changedFiles) > 0) {
+    let mut files: Vec<JsonField> = Vec.new();
+
+    for (let entry in run.changedFiles) {
+      if (entry is (path, text)) {
+        Vec.push(mut files, fieldOf(path, Json.Text { value: text.clone() }));
+      }
+    }
+
+    Vec.push(mut fields, fieldOf("changed_files", objectJson(move files)));
+  }
+
+  if (budget is .Some(count)) {
+    Vec.push(mut fields, fieldOf("budget", Json.UInt { value: u64.from(count) }));
+  }
+
+  if (inputs) {
+    Vec.push(mut fields, fieldOf("inputs", Json.Bool { value: true }));
+  }
+
+  return objectJson(move fields);
+}
+
+// The inputs of the fixture in `dir`: its `inputs.json`, or `None` when it
+// has none. A field the file doesn't know is an error.
+export let fixtureInputs(dir: str): Result<Option<RunInputs>, String> {
+  let path = Path.of(dir).join("inputs.json").text;
+
+  let .Ok { value: text } = File.readText(path) else { return Result.Ok { value: Option.None }; };
+
+  return match (Json.parse(text)) {
+    | Ok { value } => {
+        match (RunInputs.fromJson(value)) {
+          | Ok { value: inputs } => { Result.Ok { value: Option.Some(inputs) } }
+          | Err { error }        => { Result.Err { error: "{path}: {error}" } }
+        }
+      }
+    | Err { error: _ } => {
+        Result.Err { error: "{path}: not JSON" }
+      }
+  };
+}

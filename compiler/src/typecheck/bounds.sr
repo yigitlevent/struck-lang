@@ -1108,9 +1108,15 @@ impl TypeChecker = {
 
   let instantiatedImplementations(this, project: ResolvedProject, ty: Type, traitKey: SymbolKey, arguments: Option<Vec<Type>>, depth: usize): Vec<Implementation> {
     let mut matching: Vec<Implementation> = Vec.new();
+    let none: Vec<Implementation> = Vec.new();
+    let mut group: View<Vec<Implementation>> = none;
 
-    for (let implementation in OrderedSet.items(this.declarations.implementations)) {
-      let mut skip = implementation.traitKey != traitKey;
+    if (OrderedMap.get(this.declarations.implementationsByTrait, traitKey) is .Some(found)) {
+      group = found;
+    }
+
+    for (let implementation in group) {
+      let mut skip = false;
 
       if (arguments is .Some(wanted)) {
         if (Vec.len(implementation.arguments) != Vec.len(wanted)) {
@@ -1120,14 +1126,14 @@ impl TypeChecker = {
 
       if (!skip) {
         let mut bindings: UnorderedMap<NodeKey, Type> = UnorderedMap.new();
-        let mut matched = matchPattern(implementation.target.clone(), ty.clone(), implementation.parameters.clone(), mut bindings);
+        let mut matched = matchPattern(implementation.target, ty, implementation.parameters, mut bindings);
 
         if (matched) {
           if (arguments is .Some(wanted)) {
             let mut at: usize = 0;
 
             while (matched && at < Vec.len(wanted) && at < Vec.len(implementation.arguments)) {
-              matched = matchPattern(implementation.arguments[at].clone(), this.resolveType(project, wanted[at].clone()), implementation.parameters.clone(), mut bindings);
+              matched = matchPattern(implementation.arguments[at], this.resolveType(project, wanted[at].clone()), implementation.parameters, mut bindings);
               at = at + 1;
             }
           }
@@ -1228,6 +1234,12 @@ impl TypeChecker = {
   }
 
   let boundEquationsAt(this, project: ResolvedProject, ty: Type, bound: Bound, depth: usize): Option<Vec<(Type, Type)>> {
+    return this.boundEquationsWith(project, ty, bound, depth, Option.None);
+  }
+
+  // `boundEquationsAt`, given the impls that match `ty` when the caller has
+  // found them already.
+  let boundEquationsWith(this, project: ResolvedProject, ty: Type, bound: Bound, depth: usize, move known: Option<Vec<Implementation>>): Option<Vec<(Type, Type)>> {
     let mut arguments: Vec<Type> = Vec.new();
     let mut associated: Vec<(String, Type)> = Vec.new();
     let mut found = false;
@@ -1275,7 +1287,14 @@ impl TypeChecker = {
 
     if (!found) {
       // A blanket impl may still cover it.
-      let matching = this.matchingImplementationsAt(project, ty.clone(), bound.clone(), depth);
+      let mut matching: Vec<Implementation> = Vec.new();
+
+      if (Option.isSome(known)) {
+        matching = Option.unwrap(move known);
+      }
+      else {
+        matching = this.matchingImplementationsAt(project, ty.clone(), bound.clone(), depth);
+      }
 
       if (Vec.len(matching) == 1) {
         arguments = matching[0].arguments.clone();
@@ -1346,12 +1365,20 @@ impl TypeChecker = {
       return true;
     }
 
-    if (!isDeclared(resolved.clone()) && Vec.len(this.matchingImplementationsAt(project, resolved.clone(), bound.clone(), depth)) > 1) {
-      // Arguments not yet known; another check fixes them.
-      return true;
+    let mut known: Option<Vec<Implementation>> = Option.None;
+
+    if (!isDeclared(resolved.clone())) {
+      let matching = this.matchingImplementationsAt(project, resolved.clone(), bound.clone(), depth);
+
+      if (Vec.len(matching) > 1) {
+        // Arguments not yet known; another check fixes them.
+        return true;
+      }
+
+      known = Option.Some { value: matching };
     }
 
-    let equations = this.boundEquationsAt(project, resolved, bound, depth);
+    let equations = this.boundEquationsWith(project, resolved, bound, depth, move known);
 
     if (Option.isNone(equations)) {
       return false;

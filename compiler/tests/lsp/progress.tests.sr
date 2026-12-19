@@ -1,0 +1,225 @@
+import lsp(progressCreate, progressNotification);
+import lsp:protocol(lspNumber, lspObject, lspPut, lspText);
+import lsp:cache(answerKey, cachedAnswer, decodeCache, encodeCache, wordStarts);
+import lsp:test_helpers(canonical, capabilitiesParams, ensure, lspProject, mainUri, noteMessage, serveMessages, startMessages);
+import driver:test_helpers(mainRoot, resolveRoot);
+import progress(phaseOwnership, phaseParsing, phaseTypes);
+import sai:at(targetsIn);
+import sai:handlers(checkWithOverlays);
+import sai:test_helpers(at, jsonAt, parsed, textAt);
+import typecheck(checkTypesWith);
+
+
+// The progress a check reports, and the check the server saves.
+
+let cacheTypes(): str {
+  return "type Point = \{ x: i32; y: i32; }\nimpl Point = \{\n    // Adds the coordinates.\n    let sum(this): i32;\n}\n";
+}
+
+let cacheSource(): str {
+  return "impl Point = \{ let sum(this): i32 \{ return this.x + this.y; } }\nlet main(): i32 \{\n    let p = Point \{ x: 1; y: 2; };\n    return p.sum();\n}\n";
+}
+
+test "acceptsAMessageThatCountsFilesAndModules" {
+  let progress = CheckProgress.new();
+  progress.begin(phaseParsing(), 741);
+  progress.step();
+  progress.step();
+  assert(progress.message() == "parsing 2/741 files");
+  progress.begin(phaseOwnership(), 10);
+  progress.step();
+  assert(progress.message() == "checking ownership 1/10 modules");
+  progress.begin(phaseTypes(), 0);
+  assert(progress.message() == "type checking");
+  progress.begin(phaseTypes(), 8);
+  progress.step();
+  assert(progress.message() == "type checking 1/8 function bodies");
+}
+
+// The type check counts each function body, so the bar moves while it runs.
+test "acceptsATypeCheckThatCountsEachBody" {
+  let root = mainRoot("", "let one(): i32 \{ return 1; }\nlet two(): i32 \{ return 2; }\nlet main(): i32 \{ return one() + two(); }");
+  let resolved = resolveRoot(root);
+  let progress = Arc.new(CheckProgress.new());
+  let _ = checkTypesWith(resolved, progress.clone());
+  let message = progress.message();
+  assert(message.startsWith("type checking "));
+  assert(message.endsWith(" function bodies"));
+  assert(progress.percent() == 80);
+}
+
+test "acceptsAPercentageThatOnlyGrows" {
+  let progress = CheckProgress.new();
+  let mut before: u32 = 0;
+  progress.begin(phaseParsing(), 4);
+
+  for (let step in 0..4) {
+    let now = progress.percent();
+    assert(now >= before);
+    before = now;
+    progress.step();
+  }
+
+  progress.begin(phaseTypes(), 0);
+  assert(progress.percent() >= before);
+  assert(progress.percent() < 100);
+  assert(!progress.isFinished());
+  progress.finish();
+  assert(progress.isFinished());
+}
+
+test "acceptsTheProgressNotificationsOfTheProtocol" {
+  let begun = progressNotification("t1", "begin", "parsing 1/2 files", 5);
+  assert(begun.method == "$/progress");
+  assert(textAt(begun.params, "token") == "t1");
+  assert(textAt(begun.params, "value.kind") == "begin");
+  assert(textAt(begun.params, "value.title") == "Struck");
+  assert(textAt(begun.params, "value.message") == "parsing 1/2 files");
+  assert(jsonAt(begun.params, "value.percentage") == "5");
+  assert(jsonAt(begun.params, "value.cancellable") == "false");
+  let finished = progressNotification("t1", "end", "done", 100);
+  assert(textAt(finished.params, "value.kind") == "end");
+  assert(jsonAt(finished.params, "value.percentage") == "null");
+  let created = progressCreate("t1");
+  assert(created.method == "window/workDoneProgress/create");
+  assert(textAt(created.params, "token") == "t1");
+}
+
+test "acceptsAProgressAroundACheckForAClientThatShowsIt" {
+  let root = lspProject("progress", cacheTypes(), cacheSource());
+  let uri = mainUri(root);
+  let mut messages = startMessages(capabilitiesParams("\{\"window\": \{\"workDoneProgress\": true}}"));
+  Vec.push(mut messages, textMessage(uri));
+  let sent = serveMessages(move messages);
+  let mut kinds: Vec<String> = Vec.new();
+
+  for (let message in sent) {
+    if (textAt(message, "method") == "$/progress") {
+      Vec.push(mut kinds, String.from(textAt(message, "params.value.kind")));
+    }
+    else if (textAt(message, "method") == "textDocument/publishDiagnostics") {
+      Vec.push(mut kinds, String.from("diagnostics"));
+    }
+  }
+
+  ensure(Vec.len(kinds) >= 3, "begin, diagnostics, end");
+  ensure(kinds[0] == "begin", "the progress begins first");
+  ensure(kinds[Vec.len(kinds) - 1] == "end", "the progress ends last");
+}
+
+test "acceptsNoProgressForAClientThatDoesNotShowIt" {
+  let root = lspProject("noprogress", cacheTypes(), cacheSource());
+  let mut messages = startMessages(capabilitiesParams("\{}"));
+  Vec.push(mut messages, textMessage(mainUri(root)));
+  let sent = serveMessages(move messages);
+
+  for (let message in sent) {
+    ensure(textAt(message, "method") != "$/progress", "no progress {canonical(message)}");
+  }
+}
+
+let textMessage(uri: str): LspMessage {
+  let mut document: Vec<JsonField> = Vec.new();
+  lspPut(mut document, "uri", lspText(uri));
+  lspPut(mut document, "languageId", lspText("struck"));
+  lspPut(mut document, "version", lspNumber(1));
+  lspPut(mut document, "text", lspText(cacheSource()));
+  let mut fields: Vec<JsonField> = Vec.new();
+  lspPut(mut fields, "textDocument", lspObject(move document));
+  return noteMessage("textDocument/didOpen", lspObject(move fields));
+}
+
+// The cache a check of the project at `root` gives, with every word of
+// `main.sr` looked up.
+let cacheOf(root: str): (LspCache, String) {
+  let sai = Sai.new(String.from(root));
+  let session = sai.session();
+  let (checked, snapshot) = Result.expect(checkWithOverlays(session.clone(), Vec.new()), "the project checks");
+  let starts = wordStarts(cacheSource());
+  let found = Result.expect(targetsIn(session, checked.clone(), "src/main.sr", starts.clone()), "the file is there");
+  let mut answers: OrderedMap<String, SymbolAt> = OrderedMap.new();
+
+  for (let index in 0..Vec.len(found)) {
+    if (found[index] is .Some(target)) {
+      OrderedMap.insert(mut answers, answerKey("src/main.sr", usize.fromLossy(starts[index])), target.clone());
+    }
+  }
+
+  let mut texts: OrderedMap<String, String> = OrderedMap.new();
+  OrderedMap.insert(mut texts, String.from("src/main.sr"), String.from(cacheSource()));
+  let mut complete: OrderedSet<String> = OrderedSet.new();
+  OrderedSet.insert(mut complete, String.from("src/main.sr"));
+  let mut diagnostics: Vec<Diagnostic> = Vec.new();
+
+  for (let diagnostic in checked.model.diagnostics) {
+    Vec.push(mut diagnostics, diagnostic.clone());
+  }
+
+  let cache = LspCache {
+    snapshot: snapshot.clone();
+    texts: texts;
+    files: Vec.from([String.from("src/main.sr")]);
+    diagnostics: diagnostics;
+    answers: answers;
+    complete: complete;
+  };
+
+  return (cache, snapshot);
+}
+
+test "acceptsASavedCheckOfTheSameSnapshot" {
+  let root = lspProject("savedcheck", cacheTypes(), cacheSource());
+  let (cache, snapshot) = cacheOf(root);
+  assert(OrderedMap.len(cache.answers) > 0);
+  let written = Result.expect(encodeCache(cache).write(), "the cache writes");
+  let loaded = decodeCache(written, snapshot, cache.texts.clone());
+  assert(Option.isSome(loaded));
+  let back = Option.unwrap(move loaded);
+  assert(OrderedMap.len(back.answers) == OrderedMap.len(cache.answers));
+  assert(Vec.len(back.diagnostics) == Vec.len(cache.diagnostics));
+  assert(back.files == cache.files);
+  assert(OrderedSet.contains(back.complete, String.from("src/main.sr")));
+}
+
+test "acceptsASavedAnswerThatKeepsWhatTheJsonOfASymbolLeavesOut" {
+  let root = lspProject("savedanswer", cacheTypes(), cacheSource());
+  let (cache, snapshot) = cacheOf(root);
+  let written = Result.expect(encodeCache(cache).write(), "the cache writes");
+  let back = Option.unwrap(decodeCache(written, snapshot, cache.texts.clone()));
+  let offset = Option.unwrap(cacheSource().find("sum(this)"));
+  let before = cachedAnswer(cache, "src/main.sr", cacheSource(), offset);
+  let after = cachedAnswer(back, "src/main.sr", cacheSource(), offset);
+  assert(Option.isSome(before) && Option.isSome(after));
+  let was = Option.unwrap(move before);
+  let now = Option.unwrap(move after);
+  assert(Option.isSome(was) && Option.isSome(now));
+  let one = Option.unwrap(move was);
+  let two = Option.unwrap(move now);
+  assert(one.name == two.name);
+  assert(one.effectsComputed == two.effectsComputed);
+  assert(one.derivedSignature == two.derivedSignature);
+  assert(Vec.len(one.derivedTraits) == Vec.len(two.derivedTraits));
+  assert(Vec.len(one.declarations) == Vec.len(two.declarations));
+}
+
+test "rejectsASavedCheckOfAnotherSnapshotOrFormat" {
+  let root = lspProject("savedmismatch", cacheTypes(), cacheSource());
+  let (cache, snapshot) = cacheOf(root);
+  let written = Result.expect(encodeCache(cache).write(), "the cache writes");
+  assert(Option.isNone(decodeCache(written, "0000000000000000", cache.texts.clone())));
+  assert(Option.isNone(decodeCache("not json", snapshot, cache.texts.clone())));
+  assert(Option.isNone(decodeCache("\{\"version\": 99, \"snapshot\": \"{snapshot}\"}", snapshot, cache.texts.clone())));
+}
+
+test "acceptsAnAnswerOfAWordWithNoSymbolInAFinishedFile" {
+  let root = lspProject("savedfinished", cacheTypes(), cacheSource());
+  let (cache, snapshot) = cacheOf(root);
+  let text = cacheSource();
+  // The keyword `return` has no symbol; the file was looked up whole.
+  let offset = Option.unwrap(text.find("return"));
+  let found = cachedAnswer(cache, "src/main.sr", text, offset);
+  assert(Option.isSome(found));
+  assert(Option.isNone(Option.unwrap(move found)));
+  // A file the cache doesn't list can't be told.
+  assert(Option.isNone(cachedAnswer(cache, "src/other.sr", text, offset)));
+}

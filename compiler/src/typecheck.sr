@@ -1,9 +1,11 @@
 import diagnostic(sortDiagnostics);
 import integer(literalValue);
+import progress(phaseTypes);
 import project:known(known, knownQualified, knownTable, readThroughTable);
 import project:prelude(preludeModule);
 import typecheck:closures(isCopyType);
 import typecheck:names(joinText);
+import workers(checkThreads);
 
 
 export let typecheck(tree: Module, resolution: Resolution): TypeOutput {
@@ -14,7 +16,14 @@ export let typecheck(tree: Module, resolution: Resolution): TypeOutput {
 // facts the stages after it read. Ownership and FFI checks run after this,
 // in the driver.
 export let checkTypes(project: ResolvedProject): TypeCheckOutput {
-  let checker = TypeChecker.new(project);
+  return checkTypesWith(project, Arc.new(CheckProgress.new()));
+}
+
+// `checkTypes`, advancing `progress` a function body at a time.
+export let checkTypesWith(project: ResolvedProject, progress: Arc<CheckProgress>): TypeCheckOutput {
+  progress.mark("type declarations");
+  let mut checker = TypeChecker.new(project);
+  checker.progress = progress.clone();
 
   return checker.check(project);
 }
@@ -154,6 +163,9 @@ impl TypeChecker = {
         decided: OrderedMap.new();
         provisional: OrderedSet.new();
       });
+      derivedAssumed: RefCell.new(Vec.new());
+      threads: checkThreads();
+      progress: Arc.new(CheckProgress.new());
     };
   }
 
@@ -196,21 +208,27 @@ impl TypeChecker = {
     this.collectDerivedParts(project);
     this.checkGlobalBindings(project);
     this.checkGlobalCycles(project);
+    this.progress.begin(phaseTypes(), Vec.len(this.declarations.functions));
+    this.progress.mark("type bodies");
     this.checkFunctions(project);
+    this.progress.mark("type literals and bounds");
     this.defaultLiteralVariables(project);
     this.checkFieldConstraints(project);
     this.checkNumericConstraints(project);
     this.applyBoundEquations(project, 0);
     this.applyProjectionEquations(project);
+    this.progress.mark("type instantiations");
     this.checkInstantiations(project);
     this.applyProjectionEquations(project);
     // Bodies checked per instantiation may bind new literal variables.
     this.defaultLiteralVariables(project);
+    this.progress.mark("type tables and captures");
     this.checkUnresolvedInferenceSites(project);
     this.checkTables(project);
     this.leavingCaptures(project);
     this.finishCaptures(project);
     this.checkClosureTypeArguments(project);
+    this.progress.mark("type capabilities and facts");
     this.checkCapabilities(project);
 
     let threadSafety = this.threadSafetyOfTypes(project);
@@ -218,21 +236,8 @@ impl TypeChecker = {
     let derivedTraits = this.derivedTraitsOfTypes(project);
     let sortKeys = this.sortKeys();
 
-    let mut expressions: Vec<TypedExpression> = Vec.new();
-    let taken = this.output.expressions.clone();
-
-    for (let expression in taken) {
-      let ty = this.resolveType(project, expression.ty.clone());
-
-      Vec.push(mut expressions, TypedExpression {
-        node: expression.node;
-        range: expression.range.clone();
-        ty: ty;
-      });
-    }
-
-    Vec.sortBy(mut expressions, (expression: TypedExpression) => (expression.range.path.clone(), expression.range.startByte, expression.range.endByte));
-    this.output.expressions = expressions;
+    this.resolveExpressionTypes(project);
+    Vec.sortBy(mut this.output.expressions, (expression: TypedExpression) => (expression.range.path.clone(), expression.range.startByte, expression.range.endByte));
     sortDiagnostics(mut this.output.diagnostics);
 
     let mut symbolTypes: OrderedMap<SymbolKey, Type> = OrderedMap.new();
@@ -297,7 +302,7 @@ impl TypeChecker = {
       OrderedMap.insert(mut inherited, entry.key.clone(), move resolvedParts);
     }
 
-    let broken = Broken.find(project, this.output.diagnostics.clone(), this.output.expressions.clone(), this.output.ranges.clone());
+    let broken = Broken.find(project, this.output.diagnostics, this.output.expressions, this.output.ranges);
 
     let mut lentTypes: OrderedMap<NodeKey, Type> = OrderedMap.new();
 

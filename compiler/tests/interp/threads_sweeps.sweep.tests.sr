@@ -1,0 +1,102 @@
+import driver:test_helpers(checkSource, mainRoot);
+import interp:test_helpers(outcomeText, runProjectWith);
+
+
+// The next number below `bound` of a linear congruential generator.
+let nextBelow(mut seed: u64, bound: usize): usize {
+  seed = seed.wrappingMul(6364136223846793005).wrappingAdd(1442695040888963407);
+  return usize.fromLossy(seed >> 33) % bound;
+}
+
+// Random bodies over two small collections and a scalar: each one the
+// iteration rule accepts gives the same memory run first to last and last to
+// first (03 §10.02).
+test "acceptsOnlyParallelBodiesWhoseResultIsTheSameInReverse" {
+  let statements: Array<str, 10> = [
+    "a[i] = b[i] + 1;",
+    "a[i] = a[i] * 2;",
+    "a[i + 1] = 3;",
+    "b[i] = a[i + 1];",
+    "t = t + 1;",
+    "let x = a[i]; b[i] = x + 1;",
+    "a[i] = b[i + 1];",
+    "let y = b[0]; a[i] = y + a[i];",
+    "b[i] = t;",
+    "let z = a[i + 1] - b[i + 1];",
+  ];
+
+  let mut seed: u64 = 0x5eed;
+  let mut bodies: Vec<String> = Vec.new();
+
+  for (let n in 0..60usize) {
+    let count = 1 + nextBelow(mut seed, 3);
+    let mut body = String.new();
+
+    // Each in its own block, so two `let x` don't shadow each other.
+    for (let k in 0..count) {
+      let at = nextBelow(mut seed, 10);
+      let mut chosen = String.new();
+      let mut index: usize = 0;
+
+      for (let statement in statements) {
+        if (index == at) {
+          chosen = String.from(statement);
+        }
+
+        index = index + 1;
+      }
+
+      String.push(mut body, "if (i < 9) \{ {chosen} }");
+    }
+
+    Vec.push(mut bodies, move body);
+  }
+
+  let mut accepted: usize = 0;
+  let mut rejected: usize = 0;
+  let mut failures: Vec<String> = Vec.new();
+
+  for (let body in bodies) {
+    let source = "let main(): i64 \{let mut a: Vec<i64> = Vec.new();let mut b: Vec<i64> = Vec.new();let mut k: i64 = 0;while (k < 4) \{ Vec.push(mut a, k + 1); Vec.push(mut b, 10 * k + 5); k = k + 1; }let mut t: i64 = 7;parallel for (let i in 0..3) \{ {body} }return t * 100000000 + a[0] * 1000000 + a[1] * 100000 + a[2] * 10000 + a[3] * 1000 + b[0] * 100 + b[1] * 10 + b[2] + b[3];}";
+    let diagnostics = checkSource("", source);
+
+    if (Vec.len(diagnostics) > 0) {
+      // Only the iteration rule rejects.
+      for (let diagnostic in diagnostics) {
+        if (diagnostic.code != "O0020" && diagnostic.code != "O0021") {
+          Vec.push(mut failures, "{body}: only the iteration rule rejects, got {diagnostic.code}");
+        }
+      }
+
+      rejected = rejected + 1;
+    }
+    else {
+      let root = mainRoot("", source);
+      let forward = runProjectWith(root, Limits.none());
+      let mut limits = Limits.none();
+      limits.reverseParallel = true;
+      let reversed = runProjectWith(root, limits);
+      let outcome: View<InterpOutcome> = forward.outcome;
+
+      if (outcome is .Returned(value)) {
+        accepted = accepted + 0;
+      }
+      else {
+        Vec.push(mut failures, "{body}: {outcomeText(forward)}");
+      }
+
+      if (outcomeText(forward) != outcomeText(reversed)) {
+        Vec.push(mut failures, "{body}: {outcomeText(forward)} forward, {outcomeText(reversed)} reversed");
+      }
+
+      accepted = accepted + 1;
+    }
+  }
+
+  for (let failure in failures) {
+    print(failure);
+  }
+
+  assert(Vec.len(failures) == 0);
+  assert(accepted >= 10 && rejected >= 10);
+}

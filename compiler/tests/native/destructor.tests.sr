@@ -1,0 +1,85 @@
+import driver:test_helpers(mainRoot);
+import native:test_helpers(aborts, compareProject, drops, logs, prints, printsProject, returns);
+
+
+test "acceptsDropsOnEveryExitPathNatively" {
+  logs("", "let early(stop: bool): i32 \{let a = Guard \{ id: 1; };if (stop) \{ let b = Guard \{ id: 2; }; return 1; }let c = Guard \{ id: 3; };return 0;}let take(move g: Guard, n: i32): i32 \{ return n; }let main(): i32 \{ let x = early(true); let y = early(false); return take(Guard \{ id: 4; }, x + y); }", "1", Vec.from([
+    String.from("Guard \{ id: 2 }"),
+    String.from("Guard \{ id: 1 }"),
+    String.from("Guard \{ id: 3 }"),
+    String.from("Guard \{ id: 1 }"),
+    String.from("Guard \{ id: 4 }"),
+  ]));
+}
+
+test "acceptsAssignmentsAndTemporariesDestroyedInOrderNatively" {
+  logs("impl Guard = \{ let look(this): i32; let make(id: i32): Guard; }", "impl Guard = \{ let look(this) \{ return this.id; } let make(id) \{ return Guard \{ id: id; }; } }let main(): i32 \{let mut g = Guard \{ id: 1; };g = Guard \{ id: 2; };let seen = Guard \{ id: 3; }.look();Guard.make(4);let c = Guard \{ id: 5; };return seen;}", "3", Vec.from([
+    String.from("Guard \{ id: 1 }"),
+    String.from("Guard \{ id: 3 }"),
+    String.from("Guard \{ id: 4 }"),
+    String.from("Guard \{ id: 5 }"),
+    String.from("Guard \{ id: 2 }"),
+  ]));
+}
+
+test "acceptsADestructorThatSeesAndChangesItsValueNatively" {
+  let ran = compareProject(mainRoot("type Cask = \{ n: i64; ok: bool; c: char; f: f64; } impl Cask = \{ let drop(mut this): unit; }", "impl Cask = \{ let drop(this) \{ this.n = this.n + 1; } }let main(): i64 \{ let cell = Cask \{ n: -5; ok: true; c: '\\n'; f: 0.1; }; return cell.n; }"));
+
+  if (ran is .Some(found)) {
+    if (found is (did, destroyed)) {
+      assert(did == Did.Returned { value: String.from("-5") });
+      assert(destroyed == Vec.from([String.from("Cask \{ n: -5, ok: true, c: '\\n', f: 0.1 }")]));
+    }
+  }
+}
+
+test "acceptsAnAbortThatRunsNoDestructorsNatively" {
+  let ran = drops("", "let main(): i32 \{ let a = Guard \{ id: 1; }; panic(\"stop\"); }");
+
+  if (ran is .Some(found)) {
+    if (found is (did, destroyed)) {
+      assert(did is .Aborted { report: _ });
+      assert(Vec.len(destroyed) == 0);
+    }
+  }
+}
+
+test "acceptsGlobalsInitializedOnFirstUseNatively" {
+  returns("let twice(n: i32): i32 \{ return n * 2; }let BASE = twice(21);let mut count = twice(1);let UNUSED = twice(2147483647);let main(): i32 \{ count += 1; return BASE + count + BASE; }", "87");
+}
+
+test "acceptsAGlobalInitializerThatAbortsOnFirstUseNatively" {
+  aborts("let twice(n: i32): i32 \{ return n * 2; }let BIG = twice(2147483647);let main(): i32 \{ let before = 1; return before + BIG; }", "overflow at src/main.sr:1:33");
+}
+
+// A module-level `let` is a place a shared borrow can take; the borrow
+// runs the binding's first-use initialization (01 §04.01).
+test "acceptsABorrowOfAModuleLevelString" {
+  prints("let GREETING = String.from(\"hi\");let LIMIT = 3;let first(n: i32): i32 \{ return n; }let main(): unit \{print(GREETING);let again: View<String<Global>> = GREETING;print(again);let n = first(LIMIT);if (n == 3) \{ print(\"three\"); }}", Vec.from([
+    String.from("hi"),
+    String.from("hi"),
+    String.from("three"),
+  ]));
+}
+
+test "acceptsAnInterpolatedLiteralAtModuleLevel" {
+  prints("let NAME = \"world\";let GREETING: String = \"hello \{NAME}!\";let main(): unit \{ print(GREETING); }", Vec.from([
+    String.from("hello world!"),
+  ]));
+}
+
+test "acceptsABorrowOfAFieldOfAModuleLevelRecord" {
+  printsProject("type Config = \{ pub name: String; pub level: i32; }", "let CONFIG = Config \{ name: String.from(\"prod\"); level: 2; };let level(n: i32): i32 \{ return n; }let main(): unit \{print(CONFIG.name);if (level(CONFIG.level) == 2) \{ print(\"two\"); }}", Vec.from([
+    String.from("prod"),
+    String.from("two"),
+  ]));
+}
+
+// A record whose construction leaves partway destroys the fields it
+// initialized, in reverse of their initialization order (02 §06.05).
+test "acceptsAPartlyBuiltRecordDestroyedInReverseNatively" {
+  logs("type Three = \{ a: Guard; b: Guard; c: Guard; }", "let half(n: i32): Option<i32> \{ if (n > 0) \{ return Option.None; } return Option.Some(n); }let make(n: i32): Option<Three> \{let t = Three \{ a: Guard \{ id: 1; }; b: Guard \{ id: 2; }; c: Guard \{ id: half(n) |> try; } };return Option.Some(t);}let main(): i32 \{ let r = make(5); return 0; }", "0", Vec.from([
+    String.from("Guard \{ id: 2 }"),
+    String.from("Guard \{ id: 1 }"),
+  ]));
+}

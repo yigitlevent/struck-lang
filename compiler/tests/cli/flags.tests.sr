@@ -1,0 +1,103 @@
+import command_line:test_helpers(cliProject, ensureRun, exitedWith, struck, struckFed, struckWith, struckWithClosedOutput);
+import driver:test_helpers(freshRoot);
+import lsp:test_helpers(ensure);
+import project:packages(compilerVersion);
+import sai:test_helpers(jsonAt, parsed);
+
+
+// The `struck` command line's flags (05 §14.01). `jsonrpc_stdio.tests.sr`
+// covers the `--stdio` server in depth; these tests pin the flags.
+
+test "acceptsVersionFlagsWithThePinnedOutput" {
+  let flags: Array<str, 2> = ["--version", "-V"];
+
+  for (let flag in flags) {
+    let run = struck(flag);
+    ensureRun(exitedWith(run, 0), "{flag} exits 0", run);
+    ensureRun(run.stdout == "struck {compilerVersion()}\n", "{flag} prints the version alone", run);
+    ensureRun(String.len(run.stderr) == 0, "{flag} writes no stderr", run);
+  }
+}
+
+test "acceptsHelpListingTheCommandsAndFlags" {
+  let flags: Array<str, 2> = ["--help", "-h"];
+
+  for (let flag in flags) {
+    let run = struck(flag);
+    ensureRun(exitedWith(run, 0), "{flag} exits 0", run);
+
+    let expected: Array<str, 8> = [
+      "Usage: struck",
+      "check",
+      "explain",
+      "fmt",
+      "--stdio",
+      "--lsp",
+      "--version",
+      "--help",
+    ];
+
+    for (let needle in expected) {
+      ensureRun(run.stdout.contains(needle), "{flag} lists {needle}", run);
+    }
+  }
+}
+
+test "rejectsUnknownOrMissingArgumentsWithExit2" {
+  let lines: Array<str, 8> = [
+    "",
+    "--bogus",
+    "--version extra",
+    "--version --stdio",
+    "--version --lsp",
+    "--lsp --stdio",
+    "--lsp check",
+    "nothing",
+  ];
+
+  for (let line in lines) {
+    let run = struck(line);
+    ensureRun(exitedWith(run, 2), "`{line}` is a usage error", run);
+    ensureRun(run.stderr.contains("Usage: struck"), "`{line}` prints the usage on stderr", run);
+    ensureRun(String.len(run.stdout) == 0, "`{line}` writes no stdout", run);
+  }
+}
+
+test "acceptsAnSaiInitializeOverStdio" {
+  let root = cliProject("stdio-initialize", "", "let main() \{ }");
+  let request = "\{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"sai.initialize\",\"params\":\{\"supported_schema_versions\":[\"1.0.0\"]}}\n";
+  let run = struckFed(root, "--stdio", request);
+  ensureRun(exitedWith(run, 0), "the server exits 0 at end of input", run);
+  let response = parsed(run.stdout.trim());
+
+  ensureRun(jsonAt(response, "id") == "1"
+    && Option.isSome(response.get("result")), "initialize answers with a result", run);
+
+  let _ = Directory.remove(root);
+}
+
+test "acceptsAClosedStdoutWithoutAPanic" {
+  let run = struckWithClosedOutput("explain O0008");
+  ensureRun(!run.stderr.contains("panicked"), "a closed pipe ends the output quietly", run);
+  ensureRun(!exitedWith(run, 101), "the exit code isn't a panic's", run);
+}
+
+// `struck --lsp` answers an LSP `initialize` over stdio, framed with
+// `Content-Length` headers, and exits after `shutdown` and `exit`.
+let frame(body: str): String { return "Content-Length: {String.len(body)}\r\n\r\n{body}"; }
+
+test "acceptsAnLspInitializeShutdownAndExitOverStdio" {
+  let root = freshRoot("cli-lsp");
+  let mut input = frame("\{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":\{\"capabilities\":\{}}}");
+  String.push(mut input, frame("\{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":\{}}"));
+  String.push(mut input, frame("\{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\"}"));
+  String.push(mut input, frame("\{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}"));
+  let run = struckFed(root, "--lsp", input);
+  let _ = Directory.remove(root);
+  ensureRun(exitedWith(run, 0), "exits 0", run);
+
+  ensureRun(run.stdout.contains("\"textDocumentSync\"")
+    && run.stdout.contains("\"name\":\"struck\""), "answers initialize with its capabilities", run);
+
+  ensureRun(run.stdout.contains("\"id\":2"), "answers shutdown", run);
+}

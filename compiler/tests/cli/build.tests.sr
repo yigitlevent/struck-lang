@@ -1,0 +1,363 @@
+import command_line:test_helpers(below, buildJson, buildable, copyTree, ensureRun, exitedWith, holdsBytes, hostTriple, repoPath, resultCodes, runProgram, struck, struckIn, textOf, toolRuns, words);
+import driver:test_helpers(freshRoot, writeFile);
+import sai:test_helpers(jsonAt, textAt);
+
+
+// `struck build` (05 §14.01.02).
+
+let codeIs(code: Option<i32>, expected: i32): bool {
+  return code == Option.Some { value: expected };
+}
+
+test "rejectsABuildForATargetNotInTheTableBeforeEmission" {
+  let root = buildable("build-target", "binary", "let main() \{ }");
+  let (code, result) = buildJson(root, "--target mips-unknown-nowhere");
+  assert(codeIs(code, 1));
+  let codes = resultCodes(result);
+  assert(Vec.len(codes) == 1 && codes[0] == "A0002");
+  assert(textAt(result, "diagnostics.0.message").contains(hostTriple()));
+  assert(jsonAt(result, "artifact") == "null");
+  assert(!Directory.exists(below(root, ".out")));
+  let _ = Directory.remove(root);
+}
+
+// 04 §12.04: a build for ARM64 Linux on another machine links against the C
+// library in `/usr/aarch64-linux-gnu` with `ld.lld`.
+test "acceptsABuildForArm64LinuxIntoItsTargetFolder" {
+  if (!toolRuns("clang") || !toolRuns("ld.lld") || !Directory.exists("/usr/aarch64-linux-gnu/lib")) {
+    return;
+  }
+
+  let machine = runProgram("uname", "", words("-m"));
+
+  if (machine.stdout.trim() == "aarch64") {
+    return;
+  }
+
+  let root = buildable("build-arm64", "binary", "let main(): i32 \{ return 3; }");
+  let (code, result) = buildJson(root, "--target aarch64-unknown-linux-gnu");
+  assert(codeIs(code, 0));
+  let artifact = below(root, ".out/aarch64-unknown-linux-gnu/debug/demo");
+  let bytes = Result.unwrapOr(File.readBytes(artifact), Vec.new());
+
+  // The ELF header's machine field: 183 is AArch64.
+  assert(Vec.len(bytes) >= 20
+    && bytes[0] == 127
+    && bytes[1] == 69
+    && bytes[2] == 76
+    && bytes[3] == 70
+    && bytes[18] == 183
+    && bytes[19] == 0);
+
+  let _ = Directory.remove(root);
+}
+
+test "acceptsACleanBuildThenAnIncrementalOne" {
+  if (!toolRuns("clang")) {
+    return;
+  }
+
+  let root = buildable("build-clean", "binary", "let main(): i32 \{ return 3; }");
+  let run = struckIn(root, "build");
+  ensureRun(exitedWith(run, 0), "the build succeeds", run);
+  let exe = below(root, ".out/{hostTriple()}/debug/demo");
+  ensureRun(run.stdout.contains("built "), "it says it built", run);
+  let first = runProgram(exe, "", Vec.new());
+  ensureRun(exitedWith(first, 3), "main's value is the exit code", first);
+
+  let (code, result) = buildJson(root, "");
+  assert(codeIs(code, 0));
+  assert(jsonAt(result, "rebuilt") == "false");
+  assert(textAt(result, "artifact") == exe);
+
+  writeFile(root, "src/main.sr", "let main(): i32 \{ return 4; }");
+  let (changedCode, changed) = buildJson(root, "");
+  assert(jsonAt(changed, "rebuilt") == "true");
+  assert(exitedWith(runProgram(exe, "", Vec.new()), 4));
+
+  let (releaseCode, release) = buildJson(root, "--mode release");
+  assert(jsonAt(release, "rebuilt") == "true");
+  assert(File.exists(below(root, ".out/{hostTriple()}/release/demo")));
+
+  writeFile(root, ".out/stray", "x");
+  let (cleaned, wiped) = buildJson(root, "--clean");
+  assert(codeIs(cleaned, 0));
+  assert(jsonAt(wiped, "rebuilt") == "true");
+  assert(!File.exists(below(root, ".out/stray")));
+  let _ = Directory.remove(root);
+}
+
+// The programs `acceptsEachBuildModeWithTheSameOutput` builds, one per check.
+let checkSource(index: usize): str {
+  if (index == 0) {
+    return "let big(): i32 \{ return 2147483647; }\nlet main(): i32 \{ return big() + 1; }";
+  }
+
+  if (index == 1) {
+    return "let zero(): i32 \{ return 0; }\nlet main(): i32 \{ return 7 / zero(); }";
+  }
+
+  return "@effects(alloc) let main(): i32 \{\n  let mut v: Vec<i32> = Vec.new();\n  Vec.push(mut v, 1);\n  return v[3];\n}";
+}
+
+// The report each of those programs aborts with.
+let checkReport(index: usize): str {
+  if (index == 0) {
+    return "overflow at src/main.sr:2:26";
+  }
+
+  if (index == 1) {
+    return "division by zero at src/main.sr:2:26";
+  }
+
+  return "index out of bounds at src/main.sr:4:12: index 3, length 1";
+}
+
+// The build modes (04 §11.04.09), by the name `--mode` takes.
+let modes(): Array<str, 3> { return ["debug", "release", "small"]; }
+
+test "acceptsEachBuildModeWithTheSameOutput" {
+  if (!toolRuns("clang")) {
+    return;
+  }
+
+  let names = modes();
+
+  for (let index in 0..3) {
+    let root = buildable("build-mode-{index}", "binary", checkSource(index));
+
+    for (let mode in names) {
+      let (code, result) = buildJson(root, "--mode {mode}");
+      assert(codeIs(code, 0));
+      let ran = runProgram(below(root, ".out/{hostTriple()}/{mode}/demo"), "", Vec.new());
+      let report = checkReport(index);
+
+      ensureRun(!exitedWith(ran, 0)
+        && ran.stderr.contains(report), "{mode} aborts with `{report}`", ran);
+    }
+
+    let _ = Directory.remove(root);
+  }
+}
+
+test "acceptsTheSmallModeWritingToItsOwnFolder" {
+  if (!toolRuns("clang")) {
+    return;
+  }
+
+  let root = buildable("build-mode-small", "binary", "let main(): i32 \{ return 5; }");
+  let (code, result) = buildJson(root, "--mode small");
+  assert(codeIs(code, 0));
+  let exe = below(root, ".out/{hostTriple()}/small/demo");
+  assert(textAt(result, "artifact") == exe);
+  assert(exitedWith(runProgram(exe, "", Vec.new()), 5));
+  let stamp = textOf(below(root, ".out/{hostTriple()}/small/demo.stamp"));
+  assert(stamp.contains("mode small"));
+  let _ = Directory.remove(root);
+}
+
+test "acceptsDebugInformationOnlyInTheDebugMode" {
+  if (!toolRuns("clang")) {
+    return;
+  }
+
+  let root = buildable("build-mode-dwarf", "binary", "let main(): i32 \{ return 0; }");
+  let names = modes();
+
+  for (let mode in names) {
+    let (code, result) = buildJson(root, "--mode {mode}");
+    assert(codeIs(code, 0));
+    let exe = Result.expect(File.readBytes(below(root, ".out/{hostTriple()}/{mode}/demo")), "the program reads");
+    assert(holdsBytes(exe, ".debug_info") == (mode == "debug"));
+  }
+
+  let _ = Directory.remove(root);
+}
+
+test "rejectsTheRemovedReleaseFlagWithExit2" {
+  let run = struck("build --release");
+  ensureRun(exitedWith(run, 2), "a usage error", run);
+}
+
+test "acceptsARebuildAfterTheCompilerVersionOrTargetChanges" {
+  if (!toolRuns("clang")) {
+    return;
+  }
+
+  let root = buildable("build-stamp", "binary", "let main() \{ }");
+  let (firstCode, first) = buildJson(root, "");
+  assert(jsonAt(first, "rebuilt") == "true");
+  let stamp = below(root, ".out/{hostTriple()}/debug/demo.stamp");
+  let original = textOf(stamp);
+  let prefixes: Array<str, 3> = ["compiler ", "clang ", "target "];
+  let others: Array<str, 3> = ["compiler 0.0.0-other", "clang 0.0-other", "target other"];
+
+  for (let index in 0..3) {
+    let mut changed = String.new();
+
+    for (let line in original.lines()) {
+      if (line.startsWith(prefixes[index])) {
+        String.push(mut changed, others[index]);
+      }
+      else {
+        String.push(mut changed, line);
+      }
+
+      String.push(mut changed, "\n");
+    }
+
+    assert(changed != original);
+    let _ = File.writeText(stamp, changed);
+    let (againCode, result) = buildJson(root, "");
+    assert(jsonAt(result, "rebuilt") == "true");
+    assert(textOf(stamp) == original);
+  }
+
+  let _ = Directory.remove(root);
+}
+
+test "acceptsAnObjectFileThatACProgramLinks" {
+  if (!toolRuns("clang")) {
+    return;
+  }
+
+  let root = buildable("build-object", "library", "extern \"C\" \{ export let twice(n: i32): i32; }\nlet twice(n: i32): i32 \{ return n * 2; }");
+  let run = struckIn(root, "build --emit obj");
+  ensureRun(exitedWith(run, 0), "the object builds", run);
+  let object = below(root, ".out/{hostTriple()}/debug/demo.o");
+  assert(File.exists(object));
+  writeFile(root, "main.c", "#include <stdio.h>\n#include <stdint.h>\nint32_t twice(int32_t);\nint main(void) \{ printf(\"%d\\n\", twice(21)); return 0; }\n");
+  let program = below(root, "program");
+  let main = below(root, "main.c");
+  let linked = runProgram("clang", "", words("{main} {object} -lm -o {program}"));
+  ensureRun(exitedWith(linked, 0), "clang links it", linked);
+  let ran = runProgram(program, "", Vec.new());
+  assert(ran.stdout == "42\n");
+  let _ = Directory.remove(root);
+}
+
+// 05 §14.01.05: a library ships as source; `struck build` checks it and
+// writes nothing unless `--emit obj` asks for an object file.
+test "acceptsALibraryBuildThatChecksAndWritesNothing" {
+  let root = buildable("build-library", "library", "export let twice(n: i32): i32 \{ return n * 2; }");
+  let run = struckIn(root, "build");
+  ensureRun(exitedWith(run, 0), "the library builds", run);
+  ensureRun(run.stdout.contains("ships as source"), "it says why nothing was built", run);
+  assert(!Directory.exists(below(root, ".out")));
+  let broken = buildable("build-library-error", "library", "export let twice(n: i32): i32 \{ return true; }");
+  let failed = struckIn(broken, "build");
+  ensureRun(exitedWith(failed, 1), "a library is still checked", failed);
+  let _ = Directory.remove(root);
+  let _ = Directory.remove(broken);
+}
+
+test "acceptsAProgramWithACFileAndALibrary" {
+  if (!toolRuns("clang")) {
+    return;
+  }
+
+  let root = buildable("build-link", "binary", "extern \"C\" \{ @effects() import let cRoot(x: f64): i32; }\n@effects(unsafe) let main(): i32 \{ unsafe \{ return cRoot(49.0); } }");
+  writeFile(root, "bridge.c", "#include <math.h>\n#include <stdint.h>\nint32_t cRoot(double x) \{ return (int32_t)sqrt(x); }\n");
+  let run = struckIn(root, "build --link bridge.c -l m");
+  ensureRun(exitedWith(run, 0), "the build links", run);
+  let ran = runProgram(below(root, ".out/{hostTriple()}/debug/demo"), "", Vec.new());
+  ensureRun(exitedWith(ran, 7), "the C function's value", ran);
+  let _ = Directory.remove(root);
+}
+
+test "rejectsALinkWithAMissingSymbolOrLibraryAsDiagnostics" {
+  if (!toolRuns("clang")) {
+    return;
+  }
+
+  let root = buildable("build-missing", "binary", "extern \"C\" \{ @effects() import let cMissing(x: i32): i32; }\nlet main(): i32 \{ unsafe \{ return cMissing(1); } }");
+  let (code, result) = buildJson(root, "");
+  assert(codeIs(code, 1));
+  let codes = resultCodes(result);
+  assert(Vec.len(codes) == 1 && codes[0] == "F0001");
+  assert(textAt(result, "diagnostics.0.primary.path") == "src/main.sr");
+  let bare = buildable("build-nolib", "binary", "let main() \{ }");
+  let (missing, found) = buildJson(bare, "-l struck_no_such_library");
+  assert(codeIs(missing, 1));
+  let libraryCodes = resultCodes(found);
+  assert(Vec.len(libraryCodes) == 1 && libraryCodes[0] == "F0002");
+  let text = struckIn(bare, "build -l struck_no_such_library");
+  ensureRun(text.stdout.contains("error[F0002]"), "text mode renders it", text);
+  let _ = Directory.remove(root);
+  let _ = Directory.remove(bare);
+}
+
+test "acceptsBuildingAndRunningTheCalculatorExample" {
+  if (!toolRuns("clang")) {
+    return;
+  }
+
+  let out = freshRoot("cli-build-calculator");
+  let exe = below(out, "calculator");
+  let example = repoPath("examples/calculator");
+  let run = struck("build --root {example} --out {exe}");
+  ensureRun(exitedWith(run, 0), "the example builds", run);
+  let ran = runProgram(exe, "", Vec.new());
+  ensureRun(exitedWith(ran, 0), "every line agrees", ran);
+  let _ = Directory.remove(out);
+}
+
+// The program of the tutorial's chapter 18 prints what the chapter says.
+test "acceptsBuildingAndRunningTheStationExample" {
+  if (!toolRuns("clang")) {
+    return;
+  }
+
+  let root = repoPath("examples/station");
+  let checked = struck("check --root {root}");
+  ensureRun(checked.stdout == "no errors\n", "no errors", checked);
+  let out = freshRoot("cli-build-station");
+  let exe = below(out, "station");
+  let run = struck("build --root {root} --out {exe}");
+  ensureRun(exitedWith(run, 0), "the example builds", run);
+  let ran = runProgram(exe, "", Vec.new());
+
+  ensureRun(ran.stdout
+    == "station 0 has 250 readings\n1000 readings, mean 20.0, 250 hot\n", "chapter 18's output", ran);
+
+  let _ = Directory.remove(out);
+}
+
+// The example builds and runs natively with its path dependencies.
+test "acceptsBuildingAndRunningTheSwatchExample" {
+  if (!toolRuns("clang")) {
+    return;
+  }
+
+  let root = repoPath("examples/swatch");
+  let out = freshRoot("cli-build-swatch");
+  let exe = below(out, "swatch");
+  let run = struck("build --root {root} --out {exe}");
+  ensureRun(exitedWith(run, 0), "the example builds", run);
+  let ran = runProgram(exe, "", words("red"));
+  ensureRun(ran.stdout == "red \u{1b}[38;2;220;50;47m#dc322f\u{1b}[0m\n", "a red swatch", ran);
+  let _ = Directory.remove(out);
+}
+
+// `cli` depends on `color`, but a project that uses `color` itself names it
+// in its own manifest (05 §14.01.09 "What a project sees").
+test "rejectsTheSwatchExampleWithoutItsColorDependency" {
+  let root = freshRoot("cli-swatch-no-color");
+  let folders: Array<str, 3> = ["examples/swatch", "packages/cli", "packages/color"];
+
+  for (let folder in folders) {
+    copyTree(repoPath(folder), below(root, folder));
+  }
+
+  let swatch = below(root, "examples/swatch");
+  let manifest = textOf(below(swatch, "struck.json"));
+  let without = manifest.replace(",\n    \"color\": \{\n      \"path\": \"../../packages/color\"\n    }", "");
+  assert(without != manifest);
+  writeFile(swatch, "struck.json", without);
+  let installed = struckIn(swatch, "package install");
+  ensureRun(exitedWith(installed, 0), "the install succeeds", installed);
+  let checked = struckIn(swatch, "check");
+  ensureRun(exitedWith(checked, 1), "the check fails", checked);
+  ensureRun(checked.stdout.contains("src/main.sr:3:1: error[R0002]: `color` isn't a dependency here"), "the error is at the import of `color`", checked);
+  let _ = Directory.remove(root);
+}

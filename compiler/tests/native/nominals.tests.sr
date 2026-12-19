@@ -1,0 +1,33 @@
+import driver:test_helpers(mainRoot, writeFile);
+import native:test_helpers(linked, printsProject);
+
+
+// A nominal value is its base's bytes, with its own impls (01 §05.07).
+test "acceptsNominalTypesNatively" {
+  printsProject("type Length = nominal f32;type Area = nominal f32;type Route = nominal Vec<Length>;type Stack<T> = nominal Vec<T>;impl Length = \{ when Mul \{ type Output = Area; } when Show; }", "impl Length = \{when Mul \{ let mul(this, other) \{ return Area.from(f32.from(this) * f32.from(other)); } }when Show \{ let show(this, out) \{ f32.from(this).show(mut out); String.push(mut out, \" m\"); } }}let total(a: Length, b: Length): Length \{ return Length.from(f32.from(a) + f32.from(b)); }let depth<T>(s: Stack<T>): usize \{ return Vec.view(s) |> len; }let extended(move route: Route, move leg: Length): Route \{let mut legs = Vec.from(route);Vec.push(mut legs, leg);return Route.from(legs);}let main() \{let side = Length.from(2.0);let t = total(side, side);let area = t * t;let mut v: Vec<i32> = Vec.new();Vec.push(mut v, 1);Vec.push(mut v, 2);let s = Stack.from(v);let route = extended(extended(Route.from(Vec.new()), side), t);let legs = Vec.view(route);let raw = f32.from(area);let deep = depth(s);let count = Vec.len(legs);let same = side == t;let less = side < t;let line = \"\{t} \{raw} \{deep} \{count} \{same} \{less}\";print(line);}", Vec.from([
+    String.from("4.0 m 16.0 2 2 false true"),
+  ]));
+}
+
+// A nominal type crosses `extern "C"` as its base (04 §12.05): C sees a
+// `float` where Struck wrote `Length`.
+test "acceptsANominalTypeAcrossTheCBridge" {
+  let root = mainRoot("type Length = nominal f32;", "extern \"C\" \{\n            @effects() import let cScale(x: Length, by: f32): Length;\n            export let twice(n: Length): Length;\n            @effects() import let cDrive(): i32;\n        }\n        let twice(n: Length): Length \{\n            return Length.from(f32.from(n) * 2.0);\n        }\n        let main(): i32 \{\n            let mut total: i32 = 0;\n            unsafe \{\n                let scaled = cScale(Length.from(1.5), 4.0);\n                total = i32.fromLossy(f32.from(scaled)) + cDrive();\n            }\n            return total;\n        }");
+  writeFile(root, "lengths.c", "#include <stdint.h>\nfloat twice(float n);\nfloat cScale(float x, float by) \{ return x * by; }\nint32_t cDrive(void) \{ return (int32_t)(twice(2.5f) * 100.0f); }\n");
+  let file = Path.of(root).join("lengths.c").text;
+  let link = Link { files: Vec.from([file]); libraries: Vec.new() };
+  let ran = linked(root, link);
+
+  if (ran is .Some(outcome)) {
+    if (outcome is .Err(error)) {
+      panic(error.text());
+    }
+
+    // 1.5 * 4 from C, then 2.5 * 2 * 100 from Struck called by C.
+    if (outcome is .Ok(values)) {
+      assert(Vec.len(values) == 2);
+      assert(values[0] == "506");
+      assert(values[1] == "506");
+    }
+  }
+}

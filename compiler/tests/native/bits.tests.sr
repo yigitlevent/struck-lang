@@ -1,0 +1,60 @@
+import driver:test_helpers(mainRoot);
+import native:test_helpers(comparePrinting);
+
+
+// Bit operators and rotation natively as the interpreter runs them
+// (01 §05.04.08).
+
+test "acceptsBitOperatorsOnEveryWidthFromBothBackends" {
+  let root = mainRoot("", "let show(line: String): unit \{\n  print(line);\n}\n\nlet main(): i32 \{\n  let a: u8 = 0xF0;\n  let b: u8 = 0x3C;\n  show(\"\{a & b} \{a | b} \{a ^ b} \{!a} \{a << 1} \{a >> 7} \{a.rotateLeft(3)} \{a.rotateRight(9)}\");\n  let c: i8 = -100;\n  show(\"\{c & 0x0F} \{c | 1} \{c ^ -1} \{!c} \{c << 1} \{c >> 3} \{c.rotateLeft(1)} \{c.rotateRight(0)}\");\n  let d: u16 = 0xBEEF;\n  show(\"\{d & 0xFF} \{d >> 8} \{d << 15} \{d.rotateLeft(4)}\");\n  let e: i32 = -16;\n  show(\"\{e >> 2} \{e << 27} \{e >> 31} \{!e} \{e.rotateRight(4)}\");\n  let mut f: u64 = 0x0123_4567_89AB_CDEF;\n  f ^= f >> 33;\n  f = f.wrappingMul(0xC2B2_AE3D_27D4_EB4F);\n  f <<= 1;\n  f |= 1;\n  f &= 0xFFFF_FFFF_0000_FFFF;\n  show(\"\{f} \{f.rotateLeft(31)} \{f >> 63}\");\n  let g: i64 = -1;\n  show(\"\{g >> 63} \{g << 63} \{g.rotateLeft(17)}\");\n  let h: u128 = 1;\n  show(\"\{h << 127} \{(h << 127) >> 127} \{!h} \{(h << 127).rotateLeft(1)}\");\n  let i: i128 = -2;\n  show(\"\{i >> 1} \{i << 126} \{!i}\");\n  let j: usize = 5;\n  let k: isize = -5;\n  show(\"\{j & 3} \{j << 60} \{k >> 1} \{!k}\");\n  return 0;\n}");
+  let ran = comparePrinting(root, Option.None);
+
+  if (ran is .Some(found)) {
+    if (found is (did, _, printed)) {
+      assert(did == Did.Returned { value: String.from("0") });
+
+      let expected = Vec.from([
+        String.from("48 252 204 15 224 1 135 120"),
+        String.from("12 -99 99 99 56 -13 57 -100"),
+        String.from("239 190 32768 61179"),
+        String.from("-4 -2147483648 -1 15 268435455"),
+        String.from("1559974341435761353 89492267668019 0"),
+        String.from("-1 -9223372036854775808 -1"),
+        String.from("170141183460469231731687303715884105728 1 340282366920938463463374607431768211454 1"),
+        String.from("-1 -170141183460469231731687303715884105728 1"),
+        String.from("1 5764607523034234880 -3 4"),
+      ]);
+
+      assert(printed == expected);
+    }
+  }
+}
+
+test "acceptsAShiftByTheWidthAbortingNatively" {
+  let root = mainRoot("", "let shift(x: u32, n: u32): u32 \{\n  return x << n;\n}\n\nlet main(): i32 \{\n  let last = shift(1, 31);\n  let past = shift(1, 32);\n  return i32.fromLossy(last + past);\n}");
+  let ran = comparePrinting(root, Option.None);
+
+  if (ran is .Some(found)) {
+    if (found is (did, _, _)) {
+      if (did is .Aborted { report }) {
+        assert(report.contains("overflow"));
+      }
+      else {
+        assert(false);
+      }
+    }
+  }
+}
+
+// 01 §05.04.02: an assignment operator on a user type moves its right
+// operand into the method, so the call passes it by value.
+test "acceptsAssignmentOperatorsOnAUserTypeNatively" {
+  let root = mainRoot("type Amount = \{ value: i32; }\n\nimpl Amount = \{\n  when Copy;\n  when DivAssign;\n  when RemAssign;\n  when BitOrAssign;\n  when ShlAssign;\n}", "impl Amount = \{\n  when DivAssign \{\n    let divAssign(this, other) \{ this.value = this.value / other.value; }\n  }\n  when RemAssign \{\n    let remAssign(this, other) \{ this.value = this.value % other.value; }\n  }\n  when BitOrAssign \{\n    let bitOrAssign(this, other) \{ this.value = this.value | other.value; }\n  }\n  when ShlAssign \{\n    let shlAssign(this, other) \{ this.value = this.value << other; }\n  }\n}\n\nlet main(): i32 \{\n  let mut a = Amount \{ value: 100 };\n  a /= Amount \{ value: 3 };\n  a %= Amount \{ value: 20 };\n  a |= Amount \{ value: 16 };\n  a <<= 2;\n  return a.value;\n}");
+  let ran = comparePrinting(root, Option.None);
+
+  if (ran is .Some(found)) {
+    if (found is (did, _, _)) {
+      assert(did == Did.Returned { value: String.from("116") });
+    }
+  }
+}

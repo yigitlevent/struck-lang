@@ -2,14 +2,15 @@ import driver(analyze);
 import project:scan(loadProject);
 import resolver(resolveProject);
 import typecheck(checkTypes);
+import workers(inParallel, threadsFrom);
 
 
 // The check the stages' tests share: a project written to a fresh folder,
 // resolved and taken through every check of `driver:analyze`.
 
 // A fresh, empty project folder named for `text`, the project's sources, and
-// the process: tests that run at once, each a process of its own, may check
-// the same text.
+// the thread: tests that run at once, in processes or threads of their own,
+// may check the same text.
 export let freshRoot(text: str): String {
   let root = Directory.temporary().join("struck-check-{hashText(text)}-{processName()}").text;
   let _ = Directory.remove(root);
@@ -17,9 +18,11 @@ export let freshRoot(text: str): String {
   return root;
 }
 
-// The number of this process, or `0` on a system with no `/proc`.
+// The number of this thread, unique across processes, or `0` on a system
+// with no `/proc`: a sweep's threads (`eachInParallel`) may check the same
+// text.
 let processName(): String {
-  return match (Path.of("/proc/self").canonical()) {
+  return match (Path.of("/proc/thread-self").canonical()) {
     | Ok { value }     => { Option.unwrapOr(value.fileName(), String.from("0")) }
     | Err { error: _ } => { String.from("0") }
   };
@@ -184,4 +187,14 @@ let hashText(text: str): String {
   }
 
   return "{hash}";
+}
+
+// ---- Sweeps -------------------------------------------------------------
+
+// `work` of each index below `count`, in the indexes' order. A sweep (a
+// test over every fixture, sample or case) runs its indexes on one thread a
+// core, `STRUCK_SWEEP_THREADS` for another count, each with an analysis
+// stack: one test's cases side by side, as its own tests are.
+export let eachInParallel<T: Send, F: Sync + Fn(usize) -> T @effects(alloc, io, panic, block)>(count: usize, work: F): Vec<T> {
+  return inParallel(threadsFrom("STRUCK_SWEEP_THREADS"), count, work);
 }

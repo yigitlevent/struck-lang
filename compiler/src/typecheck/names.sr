@@ -1,4 +1,4 @@
-import project:known(chainRole, knownTable, laterLayerMembers, layerMessage, memberLayer);
+import project:known(chainRole, laterLayerMembers, layerMessage, memberLayer);
 import project:prelude(preludeModule);
 import typecheck(displayType, floatSuffix, integerSuffix, isBox, isFloat, isPreludeType, primitiveType, unwrapReferenceType);
 import typecheck:generic_impls(matchPattern);
@@ -105,13 +105,14 @@ let unionHasVariant(checker: TypeChecker, key: SymbolKey, name: str): bool {
     return false;
   };
 
-  let (foundModule, foundDeclaration) = found.clone();
-  let definition: View<TypeDefinition> = foundDeclaration.definition;
+  if (found is (foundModule, foundDeclaration)) {
+    let definition: View<TypeDefinition> = foundDeclaration.definition;
 
-  if (definition is .Union { variants: variants }) {
-    for (let variant in variants) {
-      if (variant.name == name) {
-        return true;
+    if (definition is .Union { variants: variants }) {
+      for (let variant in variants) {
+        if (variant.name == name) {
+          return true;
+        }
       }
     }
   }
@@ -207,12 +208,12 @@ export let withReceiver(move ty: Type, owner: Type, mode: Option<ReceiverMode>):
 // Why the prelude operation `owner.name` can't be a function value: its
 // result is a chain, whose loop is built where it is consumed (03 §09.04,
 // 04 §11.02). None for any other operation.
-let chainOperation(owner: SymbolKey, name: str): Option<String> {
+let chainOperation(catalog: Vec<ProjectKnown>, owner: SymbolKey, name: str): Option<String> {
   if (!inPrelude(owner.module)) {
     return Option.None;
   }
 
-  let role = chainRole(knownTable(), owner.name, name);
+  let role = chainRole(catalog, owner.name, name);
 
   if (role is .Source) {
     return Option.Some { value: String.from("starts a chain") };
@@ -286,11 +287,15 @@ let namesValueVariant(checker: TypeChecker, project: ResolvedProject, module: Re
     return false;
   };
 
-  let (foundModule, foundDeclaration) = found.clone();
-  let definition: View<TypeDefinition> = foundDeclaration.definition;
+  if (found is (foundModule, foundDeclaration)) {
+    let definition: View<TypeDefinition> = foundDeclaration.definition;
 
-  let .Union { variants: variants } = definition else { return false; };
-  return hasValueVariant(checker, variants, name);
+    if (definition is .Union { variants: variants }) {
+      return hasValueVariant(checker, variants, name);
+    }
+  }
+
+  return false;
 }
 
 // Whether `variants` holds `name` with no payload and no adopted schema.
@@ -1212,7 +1217,7 @@ impl TypeChecker = {
         if (Option.isSome(generic)) {
           let methods = Option.unwrap(move generic);
 
-          if (chainOperation(key, name) is .Some { value: reason }) {
+          if (chainOperation(this.declarations.catalog, key, name) is .Some { value: reason }) {
             this.error("T0076", "`{key.name}.{name}` {reason}, so it can't be a function value; wrap it in a lambda that consumes the chain", range.clone());
           }
 

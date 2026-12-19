@@ -1,0 +1,119 @@
+import driver(checkProject, onLargeStack);
+import driver:test_helpers(mainRoot);
+import native(buildFor, clangAvailable);
+import native:test_helpers(aborts, compareGiven, fixtureRunInputs, fixtureSource, returns, returnsFixture);
+import project:scan(loadProject);
+
+
+// `Reader`, `Writer` and their buffered and in-memory forms
+// (02 §07.06.09), natively as the interpreter runs them.
+
+test "acceptsReadingBytesThroughAReaderNatively" {
+  returnsFixture("io/valid/reader-over-bytes", "4062");
+}
+
+test "acceptsWritingIntoAVecAndABufferedWriterNatively" {
+  returnsFixture("io/valid/writer-into-vec", "44111");
+}
+
+test "acceptsTheErrorsOfAShortInputAndALineNotUtf8Natively" {
+  returns(fixtureSource("io/valid/read-exact-past-the-end"), "1");
+  returns(fixtureSource("io/valid/line-not-utf8"), "1");
+}
+
+test "rejectsAnUnflushedBufferedWriterNatively" {
+  aborts(fixtureSource("io/valid/unflushed-buffered-writer"), "panic at <core>/prelude.sr: a BufferedWriter was destroyed with bytes it didn't write; call `flush` first");
+}
+
+test "acceptsReadingConsoleLinesNatively" {
+  let root = mainRoot("", fixtureSource("console/valid/read-lines"));
+  let ran = compareGiven(root, Option.None, fixtureRunInputs("console/valid/read-lines"));
+
+  if (ran is .Some(found)) {
+    if (found is (did, _, printed)) {
+      assert(did == Did.Returned { value: String.from("410") });
+
+      assert(printed
+        == Vec.from([String.from("4"), String.from("quit"), String.from("ünï"), String.new()]));
+    }
+  }
+}
+
+test "acceptsReadingConsoleBytesAfterALineNatively" {
+  let root = mainRoot("", fixtureSource("console/valid/read-bytes"));
+  let ran = compareGiven(root, Option.None, fixtureRunInputs("console/valid/read-bytes"));
+
+  if (ran is .Some(found)) {
+    if (found is (did, _, _)) {
+      assert(did == Did.Returned { value: String.from("51510") });
+    }
+  }
+}
+
+// The comparison checks standard output and standard error too.
+test "acceptsStandardOutputAndErrorNatively" {
+  let root = mainRoot("", fixtureSource("console/valid/standard-error"));
+  let ran = compareGiven(root, Option.None, RunInputs.empty());
+
+  if (ran is .Some(found)) {
+    if (found is (did, _, printed)) {
+      assert(did == Did.Returned { value: String.from("111") });
+      assert(printed == Vec.from([String.from("done")]));
+    }
+  }
+}
+
+// Builds the project at `root` as `struck build` does, a program for
+// people, into `exe`.
+let buildStandalone(root: String, exe: String): Result<unit, String> {
+  let loaded = loadProject(root);
+
+  if (loaded is .Err(error)) {
+    return Result.Err { error: "the project loads: {error.message()}" };
+  }
+
+  let checked = checkProject(Result.unwrap(move loaded));
+  let mut options = BuildOptions.standard();
+  options.standalone = true;
+  let built = buildFor(checked, Option.Some { value: String.from("main") }, options, exe);
+
+  if (built is .Err(error)) {
+    return Result.Err { error: error.text() };
+  }
+
+  return Result.Ok { value: () };
+}
+
+// A program `struck build` makes writes `Console.error` to standard error
+// and its output, `print` and the `Writer` alike, to standard output, in
+// the order it wrote them; standard input is what it is sent.
+test "acceptsStandardErrorApartFromStandardOutputOfAStandaloneProgram" {
+  if (!clangAvailable()) {
+    return;
+  }
+
+  let source = "let main(): i32 \{let name = Console.readLine() |> Result.unwrapOr(String.new());Console.error(\"bad input\");let mut out = BufferedWriter.new(Console.output());let wrote = match (out.writeAll([104u8, 105u8, 32u8])) \{| Result.Ok ok => \{ 0 } | Result.Err err => \{ 1 }};let flushed = match (out.flush()) \{ | Result.Ok ok => \{ 0 } | Result.Err err => \{ 1 } };print(name);return wrote + flushed;}";
+  let root = mainRoot("", source);
+  let exe = "{root}/program";
+  let path = root.clone();
+  let target = exe.clone();
+  let built = onLargeStack(move () => buildStandalone(path.clone(), target.clone()));
+
+  if (built is .Err(why)) {
+    panic("{why}");
+  }
+
+  let mut child = Result.expect(Command.new(exe).spawn(), "the program starts");
+  let mut input = Option.unwrap(child.takeInput());
+  let mut output = Option.unwrap(child.takeOutput());
+  let mut errors = Option.unwrap(child.takeErrors());
+  let sent: Vec<u8> = Sequence.collect(String.bytes("ada\n"));
+  let written = input.writeAll(sent);
+  let mut stdout: Vec<u8> = Vec.new();
+  let readOutput = output.readAll(mut stdout);
+  let mut stderr: Vec<u8> = Vec.new();
+  let readErrors = errors.readAll(mut stderr);
+  let waited = child.wait();
+  assert(String.fromUtf8Lossy(stdout) == "hi ada\n");
+  assert(String.fromUtf8Lossy(stderr) == "bad input\n");
+}

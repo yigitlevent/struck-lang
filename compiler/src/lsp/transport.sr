@@ -429,13 +429,25 @@ let isNotification(message: LspMessage, method: str): bool {
   return false;
 }
 
+// Writes `message` to standard output while holding `output`, so two threads
+// never interleave the bytes of two messages.
+export let sendTo(output: Arc<Mutex<unit>>, message: LspMessage): Result<unit, String> {
+  let guard = output.lock();
+  let mut console = Console.output();
+
+  match (writeMessage(mut console, message)) {
+    | Ok { value }  => { return Result.Ok(()); }
+    | Err { error } => { return Result.Err(String.of(error)); }
+  };
+}
+
 impl LspConnection = {
   let stdio(): LspConnection {
-    return LspConnection { exited: false; inMemory: false; queued: Vec.new(); sent: Vec.new() };
+    return LspConnection { exited: false; inMemory: false; queued: Vec.new(); sent: Vec.new(); output: Arc.new(Mutex.new(())) };
   }
 
   let memory(move messages: Vec<LspMessage>): LspConnection {
-    return LspConnection { exited: false; inMemory: true; queued: messages; sent: Vec.new() };
+    return LspConnection { exited: false; inMemory: true; queued: messages; sent: Vec.new(); output: Arc.new(Mutex.new(())) };
   }
 
   let receive(mut this): Result<Option<LspMessage>, String> {
@@ -477,12 +489,7 @@ impl LspConnection = {
       return Result.Ok(());
     }
 
-    let mut output = Console.output();
-
-    match (writeMessage(mut output, message)) {
-      | Ok { value }  => { return Result.Ok(()); }
-      | Err { error } => { return Result.Err(String.of(error)); }
-    };
+    return sendTo(this.output, message);
   }
 
   let initializeStart(mut this): Result<(LspRequestId, Json), String> {

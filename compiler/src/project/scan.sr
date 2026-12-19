@@ -2,6 +2,7 @@ import project(maxSourceBytes);
 import project:manifest(manifestFile, parseManifest);
 import project:packages(defaultCache, lockFile, readGraph, topLevelModules);
 import project:path(collectSourcePaths, ioError, stripPrefix);
+import workers(checkThreads, inParallel);
 
 
 // Discovers and reads every `src/**/*.sr`, `types/**/*.srd` and
@@ -75,26 +76,14 @@ export let loadProjectWithCache(requestedRoot: str, cache: str): Result<Project,
     String.push(mut prefix, "/");
   }
 
-  for (let path in sourcePaths) {
-    let mut sourcePath = Option.expect(stripPrefix(path, prefix), "walked source path is beneath the root directory");
+  // 04 §11.01.03 "Parallel checking": the files are read side by side, and the
+  // first that fails in the paths' order is the error.
+  let mut read = inParallel(checkThreads(), Vec.len(sourcePaths), (index: usize) => {
+    return readSource(sourcePaths[index], prefix, windows);
+  });
 
-    if (windows) {
-      sourcePath = sourcePath.replace("\\", "/");
-    }
-    let size = Result.unwrapOr(File.size(path), 0);
-
-    if (size > u64.fromLossy(maxSourceBytes())) {
-      return Result.Err { error: ProjectError.SourceTooLarge { path: sourcePath } };
-    }
-
-    let mut text = String.new();
-
-    match (File.readText(path)) {
-      | Ok { value }  => { text = value; }
-      | Err { error } => { return Result.Err { error: ioError("read source file", path, error) }; }
-    };
-
-    Vec.push(mut modules, ModuleSource.new(sourcePath, move text) |> try);
+  for (let one in Vec.drain(mut read)) {
+    Vec.push(mut modules, one |> try);
   }
 
   let manifestPath = base.join(manifestFile()).text;
@@ -157,4 +146,28 @@ export let readPackages(project: Project, cache: str): Packages {
   let lockPath = Path.of(project.root).join(lockFile()).text;
   let lock = Result.ok(File.readText(lockPath));
   return readGraph(project.root, manifest, lock, topLevelModules(project.modules), cache);
+}
+
+// The source at `path`, named by its path below `prefix`.
+let readSource(path: str, prefix: str, windows: bool): Result<ModuleSource, ProjectError> {
+  let mut sourcePath = Option.expect(stripPrefix(path, prefix), "walked source path is beneath the root directory");
+
+  if (windows) {
+    sourcePath = sourcePath.replace("\\", "/");
+  }
+
+  let size = Result.unwrapOr(File.size(path), 0);
+
+  if (size > u64.fromLossy(maxSourceBytes())) {
+    return Result.Err { error: ProjectError.SourceTooLarge { path: sourcePath } };
+  }
+
+  let mut text = String.new();
+
+  match (File.readText(path)) {
+    | Ok { value }  => { text = value; }
+    | Err { error } => { return Result.Err { error: ioError("read source file", path, error) }; }
+  };
+
+  return ModuleSource.new(sourcePath, move text);
 }

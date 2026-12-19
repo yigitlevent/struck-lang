@@ -131,9 +131,10 @@ async function restartServer(): Promise<boolean> {
   return startServer();
 }
 
-// A bare name is looked up on PATH, then in Cargo's bin folder, where
-// `scripts/install.sh` puts `struck`: an editor started from a desktop menu
-// often has a PATH without `~/.cargo/bin`. A path is used as written.
+// A bare name is looked up on PATH, then in `~/.local/bin`, where
+// `scripts/install.sh` puts `struck`, then in Cargo's bin folder: an editor
+// started from a desktop menu often has a PATH without them. A path is used
+// as written.
 function findServer(setting: string): string {
   if (setting.includes("/") || setting.includes("\\")) {
     return setting;
@@ -142,6 +143,7 @@ function findServer(setting: string): string {
   const cargoHome = process.env.CARGO_HOME ?? path.join(os.homedir(), ".cargo");
   const folders = [
     ...(process.env.PATH ?? "").split(path.delimiter).filter((folder) => folder !== ""),
+    path.join(os.homedir(), ".local", "bin"),
     path.join(cargoHome, "bin"),
   ];
   for (const folder of folders) {

@@ -4,7 +4,7 @@ Highlighting for Struck `.sr` and `.srd` files, and compiler features through th
 
 ## The language server
 
-The extension starts `struck --lsp` for each window. Install `struck` with `scripts/install.sh` from the repository root. The extension looks for it on `PATH`, then in `~/.cargo/bin` (`$CARGO_HOME/bin`), since an editor started from a desktop menu often has a `PATH` without it; or set `struck.serverPath` to the binary's path. Without it, highlighting still works and the extension shows one warning. The server's log is in the "Struck" output channel.
+The extension starts `struck --lsp` for each window. Install `struck` with `scripts/install.sh` from the repository root. The extension looks for it on `PATH`, then in `~/.local/bin`, then in `~/.cargo/bin` (`$CARGO_HOME/bin`), since an editor started from a desktop menu often has a `PATH` without it; or set `struck.serverPath` to the binary's path. Without it, highlighting still works and the extension shows one warning. The server's log is in the "Struck" output channel.
 
 After installing a new `struck`, run **Struck: Restart Language Server** from the Command Palette (Ctrl+Shift+P): it stops the running server and starts the installed one, with no window reload. Changing `struck.serverPath` restarts the server too.
 

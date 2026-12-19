@@ -1649,7 +1649,21 @@ export let targetAt(session: SaiSession, move params: SymbolAtParams): Result<(A
   }
 
   let (checked, snapshot) = session.checkUnrecorded(move project, params.expectedSnapshot.clone()) |> try;
-  let path = Result.unwrapOr(normalizeSourcePath(params.path), params.path.clone());
+  let target = targetIn(session, checked, params.path, params.offset) |> try;
+  return Result.Ok((checked, snapshot, target));
+}
+
+// The symbol at `offset` of the file at `written` in a project already
+// checked.
+export let targetIn(session: SaiSession, checked: Arc<CheckedProject>, written: str, offset: u32): Result<Option<SymbolAt>, SaiCallError> {
+  let mut found = targetsIn(session, checked, written, Vec.from([offset])) |> try;
+  return Result.Ok(Vec.remove(mut found, 0));
+}
+
+// The symbols at `offsets` of the file at `written` in a project already
+// checked, one finder reading the file's records for all of them.
+export let targetsIn(session: SaiSession, checked: Arc<CheckedProject>, written: str, offsets: Vec<u32>): Result<Vec<Option<SymbolAt>>, SaiCallError> {
+  let path = Result.unwrapOr(normalizeSourcePath(written), String.from(written));
   let mut moduleText: Option<String> = Option.None;
 
   for (let module in checked.resolved.modules) {
@@ -1660,18 +1674,25 @@ export let targetAt(session: SaiSession, move params: SymbolAtParams): Result<(A
 
   let .Some(text) = moduleText else {
     return Result.Err(SaiCallError.Operation {
-      error: SaiError.notFound("file.not_found", "path", jsonText(params.path));
+      error: SaiError.notFound("file.not_found", "path", jsonText(written));
     });
   };
 
   let mut finder = Finder.new();
-  let mut target = finder.at(checked, path, text, usize.fromLossy(params.offset));
+  let reported = session.atLeast("1.20.0");
+  let mut targets: Vec<Option<SymbolAt>> = Vec.new();
 
-  if (Option.isSome(target)) {
-    target = Option.Some(finder.withBinding(checked, path, text, Option.unwrap(move target), session.atLeast("1.20.0")));
+  for (let offset in offsets) {
+    let mut target = finder.at(checked, path, text, usize.fromLossy(offset));
+
+    if (Option.isSome(target)) {
+      target = Option.Some(finder.withBinding(checked, path, text, Option.unwrap(move target), reported));
+    }
+
+    Vec.push(mut targets, move target);
   }
 
-  return Result.Ok((checked, snapshot, target));
+  return Result.Ok(targets);
 }
 
 // The identifier around `offset`, or ending at it.

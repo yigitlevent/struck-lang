@@ -14,6 +14,136 @@ let shorter(a: usize, b: usize): usize {
   return b;
 }
 
+// Whether resolving `ty` could change it: it holds a variable that is
+// bound, or a projection (04 §11.01).
+let needsResolve(substitutions: UnorderedMap<u32, Type>, ty: Type): bool {
+  if (ty is .Variable { id: id }) {
+    return UnorderedMap.contains(substitutions, id);
+  }
+
+  if (ty is .Named { key: _, arguments: arguments }) {
+    return anyNeedsResolve(substitutions, arguments);
+  }
+
+  if (ty is .Reference { mutable: _, target: target }) {
+    return needsResolve(substitutions, target);
+  }
+
+  if (ty is .Function { parameters: parameters, result: result }) {
+    return anyNeedsResolve(substitutions, parameters) || needsResolve(substitutions, result);
+  }
+
+  if (ty is .Tuple { elements: elements }) {
+    return anyNeedsResolve(substitutions, elements);
+  }
+
+  if (ty is .Closure { lambda: _, parameters: parameters, result: result, generics: generics }) {
+    return
+      anyNeedsResolve(substitutions, parameters)
+      || needsResolve(substitutions, result)
+      || anyNeedsResolve(substitutions, generics);
+  }
+
+  if (ty is .DynamicFunction { parameters: parameters, result: result, effects: _, capabilities: _ }) {
+    return anyNeedsResolve(substitutions, parameters) || needsResolve(substitutions, result);
+  }
+
+  if (ty is .DynamicTrait { traitKey: _, arguments: arguments, associated: associated, effects: _, capabilities: _ }) {
+    if (anyNeedsResolve(substitutions, arguments)) {
+      return true;
+    }
+
+    for (let pair in associated) {
+      if (pair is (pairName, pairType)) {
+        if (needsResolve(substitutions, pairType)) {
+          return true;
+        }
+      }
+    }
+
+    return false;
+  }
+
+  return ty is .Projection { base: _, traitKey: _, arguments: _, associated: _ };
+}
+
+let anyNeedsResolve(substitutions: UnorderedMap<u32, Type>, types: Vec<Type>): bool {
+  for (let ty in types) {
+    if (needsResolve(substitutions, ty)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// Whether `variable` occurs in `resolved`, a type with no bound variable.
+let occursIn(variable: u32, resolved: Type): bool {
+  if (resolved is .Variable { id: other }) {
+    return variable == other;
+  }
+
+  if (resolved is .Function { parameters: parameters, result: result }) {
+    return
+      occursInEach(variable, parameters)
+      || occursIn(variable, result);
+  }
+
+  if (resolved is .Closure { lambda: _, parameters: parameters, result: result, generics: _ }) {
+    return
+      occursInEach(variable, parameters)
+      || occursIn(variable, result);
+  }
+
+  if (resolved is .DynamicFunction { parameters: parameters, result: result, effects: _, capabilities: _ }) {
+    return
+      occursInEach(variable, parameters)
+      || occursIn(variable, result);
+  }
+
+  if (resolved is .Reference { mutable: _, target: target }) {
+    return occursIn(variable, target);
+  }
+
+  if (resolved is .Projection { base: base, traitKey: _, arguments: arguments, associated: _ }) {
+    return occursIn(variable, base) || occursInEach(variable, arguments);
+  }
+
+  if (resolved is .Named { key: _, arguments: arguments }) {
+    return occursInEach(variable, arguments);
+  }
+
+  if (resolved is .Tuple { elements: elements }) {
+    return occursInEach(variable, elements);
+  }
+
+  if (resolved is .DynamicTrait { traitKey: _, arguments: arguments, associated: associated, effects: _, capabilities: _ }) {
+    if (occursInEach(variable, arguments)) {
+      return true;
+    }
+
+    for (let pair in associated) {
+      if (pair is (pairName, pairType)) {
+        if (occursIn(variable, pairType)) {
+          return true;
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
+let occursInEach(variable: u32, types: Vec<Type>): bool {
+  for (let ty in types) {
+    if (occursIn(variable, ty)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 // Whether `ty` is a `dyn Trait`.
 let isDynamicTrait(ty: Type): bool {
   return ty is .DynamicTrait { traitKey: _, arguments: _, associated: _, effects: _, capabilities: _ };
@@ -522,7 +652,7 @@ impl TypeChecker = {
         return ty;
       }
 
-      if (this.occurs(project, variable, ty.clone())) {
+      if (occursIn(variable, ty)) {
         this.error("T0022", String.from("infinite type detected during inference"), move range);
         return Type.Error;
       }
@@ -813,9 +943,22 @@ impl TypeChecker = {
 
   let bindVariable(mut this, variable: u32, move ty: Type): unit {
     let previous = UnorderedMap.insert(mut this.state.substitutions, variable, move ty);
+    this.noteBound(variable);
 
     if (this.state.trials > 0) {
       Vec.push(mut this.state.trialLog, (variable, previous));
+    }
+  }
+
+  // What a body checked beside others needs to know of a variable it binds
+  // (04 §11.01.03 "Parallel checking").
+  let noteBound(mut this, variable: u32): unit {
+    if (this.state.sharedBelow > 0) {
+      if (variable < this.state.sharedBelow && !Slice.contains(this.state.ownVariables, variable)) {
+        this.state.touched = true;
+      }
+
+      Vec.push(mut this.state.boundLog, variable);
     }
   }
 
@@ -850,7 +993,25 @@ impl TypeChecker = {
     this.keepTrial(trial);
   }
 
+  let resolveExpressionTypes(mut this, project: ResolvedProject): unit {
+    let count = Vec.len(this.output.expressions);
+    let mut position: usize = 0;
+
+    while (position < count) {
+      if (needsResolve(this.state.substitutions, this.output.expressions[position].ty)) {
+        let resolved = this.resolveType(project, this.output.expressions[position].ty.clone());
+        this.output.expressions[position].ty = resolved;
+      }
+
+      position = position + 1;
+    }
+  }
+
   let resolveType(this, project: ResolvedProject, ty: Type): Type {
+    if (!needsResolve(this.state.substitutions, ty)) {
+      return ty.clone();
+    }
+
     if (ty is .Variable { id: id }) {
       if (UnorderedMap.get(this.state.substitutions, id) is .Some { value: resolved }) {
         return this.resolveType(project, resolved);
@@ -944,72 +1105,9 @@ impl TypeChecker = {
     return resolved;
   }
 
-  let occurs(mut this, project: ResolvedProject, variable: u32, ty: Type): bool {
+  let occurs(this, project: ResolvedProject, variable: u32, ty: Type): bool {
     let resolved = this.resolveType(project, ty);
-
-    if (resolved is .Variable { id: other }) {
-      return variable == other;
-    }
-
-    if (resolved is .Function { parameters: parameters, result: result }) {
-      return
-        this.occursInAny(project, variable, parameters)
-        || this.occurs(project, variable, result);
-    }
-
-    if (resolved is .Closure { lambda: _, parameters: parameters, result: result, generics: _ }) {
-      return
-        this.occursInAny(project, variable, parameters)
-        || this.occurs(project, variable, result);
-    }
-
-    if (resolved is .DynamicFunction { parameters: parameters, result: result, effects: _, capabilities: _ }) {
-      return
-        this.occursInAny(project, variable, parameters)
-        || this.occurs(project, variable, result);
-    }
-
-    if (resolved is .Reference { mutable: _, target: target }) {
-      return this.occurs(project, variable, target);
-    }
-
-    if (resolved is .Projection { base: base, traitKey: _, arguments: arguments, associated: _ }) {
-      return this.occurs(project, variable, base) || this.occursInAny(project, variable, arguments);
-    }
-
-    if (resolved is .Named { key: _, arguments: arguments }) {
-      return this.occursInAny(project, variable, arguments);
-    }
-
-    if (resolved is .Tuple { elements: elements }) {
-      return this.occursInAny(project, variable, elements);
-    }
-
-    if (resolved is .DynamicTrait { traitKey: _, arguments: arguments, associated: associated, effects: _, capabilities: _ }) {
-      if (this.occursInAny(project, variable, arguments)) {
-        return true;
-      }
-
-      for (let pair in associated) {
-        let (pairName, pairType) = pair.clone();
-
-        if (this.occurs(project, variable, pairType)) {
-          return true;
-        }
-      }
-    }
-
-    return false;
-  }
-
-  let occursInAny(mut this, project: ResolvedProject, variable: u32, types: Vec<Type>): bool {
-    for (let ty in types) {
-      if (this.occurs(project, variable, ty)) {
-        return true;
-      }
-    }
-
-    return false;
+    return occursIn(variable, resolved);
   }
 
   let freshVariable(mut this): Type {

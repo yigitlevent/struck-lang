@@ -15,7 +15,6 @@ import command_line:package(runPackage);
 import command_line:parse(parseLine);
 import command_line:run(runScript);
 import command_line:tests(runTest);
-import driver:stage(checkText, effectsText, llvmText, lowerText, nativeText, ownershipText, projectText, resolveText, saiText, stageText, testText, typecheckText);
 import jsonrpc(serve);
 import lsp(runStdio);
 import project:packages(compilerVersion);
@@ -39,9 +38,9 @@ export let runCli(args: Vec<String>): i32 {
       }
     | Text { text, failed } => {
         if (failed) {
-          Console.error(text.trimEnd());
-          return usageError();
-        }
+        Console.error(text.trimEnd());
+        return usageError();
+      }
 
         writeStdout(text);
         return 0;
@@ -108,7 +107,7 @@ export let projectRoot(root: Option<String>, command: str): Result<String, i32> 
   }
 
   return match (Path.of(path).canonical()) {
-    | Ok { value } => { Result.Ok { value: value.text.clone() } }
+    | Ok { value }  => { Result.Ok { value: value.text.clone() } }
     | Err { error } => { Result.Ok { value: path } }
   };
 }
@@ -117,7 +116,9 @@ export let projectRoot(root: Option<String>, command: str): Result<String, i32> 
 // the working directory as the project root.
 let serveStdio(): i32 {
   let root = match (Directory.current()) {
-    | Ok { value } => { value.text.clone() }
+    | Ok { value } => {
+        value.text.clone()
+      }
     | Err { error } => {
         Console.error("failed to determine project root: {error}");
         return 1;
@@ -143,16 +144,17 @@ let runCommand(command: CliCommand): i32 {
   match (command) {
     | Build { root, target, mode, emit, out, link, libraries, json, clean } => {
         let request = Request {
-          root: root.clone();
-          target: target.clone();
-          mode: mode;
-          emit: emit;
-          out: out.clone();
-          link: link.clone();
-          libraries: libraries.clone();
-          json: json;
-          clean: clean;
-        };
+        root: root.clone();
+        target: target.clone();
+        mode: mode;
+        emit: emit;
+        out: out.clone();
+        link: link.clone();
+        libraries: libraries.clone();
+        json: json;
+        clean: clean;
+      };
+
         return runBuild(request);
       }
     | Check { root, json, format } => {
@@ -185,11 +187,14 @@ let runCommand(command: CliCommand): i32 {
     | Run { script, arguments } => {
         return runScript(script, arguments);
       }
-    | Stage { name, files } => {
-        return runStage(name, files);
-      }
-    | Test { root, path, json, native, link, libraries } => {
-        let options = TestOptions { native: native; link: link.clone(); libraries: libraries.clone() };
+    | Test { root, path, json, native, link, libraries, skip } => {
+        let options = TestOptions {
+        native: native;
+        link: link.clone();
+        libraries: libraries.clone();
+        skip: skip.clone();
+      };
+
         return runTest(root, path, json, options);
       }
   };
@@ -210,77 +215,4 @@ let runExplainCommand(code: String, name: Option<String>, examples: bool, root: 
   }
 
   return runExplain(code, json);
-}
-
-// Whether the stage `name` reads project folders, not one source file.
-let isProjectStage(name: str): bool {
-  for (let stage in "project, resolve, typecheck, ownership, effects, check, lower, llvm, native, test, sai".split(", ")) {
-    if (stage == name) {
-      return true;
-    }
-  }
-
-  return false;
-}
-
-// `struck stage`: the text of the stages up to `name` on each file, as
-// `compiler/` prints it (04 §11.01.04).
-let runStage(name: String, files: Vec<String>): i32 {
-  for (let path in files) {
-    if (isProjectStage(name)) {
-      let printed = projectStageText(name, path.clone());
-      writeStdout("== {path}\n{printed}\n");
-    }
-    else {
-      let status = runFileStage(name, path.clone());
-
-      if (status != 0) {
-        return status;
-      }
-    }
-  }
-
-  return 0;
-}
-
-// The text of the project stage `name` on the folder `path`.
-let projectStageText(name: str, path: String): String {
-  if (name == "project") { return projectText(path); }
-  if (name == "resolve") { return resolveText(path); }
-  if (name == "ownership") { return ownershipText(path); }
-  if (name == "effects") { return effectsText(path); }
-  if (name == "check") { return checkText(path); }
-  if (name == "lower") { return lowerText(path); }
-  if (name == "llvm") { return llvmText(path); }
-  if (name == "native") { return nativeText(path); }
-  if (name == "test") { return testText(path); }
-  if (name == "sai") { return saiText(path); }
-  return typecheckText(path);
-}
-
-// The stage `name` on the file at `path`, after its `== <file>` line.
-let runFileStage(name: str, path: String): i32 {
-  let text = match (File.readText(path)) {
-    | Ok { value } => { value }
-    | Err { error } => {
-        Console.error("struck stage: can't read `{path}`");
-        return usageError();
-      }
-  };
-
-  let source = match (SourceFile.new(path.clone(), move text)) {
-    | Ok { value } => { value }
-    | Err { error } => {
-        Console.error("struck stage: `{path}` is 4 GiB or more");
-        return usageError();
-      }
-  };
-
-  let .Some(printed) = stageText(name, source) else {
-    Console.error("struck stage: no stage `{name}`");
-    return usageError();
-  };
-
-  writeStdout("== {path}\n{printed}\n");
-  return 0;
 }

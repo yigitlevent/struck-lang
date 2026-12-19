@@ -129,9 +129,91 @@ let runNative(checked: CheckedProject, tests: Vec<Test>, link: Link): Vec<TestRe
   };
 
   let asserts = assertTexts(checked, sources);
+  let mut outcomes = runNativeInThreads(program, checked, tests, sources, asserts);
   let mut index: usize = 0;
 
+  for (let outcome in Vec.drain(mut outcomes)) {
+    Vec.push(mut results, resultOf(tests[index], sources, move outcome));
+    index = index + 1;
+  }
+
+  program.remove();
+  return results;
+}
+
+// The threads a run uses: `STRUCK_TEST_THREADS` when it is a number above
+// 0, else one per core (05 §14.01.03), and never more than `tests`.
+let threadCount(tests: usize): usize {
+  let mut count = Thread.coreCount();
+
+  if (Env.get("STRUCK_TEST_THREADS") is .Some(text)) {
+    if (u32.parse(text) is .Ok(given)) {
+      if (given > 0) {
+        count = usize.fromLossy(given);
+      }
+    }
+  }
+
+  if (count > tests) {
+    count = tests;
+  }
+
+  return count;
+}
+
+// `runNative`'s outcomes, in the tests' order: each thread starts the next
+// test's child process until none is left.
+let runNativeInThreads(program: TestProgram, checked: CheckedProject, tests: Vec<Test>, sources: SourceMap, asserts: UnorderedMap<String, String>): Vec<TestOutcome> {
+  let mut slots: Vec<Option<TestOutcome>> = Vec.new();
+
   for (let testCase in tests) {
+    Vec.push(mut slots, Option.None);
+  }
+
+  let count = threadCount(Vec.len(tests));
+  let trace = Option.isSome(Env.get("STRUCK_TEST_TRACE"));
+  let next = AtomicUsize.new(0);
+  let outcomes = Mutex.new(move slots);
+
+  Thread.scope((s) => {
+    let mut started: usize = 0;
+
+    while (started < count) {
+      s.spawn(() => {
+        runNativeShare(program, checked, tests, sources, asserts, next, outcomes, trace);
+      });
+
+      started = started + 1;
+    }
+  });
+
+  let mut done: Vec<TestOutcome> = Vec.new();
+  let mut held = outcomes.lock();
+
+  for (let slot in Vec.drain(mut held)) {
+    Vec.push(mut done, Option.expect(move slot, "every test ran"));
+  }
+
+  return done;
+}
+
+// One thread of `runNativeInThreads`, tracing as `runShare` does.
+let runNativeShare(program: TestProgram, checked: CheckedProject, tests: Vec<Test>, sources: SourceMap, asserts: UnorderedMap<String, String>, next: AtomicUsize, outcomes: Mutex<Vec<Option<TestOutcome>>>, trace: bool): unit {
+  let mut index = next.fetchAdd(1);
+
+  while (index < Vec.len(tests)) {
+    let mut line: u32 = 0;
+
+    if (trace && sources.lineColumn(tests[index].range) is .Some(place)) {
+      line = place.line;
+    }
+
+    if (trace) {
+      Console.error("running {tests[index].name} {tests[index].range.path}:{line}");
+    }
+
+    let started = Instant.now();
+
     let outcome = match (program.run(index, checked.project.root)) {
       | Ok { value } => {
           let (run, signal) = value;
@@ -142,12 +224,14 @@ let runNative(checked: CheckedProject, tests: Vec<Test>, link: Link): Vec<TestRe
         }
     };
 
-    Vec.push(mut results, resultOf(testCase, sources, move outcome));
-    index = index + 1;
-  }
+    if (trace) {
+      Console.error("ran {tests[index].name} {tests[index].range.path}:{line} in {started.elapsed().asMillis()} ms");
+    }
 
-  program.remove();
-  return results;
+    let mut held = outcomes.lock();
+    putOutcome(mut held, index, move outcome);
+    index = next.fetchAdd(1);
+  }
 }
 
 let failed(move report: String, move printed: Vec<String>): TestOutcome {
@@ -306,12 +390,7 @@ let runInThreads(checked: CheckedProject, tests: Vec<Test>, sources: SourceMap):
 
   let program = InterpTestProgram.new(checked, keys);
   let trace = Option.isSome(Env.get("STRUCK_TEST_TRACE"));
-  let mut count = Thread.coreCount();
-
-  if (count > Vec.len(tests)) {
-    count = Vec.len(tests);
-  }
-
+  let count = threadCount(Vec.len(tests));
   let next = AtomicUsize.new(0);
   let outcomes = Mutex.new(move slots);
 
@@ -322,6 +401,7 @@ let runInThreads(checked: CheckedProject, tests: Vec<Test>, sources: SourceMap):
       s.spawnWithStack(() => {
         runShare(program, checked, tests, sources, next, outcomes, trace);
       }, stackBytes());
+
       started = started + 1;
     }
   });
@@ -357,6 +437,7 @@ let runShare(program: InterpTestProgram, checked: CheckedProject, tests: Vec<Tes
     if (trace) {
       Console.error("ran {tests[index].name} {tests[index].range.path}:{line} in {started.elapsed().asMillis()} ms");
     }
+
     let mut held = outcomes.lock();
     putOutcome(mut held, index, move outcome);
     index = next.fetchAdd(1);

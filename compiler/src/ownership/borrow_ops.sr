@@ -1,4 +1,5 @@
 // Places and safety facts: what a borrow operation reads and reports.
+import workers(inParallel);
 
 // The safety model's description of `place`.
 export let placeInfo(place: Place): SafetyPlaceInfo {
@@ -118,8 +119,7 @@ let stateRank(state: OwnershipState): u32 {
   return 7;
 }
 
-// The place of a fact as Rust's debug printing gives it, to order and
-// compare two facts that agree on everything before it.
+// The place of a fact as Rust's debug printing gives it, to order and compare facts.
 let factPlaceText(place: Option<SafetyPlaceInfo>): String {
   let .Some { value: info } = place else { return String.from("None"); };
   let mut text = String.from("Some(PlaceInfo \{ root: ");
@@ -162,6 +162,18 @@ let factPlaceText(place: Option<SafetyPlaceInfo>): String {
 
 // `text` in double quotes, with `"` and `\` escaped.
 let debugQuoted(text: str): String {
+  let mut plain = true;
+
+  for (let c in String.chars(text)) {
+    if (c == '"' || c == '\\') {
+      plain = false;
+    }
+  }
+
+  if (plain) {
+    return "\"{text}\"";
+  }
+
   let mut out = String.from("\"");
 
   for (let c in String.chars(text)) {
@@ -182,49 +194,205 @@ let debugRange(range: SourceRange): String {
 
 // Orders `ranges` by position and drops the repeats.
 let sortRelated(mut related: Vec<SourceRange>): unit {
+  if (Vec.len(related) < 2) {
+    return;
+  }
+
   Vec.sortBy(mut related, (range) => (range.path.clone(), range.startByte, range.endByte));
   Vec.dedup(mut related);
 }
 
+// The `factPlaceText` of each of `facts` that `needed` lists, worked out on
+// `threads` threads a chunk at a time (04 §11.01.03 "Parallel checking"),
+// and an empty text for the others.
+let placeTexts(facts: Vec<SafetyFact>, needed: Vec<usize>, threads: usize): Vec<String> {
+  let chunk: usize = 2048;
+  let count = Vec.len(needed);
+  let chunks = (count + chunk - 1) / chunk;
+
+  let mut parts = inParallel(threads, chunks, (at: usize) => {
+    let mut texts: Vec<String> = Vec.new();
+    let mut index = at * chunk;
+    let end = if (index + chunk < count) { index + chunk } else { count };
+
+    while (index < end) {
+      Vec.push(mut texts, factPlaceText(facts[needed[index]].place.clone()));
+      index = index + 1;
+    }
+
+    return texts;
+  });
+
+  let mut all: Vec<String> = Vec.new();
+
+  for (let at in 0..Vec.len(facts)) {
+    Vec.push(mut all, String.from(""));
+  }
+
+  let mut index: usize = 0;
+
+  for (let part in Vec.drain(mut parts)) {
+    for (let text in part) {
+      all[needed[index]] = text.clone();
+      index = index + 1;
+    }
+  }
+
+  return all;
+}
+
+// The rank of each fact's path among the paths, in string order.
+let pathRanks(facts: Vec<SafetyFact>): Vec<usize> {
+  let mut names: Vec<String> = Vec.new();
+  let mut ids: Vec<usize> = Vec.new();
+
+  for (let at in 0..Vec.len(facts)) {
+    let same = at > 0 && facts[at].range.path == names[ids[at - 1]];
+
+    if (!same) {
+      Vec.push(mut names, facts[at].range.path.clone());
+    }
+
+    Vec.push(mut ids, Vec.len(names) - 1);
+  }
+
+  let mut byName: Vec<usize> = Vec.new();
+
+  for (let id in 0..Vec.len(names)) {
+    Vec.push(mut byName, id);
+  }
+
+  Vec.sortBy(mut byName, (id: usize) => names[id].clone());
+
+  let mut ranks: Vec<usize> = Vec.new();
+
+  for (let id in 0..Vec.len(names)) {
+    Vec.push(mut ranks, 0);
+  }
+
+  let mut next: usize = 0;
+
+  for (let position in 0..Vec.len(byName)) {
+    if (position > 0 && names[byName[position]] != names[byName[position - 1]]) {
+      next = next + 1;
+    }
+
+    ranks[byName[position]] = next;
+  }
+
+  let mut ranked: Vec<usize> = Vec.new();
+
+  for (let id in ids) {
+    Vec.push(mut ranked, ranks[id]);
+  }
+
+  return ranked;
+}
+
+// Whether facts `left` and `right` agree on path, start, end and operation.
+let sameSlot(facts: Vec<SafetyFact>, ranks: Vec<usize>, left: usize, right: usize): bool {
+  return
+    ranks[left] == ranks[right]
+    && facts[left].range.startByte == facts[right].range.startByte
+    && facts[left].range.endByte == facts[right].range.endByte
+    && operationRank(facts[left].operation) == operationRank(facts[right].operation);
+}
+
 // Sorts the facts by position and merges the ones for one operation on one
-// place: the strongest state wins, and their related places join.
-export let normalizeFacts(mut facts: Vec<SafetyFact>): unit {
-  // The text is built only for two facts equal so far.
-  Vec.sortBy(mut facts, (fact: SafetyFact) => (fact.range.path.clone(), fact.range.startByte, fact.range.endByte, operationRank(fact.operation), factPlaceText(fact.place.clone()), stateRank(fact.state)));
+// place: the strongest state wins, and their related places join. The
+// order is by path, start, end, operation, place text, then state; the text
+// is built only for facts equal in the first four.
+export let normalizeFacts(mut facts: Vec<SafetyFact>, threads: usize): unit {
+  let mut all: Vec<SafetyFact> = Mem.replace(mut facts, Vec.new());
+  let count = Vec.len(all);
+  let ranks = pathRanks(all);
+  let mut order: Vec<usize> = Vec.new();
+
+  for (let index in 0..count) {
+    Vec.push(mut order, index);
+  }
+
+  Vec.sortBy(mut order, (at: usize) => (ranks[at], all[at].range.startByte, all[at].range.endByte, operationRank(all[at].operation)));
+
+  let mut needed: Vec<usize> = Vec.new();
+  let mut groups: Vec<(usize, usize)> = Vec.new();
+  let mut first: usize = 0;
+
+  while (first < count) {
+    let mut end = first + 1;
+
+    while (end < count && sameSlot(all, ranks, order[end - 1], order[end])) {
+      end = end + 1;
+    }
+
+    if (end - first > 1) {
+      Vec.push(mut groups, (first, end));
+
+      for (let position in first..end) {
+        Vec.push(mut needed, order[position]);
+      }
+    }
+
+    first = end;
+  }
+
+  let texts = placeTexts(all, needed, threads);
+
+  for (let group in groups) {
+    let (low, high) = group.clone();
+    let mut part: Vec<usize> = Vec.new();
+
+    for (let position in low..high) {
+      Vec.push(mut part, order[position]);
+    }
+
+    Vec.sortBy(mut part, (at: usize) => (texts[at].clone(), stateRank(all[at].state)));
+
+    for (let position in low..high) {
+      order[position] = part[position - low];
+    }
+  }
+
+  let mut slots: Vec<Option<SafetyFact>> = Vec.new();
+
+  for (let fact in Vec.drain(mut all)) {
+    Vec.push(mut slots, Option.Some { value: fact });
+  }
 
   let mut normalized: Vec<SafetyFact> = Vec.new();
+  let mut lastText = String.from("");
 
-  for (let next in Vec.drain(mut facts)) {
-    let mut fact = next;
+  for (let at in Vec.drain(mut order)) {
+    let mut fact = Option.expect(Mem.replace(mut slots[at], Option.None), "each fact once");
     let last = Vec.len(normalized);
     let mut merged = false;
 
     if (last > 0) {
-      let at = last - 1;
-
       let same =
-        normalized[at].range == fact.range
-        && factPlaceText(normalized[at].place.clone()) == factPlaceText(fact.place.clone())
-        && operationRank(normalized[at].operation) == operationRank(fact.operation);
+        normalized[last - 1].range == fact.range
+        && lastText == texts[at]
+        && operationRank(normalized[last - 1].operation) == operationRank(fact.operation);
 
       if (same) {
         merged = true;
+        let target = last - 1;
 
-        if (fact.state is .Conflicted || (!(normalized[at].state is .Conflicted) && stateRank(fact.state) > stateRank(normalized[at].state))) {
-          normalized[at].state = fact.state;
+        if (fact.state is .Conflicted || (!(normalized[target].state is .Conflicted) && stateRank(fact.state) > stateRank(normalized[target].state))) {
+          normalized[target].state = fact.state;
         }
 
-        if (Option.isNone(normalized[at].lifetime)) {
-          normalized[at].lifetime = Mem.replace(mut fact.lifetime, Option.None);
+        if (Option.isNone(normalized[target].lifetime)) {
+          normalized[target].lifetime = Mem.replace(mut fact.lifetime, Option.None);
         }
 
-        Vec.extend(mut normalized[at].related, Mem.replace(mut fact.related, Vec.new()));
-        sortRelated(mut normalized[at].related);
+        Vec.extend(mut normalized[target].related, Mem.replace(mut fact.related, Vec.new()));
+        sortRelated(mut normalized[target].related);
       }
     }
 
     if (!merged) {
       sortRelated(mut fact.related);
+      lastText = texts[at].clone();
       Vec.push(mut normalized, move fact);
     }
   }

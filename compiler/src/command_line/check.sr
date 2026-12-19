@@ -4,12 +4,14 @@ import command_line(projectRoot, usageError, writeLine);
 import command_line:fmt(absolute, unformatted);
 import diagnostic:render(renderHuman);
 import project:prelude(preludeText);
-import sai(jsonObject, jsonPut, jsonSet, jsonTexts, saiError);
+import project:scan(loadProject);
+import sai(jsonObject, jsonSet, jsonTexts, saiError);
+import sai:helpers(projectError, validateProjectRoot);
 
 
 export let runCheck(root: Option<String>, json: bool, format: bool): i32 {
   let checked = match (projectRoot(root, "check")) {
-    | Ok { value } => { value }
+    | Ok { value }  => { value }
     | Err { error } => { return error; }
   };
 
@@ -18,12 +20,12 @@ export let runCheck(root: Option<String>, json: bool, format: bool): i32 {
 
   if (format) {
     let place = match (absolute(checked.clone(), "check")) {
-      | Ok { value } => { value }
+      | Ok { value }  => { value }
       | Err { error } => { return error; }
     };
 
     match (unformatted(Sai.new(place))) {
-      | Ok { value } => { unformattedFiles = value; }
+      | Ok { value }  => { unformattedFiles = value; }
       | Err { error } => { return fail(saiError(error)); }
     };
   }
@@ -33,7 +35,7 @@ export let runCheck(root: Option<String>, json: bool, format: bool): i32 {
   }
 
   let all = match (allDiagnostics(sai)) {
-    | Ok { value } => { value }
+    | Ok { value }  => { value }
     | Err { error } => { return fail(error); }
   };
 
@@ -50,12 +52,24 @@ export let runCheck(root: Option<String>, json: bool, format: bool): i32 {
   writeLine(summary(found));
 
   if (testsLeft > 0) {
-    let tests = if (testsLeft == 1) { "test" } else { "tests" };
+    let tests = if (testsLeft == 1) {
+      "test"
+    }
+    else {
+      "tests"
+    };
+
     writeLine("{testsLeft} {tests} left to `struck test`");
   }
 
   let errors = hasError(found) || Vec.len(unformattedFiles) > 0;
-  return if (errors) { 1 } else { 0 };
+
+  return if (errors) {
+    1
+  }
+  else {
+    0
+  };
 }
 
 // `--json`: the SAI `code.check` result, with the unformatted files when
@@ -64,7 +78,7 @@ let printJson(sai: Sai, format: bool, unformattedFiles: Vec<String>): i32 {
   let params = jsonObject(Vec.new());
 
   let mut result = match (sai.dispatch("code.check", move params)) {
-    | Ok { value } => { value }
+    | Ok { value }  => { value }
     | Err { error } => { return fail(saiError(error)); }
   };
 
@@ -75,7 +89,13 @@ let printJson(sai: Sai, format: bool, unformattedFiles: Vec<String>): i32 {
   let errors = jsonHasError(result);
   let text = Result.expect(result.write(), "SAI results hold no float");
   writeLine(text);
-  return if (errors || Vec.len(unformattedFiles) > 0) { 1 } else { 0 };
+
+  return if (errors || Vec.len(unformattedFiles) > 0) {
+    1
+  }
+  else {
+    0
+  };
 }
 
 // Whether the `diagnostics` of a `code.check` result has an error.
@@ -86,7 +106,9 @@ let jsonHasError(result: Json): bool {
   while (Option.isSome(diagnostics.at(index))) {
     let diagnostic = Option.unwrap(diagnostics.at(index));
 
-    if (diagnostic.get("severity") is .Some(severity) && severity.asText() == Option.Some { value: "error" }) {
+    if (diagnostic.get("severity") is .Some(severity) && severity.asText() == Option.Some {
+      value: "error";
+    }) {
       return true;
     }
 
@@ -111,43 +133,131 @@ let hasError(diagnostics: Vec<Diagnostic>): bool {
   return false;
 }
 
-// Every diagnostic, following `code.check`'s continuations past its output
-// budget, and the pure tests left to `struck test`.
+// Every diagnostic and the pure tests left to `struck test`: the check
+// `code.check` runs, read from the checked project, not through its JSON
+// pages (05 §13.04 "Project context").
 let allDiagnostics(sai: Sai): Result<(Vec<Diagnostic>, usize), String> {
-  let mut diagnostics: Vec<Diagnostic> = Vec.new();
-  let mut continuation: Json = Json.Null;
-  let mut more = true;
-  let mut testsLeft: usize = 0;
+  let session = sai.session();
+  let kept = session.cache.clone();
+  let progress = kept.progress.clone();
+  let ticker = startTicker(progress.clone());
+  let result = allDiagnosticsOf(sai);
+  progress.finish();
+  let times = progress.timesReport();
 
-  while (more) {
-    let mut params: Vec<JsonField> = Vec.new();
-    jsonPut(mut params, "continuation", move continuation);
-    continuation = Json.Null;
+  if (String.len(times) > 0) {
+    Console.error(times);
+  }
 
-    let answer = match (sai.dispatch("code.check", jsonObject(move params))) {
-      | Ok { value } => { value }
-      | Err { error } => { return Result.Err { error: saiError(error) }; }
-    };
+  if (Option.isSome(ticker)) {
+    let handle = Option.unwrap(move ticker);
+    let _ = JoinHandle.join(move handle);
+  }
 
-    let mut result = match (CodeCheckResult.fromJson(answer)) {
-      | Ok { value } => { value }
-      | Err { error } => { return Result.Err { error: error }; }
-    };
+  return result;
+}
 
-    testsLeft = result.testsLeft;
-    more = false;
+let allDiagnosticsOf(sai: Sai): Result<(Vec<Diagnostic>, usize), String> {
+  let session = sai.session();
+  let root = String.from(session.root());
 
-    if (result.meta.continuation is .Some(next) && result.meta.truncated) {
-      continuation = Json.Text { value: next.clone() };
-      more = true;
+  match (validateProjectRoot(root)) {
+    | Err { error } => {
+        return Result.Err { error: saiError(SaiCallError.Operation { error: error }) };
+      }
+    | Ok { value: _ } => {}
+  };
+
+  let project = match (loadProject(root)) {
+    | Ok { value } => {
+        value
+      }
+    | Err { error } => {
+        return Result.Err {
+          error: saiError(SaiCallError.Operation { error: projectError(error) });
+        };
+      }
+  };
+
+  let (checked, _) = match (session.check(move project, Option.None)) {
+    | Ok { value }  => { value }
+    | Err { error } => { return Result.Err { error: saiError(error) }; }
+  };
+
+  return Result.Ok { value: (checked.model.diagnostics.clone(), checked.testsLeft) };
+}
+
+// Whether `struck check` shows its progress: standard error is a terminal.
+// `STRUCK_PROGRESS=always` or `never` decides it where the terminal can't be
+// told (Windows). The check reads the real path of file descriptor 2, which
+// is `/dev/pts/…` or `/dev/tty…` for a terminal and a pipe or a file
+// otherwise.
+let showsProgress(): bool {
+  if (Env.get("STRUCK_PROGRESS") is .Some(setting)) {
+    if (setting == "always") {
+      return true;
     }
 
-    for (let diagnostic in Vec.drain(mut result.diagnostics)) {
-      Vec.push(mut diagnostics, move diagnostic);
+    if (setting == "never") {
+      return false;
     }
   }
 
-  return Result.Ok { value: (diagnostics, testsLeft) };
+  if (Env.os() == "windows") {
+    return false;
+  }
+
+  let real = Path.of("/dev/fd/2").canonical();
+
+  if (real is .Ok(place)) {
+    return place.text.startsWith("/dev/pts/") || place.text.startsWith("/dev/tty");
+  }
+
+  return false;
+}
+
+// Starts the thread that shows `progress` on standard error, when it is
+// shown at all.
+let startTicker(progress: Arc<CheckProgress>): Option<JoinHandle<unit>> {
+  if (!showsProgress()) {
+    return Option.None;
+  }
+
+  let watched = progress.clone();
+  return Option.Some { value: Thread.spawn(move () => { tick(watched.clone()); }) };
+}
+
+// Writes `text` to standard error as it is, with no newline added.
+let writeStderr(text: str): unit {
+  let mut bytes: Vec<u8> = Vec.new();
+
+  for (let byte in String.bytes(text)) {
+    Vec.push(mut bytes, byte);
+  }
+
+  let _ = File.append("/dev/stderr", bytes);
+}
+
+// One self-overwriting line, `checking: parsing 120/741 files (7%)`, four
+// times a second once the check has taken longer than a third of a second;
+// cleared when the check ends, so the diagnostics print on a clean line.
+let tick(progress: Arc<CheckProgress>): unit {
+  let mut waited: i64 = 0;
+  let mut shown = false;
+
+  while (!progress.isFinished()) {
+    Thread.sleep(Duration.fromMillis(50));
+    waited = waited + 50;
+
+    if (waited >= 350 && (waited - 350) % 250 == 0 && !progress.isFinished()) {
+      writeStderr("\r\u{1b}[2Kchecking: {progress.message()} ({progress.percent()}%)");
+      shown = true;
+    }
+  }
+
+  if (shown) {
+    writeStderr("\r\u{1b}[2K");
+  }
 }
 
 // The text of the file at `path`: the prelude's, or the file's under `root`.
@@ -168,9 +278,7 @@ let addSource(mut sources: SourceMap, root: str, range: SourceRange): unit {
 
   if (sourceText(root, range.path) is .Some(text)) {
     match (SourceFile.new(range.path.clone(), text.clone())) {
-      | Ok { value } => {
-          let _ = sources.insert(move value);
-        }
+      | Ok { value }     => { let _ = sources.insert(move value); }
       | Err { error: _ } => {}
     };
   }
@@ -201,12 +309,15 @@ export let render(root: str, diagnostic: Diagnostic): String {
 
   for (let related in diagnostic.related) {
     if (!primaryReadable || Option.isSome(sources.slice(related.range))) {
-      Vec.push(mut shown.related, RelatedLocation { message: related.message.clone(); range: related.range.clone() });
+      Vec.push(mut shown.related, RelatedLocation {
+        message: related.message.clone();
+        range: related.range.clone();
+      });
     }
   }
 
   return match (renderHuman(shown, sources)) {
-    | Ok { value } => { value }
+    | Ok { value }  => { value }
     | Err { error } => { renderUnreadable(diagnostic) }
   };
 }
@@ -230,9 +341,7 @@ let renderUnreadable(diagnostic: Diagnostic): String {
   return text;
 }
 
-let rangeAt(range: SourceRange): String {
-  return "{range.path}@{range.startByte}";
-}
+let rangeAt(range: SourceRange): String { return "{range.path}@{range.startByte}"; }
 
 let severityOf(severity: Severity): Severity {
   return match (severity) {
@@ -263,14 +372,25 @@ let count(diagnostics: Vec<Diagnostic>, severity: Severity): usize {
 }
 
 let plural(n: usize, word: str): String {
-  return if (n == 1) { "{n} {word}" } else { "{n} {word}s" };
+  return if (n == 1) {
+    "{n} {word}"
+  }
+  else {
+    "{n} {word}s"
+  };
 }
 
 // `no errors`, or `N errors`, with the warnings counted when there are any.
 export let summary(diagnostics: Vec<Diagnostic>): String {
   let errors = count(diagnostics, Severity.Error);
   let warnings = count(diagnostics, Severity.Warning);
-  let head = if (errors == 0) { String.from("no errors") } else { plural(errors, "error") };
+
+  let head = if (errors == 0) {
+    String.from("no errors")
+  }
+  else {
+    plural(errors, "error")
+  };
 
   if (warnings == 0) {
     return head;

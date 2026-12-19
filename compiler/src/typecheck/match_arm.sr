@@ -96,6 +96,21 @@ let holdsVariant(variants: Vec<VariantDeclaration>, variant: VariantDeclaration)
   return false;
 }
 
+// Whether the union `unionKey` declares `variant`.
+let unionHolds(declarations: Declarations, unionKey: SymbolKey, variant: VariantDeclaration): bool {
+  if (OrderedMap.get(declarations.typeDefinitions, unionKey) is .Some { value: found }) {
+    if (found is (_, entryDeclaration)) {
+      let definition: View<TypeDefinition> = entryDeclaration.definition;
+
+      if (definition is .Union { variants: variants }) {
+        return holdsVariant(variants, variant);
+      }
+    }
+  }
+
+  return false;
+}
+
 // Whether `name` is one of `union`'s named variants.
 let namesVariant(union: Union, name: str): bool {
   for (let variant in union.variants) {
@@ -1338,8 +1353,33 @@ impl TypeChecker = {
   }
 
   // Each field of a variant's payload with its type, in declaration order.
+  // A record payload's fields are the union's own, declared in its module:
+  // no search of the project's types.
   let variantFieldTypes(mut this, project: ResolvedProject, union: Union, index: usize): Vec<(String, Type)> {
     let mut result: Vec<(String, Type)> = Vec.new();
+    let variant: View<VariantDeclaration> = union.variants[index];
+
+    if (variant.fields is .Some { value: fields }) {
+      let mut declaredIn: Option<usize> = Option.None;
+
+      if (OrderedMap.get(this.declarations.typeDefinitions, union.key.clone()) is .Some { value: found }) {
+        if (found is (module, _)) {
+          declaredIn = Option.Some { value: module };
+        }
+      }
+
+      if (declaredIn is .Some(module)) {
+        let map = this.typeSubstitution(project, union.key.clone(), union.arguments.clone());
+
+        for (let field in fields) {
+          let ty = this.declaredType(project, module, field.ty);
+          Vec.push(mut result, (field.name.clone(), substitute(ty, map)));
+        }
+
+        return result;
+      }
+    }
+
     let .Some(located) = this.variantFields(union.variants[index]) else { return result; };
     let (declaredIn, fields) = located;
     let map = this.typeSubstitution(project, union.key.clone(), union.arguments.clone());
@@ -1360,33 +1400,39 @@ impl TypeChecker = {
       return Option.None;
     }
 
-    for (let entry in OrderedMap.entries(this.declarations.typeDefinitions)) {
-      let (entryModule, entryDeclaration) = entry.value.clone();
-      let definition: View<TypeDefinition> = entryDeclaration.definition;
+    let .Some { value: unions } = OrderedMap.get(this.declarations.variantUnions, variant.name.clone()) else {
+      return Option.None;
+    };
 
-      if (definition is .Union { variants: variants }) {
-        if (holdsVariant(variants, variant)) {
-          let key = SymbolKey {
-            module: entry.key.module.clone();
-            name: variant.name.clone();
-            kind: SymbolKind.Type;
-          };
+    for (let unionKey in unions) {
+      if (unionHolds(this.declarations, unionKey, variant)) {
+        let key = SymbolKey {
+          module: unionKey.module.clone();
+          name: variant.name.clone();
+          kind: SymbolKind.Type;
+        };
 
-          if (OrderedMap.get(this.declarations.typeDefinitions, key.clone()) is .Some { value: found }) {
-            let (foundModule, foundDeclaration) = found.clone();
-            let adopted: View<TypeDefinition> = foundDeclaration.definition;
-
-            if (adopted is .Schema { fields: _ } || adopted is .Record { fields: _ }) {
-              return Option.Some { value: key };
-            }
-          }
-
-          return Option.None;
+        if (this.namesRecord(key.clone())) {
+          return Option.Some { value: key };
         }
+
+        return Option.None;
       }
     }
 
     return Option.None;
+  }
+
+  // Whether `key` names a schema or record.
+  let namesRecord(this, key: SymbolKey): bool {
+    if (OrderedMap.get(this.declarations.typeDefinitions, key) is .Some { value: found }) {
+      if (found is (_, foundDeclaration)) {
+        let adopted: View<TypeDefinition> = foundDeclaration.definition;
+        return adopted is .Schema { fields: _ } || adopted is .Record { fields: _ };
+      }
+    }
+
+    return false;
   }
 
   // The type a destructuring `let` pattern asks for: a tuple of its

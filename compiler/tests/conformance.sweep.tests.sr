@@ -1,0 +1,96 @@
+import conformance:test_helpers(blessManifestPins, blessMode, joinedWith, loadManifest, partFailures, pinnedCodes, projectAt, workspaceFor);
+import sai:test_helpers(call, hasField, textAt);
+
+
+// Conformance suite: compile-time safety and ABI guarantees exercised through
+// the SAI `code.check` machine API (04 §11.03).
+//
+// Each fixture under `tests/fixtures/conformance/<concern>/{valid,invalid}/`
+// is pinned by `tests/fixtures/conformance/manifest.json`, which records the
+// exact diagnostics (code, rule, message, primary byte range, related
+// count), the normalized `(operation, state)` ownership facts, the `extern`
+// ABI items, and, for the layout fixtures, the expected `layout.inspect`
+// facts. A valid fixture may also pin a `run`, which the run sweep asserts,
+// and `effects`: the exact `symbol.inspect` effects of each function and
+// method, which a fixture under a concern in `effectPinConcerns` must pin
+// for every one its `src/main.sr` declares.
+//
+// Determinism: one fixture in eight (every fixture when blessing) is checked
+// twice, in two separate workspaces, and the two `code.check` payloads must
+// be byte-identical; so must the two `symbol.inspect` payloads of each pinned
+// effects key.
+//
+// Bless mode: `STRUCK_BLESS=1` rewrites the pinned diagnostics, safety
+// facts, extern items and effects from the real output; it prints which
+// fixtures changed, for review by hand. `STRUCK_CONFORMANCE_ONLY=<prefix>,…`
+// checks and blesses only the fixtures whose id starts with a prefix.
+
+// The failures of a part, one per line; empty when every fixture holds.
+let partReport(part: usize): String {
+  let manifest = loadManifest();
+  return joinedWith(partFailures(manifest, Option.Some { value: part }), "\n");
+}
+
+test "acceptsTheFirstPartOfTheFixturesWithTheirPins" {
+  // Bless rewrites the whole manifest from the real output, so the first
+  // part alone blesses, then checks every fixture against the freshly
+  // written pins; the other parts check nothing then.
+  if (blessMode()) {
+    blessManifestPins();
+    let manifest = loadManifest();
+    let report = joinedWith(partFailures(manifest, Option.None), "\n");
+    assert(report == "");
+  }
+  else {
+    assert(partReport(0) == "");
+  }
+}
+
+test "acceptsTheSecondPartOfTheFixturesWithTheirPins" {
+  if (!blessMode()) {
+    assert(partReport(1) == "");
+  }
+}
+
+test "acceptsTheThirdPartOfTheFixturesWithTheirPins" {
+  if (!blessMode()) {
+    assert(partReport(2) == "");
+  }
+}
+
+// Every diagnostic code the suite pins must be explainable through the SAI
+// `code.explain` endpoint with its rule, summary, cause, and repairs.
+test "acceptsEveryPinnedDiagnosticCodeAsExplained" {
+  let manifest = loadManifest();
+  let codes = pinnedCodes(manifest);
+  assert(Vec.len(codes) > 0);
+  let root = workspaceFor(projectAt(manifest, 0), 0);
+  let sai = Sai.new(String.from(root));
+  let mut problems: Vec<String> = Vec.new();
+
+  for (let code in codes) {
+    let result = call(sai, "code.explain", "\{\"diagnostic_code\": \"{code}\"}");
+
+    if (textAt(result, "code") != code) {
+      Vec.push(mut problems, "{code}: explanations must echo their code");
+    }
+
+    if (String.len(textAt(result, "rule")) == 0) {
+      Vec.push(mut problems, "{code}: explanation must include its rule");
+    }
+
+    if (String.len(textAt(result, "summary")) == 0) {
+      Vec.push(mut problems, "{code}: explanation must include a summary");
+    }
+
+    if (String.len(textAt(result, "cause")) == 0) {
+      Vec.push(mut problems, "{code}: explanation must include a cause");
+    }
+
+    if (!hasField(result, "", "repairs")) {
+      Vec.push(mut problems, "{code}: explanation must include repairs");
+    }
+  }
+
+  assert(joinedWith(problems, "\n") == "");
+}

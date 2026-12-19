@@ -1,0 +1,227 @@
+import driver(checkProject);
+import driver:test_helpers(freshRoot, mainRoot, writeFile);
+import interp:test_helpers(outcomeText, runProjectWith);
+import native(build, buildAndRun, buildFor, clangAvailable);
+import native:test_helpers(aborts, compareWithin, returns, returnsProject);
+import project:scan(loadProject);
+
+
+// Threads (03 §10.01), run in the interpreter and natively.
+
+// Whether `did` is a return of `value`.
+let returned(did: Did, value: str): bool {
+  if (did is .Returned(got)) {
+    return got == value;
+  }
+
+  return false;
+}
+
+// The checked project at `root`.
+let checkedAt(root: str): CheckedProject {
+  let project = Result.expect(loadProject(root), "the project loads");
+  return checkProject(move project);
+}
+
+test "acceptsASpawnedThreadAndItsJoinedResult" {
+  returns("let main(): i64 \{let n: i64 = 20;let h = Thread.spawn(move () => \{ return n * 2 + 1; });let k = Thread.spawn(move () => \{ let mut total: i64 = 0; for (let mut i: i64 = 0; i < 100; i = i + 1) \{ total = total + i; } return total; });return JoinHandle.join(move h) * 10000 + JoinHandle.join(move k);}", "414950");
+}
+
+test "acceptsAThreadThatOwnsAVecAndGivesItBack" {
+  returns("let main(): usize \{let mut v: Vec<i32> = Vec.new();Vec.push(mut v, 1);let h = Thread.spawn(move () => \{ let mut w = v; Vec.push(mut w, 2); return w; });let back = JoinHandle.join(move h);return Vec.len(back);}", "2");
+}
+
+// A lambda given to a `move` parameter that reaches `Thread.spawn` through
+// two functions moves its captures (03 §09.02 "Closures that leave their
+// scope").
+test "acceptsALambdaSpawnedThroughTwoFunctionsNatively" {
+  returns("let start<F: Send + Fn() -> usize>(move f: F): JoinHandle<usize> \{ return Thread.spawn(move f); }let launch<F: Send + Fn() -> usize>(move f: F): JoinHandle<usize> \{ return start(move f); }let main(): usize \{let mut v: Vec<i32> = Vec.new();Vec.push(mut v, 1);Vec.push(mut v, 2);let h = launch(() => \{ return Vec.len(v); });return JoinHandle.join(move h);}", "2");
+}
+
+// Both threads overflow at one place, so whichever aborts first, the one
+// report reads the same.
+test "acceptsOneAbortReportWhenTwoThreadsAbort" {
+  aborts("@effects(panic) let boom(): i32 \{ let big: i32 = 2147483647; let one: i32 = 1; return big + one; }@effects(alloc, block) let main(): i32 \{let h = Thread.spawn(move () => \{ return boom(); });let k = Thread.spawn(move () => \{ return boom(); });return JoinHandle.join(move h) + JoinHandle.join(move k);}", "overflow at src/main.sr:1:87");
+}
+
+// Two threads add to one counter; the interpreter runs each thread to its
+// end when it is spawned, so their additions come in one order.
+test "acceptsTheSameInterpreterRunTwice" {
+  let root = mainRoot("", "let main(): i32 \{let counter = Arc.new(AtomicI32.new(0));let a = counter.clone();let b = counter.clone();let h = Thread.spawn(move () => \{ let mut i = 0; while (i < 50) \{ let old = a.fetchAdd(1); i = i + 1; } return 0; });let k = Thread.spawn(move () => \{ let mut i = 0; while (i < 50) \{ let old = b.fetchAdd(2); i = i + 1; } return 0; });let done = JoinHandle.join(move h) + JoinHandle.join(move k);return counter.load() + done;}");
+  let first = outcomeText(runProjectWith(root, Limits.none()));
+  let second = outcomeText(runProjectWith(root, Limits.none()));
+  assert(first == second);
+  assert(first.contains("150"));
+  let found = compareWithin(root, Option.None);
+
+  if (found is .Some((did, _))) {
+    assert(returned(did, "150"));
+  }
+}
+
+// Whether clang here builds and runs a program with the thread sanitizer.
+let threadSanitizerAvailable(): bool {
+  let root = freshRoot("tsan-probe");
+  writeFile(root, "probe.c", "int main(void) \{ return 0; }\n");
+  let source = Path.of(root).join("probe.c").text;
+  let exe = Path.of(root).join("probe").text;
+  let built = Command.new("clang").arg("-fsanitize=thread").arg("-o").arg(exe).arg(source).output();
+
+  if (built is .Ok(done)) {
+    if (!done.status.success()) {
+      return false;
+    }
+  }
+  else {
+    return false;
+  }
+
+  return match (Command.new(exe).output()) {
+    | Ok { value }     => { value.status.success() }
+    | Err { error: _ } => { false }
+  };
+}
+
+// The programs that return, built with the thread sanitizer and run: none
+// has a data race, in the program or the runtime.
+test "acceptsThreadProgramsWithoutDataRaces" {
+  if (!clangAvailable() || !threadSanitizerAvailable()) {
+    return;
+  }
+
+  let programs: Array<str, 6> = [
+    "let main(): i64 \{let h = Thread.spawn(move () => \{ let n: i64 = 41; return n; });return JoinHandle.join(move h);}",
+    "let main(): usize \{let mut v: Vec<i32> = Vec.new();Vec.push(mut v, 1);let h = Thread.spawn(move () => \{ let mut w = v; Vec.push(mut w, 2); return w; });let k = Thread.spawn(move () => \{ let mut x: Vec<i32> = Vec.new(); Vec.push(mut x, 3); return x; });let a = JoinHandle.join(move h); let b = JoinHandle.join(move k); return Vec.len(a) + Vec.len(b);}",
+    "let main(): i32 \{let counter = Arc.new(AtomicI32.new(0));let a = counter.clone();let b = counter.clone();let h = Thread.spawn(move () => \{ let mut i = 0; while (i < 500) \{ let old = a.fetchAdd(1); i = i + 1; } return 0; });let k = Thread.spawn(move () => \{ let mut i = 0; while (i < 500) \{ let old = b.fetchAdd(2); i = i + 1; } return 0; });let done = JoinHandle.join(move h) + JoinHandle.join(move k);return counter.load() + done;}",
+    "let main(): i64 \{let zero: i64 = 0;let m = Mutex.new(zero);Thread.scope((s) => \{s.spawn(() => \{ let mut i: i64 = 0; while (i < 1000) \{ let mut g = m.lock(); *g = *g + 1; i = i + 1; } });s.spawn(() => \{ let mut i: i64 = 0; while (i < 1000) \{ let mut g = m.lock(); *g = *g + 1; i = i + 1; } });});let g = m.lock();return *g;}",
+    "let main(): i64 \{let start: i64 = 5;let l = RwLock.new(start);let seen = AtomicI64.new(0);Thread.scope((s) => \{s.spawn(() => \{ let mut i: i64 = 0; while (i < 200) \{ let r = l.read(); let old = seen.fetchAdd(*r); i = i + 1; } });s.spawn(() => \{ let mut i: i64 = 0; while (i < 200) \{ let mut w = l.write(); *w = *w + 1; i = i + 1; } });s.spawn(() => \{ let mut i: i64 = 0; while (i < 200) \{ let r = l.read(); let old = seen.fetchAdd(*r); i = i + 1; } });});let r = l.read();return *r;}",
+    "let main(): i64 \{let mut out: Vec<i64> = Vec.new();let mut k = 0;while (k < 4096) \{ Vec.push(mut out, 1); k = k + 1; }let step: i64 = 2;parallel for (let i in 0..4096) \{ out[i] = out[i] + step; }parallel for (let c in Slice.chunksMut(mut out, 100)) \{ c[0] = 0; }parallel for (let i in 0..4096) \{ out[i] = out[i] * 2; }return out[1];}",
+  ];
+
+  let mut failures: Vec<String> = Vec.new();
+
+  for (let source in programs) {
+    let root = mainRoot("", source);
+    let checked = checkedAt(root);
+    let exe = Path.of(root).join("program").text;
+    let mut options = BuildOptions.standard();
+    options.threadSanitizer = true;
+    let built = buildFor(checked, Option.Some { value: String.from("main") }, options, exe);
+
+    if (built is .Err(error)) {
+      Vec.push(mut failures, "{source}: does not build: {error.text()}");
+    }
+    else {
+      match (Command.new(exe).output()) {
+        | Ok { value } => {
+            let stderr = String.fromUtf8Lossy(value.stderr);
+
+            if (!value.status.success() || stderr.contains("ThreadSanitizer")) {
+            Vec.push(mut failures, "{source}: {stderr}");
+          }
+          }
+        | Err { error: _ } => {
+            Vec.push(mut failures, "{source}: does not run");
+          }
+      };
+    }
+  }
+
+  assert(Vec.len(failures) == 0);
+}
+
+test "acceptsTwoScopedThreadsThatReadOneLocal" {
+  returns("let main(): i64 \{let n: i64 = 20;let a = AtomicI64.new(0);Thread.scope((s) => \{s.spawn(() => \{ let old = a.fetchAdd(n); });s.spawn(() => \{ let old = a.fetchAdd(n + 1); });});return a.load();}", "41");
+}
+
+test "acceptsScopedThreadsThatWriteTheTwoHalvesOfASplitSlice" {
+  returns("let main(): i64 \{let mut v: Vec<i64> = Vec.new();Vec.push(mut v, 1);Vec.push(mut v, 2);let (lo, hi) = Slice.splitAtMut(mut v, 1);Thread.scope((s) => \{s.spawn(() => \{ lo[0] = 10; });s.spawn(() => \{ hi[0] = 20; });});return v[0] + v[1];}", "30");
+}
+
+test "acceptsALocalUsedAgainAfterTheScope" {
+  returns("let main(): usize \{let mut v: Vec<i64> = Vec.new();Vec.push(mut v, 1);let a = AtomicUsize.new(0);Thread.scope((s) => \{s.spawn(() => \{ let old = a.fetchAdd(Vec.len(v)); });});Vec.push(mut v, 2);return Vec.len(v) + a.load();}", "3");
+}
+
+test "acceptsACounterBehindAMutexFromFourThreads" {
+  returnsProject("type Count = \{ v: i64; }", "let main(): i64 \{let m = Mutex.new(Count \{ v: 0; });Thread.scope((s) => \{s.spawn(() => \{ let mut i: i64 = 0; while (i < 1000) \{ let mut g = m.lock(); g.v = g.v + 1; i = i + 1; } });s.spawn(() => \{ let mut i: i64 = 0; while (i < 1000) \{ let mut g = m.lock(); g.v = g.v + 1; i = i + 1; } });s.spawn(() => \{ let mut i: i64 = 0; while (i < 1000) \{ let mut g = m.lock(); g.v = g.v + 1; i = i + 1; } });s.spawn(() => \{ let mut i: i64 = 0; while (i < 1000) \{ let mut g = m.lock(); g.v = g.v + 1; i = i + 1; } });});let g = m.lock();return g.v;}", "4000");
+}
+
+test "acceptsTryLockAsNoneWhileTheLockIsHeld" {
+  returns("let main(): i64 \{let one: i64 = 1;let m = Mutex.new(one);let mut found: i64 = 0;if (found == 0) \{let g = m.lock();let t = m.tryLock();if (Option.isNone(t)) \{ found = found + 10; }}let t = m.tryLock();if (Option.isSome(t)) \{ found = found + 1; }return found;}", "11");
+}
+
+test "acceptsManyReadersAndOneWriter" {
+  returnsProject("type Count = \{ v: i64; }", "let main(): i64 \{let l = RwLock.new(Count \{ v: 5; });let seen = AtomicI64.new(0);Thread.scope((s) => \{s.spawn(() => \{ let r = l.read(); let old = seen.fetchAdd(r.v); });s.spawn(() => \{ let r = l.read(); let old = seen.fetchAdd(r.v); });s.spawn(() => \{ let mut w = l.write(); w.v = w.v + 0; });s.spawn(() => \{ let r = l.read(); let old = seen.fetchAdd(r.v); });});let a = l.read();let b = l.read();let t = l.tryWrite();let more = Option.isNone(t);if (more) \{ return seen.load() + a.v + b.v; }return 0;}", "25");
+}
+
+// A thread started with a stack size runs recursion that would overflow the
+// platform's default stack (03 §10.01.04). The run is native only: the
+// interpreter keeps its own depth limit. Each call keeps 1 KiB of locals, so
+// 20,000 calls need about 20 MiB, past Linux's 8 MiB default.
+test "acceptsRecursionPastTheDefaultStackInAThreadWithALargerOne" {
+  if (!clangAvailable()) {
+    return;
+  }
+
+  let root = mainRoot("", "let deep(n: usize): usize \{let mut a: Array<usize, 128> = Array.filled(0);a[n % 128] = 1;if (n == 0) \{ return a[0]; }return a[n % 128] + deep(n - 1);}let main(): usize \{let h = Thread.spawnWithStack(move () => \{ return deep(20000); }, 64 * 1024 * 1024);return JoinHandle.join(move h);}");
+  let checked = checkedAt(root);
+  let run = buildAndRun(checked, "main", "-O0", Option.None);
+
+  if (run is .Ok(native)) {
+    assert(native.returned() == Option.Some(String.from("20001")));
+  }
+  else {
+    panic("the program builds and runs");
+  }
+}
+
+// `Thread.coreCount()` is 1 in the interpreter and in a harness build, so a
+// run is the same on every machine (04 §11.01.06 "Run inputs").
+test "acceptsOneCoreInAHarnessRun" {
+  returns("let main(): usize \{ return Thread.coreCount(); }", "1");
+}
+
+// A scoped thread with a stack size borrows from the scope's caller.
+test "acceptsAScopedThreadWithAStackSize" {
+  returns("let main(): i64 \{let n: i64 = 20;let a = AtomicI64.new(0);Thread.scope((s) => \{s.spawnWithStack(() => \{ let old = a.fetchAdd(n); }, 1024 * 1024);s.spawn(() => \{ let old = a.fetchAdd(n + 1); });});return a.load();}", "41");
+}
+
+// Recursion past a stack's end is reported as an abort (03 §09.05), on the
+// main thread and on a spawned one, at both optimization levels.
+test "rejectsRecursionPastTheStackWithAStackOverflowReport" {
+  if (!clangAvailable()) {
+    return;
+  }
+
+  let deep = "let deep(n: usize): usize \{let mut a: Array<usize, 128> = Array.filled(0);a[n % 128] = n;if (n == 0) \{ return a[0]; }return a[(n * 7) % 128] + deep(n - 1);}";
+
+  let mains: Array<str, 2> = [
+    "let main(): usize \{ return deep(1_000_000_000); }",
+    "let main(): usize \{let h = Thread.spawn(move () => \{ return deep(1_000_000_000); });return JoinHandle.join(move h);}",
+  ];
+
+  let levels: Array<str, 2> = ["-O0", "-O2"];
+  let mut failures: Vec<String> = Vec.new();
+
+  for (let main in mains) {
+    let root = mainRoot("", "{deep}{main}");
+    let checked = checkedAt(root);
+
+    for (let level in levels) {
+      let run = buildAndRun(checked, "main", level, Option.None);
+
+      if (run is .Ok(native)) {
+        let report = Option.unwrapOr(native.report(), String.new());
+
+        if (report != "stack overflow" && !report.startsWith("stack overflow\n")) {
+          Vec.push(mut failures, "{main} at {level}: {report}");
+        }
+      }
+      else {
+        Vec.push(mut failures, "{main} at {level}: does not build");
+      }
+    }
+  }
+
+  assert(Vec.len(failures) == 0);
+}

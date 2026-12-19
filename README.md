@@ -57,11 +57,11 @@ let record(mut entries: Vec<Entry>, move entry: Entry) {
 ## Try it
 
 You need `clang`. Each [release](https://github.com/yigitlevent/struck-lang/releases) has an archive with the `struck` binary for Linux, Windows and macOS: put `struck` on your `PATH`. The Linux binary is built by the compiler in [`compiler/`](./compiler/), which is written in Struck; the Windows and macOS binaries are built by the Rust compiler, which gets bug fixes only.
-
+To build from the repository instead, you need `clang` and a `struck` to build it with: `$STRUCK`, one on your `PATH`, or `target/fixed/stage2` of a built checkout.
 To build from the repository instead, you also need Rust (for `cargo`):
 
 ```sh
-./scripts/install.sh       # builds `struck` into ~/.cargo/bin; run it again to update
+./scripts/install.sh       # builds `struck` from compiler/ into ~/.local/bin; run it again to update
 struck init hello          # creates the project folder
 cd hello
 struck check               # prints the diagnostics, or "no errors"

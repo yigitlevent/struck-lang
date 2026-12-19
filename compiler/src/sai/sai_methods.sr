@@ -185,7 +185,10 @@ impl Sai = {
 
   let call(this, move request: SaiRequest): Result<SaiResponse, SaiCallError> {
     let session = this.session();
-    let (response, change) = onLargeStack(move () => Sai.callHere(session.clone(), request.clone())) |> try;
+    // The request moves into the thread through a lock, not a copy of the
+    // open files' text it holds.
+    let slot = Mutex.new(Option.Some { value: request });
+    let (response, change) = onLargeStack(move () => callTaken(session.clone(), slot)) |> try;
 
     if (change is .Some((root, version))) {
       let mut rootGuard = this.projectRoot.write();
@@ -329,4 +332,20 @@ impl Sai = {
 
     return Result.Ok { value: (response, Option.None) };
   }
+}
+
+// Runs the request `slot` holds; a second call finds none.
+let callTaken(session: SaiSession, slot: Mutex<Option<SaiRequest>>): Result<(SaiResponse, Option<(String, String)>), SaiCallError> {
+  let mut held = slot.lock();
+  let taken = takeFrom(mut held);
+
+  let .Some(request) = taken else {
+    return Result.Err { error: SaiCallError.Internal { message: String.from("the request was already taken") } };
+  };
+
+  return Sai.callHere(session, move request);
+}
+
+let takeFrom(mut slot: Option<SaiRequest>): Option<SaiRequest> {
+  return Mem.replace(mut slot, Option.None);
 }

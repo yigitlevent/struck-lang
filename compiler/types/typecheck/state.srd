@@ -8,6 +8,8 @@ type MethodOverload = (String, NodeKey, Option<ReceiverMode>, Vec<Type>);
 type Declarations = {
   pub symbols: OrderedMap<SymbolKey, ResolverSymbol>;
   pub typeDefinitions: OrderedMap<SymbolKey, (usize, TypeDeclaration)>;
+  // The unions that declare a variant of each name, in key order.
+  pub variantUnions: OrderedMap<String, Vec<SymbolKey>>;
   // Each `type X = T;`, kept apart from the types it names (01 §05.08).
   pub aliases: OrderedMap<SymbolKey, (usize, TypeDeclaration)>;
   pub globalTypes: OrderedMap<SymbolKey, Type>;
@@ -15,6 +17,10 @@ type Declarations = {
   // Shared in the Rust compiler so a pass can walk it while the checker
   // changes.
   pub functions: Vec<FunctionEntry>;
+  // What the checker knows of the prelude's operations, built once.
+  pub catalog: Vec<ProjectKnown>;
+  // The keys of the functions that declare `mut this`, for a call in a lambda.
+  pub mutatingMethods: OrderedSet<SymbolKey>;
   pub destructorTargets: OrderedSet<SymbolKey>;
   // Each generic function's type parameters and declaring module.
   pub genericFunctions: OrderedMap<Generic, (usize, Vec<TypeParameter>)>;
@@ -31,6 +37,9 @@ type Declarations = {
   // Each trait method's type, converted once.
   pub traitMethodTypes: UnorderedMap<NodeKey, Type>;
   pub implementations: OrderedSet<Implementation>;
+  // The same impls grouped by trait, each group in `implementations`' order
+  // (04 §11.01.03 "Function bodies").
+  pub implementationsByTrait: OrderedMap<SymbolKey, Vec<Implementation>>;
   // `unsafe when Send`: the capabilities written for each type, in place
   // of those its parts give (03 §10.01).
   pub manualCapabilities: OrderedMap<SymbolKey, OrderedSet<Capability>>;
@@ -73,9 +82,6 @@ type Declarations = {
   // Each nominal type's parameters and base type, in those parameters
   // (01 §05.07).
   pub nominalBases: OrderedMap<SymbolKey, (Vec<NodeKey>, Type)>;
-  // The types and traits being answered, each assumed to hold while its
-  // parts are checked, so a recursive type qualifies. A cell in Rust.
-  pub derivedAssumed: RefCell<Vec<(Type, String)>>;
 }
 
 // The state of the check in progress: the locals and type variables of
@@ -171,6 +177,18 @@ type InferenceState = {
   // The aliases whose types are being converted, innermost last: one that
   // reaches itself (R0029) stops there.
   pub expandingAliases: Vec<SymbolKey>;
+  // In a worker that checks one body beside others (04 §11.01.03 "Parallel
+  // checking"): the type variables below this one are the declarations'.
+  // Zero when the body is checked in order.
+  pub sharedBelow: u32;
+  // Set when such a body binds a variable below `sharedBelow`, takes a
+  // fresh node or runs out of variables: its result can't join the others.
+  pub touched: bool;
+  // The variables such a body bound, in order.
+  pub boundLog: Vec<u32>;
+  // The open variables of the body's own signature: binding them doesn't
+  // touch other bodies.
+  pub ownVariables: Vec<u32>;
 }
 
 // What can't be decided where it is seen: each list is checked once every
@@ -277,6 +295,13 @@ impl Declarations = {
   // The declarations of a project with these symbols, everything else
   // empty.
   let new(move symbols: OrderedMap<SymbolKey, ResolverSymbol>): Declarations;
+  // The declarations for a worker thread that checks bodies (04 §11.01.03
+  // "Parallel checking"): all but the symbols and the function entries.
+  let forWorker(this): Declarations;
+  // Adds `implementation` to the impls and to its trait's group.
+  let declareImplementation(mut this, move implementation: Implementation): unit;
+  // Adds `entry` to the functions.
+  let pushFunction(mut this, move entry: FunctionEntry): unit;
 }
 
 impl InferenceState = {

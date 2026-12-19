@@ -7,9 +7,15 @@
  * for the test harness, which renders it as the interpreter does
  * (src/native). Built with `STRUCK_STANDALONE` (`struck build`), the
  * writers are silent, `print` writes plain lines and the exit status is
- * `main`'s value.
+ * `main`'s value. Built with `STRUCK_SYSTEM`, which `STRUCK_STANDALONE`
+ * implies, the program meets the system: it sees every variable, reads the
+ * clock, entropy and resolver, and starts real processes; a test program
+ * (`struck test --native`) is built with it alone (05 §14.01.03).
  */
 #define _GNU_SOURCE
+#if defined(STRUCK_STANDALONE) && !defined(STRUCK_SYSTEM)
+#define STRUCK_SYSTEM
+#endif
 #if defined(_WIN32)
 /* Windows: the Win32 API in place of POSIX, Windows 10 and later. */
 #ifndef _WIN32_WINNT
@@ -1020,8 +1026,19 @@ void struck_console_error(const char *text, int64_t length)
 {
 #ifdef STRUCK_STANDALONE
   fflush(stdout);
+  /* One line, whole, whichever thread writes beside it (02 §07.06.09). */
+#if defined(_WIN32)
+  _lock_file(stderr);
+#else
+  flockfile(stderr);
+#endif
   fwrite(text, 1, (size_t)length, stderr);
   fputc('\n', stderr);
+#if defined(_WIN32)
+  _unlock_file(stderr);
+#else
+  funlockfile(stderr);
+#endif
   return;
 #endif
   printf("\002E\001b%" PRId64 ":", length);
@@ -1309,11 +1326,21 @@ static void file_turn(struct struck_file *file, int writing)
   }
 }
 
+/* A file is read and written through a `mut` borrow, which no other
+   thread holds beside it, so a byte moves without the stream's lock. */
+#if defined(_WIN32)
+#define FILE_GETC _getc_nolock
+#define FILE_PUTC _putc_nolock
+#else
+#define FILE_GETC getc_unlocked
+#define FILE_PUTC putc_unlocked
+#endif
+
 int32_t struck_file_read_byte(int64_t handle)
 {
   struct struck_file *file = file_of(handle);
   file_turn(file, 0);
-  int byte = getc(file->stream);
+  int byte = FILE_GETC(file->stream);
   if (byte != EOF)
   {
     return byte;
@@ -1331,7 +1358,24 @@ int32_t struck_file_write_byte(int64_t handle, uint8_t byte)
 {
   struct struck_file *file = file_of(handle);
   file_turn(file, 1);
-  return putc(byte, file->stream) == EOF ? file_fail() : 0;
+  return FILE_PUTC(byte, file->stream) == EOF ? file_fail() : 0;
+}
+
+/* Reads up to `length` bytes into `bytes`: how many it read, 0 at the end
+   of the file, -1 when the read failed. */
+int64_t struck_file_read_into(int64_t handle, uint8_t *bytes, int64_t length)
+{
+  struct struck_file *file = file_of(handle);
+  file_turn(file, 0);
+  if (length <= 0)
+    return 0;
+  size_t read = fread(bytes, 1, (size_t)length, file->stream);
+  if (read == 0 && ferror(file->stream))
+  {
+    clearerr(file->stream);
+    return file_fail();
+  }
+  return (int64_t)read;
 }
 
 #if defined(_WIN32)
@@ -2102,7 +2146,7 @@ static const char *variable(const char *name, int64_t length)
 {
   if (length < 0 || memchr(name, 0, (size_t)length) != NULL)
     return NULL;
-#ifndef STRUCK_STANDALONE
+#ifndef STRUCK_SYSTEM
   if (length >= 7 && memcmp(name, "STRUCK_", 7) == 0)
     return NULL;
 #endif
@@ -2150,7 +2194,7 @@ uint8_t struck_var_byte(const char *name, int64_t length, uint64_t at)
  * (04 §11.01.06 "Run inputs"). */
 uint64_t struck_entropy(void)
 {
-#ifdef STRUCK_STANDALONE
+#ifdef STRUCK_SYSTEM
   uint64_t bits = 0;
 #if defined(_WIN32)
   if (!BCRYPT_SUCCESS(BCryptGenRandom(NULL, (PUCHAR)&bits, sizeof bits, BCRYPT_USE_SYSTEM_PREFERRED_RNG)))
@@ -2183,7 +2227,7 @@ uint64_t struck_entropy(void)
 #include <errno.h>
 #include <time.h>
 
-#if defined(STRUCK_STANDALONE) && defined(_WIN32)
+#if defined(STRUCK_SYSTEM) && defined(_WIN32)
 #ifndef CLOCK_REALTIME
 #define CLOCK_REALTIME 0
 #endif
@@ -2211,7 +2255,7 @@ static int64_t clock_read(int clock)
   GetSystemTimePreciseAsFileTime(&now);
   return win_nanos_since_1970(now);
 }
-#elif defined(STRUCK_STANDALONE)
+#elif defined(STRUCK_SYSTEM)
 static int64_t clock_read(clockid_t clock)
 {
   struct timespec now;
@@ -2239,7 +2283,7 @@ static int64_t clock_read(void)
 
 int64_t struck_clock_monotonic(void)
 {
-#ifdef STRUCK_STANDALONE
+#ifdef STRUCK_SYSTEM
   return clock_read(CLOCK_MONOTONIC);
 #else
   return clock_read();
@@ -2248,7 +2292,7 @@ int64_t struck_clock_monotonic(void)
 
 int64_t struck_clock_system(void)
 {
-#ifdef STRUCK_STANDALONE
+#ifdef STRUCK_SYSTEM
   return clock_read(CLOCK_REALTIME);
 #else
   return clock_read();
@@ -2257,7 +2301,7 @@ int64_t struck_clock_system(void)
 
 void struck_sleep(int64_t nanos)
 {
-#ifdef STRUCK_STANDALONE
+#ifdef STRUCK_SYSTEM
   if (nanos <= 0)
     return;
 #if defined(_WIN32)
@@ -2327,7 +2371,7 @@ static void net_keep(uint8_t length, const void *bytes)
   net_count += 1;
 }
 
-#if defined(_WIN32) && defined(STRUCK_STANDALONE)
+#if defined(_WIN32) && defined(STRUCK_SYSTEM)
 /* Starts Winsock, once; false when it can't. */
 static int net_start(void)
 {
@@ -2342,7 +2386,7 @@ static int net_start(void)
 }
 #endif
 
-#ifndef STRUCK_STANDALONE
+#ifndef STRUCK_SYSTEM
 /* Keeps the address `text` (of `length` bytes) names; a text that isn't an
  * address is left out, as the interpreter leaves it out. */
 static void net_keep_text(const char *text, size_t length)
@@ -2365,7 +2409,7 @@ int32_t struck_net_lookup(const char *host, int64_t length)
   net_count = 0;
   if (length < 0 || memchr(host, 0, (size_t)length) != NULL)
     return 1;
-#if defined(STRUCK_STANDALONE) && defined(_WIN32)
+#if defined(STRUCK_SYSTEM) && defined(_WIN32)
   /* Windows: asked with the UTF-16 name. */
   if (!net_start())
     return 3;
@@ -2402,7 +2446,7 @@ int32_t struck_net_lookup(const char *host, int64_t length)
   }
   FreeAddrInfoW(list);
   return 0;
-#elif defined(STRUCK_STANDALONE)
+#elif defined(STRUCK_SYSTEM)
   char *name = malloc((size_t)length + 1);
   if (name == NULL)
     return -ENOMEM;
@@ -2656,7 +2700,7 @@ static int pipe_room(struct pipe_end *end, size_t more)
   return 1;
 }
 
-#ifndef STRUCK_STANDALONE
+#ifndef STRUCK_SYSTEM
 static int hex_digit(char digit)
 {
   if (digit >= '0' && digit <= '9')
@@ -3238,7 +3282,7 @@ int64_t struck_process_start(_Bool piped)
   }
   else
   {
-#ifdef STRUCK_STANDALONE
+#ifdef STRUCK_SYSTEM
     id = real_start(piped);
 #else
     id = script_start(piped);
@@ -3523,7 +3567,7 @@ void struck_process_release(int64_t id) { free(child_of(id)); }
 int64_t struck_process_executable(void)
 {
   char *path = NULL;
-#ifndef STRUCK_STANDALONE
+#ifndef STRUCK_SYSTEM
   /* A harness build is at `/run/<name>` in the interpreter, whose name is
    * the program's first argument. */
   if (process_argc > 0)
@@ -3637,7 +3681,7 @@ void struck_thread_start(struck_thread *thread, void (*entry)(void *), void *job
 
 size_t struck_thread_cores(void)
 {
-#ifdef STRUCK_STANDALONE
+#ifdef STRUCK_SYSTEM
   DWORD cores = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
   return cores > 0 ? (size_t)cores : 1;
 #else
@@ -3699,7 +3743,7 @@ void struck_thread_start(struck_thread *thread, void (*entry)(void *), void *job
  * counts 1, as the interpreter does (04 §11.01.06 "Run inputs"). */
 size_t struck_thread_cores(void)
 {
-#ifdef STRUCK_STANDALONE
+#ifdef STRUCK_SYSTEM
   long cores = sysconf(_SC_NPROCESSORS_ONLN);
   return cores > 0 ? (size_t)cores : 1;
 #else

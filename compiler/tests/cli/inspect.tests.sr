@@ -1,0 +1,200 @@
+import command_line:test_helpers(cliProject, ensureRun, exitedWith, graphSource, graphTypes, struckIn, toolRuns);
+import sai:test_helpers(at, jsonAt, parsed, textAt);
+
+
+// `struck inspect performance` and `struck inspect graph` (05 §13.04).
+
+let performanceTypes(): str {
+  return "@dyn trait Shape = \{ let area(this): i32; }\ntype Square = \{ side: i32; }\nimpl Square = \{ when Shape; }\n";
+}
+
+let performanceSource(): str {
+  return "impl Square = \{ when Shape \{ let area(this) \{ return this.side * this.side; } } }\n@effects(alloc) let main(): i32 \{\n  let b = Box.new(5);\n  let square = Square \{ side: 3; };\n  let shape: View<dyn Shape> = square;\n  let mut v: Vec<i32> = Vec.new();\n  Vec.push(mut v, 4);\n  let i: usize = Vec.len(v) - 1;\n  return b + v[i] + shape.area();\n}\n";
+}
+
+test "acceptsEachSectionOfThePerformanceReportTheSameTwice" {
+  if (!toolRuns("clang")) {
+    return;
+  }
+
+  let root = cliProject("performance", performanceTypes(), performanceSource());
+  let first = struckIn(root, "inspect performance");
+  ensureRun(exitedWith(first, 0), "the report prints", first);
+  let report = first.stdout.clone();
+
+  let needed: Array<str, 8> = [
+    "Performance of `main` at -O0",
+    "Guaranteed (",
+    "allocation: ",
+    "dynamic call: ",
+    "bounds check: ",
+    "Estimates (",
+    "Optimizer remarks (",
+    "Unavailable (",
+  ];
+
+  for (let needle in needed) {
+    ensureRun(report.contains(needle), "missing `{needle}` in the report", first);
+  }
+
+  let second = struckIn(root, "inspect performance");
+  ensureRun(second.stdout == first.stdout, "two runs print the same bytes", second);
+
+  let json = struckIn(root, "inspect performance --json");
+  ensureRun(exitedWith(json, 0), "the JSON prints", json);
+  let value = parsed(json.stdout);
+  assert(textAt(value, "entry") == "main");
+  assert(textAt(value, "level") == "-O0");
+
+  // The JSON holds the text's facts, each in the same section.
+  let sections: Array<str, 3> = ["guaranteed", "estimates", "optimizer"];
+  let titles: Array<str, 3> = ["Guaranteed", "Estimates", "Optimizer remarks"];
+
+  for (let index in 0..3) {
+    let facts = at(value, sections[index]);
+
+    if (facts is .Array { items }) {
+      let heading = "{titles[index]} ({Vec.len(items)})";
+      ensureRun(report.contains(heading), "{sections[index]} counts {Vec.len(items)}", first);
+
+      for (let fact in items) {
+        let kind = textAt(fact, "kind");
+        let detail = textAt(fact, "detail");
+        let mut line = "    {kind}: {detail}";
+        let place = textAt(fact, "at");
+
+        if (String.len(place) > 0) {
+          String.push(mut line, " ({place})");
+        }
+
+        ensureRun(report.contains(line), "missing `{line}` in the report", first);
+      }
+    }
+    else {
+      panic("{sections[index]} is an array");
+    }
+  }
+
+  let unavailable = at(value, "unavailable");
+
+  if (unavailable is .Array { items }) {
+    ensureRun(report.contains("Unavailable ({Vec.len(items)})"), "unavailable counts", first);
+  }
+  else {
+    panic("unavailable is an array");
+  }
+
+  let optimized = struckIn(root, "inspect performance --entry main --level -O2");
+  ensureRun(optimized.stdout.startsWith("Performance of `main` at -O2"), "the level is -O2", optimized);
+  let _ = Directory.remove(root);
+}
+
+// Each `parallel for` is a fact: how its iterations are split among the
+// workers, and that they need no scratch memory (04 §11.02).
+test "acceptsReportingHowAParallelForIsSplit" {
+  if (!toolRuns("clang")) {
+    return;
+  }
+
+  let source = "@effects(alloc, block) let main(): i64 \{\n  let mut out: Vec<i64> = Vec.new();\n  Vec.push(mut out, 0);\n  Vec.push(mut out, 0);\n  parallel for (let i in 0..2) \{\n    out[i] = 7;\n  }\n  return out[0] + out[1];\n}\n";
+  let root = cliProject("performance-parallel", "", source);
+  let run = struckIn(root, "inspect performance");
+  ensureRun(exitedWith(run, 0), "the report prints", run);
+
+  ensureRun(run.stdout.contains("parallel: `parallel for` split into one run")
+    && run.stdout.contains("need no scratch memory")
+    && run.stdout.contains("(src/main.sr:5:"), "the split is reported", run);
+
+  let _ = Directory.remove(root);
+}
+
+test "rejectsInspectingAProjectWithErrorsOrABadLevel" {
+  let root = cliProject("performance-bad", "", "let main(): i32 \{ return x; }");
+  let run = struckIn(root, "inspect performance");
+  ensureRun(exitedWith(run, 1), "a project with errors", run);
+  ensureRun(run.stdout.contains("error["), "the errors print", run);
+  let json = struckIn(root, "inspect performance --json");
+  ensureRun(exitedWith(json, 1), "a project with errors, as JSON", json);
+  assert(textAt(parsed(json.stdout), "diagnostics.0.severity") == "error");
+  let level = struckIn(root, "inspect performance --level -O3");
+  ensureRun(exitedWith(level, 2), "a usage error", level);
+  let _ = Directory.remove(root);
+}
+
+// Allocation elimination's remarks (02 §06.03) are in the text and the JSON
+// at `-O2`, and absent at `-O0`.
+test "acceptsAllocationEliminationInThePerformanceReport" {
+  if (!toolRuns("clang")) {
+    return;
+  }
+
+  let root = cliProject("performance-elide", performanceTypes(), performanceSource());
+  let removed = "elide applied: a box of `i32` became a local";
+  let optimized = struckIn(root, "inspect performance --level -O2");
+  ensureRun(optimized.stdout.contains(removed), "the remark is in the text", optimized);
+  let json = struckIn(root, "inspect performance --level -O2 --json");
+  let value = parsed(json.stdout);
+  let guaranteed = at(value, "guaranteed");
+  let mut found = false;
+
+  if (guaranteed is .Array { items }) {
+    for (let fact in items) {
+      if (textAt(fact, "kind") == "pass" && textAt(fact, "detail").startsWith(removed)) {
+        found = true;
+      }
+    }
+  }
+
+  ensureRun(found, "the remark is in the JSON", json);
+  let unoptimized = struckIn(root, "inspect performance");
+  ensureRun(!unoptimized.stdout.contains("elide"), "no remark at -O0", unoptimized);
+  let _ = Directory.remove(root);
+}
+
+// `struck inspect graph` (05 §13.04 "Symbol graph").
+
+test "acceptsInspectGraphPrintingTheSaiResult" {
+  let root = cliProject("graph", graphTypes(), graphSource());
+  let run = struckIn(root, "inspect graph main --depth 2");
+  ensureRun(exitedWith(run, 0), "the graph prints", run);
+  let result = parsed(run.stdout);
+  let mut calls = false;
+  let mut fields = false;
+  let edges = at(result, "edges");
+
+  if (edges is .Array { items }) {
+    for (let edge in items) {
+      if (textAt(edge, "kind") == "call" && textAt(edge, "to.symbol.name") == "sum") {
+        calls = true;
+      }
+
+      if (textAt(edge, "kind") == "field" && textAt(edge, "from.symbol.name") == "sum") {
+        fields = true;
+      }
+    }
+  }
+
+  ensureRun(calls, "main calls sum", run);
+  ensureRun(fields, "depth 2 reaches sum's fields", run);
+  ensureRun(jsonAt(result, "meta.truncated") == "false", "every page joined", run);
+  let _ = Directory.remove(root);
+}
+
+test "acceptsInspectGraphAsDot" {
+  let root = cliProject("graph-dot", graphTypes(), graphSource());
+  let run = struckIn(root, "inspect graph src/ --format dot --edges call,field");
+  ensureRun(exitedWith(run, 0), "the graph prints", run);
+  ensureRun(run.stdout.startsWith("digraph struck \{\n"), "a digraph", run);
+  ensureRun(run.stdout.contains("  \"main:main\" -> \"main:sum\" [label=\"call\"];\n"), "the call edge", run);
+  ensureRun(run.stdout.contains("  \"main:sum\" -> \"main:Pair\" [label=\"field a\"];\n"), "the field edge", run);
+  ensureRun(run.stdout.endsWith("}\n"), "closed", run);
+  let _ = Directory.remove(root);
+}
+
+test "rejectsInspectGraphOfAnUnknownSymbolWithExit2" {
+  let root = cliProject("graph-unknown", graphTypes(), graphSource());
+  let run = struckIn(root, "inspect graph nothing");
+  ensureRun(exitedWith(run, 2), "an unknown symbol", run);
+  ensureRun(run.stderr.contains("nothing"), "the message names it", run);
+  let _ = Directory.remove(root);
+}

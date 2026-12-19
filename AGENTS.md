@@ -6,10 +6,10 @@
 
 | When | Command |
 | --- | --- |
-| Between steps (~60 s) | `scripts/quick.sh [<conformance id prefix>,…]`: lib tests without sweeps, plus the fixtures named |
-| Once per finished item, before a commit | `scripts/full.sh [--staged]` in the background: suite + 60 s fuzz on a snapshot in `target/full-run/`; `--status` prints its progress |
-| Whole suite | `scripts/heavy.sh timeout 750 scripts/test-all.sh [--slow]`; `--slow` also fails a test over 20 s: use it after a new sweep or a slow test |
-| Lib / conformance | `cargo test --lib` · `cargo test --test all conformance::` |
+| Between steps (~5 min) | `scripts/quick.sh [<conformance id prefix>,…]`: every test of `compiler/` but the sweeps, plus the conformance fixtures named |
+| Once per finished item, before a commit | `scripts/full.sh [--staged]` in the background: builds the snapshot's compiler, then suite + 60 s fuzz, in `target/full-run/`; `--status` prints its progress |
+| Whole suite | `scripts/heavy.sh timeout 1800 scripts/test-all.sh [--slow]`; `--slow` also fails a test outside a sweep over 20 s |
+| Some tests | `struck test --native --root compiler [path] [--skip <text>]…` (`STRUCK_TEST_THREADS=<n>`, `STRUCK_TEST_TRACE=1`); the compiler is `target/fixed/stage2` |
 | Format / lint | `cargo fmt --all -- --check` · `cargo clippy --all-targets --locked -- -D warnings` (the pre-commit hook runs both) |
 | After a change to a pass | `cargo test --release --lib prints_check_time -- --ignored --nocapture`; compare with 04 §11.01 "Check time" |
 | The compiler builds itself | `scripts/fixed-point.sh [first compiler]`: stages 1–3 of `compiler/` in `target/fixed/`, stages 2 and 3 compared (04 §11.01.01) |
@@ -20,16 +20,15 @@ Re-pinning after an intended change (review every changed pin):
 | Pins | Command |
 | --- | --- |
 | Lowering goldens (`tests/fixtures/ir/source/*.ir`) | `scripts/bless.sh` (`conformance` or `all` adds conformance, ~100 s); `--verify` re-runs the changed files' tests |
-| Conformance diagnostics, facts, effects | `STRUCK_BLESS=1 cargo test --test all conformance::` |
-| Conformance runs | `STRUCK_BLESS=1 cargo test --lib accepts_conformance_fixtures_that_pin_a_run` |
-| Interpreter test runs (`src/interp/tests/runs.txt`) | delete the changed program's line, then `STRUCK_BLESS=1 cargo test --lib interp::tests:: -- --skip sweep::` adds its pin |
+| Conformance diagnostics, facts, effects, runs | `scripts/bless.sh conformance` |
+| Interpreter test runs (`compiler/tests/interp/runs.txt`) | delete the changed program's line, then `STRUCK_BLESS=1 struck test --native --root compiler <its test file>` adds its pin |
 
 Add `STRUCK_CONFORMANCE_ONLY=<id prefix>,…` to check or bless only some fixtures. `STRUCK_NO_CACHE=1` rebuilds every cached native test program.
 
 ## Heavy runs
 
 - A run on every core (full suite, all conformance, run pins, docs examples) goes through `scripts/heavy.sh`, which takes turns with other heavy runs. Put `timeout` after it so the wait doesn't count. `bless.sh` and `fuzz.sh` take the lock themselves; `quick.sh` and filtered runs skip it. `--status` says who holds it.
-- A test that loops over fixtures or cases uses `test_support::for_each_fixture`, never a `for` loop, and sits in a `sweep` module so `quick.sh` skips it.
+- A test that loops over fixtures or cases (a sweep) runs them with `driver:test_helpers.eachInParallel`, never a plain loop, and sits in a `*.sweep.tests.sr` file so `quick.sh` skips it.
 
 ## Layout
 

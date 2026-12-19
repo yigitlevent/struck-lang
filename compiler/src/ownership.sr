@@ -7,9 +7,12 @@ import ownership:build(buildFunction, nestedFunction);
 import ownership:method_fields(methodFields);
 import ownership:parallels(checkParallelLoops);
 import ownership:setup(declaredReceiverModes, declaredResultSources, genericSignatures, hasReceiverParameter, inferredSourceCandidates, recordFieldMap, writtenType);
+import progress(phaseOwnership);
+import project:known(knownTable);
 import project:prelude(preludeModule);
 import resolver:destructors(destructorMap);
 import typecheck(methodOwner);
+import workers(checkThreads, inParallel);
 
 
 // Two places are the same place when they have the same declaring node, name
@@ -137,6 +140,7 @@ impl OwnershipContext = {
       methodSources: methodSources;
       methodFields: OrderedMap.new();
       lookups: lookups;
+      catalog: knownTable();
     };
   }
 }
@@ -323,11 +327,12 @@ let inferResultSources(project: ResolvedProject, types: TypeCheckOutput, mut con
     changed = false;
     round = round + 1;
 
-    let mut found: Vec<(SourcesKey, Vec<usize>)> = Vec.new();
-
-    for (let candidate in candidates) {
-      Vec.push(mut found, (candidate.key.clone(), candidateSources(project, types, context, candidate)));
-    }
+    // 04 §11.01.03 "Parallel checking": each candidate is built on its own
+    // from the last round's sources, in the candidates' order.
+    let mut found = inParallel(checkThreads(), Vec.len(candidates), (at: usize) => {
+      let candidate: View<SourceCandidate> = candidates[at];
+      return (candidate.key.clone(), candidateSources(project, types, context, candidate));
+    });
 
     for (let entry in Vec.drain(mut found)) {
       let (key, sources) = entry;
@@ -524,16 +529,9 @@ let checkModule(project: ResolvedProject, types: TypeCheckOutput, context: Owner
   }
 }
 
-// Checks moves and borrows in every module of `project`.
-export let analyzeSafety(project: ResolvedProject, types: TypeCheckOutput): SafetyAnalysis {
-  let lookups = Lookups.new(project, types);
-  let mut context = OwnershipContext.new(move lookups, project, types);
-  inferResultSources(project, types, mut context);
-
-  let fields = methodFields(context, project, types);
-  context.methodFields = fields;
-
-  let mut run = SafetyRun {
+// A run that has found nothing.
+let emptyRun(): SafetyRun {
+  return SafetyRun {
     diagnostics: Vec.new();
     facts: Vec.new();
     drops: OrderedMap.new();
@@ -543,14 +541,79 @@ export let analyzeSafety(project: ResolvedProject, types: TypeCheckOutput): Safe
     indexDisjointness: Vec.new();
     toolchain: false;
   };
+}
 
-  for (let module in project.modules) {
-    if (!types.broken.file(module.sourcePath)) {
-      checkModule(project, types, context, mut run, module);
-    }
+// Adds what `one` found after what `run` found.
+let joinRun(mut run: SafetyRun, move one: SafetyRun): unit {
+  let mut part = move one;
+  Vec.extend(mut run.diagnostics, Mem.replace(mut part.diagnostics, Vec.new()));
+  Vec.extend(mut run.facts, Mem.replace(mut part.facts, Vec.new()));
+  Vec.extend(mut run.localDrops, Mem.replace(mut part.localDrops, Vec.new()));
+  Vec.extend(mut run.parallelLoops, Mem.replace(mut part.parallelLoops, Vec.new()));
+  Vec.extend(mut run.indexDisjointness, Mem.replace(mut part.indexDisjointness, Vec.new()));
+
+  for (let key in OrderedSet.items(part.calledOnce)) {
+    OrderedSet.insert(mut run.calledOnce, key.clone());
   }
 
-  normalizeFacts(mut run.facts);
+  let mut owners: Vec<NodeKey> = Vec.new();
+
+  for (let owner in OrderedMap.keys(part.drops)) {
+    Vec.push(mut owners, owner.clone());
+  }
+
+  for (let owner in Vec.drain(mut owners)) {
+    let dropped = Option.unwrap(OrderedMap.remove(mut part.drops, owner.clone()));
+
+    if (OrderedMap.getMut(mut run.drops, owner.clone()) is .Some(held)) {
+      addDrops(mut held, move dropped);
+    }
+    else {
+      let _ = OrderedMap.insert(mut run.drops, move owner, move dropped);
+    }
+  }
+}
+
+// Checks moves and borrows in every module of `project`.
+export let analyzeSafety(project: ResolvedProject, types: TypeCheckOutput): SafetyAnalysis {
+  return analyzeSafetyWith(project, types, Arc.new(CheckProgress.new()));
+}
+
+// `analyzeSafety`, advancing `progress` a module at a time.
+export let analyzeSafetyWith(project: ResolvedProject, types: TypeCheckOutput, progress: Arc<CheckProgress>): SafetyAnalysis {
+  let lookups = Lookups.new(project, types);
+  let mut context = OwnershipContext.new(move lookups, project, types);
+  inferResultSources(project, types, mut context);
+
+  let fields = methodFields(context, project, types);
+  context.methodFields = fields;
+
+  // 04 §11.01.03 "Parallel checking": each module is checked on its own, and
+  // what it found joins in the modules' order.
+  progress.begin(phaseOwnership(), Vec.len(project.modules));
+
+  let mut runs = inParallel(checkThreads(), Vec.len(project.modules), (at: usize) => {
+    let module: View<ResolvedModule> = project.modules[at];
+    let mut one = emptyRun();
+
+    if (!types.broken.file(module.sourcePath)) {
+      checkModule(project, types, context, mut one, module);
+    }
+
+    progress.step();
+    return one;
+  });
+
+  let mut run = emptyRun();
+
+  for (let one in Vec.drain(mut runs)) {
+    joinRun(mut run, move one);
+  }
+
+  normalizeFacts(mut run.facts, checkThreads());
+
+  let sources = inferredSources(context);
+  let shared = Mem.replace(mut context.lookups, Lookups { expressionTypes: OrderedMap.new(); destructors: OrderedMap.new() });
 
   return SafetyAnalysis {
     diagnostics: run.diagnostics;
@@ -559,7 +622,8 @@ export let analyzeSafety(project: ResolvedProject, types: TypeCheckOutput): Safe
     localDrops: run.localDrops;
     calledOnce: run.calledOnce;
     parallelLoops: run.parallelLoops;
-    resultSources: inferredSources(context);
+    resultSources: sources;
+    lookups: shared;
     indexDisjointness: run.indexDisjointness;
     methodFields: context.methodFields;
   };

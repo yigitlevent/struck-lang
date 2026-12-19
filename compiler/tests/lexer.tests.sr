@@ -1,3 +1,4 @@
+import lexer:helpers(keywordOf);
 import lexer:part_format(partFormat);
 
 
@@ -447,4 +448,214 @@ test "a part with no colon of its own has no format" {
   for (let literal in literals) {
     assert(Option.isNone(formatOf(literal)));
   }
+}
+
+// The words between backticks of `sentence`.
+let tickedWords(sentence: str): Vec<String> {
+  let ticked: Vec<str> = String.split(sentence, "`") |> Sequence.collect();
+  let mut words: Vec<String> = Vec.new();
+  let mut tick: usize = 0;
+
+  for (let piece in ticked) {
+    if (tick % 2 == 1) {
+      Vec.push(mut words, String.from(piece));
+    }
+
+    tick = tick + 1;
+  }
+
+  return words;
+}
+
+// The words in backticks of the first sentence of `rest`.
+let leadWords(rest: str): Vec<String> {
+  let sentences: Vec<str> = String.split(rest, ".") |> Sequence.collect();
+  let mut words: Vec<String> = Vec.new();
+  let mut inSentence: usize = 0;
+
+  for (let sentence in sentences) {
+    if (inSentence == 0) {
+      let found = tickedWords(sentence);
+
+      for (let word in found) {
+        Vec.push(mut words, word.clone());
+      }
+    }
+
+    inSentence = inSentence + 1;
+  }
+
+  return words;
+}
+
+// The words in backticks of the sentence that starts `Keywords are` in 06 §15.16.
+let specKeywords(): Vec<String> {
+  let syntax = Result.expect(File.readText("../docs/design/06-syntax/15.16-formal-grammar.md"), "the grammar page is readable");
+  let afterLead: Vec<str> = String.split(syntax, "Keywords are ") |> Sequence.collect();
+  let mut words: Vec<String> = Vec.new();
+  let mut at: usize = 0;
+
+  for (let rest in afterLead) {
+    if (at == 1) {
+      let found = leadWords(rest);
+
+      for (let word in found) {
+        Vec.push(mut words, word.clone());
+      }
+    }
+
+    at = at + 1;
+  }
+
+  return words;
+}
+
+let grammarJson(): Json {
+  let text = Result.expect(File.readText("../editors/vscode/syntaxes/struck.tmLanguage.json"), "the grammar is readable");
+  return Result.expect(Json.parse(text), "the grammar is valid JSON");
+}
+
+// The value of the field `key` of `json`, as a value of its own.
+let child(json: Json, key: str): Json {
+  if (json.get(key) is .Some(found)) {
+    let text = Result.expect(found.write(), "a value writes");
+    return Result.expect(Json.parse(text), "a written value parses");
+  }
+
+  panic("the field `{key}` is missing");
+}
+
+// The element `index` of an array, as a value of its own.
+let item(json: Json, index: usize): Json {
+  if (json.at(index) is .Some(found)) {
+    let text = Result.expect(found.write(), "a value writes");
+    return Result.expect(Json.parse(text), "a written value parses");
+  }
+
+  panic("the element {index} is missing");
+}
+
+let textField(json: Json, key: str): String {
+  if (json.get(key) is .Some(found)) {
+    if (found.asText() is .Some(text)) {
+      return String.from(text);
+    }
+  }
+
+  panic("the field `{key}` is no text");
+}
+
+// The words of the grammar's keyword patterns, each of the form `\b(a|b|c)\b`.
+let grammarKeywords(): Vec<String> {
+  let patterns = child(child(child(grammarJson(), "repository"), "keywords"), "patterns");
+  let mut words: Vec<String> = Vec.new();
+  let mut index: usize = 0;
+
+  while (Option.isSome(patterns.at(index))) {
+    let pattern = item(patterns, index);
+    let regex = textField(pattern, "match");
+    let length = String.len(regex);
+    let inner = Option.unwrap(regex.slice(3, length - 3));
+    let pieces: Vec<str> = String.split(inner, "|") |> Sequence.collect();
+
+    for (let piece in pieces) {
+      Vec.push(mut words, String.from(piece));
+    }
+
+    index = index + 1;
+  }
+
+  return words;
+}
+
+// The lexer reserves exactly the spec's keywords.
+test "acceptsAKeywordListThatEqualsTheSpec" {
+  let words = specKeywords();
+  assert(Vec.len(words) > 30);
+
+  for (let word in words) {
+    assert(Option.isSome(keywordOf(word)));
+    assert(isReservedWord(word));
+  }
+
+  // `true` and `false` are literals, and no other word is reserved.
+  assert(Option.isNone(keywordOf("true")));
+  assert(Option.isNone(keywordOf("false")));
+}
+
+// The VS Code grammar highlights every keyword the lexer knows.
+test "acceptsEveryKeywordInVscodeGrammar" {
+  let grammar = grammarKeywords();
+  let specified = specKeywords();
+  let mut missing: Vec<String> = Vec.new();
+
+  for (let word in specified) {
+    let mut found = false;
+
+    for (let highlighted in grammar) {
+      found = found || highlighted == word;
+    }
+
+    if (!found) {
+      Vec.push(mut missing, word.clone());
+    }
+  }
+
+  assert(Vec.len(missing) == 0);
+
+  for (let highlighted in grammar) {
+    assert(isReservedWord(highlighted));
+  }
+}
+
+// The VS Code grammar knows a string literal's parts (06 "String literals"):
+// `\{` is an escape, and a part is code that ends at the `}` matching its `{`, or
+// before a `"`, which ends the literal.
+test "acceptsStringPartsInVscodeGrammar" {
+  let repository = child(grammarJson(), "repository");
+  let escapes = child(child(repository, "escapes"), "patterns");
+  let escapeText = Result.expect(escapes.write(), "the escapes write");
+  assert(escapeText.contains("[\\\\\\\\\\\"'nrt0\{]"));
+
+  let strings = child(child(repository, "strings"), "patterns");
+  let mut partIndex: Option<usize> = Option.None;
+  let mut index: usize = 0;
+
+  while (Option.isSome(strings.at(index))) {
+    let pattern = item(strings, index);
+
+    if (pattern.get("name") is .Some(name)) {
+      if (name.asText() is .Some(text)) {
+        if (text == "meta.template.expression.struck") {
+          partIndex = Option.Some { value: index };
+        }
+      }
+    }
+
+    index = index + 1;
+  }
+
+  assert(Option.isSome(partIndex));
+  let part = item(strings, Option.unwrap(partIndex));
+  assert(textField(part, "begin") == "\\\{");
+  assert(textField(part, "end") == "\\}|(?=\")");
+
+  // The scopes TypeScript gives `${...}`, which themes color: the braces as
+  // punctuation of the part, the code inside as code, not text.
+  assert(textField(part, "contentName") == "meta.embedded.line.struck");
+
+  let sides: Array<str, 2> = ["begin", "end"];
+
+  for (let side in sides) {
+    let captures = child(child(part, "{side}Captures"), "0");
+    let scope = textField(captures, "name");
+    assert(scope.contains("punctuation.definition.template-expression.{side}"));
+    assert(scope.contains("punctuation.section.embedded.{side}"));
+  }
+
+  let inner = Result.expect(child(part, "patterns").write(), "the patterns write");
+  assert(inner.contains("#part-braces") && inner.contains("$self"));
+
+  let braces = child(repository, "part-braces");
+  assert(textField(braces, "end") == "\\}|(?=\")");
 }

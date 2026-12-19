@@ -10,7 +10,8 @@
 #
 # The run gets every core but 4 (`STRUCK_CORES=<n>` for another count), at a
 # lower priority, so the desktop stays usable: `available_parallelism`, and
-# so every sweep and test thread pool, sees only those cores.
+# so every sweep and test thread pool, sees only those cores, and
+# `struck test` runs that many tests at once (STRUCK_TEST_THREADS).
 #
 # A second run waits, printing who holds the lock, then starts. Put a
 # `timeout` after heavy.sh, not before it, so the wait doesn't count.
@@ -50,6 +51,9 @@ echo "$(date +%H:%M:%S) pid $$ in $PWD: $*" >"$holder"
 export STRUCK_HEAVY_LOCKED=1
 all=$(nproc)
 cores=${STRUCK_CORES:-$((all > 4 ? all - 4 : all))}
+# A Struck program counts the machine's cores, not taskset's: the test
+# threads and each sweep's are given.
+export STRUCK_TEST_THREADS=$cores
 if command -v taskset >/dev/null && ((cores < all)); then
   set -- taskset -c "0-$((cores - 1))" "$@"
 fi

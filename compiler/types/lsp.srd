@@ -51,6 +51,66 @@ type Server = {
   pub hintSettings: HintSettings;
   // Whether the settings changed since the client last fetched hints.
   pub hintsChanged: bool;
+  // The checks a language server on standard input runs on a thread of its
+  // own; `None` when `flush` checks in the caller.
+  pub shared: Option<Arc<CheckShared>>;
+  // The client shows work-done progress, which a check reports.
+  pub workDone: bool;
+}
+
+// A check the worker is to run: the open files it reads in place of the
+// files, and the session that checks.
+type CheckJob = {
+  pub root: String;
+  pub open: Open;
+  pub session: SaiSession;
+}
+
+// The last check of a project that finished: what a request that doesn't
+// need the newest text is answered from while a newer check runs.
+type LastCheck = {
+  pub checked: Arc<CheckedProject>;
+  pub snapshot: String;
+  // The open files' text the check read, by path.
+  pub texts: OrderedMap<String, String>;
+}
+
+// What one check of a project gives.
+type CheckOutcome = {
+  // The diagnostics and log lines to send.
+  pub sent: Vec<LspNotification>;
+  // The URIs the check published to, and what it saw, when it finished.
+  pub done: Option<(OrderedSet<String>, LastCheck)>;
+}
+
+// What the server thread and the worker share.
+type CheckState = {
+  // The newest job of each project, waiting for its quiet period.
+  pub jobs: OrderedMap<String, CheckJob>;
+  // Projects whose check is running.
+  pub running: OrderedSet<String>;
+  // Counts the jobs put in, so the worker can tell a quiet period.
+  pub stamp: u64;
+  // Whether a worker thread is alive.
+  pub busy: bool;
+  pub last: OrderedMap<String, LastCheck>;
+  pub published: OrderedMap<String, OrderedSet<String>>;
+  // The saved check of each project, as read at the start or made by the
+  // last check, which answers until the newest check ends.
+  pub saved: OrderedMap<String, LspCache>;
+  // The projects whose saved check was looked for.
+  pub tried: OrderedSet<String>;
+}
+
+type CheckShared = {
+  pub state: Mutex<CheckState>;
+  // Held while a message is written, by the server thread and the worker.
+  pub output: Arc<Mutex<unit>>;
+  pub encoding: Encoding;
+  // The client shows work-done progress.
+  pub workDone: bool;
+  // Numbers the progress tokens.
+  pub tokens: AtomicUsize;
 }
 
 // What `Server.navigate` answers about the symbol at a position. Rust passes
@@ -114,6 +174,24 @@ impl Server = {
   let mark(mut this, place: Option<(String, String)>): unit;
   // Checks every project whose text changed and returns what to send.
   let flush(mut this): Vec<LspNotification>;
+  // Has the checks of the projects whose text changed run on a worker thread
+  // that writes to `output` once the text has been quiet for a while, and
+  // answers requests from the last check that finished.
+  let attach(mut this, output: Arc<Mutex<unit>>): unit;
+  // `flush` for an attached server: puts a job in for each changed project
+  // and returns the log lines.
+  let schedule(mut this): Vec<LspNotification>;
+  // A session of the project at `root`, made on first use.
+  let sessionOf(mut this, root: str): SaiSession;
+  // Waits until no check of the project at `root` is waiting or running.
+  let settle(this, root: str): unit;
+  // The symbol at the cursor from the last finished check, with the texts
+  // its ranges are placed by, when that check can answer for the cursor's
+  // text; waits for a newer check when it can't.
+  let fastTarget(mut this, cursor: Cursor): Option<(Option<SymbolAt>, Texts)>;
+  // The diagnostics of the project at `root` with `open` in place of its
+  // files, as one `code.check` page holds them.
+  let diagnosticsOf(mut this, root: str, open: OrderedMap<String, String>): Result<Vec<Diagnostic>, String>;
   // SAI `code.check` of the project at `root`, with its open files' text in
   // place of theirs.
   let codeCheck(mut this, root: str, open: OrderedMap<String, String>): Result<CodeCheckResult, String>;

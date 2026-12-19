@@ -1,0 +1,194 @@
+import native:test_helpers(logs, returns, returnsProject);
+
+
+let measureSchema(): str {
+  return "trait Measure = \{ let size(this): i32; let unit(): Self; }type Square = \{ side: i32; }type Token = | Word \{ length: i32 } | Blank;type Twice<T> = \{ inner: T; }impl Square = \{ when Measure; }impl Token = \{ when Measure; }impl<T: Measure> Twice<T> = \{ when Measure; }";
+}
+
+let measureSource(): str {
+  return "impl Square = \{ when Measure \{let size(this) \{ return this.side * this.side; }let unit() \{ return Square \{ side: 1; }; }} }impl Token = \{ when Measure \{let size(this) \{ return match (this) \{ Word \{ length } => \{ length } Blank => \{ 0 } }; }let unit() \{ return Token.Blank; }} }impl<T: Measure> Twice<T> = \{ when Measure \{let size(this) \{ return 2 * this.inner.size(); }let unit() \{ return Twice \{ inner: T.unit(); }; }} }";
+}
+
+let projectionSchema(): str {
+  return "trait Stream = \{ type Item; let next(mut this): Option<Self.Item>; }trait Peek = \{ let peekSome(mut this): bool; }type Counter = \{ count: i32; }type Flag = \{ value: bool; }type Loud<S> = \{ inner: S; }type Holder<S: Stream> = \{ item: S.Item; }impl Counter = \{ when Stream \{ type Item = i32; } }impl Flag = \{ when Stream \{ type Item = bool; } }impl<S: Stream> Loud<S> = \{ when Stream \{ type Item = S.Item; } }impl<T: Stream> T = \{ when Peek; }";
+}
+
+let projectionSource(): str {
+  return "impl Counter = \{ when Stream \{ let next(this) \{this.count = this.count + 1;return Option.Some \{ value: this.count };} } }impl Flag = \{ when Stream \{ let next(this) \{ return Option.Some \{ value: this.value }; } } }impl<S: Stream> Loud<S> = \{ when Stream \{ let next(this) \{ return this.inner.next(); } } }impl<T: Stream> T = \{ when Peek \{ let peekSome(this) \{let item: Option<Self.Item> = this.next();return match (item) \{ Option.Some some => \{ true } Option.None => \{ false } };} } }let firstOr<S: Stream>(mut s: S, move fallback: S.Item): S.Item \{let next: Option<S.Item> = s.next();return match (next) \{ Option.Some some => \{ some.value } Option.None => \{ fallback } };}let sum<T: Add>(move a: T, move b: T): T.Output \{ return a + b; }let main(): i32 \{let mut counter = Counter \{ count: 10; };let mut flag = Flag \{ value: true; };let mut loud = Loud \{ inner: Counter \{ count: 100; }; };let a: i32 = firstOr(mut counter, 0);let b: bool = firstOr(mut flag, false);let c = firstOr(mut loud, 0);let peeked = counter.peekSome() && flag.peekSome();let held: Holder<Counter> = \{ item: 1; };let flagged: Holder<Flag> = \{ item: true; };let boxed = Box.new(move flagged);if (b && peeked && boxed.item) \{ return sum(a, c) + counter.count + held.item; }return 0;}";
+}
+
+let textTrait(): str {
+  return "trait Text = \{ @effects(alloc) let text(this, mut out: String): unit; }";
+}
+
+let staticCallSchema(): str {
+  return "type Circle = \{ pub radius: i32; }trait Sized2 = \{ let size(this): i32; let twice(this): i32 \{ return this.size() * 2; } }impl Circle = \{ let describe(this): i32; let grow(mut this, by: i32): unit; }impl Circle = \{ when Sized2; }";
+}
+
+let staticCallSource(): str {
+  return "impl Circle = \{let describe(this): i32 \{ return this.radius * 10; }let grow(mut this, by: i32): unit \{ this.radius = this.radius + by; }}impl Circle = \{ when Sized2 \{ let size(this): i32 \{ return this.radius; } } }";
+}
+
+test "acceptsDynCallsThroughVtablesNatively" {
+  returnsProject("@dyn trait Shape = \{ let area(this): i32; let scale(this, k: i32): i32; }type Square = \{ side: i32; } type Rect = \{ w: i32; h: i32; }impl Square = \{ when Shape; }impl Rect = \{ when Shape; }", "impl Square = \{ when Shape \{ let area(this) \{ return this.side * this.side; } let scale(this, k) \{ return this.side * k; } } }\n        impl Rect = \{ when Shape \{ let area(this) \{ return this.w * this.h; } let scale(this, k) \{ return (this.w + this.h) * k; } } }\n        let total(s: dyn Shape): i32 \{ return s.area() + s.scale(10); }\n        let apply(f: dyn Fn(i32) -> i32, x: i32): i32 \{ return f(x); }\n        let double(n: i32): i32 \{ return n * 2; }\n        let main(): i32 \{\n            let square = Square \{ side: 3; }; let rect = Rect \{ w: 2; h: 5; };\n            let shape: View<dyn Shape> = rect;\n            let base = 100;\n            let add = (n: i32) => \{ return n + base; };\n            let twice = double;\n            return total(square) + total(shape) + apply(add, 1) + apply(twice, 4);\n        }", "228");
+}
+
+test "acceptsTraitCallsThroughBoundsNatively" {
+  returnsProject(measureSchema(), "{measureSource()}let total<M>(item: M): i32 where M: Measure \{ return item.size(); }let main(): i32 \{let w: Token = Token.Word \{ length: 4; };let q = Square \{ side: 3; };let t = Twice \{ inner: Square \{ side: 2; }; };return total(q) + total(w) + total(t);}", "21");
+}
+
+// A static call through a type parameter (`M.unit()`), which the
+// interpreter can't run yet: native runs only, with the
+// value pinned.
+test "acceptsStaticTraitCallsThroughATypeParameterNatively" {
+  returnsProject(measureSchema(), "{measureSource()}let fresh<M: Measure>(): i32 \{ let m = M.unit(); return m.size(); }let twice<M: Measure>(): i32 \{ return fresh::<M>() + fresh::<Twice<M>>(); }let main(): i32 \{ return fresh::<Square>() * 100 + fresh::<Twice<Square>>() * 10 + fresh::<Token>() + twice::<Square>() * 1000; }", "3120");
+}
+
+// ----- `Box<dyn>` -----
+// A value owned through `dyn` is destroyed through its vtable's drop
+// slot, in the interpreter's order, then its box is freed.
+test "acceptsBoxesOfDynDestroyedThroughTheirVtablesNatively" {
+  let log: Vec<String> = Vec.from([
+    String.from("Guard \{ id: 1 }"),
+    String.from("Guard \{ id: 8 }"),
+    String.from("Guard \{ id: 7 }"),
+    String.from("Guard \{ id: 9 }"),
+    String.from("Guard \{ id: 8 }"),
+    String.from("Guard \{ id: 3 }"),
+    String.from("Guard \{ id: 2 }"),
+  ]);
+
+  logs("@dyn trait Shape = \{ let area(this): i32; }type Pair = \{ a: Guard; b: Guard; }impl Guard = \{ when Shape; }impl Pair = \{ when Shape; }", "impl Guard = \{ when Shape \{ let area(this) \{ return this.id; } } }\n        impl Pair = \{ when Shape \{ let area(this) \{ return this.a.id * this.b.id; } } }\n        let make(n: i32): Box<dyn Shape> \{\n            return if (n > 5) \{ Box.new(Pair \{ a: Guard \{ id: n; }; b: Guard \{ id: n + 1; }; }) } else \{ Box.new(Guard \{ id: n; }) };\n        }\n        let total(s: dyn Shape): i32 \{ return s.area(); }\n        let main(): i32 \{\n            let mut one: Box<dyn Shape> = Box.new(Guard \{ id: 1; });\n            let two = make(7);\n            let first = total(one) + total(two) * 10;\n            one = make(2);\n            let mut list: Vec<Box<dyn Shape>> = Vec.new();\n            Vec.push(mut list, make(3));\n            Vec.push(mut list, make(8));\n            let g: Box<dyn Fn() -> i32> = Box.new(move () => \{ return total(two); });\n            return first * 1000 + total(one) * 100 + g() + total(list[1]) * 0;\n        }", "561256", log);
+}
+
+// Impls whose type parameters aren't their
+// type's (a partly fixed type, a blanket impl) and user traits
+// implemented for builtin types, called directly, through a bound and
+// through `dyn`.
+test "acceptsImplsOfEveryFormNatively" {
+  returnsProject("trait Echo = \{ let echo(this): i64; } trait Describe = \{ let describe(this): i64; } @dyn trait Shape = \{ let area(this): i64; } type Tagged<T, U> = \{ value: T; tag: U; } impl<T: Echo> Tagged<T, i32> = \{ when Echo; } impl<T: Echo> T = \{ when Describe; } impl i32 = \{ when Echo; } impl i32 = \{ when Shape; }", "impl<T: Echo> Tagged<T, i32> = \{ when Echo \{ let echo(this) \{ return this.value.echo() * 1000 + i64.from(this.tag); } } } impl<T: Echo> T = \{ when Describe \{ let describe(this) \{ return this.echo() + 1; } } } impl i32 = \{ when Echo \{ let echo(this) \{ return i64.from(this) * 2; } } } impl i32 = \{ when Shape \{ let area(this) \{ return i64.from(this * this); } } } let twice<T: Describe>(x: T): i64 \{ return x.describe() * 2; } let measure(s: dyn Shape): i64 \{ return s.area(); } let main(): i64 \{ let t = Tagged \{ value: 5; tag: 7; }; let n: i32 = 4; return t.echo() * 1000 + t.describe() + n.area() * 100000000 + n.describe() * 10000000000 + twice(t) + measure(n); }", "91610037040");
+}
+
+test "acceptsPartialApplicationsNatively" {
+  returns("let sub(a: i32, b: i32): i32 \{ return a - b; } let mix(a: i64, b: i64, c: i64): i64 \{ return a * 100 + b * 10 + c; } let main(): i64 \{ let fromTen = sub(10, $); let middle = mix(1, $, 3); let ends = mix($, 5, $); return i64.from(fromTen(3)) * 1000000 + middle(2) * 1000 + ends(4, 6) + ends(0, 0); }", "7123506");
+}
+
+test "acceptsACopyFieldReadFromATemporaryNatively" {
+  let log: Vec<String> = Vec.from([String.from("Guard \{ id: 1 }")]);
+  logs("", "let mk(id: i32): Guard \{ return Guard \{ id: id; }; }let main(): i32 \{ if (mk(1).id > 0) \{ return 1; } return 0; }", "1", log);
+}
+
+test "acceptsSameNamedMethodsOfTwoPartlyFixedImplsNatively" {
+  returnsProject("trait Echo = \{ let echo(this): i64; } type Tagged<T, U> = \{ value: T; tag: U; } impl<T> Tagged<T, i32> = \{ when Echo; } impl<T> Tagged<T, bool> = \{ when Echo; }", "impl<T> Tagged<T, i32> = \{ when Echo \{ let echo(this) \{ return i64.from(this.tag) * 10; } } } impl<T> Tagged<T, bool> = \{ when Echo \{ let echo(this) \{ return if (this.tag) \{ 1 } else \{ 2 }; } } } let through<S: Echo>(s: S): i64 \{ return s.echo(); } let main(): i64 \{ let a = Tagged \{ value: 5; tag: 7; }; let b = Tagged \{ value: 5; tag: true; }; return a.echo() * 1000 + b.echo() * 100 + through(a) + through(b); }", "70171");
+}
+
+test "acceptsPartialApplicationsOfDynMethodsNatively" {
+  returnsProject("@dyn trait Shape = \{ let scale(this, k: i32): i32; }type Square = \{ side: i32; }type Line = \{ length: i32; }impl Square = \{ when Shape; }impl Line = \{ when Shape; }", "impl Square = \{ when Shape \{ let scale(this, k) \{ return this.side * this.side * k; } } }impl Line = \{ when Shape \{ let scale(this, k) \{ return this.length * k; } } }let main(): i32 \{ let square = Square \{ side: 3; }; let line = Line \{ length: 5; }; let a: View<dyn Shape> = square; let b: View<dyn Shape> = line; let f = a.scale($); let g = b.scale($); return f(2) * 100 + g(3); }", "1815");
+}
+
+// A trait's function without
+// `this`, called on a type parameter that stands for a builtin type.
+test "acceptsAStaticTraitCallOnABuiltinTypeParameterNatively" {
+  returnsProject("trait Make = \{ let fromInt(n: i64): Self; }impl i64 = \{ when Make \{ let fromInt(n: i64): i64; } }", "impl i64 = \{ when Make \{ let fromInt(n: i64): i64 \{ return n * 2; } } }let made<N: Make>(v: i64): Result<N, i32> \{ return Result.Ok \{ value: N.fromInt(v) }; }let main(): i64 \{ let x: Result<i64, i32> = made(4); return Result.unwrapOr(x, 0); }", "8");
+}
+
+// An operator on `this` when
+// `this` is borrowed calls the operator's method with a copy of the
+// value, as it does on a value.
+test "acceptsAnOperatorOnABorrowedThisNatively" {
+  returnsProject("type Money = \{ cents: i64; } impl Money = \{ when Copy; }impl Money = \{ when Neg \{ type Output = Money; let neg(this: Self): Money; } }impl Money = \{ when Add \{ type Output = Money; let add(this: Self, other: Self): Money; } }impl Money = \{ let flipped(this): Money; let doubled(this): Money; }", "impl Money = \{ when Neg \{ let neg(this: Self): Money \{ return Money \{ cents: 0 - this.cents; }; } } }impl Money = \{ when Add \{ let add(this: Self, other: Self): Money \{ return Money \{ cents: this.cents + other.cents; }; } } }impl Money = \{let flipped(this): Money \{ return -this; }let doubled(this): Money \{ return this + this; }}let main(): i64 \{ let m = Money \{ cents: 21; }; return m.doubled().cents * 100 + m.flipped().cents; }", "4179");
+}
+
+// An inherited default method, called statically, through
+// a bound and through `&dyn`; an override replaces it.
+test "acceptsInheritedDefaultMethodsNatively" {
+  returnsProject("@dyn trait Measure = \{ let size(this): i32; let doubled(this): i32 \{ return this.size() * 2; } }type Square = \{ side: i32; } type Line = \{ length: i32; }type Pair<T> = \{ a: T; b: T; }impl Square = \{ when Measure; }impl Line = \{ when Measure; }impl<T: Measure> Pair<T> = \{ when Measure; }", "impl Square = \{ when Measure \{ let size(this) \{ return this.side * this.side; } } }\n        impl Line = \{ when Measure \{ let size(this) \{ return this.length; } let doubled(this) \{ return this.length + 1; } } }\n        impl<T: Measure> Pair<T> = \{ when Measure \{ let size(this) \{ return this.a.size() + this.b.size(); } } }\n        let viaBound<M: Measure>(item: M): i32 \{ return item.doubled(); }\n        let viaDyn(item: dyn Measure): i32 \{ return item.doubled(); }\n        let main(): i32 \{\n            let square = Square \{ side: 3; }; let line = Line \{ length: 4; };\n            let pair: Pair<Square> = \{ a: Square \{ side: 1; }; b: Square \{ side: 2; }; };\n            return square.doubled() + viaBound(square) + viaDyn(square)\n                + line.doubled() + viaBound(line) + viaDyn(line)\n                + pair.doubled();\n        }", "79");
+}
+
+test "acceptsProjectionTypesNatively" {
+  returnsProject(projectionSchema(), projectionSource(), "125");
+}
+
+// An impl for `String`, a prelude type whose allocator parameter is
+// defaulted, is lowered with the impl's own type arguments.
+test "acceptsAProjectImplForString" {
+  returnsProject("{textTrait()} impl String = \{ when Text; }", "impl String = \{ when Text \{ let text(this, out) \{ String.push(out, this); } } }\n        @effects(alloc) let main(): usize \{\n            let mut out = String.new();\n            let word = String.from(\"abc\");\n            word.text(mut out);\n            word.text(mut out);\n            return String.len(out);\n        }", "6");
+}
+
+// An impl for `View<str>`: the method takes the `str` itself.
+test "acceptsAProjectImplForAStrReference" {
+  returnsProject("{textTrait()} impl View<str> = \{ when Text; }", "impl View<str> = \{ when Text \{ let text(this, out) \{ String.push(out, this); } } }\n        let main(): usize \{\n            let mut out = String.new();\n            let word: str = \"abcd\";\n            word.text(mut out);\n            return String.len(out);\n        }", "4");
+}
+
+// An impl for `View<Slice<i32>>`: the method takes the slice itself.
+test "acceptsAProjectImplForASliceReference" {
+  returnsProject("trait Tally = \{ let tally(this): usize; } impl View<Slice<i32>> = \{ when Tally; }", "impl View<Slice<i32>> = \{ when Tally \{ let tally(this) \{ return Slice.len(this) * 10; } } }\n        let main(): usize \{\n            let mut v: Vec<i32> = Vec.new();\n            Vec.push(mut v, 1);\n            Vec.push(mut v, 2);\n            let s: Slice<i32> = v;\n            return s.tally();\n        }", "20");
+}
+
+// A text chain with parts of type `i32`, `str`, `String` and `View<i32>`,
+// through a project trait, natively and interpreted.
+test "acceptsATextChainWithEveryKindOfPart" {
+  returnsProject("trait Text = \{ @effects(alloc) let text(this, mut out: String): unit; }impl i32 = \{ when Text; }impl View<str> = \{ when Text; }impl String = \{ when Text; }impl<T: Text> View<T> = \{ when Text; }", "impl i32 = \{ when Text \{ let text(this, out) \{\n            if (this >= 10) \{ (this / 10).text(out); }\n            pushDigit(out, this % 10);\n        } } }\n        let pushDigit(mut out: String, d: i32): unit \{\n            if (d == 0) \{ String.push(out, \"0\"); }\n            if (d == 1) \{ String.push(out, \"1\"); }\n            if (d == 2) \{ String.push(out, \"2\"); }\n            if (d == 3) \{ String.push(out, \"3\"); }\n            if (d == 4) \{ String.push(out, \"4\"); }\n            if (d == 5) \{ String.push(out, \"5\"); }\n            if (d == 6) \{ String.push(out, \"6\"); }\n            if (d == 7) \{ String.push(out, \"7\"); }\n            if (d == 8) \{ String.push(out, \"8\"); }\n            if (d == 9) \{ String.push(out, \"9\"); }\n        }\n        impl View<str> = \{ when Text \{ let text(this, out) \{ String.push(out, this); } } }\n        impl String = \{ when Text \{ let text(this, out) \{ String.push(out, this); } } }\n        impl<T: Text> View<T> = \{ when Text \{ let text(this, out) \{ this.text(out); } } }\n        let with<T: Text>(move text: String, value: T): String \{\n            let mut out = text;\n            value.text(mut out);\n            return out;\n        }\n        let withText(move text: String, more: str): String \{\n            let mut out = text;\n            String.push(mut out, more);\n            return out;\n        }\n        let main(): usize \{\n            let n = 42;\n            let word: str = \"ab\";\n            let owned = String.from(\"cd\");\n            let r: View<i32> = n;\n            let s = withText(with(withText(with(with(with(String.new(), n), word), owned), \" \"), r), \"!\");\n            print(s);\n            return String.len(s);\n        }", "10");
+}
+
+// `Type.method(&value)` calls a method with its receiver written as the
+// first argument (06 §15.06).
+test "acceptsAStaticCallOfAnInherentMethod" {
+  returnsProject(staticCallSchema(), "{staticCallSource()}let main(): i32 \{let mut c = Circle \{ radius: 3; };Circle.grow(mut c, 1);return Circle.describe(c) + c.describe();}", "80");
+}
+
+test "acceptsAStaticCallOfATraitImplMethod" {
+  returnsProject(staticCallSchema(), "{staticCallSource()}let main(): i32 \{ let c = Circle \{ radius: 3; }; return Circle.size(c); }", "3");
+}
+
+test "acceptsAStaticCallOfAnInheritedDefaultMethod" {
+  returnsProject(staticCallSchema(), "{staticCallSource()}let main(): i32 \{ let c = Circle \{ radius: 4; }; return Circle.twice(c); }", "8");
+}
+
+test "acceptsAStaticMethodAsAFunctionValue" {
+  returnsProject(staticCallSchema(), "{staticCallSource()}let apply<F: Fn(Circle) -> i32>(move f: F, c: Circle): i32 \{ return f(c); }let main(): i32 \{ let c = Circle \{ radius: 2; }; return apply(Circle.describe, c); }", "20");
+}
+
+// In `impl View<P>`, `Self` is `View<P>`, so `this` is the view
+// (01 §05.04.01).
+test "acceptsAnImplForARecordReferenceNatively" {
+  returnsProject("type P = \{ pub a: usize; }trait Tally = \{ let tally(this): usize; }impl View<P> = \{ when Tally; }", "impl View<P> = \{ when Tally \{ let tally(this) \{ let p: View<P> = this; return p.a * 10; } } }let main(): usize \{ let p = P \{ a: 4; }; let r: View<P> = p; return r.tally(); }", "40");
+}
+
+// A `Float` bound takes `f32` and `f64`, each instance with its own
+// arithmetic (01 §05.04.02).
+test "acceptsAFloatBoundForBothFloatTypesNatively" {
+  returns("let half<T: Float + Div<Output = T> + Copy>(x: T, two: T): T \{ return x / two; }let main(): f64 \{ let a: f32 = half(3.0, 2.0); let b: f64 = half(5.0, 2.0); return f64.from(a) * 10.0 + b; }", "17.5");
+}
+
+// `Self` heads a static call, a record and a variant in an impl, the
+// generic one included (01 §05.04.01).
+test "acceptsSelfAsTheHeadOfAnExpressionPathNatively" {
+  let fixture = "../tests/fixtures/conformance/self-path/valid/impl-forms";
+  let types = Result.unwrap(File.readText("{fixture}/types/main.srd"));
+  let source = Result.unwrap(File.readText("{fixture}/src/main.sr"));
+  returnsProject(types, source, "8");
+}
+
+// `Self.unit()` in a default body calls each impl's own `unit`
+// (01 §05.04.01).
+test "acceptsSelfCallInAnInheritedDefaultBodyNatively" {
+  let fixture = "../tests/fixtures/conformance/self-path/valid/default-body";
+  let types = Result.unwrap(File.readText("{fixture}/types/main.srd"));
+  let source = Result.unwrap(File.readText("{fixture}/src/main.sr"));
+  returnsProject(types, source, "43");
+}
+
+// 01 §05.04.02 "How an operator is resolved": with two impls of one
+// operator trait, `+` and `+=` call the one the right operand picks, in
+// plain and in generic code.
+test "acceptsOperatorsWithTwoImplsOfOneTraitNatively" {
+  returnsProject("type Fraction = \{ num: i64; den: i64; }impl Fraction = \{when Add \{ type Output = Fraction; }when Add<i64> \{ type Output = Fraction; }when AddAssign<i64>;}", "impl Fraction = \{when Add \{ let add(this, other) \{ return Fraction \{ num: this.num * other.den + other.num * this.den; den: this.den * other.den }; } }when Add<i64> \{ let add(this, other) \{ return Fraction \{ num: this.num + other * this.den; den: this.den }; } }when AddAssign<i64> \{ let addAssign(this, other) \{ this.num = this.num + other * this.den; } }}let bump<T: Add<i64, Output = T>>(move x: T): T \{ return x + 2; }let main(): i64 \{let half = Fraction \{ num: 1; den: 2 };let mut f = half + Fraction \{ num: 1; den: 2 } + 2;f += 1;let g = bump(Fraction \{ num: 1; den: 3 });return f.num * 1000 + f.den * 100 + g.num * 10 + g.den;}", "16473");
+}
+
+// 01 §05.04.02: `Checked<T>`'s operators, each over the impl its right
+// operand picks, give `None` once a step fails, as the interpreter does.
+test "acceptsACheckedExpressionNatively" {
+  let source = Result.unwrap(File.readText("../tests/fixtures/conformance/numbers/valid/checked-expression/src/main.sr"));
+  returns(source, "350612");
+}

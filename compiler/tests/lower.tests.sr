@@ -3,8 +3,8 @@ import driver:test_helpers(freshRoot, mainRoot, writeFile);
 import ir:layout(irLayout);
 import ir:print(printModule);
 import ir:verify(verifyModule);
-import lower(lowerFrom);
 import lower:crosscheck(dropDisagreements);
+import lower:test_helpers(goldenDir, lowerMain);
 import project:scan(loadProject);
 
 
@@ -19,10 +19,6 @@ let checkedAt(root: str): CheckedProject {
   }
 
   return checked;
-}
-
-let lowerMain(checked: CheckedProject): Lowered<Program> {
-  return lowerFrom(checked, Option.Some { value: String.from("main") });
 }
 
 // The program of `types` and `source`, lowered from `main`.
@@ -73,24 +69,6 @@ let bodyOf(source: str, name: str): String {
 
   panic("no function `{name}`");
 }
-
-// acceptsGoldensThatCoverEverySlice31Construct: not ported, it checks the goldens, which both compilers share.
-
-// acceptsGoldensThatCoverEverySlice32Construct: not ported, it checks the goldens, which both compilers share.
-
-// acceptsGoldensThatCoverEverySlice33Construct: not ported, it checks the goldens, which both compilers share.
-
-// acceptsGoldensThatCoverEverySlice41Construct: not ported, it checks the goldens, which both compilers share.
-
-// acceptsGoldensThatCoverEverySlice42Construct: not ported, it checks the goldens, which both compilers share.
-
-// acceptsGoldensThatCoverEverySlice43Construct: not ported, it checks the goldens, which both compilers share.
-
-// acceptsGoldensThatCoverEverySlice45Construct: not ported, it checks the goldens, which both compilers share.
-
-// acceptsGoldensThatCoverEverySlice44Construct: not ported, it checks the goldens, which both compilers share.
-
-// acceptsASampleForEveryPlaceholderBodyOfThePrelude: not ported, the samples are the Rust compiler's.
 
 // acceptsGoldensUnchangedWhenThePreludeMoves: not ported, the comparison of the `lower` stage holds each golden's program.
 
@@ -387,4 +365,206 @@ test "acceptsCallingEqOnAStringInAGenericBody" {
 test "acceptsTheSmallestI128Literal" {
   let body = bodyOf("let main(): i128 \{ return -170141183460469231731687303715884105728; }", "main");
   assert(body.contains("const i128 -170141183460469231731687303715884105728"));
+}
+
+// Every golden's printed IR, one after the other.
+let goldensText(): String {
+  let mut text = String.new();
+  let entries = Result.unwrap(Directory.list(goldenDir()));
+
+  for (let entry in entries) {
+    if (entry.name.endsWith(".ir")) {
+      let part = Result.unwrap(File.readText(entry.path.text));
+      String.push(mut text, part);
+    }
+  }
+
+  return text;
+}
+
+let goldenText(name: str): String {
+  return Result.unwrap(File.readText("{goldenDir()}/{name}.ir"));
+}
+
+// The goldens between them lower every construct listed here.
+test "acceptsGoldensThatCoverEverySlice31Construct" {
+  let text = goldensText();
+
+  let constructs = [
+    "checked add",
+    "checked sub",
+    "checked mul",
+    " div ",
+    " rem ",
+    "abort overflow",
+    "abort divide_by_zero",
+    "abort panic",
+    "branch ",
+    "goto ",
+    "call @",
+    "cast int_to_int",
+    "cast int_to_float",
+    "cast float_to_int",
+    "cast float_to_float",
+    "global ",
+    "$_S.",
+    " lt ",
+    " eq ",
+    " not ",
+    " neg ",
+    "const str",
+    "const char",
+    "const f32",
+    "const f64",
+    "_S.main.main.",
+  ];
+
+  for (let construct in constructs) {
+    assert(text.contains(construct));
+  }
+}
+
+// The goldens between them lower every construct listed here: data,
+// references, patterns, methods, and drops kept, opened and guarded.
+test "acceptsGoldensThatCoverEverySlice32Construct" {
+  let text = goldensText();
+
+  let constructs = [
+    "record %",
+    "variant %",
+    "tuple(",
+    "discriminant ",
+    "switch ",
+    "ref mut ",
+    ".*",
+    "move _",
+    " drop @",
+    "drop _",
+    "_S.main.Point.sum",
+  ];
+
+  for (let construct in constructs) {
+    assert(text.contains(construct));
+  }
+
+  // A drop of a value moved on one branch only is guarded by a flag; a drop
+  // of a value with a field moved out drops its other fields.
+  assert(text.contains("drop _5.0"));
+}
+
+// The goldens between them lower every construct listed here: generic
+// functions, types, methods and destructors once per list of type arguments.
+test "acceptsGoldensThatCoverEverySlice33Construct" {
+  let text = goldensText();
+
+  let constructs = [
+    "instance \"main.id\" [i16]",
+    "instance \"main.id\" [i32]",
+    "instance \"main.Holder.swap\" [i32, bool]",
+    "drop @\"_S.main.Holder.drop<bool>\"",
+    "@\"_S.main.wrap<i32>.keep\"",
+    "vtable 0 = !\"dyn Shape\" for %main.Square",
+    "make_dyn",
+    "call dyn 0(",
+    "fn @_S.main.lambda.",
+    "@\"_S.core.Option.unwrapOr<i32>\"",
+  ];
+
+  for (let construct in constructs) {
+    assert(text.contains(construct));
+  }
+}
+
+// The goldens between them lower every construct listed here: boxes
+// (allocate, move out, free, drop), `print` and text equality.
+test "acceptsGoldensThatCoverEverySlice41Construct" {
+  let text = goldensText();
+
+  let constructs = [
+    "box %main.Guard",
+    "box i32",
+    "box(",
+    "free ",
+    "@struck_print",
+    "eq copy _22, const str \"PUT\"",
+  ];
+
+  for (let construct in constructs) {
+    assert(text.contains(construct));
+  }
+}
+
+// The `collections` golden lowers every construct listed here: `Vec` and
+// `String` over buffers (grown, filled, shifted), index bounds checks, slice
+// and text views, lengths, and text boundary checks.
+test "acceptsGoldensThatCoverEverySlice42Construct" {
+  let text = goldenText("collections");
+
+  let constructs = [
+    "collection list",
+    "collection text",
+    "buffer i32",
+    "empty i32",
+    "resize ",
+    "move_slots ",
+    "= slice ",
+    "= str ",
+    "= length ",
+    "abort bounds",
+    "abort boundary",
+  ];
+
+  for (let construct in constructs) {
+    assert(text.contains(construct));
+  }
+}
+
+// The `arena` golden lowers arenas, boxes and buffers in them, and the
+// `try` forms' reserve and `try_resize`.
+test "acceptsGoldensThatCoverEverySlice43Construct" {
+  let text = goldenText("arena");
+
+  let constructs = [
+    "collection arena",
+    "arena_box i32",
+    "arena_buffer i32",
+    "empty i32 in ",
+    "= reserve i32",
+    "= reserve i32 in ",
+    "try_resize ",
+    "%\"core.AllocError<i32>\"",
+  ];
+
+  for (let construct in constructs) {
+    assert(text.contains(construct));
+  }
+}
+
+// The `chains` golden lowers every construct listed here.
+test "acceptsGoldensThatCoverEverySlice45Construct" {
+  let text = goldenText("chains");
+  let constructs = ["@_S.core.utf8CharNext(", "@_S.core.utf8Valid(", "box dyn", "_S.core.drop"];
+
+  for (let construct in constructs) {
+    assert(text.contains(construct));
+  }
+}
+
+// The `tables` golden lowers every construct listed here.
+test "acceptsGoldensThatCoverEverySlice44Construct" {
+  let text = goldenText("tables");
+
+  let constructs = [
+    "collection table %main.Point",
+    "collection handle",
+    "table_resize %main.Point ",
+    "= column %main.Point 1, ",
+    "@_S.core.handlesIssue(",
+    "@_S.core.handlesFind(",
+    "%\"core.Row<Point>\"",
+  ];
+
+  for (let construct in constructs) {
+    assert(text.contains(construct));
+  }
 }

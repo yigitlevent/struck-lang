@@ -1,0 +1,63 @@
+import command_line:test_helpers(cliProject, ensureRun, exitedWith, graphSource, graphTypes, runProgram, struckIn, toolRuns, words);
+import driver:test_helpers(writeFile);
+import sai:test_helpers(lenAt, parsed, textAt);
+
+
+// `struck context` (05 §14.01.07).
+
+test "acceptsContextOfAFolderInStruckForm" {
+  let root = cliProject("context", graphTypes(), graphSource());
+  let run = struckIn(root, "context src/");
+  ensureRun(exitedWith(run, 0), "the context prints", run);
+
+  ensureRun(run.stdout
+    == "// src/main.sr\nlet sum(p: Pair): i32 \{ return p.a + p.b; }\n\nlet main(): i32 \{ return sum(Pair \{ a: 1; b: 2; }); }\n", "the folder's source", run);
+
+  let _ = Directory.remove(root);
+}
+
+test "acceptsContextOfASymbolAndOfAModule" {
+  let root = cliProject("context-symbol", graphTypes(), graphSource());
+  let run = struckIn(root, "context --symbol Pair");
+  ensureRun(exitedWith(run, 0), "the symbol's context prints", run);
+
+  ensureRun(run.stdout
+    == "// types/main.srd\ntype Pair = \{ pub a: i32; pub b: i32; }\n", "the symbol's source", run);
+
+  let module = struckIn(root, "context --module main --json");
+  ensureRun(exitedWith(module, 0), "the module's context prints", module);
+  let result = parsed(module.stdout);
+  ensureRun(textAt(result, "format") == "json", "the JSON format", module);
+  ensureRun(lenAt(result, "items") == 3, "three items", module);
+  let _ = Directory.remove(root);
+}
+
+test "rejectsContextOfAnUnknownSymbolWithExit2" {
+  let root = cliProject("context-unknown", graphTypes(), graphSource());
+  let unknown = struckIn(root, "context --symbol Nope");
+  ensureRun(exitedWith(unknown, 2), "an unknown symbol", unknown);
+  let two = struckIn(root, "context src/ --module main");
+  ensureRun(exitedWith(two, 2), "one query", two);
+  let _ = Directory.remove(root);
+}
+
+test "acceptsContextOfWhatChangedSinceAGitRevision" {
+  if (!toolRuns("git")) {
+    return;
+  }
+
+  let base = "let main(): i32 \{ return f(1); }\nexport let f(a: i32): i32 \{ return a; }\n";
+  let root = cliProject("context-git", "", base);
+  let prefix = "-c user.name=struck -c user.email=struck@invalid";
+  let _ = runProgram("git", root, words("{prefix} init -q"));
+  let _ = runProgram("git", root, words("{prefix} add -A"));
+  let _ = runProgram("git", root, words("{prefix} commit -q -m base"));
+  writeFile(root, "src/main.sr", "{base}export let g(): i32 \{ return 2; }\n");
+  let run = struckIn(root, "context --changed");
+  ensureRun(exitedWith(run, 0), "the changes print", run);
+
+  ensureRun(run.stdout
+    == "// src/main.sr\nexport let g(): i32 \{ return 2; }\n", "only the new function", run);
+
+  let _ = Directory.remove(root);
+}

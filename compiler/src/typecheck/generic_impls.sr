@@ -115,7 +115,7 @@ export let matchPattern(pattern: Type, ty: Type, parameters: Vec<NodeKey>, mut b
     if (ty is Named { key: key, arguments: types }) {
       return
         patternKey == key
-        && matchAll(patterns.clone(), types.clone(), parameters, mut bindings);
+        && matchAll(patterns, types, parameters, mut bindings);
     }
   }
 
@@ -130,14 +130,14 @@ export let matchPattern(pattern: Type, ty: Type, parameters: Vec<NodeKey>, mut b
   if (pattern is Function { parameters: patterns, result: patternResult }) {
     if (ty is Function { parameters: types, result: result }) {
       return
-        matchAll(patterns.clone(), types.clone(), parameters, mut bindings)
+        matchAll(patterns, types, parameters, mut bindings)
         && matchPattern(patternResult, result, parameters, mut bindings);
     }
   }
 
   if (pattern is Tuple { elements: patterns }) {
     if (ty is Tuple { elements: types }) {
-      return matchAll(patterns.clone(), types.clone(), parameters, mut bindings);
+      return matchAll(patterns, types, parameters, mut bindings);
     }
   }
 
@@ -145,7 +145,7 @@ export let matchPattern(pattern: Type, ty: Type, parameters: Vec<NodeKey>, mut b
     if (ty is DynamicTrait { traitKey: key, arguments: types, associated: _, effects: _, capabilities: _ }) {
       return
         patternKey == key
-        && matchAll(patterns.clone(), types.clone(), parameters, mut bindings);
+        && matchAll(patterns, types, parameters, mut bindings);
     }
   }
 
@@ -399,7 +399,7 @@ let matchingMethods(all: Vec<ImplMethod>, receiver: Type): Vec<(ImplMethod, Unor
   for (let method in all) {
     let mut bindings: UnorderedMap<NodeKey, Type> = UnorderedMap.new();
 
-    if (matchPattern(method.selfType.clone(), receiver.clone(), method.implParameters.clone(), mut bindings)) {
+    if (matchPattern(method.selfType, receiver, method.implParameters, mut bindings)) {
       Vec.push(mut found, (method.clone(), bindings));
     }
   }
@@ -585,12 +585,15 @@ impl TypeChecker = {
   // or other non-blanket method wins over a blanket one. None leaves the
   // call to the plain method lookup.
   let genericImplMethods(this, project: ResolvedProject, receiver: Type, name: str): Option<Vec<ImplMethod>> {
-    let mut all: Vec<ImplMethod> = Vec.new();
-
     if (OrderedMap.get(this.declarations.implMethods, String.from(name)) is Some { value: found }) {
-      all = found.clone();
+      return this.genericImplMethodsAmong(project, found, receiver);
     }
 
+    return Option.None;
+  }
+
+  // `genericImplMethods` among `all`, the impl methods of the name.
+  let genericImplMethodsAmong(this, project: ResolvedProject, all: Vec<ImplMethod>, receiver: Type): Option<Vec<ImplMethod>> {
     if (Vec.len(all) == 0) {
       return Option.None;
     }
@@ -601,24 +604,24 @@ impl TypeChecker = {
       return Option.None;
     }
 
-    let mut matching = matchingMethods(all.clone(), resolved.clone());
+    let mut matching = matchingMethods(all, resolved);
 
     // A number literal whose width no use has fixed yet takes its default
     // when it alone leaves the choice open (06 §15.09).
     if (Vec.len(matching) > 1) {
-      let narrowed = matchingMethods(all.clone(), this.withDefaultLiterals(project, resolved.clone()));
+      let narrowed = matchingMethods(all, this.withDefaultLiterals(project, resolved));
 
       if (Vec.len(narrowed) > 0) {
         matching = narrowed;
       }
     }
 
-    matching = preferNonBlanket(matching.clone());
+    matching = preferNonBlanket(matching);
 
     // Several candidates: keep those whose impl bounds hold. If none does,
     // all stay, so the call reports T0037.
     if (Vec.len(matching) > 1) {
-      matching = this.keepHolding(project, matching.clone());
+      matching = this.keepHolding(project, matching);
     }
 
     let mut methods: Vec<ImplMethod> = Vec.new();

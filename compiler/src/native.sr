@@ -1,7 +1,7 @@
 import ast(joinTexts);
 import driver:type_text(debugString);
 import ir:verify(verifyModule);
-import llvm(emitFor);
+import llvm(emitSplit);
 import lower(lowerFrom, lowerTests);
 import native:runtime_object(processId, runtimeObject);
 import opt(optimize);
@@ -9,6 +9,7 @@ import project:packages:strings(ioMessage, joinPath, stripPrefix, textBytes);
 import project:prelude(preludeModules);
 import runtime(entryAssertLeft, entryAssertRight, entryDrop, entryError, entryOutput, entryPrint, entryResult, runtimeSource);
 import target(defaultTarget);
+import workers(inParallel, threadsFrom);
 
 
 // Native code: lower a checked program, emit LLVM IR, compile and link it
@@ -319,18 +320,35 @@ export let llvmIrAt(checked: CheckedProject, entry: str, level: str): Result<Str
 
 // `llvmIr`, with where each imported C symbol is declared.
 export let programIr(checked: CheckedProject, entry: str, passes: Passes): Result<NativeIr, NativeError> {
-  return programIrFor(checked, Option.Some { value: String.from(entry) }, passes, defaultTarget());
+  return programIrFor(checked, Option.Some {
+    value: String.from(entry);
+  }, passes, defaultTarget(), true, false);
 }
 
-// `programIr` for `target`, with or without an entry.
-export let programIrFor(checked: CheckedProject, entry: Option<String>, passes: Passes, target: TargetEntry): Result<NativeIr, NativeError> {
+// `programIr` for `target`, with or without an entry and with or without
+// debug information (04 §11.02.04), and with `parts` a large program
+// comes as the parts to compile side by side (04 §11.02.01 "Compiling in
+// parts").
+export let programIrFor(checked: CheckedProject, entry: Option<String>, passes: Passes, target: TargetEntry, debugInfo: bool, parts: bool): Result<NativeIr, NativeError> {
   let prepared = prepareFrom(checked, entry, passes) |> try;
   let locate = locator(checked, prepared.program.module.files);
-  let emitted = emitFor(prepared.program.module, prepared.program.entry, move locate, target);
+  let mut limit: usize = 0;
+
+  if (parts) {
+    limit = splitBytes();
+  }
+
+  let emitted = emitSplit(prepared.program.module, prepared.program.entry, move locate, target, debugInfo, limit, mostParts());
 
   return match (emitted) {
     | Ok { value } => {
-        Result.Ok { value: NativeIr { text: value; imports: prepared.program.imports.clone() } }
+        Result.Ok {
+          value: NativeIr {
+            text: value.text.clone();
+            parts: value.parts.clone();
+            imports: prepared.program.imports.clone();
+          };
+        }
       }
     | Err { error } => {
         Result.Err { error: NativeError.Emit { message: error } }
@@ -479,7 +497,7 @@ let buildAndRunGivenIn(dir: Scratch, checked: CheckedProject, entry: str, level:
 
   let ir = programIrFor(checked, Option.Some {
     value: String.from(entry);
-  }, Passes.forLevel(level), options.target) |> try;
+  }, Passes.forLevel(level), options.target, options.debugInfo, false) |> try;
 
   compile(ir.text, ir.imports, options, exe) |> try;
   return runGiven(exe, budget, Option.None, inputs);
@@ -537,7 +555,9 @@ impl BuildOptions = {
       output: NativeOutput.Executable;
       link: Link.empty();
       standalone: false;
+      system: false;
       threadSanitizer: false;
+      parts: false;
     };
   }
 
@@ -564,7 +584,8 @@ export let buildIr(checked: CheckedProject, entry: Option<String>, options: Buil
     };
   }
 
-  return programIrFor(checked, entry, Passes.forLevel(options.optimize), options.target);
+  return programIrFor(checked, entry, Passes.forLevel(options.optimize), options.target, options.debugInfo, options.parts
+    && partsAvailable(options));
 }
 
 // Builds `checked` as `options` say into `out`: an executable from the
@@ -607,6 +628,7 @@ let runtimeFlags(options: BuildOptions): Vec<String> {
   if (!windowsTarget(options.target)) {
     Vec.push(mut flags, String.from("-pthread"));
   }
+
   Vec.push(mut flags, String.from("-ffunction-sections"));
   Vec.push(mut flags, String.from("-fdata-sections"));
   Vec.push(mut flags, "--target={options.target.triple}");
@@ -624,6 +646,9 @@ let runtimeFlags(options: BuildOptions): Vec<String> {
   if (options.standalone) {
     Vec.push(mut flags, String.from("-DSTRUCK_STANDALONE"));
   }
+  else if (options.system) {
+    Vec.push(mut flags, String.from("-DSTRUCK_SYSTEM"));
+  }
 
   if (options.threadSanitizer) {
     Vec.push(mut flags, String.from("-fsanitize=thread"));
@@ -636,7 +661,8 @@ let runtimeFlags(options: BuildOptions): Vec<String> {
 // The arguments `clang` gets to compile `program.ll` and link it with the
 // runtime object `runtime` into `exe`; `here` is the folder the link files
 // are named from.
-let clangArguments(options: BuildOptions, known: Option<Foreign>, runtime: str, here: str, exe: str): Vec<String> {
+let clangArguments(options: BuildOptions, known: Option<Foreign>, runtime: str, here: str, exe: str, inputs: Vec<String>): Vec<String> {
+  let parts = Vec.len(inputs);
   let mut arguments: Vec<String> = Vec.new();
   Vec.push(mut arguments, options.optimize.clone());
   Vec.push(mut arguments, "--target={options.target.triple}");
@@ -645,6 +671,7 @@ let clangArguments(options: BuildOptions, known: Option<Foreign>, runtime: str, 
   if (!windowsTarget(options.target)) {
     Vec.push(mut arguments, String.from("-pthread"));
   }
+
   // One section per function and per datum, so the link can drop what
   // nothing reaches (04 §11.02.01 "The standard library and the C
   // runtime").
@@ -653,7 +680,19 @@ let clangArguments(options: BuildOptions, known: Option<Foreign>, runtime: str, 
 
   if (known is .Some(found)) {
     Vec.push(mut arguments, "--sysroot={found.sysroot}");
+  }
+
+  if (Option.isSome(known) || parts > 1) {
     Vec.push(mut arguments, String.from("-fuse-ld=lld"));
+  }
+
+  if (parts > 1) {
+    // The parts' ThinLTO link, which inlines across them, on as many
+    // threads as there are parts, or cores (04 §11.02.01 "Compiling in
+    // parts").
+    let jobs = Math.min(parts, threadsFrom("STRUCK_BUILD_THREADS"));
+    Vec.push(mut arguments, String.from("-flto=thin"));
+    Vec.push(mut arguments, "-Wl,--thinlto-jobs={jobs}");
   }
 
   if (options.output == NativeOutput.Object) {
@@ -685,7 +724,11 @@ let clangArguments(options: BuildOptions, known: Option<Foreign>, runtime: str, 
 
   Vec.push(mut arguments, String.from("-o"));
   Vec.push(mut arguments, joinPath(here, exe));
-  Vec.push(mut arguments, String.from("program.ll"));
+
+  for (let input in inputs) {
+    Vec.push(mut arguments, input.clone());
+  }
+
   Vec.push(mut arguments, String.from(runtime));
 
   for (let file in options.link.files) {
@@ -756,6 +799,15 @@ let clangFailure(report: String, shown: String, imports: OrderedMap<String, Sour
 // into `out`, with `clang` at the options' level for their target. `imports`
 // names the `extern` item of each imported symbol, for link errors.
 export let compile(ir: str, imports: OrderedMap<String, SourceRange>, options: BuildOptions, out: str): Result<unit, NativeError> {
+  return compileParts(ir, Vec.new(), imports, options, out);
+}
+
+// `compile` of `ir`, written whole or as the parts the emitter wrote.
+export let compileIr(ir: NativeIr, options: BuildOptions, out: str): Result<unit, NativeError> {
+  return compileParts(ir.text, ir.parts.clone(), ir.imports, options, out);
+}
+
+let compileParts(ir: str, parts: Vec<String>, imports: OrderedMap<String, SourceRange>, options: BuildOptions, out: str): Result<unit, NativeError> {
   if (options.output == NativeOutput.Object && Vec.len(options.link.libraries) > 0) {
     return Result.Err {
       error: NativeError.Tool {
@@ -766,17 +818,30 @@ export let compile(ir: str, imports: OrderedMap<String, SourceRange>, options: B
 
   let known = foreign(options.target) |> try;
   let dir = Scratch.create() |> try;
-  let result = compileIn(dir, ir, imports, options, out, known);
+  let result = compileIn(dir, ir, parts, imports, options, out, known);
   dir.remove();
   return result;
 }
 
 // The rest of the function above, in the scratch folder `dir`.
-let compileIn(dir: Scratch, ir: str, imports: OrderedMap<String, SourceRange>, options: BuildOptions, out: str, known: Option<Foreign>): Result<unit, NativeError> {
-  writeText(dir.join("program.ll"), ir) |> try;
+let compileIn(dir: Scratch, ir: str, parts: Vec<String>, imports: OrderedMap<String, SourceRange>, options: BuildOptions, out: str, known: Option<Foreign>): Result<unit, NativeError> {
+  let mut inputs: Vec<String> = Vec.new();
+
+  if (Vec.len(parts) > 0) {
+    inputs = compileWritten(dir.path, parts, options, known) |> try;
+  }
+  else {
+    writeText(dir.join("program.ll"), ir) |> try;
+  }
+
   let (runtime, compiled) = runtimeObject(runtimeSource(), runtimeFlags(options)) |> try;
   let here = currentFolder() |> try;
-  let arguments = clangArguments(options, known, runtime, here, out);
+
+  if (Vec.len(parts) == 0) {
+    inputs = splitAndCompile(dir.path, ir, options, known) |> try;
+  }
+
+  let arguments = clangArguments(options, known, runtime, here, out, inputs);
   let mut command = Command.new("clang").folder(dir.path);
 
   for (let argument in arguments) {
@@ -795,6 +860,164 @@ let compileIn(dir: Scratch, ir: str, imports: OrderedMap<String, SourceRange>, o
     let report = String.fromUtf8Lossy(finished.stderr);
     let shown = commandText(dir.path, "clang", arguments);
     return Result.Err { error: clangFailure(report, shown, imports) };
+  }
+
+  return Result.Ok { value: () };
+}
+
+// Programs with less LLVM text than this compile whole.
+let splitBytes(): usize { return 16777216; }
+
+// The most parts a program compiles in.
+let mostParts(): usize { return 16; }
+
+// Whether `options` allow a program to be compiled in parts: an
+// executable for a Linux target, and `ld.lld` to link them (04 §11.02.01
+// "Compiling in parts").
+let partsAvailable(options: BuildOptions): bool {
+  if (options.output == NativeOutput.Object || windowsTarget(options.target) || options.target.triple.contains("-apple-")) {
+    return false;
+  }
+
+  return runs("ld.lld");
+}
+
+// How many parts `ir` compiles in: one for a small program, an object
+// file, a Windows or Apple target, or without `llvm-split` and `ld.lld`;
+// else one per thread, at most `mostParts()` (04 §11.02.01 "Compiling in
+// parts").
+let partCount(ir: str, options: BuildOptions): usize {
+  if (String.len(ir) < splitBytes() || options.output == NativeOutput.Object || windowsTarget(options.target) || options.target.triple.contains("-apple-")) {
+    return 1;
+  }
+
+  let threads = threadsFrom("STRUCK_BUILD_THREADS");
+
+  if (threads <= 1 || !runs("llvm-split") || !runs("ld.lld")) {
+    return 1;
+  }
+
+  if (threads > mostParts()) {
+    return mostParts();
+  }
+
+  return threads;
+}
+
+// The files in `folder` the link takes for `program.ll`: the file itself,
+// or for a large program the objects of its parts, split by `llvm-split`
+// and compiled side by side (04 §11.02.01 "Compiling in parts").
+let splitAndCompile(folder: str, ir: str, options: BuildOptions, known: Option<Foreign>): Result<Vec<String>, NativeError> {
+  let count = partCount(ir, options);
+  let mut inputs: Vec<String> = Vec.new();
+
+  if (count <= 1) {
+    Vec.push(mut inputs, String.from("program.ll"));
+    return Result.Ok { value: inputs };
+  }
+
+  let split: Vec<String> = Vec.from([
+    String.from("-j"),
+    "{count}",
+    String.from("-o"),
+    String.from("part"),
+    String.from("program.ll"),
+  ]);
+
+  runTool(folder, "llvm-split", split) |> try;
+  return compileSplit(folder, count, options, known);
+}
+
+// The parts `parts` hold, written to `folder` and compiled there side by
+// side: their objects.
+let compileWritten(folder: str, parts: Vec<String>, options: BuildOptions, known: Option<Foreign>): Result<Vec<String>, NativeError> {
+  let count = Vec.len(parts);
+
+  for (let index in 0..count) {
+    writeText(joinPath(folder, "part{index}"), parts[index]) |> try;
+  }
+
+  return compileSplit(folder, count, options, known);
+}
+
+// The objects of the `count` files `part0` up to `part{count - 1}` in
+// `folder`, compiled in as many threads as the machine has.
+let compileSplit(folder: str, count: usize, options: BuildOptions, known: Option<Foreign>): Result<Vec<String>, NativeError> {
+  let flags = partFlags(options, known);
+
+  let mut compiled = inParallel(threadsFrom("STRUCK_BUILD_THREADS"), count, (index: usize) => {
+    let mut arguments = flags.clone();
+    Vec.push(mut arguments, String.from("-c"));
+    Vec.push(mut arguments, String.from("-x"));
+    Vec.push(mut arguments, String.from("ir"));
+    Vec.push(mut arguments, "part{index}");
+    Vec.push(mut arguments, String.from("-o"));
+    Vec.push(mut arguments, "part{index}.o");
+    return runTool(folder, "clang", arguments);
+  });
+
+  for (let one in Vec.drain(mut compiled)) {
+    one |> try;
+  }
+
+  let mut inputs: Vec<String> = Vec.new();
+
+  for (let index in 0..count) {
+    Vec.push(mut inputs, "part{index}.o");
+  }
+
+  return Result.Ok { value: inputs };
+}
+
+// The flags `clang` compiles one part with: those of the whole program's
+// compile, without its link, to ThinLTO bitcode.
+let partFlags(options: BuildOptions, known: Option<Foreign>): Vec<String> {
+  let mut flags: Vec<String> = Vec.new();
+  Vec.push(mut flags, options.optimize.clone());
+  Vec.push(mut flags, "--target={options.target.triple}");
+  Vec.push(mut flags, String.from("-w"));
+
+  if (!windowsTarget(options.target)) {
+    Vec.push(mut flags, String.from("-pthread"));
+  }
+
+  Vec.push(mut flags, String.from("-ffunction-sections"));
+  Vec.push(mut flags, String.from("-fdata-sections"));
+  Vec.push(mut flags, String.from("-flto=thin"));
+
+  if (known is .Some(found)) {
+    Vec.push(mut flags, "--sysroot={found.sysroot}");
+  }
+
+  if (options.threadSanitizer) {
+    Vec.push(mut flags, String.from("-fsanitize=thread"));
+    Vec.push(mut flags, String.from("-g"));
+  }
+
+  return flags;
+}
+
+// Runs `program` with `arguments` in `folder`; its standard error is the
+// failure's message.
+let runTool(folder: str, program: str, arguments: Vec<String>): Result<unit, NativeError> {
+  let mut command = Command.new(program).folder(folder);
+
+  for (let argument in arguments) {
+    command = command.arg(argument);
+  }
+
+  let result = command.output();
+
+  if (result is .Err(error)) {
+    return Result.Err { error: toolMissing(program, error) };
+  }
+
+  let finished = Result.expect(move result, "the run was checked");
+
+  if (!finished.status.success()) {
+    let report = String.fromUtf8Lossy(finished.stderr);
+    let shown = commandText(folder, program, arguments);
+    return Result.Err { error: NativeError.Tool { message: "`{shown}` failed:\n{report}" } };
   }
 
   return Result.Ok { value: () };
