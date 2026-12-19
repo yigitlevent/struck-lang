@@ -2,8 +2,9 @@ import driver(checkProjectWith);
 import driver:test_helpers(mainRoot);
 import lsp(cancelTarget, finishRun, putJob, sameRequestId, takeJobs);
 import lsp:protocol(lspNumber, lspObject, lspPut, lspText);
-import lsp:test_helpers(lspProject, mainUri, noteMessage, notify, openText);
+import lsp:test_helpers(ask, documentParams, itemsOf, lspProject, mainUri, merged, noteMessage, notify, openText, resultOf, succeeded);
 import project:scan(loadProject);
+import sai:test_helpers(parsed);
 
 
 // A check whose result is no longer wanted stops before its next pass
@@ -117,4 +118,34 @@ test "acceptsACancelRequestNamingItsRequest" {
   let mut other: Vec<JsonField> = Vec.new();
   lspPut(mut other, "id", lspNumber(7));
   assert(Option.isNone(cancelTarget(noteMessage("$/progress", lspObject(move other)))));
+}
+
+// Formatting reads no check, so it answers while one runs (05 §14.01.06
+// "Format Document"); the check marked here never ends.
+test "acceptsFormattingWhileACheckRuns" {
+  let root = lspProject("lsp-format-busy", "", "let main(): i32 \{ return 1; }");
+  let (server, session, shared) = attached(root);
+  let mut client = server;
+  let uri = mainUri(root);
+  openText(mut client, uri, "let main(): i32 \{   return 2; }\n");
+  markRunning(shared, root);
+  let params = merged(documentParams(uri), parsed("\{\"options\": \{\"tabSize\": 4, \"insertSpaces\": true}}"));
+  let response = ask(mut client, 1, "textDocument/formatting", move params);
+  assert(succeeded(response));
+  assert(Vec.len(itemsOf(resultOf(response))) == 1);
+}
+
+// Quick fixes of text no check has finished answer with none, and run no
+// check themselves (05 §14.01.06 "Quick fixes").
+test "acceptsNoQuickFixesWhileTheTextIsUnchecked" {
+  let root = lspProject("lsp-actions-busy", "", "let main(): i32 \{ return true; }");
+  let (server, session, shared) = attached(root);
+  let mut client = server;
+  let uri = mainUri(root);
+  markRunning(shared, root);
+  let params = merged(documentParams(uri), parsed("\{\"range\": \{\"start\": \{\"line\": 0, \"character\": 0}, \"end\": \{\"line\": 0, \"character\": 40}}, \"context\": \{\"diagnostics\": []}}"));
+  let response = ask(mut client, 2, "textDocument/codeAction", move params);
+  assert(succeeded(response));
+  assert(Vec.len(itemsOf(resultOf(response))) == 0);
+  assert(client.checks == 0);
 }
